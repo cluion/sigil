@@ -1,12 +1,11 @@
 const defaultKey = 'sigil-block-pins'
 const windows = new WeakMap<Window, Map<string, ReturnType<typeof createGroup>>>()
 
-function createGroup(view: Window | null, key: string) {
+function createGroup(view: Window | null, prefix: string) {
   const cache = new Map<string, boolean>()
   const sessionChanges = new Map<string, boolean>()
   const listeners = new Set<() => void>()
   // 每個 ID 各自儲存，分頁同時釘選不同區塊時不會覆寫彼此。
-  const prefix = 'sigil:pin:' + JSON.stringify(key) + ':'
   let storage: Storage | undefined
   try {
     storage = view?.localStorage
@@ -27,8 +26,8 @@ function createGroup(view: Window | null, key: string) {
     return sessionChanges.get(id) ?? cache.get(id)!
   }
 
-  function notify(): void {
-    for (const listener of listeners) listener()
+  function notify(sender?: () => void): void {
+    for (const listener of listeners) if (listener !== sender) listener()
   }
 
   function onStorage(event: StorageEvent): void {
@@ -52,7 +51,7 @@ function createGroup(view: Window | null, key: string) {
   }
   if (storage) view?.addEventListener('storage', onStorage)
 
-  function toggle(id: string): boolean {
+  function toggle(id: string, sender?: () => void): boolean {
     const pinned = !has(id)
     let persisted = !!storage
     try {
@@ -70,7 +69,7 @@ function createGroup(view: Window | null, key: string) {
       if (pinned === stored) sessionChanges.delete(id)
       else sessionChanges.set(id, pinned)
     }
-    notify()
+    notify(sender)
     return persisted
   }
 
@@ -88,8 +87,17 @@ export function createBlockPins(
   storageKey: string | false | undefined,
   onChange: () => void,
 ) {
+  return createItemPins(view, 'sigil:pin:', storageKey ?? defaultKey, onChange)
+}
+
+export function createItemPins(
+  view: Window | null,
+  namespace: string,
+  storageKey: string | false,
+  onChange: () => void,
+) {
   const owner = storageKey === false ? null : view
-  const key = typeof storageKey === 'string' ? storageKey : defaultKey
+  const key = namespace + JSON.stringify(storageKey) + ':'
   let scopes = owner ? windows.get(owner) : undefined
   if (owner && !scopes) {
     scopes = new Map()
@@ -103,7 +111,8 @@ export function createBlockPins(
   return {
     has: group.has,
     hasSessionChanges: () => storageKey !== false && group.hasSessionChanges(),
-    toggle: (id: string) => group.listeners.has(listener) && group.toggle(id),
+    toggle: (id: string, notifySelf = true) =>
+      group.listeners.has(listener) && group.toggle(id, notifySelf ? undefined : listener),
     destroy() {
       if (!group.listeners.delete(listener) || group.listeners.size) return
       group.stop()

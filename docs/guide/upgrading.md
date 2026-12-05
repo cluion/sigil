@@ -53,7 +53,7 @@ HTTP adapter 只有在確認文件不存在時才能回傳 `null`。認證失效
 
 文件 schema 仍是 `version: 1`。**不要因 package 版本改變就重寫 `SigilDoc.version`。** `migrate()` 不是通用結構驗證器，也沒有把任意舊資料轉成安全文件的能力。
 
-以代表性的真實文件檢查 `root`、`meta`、`stylesheets`、responsive styles、shortcode props 及素材 URL 的保存／重載。`attributes`、`style`、`responsiveStyles` 等 map 必須保留 `{}`，`children` 與 `stylesheets` 則保留 `[]`；不要在 PHP 中將兩者都轉成空陣列。候選版本會保留原本的 metadata 與 stylesheets，但無法還原舊整合先前已丟失的內容；保真保存也不表示未支援的 stylesheet 已會自動套用。
+以代表性的真實文件檢查 `root`、`meta`、`stylesheets`、responsive styles、shortcode props 及素材 URL 的保存／重載。`attributes`、`style`、`responsiveStyles` 等 map 必須保留 `{}`，`children` 與 `stylesheets` 則保留 `[]`。已保存的文件樣式表現在會依陣列順序套用到畫布、裝置比較和 HTML 輸出。若宿主曾自行把同一批規則注入畫布，可移除重複的注入。[文件樣式與匯出](./responsive-styles.md#文件樣式表)
 
 `app.toJSON()`／`editor.toJSON()` 現在是可獨立修改的深拷貝快照。低階 `engine.getTree()`／`engine.toJSON()` 仍可能共享內部物件，請視為唯讀，透過 engine 方法編輯。若既有程式直接改這些回傳物件來改畫面，應改用 engine 操作；不要把高階快照的新保證套到低階 engine 上。
 

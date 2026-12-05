@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { toHTML } from '../src/index.js'
+import { DATA_TABLE_READER_CSS, toHTML, toHTMLParts } from '../src/index.js'
 import type { SigilDoc, ComponentNode, RichTextResolver, ShortcodeResolver } from '../src/index.js'
 
 const richTextResolver: RichTextResolver = {
@@ -27,6 +27,55 @@ describe('toHTML — 基本節點', () => {
   it('未知 type fallback div', () => {
     const doc: SigilDoc = { version: 1, root: { id: 'r', type: 'unknown-type' } }
     expect(toHTML(doc)).toBe('<div></div>')
+  })
+})
+
+describe('scrollable native tables', () => {
+  const table = (id: string): ComponentNode => ({
+    id,
+    type: 'section',
+    tagName: 'table',
+    children: [{ id: id + '-caption', type: 'text', tagName: 'caption', content: 'Schedule' }],
+  })
+  const ordinary: ComponentNode = {
+    id: 'ordinary',
+    type: 'section',
+    tagName: 'div',
+    children: [table('table-1')],
+  }
+  const marked: ComponentNode = {
+    ...ordinary,
+    id: 'marked',
+    attributes: { 'data-table-block': 'v1' },
+    children: [table('table-2')],
+  }
+  it.each(['static', 'hydrated'] as const)(
+    'keeps a single reader stylesheet outside the %s table markup',
+    (mode) => {
+      const doc: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            ordinary,
+            marked,
+            { ...marked, id: 'also-marked', children: [table('table-3')] },
+          ],
+        },
+      }
+      const { styles, html } = toHTMLParts(doc, { mode })
+      expect(styles).toBe('<style data-sigil-data-table>' + DATA_TABLE_READER_CSS + '</style>')
+      expect(html.match(/<caption>Schedule<\/caption>/g)).toHaveLength(3)
+      expect(toHTML(doc, { mode })).toBe(styles + html)
+    },
+  )
+  it('does not emit the layout for an ordinary table or a marker without a direct table', () => {
+    const doc: SigilDoc = { version: 1, root: { ...marked, children: [ordinary] } }
+    expect(toHTMLParts(doc).styles).toBe('')
+    expect(toHTML({ ...doc, root: ordinary })).toBe(
+      '<div><table><caption>Schedule</caption></table></div>',
+    )
   })
 })
 
@@ -347,5 +396,93 @@ describe('toHTML — responsive styles', () => {
     expect(html).not.toContain('</style><script>')
     expect(html).not.toContain('bad;property')
     expect(html).toContain('color:red\\7d \\3c /style\\3e ')
+  })
+})
+
+describe('toHTML — document stylesheets', () => {
+  const root: ComponentNode = { id: 'cover', type: 'image', className: 'cover' }
+  const responsiveRoot = { ...root, responsiveStyles: { mobile: { 'object-fit': 'contain' } } }
+
+  it.each(['static', 'hydrated'] as const)(
+    'keeps independent sheets in document order for %s HTML',
+    (mode) => {
+      const doc: SigilDoc = {
+        version: 1,
+        root,
+        stylesheets: [
+          { id: 'base', rules: '.cover { object-fit: fill }' },
+          { id: 'empty', rules: ' \n' },
+          { id: 'event "cover"', rules: '.cover { object-fit: cover }' },
+        ],
+      }
+      const { styles, html } = toHTMLParts(doc, { mode })
+      expect(html).toBe('<img class="cover">')
+      expect(styles).toBe(
+        '<style data-sigil-document-style="base">.cover { object-fit: fill }</style>' +
+          '<style data-sigil-document-style="event &quot;cover&quot;">.cover { object-fit: cover }</style>',
+      )
+      expect(toHTML(doc, { mode })).toBe(styles + html)
+      expect(toHTMLParts({ version: 1, root })).toEqual({ styles: '', html })
+    },
+  )
+
+  it('retains literal text inside a CSS string and the less-than operator in a media query', () => {
+    const rules = '@media (width < 600px) { .caption::after { content: "HTML </StYlE> tag" } }'
+    const { styles } = toHTMLParts({ version: 1, root, stylesheets: [{ id: 'captions', rules }] })
+    expect(styles).toContain('@media (width < 600px)')
+    expect(styles).toContain(String.raw`content: "HTML <\/StYlE> tag"`)
+    expect(styles.match(/<\/style>/gi)).toHaveLength(1)
+  })
+
+  it('keeps top-level CSS import conditions, layer order and namespaces in a responsive export', () => {
+    const rules = [
+      '@layer reset, theme;',
+      '@import "base;wide.css" layer(reset) supports(display: grid) screen;',
+      '@import url("narrow.css") print;',
+      '@import "alt.css" layer;',
+      '@namespace svg url(http://www.w3.org/2000/svg);',
+      '@layer theme { svg|rect { fill: blue } }',
+      '@media (width < 500px) { .cover { height: 50px } }',
+    ].join('\n')
+    const { styles } = toHTMLParts({
+      version: 1,
+      root: responsiveRoot,
+      stylesheets: [{ id: 'theme', rules }],
+    })
+    expect(styles).toContain('@layer sigil-document.reset,sigil-document.theme;')
+    expect(styles).toContain(
+      '@import "base;wide.css" layer(sigil-document.reset) supports(display: grid) screen;',
+    )
+    expect(styles).toContain('@import url("narrow.css") layer(sigil-document) print;')
+    expect(styles).toMatch(/@import "alt\.css" layer\(sigil-document\.sigil-import-0-\d+\) ;/)
+    expect(styles).toContain(
+      '@namespace svg url(http://www.w3.org/2000/svg);@layer sigil-document{',
+    )
+    expect(styles).toContain('@layer theme { svg|rect { fill: blue } }')
+  })
+
+  it('outputs only the effective declarations for each range when document selectors also apply', () => {
+    const { styles } = toHTMLParts({
+      version: 1,
+      root: {
+        ...responsiveRoot,
+        style: { color: 'red !important' },
+        responsiveStyles: {
+          mobile: { color: 'blue', 'object-fit': 'contain' },
+        },
+      },
+      stylesheets: [
+        { id: 'theme', rules: '#agenda img.cover { color: green !important; object-fit: cover }' },
+      ],
+    })
+    expect(styles).toMatch(
+      /@media \(width > 768px\)\{\[data-sigil-r="\w+"\]\{color:red !important\}\}/,
+    )
+    expect(styles).toMatch(
+      /@media \(width <= 480px\)\{\[data-sigil-r="\w+"\]\{color:blue;object-fit:contain\}\}/,
+    )
+    expect(styles.indexOf('@layer sigil-component-important')).toBeLessThan(
+      styles.indexOf('@layer sigil-document{'),
+    )
   })
 })

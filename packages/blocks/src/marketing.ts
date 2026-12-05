@@ -1,4 +1,8 @@
 import { createId, type ComponentNode } from '@cluion/sigil-core'
+import { contactInfoBlockDef } from './contact-info.js'
+import { eventAgendaBlockDef } from './event-agenda.js'
+import { highlightsBlockDef } from './highlights.js'
+import { quotationBlockDef } from './quotation.js'
 import type { BlockDefinition } from './index.js'
 
 /** Hero 區塊可覆寫文案 */
@@ -677,6 +681,7 @@ export function blockFAQItem(item: FAQItemOptions): ComponentNode {
         content: item.question,
         style: {
           'box-sizing': 'border-box',
+          'white-space': 'pre-line',
           'min-height': '44px',
           padding: '0.75rem 1rem',
           'font-weight': '650',
@@ -764,39 +769,47 @@ export function blockAccordionFAQ(options: FAQBlockOptions = {}): ComponentNode 
 /** BlocksPanel 使用的 Hero 定義 */
 export const heroBlockDef: BlockDefinition = {
   id: 'marketing-hero',
+  rootTag: 'section',
   label: 'Hero 主視覺',
   category: '行銷',
   icon: '✦',
   keywords: ['hero', 'marketing', 'banner', '主視覺', '行銷'],
+  preview: blockHero,
   create: blockHero,
 }
 
 /** BlocksPanel 使用的 Pricing 定義 */
 export const pricingBlockDef: BlockDefinition = {
   id: 'marketing-pricing',
+  rootTag: 'section',
   label: 'Pricing 方案價格',
   category: '行銷',
   icon: '◇',
   keywords: ['pricing', 'plans', 'price', '方案', '價格', '行銷'],
+  preview: blockPricing,
   create: blockPricing,
 }
 
 /** BlocksPanel 使用的 FAQ 定義 */
 export const faqBlockDef: BlockDefinition = {
   id: 'marketing-faq',
+  rootTag: 'section',
   label: 'FAQ 常見問題',
   category: '行銷',
   icon: '?',
   keywords: ['faq', 'questions', 'answers', '問答', '常見問題', '行銷'],
+  preview: blockFAQ,
   create: blockFAQ,
 }
 
 export const accordionFAQBlockDef: BlockDefinition = {
   id: 'marketing-accordion-faq',
+  rootTag: 'section',
   label: '折疊式 FAQ',
   category: '行銷',
   icon: '▸',
   keywords: ['accordion', 'FAQ', '問答', '常見問題', '折疊'],
+  preview: blockAccordionFAQ,
   create: blockAccordionFAQ,
 }
 
@@ -806,4 +819,8 @@ export const marketingBlockDefs: BlockDefinition[] = [
   pricingBlockDef,
   faqBlockDef,
   accordionFAQBlockDef,
+  eventAgendaBlockDef,
+  highlightsBlockDef,
+  contactInfoBlockDef,
+  quotationBlockDef,
 ]

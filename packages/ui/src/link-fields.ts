@@ -5,17 +5,33 @@ import {
   type ComponentNode,
   type Engine,
   type I18n,
+  type RichTextResolver,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { canRemoveTextLink, removeTextLink } from './remove-text-link.js'
 import { resolveLinkFragment } from './link-fragment.js'
+import { createLinkTargetPicker } from './link-target-picker.js'
+import type { LinkTargetVisit } from './link-target-visit.js'
+import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
+import {
+  collectPageLinkTargets,
+  linkTargetsChanged,
+  resolvePageLinkTarget,
+} from './page-link-targets.js'
+import {
+  buttonLinkUpdate,
+  canLinkButton,
+  editableButtonPath,
+  isConvertedButton,
+  restoreButtonUpdate,
+  type ButtonLinkOptions,
+} from './button-link.js'
 import {
   addressFor,
   attribute,
   attributeKey,
   destination,
   linkKind,
-  pageTargets,
-  sectionHref,
   type LinkKind,
 } from './link-destination.js'
 
@@ -23,12 +39,25 @@ export function isNativeLink(node: ComponentNode): boolean {
   return node.tagName?.toLowerCase() === 'a' && !node.shortcode
 }
 
+export function supportsLinkSettings(
+  root: ComponentNode,
+  node: ComponentNode,
+  options?: ButtonLinkOptions,
+): boolean {
+  return isNativeLink(node) || canLinkButton(root, node, options)
+}
+
 export function createLinkFields(
   engine: Engine,
   link: ComponentNode,
-  i18n?: I18n,
-  revealSelection?: () => void,
+  options?: {
+    i18n?: I18n
+    richText?: Pick<RichTextResolver, 'supports'>
+    onRevealLinkTarget?: (visit: LinkTargetVisit) => void
+    linkTargetViewport?: LinkTargetViewport
+  },
 ) {
+  const i18n = options?.i18n
   const events = new AbortController()
   const { signal } = events
   const t = (key: string, fallback: string) => uiText(i18n, 'link.' + key, fallback)
@@ -49,7 +78,9 @@ export function createLinkFields(
     return control
   }
   const apply = button('sigil-btn sigil-link-apply')
-  const reveal = button('sigil-btn sigil-btn--ghost sigil-link-reveal')
+  const remove = button('sigil-btn sigil-btn--ghost sigil-text-link-remove')
+  const settingButton = !isNativeLink(link)
+  const restoreButton = isConvertedButton(link)
   row.append(address, apply)
 
   function field(
@@ -83,10 +114,19 @@ export function createLinkFields(
   }
 
   const kindField = field('kind', kind, kind)
+  const buttonHint = settingButton ? document.createElement('p') : undefined
+  if (buttonHint) {
+    buttonHint.className = 'sigil-muted'
+    kindField.wrap.prepend(buttonHint)
+  }
   const sections = field('section', section, section)
+  const sectionPicker = createLinkTargetPicker(section, {
+    i18n,
+    signal,
+  })
+  sections.wrap.prepend(sectionPicker.el)
   const notice = status('status')
   section.setAttribute('aria-describedby', notice.id)
-  sections.wrap.append(reveal, notice)
   const url = field('address', address, row)
   const error = status('error')
   address.setAttribute('aria-describedby', error.id)
@@ -96,17 +136,55 @@ export function createLinkFields(
   newTab.type = 'checkbox'
   const tabText = document.createElement('span')
   tabLabel.append(newTab, tabText)
-  el.append(error, tabLabel)
+  el.append(error, tabLabel, remove)
 
   let href = attribute(link, 'href') ?? ''
   let mode = linkKind(href)
-  let available = pageTargets(engine.getTree(), link.id)
+  let available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
   const drafts = new Map<LinkKind, string>()
   address.value = addressFor(mode, href)
+  const reveal = createLinkTargetReveal({
+    engine,
+    mount: sections.wrap,
+    i18n,
+    signal,
+    viewport: options?.onRevealLinkTarget ? options.linkTargetViewport : undefined,
+    kind: 'link',
+    sourceId: link.id,
+    query: sectionPicker.getQuery,
+    canReveal: () =>
+      mode === 'url' && address.value.trim() === addressFor(mode, href) && !!currentLink(),
+    onReveal: options?.onRevealLinkTarget,
+  })
+  sections.wrap.append(notice)
   function currentLink(): ComponentNode | undefined {
     if (signal.aborted || engine.getSelection() !== link.id) return
-    const current = findNode(engine.getTree(), link.id)
-    if (current && isNativeLink(current)) return current
+    const root = engine.getTree()
+    const current = findNode(root, link.id)
+    if (!current) return
+    if (settingButton ? canLinkButton(root, current, options) : isNativeLink(current))
+      return current
+  }
+
+  function focusRefreshedField(selector: string) {
+    const panel = el.parentElement
+    if (!panel) return
+    const doc = panel.ownerDocument
+    const previous = doc.activeElement
+    doc.defaultView?.requestAnimationFrame(() => {
+      const active = doc.activeElement
+      if (
+        engine.getSelection() !== link.id ||
+        !panel.isConnected ||
+        panel.closest('[hidden],[inert]') ||
+        (active !== previous &&
+          active !== doc.body &&
+          active !== doc.documentElement &&
+          !panel.contains(active))
+      )
+        return
+      panel.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true })
+    })
   }
 
   function resetError(): void {
@@ -121,12 +199,12 @@ export function createLinkFields(
   }
   function refreshApply(): void {
     apply.disabled = address.disabled || address.value.trim() === addressFor(mode, href)
-    reveal.disabled = !apply.disabled
+    reveal.refresh()
   }
   function sync(): void {
     const current = currentLink()
-    kind.disabled = section.disabled = address.disabled = !current || !!current.locked
-    tabLabel.hidden = mode !== 'url'
+    kind.disabled = address.disabled = !current || !!current.locked
+    tabLabel.hidden = settingButton || mode !== 'url'
     newTab.disabled = tabLabel.hidden || address.disabled
     newTab.checked = attribute(current, 'target')?.toLowerCase() === '_blank'
     kind.value = mode
@@ -137,8 +215,8 @@ export function createLinkFields(
     else url.label.textContent = t('address', '連結網址')
     const fragment = resolveLinkFragment(href, available.hasTarget)
     const target = fragment && available.targets.find((node) => attribute(node, 'id') === fragment)
-    section.value = target ? target.id : ''
-    reveal.hidden = !target
+    sectionPicker.setSelection(target ? target.id : '', address.disabled || mode !== 'url')
+    reveal.setTarget(target ? target.id : undefined)
     let message = ''
     if (fragment && !target) {
       const count = available.counts.get(fragment) ?? 0
@@ -154,20 +232,11 @@ export function createLinkFields(
     refreshApply()
   }
   function refreshTargets(): void {
-    const fragment = document.createDocumentFragment()
-    fragment.append(option('', t('choose', '選擇區段…')))
-    for (const target of available.targets) {
-      const anchor = attribute(target, 'id')
-      const item = option(
-        target.id,
-        target.name?.trim() || target.content?.trim() || anchor || target.id,
-      )
-      if (anchor) item.disabled = !sectionHref(anchor, available.hasTarget)
-      fragment.append(item)
-    }
-    section.replaceChildren(fragment)
+    sectionPicker.setTargets(engine.getTree(), available)
   }
   function refreshLocale(): void {
+    if (buttonHint)
+      buttonHint.textContent = t('button_hint', '設定目的地後，讀者可以點擊這個按鈕前往。')
     kindField.label.textContent = t('kind', '連結類型')
     kind.replaceChildren(
       option('url', t('web', '網址或頁內區段')),
@@ -175,10 +244,12 @@ export function createLinkFields(
       option('tel', t('phone', '電話')),
     )
     sections.label.textContent = t('section', '連到頁內區段')
-    reveal.textContent = t('reveal', '在畫布定位區段')
     apply.textContent = t('apply', '套用')
     tabText.textContent = t('new_tab', '在新分頁開啟')
-    refreshTargets()
+    remove.textContent = restoreButton
+      ? t('restore_button', '移除連結並還原按鈕')
+      : t('remove_text_link', '移除連結，保留文字')
+    sectionPicker.refreshLocale()
     sync()
   }
   function showSaved(saved: string): void {
@@ -201,6 +272,18 @@ export function createLinkFields(
     },
     { signal },
   )
+  function updateDestination(current: ComponentNode, next: string) {
+    if (settingButton) {
+      focusRefreshedField('.sigil-link-address input:enabled')
+      engine.update(link.id, buttonLinkUpdate(current, next))
+      return
+    }
+    const attributes: Record<string, string> = { [attributeKey(current, 'href')]: next }
+    if (linkKind(next) !== 'url' && attribute(current, 'target')?.toLowerCase() === '_blank') {
+      attributes[attributeKey(current, 'target')] = '_self'
+    }
+    engine.update(link.id, { attributes })
+  }
   function saveAddress(): void {
     const current = currentLink()
     if (address.disabled || !current || current.locked) return
@@ -216,11 +299,7 @@ export function createLinkFields(
       showSaved(href)
       return
     }
-    const attributes: Record<string, string> = { [attributeKey(current, 'href')]: next }
-    if (linkKind(next) !== 'url' && attribute(current, 'target')?.toLowerCase() === '_blank') {
-      attributes[attributeKey(current, 'target')] = '_self'
-    }
-    engine.update(link.id, { attributes })
+    updateDestination(current, next)
   }
   address.addEventListener(
     'input',
@@ -244,46 +323,70 @@ export function createLinkFields(
   section.addEventListener(
     'change',
     () => {
-      const target = available.targets.find((node) => node.id === section.value)
       const current = currentLink()
-      if (mode !== 'url' || section.disabled || !current || !target) {
+      if (mode !== 'url' || section.disabled || !current) {
         sync()
         return
       }
-      const existing = attribute(target, 'id')
-      let anchor = existing
-      if (!anchor) {
-        do {
-          anchor = 'section-' + createId()
-        } while (available.hasTarget(anchor))
+      const targetId = section.value
+      if (available.root !== engine.getTree()) {
+        available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
+        refreshTargets()
       }
-      const next = sectionHref(anchor, available.hasTarget)
-      if (!next) {
+      const target = resolvePageLinkTarget(available, targetId)
+      if (!target) {
         sync()
         return
       }
-      if (existing && next === href) {
+      if (!target.assign && target.href === href) {
         showSaved(href)
         return
       }
       engine.batch(() => {
-        if (!existing && !renameHtmlAnchor(engine, target.id, anchor).ok) {
+        if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) {
           sync()
           return
         }
-        if (next === href) showSaved(href)
-        else engine.update(link.id, { attributes: { [attributeKey(current, 'href')]: next } })
+        if (target.href === href) showSaved(href)
+        else {
+          const active = currentLink()
+          if (active) updateDestination(active, target.href)
+        }
       })
     },
     { signal },
   )
-  reveal.addEventListener(
+  remove.addEventListener(
     'click',
     () => {
-      if (mode !== 'url' || reveal.hidden || reveal.disabled || !section.value || !currentLink())
+      if (remove.hidden) return
+      const current = currentLink()
+      if (!current) return
+      if (restoreButton && isConvertedButton(current)) {
+        if (!editableButtonPath(engine.getTree(), current, options ?? {})) return
+        focusRefreshedField('[data-link-kind]:enabled')
+        engine.update(link.id, restoreButtonUpdate(current))
         return
-      engine.select(section.value)
-      revealSelection?.()
+      }
+      const panel = el.parentElement
+      if (!removeTextLink(engine, link.id, options)) return
+      if (!panel || engine.getSelection() !== link.id) return
+      // Removing the link can replace the entire content panel, including the focused button.
+      const input = panel.querySelector<HTMLInputElement>('input.sigil-text-content')
+      if (!input || input.disabled) return
+      const feedback = status('removed')
+      input.closest('.sigil-field, label')?.after(feedback)
+      feedback.textContent = t('text_link_removed', '已移除連結，文字已保留。')
+      input.setAttribute('aria-describedby', feedback.id)
+      input.focus()
+      const dismiss = () => {
+        feedback.remove()
+        input.removeAttribute('aria-describedby')
+        input.removeEventListener('blur', dismiss)
+        input.removeEventListener('input', dismiss)
+      }
+      input.addEventListener('blur', dismiss)
+      input.addEventListener('input', dismiss)
     },
     { signal },
   )
@@ -310,9 +413,21 @@ export function createLinkFields(
     { signal },
   )
   resetError()
+  function refreshRemove() {
+    const current = currentLink()
+    remove.hidden = !(
+      current &&
+      (restoreButton
+        ? isConvertedButton(current) && editableButtonPath(engine.getTree(), current, options ?? {})
+        : canRemoveTextLink(engine, link.id, options))
+    )
+  }
+  refreshRemove()
   refreshLocale()
+  refreshTargets()
   const unsubscribe = engine.subscribe((event) => {
-    if (event.type !== 'patch') return
+    if (signal.aborted || event.type !== 'patch') return
+    refreshRemove()
     const patch = event.patch
     const changed =
       patch.type === 'update'
@@ -320,20 +435,8 @@ export function createLinkFields(
             key.toLowerCase(),
           )
         : []
-    if (
-      patch.type !== 'update' ||
-      changed.includes('id') ||
-      changed.includes('name') ||
-      changed.includes('hidden') ||
-      patch.name !== undefined ||
-      (patch.content !== undefined &&
-        patch.id !== link.id &&
-        available.targets.some((node) => node.id === patch.id && !node.name?.trim())) ||
-      patch.hidden !== undefined ||
-      patch.locked !== undefined ||
-      patch.shortcode !== undefined
-    ) {
-      available = pageTargets(engine.getTree(), link.id)
+    if (linkTargetsChanged(patch, link.id)) {
+      available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
       refreshTargets()
       sync()
     }
@@ -341,6 +444,7 @@ export function createLinkFields(
       if (changed.includes('href')) showSaved(attribute(currentLink(), 'href') ?? '')
       else if (changed.includes('target') || changed.includes('rel')) sync()
     }
+    if (settingButton) sync()
   })
   return {
     el,

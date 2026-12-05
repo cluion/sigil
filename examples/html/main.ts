@@ -76,15 +76,14 @@ loadBtn.addEventListener('click', () => {
     status.textContent = ' 無資料'
     return
   }
-  app.destroy()
-  app = createApp({
-    mount: root,
-    doc: store.importJSON(raw),
-    store: projectStore,
-    blocks,
-    shortcodes: [greet],
-  })
-  status.textContent = ' 已讀'
+  try {
+    const doc = store.importJSON(raw)
+    app.destroy()
+    app = createApp({ mount: root, doc, store: projectStore, blocks, shortcodes: [greet] })
+    status.textContent = ' 已讀'
+  } catch (error) {
+    status.textContent = ` 讀取失敗：${error instanceof Error ? error.message : String(error)}`
+  }
 })
 
 toolbar.append(saveBtn, loadBtn, status)

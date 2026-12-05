@@ -13,6 +13,8 @@ Sigil 以 CSP 與 Trusted Types 相容為設計目標，但不會把任意 HTML�
 
 目前 renderer 會依文件結構動態建立元素、設定 attributes 與 styles，核心尚未提供 tag／attribute 結構 allowlist。因此，不應直接載入攻擊者控制的 `SigilDoc` JSON。一般文字 escaping 與富文字 sanitizer 不能取代這層驗證。
 
+`SigilDoc.stylesheets` 會成為生效的 CSS。宿主載入外部文件前需驗證可接受的選擇器、宣告與資源網址。Laravel 範例在載入與保存時檢查其允許的 CSS 子集。複製到其他網站的 HTML 片段沿用該網站的 CSP 與選擇器作用範圍。
+
 ## HTML 寫入路徑
 
 - 一般文字內容使用 DOM text node，HTML 匯出時使用 `escapeHtml`。

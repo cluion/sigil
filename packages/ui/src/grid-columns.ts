@@ -11,8 +11,42 @@ import {
 import { subscribeLocale, uiText } from './i18n.js'
 import { deviceLabel, getDeviceStyleValue } from './style-device.js'
 
-const property = 'grid-template-columns'
-const track = 'minmax(0, 1fr)'
+export const gridColumnsProperty = 'grid-template-columns'
+const property = gridColumnsProperty
+
+export function equalGridTracks(count: number): string {
+  return `repeat(${count}, minmax(0, 1fr))`
+}
+
+export const automaticGridUnits = ['px', 'rem', 'em'] as const
+type AutomaticGridUnit = (typeof automaticGridUnits)[number]
+
+export function automaticGridMinimum(
+  value: string,
+): { amount: number; unit: AutomaticGridUnit } | undefined {
+  const normalized = value.toLowerCase().replace(/\s+/g, '')
+  const minimum = /^repeat\(auto-fit,minmax\((.+),1fr\)\)$/.exec(normalized)?.[1]
+  if (!minimum) return
+  const capped = /^min\(100%,([^,]+)\)$/.exec(minimum) ?? /^min\(([^,]+),100%\)$/.exec(minimum)
+  const length = /^(\+?\d*\.?\d+(?:e[+-]?\d+)?)(px|rem|em)$/.exec(capped?.[1] ?? minimum)
+  const amount = Number(length?.[1])
+  if (length && Number.isFinite(amount) && amount > 0)
+    return { amount, unit: length[2] as AutomaticGridUnit }
+}
+
+export function renderedGridColumnWidths(value: string): { index: number; width: number }[] {
+  const tracks = value.replace(/\[(?:\\.|[^\]\\])*\]/g, ' ').trim()
+  if (!tracks) return []
+  const widths: { index: number; width: number }[] = []
+  for (const [index, track] of tracks.split(/\s+/).entries()) {
+    if (!/^\d*\.?\d+(?:e[+-]?\d+)?px$/i.test(track)) return []
+    const width = Number.parseFloat(track)
+    if (!Number.isFinite(width)) return []
+    if (width > 0) widths.push({ index: index + 1, width })
+  }
+  return widths
+}
+
 const containerTags = new Set([
   'div',
   'section',
@@ -39,7 +73,7 @@ export function supportsGridColumns(node: ComponentNode): boolean {
     : node.type === 'section' || node.type === 'column' || node.type === 'root'
 }
 
-function equalColumns(value = ''): number | undefined {
+export function equalColumns(value = ''): number | undefined {
   const normalized = value
     .trim()
     .toLowerCase()
@@ -56,7 +90,7 @@ export function isGrid(display = ''): boolean {
   return /^(?:(?:inline|block)\s+grid|inline-grid|grid)$/i.test(display.trim())
 }
 
-function validTracks(value: string): boolean {
+export function validTracks(value: string): boolean {
   if (/[;<>{}\\]/.test(value)) return false
   // CSS.supports 會自動補部分結尾括號；輸入框只接受已完成的欄軌定義。
   const expected: string[] = []
@@ -104,7 +138,7 @@ export function createGridColumns(
       'click',
       () => {
         draft = false
-        apply('repeat(' + count + ', ' + track + ')', count)
+        apply(equalGridTracks(count), count)
       },
       { signal },
     )

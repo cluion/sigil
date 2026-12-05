@@ -22,7 +22,12 @@ const feedbackLabels: Record<Feedback, string> = {
   'locked-reference': '請先解鎖包含此錨點參照的元件。',
 }
 
-export function createAnchorField(engine: Engine, node: ComponentNode, i18n?: I18n) {
+export function createAnchorField(
+  engine: Engine,
+  node: ComponentNode,
+  i18n?: I18n,
+  onInspect?: (nodeId: string, trigger: HTMLButtonElement) => void,
+) {
   const events = new AbortController()
   const { signal } = events
   const t = (key: string, fallback: string) => uiText(i18n, 'anchor.' + key, fallback)
@@ -58,6 +63,12 @@ export function createAnchorField(engine: Engine, node: ComponentNode, i18n?: I1
   apply.className = 'sigil-btn'
   copy.className = 'sigil-btn sigil-btn--ghost'
   actions.append(apply, copy)
+  const inspect = document.createElement('button')
+  inspect.type = 'button'
+  inspect.className = 'sigil-btn sigil-btn--ghost'
+  inspect.dataset.anchorReferences = ''
+  inspect.setAttribute('aria-haspopup', 'dialog')
+  if (onInspect) actions.append(inspect)
 
   const feedback = document.createElement('p')
   feedback.id = id + '-feedback'
@@ -85,6 +96,7 @@ export function createAnchorField(engine: Engine, node: ComponentNode, i18n?: I1
     name.disabled = !info || info.locked
     apply.disabled = name.disabled || !dirty
     copy.disabled = !info?.fragment || dirty
+    inspect.hidden = !info?.name
     manual.hidden = message !== 'manual'
     fragment.value = info?.fragment ?? ''
     feedback.textContent = message ? t(message, feedbackLabels[message]) : ''
@@ -185,6 +197,22 @@ export function createAnchorField(engine: Engine, node: ComponentNode, i18n?: I1
     { signal },
   )
   apply.addEventListener('click', save, { signal })
+  inspect.addEventListener(
+    'click',
+    () => {
+      if (
+        !onInspect ||
+        !info?.name ||
+        engine.getSelection() !== node.id ||
+        !inspect.isConnected ||
+        inspect.closest('[inert],[hidden]')
+      )
+        return
+      inspect.focus({ preventScroll: true })
+      onInspect(node.id, inspect)
+    },
+    { signal },
+  )
   copy.addEventListener('click', () => void copyFragment(), { signal })
   const unsubscribe = engine.subscribe((event) => {
     if (signal.aborted || applying || pending || event.type === 'history') return
@@ -208,6 +236,7 @@ export function createAnchorField(engine: Engine, node: ComponentNode, i18n?: I1
     title.textContent = t('title', '頁內錨點')
     nameLabel.textContent = t('name', '錨點名稱')
     apply.textContent = t('apply', '套用錨點')
+    inspect.textContent = t('inspect_references', '查看錨點參照')
     copy.textContent = t('copy', '複製頁內連結')
     fragmentLabel.textContent = t('fragment', '頁內連結')
     render()

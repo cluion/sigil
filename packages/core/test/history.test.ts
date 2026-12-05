@@ -26,6 +26,146 @@ function setup(): HistoryEngine {
 }
 
 describe('可跳轉的編輯歷程', () => {
+  it('整批改變原生標題層級，拒絕過期或鎖定範圍並一次復原', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          type: 'section',
+          id: 'page',
+          children: [
+            { type: 'text', id: 'title', tagName: 'h2', attributes: { id: 'schedule' } },
+            {
+              type: 'text',
+              id: 'child',
+              tagName: 'h3',
+              children: [{ type: 'text', id: 'em', tagName: 'em' }],
+            },
+            {
+              type: 'section',
+              id: 'staff',
+              locked: true,
+              children: [{ type: 'text', id: 'locked', tagName: 'h3' }],
+            },
+          ],
+        },
+      },
+    })
+    const before = engine.getTree()
+    engine.select('em')
+    const events: EngineEvent[] = []
+    const stop = engine.subscribe((event) => events.push(event))
+    expect(
+      engine.updateHeadingLevels!(
+        before,
+        new Map([
+          ['title', 3],
+          ['locked', 4],
+        ]),
+      ),
+    ).toBe(false)
+    expect(engine.getTree()).toBe(before)
+    const levels = new Map([
+      ['title', 3],
+      ['child', 4],
+    ])
+    expect(engine.updateHeadingLevels!(before, levels)).toBe(true)
+    const after = engine.getTree()
+    expect(events.filter((event) => event.type === 'tree')).toEqual([{ type: 'tree', tree: after }])
+    expect(after.children?.map((node) => node.tagName)).toEqual(['h3', 'h4', undefined])
+    expect(after.children?.[0]?.attributes?.id).toBe('schedule')
+    expect(after.children?.[1]?.children).toBe(before.children?.[1]?.children)
+    expect(engine.updateHeadingLevels!(before, levels)).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    expect(engine.getSelection()).toBe('em')
+    expect(engine.canUndo()).toBe(false)
+    engine.redo()
+    expect(engine.getTree()).toBe(after)
+    stop()
+    engine.destroy()
+  })
+
+  it('原子化更名所選同層，驗證名稱、鎖定與來源，增量復原及重做', () => {
+    const engine = setup()
+    engine.insert('root', {
+      id: 'locked',
+      type: 'section',
+      locked: true,
+      children: [{ id: 'nested', type: 'text', name: '內層' }],
+    })
+    const expected = engine.getTree()
+    const names = new Map([
+      ['cta', '場次 8'],
+      ['head', '場次 7'],
+    ])
+    const rename = engine.renameChildren!
+    for (const edits of [
+      new Map([
+        ['head', '合法'],
+        ['cta', '中'.repeat(167)],
+      ]),
+      new Map([
+        ['head', '合法'],
+        ['cta', '錯誤\u007f'],
+      ]),
+      new Map([
+        ['head', '合法'],
+        ['locked', '鎖住'],
+      ]),
+      new Map([
+        ['head', '合法'],
+        ['nested', '非直接子元件'],
+      ]),
+    ]) {
+      expect(rename(expected, 'root', edits)).toBe(0)
+      expect(engine.getTree()).toBe(expected)
+    }
+    expect(rename(expected, 'locked', new Map([['nested', '不可修改']]))).toBe(0)
+    engine.select('cta')
+    const events: EngineEvent[] = []
+    engine.subscribe((event) => events.push(event))
+    const previous = engine.getHistory().entries.length
+    expect(rename(expected, 'root', names)).toBe(2)
+    const updated = engine.getTree()
+    expect(updated.children?.map((node) => node.name)).toEqual(['場次 7', '場次 8', undefined])
+    expect(updated.children?.[2]).toBe(expected.children?.[2])
+    expect(rename(expected, 'root', names)).toBe(0)
+    expect(rename(updated, 'root', names)).toBe(0)
+    expect(engine.getHistory().entries).toHaveLength(previous + 1)
+    expect(engine.getHistory().entries.at(-1)?.kind).toBe('rename')
+    engine.undo()
+    expect(engine.getTree()).toBe(expected)
+    expect(engine.getSelection()).toBe('cta')
+    engine.redo()
+    expect(engine.getTree()).toBe(updated)
+    expect(
+      events.flatMap((event) => (event.type === 'tree' ? [event.layerNameChanges] : [])),
+    ).toEqual([
+      {
+        from: expected,
+        patches: [
+          { type: 'update', id: 'head', name: '場次 7' },
+          { type: 'update', id: 'cta', name: '場次 8' },
+        ],
+      },
+      {
+        from: updated,
+        patches: [
+          { type: 'update', id: 'head', name: '主標題' },
+          { type: 'update', id: 'cta', name: '' },
+        ],
+      },
+      {
+        from: expected,
+        patches: [
+          { type: 'update', id: 'head', name: '場次 7' },
+          { type: 'update', id: 'cta', name: '場次 8' },
+        ],
+      },
+    ])
+  })
+
   it('整頁文字一次更新，保留鎖定子樹、選取與前後歷程', () => {
     const engine = setup()
     engine.insert('root', {
@@ -62,14 +202,54 @@ describe('可跳轉的編輯歷程', () => {
     expect(next.children?.[2]).toBe(previous.children?.[2])
     expect(next.children?.[1]?.attributes).toBe(previous.children?.[1]?.attributes)
     expect(engine.getHistory().entries.at(-1)?.kind).toBe('replace-text')
+    events.length = 0
     engine.undo()
     expect(engine.getTree()).toBe(previous)
+    expect(events[0]).toEqual({
+      type: 'tree',
+      tree: previous,
+      textChanges: {
+        from: next,
+        patches: [
+          { type: 'update', id: 'head', content: '春季' },
+          { type: 'update', id: 'cta', content: '報名' },
+        ],
+      },
+    })
     events.length = 0
     engine.updateTextContents(new Map([['head', '春季']]))
     expect(events).toHaveLength(0)
     engine.redo()
     expect(engine.getTree()).toBe(next)
+    expect(events[0]).toMatchObject({
+      type: 'tree',
+      textChanges: {
+        from: previous,
+        patches: [
+          { type: 'update', id: 'head', content: '冬季' },
+          { type: 'update', id: 'cta', content: '立刻報名' },
+        ],
+      },
+    })
     expect(engine.getSelection()).toBe('cta')
+  })
+
+  it('混合結構批次與跨步跳轉仍發布完整的樹', () => {
+    const engine = setup()
+    const events: Extract<EngineEvent, { type: 'tree' }>[] = []
+    engine.subscribe((event) => {
+      if (event.type === 'tree') events.push(event)
+    })
+    engine.batch(() => {
+      engine.updateTextContents(new Map([['head', '新標題']]))
+      engine.remove('cta')
+    })
+    engine.undo()
+    expect(events.at(-1)).toEqual({ type: 'tree', tree: engine.getTree() })
+    engine.redo()
+    engine.updateTextContents(new Map([['head', '下一版']]))
+    engine.goToHistory(0)
+    expect(events.at(-1)).toEqual({ type: 'tree', tree: engine.getTree() })
   })
 
   it('批次文字通知期間同步 Undo 時，只送出最後有效的樹', () => {

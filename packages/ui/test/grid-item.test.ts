@@ -1,3 +1,4 @@
+import { readMobileImageSource, setMobileImageSource } from '../src/mobile-image-source.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createEngine,
@@ -71,6 +72,19 @@ function setup(
 }
 
 describe('格線項目配置', () => {
+  it('手機圖沿用原圖或連結所佔的格線欄位', () => {
+    const h = setup({ id: 'poster', type: 'image', content: undefined }, 'mobile')
+    expect(setMobileImageSource(h.engine, 'poster', '/mobile.webp')).toBe(true)
+    expect(h.panel.el.hidden).toBe(false)
+    h.full.click()
+    expect(h.read().responsiveStyles?.mobile?.['grid-column']).toBe('1 / -1')
+    expect(setImageLink(h.engine, 'poster', '/tickets')).toBe(true)
+    h.auto.click()
+    const link = readImageLink(h.engine.getTree(), 'poster')!.link!
+    expect(link.responsiveStyles?.mobile?.['grid-column']).toBeUndefined()
+    expect(readMobileImageSource(h.engine.getTree(), 'poster')?.url).toBe('/mobile.webp')
+  })
+
   it('從原圖設定連結在頁面格線的欄位，解除連結後帶回圖片', () => {
     const h = setup({ id: 'poster', type: 'image', content: undefined }, 'mobile')
     setImageLink(h.engine, 'poster', '/tickets')

@@ -4,6 +4,8 @@ import {
   createRenderer,
   findNode,
   getHtmlAnchorInfo,
+  listHtmlAnchorReferences,
+  listHtmlReferencesAffectedByRemoval,
   renameHtmlAnchor,
   toHTML,
   type ComponentNode,
@@ -27,6 +29,37 @@ function setup(...children: ComponentNode[]) {
 }
 
 describe('authored HTML anchors', () => {
+  it('reports surviving links and IDREF attributes only when their original target is removed', () => {
+    const { root } = setup(
+      node(
+        'removed',
+        {},
+        {
+          children: [
+            node('heading', { id: '展間' }),
+            node('first-duplicate', { id: 'desk' }),
+            node('id', { id: 'legacy' }),
+            node('removed-link', { href: '#展間' }),
+          ],
+        },
+      ),
+      node('other-duplicate', { id: 'desk' }),
+      node('legacy-anchor', { name: 'legacy' }, { tagName: 'a' }),
+      node('visitor', {
+        href: '#%E5%B1%95%E9%96%93',
+        'aria-describedby': 'missing legacy',
+        'aria-controls': 'desk 展間 展間',
+      }),
+      node('kept-link', { href: '#legacy' }),
+      node('unrelated', { href: '#missing', 'aria-labelledby': 'desk' }),
+    )
+    expect(listHtmlReferencesAffectedByRemoval(root, new Set(['removed']))).toEqual([
+      { nodeId: 'visitor', attribute: 'href', value: '#%E5%B1%95%E9%96%93' },
+      { nodeId: 'visitor', attribute: 'aria-describedby', value: 'missing legacy' },
+      { nodeId: 'visitor', attribute: 'aria-controls', value: 'desk 展間 展間' },
+    ])
+  })
+
   it('renames local references and ordered IDREF tokens in one undo step', () => {
     const { root, engine, attrs } = setup(
       node('place', { ID: 'venue', role: 'region', 'aria-labelledby': 'venue extra' }),
@@ -72,6 +105,78 @@ describe('authored HTML anchors', () => {
     expect(engine.canUndo()).toBe(false)
     engine.redo()
     expect(attrs('link')?.HREF).toBe('  ' + fragment + ':~:text=tickets')
+  })
+
+  it('reports each matching attribute once, preserving case, whitespace and fragment spelling', () => {
+    const { root, engine } = setup(
+      node('target', { ID: '展間', 'aria-controls': '展間 展間' }),
+      node('cta', {
+        HREF: '  #' + encodeURIComponent('展間') + ':~:text=maps',
+        'ARIA-DESCRIBEDBY': '  展間\tmain  展間 ',
+      }),
+      node('vector', { 'xlink:href': '#展間' }),
+      node('foreign', {
+        href: '/the-page#展間',
+        src: '#展間',
+        'data-id': '展間',
+        'aria-description': '展間',
+      }),
+      node('managed', {}, { type: 'rich-text', content: '<a href="#展間">text inside HTML</a>' }),
+    )
+    const result = listHtmlAnchorReferences(root, 'target')
+    expect(result).toEqual({
+      ...getHtmlAnchorInfo(root, 'target'),
+      references: [
+        { nodeId: 'target', attribute: 'aria-controls', value: '展間 展間' },
+        {
+          nodeId: 'cta',
+          attribute: 'HREF',
+          value: '  #' + encodeURIComponent('展間') + ':~:text=maps',
+        },
+        { nodeId: 'cta', attribute: 'ARIA-DESCRIBEDBY', value: '  展間\tmain  展間 ' },
+        { nodeId: 'vector', attribute: 'xlink:href', value: '#展間' },
+      ],
+    })
+    expect(result!.referenceCount).toBe(result!.references.length)
+    expect(engine.canUndo()).toBe(false)
+    expect(renameHtmlAnchor(engine, 'target', 'studio')).toEqual({ ok: true })
+    expect(
+      listHtmlAnchorReferences(engine.getTree(), 'target')?.references.map((ref) => [
+        ref.nodeId,
+        ref.attribute,
+      ]),
+    ).toEqual(result!.references.map((ref) => [ref.nodeId, ref.attribute]))
+    expect(findNode(engine.getTree(), 'foreign')?.attributes?.href).toBe('/the-page#展間')
+  })
+
+  it('gives serialized IDs precedence over decoded/legacy names and safely reports duplicate and empty targets', () => {
+    const { root } = setup(
+      node('slash', { id: 'a/b' }),
+      node('encoded', { id: 'a%2Fb' }),
+      node('duplicate', { id: 'a%2Fb' }),
+      node('target', { id: '世界' }),
+      node('link', { href: '#a%2Fb' }),
+      node('literal', { href: '#a/b' }),
+      node('raw', { href: '#世界' }),
+      node('old', { name: encodeURIComponent('世界') }, { tagName: 'a' }),
+      node('no-id', {}),
+      node('short', { id: 'host' }, { shortcode: { name: 'cards', props: {} } }),
+    )
+    expect(listHtmlAnchorReferences(root, 'slash')?.references.map((r) => r.nodeId)).toEqual([
+      'literal',
+    ])
+    for (const id of ['encoded', 'duplicate'])
+      expect(listHtmlAnchorReferences(root, id)).toMatchObject({
+        name: 'a%2Fb',
+        duplicate: true,
+        fragment: null,
+        referenceCount: 1,
+        references: [{ nodeId: 'link' }],
+      })
+    expect(listHtmlAnchorReferences(root, 'target')?.references).toEqual([])
+    expect(listHtmlAnchorReferences(root, 'no-id')).toMatchObject({ name: '', references: [] })
+    expect(listHtmlAnchorReferences(root, 'missing')).toBeUndefined()
+    expect(listHtmlAnchorReferences(root, 'short')).toBeUndefined()
   })
 
   it('detects a fragment that the proposed literal percent spelling would steal', () => {

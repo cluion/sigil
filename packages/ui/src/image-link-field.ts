@@ -8,14 +8,27 @@ import {
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { readImageLink, removeImageLink, setImageLink } from './image-link.js'
-import { attribute, destination, pageTargets, sectionHref } from './link-destination.js'
+import { attribute, destination } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
+import { createLinkTargetPicker } from './link-target-picker.js'
+import type { LinkTargetVisit } from './link-target-visit.js'
+import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
+import {
+  collectPageLinkTargets,
+  linkTargetsChanged,
+  resolvePageLinkTarget,
+  type PageLinkTargets,
+} from './page-link-targets.js'
 
 export function createImageLinkField(
   engine: Engine,
   image: ComponentNode,
   i18n?: I18n,
   richText?: Pick<RichTextResolver, 'supports'>,
+  navigation?: {
+    onRevealLinkTarget?: (visit: LinkTargetVisit) => void
+    linkTargetViewport?: LinkTargetViewport
+  },
 ) {
   const options = { richText }
   const events = new AbortController()
@@ -60,6 +73,12 @@ export function createImageLinkField(
   error.setAttribute('role', 'status')
   url.wrap.append(row, shared, error)
   const sections = field(section)
+  const sectionPicker = createLinkTargetPicker(section, {
+    i18n,
+    signal,
+    hideInvalid: true,
+  })
+  sections.wrap.prepend(sectionPicker.el)
   sections.wrap.append(section)
   const tabLabel = document.createElement('label')
   tabLabel.className = 'sigil-link-new-tab'
@@ -76,9 +95,21 @@ export function createImageLinkField(
 
   let href = ''
   let linkId: string | undefined
-  let available: ReturnType<typeof pageTargets> | undefined
+  let available: PageLinkTargets | undefined
   let invalid = false
   const t = (key: string, fallback: string) => uiText(i18n, key, fallback)
+  const reveal = createLinkTargetReveal({
+    engine,
+    mount: sections.wrap,
+    i18n,
+    signal,
+    viewport: navigation?.onRevealLinkTarget ? navigation.linkTargetViewport : undefined,
+    sourceId: image.id,
+    kind: 'image',
+    query: sectionPicker.getQuery,
+    canReveal: () => address.value.trim() === href && !!current()?.canEdit,
+    onReveal: navigation?.onRevealLinkTarget,
+  })
   function current() {
     if (signal.aborted || engine.getSelection() !== image.id) return null
     return readImageLink(engine.getTree(), image.id, options)
@@ -94,30 +125,18 @@ export function createImageLinkField(
     const draft = address.value.trim()
     apply.disabled = address.disabled || !draft || draft === href
     newTab.disabled = tabLabel.hidden || address.disabled || draft !== href
+    reveal.refresh()
   }
   function refreshTargets() {
-    available = pageTargets(engine.getTree(), image.id)
-    const entries = document.createDocumentFragment()
-    const placeholder = document.createElement('option')
-    placeholder.value = ''
-    placeholder.textContent = t('link.choose', '選擇區段…')
-    entries.append(placeholder)
-    for (const target of available.targets) {
-      const anchor = attribute(target, 'id')
-      if (target.id === linkId || (anchor && !sectionHref(anchor, available.hasTarget))) continue
-      const option = document.createElement('option')
-      option.value = target.id
-      option.textContent = target.name?.trim() || target.content?.trim() || anchor || target.id
-      entries.append(option)
-    }
-    section.replaceChildren(entries)
-    sections.wrap.hidden = section.options.length <= 1
+    const root = engine.getTree()
+    available = collectPageLinkTargets(root, image.id, richText)
+    sections.wrap.hidden = !sectionPicker.setTargets(root, available, linkId)
   }
   function sync(targetsChanged = false, discardDraft = false) {
     if (signal.aborted) return
     const state = current()
     el.hidden = !state
-    address.disabled = section.disabled = !state?.canEdit
+    address.disabled = !state?.canEdit
     remove.hidden = remove.disabled = !state?.canRemove
     shared.hidden = !state?.shared
     const link = state?.link ?? undefined
@@ -126,6 +145,7 @@ export function createImageLinkField(
     newTab.checked = attribute(link, 'target')?.toLowerCase() === '_blank'
     address.setAttribute('aria-describedby', shared.hidden ? error.id : shared.id + ' ' + error.id)
     if (!state) {
+      sectionPicker.setSelection('', true)
       refreshApply()
       return
     }
@@ -140,7 +160,10 @@ export function createImageLinkField(
     if (!available || targetsChanged || linkChanged) refreshTargets()
     const anchor = resolveLinkFragment(href, available!.hasTarget)
     const target = anchor && available!.targets.find((node) => attribute(node, 'id') === anchor)
-    section.value = target ? target.id : ''
+    sectionPicker.setSelection(target ? target.id : '', !state.canEdit)
+    reveal.setTarget(
+      navigation?.onRevealLinkTarget && target && target.id !== linkId ? target.id : undefined,
+    )
     refreshApply()
   }
   function refreshLocale() {
@@ -151,7 +174,8 @@ export function createImageLinkField(
     remove.textContent = t('image.remove_link', '移除圖片連結')
     shared.textContent = t('image.shared_link', '變更這個網址也會套用至同一連結內的其他內容。')
     showError(invalid)
-    sync(true)
+    sectionPicker.refreshLocale()
+    sync()
   }
   function submit() {
     if (!current()?.canEdit || !address.value.trim()) return
@@ -210,20 +234,14 @@ export function createImageLinkField(
     'change',
     () => {
       const currentState = current()
-      const target = available?.targets.find((node) => node.id === section.value)
-      if (!currentState?.canEdit || !available || !target || target.id === linkId) return
-      const existing = attribute(target, 'id')
-      let anchor = existing
-      if (!anchor) {
-        do {
-          anchor = 'section-' + createId()
-        } while (available.hasTarget(anchor))
-      }
-      const next = sectionHref(anchor, available.hasTarget)
-      if (next) {
+      if (!currentState?.canEdit || !available) return
+      const targetId = section.value
+      if (available.root !== engine.getTree()) refreshTargets()
+      const target = resolvePageLinkTarget(available, targetId)
+      if (target && target.node.id !== linkId) {
         engine.batch(() => {
-          if (!existing && !renameHtmlAnchor(engine, target.id, anchor).ok) return
-          setImageLink(engine, image.id, next, undefined, options)
+          if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) return
+          setImageLink(engine, image.id, target.href, undefined, options)
         })
       }
       sync(false, true)
@@ -236,18 +254,7 @@ export function createImageLinkField(
       sync(true, event.type === 'tree' || event.type === 'selection')
       return
     }
-    const patch = event.patch
-    const attrs = [...Object.keys(patch.attrs ?? {}), ...(patch.removeAttributes ?? [])]
-    const targetsChanged =
-      attrs.some((key) => ['id', 'name', 'hidden'].includes(key.toLowerCase())) ||
-      patch.name !== undefined ||
-      patch.hidden !== undefined ||
-      patch.locked !== undefined ||
-      patch.tagName !== undefined ||
-      patch.shortcode !== undefined ||
-      (patch.content !== undefined &&
-        !!available?.targets.some((node) => node.id === patch.id && !node.name?.trim()))
-    sync(targetsChanged)
+    sync(linkTargetsChanged(event.patch, image.id))
   })
   refreshLocale()
   return {

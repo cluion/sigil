@@ -1,4 +1,17 @@
-import type { ComponentNode } from '@cluion/sigil-core'
+import { isHiddenOnDevice, type ComponentNode, type ResponsiveDevice } from '@cluion/sigil-core'
+
+export const pageDevices: readonly ResponsiveDevice[] = ['desktop', 'tablet', 'mobile']
+
+/** Devices shared by a component and its enclosing branch. */
+export function visibleOnDevices(
+  node: ComponentNode,
+  inherited = pageDevices,
+): readonly ResponsiveDevice[] {
+  if (node.hidden) return []
+  return node.hiddenOn?.length
+    ? inherited.filter((device) => !isHiddenOnDevice(node, device))
+    : inherited
+}
 
 const nonDocumentBranches = new Set(
   'area base br col embed hr img input link meta param source track wbr template script style textarea title iframe noscript'.split(
@@ -15,17 +28,4 @@ export function hasDocumentChildren(tag: string): boolean {
   return !nonDocumentBranches.has(tag)
 }
 
-export function findComponentPath(root: ComponentNode, id: string): ComponentNode[] {
-  const path: ComponentNode[] = []
-  function visit(node: ComponentNode): boolean {
-    path.push(node)
-    if (node.id === id) return true
-    for (const child of node.children ?? []) {
-      if (visit(child)) return true
-    }
-    path.pop()
-    return false
-  }
-  visit(root)
-  return path
-}
+export { findComponentPath } from '@cluion/sigil-core'

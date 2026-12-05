@@ -1,4 +1,10 @@
-import { findNode, type ComponentNode, type Engine, type I18n } from '@cluion/sigil-core'
+import {
+  findNode,
+  type ComponentNode,
+  type Engine,
+  type I18n,
+  type ReactiveI18n,
+} from '@cluion/sigil-core'
 import { documentTag, hasDocumentChildren } from './component-path.js'
 import { uiText } from './i18n.js'
 
@@ -17,13 +23,19 @@ export function createTextContent(
   node: ComponentNode,
   i18n: I18n | undefined,
   leafLabel: () => string,
+  canWrite?: (value: string) => boolean,
 ) {
   const input = document.createElement('input')
   input.className = 'sigil-text-content'
   const caption = document.createTextNode('')
   let leading = !!node.children?.length
   function refreshLocale() {
-    caption.data = leading ? uiText(i18n, 'props.leading_text', '開頭文字') : leafLabel()
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
+      input.ownerDocument.documentElement.lang
+    caption.data = leading
+      ? uiText(i18n, 'props.leading_text', /^en(?:-|$)/i.test(locale) ? 'Leading text' : '開頭文字')
+      : leafLabel()
     input.toggleAttribute('data-leading-text', leading)
   }
   refreshLocale()
@@ -45,7 +57,12 @@ export function createTextContent(
   }
   function write() {
     if (compositionStart !== null || input.disabled || engine.getSelection() !== node.id) return
-    if (input.value !== content) engine.update(node.id, { content: input.value })
+    if (input.value === content) return
+    if (canWrite && !canWrite(input.value)) {
+      sync()
+      return
+    }
+    engine.update(node.id, { content: input.value })
   }
   const events = new AbortController()
   const { signal } = events

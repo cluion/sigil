@@ -1,10 +1,62 @@
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { SigilDoc } from '@cluion/sigil-core'
-import { createHttpProjectStore, HttpError } from '../resources/js/http-project-store'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import {
+  createHttpProjectStore,
+  ActivityRenameConflict,
+  HttpError,
+  renameActivity,
+  restoreActivityBackup,
+} from '../resources/js/http-project-store'
 import { createHttpAssetStore } from '../resources/js/http-asset-store'
 import { createActivityDownload } from '../resources/js/activity-download'
-import { acceptsImageAttribute, assertDocument } from '../resources/js/document-validation'
+import { createActivityLayerClipboard } from '../resources/js/activity-layer-clipboard'
+import {
+  acceptsImageAttribute,
+  assertDocument,
+  validateGalleryDocument,
+  validateDataTableDocument,
+} from '../resources/js/document-validation'
+
+describe('activity layer clipboard', () => {
+  it('reads a group across mounts within one login and clears it when the login changes', () => {
+    const entries = new Map<string, string>()
+    const storage = {
+      getItem: (key: string) => entries.get(key) ?? null,
+      removeItem: (key: string) => entries.delete(key),
+      setItem: (key: string, value: string) => entries.set(key, value),
+    } as unknown as Storage
+    const clipboard = (scope: string, bytes = 1024) =>
+      createActivityLayerClipboard(
+        () => storage,
+        scope,
+        bytes,
+        () => '工藝節',
+      )
+    const group = {
+      anchorIndex: 1,
+      nodes: [
+        { id: 'title', type: 'text', tagName: 'h2', content: '活動資訊' },
+        { id: 'link', type: 'text', tagName: 'a', attributes: { href: '#schedule' } },
+      ],
+    }
+    clipboard('current').write(group)
+    expect(clipboard('current').read()).toEqual({ ...group, sourceLabel: '工藝節' })
+    const saved = new Map(entries)
+    expect(clipboard('current', 24).read()).toBeNull()
+    expect(entries.size).toBe(0)
+    for (const [key, value] of saved) entries.set(key, value)
+    expect(clipboard('next').read()).toBeNull()
+    expect(clipboard('current').read()).toBeNull()
+    const single = { nodes: [group.nodes[0]!], anchorIndex: 0 }
+    clipboard('current').write(single)
+    expect(clipboard('current').read()).toEqual({ ...single, sourceLabel: '工藝節' })
+    expect(() => clipboard('current').write({ nodes: [], anchorIndex: 0 })).toThrow()
+    expect(() =>
+      clipboard('current').write({ ...group, nodes: [group.nodes[0]!, group.nodes[0]!] }),
+    ).toThrow()
+  })
+})
 
 const doc: SigilDoc = {
   version: 1,
@@ -33,6 +85,64 @@ const asset = {
   name: '圖.png',
   mimeType: 'image/png',
 }
+
+it('validates the table header scope and keyboard scroll wrapper consistently', () => {
+  const candidate = (tagName: string, attributes: Record<string, string>): SigilDoc => ({
+    version: 1,
+    root: {
+      id: 'page',
+      type: 'section',
+      children: [{ id: 'element', type: 'section', tagName, attributes }],
+    },
+  })
+  expect(validateDataTableDocument(candidate('th', { scope: 'col' }), 1048576)).toBeUndefined()
+  expect(
+    validateDataTableDocument(
+      candidate('div', { 'data-table-block': 'v1', tabindex: '0' }),
+      1048576,
+    ),
+  ).toBeUndefined()
+  expect(() => assertDocument(candidate('td', { scope: 'col' }))).toThrow()
+  expect(() => assertDocument(candidate('th', { scope: 'grid' }))).toThrow()
+  expect(() =>
+    assertDocument(candidate('div', { 'data-table-block': 'v1', tabindex: '2' })),
+  ).toThrow()
+  expect(() => assertDocument(candidate('div', { tabindex: '0' }))).toThrow()
+})
+
+it('gives the photo editor a caption-specific correction when the new text exceeds storage', () => {
+  const draft: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'figure',
+      type: 'section',
+      tagName: 'figure',
+      children: [
+        { id: 'photo', type: 'image', attributes: { src: '/proof.jpg', alt: '' } },
+        { id: 'caption', type: 'text', tagName: 'figcaption', content: '套色校樣' },
+      ],
+    },
+  }
+  const limit = new TextEncoder().encode(JSON.stringify(draft)).length
+  expect(validateGalleryDocument(draft, limit, 'edit-caption')).toBeUndefined()
+  draft.root.children![1]!.content += 'A'
+  expect(validateGalleryDocument(draft, limit, 'edit-caption')).toContain('請縮短圖說')
+  expect(validateGalleryDocument(draft, limit, 'insert-album')).toContain('減少照片')
+})
+
+describe('device visibility in activity documents', () => {
+  it('preserves independent device choices and rejects malformed lists', () => {
+    const root = { id: 'card', type: 'section', style: { display: 'flex' } }
+    for (const hiddenOn of [[], ['tablet'], ['mobile', 'desktop', 'tablet']]) {
+      const doc = { version: 1, root: { ...root, hiddenOn } }
+      assertDocument(doc)
+      expect(doc.root).toEqual({ ...root, hiddenOn })
+    }
+    for (const hiddenOn of [null, false, {}, ['tablet', 'tablet'], ['watch'], [1]]) {
+      expect(() => assertDocument({ version: 1, root: { ...root, hiddenOn } })).toThrow()
+    }
+  })
+})
 
 describe('image URL insertion in the activity editor', () => {
   it('matches persisted src and alt limits in UTF-8 bytes', () => {
@@ -69,6 +179,51 @@ describe('image URL insertion in the activity editor', () => {
       'https://a:00000080/x',
     ])
       expect(acceptsImageAttribute('src', src)).toBe(false)
+  })
+})
+
+function mobilePicture(srcset: string, fallback: string): ComponentNode {
+  return {
+    id: 'picture',
+    type: 'section',
+    tagName: 'picture',
+    attributes: { 'data-mobile-picture': 'v1' },
+    style: { display: 'contents' },
+    children: [
+      {
+        id: 'mobile',
+        type: 'section',
+        tagName: 'source',
+        attributes: {
+          'data-mobile-image': 'v1',
+          media: '(max-width: 480px)',
+          srcset,
+        },
+      },
+      { id: 'cover', type: 'image', attributes: { src: fallback, alt: 'Workshop cover' } },
+    ],
+  }
+}
+
+describe('managed mobile pictures in activity documents', () => {
+  it('admits a persistent single mobile URL and requires its picture context', () => {
+    const picture = mobilePicture('/mobile,red.png', '/desktop.webp')
+    expect(() => assertDocument({ version: 1, root: picture })).not.toThrow()
+    const source = picture.children![0]!
+    expect(() => assertDocument({ version: 1, root: source })).toThrow()
+    for (const srcset of [
+      '',
+      '/small.png 400w, /large.png 800w',
+      '/small.png,',
+      'blob:local',
+      'https://user@host.test/image',
+    ]) {
+      source.attributes!.srcset = srcset
+      expect(() => assertDocument({ version: 1, root: picture })).toThrow()
+    }
+    source.attributes!.srcset = '/small.png'
+    source.attributes!.media = '(max-width: 900px)'
+    expect(() => assertDocument({ version: 1, root: picture })).toThrow()
   })
 })
 
@@ -110,6 +265,28 @@ describe('activity HTML download images', () => {
     vi.stubGlobal('createImageBitmap', vi.fn().mockResolvedValue({ close: vi.fn() })),
   )
   afterEach(() => vi.unstubAllGlobals())
+
+  it('embeds the managed mobile source and fallback once per URL without altering the saved picture', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(imageResponse(png, 'image/png'))
+    const picture = mobilePicture(path, origin + path)
+    const input: SigilDoc = { version: 1, root: picture }
+    const result = await prepare(request)(input, signal())
+    expect(request.mock.calls.map(([url]) => url)).toEqual([origin + path])
+    expect(result.root).toEqual(mobilePicture(pngData, pngData))
+    expect(input.root).toEqual(mobilePicture(path, origin + path))
+  })
+
+  it('leaves other mobile URLs untouched and never fetches unrelated picture candidates', async () => {
+    const request = vi.fn<typeof fetch>()
+    const custom = mobilePicture('https://images.example.org/mobile.webp', '/event-cover.webp')
+    const unmanaged = mobilePicture(path, '/event-cover.webp')
+    delete unmanaged.attributes!['data-mobile-picture']
+    for (const root of [custom, unmanaged]) {
+      const input: SigilDoc = { version: 1, root }
+      expect(await prepare(request)(input, signal())).toEqual(input)
+    }
+    expect(request).not.toHaveBeenCalled()
+  })
 
   it('embeds managed photos once per URL, preserves order, responsive styles and the original document', async () => {
     const request = vi
@@ -267,6 +444,22 @@ describe('activity HTML download images', () => {
     expect(canceled).toHaveBeenCalledOnce()
   })
 
+  it('counts both placeholder copies when duplicated pictures share immutable attributes', async () => {
+    const input = page(['/placeholder.svg', '/placeholder.svg', path, path, path, path])
+    const [first, second] = input.root.children!
+    second!.attributes = first!.attributes
+    const placeholderSize = readFileSync(
+      new URL('../public/placeholder.svg', import.meta.url),
+    ).byteLength
+    const repeatedPhotoSize = 4 * 1024 * 1024 - Math.ceil(placeholderSize / 4)
+    const response = imageResponse(png, 'image/png')
+    response.headers.set('Content-Length', String(repeatedPhotoSize))
+    const request = vi.fn<typeof fetch>().mockResolvedValue(response)
+    await expect(prepare(request)(input, signal())).rejects.toThrow('Invalid image response')
+    expect(first!.attributes!.src).toBe('/placeholder.svg')
+    expect(second!.attributes).toBe(first!.attributes)
+  })
+
   it('cancellation skips future requests and releases a pending response stream', async () => {
     const abort = new AbortController()
     let reading!: () => void
@@ -317,7 +510,159 @@ function setupProject() {
 }
 
 describe('Laravel HTTP ProjectStore', () => {
-  it.each(['activity', 'basic', 'official-marketing', 'edited-metadata'])(
+  it('loads a restored document according to the configured byte limit', async () => {
+    const large: SigilDoc = {
+      version: 1,
+      root: {
+        id: 'root',
+        type: 'section',
+        children: Array.from({ length: 11 }, (_, index) => ({
+          id: 'text-' + index,
+          type: 'text',
+          content: 'x'.repeat(100000),
+        })),
+      },
+    }
+    const load = (maxDocumentBytes?: number) =>
+      createHttpProjectStore({
+        pageKey: 'restore-test',
+        csrfToken: 'csrf',
+        maxDocumentBytes,
+        fetch: async () => json({ revision: 1, workspaceName: '大型活動', doc: large }),
+      }).load()
+    await expect(load(2 * 1024 * 1024)).resolves.toEqual(large)
+    await expect(load()).rejects.toThrow('document exceeds the byte limit')
+    await expect(load(Number.NaN)).rejects.toThrow()
+  })
+
+  it('restores a backup without a source page and accepts a receipt for the same request', async () => {
+    const id = '84F61968-df76-41c0-8003-db22de442671'
+    const key = 'restore-' + id.toLowerCase()
+    const request = vi.fn<typeof fetch>()
+    for (const status of [201, 200]) {
+      request.mockResolvedValueOnce(json({ key }, status))
+      await expect(
+        restoreActivityBackup({ csrfToken: 'csrf', fetch: request }, '還原', doc, id),
+      ).resolves.toBe('/editor/' + key)
+    }
+    expect(request.mock.calls[0]).toEqual([
+      '/sigil/restores/' + id,
+      {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': 'csrf',
+        },
+        body: JSON.stringify({ name: '還原', doc }),
+      },
+    ])
+    expect(request.mock.calls[1]).toEqual(request.mock.calls[0])
+  })
+
+  it('rejects a mismatched restore acknowledgement and exposes restore conflicts', async () => {
+    const id = '84f61968-df76-41c0-8003-db22de442671'
+    const request = vi.fn<typeof fetch>()
+    const restore = () =>
+      restoreActivityBackup({ csrfToken: 'csrf', fetch: request }, '還原', doc, id)
+    request.mockResolvedValueOnce(json({ key: 'copy-' + id }, 201))
+    await expect(restore()).rejects.toThrow('Invalid restore response')
+    for (const code of ['restore_name_taken', 'restore_request_conflict']) {
+      request.mockResolvedValueOnce(json({ code }, 409))
+      await expect(restore()).rejects.toMatchObject({ code, status: 409 })
+    }
+    request.mockResolvedValueOnce(json({}, 419))
+    await expect(restore()).rejects.toMatchObject({ status: 419 })
+  })
+
+  it('keeps a copy name separate from its content and preserves the source revision when copying', async () => {
+    const { request, store } = setupProject()
+    const requestId = '84f61968-df76-41c0-8003-db22de442671'
+    request.mockResolvedValueOnce(json({ revision: 4, workspaceName: '夏季工作稿', doc }))
+    await expect(store.load()).resolves.toEqual(doc)
+    expect(store.workspaceName).toBe('夏季工作稿')
+    request.mockResolvedValueOnce(json({ key: 'copy-' + requestId }, 201))
+    await expect(store.saveCopy('冬季工作稿', doc, requestId)).resolves.toBe(
+      '/editor/copy-' + requestId,
+    )
+    expect(request.mock.calls[1]).toEqual([
+      '/sigil/pages/campaign%20%2F%202026/copies/' + requestId,
+      {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'X-CSRF-TOKEN': 'csrf',
+        },
+        body: JSON.stringify({ name: '冬季工作稿', doc }),
+      },
+    ])
+    expect(store.workspaceName).toBe('夏季工作稿')
+    request.mockResolvedValueOnce(json({ revision: 5 }))
+    await store.save(doc)
+    expect(JSON.parse(request.mock.calls[2]![1]!.body as string).baseRevision).toBe(4)
+    request.mockResolvedValueOnce(json({ revision: 7, doc }))
+    await store.load()
+    expect(store.workspaceName).toBeUndefined()
+  })
+
+  it('sends only the expected names and accepts explicit or inherited activity names', async () => {
+    const request = vi.fn<typeof fetch>()
+    const rename = (base: string | null, name: string | null) =>
+      renameActivity({ csrfToken: 'csrf', fetch: request }, 'spring-2027', base, name)
+    const current = { workspaceName: '初稿', documentTitle: '春季展覽' }
+    request.mockResolvedValueOnce(json(current))
+    await expect(rename(null, '初稿')).resolves.toEqual(current)
+    const [url, init] = request.mock.calls[0]!
+    expect(url).toBe('/sigil/pages/spring-2027/name')
+    expect(init).toMatchObject({
+      method: 'PUT',
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-TOKEN': 'csrf' },
+    })
+    expect(JSON.parse(init!.body as string)).toEqual({ baseName: null, name: '初稿' })
+    request.mockResolvedValueOnce(json({ ...current, workspaceName: null }))
+    await expect(rename('初稿', null)).resolves.toMatchObject({ workspaceName: null })
+  })
+
+  it('distinguishes rename conflicts from a taken name and rejects unverifiable acknowledgements', async () => {
+    const request = vi.fn<typeof fetch>()
+    const rename = () =>
+      renameActivity({ csrfToken: 'csrf', fetch: request }, 'spring', null, '初稿')
+    const current = { workspaceName: '審稿', documentTitle: '春季展覽' }
+    request.mockResolvedValueOnce(json({ ...current, code: 'rename_conflict' }, 409))
+    const conflict = await rename().catch((error: unknown) => error)
+    expect(conflict).toBeInstanceOf(ActivityRenameConflict)
+    expect(conflict).toMatchObject({ current, code: 'rename_conflict', status: 409 })
+    request.mockResolvedValueOnce(json({ code: 'rename_name_taken' }, 409))
+    await expect(rename()).rejects.toMatchObject({ code: 'rename_name_taken', status: 409 })
+    for (const result of [
+      current,
+      { workspaceName: [], documentTitle: '活動' },
+      { workspaceName: '初稿' },
+    ]) {
+      request.mockResolvedValueOnce(json(result))
+      await expect(rename()).rejects.toThrow()
+    }
+  })
+
+  it('checks copy acknowledgements and preserves the verified server conflict code for the form', async () => {
+    const { request, store } = setupProject()
+    const requestId = '84f61968-df76-41c0-8003-db22de442671'
+    request.mockResolvedValueOnce(json({ key: 'another-page' }, 201))
+    await expect(store.saveCopy('Copy', doc, requestId)).rejects.toThrow('Invalid copy response')
+    request.mockResolvedValueOnce(json({ code: 'copy_name_taken' }, 409))
+    await expect(store.saveCopy('Copy', doc, requestId)).rejects.toMatchObject({
+      status: 409,
+      code: 'copy_name_taken',
+    })
+    request.mockResolvedValueOnce(json({ key: 'copy-' + requestId }))
+    await expect(store.saveCopy('Copy', doc, requestId)).resolves.toBe('/editor/copy-' + requestId)
+  })
+
+  it.each(['activity', 'basic', 'official-marketing', 'edited-metadata', 'contents-link'])(
     'loads the shared %s document fixture without changing any fields',
     async (name) => {
       const fixture: unknown = JSON.parse(

@@ -178,7 +178,7 @@ describe('createPropsPanel — shortcode props', () => {
 
     i18n.setLocale('en')
 
-    expect(box.querySelector('h3')?.textContent).toBe('text (n)')
+    expect(box.querySelector('h3')?.textContent).toBe('Hello (n)')
     expect(box.textContent).toContain('Content:')
     expect(box.textContent).toContain('Styles · Tablet')
     expect(engine.getTree()).toBe(tree)

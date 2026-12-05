@@ -55,6 +55,12 @@ export interface TemplateDef {
 export interface TemplateStore {
   list(): TemplateDef[] | Promise<TemplateDef[]>
   save(template: TemplateDef): void | Promise<void>
+  /** Replace an existing snapshot. Return false if the target changed or the source is no longer current. */
+  updateIfCurrent?(
+    expected: TemplateDef,
+    next: TemplateDef,
+    canWrite?: () => boolean,
+  ): boolean | Promise<boolean>
   /** 刪除範本；若宿主不支援可不實作 */
   remove?(id: string): void | Promise<void>
 }

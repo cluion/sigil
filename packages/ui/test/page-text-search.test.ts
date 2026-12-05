@@ -3,10 +3,11 @@ import {
   createTypeRegistry,
   findNode,
   type ComponentNode,
+  type ComponentUpdate,
   type EngineEvent,
 } from '@cluion/sigil-core'
 import { describe, expect, it, vi } from 'vitest'
-import { replaceAll, replaceOne, searchPageText } from '../src/page-text-search.js'
+import { replaceAll, replaceOne, replaceSelected, searchPageText } from '../src/page-text-search.js'
 
 function text(id: string, content = '文字', extra: Partial<ComponentNode> = {}): ComponentNode {
   return { id, type: 'text', content, ...extra }
@@ -21,6 +22,93 @@ function mount(root: ComponentNode) {
 }
 
 describe('頁面文字尋找與取代', () => {
+  it('只掃描指定容器，沿用祖先鎖定和裝置顯示，範圍失效時不改其他區段', () => {
+    const root = page(
+      { id: 'outside', type: 'section', children: [text('other')] },
+      {
+        id: 'wrapper',
+        type: 'section',
+        hiddenOn: ['mobile'],
+        content: '文字',
+        children: [{ id: 'scope', type: 'section', children: [text('one'), text('two')] }],
+      },
+    )
+    const engine = mount(root)
+    const scope = { scopeId: 'scope' }
+    const matches = searchPageText(root, '文字', scope)
+    expect(matches.map(({ nodeId }) => nodeId)).toEqual(['one', 'two'])
+    expect(replaceOne(engine, '文字', '新版', matches[0]!, { ...scope, device: 'mobile' })).toBe(0)
+    engine.update('wrapper', { locked: true })
+    expect(searchPageText(engine.getTree(), '文字', scope).every((m) => m.locked)).toBe(true)
+    expect(replaceAll(engine, '文字', '新版', scope)).toBe(0)
+    engine.undo()
+    engine.move('two', 'outside')
+    expect(replaceSelected(engine, '文字', '新版', new Set(matches), scope)).toBe(0)
+    expect(replaceAll(engine, '文字', '新版', scope)).toBe(1)
+    expect(findNode(engine.getTree(), 'one')?.content).toBe('新版')
+    expect(findNode(engine.getTree(), 'two')?.content).toBe('文字')
+    expect(findNode(engine.getTree(), 'wrapper')?.content).toBe('文字')
+    engine.remove('scope')
+    const current = engine.getTree()
+    expect(replaceAll(engine, '文字', '新版', scope)).toBe(0)
+    expect(engine.getTree()).toBe(current)
+  })
+
+  it('只取代勾選的位移，同一段跳過未勾選字詞並和其他元件一次復原', () => {
+    const root = page(
+      text('copy', '場次、場次、場次'),
+      text('link', '場次', { tagName: 'a', attributes: { href: '#registration' } }),
+    )
+    const engine = mount(root)
+    const matches = searchPageText(root, '場次')
+    const selected = new Set([matches[3]!, matches[2]!, matches[0]!])
+    expect(replaceSelected(engine, '場次', '週末工作坊', selected)).toBe(3)
+    const applied = engine.getTree()
+    expect(findNode(applied, 'copy')?.content).toBe('週末工作坊、場次、週末工作坊')
+    expect(findNode(applied, 'link')).toMatchObject({
+      content: '週末工作坊',
+      attributes: { href: '#registration' },
+    })
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+    expect(engine.canUndo()).toBe(false)
+    engine.redo()
+    expect(engine.getTree()).toBe(applied)
+  })
+
+  it('內容或鎖定狀態在確認前改變時，拒絕套用整批', () => {
+    const root = page(text('one'), text('two'))
+    const changes: ComponentUpdate[] = [
+      { content: '文字更新' },
+      { locked: true },
+      { hiddenOn: ['desktop'] },
+    ]
+    for (const patch of changes) {
+      const engine = mount(root)
+      const selected = new Set(searchPageText(engine.getTree(), '文字'))
+      engine.update('two', patch)
+      const current = engine.getTree()
+      expect(replaceSelected(engine, '文字', '修訂', selected)).toBe(0)
+      expect(engine.getTree()).toBe(current)
+      expect(findNode(current, 'one')?.content).toBe('文字')
+    }
+  })
+  it('依裝置篩選隱藏元件與其子層，單筆及全部取代會重驗目前可見性', () => {
+    const root = page(
+      { ...page(text('nested')), id: 'group', hiddenOn: ['tablet'] },
+      text('own', '文字', { hiddenOn: ['mobile'] }),
+    )
+    const engine = mount(root)
+    const matches = searchPageText(root, '文字')
+    expect(matches.map((match) => match.nodeId)).toEqual(['nested', 'own'])
+    expect(searchPageText(root, '文字', { device: 'mobile' }).map((match) => match.nodeId)).toEqual(
+      ['nested'],
+    )
+    expect(replaceOne(engine, '文字', '新版', matches[0]!, { device: 'tablet' })).toBe(0)
+    expect(replaceAll(engine, '文字', '新版', { device: 'tablet' })).toBe(1)
+    expect(findNode(engine.getTree(), 'nested')?.content).toBe('文字')
+    expect(findNode(engine.getTree(), 'own')?.content).toBe('新版')
+  })
   it('依頁面順序列出每一處原生文字與混合段落開頭，標籤和屬性不參與比對', () => {
     const root = page(
       text('heading', '在台北・台北', { tagName: 'H1', name: '  主標  ' }),

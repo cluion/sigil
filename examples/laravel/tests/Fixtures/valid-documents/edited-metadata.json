@@ -22,6 +22,7 @@
     "name": "活動頁",
     "locked": false,
     "hidden": false,
+    "hiddenOn": ["tablet", "desktop"],
     "children": [
       {
         "id": "edited-title",

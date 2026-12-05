@@ -17,8 +17,13 @@ function mount(children: ComponentNode[]) {
     zh: {},
     en: {
       'layers.search': 'Search layers',
+      'layers.search_section': 'Section',
       'layers.search_count': 'Matches: {count}',
       'layers.search_none': 'No layers',
+      'layers.kind_all': 'All types',
+      'layers.kind_link': 'Link',
+      'layers.kind_heading_level': 'Heading H{level}',
+      'layers.preview_unavailable': 'Currently hidden. Press Enter to select this layer.',
     },
   })
   const tree = document.createElement('div')
@@ -29,11 +34,13 @@ function mount(children: ComponentNode[]) {
     engine.select(id)
     row.focus()
   })
+  const onPreviewLayer = vi.fn()
   const handle = createLayerSearch(engine, {
     tree,
     i18n,
     labelForNode: (node) => node.name ?? node.type,
     onActivate,
+    onPreviewLayer,
   })
   document.body.append(handle.el, tree)
   cleanups.push(() => {
@@ -42,6 +49,11 @@ function mount(children: ComponentNode[]) {
     engine.destroy()
   })
   const input = handle.el.querySelector('input')!
+  const filter = handle.el.querySelector('select')!
+  function choose(kind: string) {
+    filter.value = kind
+    filter.dispatchEvent(new Event('change', { bubbles: true }))
+  }
   const status = handle.el.querySelector('[role="status"]')!
   const clear = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-clear')!
   const more = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-more')!
@@ -63,7 +75,10 @@ function mount(children: ComponentNode[]) {
     row,
     handle,
     onActivate,
+    onPreviewLayer,
     input,
+    filter,
+    choose,
     results,
     query,
     key,
@@ -74,6 +89,343 @@ function mount(children: ComponentNode[]) {
 }
 
 describe('圖層搜尋', () => {
+  it('可選取尚未展開的同層相符結果，並依現在的鎖定界線重新計算', () => {
+    const candidates: ComponentNode[] = Array.from({ length: 35 }, (_, i) => ({
+      id: `match-${i}`,
+      type: 'text',
+      content: `工作坊 ${i + 1}`,
+    }))
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [
+            {
+              id: 'booking',
+              type: 'section',
+              name: '報名資料',
+              children: [
+                { id: 'note', type: 'text', content: '閱讀說明' },
+                ...candidates,
+                { id: 'other', type: 'text', locked: true, content: '工作坊分類' },
+                { id: 'out-of-range', type: 'text', content: '工作坊桌牌' },
+              ],
+            },
+            { id: 'out-of-container', type: 'text', content: '工作坊通知' },
+          ],
+        },
+      },
+    })
+    const box = document.createElement('div')
+    document.body.append(box)
+    const i18n = createI18n({ zh: {}, en: {} }, 'zh')
+    const layers = createLayersPanel(engine, box, { searchable: true, headingOutline: true, i18n })
+    const changed = vi.fn()
+    const unsubscribe = layers.canvasSelection!.subscribe(changed)
+    cleanups.push(() => {
+      unsubscribe()
+      layers.destroy()
+      box.remove()
+      engine.destroy()
+    })
+    engine.select('note')
+    const input = box.querySelector<HTMLInputElement>('.sigil-layer-search-input')!
+    input.value = '工作坊'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const action = box.querySelector<HTMLButtonElement>('.sigil-layer-search-batch button')!
+    expect(box.querySelectorAll('[data-layer-result]')).toHaveLength(30)
+    expect(action.textContent).toBe('選取同層相符（35）')
+    engine.update('match-34', { locked: true })
+    expect(action.textContent).toBe('選取同層相符（34）')
+    engine.select('out-of-container')
+    expect(action.parentElement?.hidden).toBe(true)
+    engine.select('note')
+    expect(action.parentElement?.hidden).toBe(false)
+    i18n.setLocale('en')
+    expect(action.textContent).toBe('Select matching siblings (34)')
+    const before = engine.getTree()
+    input.focus()
+    action.click()
+
+    expect(changed.mock.lastCall![0].ids).toEqual(
+      new Set(candidates.slice(0, 34).map(({ id }) => id)),
+    )
+    expect(engine.getSelection()).toBe('match-0')
+    expect(box.querySelector('[role="tree"]')!.hasAttribute('hidden')).toBe(false)
+    expect(engine.getTree()).toBe(before)
+    box.querySelector<HTMLButtonElement>('.sigil-layer-reveal-back')!.click()
+    expect(input.value).toBe('工作坊')
+    expect(document.activeElement).toBe(action)
+  })
+
+  it('同名小節會顯示上層梯次，可用章節詞縮小範圍，單查章節只命中標題', () => {
+    const sessions = ['上午梯次', '下午梯次'].flatMap((title, i) => [
+      { id: 'session-' + i, type: 'text', tagName: 'h2', content: title },
+      { id: 'detail-' + i, type: 'text', tagName: 'h3', content: '材料領取' },
+      { id: 'cta-' + i, type: 'button', name: '預約名額', content: '預約名額' },
+    ])
+    const { query, results, choose, status, i18n, handle } = mount(sessions)
+    query('預約名額')
+    expect(
+      results().map((row) => row.querySelector('.sigil-layer-search-section')?.textContent),
+    ).toEqual(['章節 上午梯次 › 材料領取', '章節 下午梯次 › 材料領取'])
+    query('下午梯次 預約名額')
+    choose('button')
+    expect(results()).toHaveLength(1)
+    expect(results()[0]?.dataset.layerResult).toBe('cta-1')
+    expect(results()[0]?.querySelector('.sigil-layer-search-section mark')?.textContent).toBe(
+      '下午梯次',
+    )
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    expect(results()[0]?.getAttribute('aria-label')).toContain('Section 下午梯次')
+    query('材料領取')
+    expect(results()).toHaveLength(0)
+    choose('all')
+    expect(status.textContent).toBe('Matches: 2')
+    expect(results().map((row) => row.dataset.layerResult)).toEqual(['detail-0', 'detail-1'])
+  })
+
+  it('有自訂圖層名稱的行內組合標題可用完整章節文字直接找到', () => {
+    const { query, results } = mount([
+      {
+        id: 'h',
+        type: 'text',
+        tagName: 'h2',
+        name: '時段小標',
+        children: [
+          { id: 'a', type: 'text', content: '冬季' },
+          { id: 'b', type: 'text', content: '木刻課' },
+        ],
+      },
+      { id: 'reserve', type: 'button', name: '預約名額' },
+    ])
+    query('冬季木刻課')
+    expect(results().map((row) => row.dataset.layerResult)).toEqual(['h'])
+    expect(results()[0]?.querySelector('.sigil-layer-search-excerpt mark')?.textContent).toBe(
+      '冬季木刻課',
+    )
+    query('冬季木刻課 預約名額')
+    expect(results().map((row) => row.dataset.layerResult)).toEqual(['reserve'])
+    expect(results()[0]?.querySelector('.sigil-layer-search-section')?.textContent).toBe(
+      '章節 冬季木刻課',
+    )
+  })
+
+  it('同名結果跨頁時首筆就有場次，唯一具名結果沿用原本的路徑', () => {
+    const { choose, results, more } = mount([
+      { id: 'start', type: 'text', tagName: 'h2', content: '第一梯次' },
+      { id: 'first', type: 'button', name: '預約' },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        id: 'tool-' + i,
+        type: 'button',
+        name: '工具 ' + i,
+      })),
+      { id: 'end', type: 'text', tagName: 'h2', content: '第二梯次' },
+      { id: 'last', type: 'button', name: '預約' },
+    ])
+    choose('button')
+    expect(results()).toHaveLength(30)
+    expect(results()[0]!.getAttribute('aria-label')).toContain('章節 第一梯次')
+    expect(results()[1]!.querySelector('.sigil-layer-search-section')).toBeNull()
+    more.click()
+    expect(results().at(-1)?.getAttribute('aria-label')).toContain('章節 第二梯次')
+  })
+
+  it('焦點直接切換定位，更新或重譯相同結果保留位置，移除與取消時清除', async () => {
+    const { engine, handle, i18n, input, query, key, results, onPreviewLayer } = mount(
+      ['one', 'two', 'three'].map((id) => ({ id, type: 'text', content: '報名' })),
+    )
+    engine.select('root')
+    input.focus()
+    query('報名')
+    results()[0]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+    expect(onPreviewLayer).not.toHaveBeenCalled()
+    key(input, 'ArrowDown')
+    key(results()[0]!, 'ArrowDown')
+    handle.refresh()
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    await Promise.resolve()
+    expect(onPreviewLayer.mock.calls).toEqual([['one'], ['two']])
+    expect(engine.getSelection()).toBe('root')
+    expect(engine.canUndo()).toBe(false)
+    engine.remove('two')
+    handle.refresh()
+    await Promise.resolve()
+    expect(document.activeElement).toBe(results()[1])
+    expect(onPreviewLayer.mock.calls).toEqual([['one'], ['two'], ['three']])
+    key(results()[1]!, 'Escape')
+    expect(onPreviewLayer.mock.calls.at(-1)).toEqual([null])
+    expect(document.activeElement).toBe(input)
+    expect(engine.getSelection()).toBe('root')
+  })
+
+  it('離開結果或隱藏面板取消定位，確認選取時保留位置，銷毀後不再通知', async () => {
+    const { handle, engine, input, filter, query, key, results, onActivate, onPreviewLayer } =
+      mount([{ id: 'cta', type: 'text', content: '報名' }])
+    query('報名')
+    results()[0]!.focus()
+    filter.focus()
+    expect(onPreviewLayer.mock.calls).toEqual([['cta'], [null]])
+    results()[0]!.focus()
+    handle.setVisible(false)
+    expect(onPreviewLayer.mock.calls.at(-1)).toEqual([null])
+    handle.setVisible(true)
+    expect(onPreviewLayer.mock.calls.at(-1)).toEqual(['cta'])
+    key(results()[0]!, 'Enter')
+    await Promise.resolve()
+    expect(onPreviewLayer.mock.calls.at(-1)).toEqual([null, { keepScroll: true }])
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith('cta')
+    expect(engine.getSelection()).toBe('cta')
+    expect(engine.canUndo()).toBe(false)
+    input.focus()
+    query('報名')
+    results()[0]!.focus()
+    handle.destroy()
+    await Promise.resolve()
+    expect(onPreviewLayer.mock.calls.slice(-2)).toEqual([['cta'], [null]])
+  })
+
+  it('定位不可見時在焦點列顯示說明，更新可見性或換列後清除，仍可按 Enter 選取', () => {
+    const { engine, handle, query, key, input, status, i18n, results, onPreviewLayer } = mount(
+      ['offscreen', 'onscreen'].map((id) => ({ id, type: 'text', content: '入場說明' })),
+    )
+    let hidden = true
+    onPreviewLayer.mockImplementation((id) => id !== 'offscreen' || !hidden)
+    query('入場')
+    key(input, 'ArrowDown')
+    const note = results()[0]!.querySelector('.sigil-layer-location-note')!
+    expect(note.textContent).toBe('此元件目前無法在畫布上顯示。按 Enter 可選取圖層。')
+    expect(results()[0]!.getAttribute('aria-describedby')).toBe(note.id)
+    expect(status.textContent).toBe('找到 2 個圖層')
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    expect(note.textContent).toBe('Currently hidden. Press Enter to select this layer.')
+    expect(note.parentElement).toBe(results()[0])
+    hidden = false
+    handle.refresh(true)
+    expect(results()[0]!.hasAttribute('aria-describedby')).toBe(false)
+    expect(note.isConnected).toBe(false)
+    hidden = true
+    handle.refresh(true)
+    key(results()[0]!, 'ArrowDown')
+    expect(note.isConnected).toBe(false)
+    key(results()[1]!, 'ArrowUp')
+    expect(note.parentElement).toBe(results()[0])
+    key(results()[0]!, 'Enter')
+    expect(engine.getSelection()).toBe('offscreen')
+    expect(note.isConnected).toBe(false)
+  })
+
+  it('同名結果讀出類型和連結目的地，可依網址、標題層級與類型查找', () => {
+    const named = { type: 'text', name: '報名', content: '報名' }
+    const { query, results, choose, filter, handle, i18n } = mount([
+      { ...named, id: 'one', tagName: 'h2' },
+      { ...named, id: 'two', tagName: 'a', attributes: { href: '/signup' } },
+      { ...named, id: 'three', tagName: 'a', attributes: { href: '#evening' } },
+      { ...named, id: 'four', tagName: 'button' },
+    ])
+    query('報名')
+    expect(results().map((button) => button.getAttribute('aria-label'))).toEqual([
+      '報名 · 標題 H2 · 活動頁',
+      '報名 · 連結 · 活動頁 · /signup',
+      '報名 · 連結 · 活動頁 · #evening',
+      '報名 · 按鈕 · 活動頁',
+    ])
+    const links = filter.querySelector('option[value="link"]')!
+    choose('link')
+    expect(links.textContent).toBe('連結 (2)')
+    expect(filter.querySelector('option[value="all"]')?.textContent).toBe('全部類型 (4)')
+    query('ＥＶＥＮＩＮＧ')
+    expect(results()).toHaveLength(1)
+    expect(results()[0]!.querySelector('.sigil-layer-search-excerpt mark')?.textContent).toBe(
+      'evening',
+    )
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    expect(filter.querySelector('option[value="link"]')).toBe(links)
+    expect(links.textContent).toBe('Link (1)')
+    expect(results()[0]!.getAttribute('aria-label')).toContain('Link')
+    choose('all')
+    query('heading h2')
+    expect(results().map((result) => result.dataset.layerResult)).toEqual(['one'])
+  })
+
+  it('只選類型可翻頁，文件改變會重新分類，清除後回到樹狀圖', () => {
+    const {
+      engine,
+      handle,
+      choose,
+      filter,
+      status,
+      results,
+      more,
+      query,
+      key,
+      input,
+      tree,
+      clear,
+    } = mount(
+      Array.from({ length: 31 }, (_, i) => ({
+        id: 'signup-' + i,
+        type: 'text',
+        tagName: 'a',
+        attributes: { href: '#form-' + i },
+      })),
+    )
+    choose('link')
+    expect(input.value).toBe('')
+    expect(results()).toHaveLength(30)
+    expect(status.textContent).toBe('找到 31 個圖層')
+    expect(clear.hidden).toBe(false)
+    more.click()
+    expect(document.activeElement).toBe(results()[30])
+    engine.update('signup-30', { removeAttributes: ['href'] })
+    handle.refresh()
+    expect(results()).toHaveLength(30)
+    expect(document.activeElement).toBe(results()[29])
+    expect(filter.querySelector('option[value="text"]')?.textContent).toBe('文字 (1)')
+    choose('image')
+    expect(status.textContent).toBe('找不到符合的圖層')
+    expect(tree.hidden).toBe(true)
+    query('form')
+    query('')
+    expect(filter.value).toBe('image')
+    expect(key(filter, 'Escape')).toBe(true)
+    expect(filter.value).toBe('image')
+    key(input, 'Escape')
+    expect(tree.hidden).toBe(false)
+    expect(filter.value).toBe('all')
+    expect(filter.querySelector('option[value="link"]')?.textContent).toBe('連結')
+    expect(engine.getSelection()).toBeNull()
+  })
+
+  it('同名連結以內文命中時仍可讀出各自的完整網址', () => {
+    const base = '/registration/' + 'workshop/'.repeat(10)
+    const links = ['morning', 'evening'].map((slot) => ({
+      id: slot,
+      name: '主要行動',
+      type: 'text',
+      tagName: 'a',
+      content: '填寫報名表',
+      attributes: { href: base + slot },
+    }))
+    const { query, results } = mount(links)
+    query('報名表')
+    expect(results()).toHaveLength(2)
+    for (const [index, row] of results().entries()) {
+      const href = links[index]!.attributes.href
+      expect(row.getAttribute('aria-label')).toBe('主要行動 · 連結 · 活動頁 · 填寫報名表 · ' + href)
+      expect(row.querySelector('mark')?.textContent).toBe('報名表')
+      expect(row.lastElementChild?.getAttribute('title')).toBe(href)
+      expect(row.lastElementChild?.textContent).toContain('…')
+      expect(row.lastElementChild?.textContent?.endsWith(links[index]!.id)).toBe(true)
+    }
+  })
+
   it('搜尋暫時隱藏時延後重算，重新顯示才更新目前頁數內的結果', () => {
     const { engine, getTree, handle, query, more, results, input, status } = mount(
       Array.from({ length: 35 }, (_, index) => ({
@@ -235,7 +587,7 @@ describe('圖層搜尋', () => {
     expect(marks('excerpt')).toEqual(['VIP', 'ｖｉｐ', 'Cafe\u0301', 'ﬃ', '取票'])
     expect(button.querySelector('.sigil-layer-search-excerpt')!.textContent).toBe(content)
     expect(button.getAttribute('aria-label')).toBe(
-      'ＶＩＰ Studio · 活動頁 › Studio 場地 · ' + content,
+      'ＶＩＰ Studio · 文字 · 活動頁 › Studio 場地 · ' + content,
     )
     query('stu tud')
     const overlapping = results().find((result) => result.dataset.layerResult === 'ticket')!

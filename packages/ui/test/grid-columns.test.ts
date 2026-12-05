@@ -7,7 +7,12 @@ import {
   type I18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
-import { createGridColumns, supportsGridColumns } from '../src/grid-columns.js'
+import {
+  automaticGridMinimum,
+  createGridColumns,
+  renderedGridColumnWidths,
+  supportsGridColumns,
+} from '../src/grid-columns.js'
 
 const property = 'grid-template-columns'
 const columns = (n: number) => 'repeat(' + n + ', minmax(0, 1fr))'
@@ -58,6 +63,43 @@ function setup(
 }
 
 describe('格線欄數', () => {
+  it('讀取實際欄寬，略過具名線及零寬欄，保留欄位順序', () => {
+    expect(renderedGridColumnWidths('[left lead] 92.5px [empty] 0px [last] 170px')).toEqual([
+      { index: 1, width: 92.5 },
+      { index: 3, width: 170 },
+    ])
+    for (const value of [
+      '0px 0px',
+      'none',
+      'subgrid [a] [b]',
+      'repeat(auto-fit, 10rem)',
+      '1fr 0px',
+    ])
+      expect(renderedGridColumnWidths(value)).toEqual([])
+  })
+
+  it('讀回自動欄寬，保留已匯入的單位與其他欄寬寫法', () => {
+    expect(automaticGridMinimum('repeat(auto-fit, minmax(min(100%, 16rem), 1fr))')).toEqual({
+      amount: 16,
+      unit: 'rem',
+    })
+    expect(automaticGridMinimum('REPEAT(auto-fit, minmax(125.5px, 1fr))')).toEqual({
+      amount: 125.5,
+      unit: 'px',
+    })
+    expect(automaticGridMinimum('repeat(auto-fit, minmax(min(12em, 100%), 1fr))')).toEqual({
+      amount: 12,
+      unit: 'em',
+    })
+    for (const value of [
+      'repeat(auto-fill, minmax(160px, 1fr))',
+      'repeat(auto-fit, minmax(var(--card-width), 1fr))',
+      'repeat(auto-fit, minmax(0px, 1fr))',
+      'repeat(auto-fit, minmax(160px, 2fr))',
+    ])
+      expect(automaticGridMinimum(value)).toBeUndefined()
+  })
+
   it('只提供可自行排列的版面容器，支援已匯入的原生標籤與空區段', () => {
     const base = { id: 'list', type: 'section' }
     expect(supportsGridColumns(base)).toBe(true)

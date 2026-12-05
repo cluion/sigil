@@ -288,6 +288,15 @@ function createMediaField(
   const { engine, assets, i18n } = opts
   let disposed = false
   let closePicker: (() => void) | null = null
+  let pickerTarget: { name: string; source: unknown } | null = null
+  function matchesPickerTarget(node: ComponentNode | null): boolean {
+    return (
+      !!pickerTarget &&
+      !node?.locked &&
+      node?.shortcode?.name === pickerTarget.name &&
+      node.shortcode.props[schema.name] === pickerTarget.source
+    )
+  }
   registerDestroy(() => {
     disposed = true
     closePicker?.()
@@ -326,24 +335,26 @@ function createMediaField(
   pickBtn.textContent = uiText(i18n, 'form.pick_image', '選圖')
   pickBtn.addEventListener('click', () => {
     const current = findNode(engine.getTree(), nodeId)
-    if (disposed || closePicker || !current?.shortcode || current.locked) return
+    if (disposed || pickerTarget || !current?.shortcode || current.locked) return
+    const source = current.shortcode.props[schema.name]
+    pickerTarget = { name: current.shortcode.name, source }
     pickBtn.focus({ preventScroll: true })
     closePicker = openMediaPicker({
       assets,
       i18n,
       pageImages: () => collectPageImages(engine.getTree(), opts.richText),
-      currentUrl: String(current.shortcode.props[schema.name] ?? ''),
+      currentUrl: String(source ?? ''),
       onPick: (item) => {
-        const target = findNode(engine.getTree(), nodeId)
-        if (disposed || !target?.shortcode || target.locked) return
-        if (target.shortcode.props[schema.name] !== item.url)
-          setProp(engine, nodeId, schema.name, item.url)
+        if (disposed || !matchesPickerTarget(findNode(engine.getTree(), nodeId))) return
+        if (source !== item.url) setProp(engine, nodeId, schema.name, item.url)
         onChanged()
       },
       onClose: () => {
+        pickerTarget = null
         closePicker = null
       },
     })
+    if (disposed || !matchesPickerTarget(findNode(engine.getTree(), nodeId))) closePicker()
   })
   function sync() {
     const current = findNode(engine.getTree(), nodeId)
@@ -355,7 +366,7 @@ function createMediaField(
     }
     preview.style.display = url ? '' : 'none'
     input.disabled = pickBtn.disabled = !current?.shortcode || !!current.locked
-    if (pickBtn.disabled) closePicker?.()
+    if (closePicker && !matchesPickerTarget(current)) closePicker()
   }
   sync()
   registerDestroy(

@@ -1,0 +1,607 @@
+import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
+import type { SigilApp } from '@cluion/sigil-app'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import { prepareDemo } from './demo-fixture'
+
+const card = (id: string, title: string, detail: string): ComponentNode => ({
+  id,
+  type: 'section',
+  tagName: 'article',
+  name: title,
+  attributes: { id },
+  style: { background: '#fff', padding: '22px', 'border-radius': '12px' },
+  children: [
+    { id: id + '-title', type: 'text', tagName: 'h2', content: title },
+    { id: id + '-detail', type: 'text', tagName: 'p', content: detail },
+    {
+      id: id + '-signup',
+      type: 'text',
+      tagName: 'a',
+      content: '預約名額',
+      attributes: { href: '#' + id },
+      style: {
+        display: 'inline-block',
+        padding: '12px 16px',
+        color: '#fff',
+        background: '#285445',
+      },
+    },
+  ],
+})
+const schedule: SigilDoc = {
+  version: 1,
+  meta: { title: '週末版畫工作室' },
+  root: {
+    id: 'workshop',
+    type: 'section',
+    name: '週末版畫工作室',
+    style: { background: '#f0eee7', color: '#243831', padding: '16px' },
+    children: [
+      card('morning', '上午木刻場', '在木板上刻出自己的藏書票。'),
+      ...['選紙', '構圖', '刻線', '調色', '試印', '修版', '套色', '晾乾', '壓平', '裝裱'].map(
+        (topic, i) => ({
+          id: 'lesson-' + i,
+          type: 'text',
+          tagName: 'h3',
+          content: '工作室流程 ｜ ' + topic,
+          style: { padding: '44px 20px', background: '#e5eadf' },
+        }),
+      ),
+      card('evening', '傍晚套色場', '以雙色油墨印製手繪明信片。'),
+    ],
+  },
+}
+
+const node = (page: Page, id: string) =>
+  page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="' + id + '"]')
+const button = (host: Page | Locator, name: string) =>
+  host.getByRole('button', { name, exact: true })
+const path = (page: Page, name = '元件路徑') => page.getByRole('navigation', { name, exact: true })
+
+async function openSchedule(page: Page) {
+  const errors = await prepareDemo(page)
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    schedule,
+  )
+  await page.goto('/activity/')
+  await expect(node(page, 'morning-title')).toHaveText('上午木刻場')
+  return errors
+}
+
+async function select(page: Page, id: string, touch = false) {
+  const item = node(page, id)
+  let point: { x: number; y: number } | undefined
+  await expect
+    .poll(async () => {
+      await item.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' }))
+      const box = await item.boundingBox()
+      if (!box) return false
+      const center = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+      const [insideFrame, overlayHit] = await Promise.all([
+        geometry(item),
+        page.evaluate(
+          ({ x, y }) => document.elementFromPoint(x, y)?.matches('.sigil-canvas-overlay') === true,
+          center,
+        ),
+      ])
+      if (!insideFrame.visible || !insideFrame.hit || !overlayHit) return false
+      point = center
+      return true
+    })
+    .toBe(true)
+  const { x, y } = point!
+  if (touch) await page.touchscreen.tap(x, y)
+  else await page.mouse.click(x, y)
+  await expect(item).toHaveAttribute('data-sigil-selected', '1')
+}
+
+function geometry(item: Locator) {
+  return item.evaluate((el) => {
+    const view = el.ownerDocument.defaultView!
+    const { top, bottom, left, right, height, width } = el.getBoundingClientRect()
+    const hit = el.ownerDocument.elementFromPoint(left + width / 2, top + height / 2)
+    return {
+      top,
+      bottom,
+      left,
+      right,
+      height,
+      width,
+      scroll: view.scrollY,
+      viewportHeight: view.innerHeight,
+      viewportWidth: view.innerWidth,
+      visible: top >= 0 && bottom <= view.innerHeight && left >= 0 && right <= view.innerWidth,
+      hit: el.contains(hit),
+    }
+  })
+}
+
+async function expectLocated(page: Page, id: string) {
+  const item = node(page, id)
+  await expect(item).toHaveAttribute('data-sigil-selected', '1')
+  await expect.poll(async () => (await geometry(item)).visible).toBe(true)
+  return geometry(item)
+}
+
+async function screenshot(page: Page, info: TestInfo, label: string) {
+  if (info.project.name === 'chromium')
+    await info.attach('selection-navigation-' + label, {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+}
+
+function measurements(info: TestInfo, name: string, values: object) {
+  return info.attach(name, { body: JSON.stringify(values), contentType: 'application/json' })
+}
+
+test('在同名的場次連結之間往返，改完網址後從較早的選取開始新的路徑', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  const trail = path(page)
+  const previous = button(trail, '上一個選取')
+  const next = button(trail, '下一個選取')
+  await select(page, 'morning-signup')
+  await select(page, 'evening-signup')
+  const distant = await expectLocated(page, 'evening-signup')
+  expect((await geometry(node(page, 'morning-signup'))).bottom).toBeLessThan(0)
+  await expect(next).toBeDisabled()
+  await expect(previous).toHaveAccessibleDescription(/上午木刻場.*預約名額/)
+  await screenshot(page, info, 'desktop-evening')
+  await previous.press('Enter')
+  const returned = await expectLocated(page, 'morning-signup')
+  await expect(next).toBeFocused()
+  await expect(trail.locator('[aria-current="location"]:visible')).toHaveAttribute(
+    'data-path-id',
+    'morning-signup',
+  )
+  expect(distant.scroll - returned.scroll).toBeGreaterThan(distant.viewportHeight)
+  await expect(next).toHaveAccessibleDescription(/傍晚套色場.*預約名額/)
+  await screenshot(page, info, 'desktop-morning')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  const url = page
+    .locator('.sigil-inspector')
+    .getByRole('textbox', { name: '連結網址', exact: true })
+  await url.fill('#morning-registration')
+  await url.press('Enter')
+  await expect(node(page, 'morning-signup')).toHaveAttribute('href', '#morning-registration')
+  await next.press('Enter')
+  const again = await expectLocated(page, 'evening-signup')
+  await expect(previous).toBeFocused()
+  await previous.press('Space')
+  await expectLocated(page, 'morning-signup')
+  await expect(url).toHaveValue('#morning-registration')
+  await select(page, 'morning-title')
+  await expect(next).toBeDisabled()
+  await previous.press('Enter')
+  await expectLocated(page, 'morning-signup')
+  await next.press('Enter')
+  await expectLocated(page, 'morning-title')
+  await button(page, '復原').click()
+  await expect(node(page, 'morning-signup')).toHaveAttribute('href', '#morning')
+  await expect(button(page, '復原')).toBeDisabled()
+  await measurements(info, 'desktop-canvas', { distant, returned, again })
+  expect(errors).toEqual([])
+})
+
+test('Studio 可從指令和右鍵選單切換同層元件，並沿選取歷程返回', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  await select(page, 'morning-detail')
+  const commands = button(page, '搜尋指令')
+  const palette = page.getByRole('dialog', { name: '指令面板' })
+  const search = palette.getByRole('combobox')
+  const next = palette.getByRole('option', { name: '下一個同層元件', exact: true })
+  await commands.press('Enter')
+  await search.fill('下一個同層元件')
+  await expect(next).toBeVisible()
+  await screenshot(page, info, 'desktop-sibling-command')
+  await search.press('Enter')
+  await expect(palette).toBeHidden()
+  await expect(commands).toBeFocused()
+  await expectLocated(page, 'morning-signup')
+  await expect(
+    page.locator('.sigil-inspector').getByRole('textbox', { name: '連結網址', exact: true }),
+  ).toHaveValue('#morning')
+  await commands.press('Enter')
+  await search.fill('下一個同層元件')
+  await expect(next).toHaveCount(0)
+  await search.press('Escape')
+
+  const link = (await node(page, 'morning-signup').boundingBox())!
+  await page.mouse.click(link.x + link.width / 2, link.y + link.height / 2, { button: 'right' })
+  await page.getByRole('menuitem', { name: '上一個同層元件', exact: true }).click()
+  await expectLocated(page, 'morning-detail')
+  await button(path(page), '上一個選取').press('Enter')
+  await expectLocated(page, 'morning-signup')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test.describe('320px 觸控', () => {
+  test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
+
+  test('英文 SDK 在元件路徑切換同層同名元件，於邊界保留反向操作', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const initialDocument = await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: [
+          {
+            id: 'afternoon',
+            type: 'section',
+            name: 'Afternoon sessions',
+            children: Array.from({ length: 3 }, (_, index) => ({
+              id: 'slot-' + index,
+              type: 'button',
+              content: 'Reserve a place',
+              style: { display: 'block', padding: '10px' },
+            })),
+          },
+          { id: 'evening', type: 'text', tagName: 'h2', content: 'Evening sessions' },
+        ],
+      })
+      return JSON.stringify(engine.toJSON())
+    })
+    await select(page, 'slot-1', true)
+    const route = button(page.locator('.sigil-sdk-footer'), 'Component path')
+    await route.tap()
+    const dialog = page.getByRole('dialog', { name: 'Component path' })
+    const adjacent = dialog.getByRole('group', { name: 'Adjacent components' })
+    const previous = button(adjacent, 'Previous sibling')
+    const next = button(adjacent, 'Next sibling')
+    await expect(previous).toHaveAccessibleDescription('1. Reserve a place')
+    await expect(next).toHaveAccessibleDescription('3. Reserve a place')
+    for (const area of await Promise.all([previous, next].map(geometry))) {
+      expect(area.hit && area.visible).toBe(true)
+      expect(Math.min(area.width, area.height)).toBeGreaterThanOrEqual(44)
+    }
+    await screenshot(page, info, 'sdk-sibling-controls')
+    await next.tap()
+    await expectLocated(page, 'slot-2')
+    await expect(dialog.locator('[aria-current="location"]')).toHaveAttribute(
+      'data-path-id',
+      'slot-2',
+    )
+    await expect(next).toBeDisabled()
+    await expect(previous).toBeFocused()
+    await expect(previous).toHaveAccessibleDescription('2. Reserve a place')
+    await previous.tap()
+    await expectLocated(page, 'slot-1')
+    await previous.tap()
+    await expectLocated(page, 'slot-0')
+    await expect(previous).toBeDisabled()
+    await expect(next).toBeFocused()
+    await button(dialog, 'Close').tap()
+    await expect(route).toBeFocused()
+    await expectLocated(page, 'slot-0')
+    expect(
+      await page.evaluate(() =>
+        JSON.stringify((window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON()),
+      ),
+    ).toBe(initialDocument)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+
+  test('窄版 SDK 底部完整顯示元件路徑與指令，切換模式保留選取和焦點', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections=1')
+    await select(page, 'session-0', true)
+    await select(page, 'reserve-1', true)
+    const footer = page.locator('.sigil-sdk-footer')
+    const route = button(footer, 'Component path')
+    const actions = footer.getByRole('group', { name: 'Workspace actions', exact: true })
+    const commands = button(actions, 'Search commands')
+    const history = button(actions, 'Edit history')
+    const multi = button(actions, 'Select layers on canvas')
+    const boxes = await Promise.all([route, commands, history, multi].map(geometry))
+    for (const [index, box] of boxes.entries()) {
+      expect(box.hit).toBe(true)
+      expect(box.visible).toBe(true)
+      expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
+      expect(Math.abs(box.top - boxes[0]!.top)).toBeLessThan(1)
+      if (index > 0) expect(boxes[index - 1]!.right).toBeLessThanOrEqual(box.left)
+    }
+    await expect(route).toHaveText('Component path', { useInnerText: true })
+    await expect(commands).toHaveText('Commands', { useInnerText: true })
+    await expect(history).toHaveText('History', { useInnerText: true })
+    await screenshot(page, info, 'sdk-320-footer')
+
+    const routeDialog = page.getByRole('dialog', { name: 'Component path', exact: true })
+    await route.tap()
+    await button(routeDialog, 'Previous selection').tap()
+    await expectLocated(page, 'session-0')
+    await button(routeDialog, 'Next selection').tap()
+    await expectLocated(page, 'reserve-1')
+    await button(routeDialog, 'Close').tap()
+    await expect(route).toBeFocused()
+
+    await commands.tap()
+    const palette = page.getByRole('dialog', { name: 'Command palette' })
+    const search = palette.getByRole('combobox', { name: 'Search commands' })
+    await expect(search).toBeFocused()
+    await search.press('Escape')
+    await expect(commands).toBeFocused()
+    await history.tap()
+    const historyDialog = page.getByRole('dialog', { name: 'Edit history' })
+    await expect(historyDialog).toBeVisible()
+    await button(historyDialog, 'Close').tap()
+    await expect(history).toBeFocused()
+
+    await multi.tap()
+    await expect(multi).toHaveAttribute('aria-pressed', 'true')
+    await multi.tap()
+    await expect(multi).toHaveAttribute('aria-pressed', 'false')
+
+    await button(page, 'Preview').tap()
+    await expect(route).toBeHidden()
+    await expect(commands).toBeHidden()
+    await expect(multi).toBeHidden()
+    await expect(history).toHaveText('Edit history', { useInnerText: true })
+    await button(page, 'Back to editing').tap()
+    await expect(button(page, 'Preview')).toBeFocused()
+    await expectLocated(page, 'reserve-1')
+    await expect(commands).toHaveText('Commands', { useInnerText: true })
+
+    await route.focus()
+    await page.setViewportSize({ width: 580, height: 640 })
+    const trail = path(page, 'Component path').locator('.sigil-path-trail [aria-current]')
+    await expect(trail).toBeFocused()
+    await expect(commands).toHaveText('Search commands', { useInnerText: true })
+    await page.setViewportSize({ width: 320, height: 640 })
+    await expect(route).toBeFocused()
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.setLocale('zh'),
+    )
+    await expect(button(footer, '元件路徑')).toBeFocused()
+    await expect(button(footer, '搜尋指令')).toHaveText('指令', { useInnerText: true })
+    await expect(button(footer, '編輯歷程')).toHaveText('歷程', { useInnerText: true })
+    await screenshot(page, info, 'sdk-320-footer-zh')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+
+  test('從元件路徑返回前後場次，邊界可立即反向，關閉後畫布仍在選取位置', async ({ page }, info) => {
+    const errors = await openSchedule(page)
+    await select(page, 'morning-signup', true)
+    await select(page, 'evening-signup', true)
+    const distant = await expectLocated(page, 'evening-signup')
+    await screenshot(page, info, 'phone-evening')
+    const trigger = button(page, '元件路徑')
+    await trigger.tap()
+    const dialog = page.getByRole('dialog', { name: '元件路徑' })
+    const previous = button(dialog, '上一個選取')
+    const next = button(dialog, '下一個選取')
+    await expect(previous).toHaveAccessibleDescription(/上午木刻場.*預約名額/)
+    const backControl = await geometry(previous)
+    expect(backControl.width).toBeGreaterThanOrEqual(44)
+    expect(backControl.height).toBeGreaterThanOrEqual(44)
+    expect(backControl.hit).toBe(true)
+    await previous.tap()
+    await expect(dialog).toBeVisible()
+    await expect(dialog.locator('[aria-current="location"]')).toHaveAttribute(
+      'data-path-id',
+      'morning-signup',
+    )
+    await expect(next).toBeFocused()
+    const returned = await expectLocated(page, 'morning-signup')
+    expect(distant.scroll - returned.scroll).toBeGreaterThan(distant.viewportHeight)
+    await expect(next).toHaveAccessibleDescription(/傍晚套色場.*預約名額/)
+    const forwardControl = await geometry(next)
+    expect(forwardControl.hit).toBe(true)
+    expect(forwardControl.width).toBeGreaterThanOrEqual(44)
+    expect(forwardControl.height).toBeGreaterThanOrEqual(44)
+    await screenshot(page, info, 'phone-path')
+    await next.tap()
+    await expectLocated(page, 'evening-signup')
+    await expect(previous).toBeFocused()
+    await previous.tap()
+    await button(dialog, '關閉').tap()
+    await expect(trigger).toBeFocused()
+    await expect(node(page, 'morning-signup')).toBeInViewport()
+    await screenshot(page, info, 'phone-morning')
+    const blank = await page
+      .locator('.sigil-canvas-iframe')
+      .evaluate((frame: HTMLIFrameElement) => {
+        const bounds = frame.getBoundingClientRect()
+        const y = Math.round(frame.clientHeight / 2)
+        const element = frame.contentDocument!.elementFromPoint(4, y)
+        return {
+          x: bounds.left + frame.clientLeft + 4,
+          y: bounds.top + frame.clientTop + y,
+          empty: !!element && !element.closest('[data-sigil-id]'),
+        }
+      })
+    expect(blank.empty).toBe(true)
+    await page.touchscreen.tap(blank.x, blank.y)
+    await expect(node(page, 'morning-signup')).not.toHaveAttribute('data-sigil-selected', '1')
+    const footer = page.locator('.sigil-status')
+    const empty = footer.getByText('未選取', { exact: true })
+    const saved = footer.getByText('已儲存', { exact: true })
+    await expect(empty).toBeVisible()
+    await expect(saved).toBeVisible()
+    const [openPath, noSelection, saveState] = await Promise.all([
+      geometry(trigger),
+      geometry(empty),
+      geometry(saved),
+    ])
+    for (const part of [openPath, noSelection, saveState]) {
+      expect(part.visible).toBe(true)
+      expect(part.hit).toBe(true)
+    }
+    expect(openPath.right).toBeLessThanOrEqual(noSelection.left)
+    expect(noSelection.right).toBeLessThanOrEqual(saveState.left)
+    await measurements(info, 'unselected-status', { openPath, noSelection, saveState })
+    await screenshot(page, info, 'phone-unselected')
+    await trigger.tap()
+    await expect(previous).toHaveAccessibleDescription(/上午木刻場.*預約名額/)
+    await previous.tap()
+    await expectLocated(page, 'morning-signup')
+    await button(dialog, '關閉').tap()
+    await expect(trigger).toBeFocused()
+    await measurements(info, 'phone-navigation', { distant, returned, backControl, forwardControl })
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    await expect(button(page, '存檔')).toBeDisabled()
+    expect(errors).toEqual([])
+  })
+})
+
+test('英文 SDK 在頁尾選取遠距連結後保留位置，也能用鍵盤往返', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&named-link')
+  await select(page, 'reserve-0')
+  const overlay = (await page.locator('.sigil-canvas-overlay').boundingBox())!
+  await page.mouse.move(overlay.x + overlay.width / 2, overlay.y + overlay.height / 2)
+  await page.mouse.wheel(0, 3000)
+  const locate = button(page, 'Locate on canvas')
+  await expect(locate).toBeVisible()
+  const end = node(page, 'back')
+  const before = await geometry(end)
+  expect(before.visible && before.hit).toBe(true)
+  const box = (await end.boundingBox())!
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
+  await expect(locate).toBeHidden()
+  const trail = path(page, 'Component path')
+  const previous = button(trail, 'Previous selection')
+  const next = button(trail, 'Next selection')
+  const distant = await expectLocated(page, 'back')
+  expect(distant.scroll).toBe(before.scroll)
+  expect(distant.hit).toBe(true)
+  expect((await geometry(node(page, 'reserve-0'))).bottom).toBeLessThan(0)
+  await screenshot(page, info, 'sdk-distant')
+  await previous.press('Space')
+  await expect(next).toBeFocused()
+  await expect(trail.locator('[aria-current="location"]:visible')).toHaveText('Reserve a place')
+  const returned = await expectLocated(page, 'reserve-0')
+  await screenshot(page, info, 'sdk-returned')
+  await page.keyboard.press('Enter')
+  await expectLocated(page, 'back')
+  await expect(previous).toBeFocused()
+  await measurements(info, 'sdk-canvas', { before, distant, returned })
+  expect(errors).toEqual([])
+})
+
+test('預覽中以方向鍵瀏覽並取消，不改變編輯時的前後選取', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  await select(page, 'morning-title')
+  await select(page, 'morning-detail')
+  const trail = path(page)
+  await button(trail, '上一個選取').press('Enter')
+  await button(page, '預覽').press('Enter')
+  await expect(trail).toBeHidden()
+  await button(page, '選取元件來編輯').press('Enter')
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('ArrowDown')
+  const candidate = page
+    .frameLocator('.sigil-canvas-iframe')
+    .locator('[data-sigil-preview-candidate]')
+  await expect(candidate).toHaveAttribute('data-sigil-id', 'morning-signup')
+  await page.keyboard.press('Escape')
+  await expect(candidate).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expectLocated(page, 'morning-title')
+  await expect(button(trail, '上一個選取')).toBeDisabled()
+  await button(trail, '下一個選取').press('Enter')
+  await expectLocated(page, 'morning-detail')
+  await expect(button(trail, '下一個選取')).toBeDisabled()
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+// Firefox's keyboard.insertText commits the IME session before the next browser action.
+function compose(field: Locator, text: string) {
+  return field.evaluate((el, value) => {
+    el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    el.dispatchEvent(new CompositionEvent('compositionupdate', { bubbles: true, data: value }))
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) el.value = value
+    else el.textContent = value
+    el.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: 'insertCompositionText',
+        data: value,
+        isComposing: true,
+      }),
+    )
+  }, text)
+}
+
+test('畫布及屬性欄位仍在中文組字時，宿主命令保留輸入與焦點，確認後可返回', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  await page.evaluate((doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)), schedule)
+  await button(page, '讀 localStorage').click()
+  await select(page, 'morning-signup')
+  await select(page, 'morning-title')
+  const field = node(page, 'morning-title')
+  await button(page.getByRole('toolbar', { name: '元件操作' }), '編輯文字').press('Enter')
+  await expect(field).toHaveAttribute('contenteditable', 'true')
+  await expect(field).toBeFocused()
+  await compose(field, '上午木刻加場')
+  const back = () =>
+    page.evaluate(() =>
+      (window as unknown as { __sigil: SigilApp }).__sigil.runCommand('selection-back'),
+    )
+  expect(await back()).toBe(false)
+  await expect(node(page, 'morning-title')).toHaveAttribute('data-sigil-selected', '1')
+  await expect(field).toBeFocused()
+  await expect(field).toHaveText('上午木刻加場')
+  await field.dispatchEvent('compositionend', { data: '加場' })
+  expect(await back()).toBe(true)
+  await expectLocated(page, 'morning-signup')
+  await expect(field).toHaveText('上午木刻加場')
+  await select(page, 'morning-title')
+  const inspector = page
+    .locator('.sigil-inspector')
+    .getByRole('textbox', { name: '內容', exact: true })
+  await inspector.focus()
+  await compose(inspector, '上午木刻候補')
+  expect(await back()).toBe(false)
+  await expect(field).toHaveAttribute('data-sigil-selected', '1')
+  await expect(inspector).toBeFocused()
+  await expect(inspector).toHaveValue('上午木刻候補')
+  await inspector.dispatchEvent('compositionend', { data: '候補' })
+  expect(await back()).toBe(true)
+  await expectLocated(page, 'morning-signup')
+  expect(errors).toEqual([])
+})
+
+test('宿主刪除中間場次後跳過該項，重新載入文件後從該文件的第一次選取開始', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  await page.evaluate((doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)), schedule)
+  const load = button(page, '讀 localStorage')
+  await load.click()
+  await select(page, 'morning-signup')
+  await select(page, 'morning-title')
+  await select(page, 'evening-signup')
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilApp }).__sigil.engine.remove('morning-title'),
+  )
+  await expect(node(page, 'morning-title')).toHaveCount(0)
+  const trail = path(page)
+  const previous = button(trail, '上一個選取')
+  const next = button(trail, '下一個選取')
+  await previous.press('Enter')
+  await expectLocated(page, 'morning-signup')
+  await expect(previous).toBeDisabled()
+  await next.press('Enter')
+  await expectLocated(page, 'evening-signup')
+  await load.click()
+  await expect(node(page, 'morning-title')).toHaveText('上午木刻場')
+  await select(page, 'evening-signup')
+  await expect(previous).toBeHidden()
+  await expect(next).toBeHidden()
+  expect(errors).toEqual([])
+})

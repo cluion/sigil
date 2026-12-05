@@ -5,31 +5,40 @@ import {
   activityTemplateTitle,
   createActivityDocument,
 } from '../../examples/laravel/resources/js/activity-template'
-import { addPhoto, listPhotos, PhotoError } from './local-photos'
+import { addPhoto, listPhotos, localPhotoSize, PhotoError } from './local-photos'
+import { createLocalTemplates } from './local-templates'
 import { decodeDraft, encodeDraft } from './photo-draft'
+import { currentDraftName, draftKey, mountDraftNavigation } from './local-pages'
+import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
 import {
   acceptsColorValue,
   acceptsImageAttribute,
   acceptsSpacingValue,
 } from '../../examples/laravel/resources/js/document-validation'
 import { createActivityDownload } from '../../examples/laravel/resources/js/activity-download'
+import { observeWorkspaceTheme } from '../../examples/laravel/resources/js/workspace-theme'
 import '../../examples/laravel/resources/css/editor.css'
+import './local-pages.css'
 
-const key = 'sigil-demo-activity-v1'
+observeWorkspaceTheme(document.getElementById('sigil-root')!)
 const coverUrl = new URL('../../examples/laravel/public/workshop-printmaking.webp', import.meta.url)
   .href
-const feedback = document.querySelector<HTMLElement>('.host-feedback')!
+const feedback = document.getElementById('draft-feedback')!
+const conflictAction = document.getElementById('copy-conflict')!
+const templateStatus = document.getElementById('template-status')!
 const status = document.getElementById('page-status')!
 const workspaceTitle = document.getElementById('workspace-title')!
 let savedJSON: string | null = null
 let storageWarning = ''
+let pageName: string | null
 
 class DraftError extends Error {}
+class DraftConflictError extends DraftError {}
 
 const store = {
   async load() {
     try {
-      savedJSON = localStorage.getItem(key)
+      savedJSON = localStorage.getItem(draftKey(pageName))
     } catch {
       storageWarning = '此瀏覽器無法讀取本機草稿。仍可試作及匯出 HTML，本次修改無法存檔。'
       return null
@@ -46,6 +55,7 @@ const store = {
     }
   },
   async save(doc) {
+    const key = draftKey(pageName)
     if (storageWarning) throw new DraftError(storageWarning)
     let next: string
     try {
@@ -58,13 +68,12 @@ const store = {
     }
     function commit(): void {
       if (localStorage.getItem(key) !== savedJSON) {
-        throw new DraftError('本機草稿已變更，請先匯出目前的修改，再重新載入草稿。')
+        throw new DraftConflictError('本機草稿已變更。可另存目前修改，或匯出 HTML 後重新載入草稿。')
       }
       localStorage.setItem(key, next)
       savedJSON = next
     }
-    if (navigator.locks) await navigator.locks.request(key, commit)
-    else commit()
+    await withDraftWriteLock(key, commit)
   },
 } satisfies ProjectStore
 
@@ -76,23 +85,54 @@ function activityTitle(doc: SigilDoc): string {
   )
 }
 
-function reportError(message: string): void {
+function reportError(message: string, conflict = false): void {
   status.textContent = message
+  conflictAction.hidden = !conflict
   feedback.hidden = false
 }
 
 async function openActivity(): Promise<void> {
-  const doc = (await store.load()) ?? createActivityDocument(activityTemplateTitle, coverUrl)
+  const name = currentDraftName()
+  if (name === undefined) {
+    reportError('草稿網址中的名稱無效。請返回預設草稿，從「本機草稿」選擇活動頁。')
+    document.getElementById('default-draft-link')!.hidden = false
+    return
+  }
+  pageName = name
+  const stored = await store.load()
+  if (pageName !== null && !stored && !storageWarning) {
+    reportError('此瀏覽器找不到這份草稿。可返回預設草稿，從「本機草稿」開啟或建立活動頁。')
+    document.getElementById('default-draft-link')!.hidden = false
+    return
+  }
+  const doc = stored ?? createActivityDocument(pageName ?? activityTemplateTitle, coverUrl)
   if (storageWarning) {
     reportError(storageWarning)
     document.getElementById('storage-guide')!.hidden = true
   }
+  const coverBlock = () => blockImage(coverUrl)
   const app = createApp({
     mount: '#sigil-root',
     doc,
     store,
+    templates: createLocalTemplates((missing) => {
+      const [first] = missing
+      const affected =
+        missing.length === 1
+          ? '範本「' + first + '」'
+          : '「' + first + '」等 ' + missing.length + ' 個範本'
+      templateStatus.textContent = first
+        ? affected + '缺少本機照片，暫時無法插入。範本資料已保留。'
+        : ''
+      templateStatus.hidden = !first
+    }),
     acceptsColorValue,
-    acceptsImageAttribute,
+    acceptsImageAttribute(name, value) {
+      return (
+        (name === 'src' && localPhotoSize(value) !== undefined) ||
+        acceptsImageAttribute(name, value)
+      )
+    },
     acceptsSpacingValue,
     assets: {
       async list() {
@@ -114,7 +154,7 @@ async function openActivity(): Promise<void> {
     },
     blocks: [
       ...basicBlockDefs.map((block) =>
-        block.id === 'image' ? { ...block, create: () => blockImage(coverUrl) } : block,
+        block.id === 'image' ? { ...block, create: coverBlock, preview: coverBlock } : block,
       ),
       ...marketingBlockDefs,
     ],
@@ -145,20 +185,24 @@ async function openActivity(): Promise<void> {
     hooks: {
       afterSave(saved) {
         feedback.hidden = true
+        conflictAction.hidden = true
         showTitle(saved)
       },
       onSaveError(error) {
         reportError(
-          error instanceof DraftError || error instanceof PhotoError
+          error instanceof DraftError ||
+            error instanceof PhotoError ||
+            error instanceof DraftLockError
             ? error.message
             : '未能儲存草稿。請確認瀏覽器允許網站儲存資料，並有足夠空間。',
+          error instanceof DraftConflictError,
         )
       },
     },
   })
 
   function showTitle(documentSnapshot: SigilDoc): void {
-    const title = activityTitle(documentSnapshot)
+    const title = pageName ?? activityTitle(documentSnapshot)
     workspaceTitle.textContent = title
     workspaceTitle.title = title
     document.title = `${title} — Sigil`
@@ -166,9 +210,13 @@ async function openActivity(): Promise<void> {
   }
 
   showTitle(doc)
+  mountDraftNavigation(app, pageName, (name) =>
+    JSON.stringify(createActivityDocument(name, coverUrl)),
+  )
 }
 
 document.getElementById('reload-page')!.addEventListener('click', () => location.reload())
 void openActivity().catch(() => {
   reportError('無法開啟活動頁。請重新載入後再試。')
+  document.getElementById('default-draft-link')!.hidden = false
 })

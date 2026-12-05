@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { getCanvasTargetVisibility, revealCanvasTarget } from '../src/canvas-visibility.js'
+import {
+  captureCanvasViewportPosition,
+  getCanvasTargetVisibility,
+  locateCanvasTextRange,
+  revealCanvasTarget,
+} from '../src/canvas-visibility.js'
 
 function dimensions(
   element: Element,
@@ -41,6 +46,25 @@ afterEach(() => {
 })
 
 describe('canvas visibility and reveal', () => {
+  it('uses the first visible text line and pans the text element itself when the hit is deep inside it', () => {
+    const h = canvas()
+    h.target.style.overflow = 'auto'
+    dimensions(h.target, { clientWidth: 250, clientHeight: 100, scrollHeight: 1100 })
+    h.bounds.mockReturnValue(new DOMRect(5, 25, 250, 100))
+    const range = h.frame.contentDocument!.createRange()
+    vi.spyOn(range, 'getClientRects').mockReturnValue([
+      new DOMRect(8, 600, 0, 18),
+      new DOMRect(8, 624, 65, 22),
+    ] as unknown as DOMRectList)
+    const scroll = vi.spyOn(h.target, 'scrollBy').mockImplementation(() => {})
+    expect(locateCanvasTextRange(h.host, h.frame, h.target, range)).toBe('offscreen')
+    expect(scroll).not.toHaveBeenCalled()
+    locateCanvasTextRange(h.host, h.frame, h.target, range, true)
+    const first = scroll.mock.calls[0]![0] as ScrollToOptions
+    expect(first.top).toBeGreaterThan(500)
+    expect(h.scroll).not.toHaveBeenCalled()
+  })
+
   it('intersects with the canvas host rather than the surrounding page and only scrolls on explicit reveal', () => {
     const h = canvas()
     vi.spyOn(h.host, 'getBoundingClientRect').mockReturnValue(new DOMRect(4000, 2000, 400, 320))
@@ -56,6 +80,32 @@ describe('canvas visibility and reveal', () => {
     expect(h.scroll).toHaveBeenCalledOnce()
     dimensions(h.frame, { offsetTop: 330 })
     expect(h.visible()).toBe('unreachable')
+  })
+
+  it('reveals a late text hit as the iframe shrinks before its child viewport catches up', () => {
+    const h = canvas()
+    dimensions(h.frame, { clientHeight: 504 })
+    dimensions(h.host, { clientHeight: 506 })
+    const doc = h.frame.contentDocument!
+    dimensions(doc.documentElement, { clientHeight: 614 })
+    dimensions(h.root, { scrollHeight: 1108 })
+    const range = doc.createRange()
+    const lines = vi.spyOn(range, 'getClientRects')
+    const setLine = (top: number) =>
+      lines.mockReturnValue([new DOMRect(143, top, 32, 19)] as unknown as DOMRectList)
+    setLine(1027)
+    const locate = () => locateCanvasTextRange(h.host, h.frame, h.target, range, true)
+    expect(locate()).toBe('offscreen')
+    expect(h.scroll).toHaveBeenCalledExactlyOnceWith(0, 604)
+
+    h.target.style.position = 'fixed'
+    Object.defineProperty(h.target, 'offsetParent', { configurable: true, value: null })
+    expect(locate()).toBe('unreachable')
+    // The child viewport still excludes a horizontal scrollbar once layout settles.
+    dimensions(doc.documentElement, { clientHeight: 492 })
+    setLine(497)
+    expect(locate()).toBe('unreachable')
+    expect(h.scroll).toHaveBeenCalledOnce()
   })
 
   it('reveals both axes in a nested scrollable region and the iframe window without touching the host', () => {
@@ -84,6 +134,22 @@ describe('canvas visibility and reveal', () => {
     expect(outer).toHaveBeenCalledOnce()
     expect(h.scroll).toHaveBeenCalledOnce()
     expect(host).not.toHaveBeenCalled()
+  })
+
+  it('pans a wide canvas to a fixed target while preserving the iframe scroll position', () => {
+    const h = canvas()
+    h.host.style.overflowX = 'auto'
+    dimensions(h.host, { scrollWidth: 1000 })
+    dimensions(h.frame, { clientWidth: 1000 })
+    dimensions(h.root, { scrollWidth: 1000 })
+    h.target.style.position = 'fixed'
+    Object.defineProperty(h.target, 'offsetParent', { value: null })
+    h.bounds.mockReturnValue(new DOMRect(900, 32, 60, 24))
+    expect(h.visible()).toBe('offscreen')
+    h.reveal()
+    expect(h.host.scrollLeft).toBeGreaterThan(500)
+    expect(h.visible()).toBe('visible')
+    expect(h.scroll).not.toHaveBeenCalled()
   })
 
   it('can scroll an inner region to expose a point through a non-scrollable clipping ancestor', () => {
@@ -147,5 +213,47 @@ describe('canvas visibility and reveal', () => {
     expect(h.visible()).toBe('unreachable')
     h.target.remove()
     expect(h.visible()).toBe('unreachable')
+  })
+
+  it('keeps a nearby reading point when the selected component is hidden at the new width', () => {
+    const h = canvas()
+    const doc = h.frame.contentDocument!
+    const win = h.frame.contentWindow!
+    const nearby = doc.createElement('p')
+    nearby.setAttribute('data-sigil-id', 'nearby')
+    h.inner.append(nearby)
+    h.bounds.mockReturnValue(new DOMRect(20, 64, 120, 40))
+    Object.defineProperty(doc, 'elementFromPoint', {
+      configurable: true,
+      value: () => nearby,
+    })
+    let scrollTop = 60
+    let nearbyTop = 200
+    vi.spyOn(win, 'scrollY', 'get').mockImplementation(() => scrollTop)
+    h.scroll.mockImplementation((x: number | ScrollToOptions, y?: number) => {
+      scrollTop += typeof x === 'number' ? (y ?? 0) : (x.top ?? 0)
+    })
+    vi.spyOn(nearby, 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(20, nearbyTop - scrollTop, 140, 36),
+    )
+    const restore = captureCanvasViewportPosition(h.host, h.frame, h.target)
+    expect(restore).toBeTypeOf('function')
+    h.target.setAttribute('data-sigil-hidden', '1')
+    nearbyTop = 680
+    restore!()
+    expect(nearby.getBoundingClientRect().top).toBe(140)
+    expect(h.scroll).toHaveBeenCalledExactlyOnceWith(0, 480)
+  })
+
+  it('keeps an unscrolled preview at the top even when an item in the initial view moves', () => {
+    const h = canvas()
+    h.target.setAttribute('data-sigil-id', 'target')
+    h.bounds.mockReturnValue(new DOMRect(20, 140, 120, 40))
+    Object.defineProperty(h.frame.contentDocument!, 'elementFromPoint', {
+      configurable: true,
+      value: () => h.target,
+    })
+    expect(captureCanvasViewportPosition(h.host, h.frame)).toBeUndefined()
+    expect(h.scroll).not.toHaveBeenCalled()
   })
 })

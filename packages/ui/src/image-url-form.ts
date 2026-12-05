@@ -1,9 +1,14 @@
-import { createId, type I18n } from '@cluion/sigil-core'
+import { createId, type AssetItem, type I18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { openImageSourceReview, type ImageSourceReview } from './image-source-replacement-dialog.js'
+import { galleryImageFilename } from './page-images.js'
 
 interface ImageUrlFormOptions {
   i18n?: I18n
   acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
+  selectOnly?: boolean
+  pickLabel?: () => string | undefined
+  prepareSourceReview?: (item: AssetItem) => ImageSourceReview | undefined
   onInsert: (url: string, alt: string) => void
 }
 
@@ -81,18 +86,45 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
   const insert = document.createElement('button')
   insert.type = 'submit'
   insert.className = 'sigil-btn sigil-btn--primary sigil-image-url-insert'
-  el.append(address.wrap, figure, status, alt.wrap, insert)
+  const actions = document.createElement('div')
+  actions.className = 'sigil-image-url-actions'
+  const batch = opts.prepareSourceReview ? document.createElement('button') : undefined
+  if (batch) {
+    batch.type = 'button'
+    batch.className = 'sigil-btn'
+    batch.setAttribute('aria-haspopup', 'dialog')
+    actions.append(batch)
+  }
+  actions.append(insert)
+  el.append(address.wrap, figure, status)
+  if (!opts.selectOnly) el.append(alt.wrap)
+  el.append(actions)
 
   let state: PreviewState = 'idle'
   let image: HTMLImageElement | undefined
   let previewUrl = ''
   let altInvalid = false
+  let review: ReturnType<typeof openImageSourceReview> | undefined
+  function previewedUrl(): string | undefined {
+    if (
+      !el.hidden &&
+      !signal.aborted &&
+      state === 'ready' &&
+      address.input.value.trim() === previewUrl
+    )
+      return previewUrl
+  }
+  function imageItem(url: string): AssetItem {
+    return { id: url, url, name: galleryImageFilename(url) || undefined }
+  }
   function refreshLocale(): void {
     address.label.textContent = t('image_url', '圖片網址')
     previewButton.textContent = t('preview_image', '預覽圖片')
     alt.label.textContent = uiText(opts.i18n, 'inspector.image_alt', '替代文字')
     hint.textContent = t('alt_hint', '裝飾用圖片可留白。')
-    insert.textContent = t('insert_image', '插入圖片')
+    insert.textContent =
+      opts.pickLabel?.() ??
+      (opts.selectOnly ? t('use_image', '使用這張圖片') : t('insert_image', '插入圖片'))
     let message = ''
     if (state === 'invalid')
       message = t('invalid_url', '請輸入 HTTP(S) 圖片網址或以 / 開頭的站內路徑。')
@@ -114,9 +146,19 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
       : ''
     previewButton.setAttribute('aria-disabled', String(state === 'loading'))
     insert.disabled = state !== 'ready'
+    if (batch) {
+      const url = previewedUrl()
+      batch.hidden = !url || !opts.prepareSourceReview?.(imageItem(url))
+      batch.textContent = t('replace_matching', '批次替換相同圖源')
+    }
   }
 
+  function closeReview(): void {
+    review?.close()
+    review = undefined
+  }
   function resetPreview(): void {
+    closeReview()
     if (image) {
       image.onload = image.onerror = null
       image.removeAttribute('src')
@@ -195,23 +237,40 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
     { signal },
   )
   previewButton.addEventListener('click', preview, { signal })
+  batch?.addEventListener(
+    'click',
+    () => {
+      const url = previewedUrl()
+      if (!url || !validSource(url)) return
+      const replacement = imageItem(url)
+      const plan = opts.prepareSourceReview?.(replacement)
+      if (!plan) return
+      closeReview()
+      review = openImageSourceReview({
+        trigger: batch,
+        i18n: opts.i18n,
+        replacement,
+        backTo: 'url',
+        review: {
+          ...plan,
+          apply: (ids) => previewedUrl() === url && validSource(url) && plan.apply(ids),
+        },
+      })
+    },
+    { signal },
+  )
   el.addEventListener(
     'submit',
     (event) => {
       event.preventDefault()
-      if (
-        el.hidden ||
-        signal.aborted ||
-        state !== 'ready' ||
-        address.input.value.trim() !== previewUrl
-      )
-        return
-      if (!validSource(previewUrl)) return
-      altInvalid = opts.acceptsImageAttribute?.('alt', alt.input.value) === false
+      const url = previewedUrl()
+      if (!url || !validSource(url)) return
+      altInvalid =
+        !opts.selectOnly && opts.acceptsImageAttribute?.('alt', alt.input.value) === false
       if (altInvalid) {
         refreshLocale()
         alt.input.focus()
-      } else opts.onInsert(previewUrl, alt.input.value)
+      } else opts.onInsert(url, alt.input.value)
     },
     { signal },
   )
@@ -219,12 +278,20 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
   return {
     el,
     refreshLocale,
+    clear() {
+      resetPreview()
+      address.input.value = alt.input.value = ''
+      altInvalid = false
+      refreshLocale()
+      address.input.focus()
+    },
     setActive(active: boolean) {
+      if (!active) closeReview()
       el.hidden = !active
       if (!active && state === 'loading') {
         resetPreview()
         refreshLocale()
-      }
+      } else if (active) refreshLocale()
     },
     destroy() {
       events.abort()

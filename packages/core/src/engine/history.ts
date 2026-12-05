@@ -1,7 +1,8 @@
 import type { ComponentNode, ComponentUpdate } from '../model/types.js'
+import { DEVICES } from '../model/device-visibility.js'
 import type { HistoryEntry, HistoryKind } from './types.js'
 
-function sameValue(a: unknown, b: unknown, ordered = false): boolean {
+export function sameValue(a: unknown, b: unknown, ordered = false): boolean {
   if (a === b) return true
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false
   if (
@@ -28,33 +29,47 @@ function sameValue(a: unknown, b: unknown, ordered = false): boolean {
 const empty = {}
 
 /** Compare only changed branches; declaration order can affect CSS shorthand precedence. */
-export function sameSnapshot(a: ComponentNode, b: ComponentNode): boolean {
+export function sameSnapshot(
+  a: ComponentNode,
+  b: ComponentNode,
+  orderedAttributes = true,
+): boolean {
   if (a === b) return true
   for (const key of ['id', 'type', 'tagName', 'className', 'content', 'name'] as const) {
     if (a[key] !== b[key]) return false
   }
   if (
     !!a.hidden !== !!b.hidden ||
+    (a.hiddenOn !== b.hiddenOn &&
+      DEVICES.some(
+        (device) => !!a.hiddenOn?.includes(device) !== !!b.hiddenOn?.includes(device),
+      )) ||
     !!a.locked !== !!b.locked ||
-    !sameValue(a.attributes ?? empty, b.attributes ?? empty, true) ||
+    !sameValue(a.attributes ?? empty, b.attributes ?? empty, orderedAttributes) ||
     !sameValue(a.style ?? empty, b.style ?? empty, true) ||
     !sameValue(a.responsiveStyles?.tablet ?? empty, b.responsiveStyles?.tablet ?? empty, true) ||
     !sameValue(a.responsiveStyles?.mobile ?? empty, b.responsiveStyles?.mobile ?? empty, true) ||
-    !sameValue(a.shortcode, b.shortcode)
+    !sameValue(a.shortcode, b.shortcode) ||
+    !sameValue(a.contentsSource, b.contentsSource)
   )
     return false
   if (a.children === b.children) return true
   const length = a.children?.length ?? 0
   if (length !== (b.children?.length ?? 0)) return false
   for (let i = 0; i < length; i++) {
-    if (!sameSnapshot(a.children![i]!, b.children![i]!)) return false
+    if (!sameSnapshot(a.children![i]!, b.children![i]!, orderedAttributes)) return false
   }
   return true
 }
 
 export function updateKind(patch: ComponentUpdate): HistoryKind {
   const keys = Object.keys(patch)
-  if (keys.every((key) => ['style', 'responsiveStyles', 'className'].includes(key))) return 'style'
+  if (
+    keys.every((key) =>
+      ['style', 'responsiveStyles', 'appendStyleDeclarations', 'className'].includes(key),
+    )
+  )
+    return 'style'
   if (keys.length !== 1) return 'update'
   if (patch.content !== undefined) return 'text'
   if (patch.name !== undefined) return 'rename'

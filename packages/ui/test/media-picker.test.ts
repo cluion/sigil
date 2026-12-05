@@ -37,6 +37,33 @@ function pickFile(dialog: HTMLElement, file: File): HTMLInputElement {
 const item: AssetItem = { id: 'image', name: 'Image', url: 'https://example.com/image.png' }
 
 describe('媒體來源', () => {
+  it('更換圖源共用原有替代文字，宿主拒絕圖片時可繼續選另一張', async () => {
+    const allowed = { id: 'poster', url: '/poster.webp', name: 'Poster' }
+    const onPick = vi.fn()
+    const onClose = vi.fn()
+    mountPicker({
+      assets: { list: () => [item, allowed] },
+      onSelectUrl: vi.fn(),
+      acceptsImageAttribute: (name, url) => name === 'src' && url === allowed.url,
+      onPick,
+      onClose,
+    })
+    const dialog = currentDialog()
+    tab('url').click()
+    expect(dialog.querySelector('[data-image-alt]')).toBeNull()
+    expect(dialog.querySelector('button[type=submit]')?.textContent).toBe('使用這張圖片')
+    tab('library').click()
+    await vi.waitFor(() => expect(dialog.querySelectorAll('.sigil-media-card')).toHaveLength(2))
+    const cards = dialog.querySelectorAll<HTMLButtonElement>('.sigil-media-card')
+    cards[0]!.click()
+    expect(dialog.querySelector('.sigil-media-status')?.textContent).toContain('無法儲存')
+    expect(onPick).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    cards[1]!.click()
+    expect(onPick).toHaveBeenCalledWith(allowed)
+    expect(onClose).toHaveBeenCalledOnce()
+  })
+
   it('在圖片說明組字時按 Esc 可保留草稿，組字結束才關閉視窗', () => {
     const onClose = vi.fn()
     mountPicker({ onInsertUrl: vi.fn(), onPick: vi.fn(), onClose })
@@ -306,11 +333,12 @@ describe('媒體來源', () => {
     more.click()
     expect(grid.childElementCount).toBe(72)
     expect(grid.firstElementChild).toBe(first)
-    expect(document.activeElement).toBe(grid.children[36])
+    const firstAdded = grid.querySelector('button[data-media-index="36"]')
+    expect(document.activeElement).toBe(firstAdded)
     i18n.setLocale('en')
     expect(more.textContent).toBe('Show more images')
     expect(grid.querySelector('.sigil-media-uses')?.textContent).toBe('Uses on this page: 2')
-    expect(document.activeElement).toBe(grid.children[36])
+    expect(document.activeElement).toBe(firstAdded)
     library.click()
     expect(grid.childElementCount).toBe(0)
     gate.resolve([item, { id: '2', name: 'Portrait', url: '/portrait.png' }])
@@ -446,7 +474,7 @@ describe('openMediaPicker', () => {
     search.value = ''
     search.dispatchEvent(new Event('input'))
     expect(dialog.querySelector('[aria-current=true]')?.textContent).toContain('使用中')
-    dialog.querySelector<HTMLButtonElement>('.sigil-media-card:last-child')!.click()
+    dialog.querySelectorAll<HTMLButtonElement>('.sigil-media-card')[1]!.click()
     expect(onPick).toHaveBeenCalledWith(expect.objectContaining({ url: '/print.webp' }))
   })
 
@@ -522,7 +550,7 @@ describe('openMediaPicker', () => {
     expect(document.activeElement).toBe(close)
 
     await vi.waitFor(() => expect(dialog.querySelector('.sigil-media-card')).toBeTruthy())
-    const card = dialog.querySelector('.sigil-media-card') as HTMLButtonElement
+    const preview = dialog.querySelector<HTMLButtonElement>('[data-media-preview-index]')!
     document.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Tab',
@@ -531,7 +559,7 @@ describe('openMediaPicker', () => {
         cancelable: true,
       }),
     )
-    expect(document.activeElement).toBe(card)
+    expect(document.activeElement).toBe(preview)
 
     document.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),

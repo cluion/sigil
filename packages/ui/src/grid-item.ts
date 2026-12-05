@@ -10,7 +10,7 @@ import {
 } from '@cluion/sigil-core'
 import { findComponentPath } from './component-path.js'
 import { isGrid } from './grid-columns.js'
-import { isImageLinkLayout } from './image-link.js'
+import { gridItemTarget } from './grid-item-target.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { deviceLabel } from './style-device.js'
 
@@ -111,15 +111,14 @@ export function createGridItem(
   if (device !== 'desktop') el.append(footer)
 
   let path: ComponentNode[] = []
+  let placementParent: ComponentNode | undefined
   let gridParentId: string | undefined
   function locate() {
     path = engine.getSelection() === node.id ? findComponentPath(engine.getTree(), node.id) : []
-    const selected = path.at(-1)
-    const directParent = path.at(-2)
-    const wrapped = !!selected && !!directParent && isImageLinkLayout(directParent, selected)
-    const parent = wrapped ? path.at(-3) : directParent
+    const target = gridItemTarget(path)
+    placementParent = target.placementParent
+    const { grid: parent, owner: current } = target
     gridParentId = parent?.id
-    const current = wrapped ? directParent : selected
     if (
       !current ||
       !parent ||
@@ -232,7 +231,7 @@ export function createGridItem(
     if (p.type === 'update') {
       if (p.id === node.id && (p.style || p.responsiveStyles || p.locked !== undefined)) refresh()
       else if (
-        (p.id === path.at(-2)?.id || p.id === gridParentId) &&
+        (p.id === path.at(-2)?.id || p.id === placementParent?.id || p.id === gridParentId) &&
         (p.style ||
           p.responsiveStyles ||
           p.shortcode ||
@@ -245,7 +244,10 @@ export function createGridItem(
               p.tagName)))
       )
         refresh()
-    } else if (node.type === 'image' && path.at(-2)?.tagName?.toLowerCase() === 'a') {
+    } else if (
+      node.type === 'image' &&
+      (placementParent?.tagName?.toLowerCase() === 'a' || path.at(-2)?.tagName === 'picture')
+    ) {
       refresh()
     } else if (p.type === 'insert') {
       if (!path.length && engine.getSelection() === node.id) refresh()

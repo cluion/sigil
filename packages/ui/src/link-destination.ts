@@ -1,4 +1,5 @@
-import type { ComponentNode } from '@cluion/sigil-core'
+import { isLinkDestination, type ComponentNode } from '@cluion/sigil-core'
+import { pageDevices, visibleOnDevices } from './component-path.js'
 import { resolveLinkFragment } from './link-fragment.js'
 
 export type LinkKind = 'url' | 'email' | 'tel'
@@ -13,14 +14,16 @@ export function attribute(node: ComponentNode | undefined, name: string): string
   return node?.attributes?.[attributeKey(node, name)]
 }
 
-export function isHiddenTarget(node: ComponentNode): boolean {
+export function targetDevices(node: ComponentNode, inherited = pageDevices) {
   const hidden = attribute(node, 'hidden')
-  return !!node.hidden || (hidden !== undefined && hidden.toLowerCase() !== 'until-found')
+  return hidden !== undefined && hidden.toLowerCase() !== 'until-found'
+    ? []
+    : visibleOnDevices(node, inherited)
 }
 
 export function linkKind(href: string): LinkKind {
-  if (/^mailto:/i.test(href) && validDestination(href)) return 'email'
-  if (/^tel:/i.test(href) && validDestination(href)) return 'tel'
+  if (/^mailto:/i.test(href) && isLinkDestination(href)) return 'email'
+  if (/^tel:/i.test(href) && isLinkDestination(href)) return 'tel'
   return 'url'
 }
 
@@ -40,36 +43,7 @@ export function destination(kind: LinkKind, input: string): string | undefined {
   } else {
     value = value.replace(/^(mailto|tel):/i, (scheme) => scheme.toLowerCase())
   }
-  return validDestination(value) ? value : undefined
-}
-
-function validDestination(value: string): boolean {
-  if (!value || /[\s\p{Cc}\\<>"']/u.test(value) || /%(?:0[\da-f]|1[\da-f]|7f|5c)/i.test(value))
-    return false
-  if (value.startsWith('#') || (value.startsWith('/') && !value.startsWith('//'))) return true
-  if (/^mailto:/i.test(value)) {
-    const [local, domain, ...extra] = value.slice(7).split('@')
-    if (
-      value.length - 7 > 254 ||
-      !local ||
-      local.length > 64 ||
-      !domain?.includes('.') ||
-      extra.length
-    )
-      return false
-    return (
-      local.split('.').every((part) => /^[a-z0-9!$%&*+\-=/^_`{|}~]+$/i.test(part)) &&
-      domain.split('.').every((part) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(part))
-    )
-  }
-  if (/^tel:\+?\d[\d().-]{0,31}$/i.test(value)) return true
-  if (!/^https?:\/\//i.test(value)) return false
-  try {
-    const url = new URL(value)
-    return Boolean(url.hostname) && !url.username && !url.password
-  } catch {
-    return false
-  }
+  return isLinkDestination(value) ? value : undefined
 }
 
 export function sectionHref(
@@ -78,10 +52,10 @@ export function sectionHref(
 ): string | undefined {
   try {
     const encoded = '#' + encodeURIComponent(anchor).replaceAll("'", '%27')
-    if (validDestination(encoded) && resolveLinkFragment(encoded, hasTarget) === anchor)
+    if (isLinkDestination(encoded) && resolveLinkFragment(encoded, hasTarget) === anchor)
       return encoded
     const literal = '#' + anchor
-    if (validDestination(literal) && resolveLinkFragment(literal, hasTarget) === anchor)
+    if (isLinkDestination(literal) && resolveLinkFragment(literal, hasTarget) === anchor)
       return literal
   } catch {
     // Unpaired UTF-16 surrogates have no exact URL representation.
@@ -91,32 +65,40 @@ export function sectionHref(
 export function pageTargets(root: ComponentNode, linkId: string) {
   const counts = new Map<string, number>()
   const namedAnchors = new Set<string>()
-  const targets: ComponentNode[] = []
-  function visit(node: ComponentNode, visible: boolean): void {
+  const targets: { node: ComponentNode; devices: typeof pageDevices }[] = []
+  let sourceDevices = pageDevices
+  function visit(node: ComponentNode, inherited = pageDevices): void {
     const anchor = attribute(node, 'id')
     if (anchor) counts.set(anchor, (counts.get(anchor) ?? 0) + 1)
     if (node.tagName?.toLowerCase() === 'a') {
       const name = attribute(node, 'name')
       if (name) namedAnchors.add(name)
     }
-    const shown = visible && !isHiddenTarget(node)
+    const visible = targetDevices(node, inherited)
+    if (node.id === linkId && visible.length) sourceDevices = visible
     if (
-      shown &&
+      visible.length &&
       node.id !== linkId &&
       !node.shortcode &&
       (anchor || (node.type === 'section' && node.name?.trim() && !node.locked))
     ) {
-      targets.push(node)
+      targets.push({ node, devices: visible })
     }
-    for (const child of node.children ?? []) visit(child, shown)
+    for (const child of node.children ?? []) visit(child, visible)
   }
-  visit(root, true)
+  visit(root)
   return {
     counts,
+    sourceDevices,
     hasTarget: (id: string) => counts.has(id) || namedAnchors.has(id),
-    targets: targets.filter((node) => {
-      const anchor = attribute(node, 'id')
-      return !anchor || counts.get(anchor) === 1
-    }),
+    targets: targets
+      .filter(({ node, devices }) => {
+        const anchor = attribute(node, 'id')
+        return (
+          (!anchor || counts.get(anchor) === 1) &&
+          sourceDevices.some((device) => devices.includes(device))
+        )
+      })
+      .map(({ node }) => node),
   }
 }

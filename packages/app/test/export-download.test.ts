@@ -16,7 +16,10 @@ function pending<T>() {
   return { resolve, promise }
 }
 
-function fixture(prepareDownload?: AppOptions['prepareDownload']) {
+function fixture(
+  prepareDownload?: AppOptions['prepareDownload'],
+  getExportTitle?: AppOptions['getExportTitle'],
+) {
   const original = '/media/cover.png'
   const doc: SigilDoc = {
     version: 1,
@@ -26,7 +29,13 @@ function fixture(prepareDownload?: AppOptions['prepareDownload']) {
   const mount = document.createElement('div')
   document.body.appendChild(mount)
   const save = vi.fn()
-  const app = createApp({ mount, doc, prepareDownload, store: { save, load: () => null } })
+  const app = createApp({
+    mount,
+    doc,
+    prepareDownload,
+    getExportTitle,
+    store: { save, load: () => null },
+  })
   cleanups.push(() => {
     app.destroy()
     mount.remove()
@@ -43,16 +52,72 @@ function fixture(prepareDownload?: AppOptions['prepareDownload']) {
         Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent === text)!,
       status: dialog.querySelector('[role="status"]')!,
       source: dialog.querySelector('textarea')!,
+      filename: dialog.querySelector<HTMLInputElement>('.sigil-export-filename input')!,
     }
   }
   async function downloadedHTML() {
     const blob = urls.mock.calls.at(-1)![0] as Blob
     return blob.text()
   }
-  return { app, open, original, urls, click, downloadedHTML, save }
+  const downloadedName = () => {
+    const anchor = click.mock.contexts.at(-1)
+    return anchor instanceof HTMLAnchorElement ? anchor.download : undefined
+  }
+  return { app, open, original, urls, click, downloadedHTML, downloadedName, save }
 }
 
 describe('HTML download preparation', () => {
+  it('uses the named workspace by default and validates a session-only custom filename', () => {
+    const scene = fixture(undefined, () => 'Reader title from host')
+    scene.app.setDocumentTitle('春季工作坊')
+    const dialog = scene.open()
+    expect(dialog.filename.value).toBe('春季工作坊')
+    const enter = () =>
+      dialog.filename.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    const type = (value: string) => {
+      dialog.filename.value = value
+      dialog.filename.dispatchEvent(new Event('input'))
+    }
+    type('../講義')
+    expect(dialog.filename.getAttribute('aria-invalid')).toBe('true')
+    expect(dialog.primary.disabled).toBe(true)
+    enter()
+    expect(scene.click).not.toHaveBeenCalled()
+    type('工作坊 $&.HTML')
+    expect(dialog.primary.disabled).toBe(false)
+    enter()
+    expect(scene.downloadedName()).toBe('工作坊 $&.html')
+    expect(scene.app.isDirty()).toBe(false)
+    expect(scene.app.engine.canUndo()).toBe(false)
+    dialog.button('使用頁面名稱').click()
+    expect(dialog.filename.value).toBe('春季工作坊')
+    dialog.primary.click()
+    expect(scene.downloadedName()).toBe('春季工作坊.html')
+  })
+
+  it('exports the reader title and description as text and omits a cleared description', async () => {
+    const scene = fixture(undefined, () => 'Default from host')
+    const { engine } = scene.app
+    const readerTitle = 'Open day & <workshop>'
+    const description = 'Families say "hello" & see <prints> $&'
+    engine.updatePageMetadata!(engine.toJSON().meta, { seoTitle: readerTitle, description })
+    const first = scene.open()
+    first.primary.click()
+    const downloaded = new DOMParser().parseFromString(await scene.downloadedHTML(), 'text/html')
+    expect(downloaded.title).toBe(readerTitle)
+    expect(downloaded.head.querySelector('meta[name=description]')?.getAttribute('content')).toBe(
+      description,
+    )
+    expect(downloaded.querySelector('workshop, prints')).toBeNull()
+    expect(first.source.value).toBe(scene.app.toHTML())
+    first.button('關閉').click()
+    engine.updatePageMetadata!(engine.toJSON().meta, { seoTitle: '', description: '' })
+    scene.open().primary.click()
+    const defaults = new DOMParser().parseFromString(await scene.downloadedHTML(), 'text/html')
+    expect(defaults.title).toBe('Default from host')
+    expect(defaults.head.querySelector('meta[name=description]')).toBeNull()
+  })
+
   it('uses a detached opening snapshot for one download and keeps clipboard, engine and saved data unchanged by the host', async () => {
     const gate = pending<void>()
     const embedded = 'data:image/png;base64,AA=='
@@ -61,11 +126,18 @@ describe('HTML download preparation', () => {
       expect(doc.root.attributes?.src).toBe('/media/cover.png')
       doc.root.attributes!.src = embedded
       doc.meta!.title = 'Prepared & ready'
+      doc.meta!.language = 'ar-EG'
+      doc.meta!.direction = 'rtl'
+      doc.stylesheets = [
+        { id: 'print-layout', rules: 'body > img:first-child { object-fit: cover }' },
+      ]
       return doc
     })
     const scene = fixture(prepare)
     const before = scene.app.toHTML()
     const dialog = scene.open()
+    dialog.filename.value = '確認後下載.HTML'
+    dialog.filename.dispatchEvent(new Event('input'))
     expect(prepare).not.toHaveBeenCalled()
     expect(dialog.source.value).toBe(before)
     scene.app.engine.update('photo', { attributes: { src: '/media/new.png', alt: 'New' } })
@@ -75,6 +147,7 @@ describe('HTML download preparation', () => {
     dialog.primary.click()
     expect(prepare).toHaveBeenCalledTimes(1)
     expect(dialog.primary.getAttribute('aria-disabled')).toBe('true')
+    expect(dialog.filename.readOnly).toBe(true)
     expect(dialog.status.textContent).toBe('正在準備下載檔…')
     scene.app.setLocale('en')
     expect(dialog.status.textContent).toBe('Preparing download…')
@@ -84,8 +157,14 @@ describe('HTML download preparation', () => {
     expect(scene.urls).not.toHaveBeenCalled()
     gate.resolve()
     await vi.waitFor(() => expect(scene.click).toHaveBeenCalledOnce())
+    expect(scene.downloadedName()).toBe('確認後下載.html')
     const file = await scene.downloadedHTML()
     expect(file).toContain('<title>Prepared &amp; ready</title>')
+    const downloaded = new DOMParser().parseFromString(file, 'text/html')
+    expect(downloaded.documentElement.lang).toBe('ar-EG')
+    expect(downloaded.documentElement.dir).toBe('rtl')
+    expect(downloaded.head.querySelector('style')?.textContent).toContain('body > img:first-child')
+    expect(downloaded.body.firstElementChild?.localName).toBe('img')
     expect(file).toContain(embedded)
     expect(file).not.toContain('/media/new.png')
     expect(dialog.source.value).toBe(before)

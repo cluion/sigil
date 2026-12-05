@@ -13,7 +13,11 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.()
 })
 
-function setup(fields: Partial<ComponentNode> = {}, device: ResponsiveDevice = 'desktop') {
+function setup(
+  fields: Partial<ComponentNode> = {},
+  device: ResponsiveDevice = 'desktop',
+  frame?: HTMLIFrameElement,
+) {
   const node = {
     id: 'photo',
     type: 'image',
@@ -24,7 +28,7 @@ function setup(fields: Partial<ComponentNode> = {}, device: ResponsiveDevice = '
     doc: { version: 1, root: { id: 'root', type: 'section', children: [node] } },
   })
   engine.select(node.id)
-  const control = createImageFraming(engine, node, device)
+  const control = createImageFraming(engine, node, device, undefined, frame)
   document.body.append(control.el)
   cleanups.push(() => {
     control.destroy()
@@ -68,6 +72,34 @@ function setup(fields: Partial<ComponentNode> = {}, device: ResponsiveDevice = '
     pointer,
     current: () => findNode(engine.getTree(), 'photo')!,
   }
+}
+
+function framedImage(fields: Partial<ComponentNode> = {}, src: string | null = '/source.webp') {
+  const frame = document.createElement('iframe')
+  document.body.append(frame)
+  cleanups.push(() => frame.remove())
+  const image = frame.contentDocument!.createElement('img')
+  image.dataset.sigilId = 'photo'
+  if (src !== null) image.src = src
+  image.style.cssText =
+    'width:124px;height:116px;box-sizing:border-box;padding:6px 10px;border:2px solid;object-fit:cover;object-position:23% 64%'
+  frame.contentDocument!.body.append(image)
+  const candidate = 'https://example.test/photo@2x.webp'
+  Reflect.defineProperty(image, 'complete', { value: true })
+  Reflect.defineProperty(image, 'currentSrc', { value: candidate, configurable: true })
+  Reflect.defineProperty(image, 'naturalWidth', { value: 300 })
+  Reflect.defineProperty(image, 'naturalHeight', { value: 200 })
+  vi.spyOn(image, 'getClientRects').mockReturnValue([
+    new DOMRect(0, 0, 248, 232),
+  ] as unknown as DOMRectList)
+  const preview = setup({ style: { 'object-position': '23% 64%' }, ...fields }, 'mobile', frame)
+  Reflect.defineProperty(preview.image, 'currentSrc', { value: candidate, configurable: true })
+  preview.loaded(600, 400)
+  vi.spyOn(preview.surface, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 100, 100))
+  const guide = preview.surface.querySelector<HTMLElement>('.sigil-framing-crop-guide')!
+  const views = preview.control.el.querySelector<HTMLElement>('.sigil-framing-views')!
+  const refresh = () => image.dispatchEvent(new Event('load'))
+  return { ...preview, guide, views, refresh, canvasImage: image }
 }
 
 describe('圖片構圖', () => {
@@ -357,6 +389,143 @@ describe('圖片構圖', () => {
     expect(h.input('x').value).toBe('75')
     h.surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', shiftKey: true }))
     expect(h.current().style?.['object-position']).toBe('65% 80%')
+  })
+
+  it('用畫布的實際內容框與目前解碼來源顯示裁切範圍，拖照片只在放開後寫入一次', () => {
+    const h = framedImage()
+    expect(h.views.hidden).toBe(false)
+    expect(h.image.src).toBe(h.canvasImage.currentSrc)
+    expect(parseFloat(h.guide.style.width)).toBeCloseTo((100 * 2) / 3)
+    expect(parseFloat(h.guide.style.left)).toBeCloseTo(23 / 3)
+    h.button('裁切結果').click()
+    expect(h.surface.getAttribute('aria-label')).toBe('拖曳調整裁切')
+    expect(h.button('裁切結果').getAttribute('aria-pressed')).toBe('true')
+    const start = h.engine.getTree()
+    const update = vi.spyOn(h.engine, 'update')
+    h.pointer('pointerdown', 80, 60)
+    h.pointer('pointermove', 60, 80)
+    expect(h.image.style.objectPosition).toBe('63% 64%')
+    expect(h.input('x').value).toBe('63')
+    expect(h.engine.getTree()).toBe(start)
+    h.pointer('pointerup', 60, 80)
+    expect(update).toHaveBeenCalledTimes(1)
+    expect(h.current().responsiveStyles?.mobile?.['object-position']).toBe('63% 64%')
+    h.engine.undo()
+    expect(h.engine.getTree()).toBe(start)
+    expect(h.current().style?.['object-position']).toBe('23% 64%')
+  })
+
+  it('可裁切只有 srcset 或匯入大寫 SRC 的圖片；單點結果保留宿主給定的定位', () => {
+    for (const [attributes, src] of [
+      [{ srcset: '/wide.webp 2x' }, null],
+      [{ SRC: '/source.webp' }, '/source.webp'],
+    ] as const) {
+      const h = framedImage({ attributes, style: { 'object-fit': 'cover' } }, src)
+      expect(h.views.hidden).toBe(false)
+      h.button('裁切結果').click()
+      expect(h.input('x').value).toBe('23')
+      const before = h.engine.getTree()
+      h.pointer('pointerdown', 60, 60)
+      h.pointer('pointerup', 60, 60)
+      expect(h.engine.getTree()).toBe(before)
+      expect(h.engine.canUndo()).toBe(false)
+      expect(h.current().responsiveStyles).toBeUndefined()
+    }
+  })
+
+  it('在結果按方向鍵移動照片；無裁切軸不會產生編輯紀錄', () => {
+    const h = framedImage()
+    h.button('裁切結果').click()
+    const update = vi.spyOn(h.engine, 'update')
+    h.surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp' }))
+    expect(update).not.toHaveBeenCalled()
+    h.surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true }))
+    expect(h.current().responsiveStyles?.mobile?.['object-position']).toBe('13% 64%')
+  })
+
+  it('圖片適應方式反映畫布宿主提供的 CSS，並可在目前裝置覆寫', () => {
+    const h = framedImage()
+    expect(h.input('fit').value).toBe('cover')
+    h.change('fit', 'cover')
+    expect(h.engine.canUndo()).toBe(false)
+    h.change('fit', 'fill')
+    expect(h.current().responsiveStyles?.mobile).toEqual({ 'object-fit': 'fill' })
+  })
+
+  it('失去有效畫面、resize、取消或祖先鎖定都會捨棄未完成的拖曳', () => {
+    const h = framedImage()
+    h.button('裁切結果').click()
+    const start = h.engine.getTree()
+    const gesture = () => {
+      h.pointer('pointerdown', 80, 60)
+      h.pointer('pointermove', 60, 60)
+    }
+    gesture()
+    h.surface.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    h.pointer('pointerup', 60, 60)
+    expect(h.engine.getTree()).toBe(start)
+    expect(h.image.style.objectPosition).toBe('23% 64%')
+    gesture()
+    h.canvasImage.style.width = '140px'
+    h.pointer('pointerup', 60, 60)
+    expect(h.engine.getTree()).toBe(start)
+    gesture()
+    h.pointer('pointercancel', 60, 60)
+    h.pointer('pointerup', 60, 60)
+    expect(h.engine.getTree()).toBe(start)
+    gesture()
+    h.engine.update('root', { locked: true })
+    h.pointer('pointerup', 60, 60)
+    expect(h.surface.disabled).toBe(true)
+    expect(h.current().responsiveStyles).toBeUndefined()
+  })
+
+  it('picture 祖先在拖曳途中鎖定，放開不會寫入焦點', () => {
+    const h = framedImage()
+    h.engine.insert('root', { id: 'art', type: 'section', tagName: 'picture' })
+    h.engine.move('photo', 'art')
+    expect(readImageLink(h.engine.getTree(), 'photo')).toBeNull()
+    h.button('裁切結果').click()
+    h.pointer('pointerdown', 80, 60)
+    h.pointer('pointermove', 60, 60)
+    expect(h.input('x').value).toBe('63')
+    h.engine.update('art', { locked: true })
+    const locked = h.engine.getTree()
+    h.pointer('pointerup', 60, 60)
+    expect(h.surface.disabled).toBe(true)
+    expect(h.input('x').value).toBe('23')
+    expect(h.engine.getTree()).toBe(locked)
+    h.engine.undo()
+    expect(h.surface.disabled).toBe(false)
+  })
+
+  it('不同讀取狀態、自訂定位或圖片無可見裁切時只顯示原圖', () => {
+    const h = framedImage()
+    h.loaded(600, 600)
+    expect(h.views.hidden).toBe(true)
+    h.loaded(601, 401)
+    expect(h.views.hidden).toBe(false)
+    for (const position of ['right 10px top 8px', '12px 7px']) {
+      h.canvasImage.style.objectPosition = position
+      h.refresh()
+      expect(h.views.hidden).toBe(true)
+    }
+    h.canvasImage.style.objectPosition = '50% 50%'
+    h.canvasImage.style.objectFit = 'contain'
+    h.refresh()
+    expect(h.views.hidden).toBe(true)
+    h.canvasImage.style.objectFit = 'cover'
+    h.canvasImage.style.width = '174.019px'
+    h.refresh()
+    expect(h.views.hidden).toBe(true)
+    h.canvasImage.style.width = '124px'
+    Reflect.defineProperty(h.canvasImage, 'currentSrc', {
+      value: 'https://example.test/another.webp',
+    })
+    h.refresh()
+    expect(h.image.src).toBe('https://example.test/another.webp')
+    expect(h.views.hidden).toBe(true)
+    expect(h.engine.canUndo()).toBe(false)
   })
 
   it('圖片更換或失敗時保留可操作的欄位，鎖定、過期或卸載的控制不寫入', () => {

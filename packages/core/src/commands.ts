@@ -39,7 +39,8 @@ export interface CommandDefinition {
   toolbarGroup?: 'history' | 'main' | 'end'
   /** 回傳 false 時不執行 */
   when?: (ctx: CommandContext) => boolean
-  run: (ctx: CommandContext) => void | Promise<void>
+  /** 執行時若無法完成操作，可回傳 false。 */
+  run: (ctx: CommandContext) => void | boolean | Promise<void | boolean>
 }
 
 export function defineCommand(def: CommandDefinition): CommandDefinition {
@@ -79,8 +80,7 @@ export function createCommandRegistry(commands: CommandDefinition[] = []): Comma
       const cmd = map.get(id)
       if (!cmd) return false
       if (cmd.when && !cmd.when(ctx)) return false
-      await cmd.run(ctx)
-      return true
+      return (await cmd.run(ctx)) !== false
     },
   }
 }

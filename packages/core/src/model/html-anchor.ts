@@ -12,6 +12,16 @@ export interface HtmlAnchorInfo {
   locked: boolean
 }
 
+export interface HtmlAnchorReference {
+  nodeId: string
+  attribute: string
+  value: string
+}
+
+export interface HtmlAnchorReferences extends HtmlAnchorInfo {
+  references: HtmlAnchorReference[]
+}
+
 export type HtmlAnchorResult =
   | { ok: true }
   | {
@@ -32,11 +42,14 @@ function attributeKey(attrs: Attrs, name: string): string {
     : (Object.keys(attrs).find((key) => key.toLowerCase() === name) ?? name)
 }
 
-function indexDocument(root: ComponentNode) {
+function indexDocument(root: ComponentNode, targetId?: string, omit?: ReadonlySet<string>) {
+  let target: ComponentNode | undefined
   const counts = new Map<string, number>()
   const namedAnchors = new Set<string>()
   const references: Reference[] = []
   function visit(node: ComponentNode): void {
+    if (omit?.has(node.id)) return
+    if (node.id === targetId && !target) target = node
     const attrs = node.attributes
     if (attrs) {
       const id = attrs[attributeKey(attrs, 'id')]
@@ -54,7 +67,7 @@ function indexDocument(root: ComponentNode) {
   }
   visit(root)
   const hasTarget = (id: string) => counts.has(id) || namedAnchors.has(id)
-  return { counts, namedAnchors, references, hasTarget }
+  return { counts, namedAnchors, references, hasTarget, target }
 }
 
 function resolvedId(literal: string, hasTarget: (id: string) => boolean): string {
@@ -77,12 +90,12 @@ function pointsTo(ref: Reference, name: string, hasTarget: (id: string) => boole
   return ref.value.split(/[\t\n\f\r ]+/).includes(name)
 }
 
-/** Inspect the node's authored HTML ID and its structural fragment and HTML ID references. */
-export function getHtmlAnchorInfo(root: ComponentNode, nodeId: string): HtmlAnchorInfo | undefined {
-  const node = findNode(root, nodeId)
-  if (!node || node.shortcode) return
-  const attrs = node.attributes ?? {}
-  const name = attrs[attributeKey(attrs, 'id')] ?? ''
+function describeAnchor(
+  node: ComponentNode,
+  name: string,
+  index?: ReturnType<typeof indexDocument>,
+  collect?: HtmlAnchorReference[],
+): HtmlAnchorInfo {
   const info: HtmlAnchorInfo = {
     name,
     fragment: null,
@@ -90,13 +103,61 @@ export function getHtmlAnchorInfo(root: ComponentNode, nodeId: string): HtmlAnch
     duplicate: false,
     locked: !!node.locked,
   }
-  if (!name) return info
-  const { counts, references, hasTarget } = indexDocument(root)
-  info.duplicate = (counts.get(name) ?? 0) > 1
-  if (!info.duplicate) info.fragment = fragmentFor(name, hasTarget)
-  for (const reference of references)
-    if (pointsTo(reference, name, hasTarget)) info.referenceCount++
+  if (!name || !index) return info
+  info.duplicate = (index.counts.get(name) ?? 0) > 1
+  if (!info.duplicate) info.fragment = fragmentFor(name, index.hasTarget)
+  for (const ref of index.references) {
+    if (!pointsTo(ref, name, index.hasTarget)) continue
+    info.referenceCount++
+    collect?.push({ nodeId: ref.node.id, attribute: ref.key, value: ref.value })
+  }
   return info
+}
+
+function anchorName(node: ComponentNode) {
+  const attrs = node.attributes ?? {}
+  return attrs[attributeKey(attrs, 'id')] ?? ''
+}
+
+/** Inspect the node's authored HTML ID and its structural fragment and HTML ID references. */
+export function getHtmlAnchorInfo(root: ComponentNode, nodeId: string): HtmlAnchorInfo | undefined {
+  const node = findNode(root, nodeId)
+  if (!node || node.shortcode) return
+  const name = anchorName(node)
+  return describeAnchor(node, name, name ? indexDocument(root) : undefined)
+}
+
+/** List each authored reference attribute once, retaining its spelling, value and document order. */
+export function listHtmlAnchorReferences(
+  root: ComponentNode,
+  nodeId: string,
+): HtmlAnchorReferences | undefined {
+  const index = indexDocument(root, nodeId)
+  const node = index.target
+  if (!node || node.shortcode) return
+  const references: HtmlAnchorReference[] = []
+  return { ...describeAnchor(node, anchorName(node), index, references), references }
+}
+
+/** Find surviving structured references whose current HTML target would be removed. */
+export function listHtmlReferencesAffectedByRemoval(
+  root: ComponentNode,
+  removedIds: ReadonlySet<string>,
+): HtmlAnchorReference[] {
+  if (!removedIds.size) return []
+  const remaining = indexDocument(root, undefined, removedIds)
+  if (!remaining.references.length) return []
+  const original = indexDocument(root)
+  const removed = (name: string) => original.hasTarget(name) && !remaining.hasTarget(name)
+  const removedId = (name: string) => original.counts.has(name) && !remaining.counts.has(name)
+  const affected: HtmlAnchorReference[] = []
+  for (const ref of remaining.references) {
+    const losesTarget = ref.fragment
+      ? removed(resolvedId(ref.fragment.literal, original.hasTarget))
+      : ref.value.split(/[\t\n\f\r ]+/).some(removedId)
+    if (losesTarget) affected.push({ nodeId: ref.node.id, attribute: ref.key, value: ref.value })
+  }
+  return affected
 }
 
 /** Set or clear a native node's HTML ID and update its unambiguous references in one undo step. */

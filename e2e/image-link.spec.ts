@@ -89,13 +89,30 @@ for (const viewport of [
         await activate(button(page, viewport.width === 375 ? '手機' : '平板'))
         if (compact) await more.tap()
       }
-      async function openSettings() {
+      async function openSettings(captureToolbar = false) {
         await selectPhoto(page, touch)
-        await activate(
-          page
-            .getByRole('toolbar', { name: '元件操作', exact: true })
-            .getByRole('button', { name: '圖片連結', exact: true }),
-        )
+        const action = page
+          .getByRole('toolbar', { name: '元件操作', exact: true })
+          .getByRole('button', { name: '圖片連結', exact: true })
+        if (touch) {
+          await expect(action).toBeInViewport({ ratio: 1 })
+          const hitTarget = await action.evaluate((el) => {
+            const box = el.getBoundingClientRect()
+            const hit = el.ownerDocument.elementFromPoint(
+              box.x + box.width / 2,
+              box.y + box.height / 2,
+            )
+            return { width: box.width, height: box.height, receivesTouch: el.contains(hit) }
+          })
+          expect(Math.min(hitTarget.width, hitTarget.height)).toBeGreaterThanOrEqual(44)
+          expect(hitTarget.receivesTouch).toBe(true)
+        }
+        if (captureToolbar && info.project.name === 'chromium')
+          await info.attach('studio-820-photo-toolbar', {
+            body: await page.screenshot({ animations: 'disabled' }),
+            contentType: 'image/png',
+          })
+        await activate(action)
         await expect(address).toBeFocused()
       }
       async function closeSettings() {
@@ -103,7 +120,7 @@ for (const viewport of [
         await button(page, '關閉面板').tap()
         await expect(page.locator('[data-compact-panel="settings"]')).toBeHidden()
       }
-      await openSettings()
+      await openSettings(viewport.width === 820)
       const before = await photoGeometry(image)
       await expect(address).toHaveValue('')
       await expect(wrapper).toHaveCount(0)
@@ -152,6 +169,27 @@ for (const viewport of [
         await expect(wrapper).toHaveAttribute('target', '_blank')
         await expect(wrapper).toHaveAttribute('rel', /\bnoopener\b/)
       }
+      const heading = frame(page).getByRole('heading', { name: '活動資訊', exact: true })
+      const headingId = (await heading.getAttribute('data-sigil-id'))!
+      await expect(heading).not.toHaveAttribute('id')
+      await target.selectOption(headingId)
+      await expect(wrapper).toHaveAttribute('href', '#' + encodeURIComponent('活動資訊'))
+      await expect(heading).toHaveAttribute('id', '活動資訊')
+      const reveal = settings.getByRole('button', { name: '在畫布定位區段', exact: true })
+      await activate(reveal)
+      await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+      await expect(heading).toBeInViewport()
+      await activate(button(page, '返回連結來源'))
+      await expect(image).toHaveAttribute('data-sigil-selected', '1')
+      await expect(reveal).toBeFocused()
+      await expect(target).toHaveValue(headingId)
+      await closeSettings()
+      if (compact) await more.tap()
+      await activate(undo)
+      await expect(wrapper).toHaveAttribute('href', external)
+      await expect(heading).not.toHaveAttribute('id')
+      if (compact) await more.tap()
+      await openSettings()
       await target.selectOption('activity-info')
       await expect(wrapper).toHaveAttribute('href', '#event-info')
       await expect(wrapper).not.toHaveAttribute('target', '_blank')

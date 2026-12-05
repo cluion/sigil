@@ -18,12 +18,25 @@ export function createProjectPersistence(options: {
   engine: Engine
   store: ProjectStore
   hooks?: EditorHooks
+  /** The initial document is a local working copy awaiting its first acknowledged write. */
+  initiallyDirty?: boolean
+  /** Saved reference supplied by a host that opens a recovered working copy. */
+  initialSavedDocument?: SigilDoc
   /** Observer only; exceptions must not change write outcomes or queue accounting. */
   onStateChange?: () => void
-}): ProjectPersistence & { getSavedHistoryId(): number | undefined } {
+}): ProjectPersistence & {
+  getSavedHistoryId(): number | undefined
+  getSavedDocument(): SigilDoc | undefined
+  getSavedDocumentVersion(): number | undefined
+} {
   const { engine, store, hooks } = options
   const history = engine as Partial<HistoryEngine>
-  let savedTree = engine.getTree()
+  let savedTree = options.initiallyDirty ? undefined : engine.getTree()
+  let savedMetadata = { ...engine.toJSON().meta }
+  let savedDocument =
+    options.initialSavedDocument ?? (options.initiallyDirty ? undefined : engine.toJSON())
+  if (savedDocument) savedDocument = structuredClone(savedDocument)
+  let savedVersion = savedDocument ? 0 : undefined
   let savedHistoryId: number | undefined
   let pending = 0
   let destroyed = false
@@ -39,7 +52,7 @@ export function createProjectPersistence(options: {
   }
 
   const unsubscribe = engine.subscribe((event) => {
-    if (event.type === 'patch' || event.type === 'tree') notify()
+    if (event.type === 'patch' || event.type === 'tree' || event.type === 'metadata') notify()
   })
 
   return {
@@ -50,6 +63,7 @@ export function createProjectPersistence(options: {
         typeof history.checkpointHistory === 'function' ? history.checkpointHistory() : undefined
       // Hooks and adapters receive detached data, never mutable engine/history references.
       const snapshot = structuredClone(engine.toJSON())
+      const submittedMetadata = { ...snapshot.meta }
       pending += 1
       notify()
       const result = tail.then(async () => {
@@ -61,7 +75,10 @@ export function createProjectPersistence(options: {
           if (!destroyed) {
             // Checkpoint the submitted revision, not whatever is currently being edited.
             savedTree = submittedTree
+            savedMetadata = submittedMetadata
             savedHistoryId = submittedHistoryId
+            savedDocument = structuredClone(doc)
+            savedVersion = (savedVersion ?? 0) + 1
             try {
               await runAfterSave(hooks, structuredClone(doc), engine)
             } catch {
@@ -84,8 +101,20 @@ export function createProjectPersistence(options: {
       )
       return result
     },
-    isDirty: () => engine.getTree() !== savedTree,
+    isDirty() {
+      if (engine.getTree() !== savedTree) return true
+      const current = engine.toJSON().meta
+      return (
+        current?.seoTitle !== savedMetadata?.seoTitle ||
+        current?.description !== savedMetadata?.description ||
+        current?.icon !== savedMetadata?.icon ||
+        current?.language !== savedMetadata?.language ||
+        current?.direction !== savedMetadata?.direction
+      )
+    },
     getSavedHistoryId: () => savedHistoryId,
+    getSavedDocument: () => savedDocument && structuredClone(savedDocument),
+    getSavedDocumentVersion: () => savedVersion,
     isSaving: () => pending > 0,
     destroy() {
       destroyed = true

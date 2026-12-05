@@ -37,6 +37,41 @@ describe('createBlocksPanel', () => {
     expect(box.querySelector('.sigil-block-icon')?.textContent).toBeTruthy()
   })
 
+  it('checks the actual factory result before inserting into a native list', () => {
+    const engine = createEngine({
+      doc: { version: 1, root: { id: 'r', type: 'section', tagName: 'ol', children: [] } },
+    })
+    const panel = document.createElement('div')
+    const handle = createBlocksPanel(engine, panel, document.createElement('iframe'), [
+      {
+        id: 'wrong',
+        label: '範本',
+        rootTag: 'li',
+        create: () => ({ id: 'heading', type: 'text', tagName: 'h2' }),
+      },
+      {
+        id: 'right',
+        label: '項目',
+        create: () => ({ id: 'item', type: 'text', tagName: 'li', content: '報到' }),
+      },
+    ])
+    try {
+      const click = (id: string) =>
+        panel.querySelector<HTMLButtonElement>(`.sigil-block-item[data-block-id="${id}"]`)!.click()
+      click('wrong')
+      expect(engine.getTree().children).toEqual([])
+      expect(engine.canUndo()).toBe(false)
+      expect(panel.querySelector('[role=alert]')?.textContent).toContain('請將清單項目放在清單內')
+      click('right')
+      expect(engine.getTree().children?.[0]?.content).toBe('報到')
+      expect(engine.getSelection()).toBe('item')
+      expect(panel.querySelector('[role=alert]')).toBeNull()
+    } finally {
+      handle.destroy()
+      engine.destroy()
+    }
+  })
+
   it('搜尋過濾 keywords', () => {
     const engine = createEngine({
       doc: { version: 1, root: { id: 'r', type: 'section', children: [] } },
@@ -63,6 +98,54 @@ describe('createBlocksPanel', () => {
     search.dispatchEvent(new Event('input'))
     const labels = [...box.querySelectorAll('.sigil-block-label')].map((el) => el.textContent)
     expect(labels).toEqual(['主視覺'])
+  })
+
+  it('依 ID 定位同名範本，只調整擋住該項目的篩選，並保留釘選', () => {
+    const engine = createEngine({
+      doc: { version: 1, root: { id: 'root', type: 'section', children: [] } },
+    })
+    const box = document.createElement('div')
+    document.body.append(box)
+    const blocks = ['original', 'template:copy'].map((id) => ({
+      id,
+      label: '卡片 A+B',
+      category: '活動',
+      create: () => ({ id, type: 'text' as const, content: id }),
+    }))
+    const panel = createBlocksPanel(engine, box, document.createElement('iframe'), blocks, {
+      blockPinStorageKey: false,
+    })
+    const search = box.querySelector<HTMLInputElement>('input[type=search]')!
+    const filter = box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-filter')!
+    box.querySelector<HTMLButtonElement>('.sigil-block-pin')!.click()
+    filter.click()
+    function query(term: string) {
+      search.value = term
+      search.dispatchEvent(new Event('input'))
+    }
+    query('活動')
+    expect(panel.revealBlock?.('original')).toBe(true)
+    expect(filter.getAttribute('aria-pressed')).toBe('true')
+    expect(search.value).toBe('活動')
+    query('no-match')
+    expect(panel.revealBlock?.('missing')).toBe(false)
+    box.hidden = true
+    expect(panel.revealBlock?.('template:copy')).toBe(false)
+    expect(search.value).toBe('no-match')
+    expect(filter.getAttribute('aria-pressed')).toBe('true')
+    box.hidden = false
+    expect(panel.revealBlock?.('template:copy')).toBe(true)
+    expect(filter.getAttribute('aria-pressed')).toBe('false')
+    expect(search.value).toBe('卡片 A+B')
+    expect(box.querySelector('.sigil-block-pin')?.getAttribute('aria-pressed')).toBe('true')
+    expect((document.activeElement as HTMLElement).dataset.blockId).toBe('template:copy')
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+    )
+    expect(engine.getTree().children?.map((node) => node.content)).toEqual(['template:copy'])
+    panel.destroy()
+    expect(panel.revealBlock?.('original')).toBe(false)
+    engine.destroy()
   })
 
   it('reload 後新項目出現', () => {

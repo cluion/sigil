@@ -96,6 +96,9 @@ export function createBoxSpacingField(
   el.append(toggle, sides)
 
   const groupKey = 'spacing.' + property
+  const sideNames = { top: '上方', right: '右方', bottom: '下方', left: '左方' }
+  const sideTitle = (side: BoxSide) =>
+    uiText(i18n, 'spacing.' + side, sideNames[side] + '{property}').replace('{property}', name)
   let current = node
   const fields: ReturnType<typeof sideField>[] = []
   function refresh(next: ComponentNode) {
@@ -109,11 +112,7 @@ export function createBoxSpacingField(
     wrap.className = 'sigil-box-spacing-side'
     const caption = document.createElement('label')
     caption.className = 'sigil-box-spacing-label'
-    const sideNames = { top: '上方', right: '右方', bottom: '下方', left: '左方' }
-    const title = uiText(i18n, 'spacing.' + side, sideNames[side] + '{property}').replace(
-      '{property}',
-      name,
-    )
+    const title = sideTitle(side)
     caption.textContent = title
     const controls = document.createElement('div')
     controls.className = 'sigil-box-spacing-controls'
@@ -258,7 +257,7 @@ export function createBoxSpacingField(
       },
       { signal },
     )
-    return { side, sync }
+    return { side, input, sync }
   }
   function show(open: boolean) {
     sides.hidden = !open
@@ -290,5 +289,18 @@ export function createBoxSpacingField(
     { signal },
   )
   show(expanded.has(groupKey))
-  return { el, refresh, destroy: () => events.abort() }
+  return {
+    el,
+    refresh,
+    destroy: () => events.abort(),
+    searchFields: boxSides.map((side, index) => ({
+      element: el,
+      property: property + '-' + side,
+      label: sideTitle(side),
+      reveal: () => {
+        if (sides.hidden) show(true)
+        return fields[index]?.input
+      },
+    })),
+  }
 }

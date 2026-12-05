@@ -3,11 +3,17 @@ import {
   type ComponentNode,
   type Engine,
   type I18n,
+  type ReactiveI18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { bindStyleDraft } from './style-draft.js'
-import { decorateStyleControl, type DeviceStyleValue } from './style-device.js'
+import {
+  decorateStyleControl,
+  getDeviceStyleValue,
+  updateDeviceStyle,
+  type DeviceStyleValue,
+} from './style-device.js'
 import {
   presets,
   sameTypography,
@@ -27,6 +33,25 @@ const labels = {
 }
 const presetLabels = { display: '展示標題', heading: '章節標題', body: '內文', caption: '註解' }
 const customWeight = '__sigil_custom__'
+const wrapChoices = {
+  'white-space': [
+    ['normal', '一般換行', 'Normal wrapping'],
+    ['nowrap', '不換行', 'Do not wrap'],
+    ['pre-wrap', '保留空格並換行', 'Preserve spaces and wrap'],
+    ['pre-line', '保留換行並自動折行', 'Preserve line breaks and wrap'],
+    ['pre', '保留原格式', 'Preserve formatting'],
+    ['break-spaces', '保留每個空格並換行', 'Wrap preserved spaces'],
+  ],
+  'overflow-wrap': [
+    ['normal', '依一般斷行規則', 'Normal word breaks'],
+    ['anywhere', '允許長字在任意處換行', 'Break long words anywhere'],
+    ['break-word', '允許長字換行', 'Break long words'],
+  ],
+} as const
+const wrapLabels = {
+  'white-space': ['空白與換行', 'Whitespace and wrapping'],
+  'overflow-wrap': ['長字換行', 'Long-word wrapping'],
+} as const
 
 function option(value: string, label: string) {
   const element = document.createElement('option')
@@ -63,11 +88,15 @@ export function createTypographyFields(
   signal: AbortSignal,
   i18n?: I18n,
   accepts?: AcceptsTypographyValue,
+  acceptsDeclaration?: (property: string, value: string) => boolean,
 ) {
   const el = document.createElement('div')
   el.className = 'sigil-typography-fields'
   el.dataset.typographyNode = node.id
   const t = (key: string, fallback: string) => uiText(i18n, key, fallback)
+  const locale =
+    (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? document.documentElement.lang
+  const en = /^en(?:-|$)/i.test(locale)
 
   function field(
     label: string,
@@ -101,6 +130,7 @@ export function createTypographyFields(
   }
   field(t('typography.preset', '文字排版預設'), preset, preset)
   const syncFields: ((values: ReturnType<typeof typographyValues>, locked: boolean) => void)[] = []
+  const syncWrap: ((current: ComponentNode) => void)[] = []
   const drafts: ReturnType<typeof bindStyleDraft>[] = []
   const initial = typographyValues(node, device)
 
@@ -209,6 +239,68 @@ export function createTypographyFields(
   addField('font-weight')
   addField('line-height')
   addField('letter-spacing')
+  function addWrapField(property: keyof typeof wrapChoices) {
+    const select = document.createElement('select')
+    select.dataset.styleProperty = property
+    const unset = option('', t('style.unset_short', en ? 'Not set' : '未設'))
+    const custom = option('', '')
+    custom.disabled = true
+    select.append(unset)
+    for (const [value, zh, english] of wrapChoices[property]) {
+      const item = option(value, t('style.option.' + property + '.' + value, en ? english : zh))
+      item.disabled = acceptsDeclaration?.(property, value) === false
+      select.append(item)
+    }
+    select.append(custom)
+
+    const write = (value: string) => updateDeviceStyle(engine, node.id, device, property, value)
+    let describe!: (value: DeviceStyleValue) => void
+    const row = decorateStyleControl(
+      select,
+      engine,
+      node,
+      device,
+      property,
+      getDeviceStyleValue(node, device, property),
+      i18n,
+      (refresh) => {
+        describe = refresh
+      },
+      signal,
+      () => {
+        write('')
+        select.focus({ preventScroll: true })
+      },
+    )
+    field(t('style.property.' + property, wrapLabels[property][en ? 1 : 0]), select, row)
+    select.addEventListener(
+      'change',
+      () => {
+        const selected = select.options[select.selectedIndex]
+        if (!selected || selected.disabled || select.disabled || engine.getSelection() !== node.id)
+          return
+        write(selected.value)
+      },
+      { signal },
+    )
+    syncWrap.push((current) => {
+      const value = getDeviceStyleValue(current, device, property)
+      const override = value.override ?? ''
+      custom.hidden = !override || wrapChoices[property].some(([known]) => known === override)
+      custom.value = custom.hidden ? '' : override
+      custom.textContent = custom.value
+      unset.textContent =
+        !override && value.effective
+          ? (Array.from(select.options).find((item) => item.value === value.effective)
+              ?.textContent ?? value.effective)
+          : t('style.unset_short', en ? 'Not set' : '未設')
+      select.value = override
+      select.disabled = !!current.locked
+      describe(value)
+    })
+  }
+  addWrapField('white-space')
+  addWrapField('overflow-wrap')
   preset.addEventListener(
     'change',
     () => {
@@ -234,6 +326,7 @@ export function createTypographyFields(
         ),
       ) ?? ''
     for (const sync of syncFields) sync(values, preset.disabled)
+    for (const sync of syncWrap) sync(current)
   }
   refresh(node)
   return { el, refresh }

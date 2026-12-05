@@ -576,6 +576,58 @@ describe('createPropForm', () => {
 })
 
 describe('createPropForm — media lifecycle', () => {
+  it.each([
+    ['hero', 'revised.png'],
+    ['banner', 'original.png'],
+  ])('宿主改用 %s / %s 會關閉舊的比較並保留宿主圖片', async (name, src) => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'widget',
+          type: 'shortcode',
+          shortcode: { name: 'hero', props: { src: 'original.png' } },
+        },
+      },
+    })
+    const handle = createPropForm({
+      engine,
+      node: engine.getTree(),
+      schema: [{ name: 'src', type: 'media' }],
+      assets: { list: () => [{ id: 'candidate', url: 'candidate.png' }] },
+    })
+    document.body.append(handle.el)
+    mediaCleanups.push(() => {
+      handle.destroy()
+      handle.el.remove()
+      engine.destroy()
+    })
+    handle.el.querySelector('button')!.click()
+    const dialog = document.querySelector<HTMLElement>('.sigil-media-backdrop')!
+    const inspect = () => dialog.querySelector<HTMLButtonElement>('[data-media-preview-index]')
+    await vi.waitFor(() => expect(inspect()).toBeTruthy())
+    inspect()!.click()
+    const photo = dialog.querySelector<HTMLImageElement>(
+      '[data-media-preview-photo=candidate] img',
+    )!
+    Object.defineProperties(photo, { naturalWidth: { value: 800 }, naturalHeight: { value: 600 } })
+    photo.dispatchEvent(new Event('load'))
+    dialog.querySelector<HTMLButtonElement>('[data-media-preview-action=compare]')!.click()
+    const confirm = dialog.querySelector<HTMLButtonElement>('[data-media-preview-action=pick]')!
+    expect(confirm.disabled).toBe(false)
+
+    engine.update('widget', {
+      shortcode: { name: 'hero', props: { src: 'original.png', caption: 'New' } },
+    })
+    expect(confirm.isConnected).toBe(true)
+    const next = { name, props: { src, caption: 'New' } }
+    engine.update('widget', { shortcode: next })
+    expect(dialog.isConnected).toBe(false)
+    confirm.click()
+    expect(engine.getTree().shortcode).toEqual(next)
+    expect(handle.el.querySelector('img')?.getAttribute('src')).toBe(src)
+  })
+
   it.each(['resolve', 'reject'] as const)(
     'destroy 關閉 picker，延遲 %s 與舊控制項都不再更新 engine',
     async (outcome) => {

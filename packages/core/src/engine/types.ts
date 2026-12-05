@@ -2,10 +2,13 @@ import type {
   ComponentNode,
   ComponentUpdate,
   SigilDoc,
+  SigilDocMeta,
+  PageMetadataPatch,
   Attrs,
   Style,
   ShortcodeRef,
   ResponsiveStyles,
+  ResponsiveDevice,
 } from '../model/types.js'
 import type { IdFactory } from '../model/id.js'
 
@@ -24,15 +27,23 @@ export type Patch =
       removeAttributes?: readonly string[]
       style?: Style
       responsiveStyles?: ResponsiveStyles
+      appendStyleDeclarations?: boolean
       content?: string
       className?: string
       shortcode?: ShortcodeRef
       name?: string
       locked?: boolean
       hidden?: boolean
+      hiddenOn?: ResponsiveDevice[]
     }
   | { type: 'move'; id: string; newParentId: string; beforeId: string | null }
   | { type: 'replace'; id: string; node: ComponentNode }
+
+/** Relocate an existing direct child before a sibling, or to the end. */
+export interface SiblingMove {
+  readonly id: string
+  readonly beforeId: string | null
+}
 
 /**
  * EngineEvent — subscribe 收到的事件
@@ -48,10 +59,79 @@ export type EngineEvent =
         from: ComponentNode
         patches: readonly { type: 'update'; id: string; content: string }[]
       }
+      /** Native attribute edits and any accompanying style changes. */
+      attributeChanges?: {
+        from: ComponentNode
+        patches: readonly Pick<
+          Extract<Patch, { type: 'update' }>,
+          | 'type'
+          | 'id'
+          | 'attrs'
+          | 'removeAttributes'
+          | 'style'
+          | 'responsiveStyles'
+          | 'appendStyleDeclarations'
+        >[]
+      }
+      /** Style-only updates for a renderer displaying the exact source tree. */
+      styleChanges?: {
+        from: ComponentNode
+        patches: readonly ({ type: 'update'; id: string } & Pick<
+          ComponentUpdate,
+          'style' | 'responsiveStyles' | 'appendStyleDeclarations'
+        >)[]
+      }
+      /** Device visibility edits on mounted components. */
+      visibilityChanges?: {
+        from: ComponentNode
+        patches: readonly ({ type: 'update'; id: string } & Pick<
+          ComponentUpdate,
+          'hidden' | 'hiddenOn'
+        >)[]
+      }
+      /** Metadata changes for the reviewed names of mounted siblings. */
+      layerNameChanges?: {
+        from: ComponentNode
+        patches: readonly { type: 'update'; id: string; name: string }[]
+      }
+      /** Existing children now belong to this wrapper, in document order. */
+      wrappedChildren?: {
+        from: ComponentNode
+        parentId: string
+        wrapper: ComponentNode
+        /** Mounted siblings between the first and last selected members, including both. */
+        beforeIds?: readonly string[]
+      }
+      /** The former wrapper's children now occupy its place in the parent. */
+      unwrappedChildren?: { from: ComponentNode; parentId: string; wrapper: ComponentNode }
+      /** Reuse mounted siblings when the renderer still displays the source tree. */
+      reorderedChildren?: { from: ComponentNode; parentId: string; moves: readonly SiblingMove[] }
+      /** Apply an atomic sibling transfer to a renderer displaying the exact source tree. */
+      childChanges?: {
+        from: ComponentNode
+        parentIds: readonly string[]
+        patches: readonly Extract<Patch, { type: 'move' | 'insert' | 'remove' }>[]
+      }
+      /** Install or remove a navigation subtree and its destination IDs together. */
+      linkedNavigationChanges?: {
+        from: ComponentNode
+        parentId: string
+        structure: Extract<Patch, { type: 'insert' | 'remove' }>
+        anchors: readonly Extract<Patch, { type: 'update' }>[]
+      }
+      /** Refresh an existing native navigation subtree and its linked destinations together. */
+      linkedNavigationUpdate?: {
+        from: ComponentNode
+        structure: Extract<Patch, { type: 'replace' }>
+        anchors: readonly Extract<Patch, { type: 'update' }>[]
+      }
+      /** A native list changed format, appended items or split a text item. Reuse its mounted children. */
+      listChanges?: { from: ComponentNode; patches: readonly Patch[] }
     }
   | { type: 'patch'; patch: Patch }
   | { type: 'selection'; id: string | null }
   | { type: 'history'; canUndo: boolean; canRedo: boolean }
+  | { type: 'metadata' }
 
 export interface EngineOptions {
   doc?: SigilDoc
@@ -63,10 +143,15 @@ export type HistoryKind =
   | 'insert'
   | 'remove'
   | 'move'
+  | 'reorder'
   | 'text'
   | 'replace-text'
+  | 'wrap'
+  | 'unwrap'
   | 'style'
+  | 'visibility'
   | 'rename'
+  | 'page-metadata'
   | 'hide'
   | 'show'
   | 'lock'
@@ -94,17 +179,110 @@ export interface HistoryEngine extends Engine {
   checkpointHistory(): number | undefined
 }
 
+export interface ImageSourceFocusEdits {
+  device: ResponsiveDevice
+  positions: ReadonlyMap<string, { x: number; y: number }>
+}
+
 export interface Engine {
   getTree(): ComponentNode
   toJSON(): SigilDoc
+  /** Change the reader metadata in one step while the reviewed metadata is current. */
+  updatePageMetadata?(
+    expected: Readonly<SigilDocMeta> | undefined,
+    patch: PageMetadataPatch,
+  ): boolean
   getSelection(): string | null
   insert(parentId: string, node: ComponentNode, index?: number): string
   remove(id: string): void
   update(id: string, patch: ComponentUpdate): void
+  /** Restore selected authored fields on an unlocked component while the reviewed tree is current. */
+  restoreComponentFields?(
+    expectedRoot: ComponentNode,
+    id: string,
+    fields: Pick<ComponentUpdate, 'content' | 'name'>,
+  ): boolean
   /** Apply native text changes to unlocked subtrees in a single history step. */
   updateTextContents?(updates: ReadonlyMap<string, string>): void
+  /** Retag reviewed native headings together while the captured tree is current. */
+  updateHeadingLevels?(expectedRoot: ComponentNode, levels: ReadonlyMap<string, number>): boolean
+  /** Write the named href or HTML ID attributes atomically while the captured tree is current. */
+  updateLinkAttributes?(
+    expectedRoot: ComponentNode,
+    updates: ReadonlyMap<string, { name: string; value: string }>,
+  ): boolean
+  /** Update existing native link destinations together while the reviewed tree is current. */
+  updateLinkDestinations?(
+    expectedRoot: ComponentNode,
+    updates: ReadonlyMap<string, { name: string; value: string }>,
+  ): boolean
+  /** Replace reviewed native image sources atomically while the captured tree is current. */
+  replaceImageSources?(
+    expectedRoot: ComponentNode,
+    source: string,
+    replacement: string,
+    targets: ReadonlyMap<string, string>,
+    focus?: ImageSourceFocusEdits,
+  ): boolean
+  /** Insert a navigation subtree and assign IDs to its targets in one undoable edit. */
+  insertLinkedNavigation?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    index: number,
+    nav: ComponentNode,
+    anchors: ReadonlyMap<string, { name: string; value: string }>,
+  ): boolean
+  /** Replace a reviewed native navigation subtree and write its destination IDs in one edit. */
+  updateLinkedNavigation?(
+    expectedRoot: ComponentNode,
+    nav: ComponentNode,
+    anchors: ReadonlyMap<string, { name: string; value: string }>,
+  ): boolean
+  /** Append declarations to one device layer of unlocked components in a single edit. */
+  updateStyles?(updates: ReadonlyMap<string, Style>, device: ResponsiveDevice): number
+  /** Apply only the supplied device choices to reviewed siblings in a single history step. */
+  updateDeviceVisibility?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    ids: readonly string[],
+    visible: Partial<Record<ResponsiveDevice, boolean>>,
+  ): number
+  /** Rename reviewed direct children in a single history step. Returns the count that changed. */
+  renameChildren?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    names: ReadonlyMap<string, string>,
+  ): number
   /** 以來源移除後的目的子項索引搬移，省略 index 時排在最後。 */
   move(id: string, newParentId: string, index?: number): void
+  /** Move direct children together, in document order. The index excludes the moved children. */
+  moveChildren?(
+    sourceParentId: string,
+    ids: readonly string[],
+    targetParentId: string,
+    index: number,
+  ): boolean
+  /** Insert fresh subtrees together at a destination index in one history step. */
+  insertChildren?(parentId: string, nodes: readonly ComponentNode[], index: number): boolean
+  /** Remove unlocked child subtrees together if the reviewed tree is still current. */
+  removeChildren?(expectedRoot: ComponentNode, parentId: string, ids: readonly string[]): boolean
+  /** Reorder direct children in one edit if their current order matches. Locked children divide movable ranges. */
+  reorderChildren?(
+    parentId: string,
+    expectedIds: readonly string[],
+    orderedIds: readonly string[],
+  ): boolean
+  /** Wrap adjacent children in one edit. Supply their IDs in document order and a new empty container. */
+  wrapChildren?(parentId: string, ids: readonly string[], wrapper: ComponentNode): void
+  /** Gather reviewed siblings in document order at the first selected child's position. */
+  wrapSelectedChildren?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    ids: readonly string[],
+    wrapper: ComponentNode,
+  ): void
+  /** Promote a container's children if their IDs still match the expected order. */
+  unwrapChildren?(parentId: string, wrapperId: string, expectedIds: readonly string[]): void
   batch(fn: () => void): void
   select(id: string | null): void
   undo(): void

@@ -8,11 +8,12 @@ import {
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { supportsGridColumns } from './grid-columns.js'
+import { flexWrapChoices } from './flex-options.js'
 import { uiText } from './i18n.js'
 import { writeLayoutDeclaration } from './layout-declaration.js'
 import { deviceLabel, type DeviceStyleValue } from './style-device.js'
 
-const modes = { nowrap: '不換行', wrap: '自動換行', 'wrap-reverse': '反向換行' } as const
+const modes = Object.fromEntries(flexWrapChoices.map(([value, label]) => [value, label]))
 
 export function isFlex(display = ''): boolean {
   return /^(?:flex|inline-flex|(?:inline|block)\s+flex|flex\s+(?:inline|block))$/i.test(

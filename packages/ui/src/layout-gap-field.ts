@@ -107,7 +107,9 @@ export function createLayoutGapField(
   toggle.setAttribute('aria-controls', fields.id)
   el.append(toggle, fields)
   let current = node
-  const refreshers: ((current: ComponentNode) => void)[] = []
+  const controls: ReturnType<typeof createAxis>[] = []
+  const axisTitle = (axis: Axis) =>
+    uiText(i18n, 'style.property.' + axis + '-gap', axis === 'row' ? '列間距' : '欄間距')
 
   function createAxis(axis: Axis) {
     const prop = axis + '-gap'
@@ -115,7 +117,7 @@ export function createLayoutGapField(
     field.className = 'sigil-box-spacing-side'
     const label = document.createElement('label')
     label.className = 'sigil-box-spacing-label'
-    const name = uiText(i18n, 'style.property.' + prop, axis === 'row' ? '列間距' : '欄間距')
+    const name = axisTitle(axis)
     label.textContent = name
     const controls = document.createElement('div')
     controls.className = 'sigil-box-spacing-controls'
@@ -161,7 +163,7 @@ export function createLayoutGapField(
       },
       { signal },
     )
-    return (latest: ComponentNode) => {
+    function sync(latest: ComponentNode): void {
       const value = readLayoutGap(latest, device, axis)
       const inherited = !!value.source && value.source !== device
       input.disabled = !!latest.locked
@@ -180,20 +182,21 @@ export function createLayoutGapField(
           ? uiText(i18n, 'style.override', '覆寫')
           : uiText(i18n, 'style.unset', '未設定')
     }
+    return { input, sync }
   }
 
   function refresh(latest: ComponentNode) {
     current = latest
     const display = getEffectiveStyle(latest, device).display
     el.hidden = !isFlex(display) && !isGrid(display)
-    for (const sync of refreshers) sync(latest)
+    for (const control of controls) control.sync(latest)
   }
   function show(open: boolean) {
     toggle.setAttribute('aria-expanded', String(open))
     fields.hidden = !open
     if (open) {
       expanded.add('layout-gap')
-      if (!refreshers.length) refreshers.push(...axes.map(createAxis))
+      if (!controls.length) controls.push(...axes.map(createAxis))
       refresh(current)
     } else {
       expanded.delete('layout-gap')
@@ -234,6 +237,15 @@ export function createLayoutGapField(
   })
   return {
     el,
+    searchFields: axes.map((axis, index) => ({
+      element: el,
+      property: axis + '-gap',
+      label: axisTitle(axis),
+      reveal: () => {
+        if (fields.hidden) show(true)
+        return controls[index]?.input
+      },
+    })),
     destroy() {
       events.abort()
       unsubscribe()

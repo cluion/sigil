@@ -67,6 +67,15 @@ function isLogical(key: string, property: BoxProperty): boolean {
   )
 }
 
+export function isBoxSpacingDeclaration(name: string, property: BoxProperty): boolean {
+  const key = name.toLowerCase()
+  return (
+    key === property ||
+    boxSides.some((side) => key === property + '-' + side) ||
+    isLogical(key, property)
+  )
+}
+
 function emptySide(): SideValue {
   return { value: '', declaration: null, source: null, hasOverride: false, unresolved: false }
 }

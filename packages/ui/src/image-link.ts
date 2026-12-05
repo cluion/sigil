@@ -2,6 +2,7 @@ import {
   createId,
   createTypeRegistry,
   getEffectiveStyle,
+  isImageLinkLayout,
   type ComponentNode,
   type ComponentUpdate,
   type Engine,
@@ -13,6 +14,7 @@ import {
 import { findComponentPath, hasDocumentChildren } from './component-path.js'
 import { attribute, attributeKey, destination } from './link-destination.js'
 import { isGrid } from './grid-columns.js'
+import { isMobileImagePicture } from './mobile-image-source.js'
 import { isFlex } from './flex-wrap-field.js'
 
 export interface ImageLinkOptions {
@@ -62,7 +64,7 @@ function display(node: ComponentNode, device: ResponsiveDevice) {
   return key ? style[key]!.trim().toLowerCase() : ''
 }
 
-function sizedInside(value: string) {
+export function sizedInside(value: string) {
   return /^(?:auto|none|initial|unset|inherit|revert(?:-layer)?|[+-]?(?:0+(?:\.0*)?|\.0+)(?:[a-z]+|%)?)$/i.test(
     value.trim(),
   )
@@ -126,27 +128,14 @@ function layout(parent: ComponentNode, image: ComponentNode) {
   return { edit, box }
 }
 
-/** The one-image layout box survives saving and can remain after clearing its href. */
-export function isImageLinkLayout(link: ComponentNode, image: ComponentNode): boolean {
-  const child = link.children?.[0]
-  return (
-    attribute(link, marker) === markerValue &&
-    link.type === 'section' &&
-    link.tagName?.toLowerCase() === 'a' &&
-    !link.shortcode &&
-    !link.content &&
-    link.children?.length === 1 &&
-    child?.id === image.id &&
-    child.type === 'image' &&
-    (child.tagName ?? 'img').toLowerCase() === 'img' &&
-    !child.shortcode &&
-    link.style?.['grid-template-columns'] === 'minmax(0, 1fr)' &&
-    link.style?.['grid-template-rows'] === 'minmax(0, 1fr)' &&
-    ['grid', 'inline-grid', 'none'].includes(link.style.display ?? '')
-  )
-}
+export { isImageLinkLayout } from '@cluion/sigil-core'
 
-function canUnwrap(link: ComponentNode, image: ComponentNode, parent: ComponentNode) {
+function canUnwrap(
+  link: ComponentNode,
+  image: ComponentNode,
+  item: ComponentNode,
+  parent: ComponentNode,
+) {
   const own = isImageLinkLayout(link, image)
   if (
     !['section', 'text'].includes(link.type) ||
@@ -155,7 +144,7 @@ function canUnwrap(link: ComponentNode, image: ComponentNode, parent: ComponentN
     link.hidden ||
     link.content ||
     link.children?.length !== 1 ||
-    link.children[0] !== image
+    link.children[0] !== item
   )
     return false
   if (
@@ -198,10 +187,10 @@ function canUnwrap(link: ComponentNode, image: ComponentNode, parent: ComponentN
 function inspect(root: ComponentNode, imageId: string, options?: ImageLinkOptions) {
   const path = findComponentPath(root, imageId)
   const image = path.at(-1)
-  const parent = path.at(-2)
+  const directParent = path.at(-2)
   if (
     !image ||
-    !parent ||
+    !directParent ||
     image.type !== 'image' ||
     tag(image, options) !== 'img' ||
     image.children?.length ||
@@ -210,7 +199,11 @@ function inspect(root: ComponentNode, imageId: string, options?: ImageLinkOption
     attribute(image, 'tabindex') !== undefined
   )
     return null
-  const ancestors = path.slice(0, -1)
+  const grouped = isMobileImagePicture(directParent, image)
+  const item = grouped ? directParent : image
+  const ancestors = path.slice(0, grouped ? -2 : -1)
+  const parent = ancestors.at(-1)
+  if (!parent) return null
   if (
     path.some(
       (node) =>
@@ -244,6 +237,7 @@ function inspect(root: ComponentNode, imageId: string, options?: ImageLinkOption
   const canRemove = canEdit && !!link && !shared && attribute(link, 'href') !== undefined
   return {
     image,
+    item,
     parent,
     linkParent: ancestors[linkIndex - 1],
     state: { link, canEdit, shared, canRemove },
@@ -293,6 +287,7 @@ export function setImageLink(
   if (!current?.state.canEdit) return false
   const {
     image,
+    item,
     parent,
     state: { link },
   } = current
@@ -308,10 +303,10 @@ export function setImageLink(
     anchor.attributes[marker] = markerValue
     Object.assign(anchor, box)
   }
-  const index = parent.children!.indexOf(image)
+  const index = parent.children!.indexOf(item)
   engine.batch(() => {
     engine.insert(parent.id, anchor, index)
-    engine.move(imageId, anchor.id)
+    engine.move(item.id, anchor.id)
     if (Object.keys(edit).length) engine.update(imageId, edit)
   })
   return true
@@ -328,7 +323,7 @@ export function removeImageLink(
     linkParent,
     state: { link },
   } = current
-  if (!linkParent || !canUnwrap(link, current.image, linkParent)) {
+  if (!linkParent || !canUnwrap(link, current.image, current.item, linkParent)) {
     engine.batch(() => engine.update(link.id, { removeAttributes: ['href'] }))
     return true
   }
@@ -346,7 +341,7 @@ export function removeImageLink(
   }
   const wasLinkSelected = engine.getSelection() === link.id
   engine.batch(() => {
-    engine.move(imageId, linkParent.id, index)
+    engine.move(current.item.id, linkParent.id, index)
     if (Object.keys(edit).length) engine.update(imageId, edit)
     engine.remove(link.id)
     if (wasLinkSelected) engine.select(imageId)

@@ -1,6 +1,5 @@
 import {
   createId,
-  findNode,
   getEffectiveStyle,
   type ComponentNode,
   type Engine,
@@ -8,7 +7,22 @@ import {
   type ResponsiveDevice,
   type Style,
 } from '@cluion/sigil-core'
+import { findComponentPath } from './component-path.js'
+import { attribute } from './link-destination.js'
 import { uiText } from './i18n.js'
+import {
+  panImageCrop,
+  parseImageFocus as position,
+  type FocusPoint,
+  type ImageCrop,
+  type ImageSize,
+} from './image-crop-geometry.js'
+import {
+  createCropView,
+  observeCanvasImage,
+  sameImageFrame,
+  type CanvasImageFrame,
+} from './image-framing-preview.js'
 import { isImageLinkLayout, readImageLink } from './image-link.js'
 import { getDeviceStyleValue } from './style-device.js'
 
@@ -16,35 +30,13 @@ const ratios = ['1 / 1', '4 / 3', '16 / 9', '3 / 4'] as const
 const fitChoices = { cover: '填滿裁切', contain: '完整顯示', fill: '伸展填滿' } as const
 const heightProperties = ['height', 'min-height', 'max-height'] as const
 const frameProperties = ['aspect-ratio', ...heightProperties, 'object-fit'] as const
-type FocusPoint = { x: number; y: number }
 
 export function supportsImageFraming(node: ComponentNode): boolean {
   return node.type === 'image' && !node.shortcode && (node.tagName ?? 'img').toLowerCase() === 'img'
 }
 
-function percent(value: string, axis: 'x' | 'y'): number | undefined {
-  const keywords = axis === 'x' ? ['left', 'center', 'right'] : ['top', 'center', 'bottom']
-  const keyword = keywords.indexOf(value)
-  if (keyword >= 0) return keyword * 50
-  if (!/^\+?(?:\d+(?:\.\d*)?|\.\d+)%$/.test(value)) return
-  const number = Number.parseFloat(value)
-  return number <= 100 ? number : undefined
-}
-
-function position(value = 'center'): FocusPoint | undefined {
-  const words = value.trim().toLowerCase().split(/\s+/)
-  if (words.length > 2) return
-  let [horizontal = 'center', vertical = 'center'] = words
-  if (
-    horizontal === 'top' ||
-    horizontal === 'bottom' ||
-    vertical === 'left' ||
-    vertical === 'right'
-  )
-    [horizontal, vertical] = [vertical, horizontal]
-  const x = percent(horizontal, 'x')
-  const y = percent(vertical, 'y')
-  if (x !== undefined && y !== undefined) return { x, y }
+function isImageSourceAttribute(name: string): boolean {
+  return ['src', 'srcset', 'sizes'].includes(name.toLowerCase())
 }
 
 function normalizedRatio(value: string | undefined) {
@@ -76,6 +68,7 @@ export function createImageFraming(
   node: ComponentNode,
   device: ResponsiveDevice,
   i18n?: I18n,
+  canvasFrame?: HTMLIFrameElement,
 ) {
   const t = (key: string, fallback: string) => uiText(i18n, 'framing.' + key, fallback)
   const events = new AbortController()
@@ -169,7 +162,9 @@ export function createImageFraming(
       const current = selected()
       const value = input.valueAsNumber
       if (current && Number.isFinite(value) && value >= 0 && value <= 100) {
-        const point = position(getEffectiveStyle(current, device)['object-position']) ?? {
+        const point = position(
+          measured?.position ?? getEffectiveStyle(current, device)['object-position'],
+        ) ?? {
           x: 50,
           y: 50,
         }
@@ -198,7 +193,7 @@ export function createImageFraming(
       'click',
       () => {
         const current = selected()
-        if (!current || current.locked) return
+        if (!current || !canEdit(current)) return
         const layout = resetLayout ? imageLayout(current) : undefined
         if (layout && !layout.canEdit) return
         engine.batch(() => {
@@ -213,7 +208,19 @@ export function createImageFraming(
   }
   const resetFocus = resetButton(['object-position'])
   const resetFrame = resetButton(frameProperties, true)
-  el.append(title, modes, photo, missing, hint, custom, axes, actions)
+  const view = createCropView(
+    surface,
+    image,
+    marker,
+    hint,
+    () => {
+      cancelGesture()
+      sync()
+    },
+    signal,
+  )
+  const canvasImage = observeCanvasImage(canvasFrame, node.id, sync, signal)
+  el.append(title, modes, view.group, photo, missing, hint, custom, axes, actions)
 
   let src: string | undefined
   let loaded = false
@@ -221,16 +228,42 @@ export function createImageFraming(
   let layoutId: string | undefined
   let pointer: number | undefined
   let draft: FocusPoint | undefined
+  let measured: CanvasImageFrame | undefined
+  let pan: { focus: FocusPoint; crop: ImageCrop; size: ImageSize; x: number; y: number } | undefined
+  const previewObserver =
+    typeof ResizeObserver === 'undefined'
+      ? undefined
+      : new ResizeObserver(() => {
+          if (pan && !samePreviewSize(pan.size)) {
+            cancelGesture()
+            sync()
+          }
+        })
+  previewObserver?.observe(surface)
 
+  let inspectedTree: ComponentNode | undefined
+  let imageNode: ComponentNode | undefined
+  let pathLocked = false
+  let imageLink: ReturnType<typeof readImageLink>
   function selected(): ComponentNode | undefined {
     if (signal.aborted || engine.getSelection() !== node.id) return
-    const current = findNode(engine.getTree(), node.id)
-    if (current && supportsImageFraming(current)) return current
+    const tree = engine.getTree()
+    if (tree !== inspectedTree) {
+      const path = findComponentPath(tree, node.id)
+      const target = path.at(-1)
+      imageNode = target && supportsImageFraming(target) ? target : undefined
+      pathLocked = path.some((entry) => entry.locked)
+      imageLink = imageNode ? readImageLink(tree, node.id) : null
+      inspectedTree = tree
+    }
+    return imageNode
+  }
+  function canEdit(current: ComponentNode): boolean {
+    return current === selected() && !pathLocked
   }
   function imageLayout(current: ComponentNode) {
-    const state = readImageLink(engine.getTree(), current.id)
-    if (state?.link && isImageLinkLayout(state.link, current))
-      return { link: state.link, canEdit: state.canEdit }
+    if (imageLink?.link && isImageLinkLayout(imageLink.link, current))
+      return { link: imageLink.link, canEdit: imageLink.canEdit }
   }
   function clearStyle(current: ComponentNode, keys: readonly string[]): void {
     const changes: Style = {}
@@ -248,8 +281,10 @@ export function createImageFraming(
   }
   function commitFocus(point: FocusPoint): void {
     const current = selected()
-    if (!current || current.locked) return
-    const old = position(getEffectiveStyle(current, device)['object-position'])
+    if (!current || !canEdit(current)) return
+    const old = position(
+      measured?.position ?? getEffectiveStyle(current, device)['object-position'],
+    )
     if (point.x === old?.x && point.y === old.y) return
     update(current, { 'object-position': point.x + '% ' + point.y + '%' })
   }
@@ -258,7 +293,7 @@ export function createImageFraming(
     () => {
       const current = selected()
       const value = ratios.find((value) => ratio.input.value === value)
-      if (!current || current.locked || !value) return
+      if (!current || !value || !canEdit(current)) return
       const layout = imageLayout(current)
       if (layout && !layout.canEdit) return
       const effective = getEffectiveStyle(current, device)
@@ -288,8 +323,8 @@ export function createImageFraming(
     () => {
       const current = selected()
       const value = fit.input.value
-      if (!current || current.locked || !Object.hasOwn(fitChoices, value)) return
-      if ((getEffectiveStyle(current, device)['object-fit'] ?? 'fill') !== value)
+      if (!current || !Object.hasOwn(fitChoices, value) || !canEdit(current)) return
+      if ((measured?.fit || getEffectiveStyle(current, device)['object-fit'] || 'fill') !== value)
         update(current, { 'object-fit': value })
     },
     { signal },
@@ -301,6 +336,7 @@ export function createImageFraming(
       marker.style.left = point.x + '%'
       marker.style.top = point.y + '%'
     }
+    view.paint(point)
     for (const [field, value] of [
       [x, point?.x],
       [y, point?.y],
@@ -312,8 +348,12 @@ export function createImageFraming(
   function sync(): void {
     if (signal.aborted) return
     const current = selected()
-    const locked = !current || !!current.locked
-    const nextSrc = current?.attributes?.src?.trim() ?? ''
+    const locked = !current || !canEdit(current)
+    const authoredSrc = (current && attribute(current, 'src')?.trim()) || ''
+    const actual = current ? canvasImage(authoredSrc) : undefined
+    if (!sameImageFrame(measured, actual)) cancelGesture()
+    measured = actual
+    const nextSrc = actual?.src || authoredSrc
     if (src !== nextSrc) {
       editing = undefined
       cancelGesture()
@@ -332,16 +372,17 @@ export function createImageFraming(
     const preset = allowsAspectRatio(style) && allowsAspectRatio(box) && normalizedRatio(frame)
     ratioOther.textContent = frame ? t('custom', '自訂') + ' · ' + frame : t('original', '原有尺寸')
     ratio.input.value = preset || ''
-    const mode = style['object-fit'] || 'fill'
+    const mode = measured?.fit || style['object-fit'] || 'fill'
     fitOther.textContent = t('custom', '自訂') + ' · ' + mode
     fitOther.hidden = Object.hasOwn(fitChoices, mode)
     fit.input.value = fitOther.hidden ? mode : ''
-    const value = style['object-position']
+    const value = measured?.position ?? style['object-position']
     if (locked || value !== lastPosition) editing = undefined
     lastPosition = value
     const point = draft ?? position(value)
     custom.hidden = !!point
     if (!point) custom.textContent = t('custom_position', '自訂焦點') + ' · ' + value
+    view.sync(loaded ? measured : undefined, point, t)
     displayPoint(point)
     for (const control of [fit.input, x.input, y.input]) control.disabled = locked
     ratio.input.disabled = locked || !!(layout && !layout.canEdit)
@@ -363,7 +404,6 @@ export function createImageFraming(
       if (!src || !image.naturalWidth || !image.naturalHeight) return
       loaded = true
       failed = false
-      surface.style.width = (176 * image.naturalWidth) / image.naturalHeight + 'px'
       sync()
     },
     { signal },
@@ -379,7 +419,27 @@ export function createImageFraming(
     { signal },
   )
 
+  function samePreviewSize(size: ImageSize): boolean {
+    const rect = surface.getBoundingClientRect()
+    return size.width === rect.width && size.height === rect.height
+  }
+
   function pointAt(event: PointerEvent): FocusPoint | undefined {
+    if (pan) {
+      if (!samePreviewSize(pan.size)) return
+      const point = panImageCrop(
+        pan.crop,
+        pan.focus,
+        pan.size,
+        event.clientX - pan.x,
+        event.clientY - pan.y,
+      )
+      if (!point) return
+      return {
+        x: point.x === pan.focus.x ? point.x : Math.round(point.x),
+        y: point.y === pan.focus.y ? point.y : Math.round(point.y),
+      }
+    }
     const box = image.getBoundingClientRect()
     if (!box.width || !box.height) return
     const coordinate = (n: number) => Math.min(100, Math.max(0, Math.round(n * 100)))
@@ -391,6 +451,8 @@ export function createImageFraming(
   function cancelGesture(): void {
     const previous = pointer
     pointer = undefined
+    if (pan) surface.style.cursor = 'grab'
+    pan = undefined
     draft = undefined
     if (previous !== undefined && surface.hasPointerCapture?.(previous))
       surface.releasePointerCapture(previous)
@@ -399,11 +461,24 @@ export function createImageFraming(
     'pointerdown',
     (event) => {
       if (pointer !== undefined || event.button !== 0 || surface.disabled || !selected()) return
+      editing?.blur()
+      const wasResult = view.isResult()
+      sync()
+      if (wasResult) {
+        const crop = view.crop()
+        const focus = measured && position(measured.position)
+        const size = surface.getBoundingClientRect()
+        if (!view.isResult() || !crop || !focus || !size.width || !size.height) return
+        pan = { focus, crop, size, x: event.clientX, y: event.clientY }
+      }
       const point = pointAt(event)
       if (!point) return
-      editing?.blur()
+      // Keep WebKit's compatibility mousedown from moving focus away during the drag.
+      event.preventDefault()
+      surface.focus({ preventScroll: true })
       pointer = event.pointerId
       draft = point
+      if (pan) surface.style.cursor = 'grabbing'
       surface.setPointerCapture?.(pointer)
       displayPoint(point)
     },
@@ -424,6 +499,8 @@ export function createImageFraming(
   surface.addEventListener(
     'pointerup',
     (event) => {
+      if (pointer !== event.pointerId) return
+      sync()
       if (pointer !== event.pointerId) return
       const point = pointAt(event)
       cancelGesture()
@@ -483,14 +560,15 @@ export function createImageFraming(
         return
       event.preventDefault()
       event.stopPropagation()
-      const point = position(getEffectiveStyle(current, device)['object-position']) ?? {
-        x: 50,
-        y: 50,
-      }
-      const step = event.shiftKey ? 10 : 1
+      const point = position(
+        measured?.position ?? getEffectiveStyle(current, device)['object-position'],
+      ) ?? { x: 50, y: 50 }
+      const result = view.isResult()
+      const crop = result ? view.crop() : undefined
+      const step = (event.shiftKey ? 10 : 1) * (result ? -1 : 1)
       commitFocus({
-        x: Math.min(100, Math.max(0, point.x + delta[0] * step)),
-        y: Math.min(100, Math.max(0, point.y + delta[1] * step)),
+        x: crop?.width === 1 ? point.x : Math.min(100, Math.max(0, point.x + delta[0] * step)),
+        y: crop?.height === 1 ? point.y : Math.min(100, Math.max(0, point.y + delta[1] * step)),
       })
     },
     { signal },
@@ -506,8 +584,6 @@ export function createImageFraming(
     }
     x.caption.textContent = t('x', '水平焦點 (%)')
     y.caption.textContent = t('y', '垂直焦點 (%)')
-    surface.setAttribute('aria-label', t('point', '在原圖設定焦點'))
-    hint.textContent = t('focus_hint', '點選原圖或輸入百分比調整焦點。')
     missing.textContent = t('unavailable', '無法預覽原圖')
     resetFocus.textContent =
       device === 'desktop' ? t('reset_focus', '清除焦點設定') : t('inherit_focus', '沿用上層焦點')
@@ -537,8 +613,8 @@ export function createImageFraming(
         event.patch.style ||
         event.patch.responsiveStyles ||
         event.patch.locked !== undefined ||
-        event.patch.attrs?.src !== undefined ||
-        event.patch.removeAttributes?.some((key) => key.toLowerCase() === 'src')
+        Object.keys(event.patch.attrs ?? {}).some(isImageSourceAttribute) ||
+        event.patch.removeAttributes?.some(isImageSourceAttribute)
       ) {
         cancelGesture()
         sync()
@@ -550,6 +626,7 @@ export function createImageFraming(
     refreshLocale,
     destroy() {
       cancelGesture()
+      previewObserver?.disconnect()
       events.abort()
       unsubscribe()
     },

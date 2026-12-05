@@ -68,6 +68,7 @@ class AuthTest extends TestCase
             ->assertRedirect('/activities');
         $this->assertAuthenticatedAs($user);
         $this->putJson('/sigil/pages/activity', ['baseRevision' => 0])->assertStatus(419);
+        $this->putJson('/sigil/pages/activity/name', ['baseName' => null, 'name' => 'Draft'])->assertStatus(419);
         $this->postJson('/sigil/assets')->assertStatus(419);
         $this->postJson('/logout')->assertStatus(419);
         $this->post('/logout', ['_token' => session()->token()])->assertRedirect('/login');

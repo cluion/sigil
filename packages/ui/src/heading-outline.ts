@@ -7,41 +7,54 @@ import {
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { pageDevices } from './component-path.js'
+import { attribute } from './link-destination.js'
+import {
+  authoredHeadingTitle,
+  headingTextPart,
+  hiddenHeadingContent,
+  visibleSectionDevices,
+} from './layer-section.js'
 
 const PAGE_SIZE = 40
+const NEARBY_HEADINGS = 5
 
 interface OutlineOptions {
   document?: Document
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
+  onReviewHeadingLevels?: (trigger: HTMLButtonElement) => void
+  onInsertTableOfContents?: (trigger: HTMLButtonElement) => void
   onActivate: (id: string) => void
 }
 
 interface Heading {
   id: string
-  level: string
+  level: number
   title: string
-}
-
-function attribute(node: ComponentNode, key: string): string | undefined {
-  const attrs = node.attributes
-  if (!attrs) return
-  if (Object.hasOwn(attrs, key)) return attrs[key]
-  const spelling = Object.keys(attrs).find((name) => name.toLowerCase() === key)
-  return spelling === undefined ? undefined : attrs[spelling]
+  position: number
+  branchEnd: number
+  container?: string
+  context: string
+  contextKey: string
+  repeated?: boolean
+  occurrence?: number
 }
 
 function indexHeadings(root: ComponentNode, richText?: OutlineOptions['richText']) {
   const headings: Heading[] = []
   const titleSources = new Set<string>()
+  const contextSources = new Set<string>()
 
-  function visit(node: ComponentNode, parentText?: string[]): void {
-    if (
-      node.hidden ||
-      attribute(node, 'hidden') !== undefined ||
-      attribute(node, 'aria-hidden')?.trim().toLowerCase() === 'true'
-    )
-      return
+  function visit(
+    node: ComponentNode,
+    parentText?: string[],
+    inherited = pageDevices,
+    container?: string,
+  ): void {
+    if (hiddenHeadingContent(node)) return
+    const visible = visibleSectionDevices(node, inherited)
+    if (!visible.length) return
     const tag = node.tagName?.toLowerCase()
     const level = tag?.match(/^h([1-6])$/)?.[1]
     // A host resolver may switch an existing heading or branch into rich text after an edit.
@@ -54,33 +67,94 @@ function indexHeadings(root: ComponentNode, richText?: OutlineOptions['richText'
     )
       return
 
-    const entry = level ? { id: node.id, level, title: '' } : undefined
+    const firstHeading = headings.length
+    const entry: Heading | undefined = level
+      ? {
+          id: node.id,
+          level: Number(level),
+          title: '',
+          position: firstHeading,
+          branchEnd: 0,
+          container,
+          context: '',
+          contextKey: '',
+        }
+      : undefined
     if (entry) headings.push(entry)
+    const namedContainer =
+      !entry && node !== root && node.children?.length
+        ? node.name?.trim() || attribute(node, 'aria-label')?.trim()
+        : undefined
     const text: string[] | undefined = entry ? [] : parentText
-    if (text) {
-      if (tag === 'br') text.push(' ')
-      else if (tag === 'img' || (!tag && node.type === 'image'))
-        text.push(attribute(node, 'alt') ?? '')
-      else if (node.content) text.push(node.content)
-    }
-    for (const child of node.children ?? []) visit(child, text)
+    if (text) text.push(headingTextPart(node, tag))
+    for (const child of node.children ?? [])
+      visit(child, text, visible, namedContainer || container)
     if (entry && text) {
       const content = text.join('')
       parentText?.push(content)
-      entry.title =
-        content.replace(/\s+/g, ' ').trim() ||
-        attribute(node, 'aria-label')?.trim() ||
-        node.name?.trim() ||
-        ''
-    }
+      entry.title = authoredHeadingTitle(node, content)
+    } else if (node !== root && headings.length > firstHeading) contextSources.add(node.id)
   }
 
   visit(root)
-  return { headings, titleSources }
+  const parents: Heading[] = []
+  const groups = new Map<string, Heading[]>()
+  for (const heading of headings) {
+    while (parents.length && parents.at(-1)!.level >= heading.level)
+      parents.pop()!.branchEnd = heading.position
+    const title = fold(heading.title)
+    const trail = parents.map((parent) => parent.title)
+    if (heading.container) trail.push(heading.container)
+    const seen = new Set([title, ''])
+    heading.context = trail
+      .filter((part) => {
+        const key = fold(part)
+        if (seen.has(key)) return false
+        seen.add(key)
+        return true
+      })
+      .join(' › ')
+    heading.contextKey = fold(heading.context)
+    const group = groups.get(title)
+    if (group) group.push(heading)
+    else groups.set(title, [heading])
+    heading.branchEnd = headings.length
+    parents.push(heading)
+  }
+
+  for (const group of groups.values()) {
+    if (group.length < 2) continue
+    const places = new Map<string, Heading[]>()
+    for (const heading of group) {
+      heading.repeated = true
+      const key = `H${heading.level} ${heading.contextKey}`
+      const place = places.get(key)
+      if (place) place.push(heading)
+      else places.set(key, [heading])
+    }
+    for (const place of places.values()) {
+      if (place.length < 2) continue
+      place.forEach((heading, position) => {
+        heading.occurrence = position + 1
+      })
+    }
+  }
+  return { rootId: root.id, headings, titleSources, contextSources }
+}
+
+function expandedHeadings(headings: Heading[], collapsed: ReadonlySet<string>): Heading[] {
+  if (!collapsed.size) return headings
+  const visible: Heading[] = []
+  for (let position = 0; position < headings.length;) {
+    const heading = headings[position]!
+    visible.push(heading)
+    position = collapsed.has(heading.id) ? heading.branchEnd : position + 1
+  }
+  return visible
 }
 
 function fold(value: string): string {
-  return value.normalize('NFKC').toLowerCase().trim()
+  return value.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
 }
 
 export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
@@ -93,7 +167,11 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   const input = doc.createElement('input')
   input.type = 'search'
   input.className = 'sigil-input sigil-heading-outline-search'
-  controls.append(input)
+  const back = doc.createElement('button')
+  back.type = 'button'
+  back.className = 'sigil-btn sigil-btn--ghost sigil-heading-outline-back'
+  back.hidden = true
+  controls.append(input, back)
   const status = doc.createElement('div')
   status.className = 'sigil-heading-outline-status'
   status.setAttribute('role', 'status')
@@ -110,11 +188,35 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   more.className = 'sigil-btn sigil-heading-outline-more'
   more.hidden = true
   results.append(list, more)
-  el.append(controls, status, results)
+  function outlineAction(suffix: string, open?: (trigger: HTMLButtonElement) => void) {
+    if (!open) return
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = 'sigil-btn sigil-btn--ghost sigil-heading-outline-' + suffix
+    button.setAttribute('aria-haspopup', 'dialog')
+    button.addEventListener('click', () => {
+      if (!button.isConnected || el.hidden || el.closest('[hidden],[inert]')) return
+      button.focus({ preventScroll: true })
+      open(button)
+    })
+    return button
+  }
+  const reviewButton = outlineAction('review', opts.onReviewHeadingLevels)
+  const contentsButton = outlineAction('contents', opts.onInsertTableOfContents)
+  if (reviewButton || contentsButton) {
+    const summary = doc.createElement('div')
+    summary.className = 'sigil-heading-outline-summary'
+    summary.append(status)
+    if (reviewButton) summary.append(reviewButton)
+    if (contentsButton) summary.append(contentsButton)
+    el.append(controls, summary, results)
+  } else el.append(controls, status, results)
 
   const events = new AbortController()
   const { signal } = events
   const items = new Map<string, ReturnType<typeof makeItem>>()
+  const collapsed = new Set<string>()
+  let collapseRoot: string | undefined
   let index: ReturnType<typeof indexHeadings> | undefined
   let limit = PAGE_SIZE
   let composing = false
@@ -122,6 +224,16 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   let lastControl: HTMLElement = input
   let tabStop: HTMLButtonElement | undefined
   let untitled = ''
+  let location:
+    | {
+        id: string
+        selection: string | null
+        rootId: string
+        control: HTMLElement
+        resultScroll: number
+        panelScroll: number
+      }
+    | undefined
 
   function makeItem(id: string) {
     const item = doc.createElement('li')
@@ -135,25 +247,45 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
     badge.className = 'sigil-heading-outline-level'
     const title = doc.createElement('span')
     title.className = 'sigil-heading-outline-title'
-    button.append(badge, title)
-    item.append(button)
-    return { item, button, badge, title }
+    const context = doc.createElement('span')
+    context.className = 'sigil-heading-outline-context'
+    context.hidden = true
+    const label = doc.createElement('span')
+    label.className = 'sigil-heading-outline-label'
+    label.append(title, context)
+    button.append(badge, label)
+    const toggle = doc.createElement('button')
+    toggle.type = 'button'
+    toggle.className = 'sigil-heading-outline-toggle'
+    toggle.dataset.headingBranch = id
+    toggle.tabIndex = -1
+    toggle.hidden = true
+    item.append(button, toggle)
+    return { item, button, badge, title, context, toggle }
   }
 
   function syncSelection(): void {
     if (el.hidden) return
     const id = engine.getSelection()
-    const next = id ? items.get(id)?.button : undefined
-    if (next === currentButton) return
-    currentButton?.removeAttribute('aria-current')
-    next?.setAttribute('aria-current', 'true')
+    const related = location && location.selection === id ? location.id : undefined
+    const next = items.get(related ?? id ?? '')?.button
+    if (next !== currentButton) currentButton?.removeAttribute('aria-current')
+    const state = related && related !== id ? 'location' : 'true'
+    if (next && next.getAttribute('aria-current') !== state)
+      next.setAttribute('aria-current', state)
     currentButton = next
   }
 
   function setTabStop(button?: HTMLButtonElement): void {
     if (tabStop === button) return
-    if (tabStop) tabStop.tabIndex = -1
-    if (button) button.tabIndex = 0
+    function updateTabStop(row: HTMLButtonElement | undefined, tabIndex: number): void {
+      if (!row) return
+      row.tabIndex = tabIndex
+      const toggle = items.get(row.dataset.headingId!)?.toggle
+      if (toggle && !toggle.hidden) toggle.tabIndex = tabIndex
+    }
+    updateTabStop(tabStop, -1)
+    updateTabStop(button, 0)
     tabStop = button
   }
 
@@ -170,26 +302,52 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
 
   function headingButton(target: EventTarget | null): HTMLButtonElement | undefined {
     const button = target as HTMLButtonElement | null
-    if (button?.dataset?.headingId && list.contains(button)) return button
+    if (!button?.dataset || !list.contains(button)) return
+    if (button.dataset.headingId) return button
+    if (button.dataset.headingBranch) return items.get(button.dataset.headingBranch)?.button
   }
 
   function render(): void {
     if (el.hidden || composing || signal.aborted) return
+    const active = doc.activeElement
     index ??= indexHeadings(engine.getTree(), opts.richText)
-    const terms = fold(input.value).split(/\s+/).filter(Boolean)
-    const matches = terms.length
-      ? index.headings.filter((heading) => {
-          const label = fold(`H${heading.level} ${heading.title || untitled}`)
-          return terms.every((term) => label.includes(term))
-        })
-      : index.headings
-    const message = countText(matches.length, terms.length > 0)
+    if (collapseRoot !== index.rootId) {
+      collapsed.clear()
+      collapseRoot = index.rootId
+    }
+    const previousLocation = location
+    const near =
+      previousLocation && previousLocation.rootId === index.rootId
+        ? index.headings.findIndex(({ id }) => id === previousLocation.id)
+        : -1
+    if (near < 0) location = undefined
+    const terms = location ? [] : fold(input.value).split(/\s+/).filter(Boolean)
+    const browse = !location && !terms.length
+    let matches = index.headings
+    if (browse) matches = expandedHeadings(matches, collapsed)
+    else if (!location)
+      matches = matches.filter((heading) => {
+        const label = fold(`H${heading.level} ${heading.title || untitled}`)
+        return terms.every((term) => label.includes(term) || heading.contextKey.includes(term))
+      })
+    input.hidden = !!location
+    back.hidden = !location
+    if (reviewButton) reviewButton.hidden = !!location
+    if (contentsButton) contentsButton.hidden = !!location
+    let message = location
+      ? uiText(opts.i18n, 'layers.outline_location', '目前章節與附近標題')
+      : countText(matches.length, terms.length > 0)
+    if (browse && matches.length < index.headings.length)
+      message = uiText(opts.i18n, 'layers.outline_visible_count', '顯示 {count}／{total} 個標題')
+        .replace('{count}', String(matches.length))
+        .replace('{total}', String(index.headings.length))
     if (status.textContent !== message) status.textContent = message
 
-    const active = doc.activeElement
     const focused = headingButton(active)
     const previousIndex = focused ? Array.from(list.children).indexOf(focused.parentElement!) : -1
-    const page = matches.slice(0, limit)
+    const page = location
+      ? index.headings.slice(Math.max(0, near - NEARBY_HEADINGS), near + NEARBY_HEADINGS + 1)
+      : matches.slice(0, limit)
     const ids = new Set(page.map((heading) => heading.id))
     for (const [id, row] of items) {
       if (ids.has(id)) continue
@@ -199,27 +357,58 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
     page.forEach((heading, position) => {
       const row = items.get(heading.id) ?? makeItem(heading.id)
       items.set(heading.id, row)
-      if (row.button.dataset.level !== heading.level) {
-        row.button.dataset.level = heading.level
-        row.badge.textContent = 'H' + heading.level
+      const level = String(heading.level)
+      if (row.button.dataset.level !== level) {
+        row.button.dataset.level = level
+        row.badge.textContent = 'H' + level
       }
       const title = heading.title || untitled
       if (row.title.textContent !== title) row.title.textContent = title
-      const label = 'H' + heading.level + ' ' + title
+      const caption = `H${level} ${title}`
+      const captionKey = terms.length ? fold(caption) : ''
+      const matchedCaption = terms.every((term) => captionKey.includes(term))
+      let context = heading.repeated || !matchedCaption ? heading.context : ''
+      if (heading.occurrence) {
+        const occurrence = uiText(opts.i18n, 'layers.outline_occurrence', '第 {count} 處').replace(
+          '{count}',
+          String(heading.occurrence),
+        )
+        context = context ? `${context} · ${occurrence}` : occurrence
+      }
+      row.context.hidden = !context
+      if (row.context.textContent !== context) row.context.textContent = context
+      const label = context ? `${caption} · ${context}` : caption
       if (row.button.getAttribute('aria-label') !== label)
         row.button.setAttribute('aria-label', label)
+      const branchSize = heading.branchEnd - heading.position - 1
+      row.toggle.hidden = !browse || branchSize < 1
+      row.toggle.tabIndex = !row.toggle.hidden && row.button === tabStop ? 0 : -1
+      if (!row.toggle.hidden) {
+        const folded = collapsed.has(heading.id)
+        row.toggle.setAttribute('aria-expanded', String(!folded))
+        const text = folded
+          ? uiText(opts.i18n, 'layers.outline_expand', '展開「{title}」的子標題')
+          : uiText(opts.i18n, 'layers.outline_collapse', '收合「{title}」的子標題')
+        row.toggle.setAttribute(
+          'aria-label',
+          text.replace('{title}', () => (context ? `${title} · ${context}` : title)),
+        )
+      }
       if (row.item !== list.children[position])
         list.insertBefore(row.item, list.children[position] ?? null)
     })
-    more.hidden = matches.length <= limit
+    more.hidden = !!location || matches.length <= limit
     syncSelection()
     const first = list.firstElementChild?.querySelector('button')
     setTabStop(tabStop && list.contains(tabStop) ? tabStop : (currentButton ?? first ?? undefined))
-    if (focused && doc.activeElement !== focused) {
+    if (focused && (doc.activeElement !== active || (active as HTMLElement).hidden)) {
       const row = list.children[Math.min(previousIndex, page.length - 1)]
-      const next = list.contains(focused) ? focused : (row?.querySelector('button') ?? input)
+      const next = list.contains(focused)
+        ? focused
+        : (row?.querySelector('button') ?? (location ? back : input))
       next.focus({ preventScroll: true })
     } else if (active === more && more.hidden) (tabStop ?? input).focus({ preventScroll: true })
+    if (previousLocation && !location && active === back) input.focus({ preventScroll: true })
   }
 
   function refresh(patch?: Patch): void {
@@ -228,6 +417,7 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       patch?.type === 'update' &&
       index &&
       !index.titleSources.has(patch.id) &&
+      !(patch.name !== undefined && index.contextSources.has(patch.id)) &&
       Object.keys(patch).every((key) =>
         ['type', 'id', 'content', 'name', 'locked'].includes(key),
       ) &&
@@ -239,9 +429,13 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   }
 
   function refreshLocale(): void {
-    const label = uiText(opts.i18n, 'layers.outline_search', '搜尋標題')
+    const label = uiText(opts.i18n, 'layers.outline_search', '搜尋標題或區段')
+    if (reviewButton)
+      reviewButton.textContent = uiText(opts.i18n, 'heading_review.title', '檢查標題層級')
+    if (contentsButton) contentsButton.textContent = uiText(opts.i18n, 'toc.title', '插入頁面目錄')
     input.placeholder = label
     input.setAttribute('aria-label', label)
+    back.textContent = uiText(opts.i18n, 'layers.outline_back', '返回標題清單')
     more.textContent = uiText(opts.i18n, 'layers.outline_more', '顯示更多標題')
     untitled = uiText(opts.i18n, 'layers.outline_untitled', '未命名標題')
     render()
@@ -257,10 +451,61 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   function focus(): void {
     if (el.hidden) return
     const target =
-      el.contains(lastControl) && !lastControl.hidden ? lastControl : (tabStop ?? input)
+      el.contains(lastControl) && !lastControl.hidden
+        ? lastControl
+        : (tabStop ?? (location ? back : input))
     target.focus({ preventScroll: true })
   }
 
+  function reveal(id: string): boolean {
+    if (el.hidden) return false
+    index ??= indexHeadings(engine.getTree(), opts.richText)
+    if (!index.headings.some((heading) => heading.id === id)) return false
+    const previous = location?.rootId === index.rootId ? location : undefined
+    location = {
+      id,
+      selection: engine.getSelection(),
+      rootId: index.rootId,
+      control: previous?.control ?? lastControl,
+      resultScroll: previous?.resultScroll ?? results.scrollTop,
+      panelScroll: previous?.panelScroll ?? el.parentElement?.scrollTop ?? 0,
+    }
+    composing = false
+    render()
+    const row = items.get(id)?.button
+    if (!row) return false
+    row.focus({ preventScroll: true })
+    row.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    return true
+  }
+
+  function returnToList(search = false): void {
+    const previous = location
+    location = undefined
+    render()
+    const button = previous?.control
+    const heading = button?.dataset.headingId
+    const branch = button?.dataset.headingBranch
+    const control = heading
+      ? items.get(heading)?.button
+      : branch
+        ? items.get(branch)?.toggle
+        : button
+    const target = !search && control && el.contains(control) && !control.hidden ? control : input
+    if (previous) {
+      results.scrollTop = previous.resultScroll
+      if (el.parentElement) el.parentElement.scrollTop = previous.panelScroll
+    }
+    target.focus({ preventScroll: true })
+  }
+
+  back.addEventListener('click', () => returnToList(), { signal })
+  function setCollapsed(id: string, folded: boolean): void {
+    if (collapsed.has(id) === folded) return
+    if (folded) collapsed.add(id)
+    else collapsed.delete(id)
+    render()
+  }
   input.addEventListener(
     'compositionstart',
     () => {
@@ -304,8 +549,11 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   list.addEventListener(
     'click',
     (event) => {
-      const button = (event.target as Element).closest<HTMLButtonElement>('[data-heading-id]')
-      if (button) activate(button)
+      const target = (event.target as Element).closest<HTMLButtonElement>('button')
+      if (target?.dataset.headingBranch && !target.hidden) {
+        target.focus({ preventScroll: true })
+        setCollapsed(target.dataset.headingBranch, target.getAttribute('aria-expanded') === 'true')
+      } else if (target?.dataset.headingId) activate(target)
     },
     { signal },
   )
@@ -326,13 +574,14 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       const first = list.firstElementChild?.querySelector('button')
       const last = list.lastElementChild?.querySelector('button')
       const button = headingButton(target)
-      if (event.key === 'Escape' && input.value) {
+      if (event.key === 'Escape' && location) returnToList()
+      else if (event.key === 'Escape' && input.value) {
         input.value = ''
         query()
         input.focus()
       } else if (target === input && event.key === 'Enter') {
         if (first) activate(first)
-      } else if (target === input && event.key === 'ArrowDown') first?.focus()
+      } else if ((target === input || target === back) && event.key === 'ArrowDown') first?.focus()
       else if (target === more && event.key === 'ArrowUp') last?.focus()
       else if (button) {
         const item = button.parentElement!
@@ -344,7 +593,8 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
             break
           }
           case 'ArrowUp': {
-            const previous = item.previousElementSibling?.querySelector('button') ?? input
+            const previous =
+              item.previousElementSibling?.querySelector('button') ?? (location ? back : input)
             previous.focus()
             break
           }
@@ -354,8 +604,17 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
           case 'End':
             last?.focus()
             break
+          case 'ArrowRight':
+          case 'ArrowLeft': {
+            const id = button.dataset.headingId!
+            const toggle = items.get(id)?.toggle
+            if (!toggle || toggle.hidden) return
+            setCollapsed(id, event.key === 'ArrowLeft')
+            break
+          }
           case 'Enter':
           case ' ':
+            if (target !== button) return
             activate(button)
             break
           default:
@@ -375,6 +634,8 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
     refreshLocale,
     syncSelection,
     focus,
+    focusSearch: () => returnToList(true),
+    reveal,
     setVisible(visible: boolean) {
       if (el.hidden === !visible) return
       el.hidden = !visible

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createEngine, toHTML, type ComponentNode } from '@cluion/sigil-core'
 import {
+  createLayoutGapPatch,
   isLayoutGapValue,
   ownLayoutGap,
   readLayoutGap,
@@ -149,5 +150,32 @@ describe('layout gaps', () => {
     setUniformGap(locked, 'cards', 'desktop', '8px')
     setLayoutGap(locked, 'cards', 'desktop', 'row', '2px')
     expect(locked.canUndo()).toBe(false)
+  })
+
+  it('appends two edited axes in one step while preserving the shorthand and other devices', () => {
+    const engine = engineWith({
+      style: { gap: '8px 16px' },
+      responsiveStyles: {
+        tablet: { gap: '12px', color: 'navy' },
+        mobile: { 'GRID-ROW-GAP': '2px', gap: '5px', color: 'purple' },
+      },
+    })
+    const previous = engine.getTree()
+    const patch = createLayoutGapPatch(previous, 'mobile', { row: '18px', column: '24px' })!
+    engine.update('cards', patch)
+    const current = engine.getTree()
+    expect(current.style).toBe(previous.style)
+    expect(current.responsiveStyles?.tablet).toBe(previous.responsiveStyles?.tablet)
+    expect(Object.entries(current.responsiveStyles!.mobile!)).toEqual([
+      ['gap', '5px'],
+      ['color', 'purple'],
+      ['row-gap', '18px'],
+      ['column-gap', '24px'],
+    ])
+    expect(readLayoutGap(current, 'mobile', 'row').value).toBe('18px')
+    expect(readLayoutGap(current, 'mobile', 'column').value).toBe('24px')
+    engine.undo()
+    expect(engine.getTree()).toBe(previous)
+    expect(engine.canUndo()).toBe(false)
   })
 })

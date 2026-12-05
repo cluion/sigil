@@ -6,9 +6,85 @@ import {
   autoScrollNearEdge,
   computeDrop,
   computeDropForMove,
+  startInsertDrag,
   startMoveDrag,
 } from '../src/dnd.js'
 import { createEngine, type ComponentNode, type Patch } from '@cluion/sigil-core'
+import { setMobileImageSource } from '../src/mobile-image-source.js'
+import { createLayerDrag } from '../src/layer-drag.js'
+
+function mountDragFrame(doc: Document) {
+  const frame = document.createElement('iframe')
+  Object.defineProperty(frame, 'contentDocument', { value: doc })
+  frame.getBoundingClientRect = () => new DOMRect(0, 0, 300, 300)
+  document.body.append(frame)
+  return frame
+}
+
+it('rechecks a layer destination after a lazy block factory changes it', () => {
+  const engine = createEngine({
+    doc: {
+      version: 1,
+      root: { id: 'page', type: 'section', children: [{ id: 'destination', type: 'section' }] },
+    },
+  })
+  const iframe = mountDragFrame(document.implementation.createHTMLDocument())
+  const tree = document.createElement('div')
+  const row = document.createElement('div')
+  row.className = 'sigil-layer-row'
+  row.dataset.layerId = 'destination'
+  row.getBoundingClientRect = () => new DOMRect(440, 80, 200, 40)
+  tree.append(row)
+  document.body.append(tree)
+  const hitTest = document.elementFromPoint
+  document.elementFromPoint = () => row
+  const layer = createLayerDrag({
+    engine,
+    tree,
+    scrollBox: () => tree,
+    canStart: () => true,
+    label: (node) => node.id,
+    onStart: () => {},
+    onMoved: () => {},
+  })
+  const factory = vi.fn((): ComponentNode => {
+    engine.update('destination', { locked: true })
+    return { id: 'new-block', type: 'text', tagName: 'p' }
+  })
+  const inserted = vi.fn()
+  const ended = vi.fn()
+  const drag = startInsertDrag({
+    engine,
+    iframe,
+    node: factory,
+    pointerId: 1,
+    origin: { x: 350, y: 100 },
+    layers: layer.dropTarget,
+    onInsert: inserted,
+    onEnd: ended,
+  })
+  const pointer = (type: string) =>
+    window.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: 500, clientY: 100 }))
+  try {
+    pointer('pointermove')
+    expect(row.dataset.layerDrop).toBe('inside')
+    expect(factory).not.toHaveBeenCalled()
+    pointer('pointerup')
+    expect(factory).toHaveBeenCalledOnce()
+    expect(inserted).not.toHaveBeenCalled()
+    expect(ended).toHaveBeenCalledOnce()
+    expect(engine.getTree().children).toEqual([
+      { id: 'destination', type: 'section', locked: true },
+    ])
+    expect(row.hasAttribute('data-layer-drop')).toBe(false)
+  } finally {
+    drag.cancel()
+    document.elementFromPoint = hitTest
+    iframe.remove()
+    tree.remove()
+    engine.destroy()
+  }
+})
 
 const tree: ComponentNode = {
   id: 'root',
@@ -247,6 +323,125 @@ describe('畫布移動', () => {
   }
   const hitRect = new DOMRect(50, 50, 100, 100)
 
+  it('在手機圖旁插入或排序時使用圖片外的位置，拖放保留整組圖源與原圖選取', () => {
+    const page: ComponentNode = {
+      id: 'page',
+      type: 'section',
+      children: [
+        { id: 'title', type: 'text' },
+        { id: 'photo', type: 'image', attributes: { src: '/desktop.png' } },
+        { id: 'target', type: 'section' },
+      ],
+    }
+    const engine = createEngine({ doc: { version: 1, root: page } })
+    expect(setMobileImageSource(engine, 'photo', '/mobile.png')).toBe(true)
+    engine.select('photo')
+    const original = engine.getTree()
+    const picture = original.children![1]!
+    const photoFrame = mockIframe({ width: 300, height: 300, hitId: 'photo', hitRect })
+    expect(computeDrop(photoFrame, original, 60, 100)).toMatchObject({
+      parentId: page.id,
+      index: 1,
+      hitId: 'photo',
+      mode: 'sibling',
+    })
+    expect(computeDropForMove(photoFrame, original, 'title', 140, 100)).toMatchObject({
+      parentId: page.id,
+      index: 1,
+      mode: 'sibling',
+    })
+    expect(computeDropForMove(photoFrame, original, 'photo', 60, 100)).toBeNull()
+    expect(computeDropForMove(photoFrame, original, picture.id, 60, 100)).toBeNull()
+    const shared: ComponentNode = {
+      ...page,
+      children: [
+        {
+          id: 'shared',
+          type: 'section',
+          tagName: 'a',
+          attributes: { href: '/workshop' },
+          children: [picture, { id: 'caption', type: 'text', content: '活動詳情' }],
+        },
+        { id: 'target', type: 'section' },
+      ],
+    }
+    const targetFrame = mockIframe({ width: 300, height: 300, hitId: 'target', hitRect })
+    expect(computeDrop(photoFrame, shared, 60, 100)).toBeNull()
+    expect(computeDropForMove(targetFrame, shared, 'photo', 100, 100)).toBeNull()
+    expect(computeDropForMove(targetFrame, shared, 'shared', 100, 100)?.parentId).toBe('target')
+    const linked: ComponentNode = {
+      ...page,
+      children: [
+        {
+          id: 'link',
+          type: 'section',
+          tagName: 'a',
+          attributes: { href: '/workshop' },
+          children: [picture],
+        },
+        {
+          id: 'other-link',
+          type: 'section',
+          tagName: 'a',
+          attributes: { href: '/other' },
+          children: [{ id: 'target', type: 'section' }],
+        },
+      ],
+    }
+    expect(computeDropForMove(targetFrame, linked, 'photo', 100, 100)).toBeNull()
+    const doc = document.implementation.createHTMLDocument()
+    const hit = doc.createElement('section')
+    hit.setAttribute('data-sigil-id', 'target')
+    hit.getBoundingClientRect = () => hitRect
+    doc.body.append(hit)
+    doc.elementFromPoint = () => hit
+    const iframe = mountDragFrame(doc)
+    const drop = vi.fn()
+    startMoveDrag({ engine, iframe, id: 'photo', pointerId: 1, startX: 0, startY: 0, onDrop: drop })
+    for (const type of ['pointermove', 'pointerup'])
+      window.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: 100, clientY: 100 }))
+    expect(engine.getTree().children?.map((child) => child.id)).toEqual(['title', 'target'])
+    expect(engine.getTree().children![1]!.children?.[0]).toBe(picture)
+    expect(engine.getSelection()).toBe('photo')
+    expect(drop).toHaveBeenCalledExactlyOnceWith(true)
+    engine.undo()
+    expect(engine.getTree()).toBe(original)
+    engine.destroy()
+    iframe.remove()
+  })
+
+  it('不會在 authored picture 的來源與 fallback 之間插入，也不能拖出 fallback', () => {
+    const authored: ComponentNode = {
+      id: 'page',
+      type: 'section',
+      children: [
+        {
+          id: 'picture',
+          type: 'section',
+          tagName: 'picture',
+          children: [
+            {
+              id: 'source',
+              type: 'section',
+              tagName: 'source',
+              attributes: { srcset: '/mobile.png' },
+            },
+            { id: 'photo', type: 'image' },
+          ],
+        },
+        { id: 'target', type: 'section' },
+      ],
+    }
+    const to = (hitId: string) => mockIframe({ width: 300, height: 300, hitId, hitRect })
+    expect(computeDrop(to('photo'), authored, 60, 100)).toBeNull()
+    expect(computeDrop(to('source'), authored, 100, 100)).toBeNull()
+    expect(computeDropForMove(to('target'), authored, 'photo', 100, 100)).toBeNull()
+    expect(computeDropForMove(to('target'), authored, 'picture', 100, 100)).toMatchObject({
+      parentId: 'target',
+      mode: 'child',
+    })
+  })
+
   it.each([
     ['locked', 'c'],
     ['held', 'c'],
@@ -274,10 +469,7 @@ describe('畫布移動', () => {
     hit.getBoundingClientRect = () => hitRect
     doc.body.append(hit)
     doc.elementFromPoint = () => hit
-    const iframe = {
-      contentDocument: doc,
-      getBoundingClientRect: () => new DOMRect(0, 0, 300, 300),
-    } as HTMLIFrameElement
+    const iframe = mountDragFrame(doc)
     function drag() {
       startMoveDrag({ engine, iframe, id: 'a', pointerId: 1, startX: 0, startY: 0 })
       pointer('pointermove', 140)
@@ -302,5 +494,54 @@ describe('畫布移動', () => {
     pointer('pointerup', 60)
     expect(engine.getTree()).toBe(root)
     expect(engine.canRedo()).toBe(true)
+    iframe.remove()
+  })
+
+  it('cancels with Escape and removes temporary drag UI while preserving the host cursor', () => {
+    const engine = createEngine({ doc: { version: 1, root } })
+    const doc = document.implementation.createHTMLDocument()
+    const hit = doc.createElement('span')
+    hit.dataset.sigilId = 'c'
+    hit.getBoundingClientRect = () => hitRect
+    doc.body.append(hit)
+    doc.elementFromPoint = () => hit
+    const iframe = mountDragFrame(doc)
+    const previousCursor = document.body.style.cursor
+    document.body.style.cursor = 'crosshair'
+    const cancelled = vi.fn()
+    const drag = startMoveDrag({
+      engine,
+      iframe,
+      id: 'a',
+      pointerId: 1,
+      startX: 100,
+      startY: 100,
+      onCancel: cancelled,
+    })
+    const pointer = (type: string, x: number) =>
+      window.dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: x, clientY: 100 }))
+    try {
+      pointer('pointermove', 101)
+      expect(document.querySelector('.sigil-drag-feedback')).toBeNull()
+      pointer('pointermove', 140)
+      expect(document.querySelector('.sigil-drag-feedback')?.getAttribute('data-placement')).toBe(
+        'after',
+      )
+      expect(doc.querySelector('[data-sigil-drop-indicator]')).not.toBeNull()
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }))
+      pointer('pointerup', 140)
+      expect(cancelled).toHaveBeenCalledOnce()
+      expect(document.querySelector('.sigil-drag-feedback')).toBeNull()
+      expect(doc.querySelector('[data-sigil-drop-indicator]')).toBeNull()
+      expect(doc.querySelector('[data-sigil-guides]')).toBeNull()
+      expect(document.body.style.cursor).toBe('crosshair')
+      expect(engine.getTree()).toBe(root)
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      drag.cancel()
+      iframe.remove()
+      document.body.style.cursor = previousCursor
+      engine.destroy()
+    }
   })
 })

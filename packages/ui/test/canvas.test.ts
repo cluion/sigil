@@ -7,6 +7,8 @@ import {
   type ComponentNode,
 } from '@cluion/sigil-core'
 import { createCanvas, type CanvasOptions } from '../src/canvas.js'
+import { searchPageText } from '../src/page-text-search.js'
+import { setMobileImageSource, removeMobileImageSource } from '../src/mobile-image-source.js'
 import type { RichTextAdapter, RichTextEditContext } from '../src/index.js'
 
 const doc = { version: 1 as const, root: { id: 'r', type: 'section', children: [] } }
@@ -65,6 +67,10 @@ function waitIframeLoad(iframe: HTMLIFrameElement): Promise<void> {
   })
 }
 
+function nextCanvasFrame(iframe: HTMLIFrameElement): Promise<void> {
+  return new Promise((resolve) => iframe.contentWindow!.requestAnimationFrame(() => resolve()))
+}
+
 describe('畫布行內編輯操作', () => {
   async function setup(children: ComponentNode[], options: CanvasOptions = {}) {
     const engine = createEngine({
@@ -103,6 +109,937 @@ describe('畫布行內編輯操作', () => {
       },
     }
   }
+
+  async function searchCanvas(children: ComponentNode[]) {
+    const ui = await setup(children)
+    const box = new DOMRect(12, 24, 38, 16)
+    const geometry = vi
+      .spyOn(Object.getPrototypeOf(ui.frame.createRange()), 'getClientRects')
+      .mockReturnValue([box])
+    for (const el of [ui.canvas.iframe, ui.canvas.iframe.parentElement!]) {
+      Object.defineProperties(el, {
+        clientWidth: { configurable: true, value: 400 },
+        clientHeight: { configurable: true, value: 320 },
+      })
+    }
+    return {
+      ...ui,
+      matches: (query: string) => searchPageText(ui.engine.getTree(), query),
+      cleanup() {
+        geometry.mockRestore()
+        ui.cleanup()
+      },
+    }
+  }
+
+  it('edits only the selected occurrence in a mixed prefix, keeping its children mounted through cancel and commit', async () => {
+    const ui = await searchCanvas([
+      {
+        id: 'copy',
+        type: 'text',
+        tagName: 'p',
+        content: '🌲 春季 / 春季',
+        children: [
+          {
+            id: 'booking',
+            type: 'text',
+            tagName: 'a',
+            content: '春季場次',
+            attributes: { href: '#events' },
+          },
+        ],
+      },
+    ])
+    try {
+      const [first, second] = ui.matches('春季')
+      const link = ui.element('booking')
+      expect(ui.canvas.canEditTextMatch?.({ ...second!, start: 1, end: 2 })).toBe(false)
+      expect(ui.canvas.canEditTextMatch?.(second!)).toBe(true)
+      expect(ui.engine.getSelection()).toBeNull()
+      expect(ui.canvas.editTextMatch?.(second!)).toBe(true)
+      const range = ui.frame.getSelection()!.getRangeAt(0)
+      expect(range.startOffset).toBe(second!.start)
+      expect(range.endOffset).toBe(second!.end)
+      expect(range.toString()).toBe('春季')
+      const input = ui.frame.activeElement as HTMLElement
+      expect(input.parentElement).toBe(ui.element('copy'))
+      input.textContent = '草稿'
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(ui.actions.hasAttribute('hidden')).toBe(true)
+      expect(document.activeElement?.closest('[role=toolbar]')).toBe(
+        ui.edit.closest('[role=toolbar]'),
+      )
+      expect(ui.engine.canUndo()).toBe(false)
+      expect(ui.element('copy').firstChild?.textContent).toBe(second!.content)
+      expect(ui.element('booking')).toBe(link)
+      expect(ui.canvas.editTextMatch?.(first!)).toBe(true)
+      ;(ui.frame.activeElement as HTMLElement).textContent = '🌲 夏季 / 春季'
+      ui.done.click()
+      expect(document.activeElement?.closest('[role=toolbar]')).toBe(
+        ui.edit.closest('[role=toolbar]'),
+      )
+      expect(ui.engine.getTree().children![0]!.content).toBe('🌲 夏季 / 春季')
+      expect(ui.element('booking')).toBe(link)
+      expect(ui.canvas.editTextMatch?.(second!)).toBe(false)
+      ui.engine.undo()
+      expect(ui.engine.getTree().children![0]!.content).toBe(second!.content)
+      expect(ui.engine.canUndo()).toBe(false)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('protects the range against host redirection and lets authors retry a save when a host unlocks the draft', async () => {
+    const ui = await searchCanvas([
+      {
+        id: 'group',
+        type: 'section',
+        children: [
+          { id: 'title', type: 'text', content: 'Hello' },
+          { id: 'button', type: 'button', tagName: 'button', content: 'Hello 🙂 Hello' },
+        ],
+      },
+    ])
+    try {
+      const hit = ui.matches('Hello').at(-1)!
+      const stop = ui.engine.subscribe((event) => {
+        if (event.type === 'selection' && event.id === 'button') ui.engine.select('title')
+      })
+      expect(ui.canvas.editTextMatch?.(hit)).toBe(false)
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(ui.engine.getSelection()).toBe('title')
+      stop()
+      expect(ui.canvas.editTextMatch?.(hit)).toBe(true)
+      expect(ui.frame.getSelection()!.getRangeAt(0).startOffset).toBe(hit.start)
+      const field = ui.frame.activeElement as HTMLElement
+      field.textContent = 'Hello 🙂 again'
+      ui.element('group').setAttribute('aria-readonly', 'true')
+      expect(() => ui.canvas.commitEditing({ forSave: true })).toThrow('no longer editable')
+      expect(ui.canvas.getEditingId()).toBe('button')
+      expect(ui.engine.canUndo()).toBe(false)
+      ui.element('group').removeAttribute('aria-readonly')
+      ui.canvas.commitEditing({ forSave: true })
+      expect(ui.element('button').localName).toBe('button')
+      expect(ui.element('button').textContent).toBe('Hello 🙂 again')
+      ui.engine.undo()
+      ui.engine.update('group', { locked: true })
+      expect(ui.canvas.canEditTextMatch?.(hit)).toBe(false)
+      ui.engine.undo()
+      ui.element('title').addEventListener(
+        'focus',
+        () => ui.engine.update('group', { locked: true }),
+        { once: true },
+      )
+      const titleHit = ui.matches('Hello')[0]!
+      expect(ui.canvas.editTextMatch?.(titleHit)).toBe(false)
+      expect(ui.canvas.getEditingId()).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('returns from a found button only after applying its draft and keeps a refused or composing draft available', async () => {
+    const ui = await searchCanvas([
+      { id: 'action', type: 'button', tagName: 'button', content: 'Buy / Buy' },
+    ])
+    try {
+      const match = ui.matches('Buy')[1]!
+      const returned = vi.fn(() => {
+        expect(ui.canvas.getEditingId()).toBeNull()
+        expect(ui.element('action').localName).toBe('button')
+        expect(ui.element('action').textContent).toBe('Buy / Book')
+      })
+      expect(ui.canvas.editTextMatch?.(match, returned)).toBe(true)
+      const back = ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!
+      const input = ui.frame.activeElement as HTMLElement
+      input.textContent = 'Buy / Book'
+      input.dispatchEvent(new Event('compositionstart'))
+      expect(back.disabled).toBe(true)
+      back.click()
+      input.dispatchEvent(new Event('compositionend'))
+      expect(back.disabled).toBe(false)
+      ui.element('root').setAttribute('aria-readonly', 'true')
+      back.click()
+      expect(ui.actions.querySelector('[role=status]')?.textContent).toContain('草稿已保留')
+      ui.element('root').removeAttribute('aria-readonly')
+      const update = vi.spyOn(ui.engine, 'update').mockImplementationOnce(() => {})
+      back.click()
+      expect(update).toHaveBeenCalledOnce()
+      expect(ui.canvas.getEditingId()).toBe('action')
+      expect(input.isConnected && input.textContent).toBe('Buy / Book')
+      expect(ui.engine.canUndo()).toBe(false)
+      expect(returned).not.toHaveBeenCalled()
+      update.mockRestore()
+      const stop = ui.engine.subscribe((event) => {
+        if (event.type === 'patch') back.click()
+      })
+      back.focus()
+      back.click()
+      back.click()
+      stop()
+      expect(returned).toHaveBeenCalledOnce()
+      expect(returned).toHaveBeenCalledWith('action')
+      ui.engine.undo()
+      expect(ui.element('action').textContent).toBe('Buy / Buy')
+      expect(ui.engine.canUndo()).toBe(false)
+
+      expect(ui.canvas.editTextMatch?.(match, returned)).toBe(true)
+      ui.cancel.click()
+      ui.canvas.startEditing('action')
+      expect(ui.actions.querySelector('[data-back-to-results]')).toBeNull()
+      back.click()
+      expect(ui.canvas.getEditingId()).toBe('action')
+      expect(returned).toHaveBeenCalledOnce()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('carries the return action through text formatting and its undo without creating a no-op history entry', async () => {
+    const ui = await searchCanvas([{ id: 'p', type: 'text', tagName: 'p', content: 'One Two' }])
+    try {
+      const returned = vi.fn()
+      expect(ui.canvas.editTextMatch?.(ui.matches('Two')[0]!, returned)).toBe(true)
+      ui.actions.querySelector<HTMLButtonElement>('[data-inline-mark=strong]')!.click()
+      expect(ui.element('p').querySelector('strong')?.textContent).toBe('Two')
+      expect(ui.actions.querySelector('[data-back-to-results]')).not.toBeNull()
+      const field = ui.frame.activeElement as HTMLElement
+      field.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }))
+      expect(ui.element('p').querySelector('strong')).toBeNull()
+      expect(ui.frame.getSelection()!.toString()).toBe('Two')
+      ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!.click()
+      expect(returned).toHaveBeenCalledOnce()
+      expect(returned).toHaveBeenCalledWith('p')
+      expect(ui.engine.canUndo()).toBe(false)
+      expect(ui.engine.canRedo()).toBe(true)
+
+      expect(ui.canvas.editTextMatch?.(ui.matches('Two')[0]!, returned)).toBe(true)
+      ui.actions.querySelector<HTMLButtonElement>('[data-inline-mark=strong]')!.click()
+      const formatted = ui.element('p').querySelector('strong')!.dataset.sigilId!
+      expect(formatted).not.toBe('p')
+      ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!.click()
+      expect(returned).toHaveBeenLastCalledWith(formatted)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('returns the ID of the list item being edited after a split', async () => {
+    const ui = await searchCanvas([
+      {
+        id: 'list',
+        type: 'section',
+        tagName: 'ul',
+        children: [{ id: 'item', type: 'text', tagName: 'li', content: 'Early Late' }],
+      },
+    ])
+    try {
+      const returned = vi.fn()
+      expect(ui.canvas.editTextMatch?.(ui.matches('Late')[0]!, returned)).toBe(true)
+      chooseText(ui.element('item'), 6, 6)
+      ui.element('item').dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }),
+      )
+      const next = ui.engine.getTree().children![0]!.children![1]!
+      expect(ui.canvas.getEditingId()).toBe(next.id)
+      expect(next.content).toBe('Late')
+      ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!.click()
+      expect(returned).toHaveBeenCalledExactlyOnceWith(next.id)
+      ui.engine.undo()
+      expect(ui.element('item').textContent).toBe('Early Late')
+      expect(ui.engine.canUndo()).toBe(false)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('alternates F2 from the found text or its dock while ignoring repeats, IME, modifiers and ordinary editing', async () => {
+    const ui = await searchCanvas([{ id: 'p', type: 'text', content: 'Draft' }])
+    const returned = vi.fn()
+    function f2(target: Element, options: KeyboardEventInit = {}) {
+      const event = new KeyboardEvent('keydown', {
+        key: 'F2',
+        cancelable: true,
+        bubbles: true,
+        ...options,
+      })
+      target.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    try {
+      const match = ui.matches('Draft')[0]!
+      expect(ui.canvas.editTextMatch?.(match, returned)).toBe(true)
+      const back = ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!
+      expect(back.getAttribute('aria-keyshortcuts')).toBe('F2')
+      expect(back.title).toBe('返回搜尋結果 (F2)')
+      const input = ui.frame.activeElement!
+      expect(f2(input, { repeat: true })).toBe(true)
+      expect(f2(input, { isComposing: true })).toBe(false)
+      expect(f2(input, { keyCode: 229 })).toBe(false)
+      expect(f2(ui.done, { keyCode: 229 })).toBe(false)
+      for (const modifier of ['altKey', 'ctrlKey', 'metaKey', 'shiftKey']) {
+        expect(f2(input, { [modifier]: true })).toBe(false)
+        expect(f2(ui.done, { [modifier]: true })).toBe(false)
+      }
+      input.dispatchEvent(new Event('compositionstart'))
+      expect(f2(ui.done)).toBe(false)
+      expect(f2(input)).toBe(false)
+      input.dispatchEvent(new Event('compositionend'))
+      ui.done.focus()
+      expect(f2(ui.done, { repeat: true })).toBe(true)
+      expect(returned).not.toHaveBeenCalled()
+      expect(f2(ui.done)).toBe(true)
+      expect(returned).toHaveBeenCalledOnce()
+      expect(ui.canvas.editTextMatch?.(match, returned)).toBe(true)
+      expect(f2(ui.frame.activeElement!)).toBe(true)
+      expect(returned).toHaveBeenCalledTimes(2)
+      ui.canvas.startEditing('p')
+      expect(f2(ui.frame.activeElement!)).toBe(false)
+      expect(f2(ui.done)).toBe(false)
+      expect(ui.canvas.getEditingId()).toBe('p')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('respects a host that leaves the editor while a search edit is applied', async () => {
+    const ui = await searchCanvas([{ id: 'p', type: 'text', content: 'Draft' }])
+    try {
+      const returned = vi.fn()
+      expect(ui.canvas.editTextMatch?.(ui.matches('Draft')[0]!, returned)).toBe(true)
+      ;(ui.frame.activeElement as HTMLElement).textContent = 'Final'
+      const stop = ui.engine.subscribe((event) => {
+        if (event.type === 'patch') ui.canvas.setMode('preview')
+      })
+      ui.actions.querySelector<HTMLButtonElement>('[data-back-to-results]')!.click()
+      stop()
+      expect(ui.element('p').textContent).toBe('Final')
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(returned).not.toHaveBeenCalled()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('keeps a draft in its own prefix while an independent child is inserted into the same component', async () => {
+    const ui = await searchCanvas([
+      {
+        id: 'paragraph',
+        type: 'text',
+        content: '門票快售完',
+        children: [
+          {
+            id: 'details',
+            type: 'text',
+            tagName: 'a',
+            attributes: { href: '#terms' },
+            content: '說明',
+          },
+        ],
+      },
+    ])
+    try {
+      expect(ui.canvas.editTextMatch?.(ui.matches('快售完')[0]!)).toBe(true)
+      const input = ui.frame.activeElement as HTMLElement
+      const link = ui.element('details')
+      input.textContent = '門票已售完'
+      ui.engine.insert('paragraph', { id: 'new', type: 'text', tagName: 'em', content: '候補' }, 0)
+      expect(ui.frame.activeElement).toBe(input)
+      expect(ui.canvas.getEditingId()).toBe('paragraph')
+      ui.done.click()
+      expect(ui.element('paragraph').textContent).toBe('門票已售完候補說明')
+      expect(ui.element('details')).toBe(link)
+      ui.engine.undo()
+      expect(ui.element('paragraph').textContent).toBe('門票快售完候補說明')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  function chooseText(el: HTMLElement, start: number, end: number) {
+    const frame = el.ownerDocument
+    const selection = frame.getSelection()!
+    const range = frame.createRange()
+    range.setStart(el.firstChild!, start)
+    range.setEnd(el.firstChild!, end)
+    selection.removeAllRanges()
+    selection.addRange(range)
+    frame.dispatchEvent(new Event('selectionchange'))
+  }
+
+  function linkShortcut(el: HTMLElement) {
+    const key = new KeyboardEvent('keydown', {
+      key: 'k',
+      metaKey: true,
+      cancelable: true,
+      bubbles: true,
+    })
+    el.dispatchEvent(key)
+    return key.defaultPrevented
+  }
+
+  it('restores the draft range on cancel without a save, then links only the chosen UTF-16 range', async () => {
+    const ui = await setup([{ id: 'p', type: 'text', tagName: 'p', content: 'original' }])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      el.textContent = '去🌳公園！'
+      chooseText(el, 1, 5)
+      expect(linkShortcut(el)).toBe(true)
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[open]')!
+      el.dispatchEvent(new Event('blur'))
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(ui.canvas.getEditingId()).toBe('p')
+      expect(() => ui.canvas.commitEditing({ forSave: true })).toThrow()
+      expect(ui.engine.getTree().children![0]!.content).toBe('original')
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+      expect(document.querySelector('dialog[open]')).toBeNull()
+      expect(ui.frame.activeElement).toBe(el)
+      const restored = ui.frame.getSelection()!.getRangeAt(0)
+      expect([restored.startOffset, restored.endOffset]).toEqual([1, 5])
+      expect(el.textContent).toBe('去🌳公園！')
+      expect(ui.engine.canUndo()).toBe(false)
+
+      const linkButton = ui.actions.querySelector<HTMLButtonElement>('[data-inline-link]')!
+      ui.done.focus()
+      ui.frame.getSelection()!.removeAllRanges()
+      ui.frame.dispatchEvent(new Event('selectionchange'))
+      linkButton.focus()
+      linkButton.click()
+      await new Promise((resolve) => setTimeout(resolve, 5))
+      expect(ui.canvas.getEditingId()).toBe('p')
+      const form = document.querySelector<HTMLFormElement>('dialog[open] form')!
+      const href = form.querySelector<HTMLInputElement>('input:not([type=checkbox])')!
+      href.value = '/park'
+      href.dispatchEvent(new Event('input', { bubbles: true }))
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      const id = ui.engine.getSelection()!
+      expect(ui.element(id).localName).toBe('a')
+      expect(ui.element(id).textContent).toBe('🌳公園')
+      expect(ui.element(id).getAttribute('href')).toBe('/park')
+      expect(ui.element('p').textContent).toBe('去🌳公園！')
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(document.activeElement).toBe(ui.edit)
+      ui.edit.click()
+      expect(ui.canvas.getEditingId()).toBe(id)
+      ui.canvas.commitEditing()
+      ui.engine.undo()
+      expect(ui.engine.getTree().children![0]).toMatchObject({ id: 'p', content: '去🌳公園！' })
+      expect(ui.element('p').querySelector('a')).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('routes native formatting requests into the document only for an active selection outside IME composition', async () => {
+    const ui = await setup([{ id: 'p', type: 'text', tagName: 'p', content: '報到時間' }])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      const format = () =>
+        el.dispatchEvent(
+          new InputEvent('beforeinput', { inputType: 'formatItalic', cancelable: true }),
+        )
+      chooseText(el, 0, 2)
+      el.dispatchEvent(new Event('compositionstart'))
+      expect(format()).toBe(false)
+      el.dispatchEvent(new Event('compositionend'))
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, repeat: true }))
+      expect(ui.engine.canUndo()).toBe(false)
+      chooseText(el, 1, 1)
+      expect(format()).toBe(false)
+      expect(ui.engine.canUndo()).toBe(false)
+      chooseText(el, 0, 2)
+      expect(format()).toBe(false)
+      expect(ui.element('p').querySelector('em')?.textContent).toBe('報到')
+      expect(ui.engine.getTree().children![0]!.children![0]!.tagName).toBe('em')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('gates link creation on a live range in the editable leaf and closes on external ownership changes', async () => {
+    const ui = await setup([
+      { id: 'p', type: 'text', tagName: 'p', content: 'text' },
+      { id: 'other', type: 'text', content: 'sibling' },
+    ])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      chooseText(el, 1, 1)
+      expect(linkShortcut(el)).toBe(false)
+      chooseText(ui.element('other'), 0, 1)
+      expect(linkShortcut(el)).toBe(false)
+      chooseText(el, 1, 3)
+      el.dispatchEvent(new Event('compositionstart'))
+      expect(linkShortcut(el)).toBe(false)
+      el.dispatchEvent(new Event('compositionend'))
+      expect(linkShortcut(el)).toBe(true)
+      const oldDialog = document.querySelector<HTMLDialogElement>('dialog[open]')!
+      ui.engine.update('p', { content: 'remote' })
+      expect(oldDialog.isConnected).toBe(false)
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(ui.element('p').textContent).toBe('remote')
+      expect(ui.element('p').querySelector('a')).toBeNull()
+      expect(ui.element('other').textContent).toBe('sibling')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('offers links for literal newlines and keeps pasted markup and native line breaks intact', async () => {
+    const ui = await setup([{ id: 'p', type: 'text', content: 'stored' }])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      el.textContent = 'first\nline'
+      chooseText(el, 3, 8)
+      expect(linkShortcut(el)).toBe(true)
+      const dialog = document.querySelector<HTMLDialogElement>('dialog[open]')!
+      expect(dialog.querySelector('dd')!.textContent).toBe('st\nli')
+      dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+      for (const tag of ['strong', 'em', 'a', 'span', 'br', 'div']) {
+        const pasted = ui.frame.createElement(tag)
+        if (tag !== 'br') pasted.textContent = 'source'
+        if (tag === 'a') pasted.setAttribute('href', '/original')
+        if (tag === 'span') pasted.style.fontWeight = 'bold'
+        el.replaceChildren('before ', pasted, ' after')
+        chooseText(el, 1, 3)
+        expect(ui.actions.querySelector('[data-inline-link]'), tag).toBeNull()
+        expect(linkShortcut(el), tag).toBe(false)
+        expect(el.contains(pasted), tag).toBe(true)
+        expect(ui.engine.getTree().children![0]!.content, tag).toBe('stored')
+      }
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('retains authored quote line breaks while dropping the browser caret placeholder', async () => {
+    const ui = await setup([
+      {
+        id: 'quote',
+        type: 'section',
+        tagName: 'blockquote',
+        children: [{ id: 'quotation-text', type: 'text', tagName: 'p', content: 'Initial' }],
+      },
+    ])
+    try {
+      ui.canvas.startEditing('quotation-text')
+      const surface = ui.element('quotation-text')
+      expect(surface.getAttribute('aria-multiline')).toBe('true')
+      surface.replaceChildren('First\n\nSecond\n', ui.frame.createElement('br'))
+      ui.canvas.commitEditing()
+      expect(ui.engine.getTree().children![0]!.children![0]!.content).toBe('First\n\nSecond\n')
+      expect(ui.element('quotation-text').hasAttribute('aria-multiline')).toBe(false)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('preserves the ordinary text draft when switching to preview from the link dialog', async () => {
+    const ui = await setup([{ id: 'p', type: 'text', tagName: 'p', content: 'before' }])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      el.textContent = 'after typing'
+      chooseText(el, 0, 5)
+      expect(linkShortcut(el)).toBe(true)
+      ui.canvas.setMode('preview')
+      expect(document.querySelector('dialog[open]')).toBeNull()
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(ui.engine.getTree().children![0]!.content).toBe('after typing')
+      expect(ui.element('p').querySelector('a')).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('respects a host selection change while the draft is checkpointed for undo', async () => {
+    const ui = await setup([
+      { id: 'p', type: 'text', content: 'stored' },
+      { id: 'other', type: 'text', content: 'other' },
+    ])
+    try {
+      ui.canvas.startEditing('p')
+      const el = ui.element('p')
+      el.textContent = 'draft'
+      chooseText(el, 1, 4)
+      expect(linkShortcut(el)).toBe(true)
+      const stop = ui.engine.subscribe((ev) => {
+        if (ev.type === 'patch' && ev.patch.type === 'update' && ev.patch.id === 'p') {
+          expect(() => ui.canvas.commitEditing({ forSave: true })).toThrow()
+          ui.engine.select('other')
+        }
+      })
+      const form = document.querySelector<HTMLFormElement>('dialog[open] form')!
+      form.querySelector<HTMLInputElement>('input[type=text]')!.value = '/draft'
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      stop()
+      expect(ui.engine.getSelection()).toBe('other')
+      expect(ui.element('p').textContent).toBe('draft')
+      expect(ui.element('p').querySelector('a')).toBeNull()
+      expect(ui.element('other').textContent).toBe('other')
+      expect(document.querySelector('dialog[open]')).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('handles input-only virtual keyboard and paste events without a keydown or clipboard event', async () => {
+    const ui = await setup([
+      {
+        id: 'steps',
+        type: 'section',
+        tagName: 'ol',
+        children: [{ id: 'one', type: 'text', tagName: 'li', content: 'AB' }],
+      },
+    ])
+    const beforeInput = (inputType: string, data: string | null = null) => {
+      const item = ui.element(ui.canvas.getEditingId()!)
+      const event = new InputEvent('beforeinput', {
+        bubbles: true,
+        cancelable: true,
+        inputType,
+        data,
+      })
+      item.dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(true)
+    }
+    const contents = () => ui.engine.getTree().children![0]!.children!.map((n) => n.content)
+    try {
+      ui.canvas.startEditing('one')
+      const range = ui.frame.createRange()
+      range.setStart(ui.element('one').firstChild!, 1)
+      range.collapse(true)
+      ui.frame.getSelection()!.removeAllRanges()
+      ui.frame.getSelection()!.addRange(range)
+      beforeInput('insertParagraph')
+      expect(contents()).toEqual(['A', 'B'])
+      beforeInput('insertFromPaste', '<二>\r\n三')
+      expect(contents()).toEqual(['A', '<二>', '三B'])
+      beforeInput('historyUndo')
+      expect(contents()).toEqual(['A', 'B'])
+      beforeInput('historyRedo')
+      expect(contents()).toEqual(['A', '<二>', '三B'])
+      expect(ui.frame.activeElement).toBe(ui.element(ui.canvas.getEditingId()!))
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  function joinFixture() {
+    return setup([
+      {
+        id: 'steps',
+        type: 'section',
+        tagName: 'ol',
+        children: [
+          { id: 'left', type: 'text', tagName: 'li', content: 'take ' },
+          { id: 'right', type: 'text', tagName: 'li', content: 'a ticket' },
+        ],
+      },
+      { id: 'other', type: 'text', content: 'Notes' },
+    ])
+  }
+
+  it('handles virtual keyboard deletion only on a collapsed list boundary and restores the caret', async () => {
+    const ui = await joinFixture()
+    const contents = () => ui.engine.getTree().children![0]!.children!.map((n) => n.content)
+    const input = (type: string) => {
+      const event = new InputEvent('beforeinput', {
+        inputType: type,
+        bubbles: true,
+        cancelable: true,
+      })
+      ui.element(ui.canvas.getEditingId()!).dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    try {
+      ui.canvas.startEditing('right')
+      expect(input('deleteContentBackward')).toBe(false)
+      ui.frame.getSelection()!.collapse(ui.element('right').firstChild!, 0)
+      expect(input('deleteContentBackward')).toBe(true)
+      expect(contents()).toEqual(['take a ticket'])
+      expect(ui.canvas.getEditingId()).toBe('left')
+      expect(ui.frame.getSelection()!.focusOffset).toBe(5)
+      expect(input('historyUndo')).toBe(true)
+      expect(contents()).toEqual(['take ', 'a ticket'])
+      expect(ui.canvas.getEditingId()).toBe('right')
+      ui.canvas.commitEditing()
+      ui.canvas.startEditing('left')
+      ui.frame.getSelection()!.collapse(ui.element('left').firstChild!, 5)
+      expect(input('deleteContentForward')).toBe(true)
+      expect(contents()).toEqual(['take a ticket'])
+      expect(ui.frame.getSelection()!.focusOffset).toBe(5)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('keeps the draft and replacement neighbor when the host inserts a different row before the merge', async () => {
+    const ui = await joinFixture()
+    try {
+      ui.canvas.startEditing('right')
+      ui.element('right').textContent = 'two tickets'
+      const stop = ui.engine.subscribe((event) => {
+        if (event.type === 'patch' && event.patch.type === 'update' && event.patch.id === 'right') {
+          ui.engine.insert(
+            'steps',
+            { id: 'incoming', type: 'text', tagName: 'li', content: 'changed' },
+            1,
+          )
+        }
+      })
+      ui.actions.querySelector<HTMLButtonElement>('[data-join-previous]')!.click()
+      stop()
+      expect(ui.engine.getTree().children![0]!.children!.map((item) => item.content)).toEqual([
+        'take ',
+        'changed',
+        'two tickets',
+      ])
+      expect(ui.canvas.getEditingId()).toBe('right')
+      expect(ui.frame.activeElement).toBe(ui.element('right'))
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('leaves a separate host edit intact when undo is pressed in a freshly merged item', async () => {
+    const ui = await joinFixture()
+    try {
+      ui.canvas.startEditing('right')
+      const stop = ui.engine.subscribe((event) => {
+        if (event.type === 'tree' && event.listChanges)
+          ui.engine.update('other', { content: 'host update' })
+      })
+      ui.actions.querySelector<HTMLButtonElement>('[data-join-previous]')!.click()
+      stop()
+      expect(ui.canvas.getEditingId()).toBe('left')
+      const undo = new KeyboardEvent('keydown', {
+        key: 'z',
+        ctrlKey: true,
+        bubbles: true,
+        cancelable: true,
+      })
+      ui.element('left').dispatchEvent(undo)
+      expect(undo.defaultPrevented).toBe(false)
+      expect(ui.element('other').textContent).toBe('host update')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('preserves the stored row when a host locks the list during inline editing', async () => {
+    const ui = await setup([
+      {
+        id: 'steps',
+        type: 'section',
+        tagName: 'ul',
+        children: [{ id: 'one', type: 'text', tagName: 'li', content: '原步驟' }],
+      },
+    ])
+    try {
+      ui.canvas.startEditing('one')
+      ui.element('one').textContent = '草稿'
+      ui.engine.update('steps', { locked: true })
+      ui.canvas.commitEditing()
+      expect(ui.element('one').textContent).toBe('原步驟')
+      expect(ui.engine.getTree().children![0]!.children![0]!.content).toBe('原步驟')
+      ui.canvas.startEditing('one')
+      expect(ui.canvas.getEditingId()).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('從抽屜選取根容器後可直接開啟排序，預覽模式會丟棄未套用的順序', async () => {
+    const ui = await setup([
+      { id: 'date', type: 'text', content: '時間' },
+      { id: 'venue', type: 'text', content: '地點' },
+    ])
+    try {
+      const host = ui.canvas.iframe.parentElement!
+      host.setAttribute('inert', '')
+      ui.engine.select('root')
+      expect(ui.canvas.canReorderChildren?.()).toBe(false)
+      ui.canvas.reorderChildren?.()
+      expect(document.querySelector('.sigil-reorder-dialog')).toBeNull()
+      host.removeAttribute('inert')
+      const button = document.querySelector<HTMLButtonElement>('[aria-label="排列子元件"]')!
+      expect(button.hidden).toBe(false)
+      expect(ui.canvas.canReorderChildren?.()).toBe(true)
+      button.click()
+      const dialog = document.querySelector<HTMLDialogElement>('.sigil-reorder-dialog')!
+      dialog.querySelector<HTMLButtonElement>('[data-caption="later"]')!.click()
+      ui.canvas.setMode('preview')
+      expect(dialog.isConnected).toBe(false)
+      expect(ui.engine.getTree().children?.map((node) => node.id)).toEqual(['date', 'venue'])
+      expect(ui.engine.canUndo()).toBe(false)
+      expect(ui.canvas.canReorderChildren?.()).toBe(false)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('複製完成時回報新舊 ID，定位新元件，並保留宿主渲染的富文字子樹', async () => {
+    const copied = vi.fn()
+    const moved = vi.fn()
+    const ui = await setup(
+      [
+        { id: 'source', type: 'text', content: '原卡片' },
+        {
+          id: 'owned',
+          type: 'section',
+          children: [{ id: 'detail', type: 'text', content: '註記' }],
+        },
+        { id: 'dest', type: 'section' },
+      ],
+      {
+        onComponentCopied: copied,
+        onComponentMoved: moved,
+        rendererOptions: {
+          richTextResolver: { supports: (node) => node.id === 'owned', read: () => '' },
+        },
+      },
+    )
+    try {
+      ui.engine.select('detail')
+      expect(ui.canvas.canMoveSelection?.()).toBe(false)
+      ui.canvas.copySelectionTo?.()
+      expect(document.querySelector('.sigil-move-dialog')).toBeNull()
+      ui.engine.select('source')
+      ui.canvas.copySelectionTo?.()
+      const dialog = document.querySelector<HTMLDialogElement>('.sigil-move-dialog')!
+      const destination = dialog.querySelector<HTMLSelectElement>('.sigil-move-destination')!
+      expect([...destination.options].map((option) => option.value)).toEqual(['root', 'dest'])
+      destination.value = 'dest'
+      destination.dispatchEvent(new Event('change'))
+      dialog.querySelector<HTMLButtonElement>('.sigil-move-confirm')!.click()
+      const id = ui.engine.getSelection()!
+      expect(id).not.toBe('source')
+      expect(copied).toHaveBeenCalledExactlyOnceWith(id, 'source')
+      expect(moved).not.toHaveBeenCalled()
+      expect(ui.element('dest').firstElementChild).toBe(ui.element(id))
+      expect(ui.element(id).getAttribute('data-sigil-selected')).toBe('1')
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('組成容器時保留原畫布元素，選取並通知宿主；預覽和行內編輯會關閉選擇器', async () => {
+    const grouped = vi.fn()
+    const ui = await setup(
+      [
+        { id: 'title', type: 'text', tagName: 'h2', content: '活動' },
+        { id: 'button', type: 'button', content: '報名' },
+      ],
+      { onComponentsGrouped: grouped },
+    )
+    try {
+      const button = ui.element('button')
+      const title = ui.element('title')
+      ui.engine.select('title')
+      expect(ui.canvas.canGroupSelection?.()).toBe(true)
+      ui.canvas.groupSelection?.()
+      const dialog = document.querySelector<HTMLDialogElement>('.sigil-group-dialog')!
+      const end = dialog.querySelector<HTMLSelectElement>('.sigil-group-end')!
+      end.value = 'button'
+      end.dispatchEvent(new Event('change'))
+      dialog.querySelector<HTMLButtonElement>('.sigil-group-confirm')!.click()
+      const group = ui.engine.getSelection()!
+      expect(grouped).toHaveBeenCalledExactlyOnceWith(group)
+      expect(ui.element(group).children).toHaveLength(2)
+      expect(ui.element(group).firstElementChild).toBe(title)
+      expect(ui.element(group).lastElementChild).toBe(button)
+      expect(ui.element(group).getAttribute('data-sigil-selected')).toBe('1')
+      ui.engine.select('title')
+      ui.canvas.groupSelection?.()
+      ui.canvas.startEditing('title')
+      expect(document.querySelector('.sigil-group-dialog')).toBeNull()
+      expect(ui.canvas.canGroupSelection?.()).toBe(false)
+      ui.canvas.cancelEditing()
+      ui.canvas.groupSelection?.()
+      ui.canvas.setMode('preview')
+      expect(ui.canvas.canGroupSelection?.()).toBe(false)
+      expect(document.querySelector('.sigil-group-dialog')).toBeNull()
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('解除容器後定位原子元件，保留最新文字、畫布元素與宿主選取通知', async () => {
+    const ungrouped = vi.fn()
+    const ui = await setup(
+      [
+        {
+          id: 'card',
+          type: 'section',
+          tagName: 'div',
+          children: [
+            { id: 'title', type: 'text', content: '活動', attributes: { id: 'info' } },
+            { id: 'cta', type: 'button', tagName: 'a', attributes: { href: '#info' } },
+          ],
+        },
+        { id: 'out', type: 'text' },
+      ],
+      { onComponentsUngrouped: ungrouped },
+    )
+    try {
+      ui.engine.update('title', { content: '冬季活動' })
+      const title = ui.element('title'),
+        cta = ui.element('cta'),
+        outside = ui.element('out')
+      ui.engine.select('card')
+      expect(ui.canvas.canUngroupSelection?.()).toBe(true)
+      ui.canvas.ungroupSelection?.()
+      const dialog = document.querySelector<HTMLDialogElement>('.sigil-ungroup-dialog')!
+      const confirm = Array.from(dialog.querySelectorAll('button')).find(
+        (button) => button.textContent === '解除容器',
+      )!
+      confirm.click()
+      expect(ungrouped).toHaveBeenCalledExactlyOnceWith('title', 'card')
+      expect(ui.engine.getSelection()).toBe('title')
+      expect(ui.element('title')).toBe(title)
+      expect(ui.element('cta')).toBe(cta)
+      expect(ui.element('out')).toBe(outside)
+      expect(ui.element('card')).toBeNull()
+      expect(ui.element('title').parentElement?.dataset.sigilId).toBe('root')
+      expect(title.textContent).toBe('冬季活動')
+      expect(cta.getAttribute('href')).toBe('#info')
+      ui.engine.undo()
+      expect(ui.engine.getSelection()).toBe('card')
+      ui.canvas.ungroupSelection?.()
+      ui.canvas.setMode('preview')
+      expect(document.querySelector('.sigil-ungroup-dialog')).toBeNull()
+      expect(ui.canvas.canUngroupSelection?.()).toBe(false)
+    } finally {
+      ui.cleanup()
+    }
+  })
+
+  it('外部組成容器時保留範圍外的草稿，並在原生按鈕被包入前寫回暫存文字', async () => {
+    const ui = await setup([
+      { id: 'title', type: 'text', tagName: 'h2', content: '標題' },
+      { id: 'cta', type: 'button', content: '報名' },
+    ])
+    try {
+      ui.canvas.startEditing('cta')
+      const field = ui.frame.querySelector<HTMLElement>('[contenteditable="true"]')!
+      field.textContent = '預約名額'
+      ui.engine.wrapChildren!('root', ['title'], { id: 'header', type: 'section', tagName: 'div' })
+      expect(field.isConnected).toBe(true)
+      expect(ui.canvas.getEditingId()).toBe('cta')
+      ui.engine.wrapChildren!('root', ['cta'], { id: 'footer', type: 'section', tagName: 'div' })
+      expect(ui.canvas.getEditingId()).toBeNull()
+      expect(ui.element('footer').firstElementChild).toBe(ui.element('cta'))
+      expect(ui.element('cta').textContent).toBe('預約名額')
+      expect(ui.engine.getTree().children?.[1]?.children?.[0]?.content).toBe('預約名額')
+    } finally {
+      ui.cleanup()
+    }
+  })
 
   it('批次更新開頭文字與巢狀連結，保留連結元素、屬性及其他元件的行內草稿', async () => {
     const ui = await setup([
@@ -484,6 +1421,261 @@ describe('畫布行內編輯操作', () => {
 })
 
 describe('createCanvas — preview mode', () => {
+  it('keeps ordered document styles in the iframe across edits, undo, mode changes and reload', async () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: { id: 'cover', type: 'image', className: 'workshop' },
+        meta: { language: 'ar', direction: 'rtl' },
+        stylesheets: [
+          { id: 'theme', rules: '.workshop { object-fit: contain }' },
+          { id: 'cover-layout', rules: '.workshop { object-fit: cover }' },
+        ],
+      },
+    })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const snapshot = vi.spyOn(engine, 'toJSON')
+    const canvas = createCanvas(engine, host)
+    const selector = 'style[data-sigil-document-style]'
+    const sheets = (doc: Document) => Array.from(doc.head.querySelectorAll(selector))
+    try {
+      await waitIframeLoad(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      expect(frame.documentElement.lang).toBe('ar')
+      expect(frame.documentElement.dir).toBe('rtl')
+      const photo = () => frame.querySelector<HTMLImageElement>('[data-sigil-id=cover]')!
+      const fit = () => frame.defaultView!.getComputedStyle(photo()).objectFit
+      const initial = sheets(frame)
+      expect(initial.map((style) => style.getAttribute('data-sigil-document-style'))).toEqual([
+        'theme',
+        'cover-layout',
+      ])
+      expect(fit()).toBe('cover')
+      snapshot.mockClear()
+      engine.update('cover', { style: { 'object-fit': 'fill' } })
+      expect(fit()).toBe('fill')
+      engine.undo()
+      expect(fit()).toBe('cover')
+      canvas.setDevice('mobile')
+      canvas.setMode('preview')
+      canvas.setMode('edit')
+      canvas.iframe.dispatchEvent(new Event('load'))
+      expect(sheets(frame)).toHaveLength(2)
+      expect(sheets(frame)[0]).toBe(initial[0])
+      expect(sheets(frame)[1]).toBe(initial[1])
+      expect(fit()).toBe('cover')
+      expect(snapshot).not.toHaveBeenCalled()
+      expect(sheets(document)).toHaveLength(0)
+
+      const loaded = new Promise((resolve) =>
+        canvas.iframe.addEventListener('load', resolve, { once: true }),
+      )
+      canvas.iframe.srcdoc = '<!doctype html><html lang="en"><head></head><body></body></html>'
+      await loaded
+      const reloaded = canvas.iframe.contentDocument!
+      expect(reloaded).not.toBe(frame)
+      expect(reloaded.documentElement.lang).toBe('ar')
+      expect(reloaded.documentElement.dir).toBe('rtl')
+      expect(sheets(reloaded)).toHaveLength(2)
+      expect(sheets(reloaded)[0]).not.toBe(initial[0])
+      expect(
+        reloaded.defaultView!.getComputedStyle(reloaded.querySelector('[data-sigil-id=cover]')!)
+          .objectFit,
+      ).toBe('cover')
+      canvas.destroy()
+      expect(sheets(reloaded)).toHaveLength(0)
+    } finally {
+      if (canvas.iframe.isConnected) canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
+  it('從比較返回精確寬度；隱藏或選取中途被移除的元件會留在原預覽', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const modes: string[] = []
+    const canvas = createCanvas(engine, host, { onModeChange: (mode) => modes.push(mode) })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      canvas.setMode('preview')
+      canvas.setViewportWidth(600)
+      engine.update('r', { hiddenOn: ['mobile'] })
+      expect(canvas.editComparedComponent('t1', 'mobile')).toBe(false)
+      expect(canvas.editComparedComponent('t1', 'tablet', 480)).toBe(false)
+      expect(canvas.editComparedComponent('t1', 'desktop', 7681)).toBe(false)
+      expect(canvas.getViewportWidth()).toBe(600)
+      expect(engine.getSelection()).toBeNull()
+      const history = engine.getHistory()
+      expect(canvas.editComparedComponent('t1', 'desktop')).toBe(true)
+      expect(canvas.getViewportWidth()).toBe(1024)
+      expect(engine.getHistory()).toEqual(history)
+      expect(modes).toEqual(['preview', 'edit'])
+
+      const text = canvas.iframe.contentDocument!.querySelector<HTMLElement>('[data-sigil-id=t1]')!
+      canvas.startEditing('t1')
+      text.dispatchEvent(new Event('compositionstart', { bubbles: true }))
+      text.textContent = '尚在選字'
+      expect(canvas.editComparedComponent('r', 'tablet')).toBe(false)
+      expect(canvas.getEditingId()).toBe('t1')
+      expect(canvas.getViewportWidth()).toBe(1024)
+      expect(engine.getTree().children?.[0]?.content).toBe('hello')
+      text.dispatchEvent(new Event('compositionend', { bubbles: true }))
+      expect(canvas.editComparedComponent('r', 'tablet')).toBe(false)
+      canvas.commitEditing({ forSave: true })
+      const revised = engine.getHistory()
+      expect(canvas.editComparedComponent('r', 'tablet')).toBe(true)
+      expect(engine.getSelection()).toBe('r')
+      expect(canvas.getViewportWidth()).toBe(768)
+      expect(modes).toEqual(['preview', 'edit'])
+      expect(engine.getHistory()).toEqual(revised)
+
+      canvas.setMode('preview')
+      engine.select(null)
+      const unsubscribe = engine.subscribe((event) => {
+        if (event.type === 'selection' && event.id === 't1') engine.remove('t1')
+      })
+      expect(canvas.editComparedComponent('t1', 'tablet')).toBe(false)
+      unsubscribe()
+      expect(canvas.getViewportWidth()).toBe(768)
+      expect(modes.at(-1)).toBe('preview')
+    } finally {
+      canvas.destroy()
+      host.remove()
+    }
+  })
+
+  it('挑選只在預覽中生效，未確認前維持引擎選取，重載畫布會取消', async () => {
+    const host = document.createElement('div')
+    document.body.append(host)
+    const engine = createEngine({ doc: docWithText })
+    const changes = vi.fn()
+    const picked = vi.fn()
+    const canvas = createCanvas(engine, host, {
+      onPreviewPickingChange: changes,
+      onPreviewPick: picked,
+    })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      const target = frame.querySelector('[data-sigil-id="t1"]')!
+      const hit = frame.createElement('em')
+      target.append(hit)
+      Object.defineProperty(frame, 'elementFromPoint', { value: () => hit })
+      const overlay = host.querySelector<HTMLElement>('.sigil-canvas-overlay')!
+      engine.select('r')
+      canvas.setPreviewPicking(true)
+      expect(changes).not.toHaveBeenCalled()
+      canvas.setMode('preview')
+      canvas.setPreviewPicking(true)
+      canvas.setPreviewPicking(true)
+      expect(document.activeElement).toBe(overlay)
+      expect(canvas.iframe.getAttribute('aria-hidden')).toBe('true')
+      const toggle = host.querySelector<HTMLButtonElement>('.sigil-canvas-mode-btn')!
+      expect(toggle.hasAttribute('aria-keyshortcuts')).toBe(false)
+      const field = frame.createElement('input')
+      target.append(field)
+      field.focus()
+      expect(document.activeElement).toBe(overlay)
+      overlay.dispatchEvent(new PointerEvent('pointermove', { pointerType: 'mouse' }))
+      expect(target.hasAttribute('data-sigil-preview-candidate')).toBe(true)
+      expect(engine.getSelection()).toBe('r')
+      expect(engine.canUndo()).toBe(false)
+      engine.update('t1', { hidden: true })
+      expect(target.hasAttribute('data-sigil-preview-candidate')).toBe(false)
+      overlay.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+      expect(picked).not.toHaveBeenCalled()
+      canvas.iframe.dispatchEvent(new Event('load'))
+      expect(canvas.getPreviewPicking()).toBe(false)
+      expect(canvas.iframe.hasAttribute('aria-hidden')).toBe(false)
+      expect(toggle.getAttribute('aria-keyshortcuts')).toBe('Escape')
+      expect(changes.mock.calls).toEqual([[true], [false]])
+      expect(engine.getSelection()).toBe('r')
+      canvas.iframe.tabIndex = -1
+      canvas.iframe.setAttribute('aria-hidden', 'false')
+      canvas.setPreviewPicking(true)
+      canvas.setPreviewPicking(false)
+      expect(canvas.iframe.getAttribute('tabindex')).toBe('-1')
+      expect(canvas.iframe.getAttribute('aria-hidden')).toBe('false')
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
+  it.each([false, true])(
+    '確認時先選取再返回編輯，監聽者刪除命中元件時不開啟舊設定 (%s)',
+    async (remove) => {
+      const host = document.createElement('div')
+      document.body.append(host)
+      const engine = createEngine({ doc: docWithText })
+      const steps: string[] = []
+      const canvas = createCanvas(engine, host, {
+        onModeChange(mode) {
+          steps.push(mode + '/' + engine.getSelection())
+        },
+        onPreviewPick(id) {
+          steps.push('picked/' + id)
+        },
+      })
+      const stop = engine.subscribe((event) => {
+        if (remove && event.type === 'selection' && event.id === 't1') engine.remove('t1')
+      })
+      try {
+        await waitIframeLoad(canvas.iframe)
+        const frame = canvas.iframe.contentDocument!
+        const target = frame.querySelector('[data-sigil-id="t1"]')!
+        Object.defineProperty(frame, 'elementFromPoint', { value: () => target })
+        const overlay = host.querySelector<HTMLElement>('.sigil-canvas-overlay')!
+        canvas.setMode('preview')
+        const tree = engine.getTree()
+        canvas.setPreviewPicking(true)
+        overlay.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        if (remove) {
+          expect(canvas.getPreviewPicking()).toBe(true)
+          expect(engine.getSelection()).toBe(null)
+          expect(steps).toEqual(['preview/null'])
+        } else {
+          expect(canvas.getPreviewPicking()).toBe(false)
+          expect(engine.getTree()).toBe(tree)
+          expect(engine.canUndo()).toBe(false)
+          expect(steps).toEqual(['preview/null', 'edit/t1', 'picked/t1'])
+        }
+      } finally {
+        stop()
+        canvas.destroy()
+        host.remove()
+        engine.destroy()
+      }
+    },
+  )
+
+  it('applies the current locale when a loading iframe receives its head', async () => {
+    const engine = createEngine({ doc })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const i18n = createI18n({ zh: {}, en: { 'canvas.empty_container': 'Drop components here' } })
+    const canvas = createCanvas(engine, host, { i18n })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      frame.head.remove()
+      expect(frame.head).toBeNull()
+      i18n.setLocale('en')
+      frame.documentElement.prepend(frame.createElement('head'))
+      canvas.iframe.dispatchEvent(new Event('load'))
+      expect(frame.head.textContent).toContain('content:"Drop components here"')
+      expect(frame.querySelectorAll('[data-sigil-canvas-chrome]')).toHaveLength(1)
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
   it('runtime locale 切換更新 chrome 與空容器提示並保留狀態', async () => {
     const engine = createEngine({ doc })
     const container = document.createElement('div')
@@ -503,7 +1695,7 @@ describe('createCanvas — preview mode', () => {
     const toggle = container.querySelector('.sigil-canvas-mode-btn') as HTMLButtonElement
 
     expect(canvas.iframe.title).toBe('編輯畫布')
-    expect(toggle.textContent).toBe('✏ 編輯')
+    expect(toggle.textContent).toBe('預覽')
     canvas.setMode('preview')
     canvas.setDevice('tablet')
     const tree = engine.getTree()
@@ -511,7 +1703,8 @@ describe('createCanvas — preview mode', () => {
     i18n.setLocale('en')
 
     expect(canvas.iframe.title).toBe('Canvas')
-    expect(toggle.textContent).toBe('Preview mode')
+    expect(toggle.textContent).toBe('Edit mode')
+    expect(toggle.getAttribute('aria-keyshortcuts')).toBe('Escape')
     expect(canvas.getDevice()).toBe('tablet')
     expect(engine.getTree()).toBe(tree)
     expect(canvas.iframe.contentDocument?.head.textContent).not.toContain('Drop components here')
@@ -522,7 +1715,8 @@ describe('createCanvas — preview mode', () => {
 
     canvas.destroy()
     i18n.setLocale('zh')
-    expect(toggle.textContent).toBe('Edit mode')
+    expect(toggle.textContent).toBe('Preview mode')
+    expect(toggle.hasAttribute('aria-keyshortcuts')).toBe(false)
     container.remove()
   })
 
@@ -565,6 +1759,159 @@ describe('createCanvas — preview mode', () => {
     canvas.setMode('edit')
     expect(changes).toEqual(['preview/auto', 'edit/none'])
     canvas.destroy()
+  })
+
+  it('預覽連結的 Escape 會先復原宿主版面，再顯示原本的選取元件', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const changes: string[] = []
+    const canvas = createCanvas(engine, host, { onModeChange: (mode) => changes.push(mode) })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      await nextCanvasFrame(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      const paragraph = frame.querySelector('[data-sigil-id="t1"]')!
+      const link = frame.createElement('a')
+      link.href = '#target'
+      frame.body.append(link)
+      for (const el of [canvas.iframe.parentElement!, canvas.iframe])
+        Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
+      Object.defineProperty(frame.scrollingElement ?? frame.documentElement, 'scrollHeight', {
+        value: 1200,
+      })
+      const bounds = vi.spyOn(paragraph, 'getBoundingClientRect')
+      bounds.mockReturnValue(new DOMRect(12, 48, 90, 40))
+      const scroll = vi.spyOn(canvas.iframe.contentWindow!, 'scrollBy').mockImplementation(() => {
+        expect(changes.at(-1)).toBe('edit')
+      })
+      engine.select('t1')
+      canvas.setMode('preview')
+      expect(scroll).not.toHaveBeenCalled()
+      bounds.mockReturnValue(new DOMRect(12, 600, 90, 40))
+      link.focus()
+      const escape = new KeyboardEvent('keydown', {
+        key: 'Escape',
+        bubbles: true,
+        cancelable: true,
+      })
+      link.dispatchEvent(escape)
+      expect(escape.defaultPrevented).toBe(true)
+      expect(changes).toEqual(['preview', 'edit'])
+      expect(engine.getSelection()).toBe('t1')
+      await nextCanvasFrame(canvas.iframe)
+      expect(canvas.iframe.contentDocument).toBe(frame)
+      expect(frame.querySelector('[data-sigil-id="t1"]')).toBe(paragraph)
+      expect(scroll).toHaveBeenCalledExactlyOnceWith(0, 552)
+      expect(document.activeElement).toBe(host.querySelector('.sigil-canvas-mode-btn'))
+      expect(engine.canUndo()).toBe(false)
+      bounds.mockReturnValue(new DOMRect(12, -130, 90, 160))
+      canvas.setMode('preview')
+      canvas.setMode('edit')
+      await nextCanvasFrame(canvas.iframe)
+      expect(scroll).toHaveBeenCalledTimes(1)
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
+  it('只定位進入預覽後被版面重排移出視口的選取元件', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    let top = 48
+    const canvas = createCanvas(engine, host, {
+      onModeChange(mode) {
+        top = mode === 'preview' ? 600 : 48
+      },
+    })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      await nextCanvasFrame(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      const paragraph = frame.querySelector('[data-sigil-id="t1"]')!
+      for (const el of [canvas.iframe.parentElement!, canvas.iframe])
+        Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
+      Object.defineProperty(frame.scrollingElement ?? frame.documentElement, 'scrollHeight', {
+        value: 1200,
+      })
+      vi.spyOn(paragraph, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(12, top, 90, 40),
+      )
+      const scroll = vi.spyOn(canvas.iframe.contentWindow!, 'scrollBy').mockImplementation(() => {})
+      engine.select('t1')
+      canvas.setMode('preview')
+      await nextCanvasFrame(canvas.iframe)
+      expect(canvas.iframe.contentDocument).toBe(frame)
+      expect(frame.querySelector('[data-sigil-id="t1"]')).toBe(paragraph)
+      expect(scroll).toHaveBeenCalledExactlyOnceWith(0, 552)
+      canvas.setMode('edit')
+      scroll.mockClear()
+      top = 600
+      canvas.setMode('preview')
+      await nextCanvasFrame(canvas.iframe)
+      expect(scroll).not.toHaveBeenCalled()
+      canvas.setMode('edit')
+      canvas.setMode('preview')
+      paragraph.dispatchEvent(new WheelEvent('wheel', { bubbles: true }))
+      await nextCanvasFrame(canvas.iframe)
+      expect(scroll).not.toHaveBeenCalled()
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
+  it('彈出選單、組字與元件接管的 Escape 均維持預覽，只處理所屬畫布的按鍵', async () => {
+    const host = document.createElement('div')
+    const other = document.createElement('button')
+    document.body.append(host, other)
+    const changes = vi.fn()
+    const canvas = createCanvas(createEngine({ doc }), host, { onModeChange: changes })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      canvas.setMode('preview')
+      changes.mockClear()
+      const frame = canvas.iframe.contentDocument!
+      const summary = frame.createElement('summary')
+      frame.body.append(summary)
+      const escape = (target: Element, init?: KeyboardEventInit) => {
+        const event = new KeyboardEvent('keydown', {
+          key: 'Escape',
+          bubbles: true,
+          cancelable: true,
+          ...init,
+        })
+        target.dispatchEvent(event)
+        return event.defaultPrevented
+      }
+      expect(escape(other)).toBe(false)
+      expect(escape(summary, { isComposing: true })).toBe(false)
+      expect(escape(summary, { altKey: true })).toBe(false)
+      summary.addEventListener('keydown', (event) => event.preventDefault(), { once: true })
+      expect(escape(summary)).toBe(true)
+      const embedded = frame.createElement('div')
+      embedded.className = 'sigil-sdk'
+      frame.body.append(embedded)
+      embedded.append(summary)
+      expect(escape(summary)).toBe(false)
+      const menu = frame.createElement('div')
+      menu.setAttribute('role', 'menu')
+      frame.body.append(menu)
+      menu.append(summary)
+      expect(escape(summary)).toBe(false)
+      expect(changes).not.toHaveBeenCalled()
+      frame.body.append(summary)
+      expect(escape(summary)).toBe(true)
+      expect(changes).toHaveBeenCalledExactlyOnceWith('edit')
+    } finally {
+      canvas.destroy()
+      host.remove()
+      other.remove()
+    }
   })
 
   it('每次進入預覽都從巢狀問答的文件設定開始，讀者開闔不改動文件', async () => {
@@ -640,8 +1987,9 @@ describe('createCanvas — preview fragment navigation', () => {
     await waitIframeLoad(canvas.iframe)
     canvas.setMode('preview')
     const frame = canvas.iframe.contentDocument!
+    const win = frame.defaultView!
     // Happy DOM activates links during bubbling, before the document listener runs.
-    vi.spyOn(frame.defaultView!, 'open').mockReturnValue(null)
+    vi.spyOn(win, 'open').mockReturnValue(null)
     const link = frame.createElement('a')
     link.setAttribute('href', '#event-info')
     const label = frame.createElement('span')
@@ -650,8 +1998,31 @@ describe('createCanvas — preview fragment navigation', () => {
     const destination = frame.createElement('a')
     destination.id = 'event-info'
     frame.body.append(link, destination)
-    const scroll = vi.spyOn(destination, 'scrollIntoView').mockImplementation(() => {})
-    const scrollTop = vi.spyOn(frame.defaultView!, 'scrollTo').mockImplementation(() => {})
+    for (const viewport of [canvas.iframe.parentElement!, canvas.iframe])
+      Object.defineProperties(viewport, {
+        clientWidth: { value: 400 },
+        clientHeight: { value: 320 },
+      })
+    const root = frame.scrollingElement ?? frame.documentElement
+    Object.defineProperty(root, 'scrollHeight', { value: 1200 })
+    let scrollY = 0
+    vi.spyOn(win, 'scrollY', 'get').mockImplementation(() => scrollY)
+    const top = (options?: ScrollToOptions | number, y = 0) =>
+      typeof options === 'object' ? (options.top ?? 0) : y
+    const scroll = vi.spyOn(win, 'scrollBy').mockImplementation((options, y) => {
+      scrollY += top(options, y)
+    })
+    const scrollTop = vi.spyOn(win, 'scrollTo').mockImplementation((options, y) => {
+      scrollY = top(options, y)
+    })
+    function place(target: Element, y: number, height = 24) {
+      const bounds = () => new DOMRect(12, y - scrollY, height ? 90 : 0, height)
+      vi.spyOn(target, 'getBoundingClientRect').mockImplementation(bounds)
+      vi.spyOn(target, 'getClientRects').mockImplementation(
+        () => [bounds()] as unknown as DOMRectList,
+      )
+    }
+    place(destination, 240, 0)
     return {
       canvas,
       frame,
@@ -659,6 +2030,7 @@ describe('createCanvas — preview fragment navigation', () => {
       destination,
       scroll,
       scrollTop,
+      place,
       click(init?: MouseEventInit) {
         const event = new MouseEvent('click', { bubbles: true, cancelable: true, ...init })
         label.dispatchEvent(event)
@@ -685,7 +2057,7 @@ describe('createCanvas — preview fragment navigation', () => {
       h.link.setAttribute('target', target)
 
       expect(h.click({ detail }).defaultPrevented).toBe(true)
-      expect(h.scroll).toHaveBeenCalledOnce()
+      expect(h.scroll).toHaveBeenCalledExactlyOnceWith(0, 240)
       expect(h.scrollTop).not.toHaveBeenCalled()
       h.destroy()
     },
@@ -708,7 +2080,7 @@ describe('createCanvas — preview fragment navigation', () => {
     h.destination.id = 'bad%escape'
     h.link.setAttribute('href', '#bad%escape')
     expect(h.click().defaultPrevented).toBe(true)
-    expect(h.scroll).toHaveBeenCalledOnce()
+    expect(h.scroll).toHaveBeenCalledExactlyOnceWith(0, 240)
     h.destroy()
   })
 
@@ -723,14 +2095,18 @@ describe('createCanvas — preview fragment navigation', () => {
     h.frame.body.append(group)
     group.append(question)
     question.append(summary, answer)
+    h.place(summary, 480)
+    h.place(answer, 560)
     h.link.setAttribute('href', '#question')
     h.click()
     expect(group.open).toBe(true)
     expect(question.open).toBe(false)
+    expect(h.frame.defaultView!.scrollY).toBe(480)
     h.link.setAttribute('href', '#answer')
     h.click()
     expect(question.open).toBe(true)
     expect(h.frame.activeElement).toBe(answer)
+    expect(h.frame.defaultView!.scrollY).toBe(560)
     h.destroy()
   })
 
@@ -740,17 +2116,16 @@ describe('createCanvas — preview fragment navigation', () => {
     literal.id = 'a%2Fb'
     h.destination.id = 'a/b'
     h.frame.body.append(literal)
-    const scrollLiteral = vi.spyOn(literal, 'scrollIntoView').mockImplementation(() => {})
+    h.place(literal, 480)
     h.link.setAttribute('href', '#a%2Fb:~:text=example')
     h.click()
-    expect(scrollLiteral).toHaveBeenCalledOnce()
-    expect(h.scroll).not.toHaveBeenCalled()
+    expect(h.scroll).toHaveBeenCalledExactlyOnceWith(0, 480)
     h.link.setAttribute('href', '#Top')
     h.click()
     expect(h.scrollTop).toHaveBeenCalledExactlyOnceWith(0, 0)
     literal.id = 'Top'
     h.click()
-    expect(scrollLiteral).toHaveBeenCalledTimes(2)
+    expect(h.scroll).toHaveBeenNthCalledWith(2, 0, 480)
     expect(h.scrollTop).toHaveBeenCalledOnce()
     h.destroy()
   })
@@ -984,6 +2359,116 @@ describe('createCanvas — device', () => {
     canvas.destroy()
   })
 
+  it('uses the export breakpoints for exact widths and returns to the same device preset', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const canvas = createCanvas(engine, host)
+    try {
+      await waitIframeLoad(canvas.iframe)
+      engine.select('t1')
+      const tree = engine.getTree()
+      const frame = canvas.iframe.contentDocument!
+      const element = frame.querySelector('[data-sigil-id="t1"]')!
+      const widths: (number | null)[] = []
+      const unsubscribe = canvas.subscribeViewportWidth((width) => widths.push(width))
+      for (const [width, device] of [
+        [1, 'mobile'],
+        [480, 'mobile'],
+        [481, 'tablet'],
+        [768, 'tablet'],
+        [769, 'desktop'],
+        [7680, 'desktop'],
+      ] as const) {
+        canvas.setViewportWidth(width)
+        expect(canvas.getDevice()).toBe(device)
+        expect(canvas.getViewportWidth()).toBe(width)
+        expect(canvas.iframe.style.width).toBe(width + 'px')
+      }
+      canvas.setViewportWidth(7680)
+      canvas.setMode('preview')
+      canvas.setMode('edit')
+      expect(canvas.getViewportWidth()).toBe(7680)
+      canvas.setDevice('desktop')
+      expect(canvas.getViewportWidth()).toBeNull()
+      expect(canvas.iframe.style.width).toBe('100%')
+      unsubscribe()
+      canvas.setViewportWidth(320)
+      expect(widths).toEqual([null, 1, 480, 481, 768, 769, 7680, null])
+      expect(engine.getTree()).toBe(tree)
+      expect(engine.canUndo()).toBe(false)
+      expect(engine.getSelection()).toBe('t1')
+      expect(frame.querySelector('[data-sigil-id="t1"]')).toBe(element)
+    } finally {
+      canvas.destroy()
+      host.remove()
+    }
+  })
+
+  it('rejects invalid widths before touching the current viewport or inline draft', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const canvas = createCanvas(engine, host)
+    try {
+      await waitIframeLoad(canvas.iframe)
+      canvas.setViewportWidth(600)
+      canvas.startEditing('t1')
+      const element = canvas.iframe.contentDocument!.querySelector<HTMLElement>(
+        '[contenteditable="true"]',
+      )!
+      element.textContent = 'draft'
+      for (const width of [0, -1, 7681, 0.5, NaN, Infinity]) {
+        expect(() => canvas.setViewportWidth(width)).toThrow(RangeError)
+      }
+      expect(canvas.getViewportWidth()).toBe(600)
+      expect(canvas.getEditingId()).toBe('t1')
+      expect(element.textContent).toBe('draft')
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      canvas.destroy()
+      host.remove()
+    }
+  })
+
+  it('handles horizontal arrow keys on the custom scrollport without consuming input shortcuts', () => {
+    const engine = createEngine({ doc })
+    const host = document.createElement('div')
+    const canvas = createCanvas(engine, host)
+    const viewport = canvas.iframe.parentElement!
+    const input = document.createElement('input')
+    viewport.append(input)
+    Object.defineProperties(viewport, { clientWidth: { value: 320 }, scrollWidth: { value: 1282 } })
+    const key = (target: HTMLElement, name: string, options: KeyboardEventInit = {}) => {
+      const event = new KeyboardEvent('keydown', {
+        key: name,
+        bubbles: true,
+        cancelable: true,
+        ...options,
+      })
+      target.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    try {
+      canvas.setViewportWidth(1280)
+      expect(key(viewport, 'ArrowRight')).toBe(true)
+      expect(viewport.scrollLeft).toBeGreaterThan(0)
+      const after = viewport.scrollLeft
+      expect(key(input, 'ArrowLeft')).toBe(false)
+      expect(key(viewport, 'ArrowLeft', { ctrlKey: true })).toBe(false)
+      expect(key(viewport, 'ArrowLeft', { shiftKey: true })).toBe(false)
+      expect(key(viewport, 'ArrowDown')).toBe(false)
+      expect(viewport.scrollLeft).toBe(after)
+      expect(key(viewport, 'ArrowLeft')).toBe(true)
+      expect(viewport.scrollLeft).toBe(0)
+      canvas.setDevice('desktop')
+      expect(key(viewport, 'ArrowRight')).toBe(false)
+      expect(viewport.scrollLeft).toBe(0)
+    } finally {
+      canvas.destroy()
+    }
+  })
+
   it('切換裝置會套用對應 responsive style', async () => {
     const engine = createEngine({
       doc: {
@@ -1151,6 +2636,133 @@ describe('createCanvas — selection chrome', () => {
     expect(close).toHaveBeenCalledTimes(2)
   })
 
+  it('顯示單一可選插入位置入口，可從根容器進入並保留原觸發按鈕；預覽、鎖定及過期狀態不可進入', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const container = document.createElement('div')
+    document.body.append(container)
+    const legacy = vi.fn(),
+      close = vi.fn(),
+      open = vi.fn<NonNullable<CanvasOptions['onInsertBlock']>>(() => close)
+    const i18n = createI18n({ zh: {}, en: { 'canvas.insert_block': 'Add block here' } }, 'zh')
+    const canvas = createCanvas(engine, container, {
+      onInsertAfter: legacy,
+      onInsertBlock: open,
+      i18n,
+    })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      engine.select('r')
+      const button = container.querySelector<HTMLButtonElement>('[aria-label="在此新增區塊"]')!
+      expect(button.hidden).toBe(false)
+      expect(container.querySelector('[aria-label="在下方新增區塊"]')).toBeNull()
+      expect(container.querySelector('[data-canvas-insert]')).toBeNull()
+      button.click()
+      expect(open).toHaveBeenCalledExactlyOnceWith('r', button)
+      engine.select('t1')
+      i18n.setLocale('en')
+      expect(button.textContent).toBe('Add block here')
+      container.setAttribute('inert', '')
+      button.click()
+      expect(open).toHaveBeenCalledOnce()
+      container.removeAttribute('inert')
+      engine.update('r', { locked: true })
+      expect(button.hidden || button.disabled).toBe(true)
+      button.click()
+      expect(open).toHaveBeenCalledOnce()
+      engine.update('r', { locked: false })
+      open.mockImplementation(() => {
+        canvas.setMode('preview')
+        return close
+      })
+      button.click()
+      expect(open).toHaveBeenCalledTimes(2)
+      expect(close).toHaveBeenCalledTimes(2)
+      expect(legacy).not.toHaveBeenCalled()
+      expect(engine.getTree().children).toEqual(docWithText.root.children)
+    } finally {
+      canvas.destroy()
+      container.remove()
+      engine.destroy()
+    }
+    expect(close).toHaveBeenCalledTimes(2)
+  })
+
+  it('從插入線選取目標時重新檢查文件，切換預覽時關閉剛開啟的區塊庫', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const close = vi.fn()
+    const open = vi.fn<NonNullable<CanvasOptions['onInsertAt']>>(() => {
+      canvas.setMode('preview')
+      return close
+    })
+    const canvas = createCanvas(engine, host, { onInsertAt: open })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      await nextCanvasFrame(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      for (const el of [canvas.iframe.parentElement!, canvas.iframe]) {
+        Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
+      }
+      const overlay = host.querySelector('.sigil-canvas-overlay')!
+      const button = host.querySelector<HTMLButtonElement>('[data-canvas-insert]')!
+      async function hoverBefore() {
+        const text = frame.querySelector('[data-sigil-id="t1"]')!
+        vi.spyOn(text, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 40, 160, 36))
+        vi.spyOn(frame, 'elementFromPoint').mockReturnValue(text)
+        overlay.dispatchEvent(new PointerEvent('pointermove', { clientX: 32, clientY: 41 }))
+        await vi.waitFor(() => {
+          expect(button.hidden).toBe(false)
+          expect(button.dataset.position).toBe('before')
+        })
+      }
+
+      await hoverBefore()
+      const stop = engine.subscribe((event) => {
+        if (event.type === 'selection' && event.id === 't1') engine.update('r', { locked: true })
+      })
+      button.click()
+      expect(open).not.toHaveBeenCalled()
+      expect(engine.getSelection()).toBe('t1')
+      expect(engine.getTree().locked).toBe(true)
+      await vi.waitFor(() => expect(button.hidden).toBe(true))
+      stop()
+      engine.update('r', { locked: false })
+      await hoverBefore()
+      button.click()
+      expect(open).toHaveBeenCalledExactlyOnceWith('t1', button, 'before')
+      expect(close).toHaveBeenCalledOnce()
+      expect(button.hidden).toBe(true)
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
+    }
+  })
+
+  it('不提供在宿主富文字 resolver 管理的根容器內插入的入口', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const container = document.createElement('div')
+    document.body.append(container)
+    const open = vi.fn()
+    const canvas = createCanvas(engine, container, {
+      onInsertBlock: open,
+      rendererOptions: { richTextResolver: { supports: (n) => n.id === 'r', read: () => '' } },
+    })
+    try {
+      await waitIframeLoad(canvas.iframe)
+      engine.select('r')
+      const button = container.querySelector<HTMLButtonElement>('[aria-label="在此新增區塊"]')!
+      expect(button.hidden).toBe(true)
+      button.click()
+      expect(open).not.toHaveBeenCalled()
+    } finally {
+      canvas.destroy()
+      container.remove()
+      engine.destroy()
+    }
+  })
+
   it('只在要求顯示視口外的選取元件時捲動畫布', async () => {
     const engine = createEngine({ doc: docWithText })
     const container = document.createElement('div')
@@ -1161,7 +2773,7 @@ describe('createCanvas — selection chrome', () => {
       const title = canvas.iframe.contentDocument!.querySelector('[data-sigil-id="t1"]')!
       const bounds = vi.spyOn(title, 'getBoundingClientRect')
       const scroll = vi.spyOn(canvas.iframe.contentWindow!, 'scrollBy').mockImplementation(() => {})
-      for (const el of [container, canvas.iframe])
+      for (const el of [canvas.iframe.parentElement!, canvas.iframe])
         Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
       Object.defineProperty(
         title.ownerDocument.scrollingElement ?? title.ownerDocument.documentElement,
@@ -1211,7 +2823,7 @@ describe('createCanvas — selection chrome', () => {
     const bounds = vi
       .spyOn(title, 'getBoundingClientRect')
       .mockReturnValue(new DOMRect(25, 60, 90, 20))
-    for (const el of [container, canvas.iframe]) {
+    for (const el of [canvas.iframe.parentElement!, canvas.iframe]) {
       Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
     }
     const toolbar = container.querySelector<HTMLElement>('[role="toolbar"]')!
@@ -1281,7 +2893,7 @@ describe('createCanvas — selection chrome', () => {
     }
   })
 
-  it('選取後標記 data-sigil-selected 與類型 badge', async () => {
+  it('在畫布標記選取文字，重新命名後更新工具列名稱', async () => {
     const engine = createEngine({ doc: docWithText })
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -1296,7 +2908,7 @@ describe('createCanvas — selection chrome', () => {
     expect(el?.getAttribute('data-sigil-selected')).toBe('1')
     const badge = container.querySelector('[data-sigil-type-badge]') as HTMLElement
     expect(badge).toBeTruthy()
-    expect(badge.textContent).toBe('text')
+    expect(badge.textContent).toBe('hello')
     engine.update('t1', { name: '標題' })
     await new Promise((r) => setTimeout(r, 0))
     await new Promise((r) => requestAnimationFrame(() => r(undefined)))
@@ -1317,7 +2929,7 @@ describe('createCanvas — selection chrome', () => {
               id: 'img1',
               type: 'image',
               tagName: 'img',
-              attributes: { src: 'https://example.com/a.png', alt: 'a' },
+              attributes: { src: 'https://example.com/a.png', alt: '版畫封面' },
             },
           ],
         },
@@ -1335,7 +2947,7 @@ describe('createCanvas — selection chrome', () => {
     expect(el?.tagName.toLowerCase()).toBe('img')
     expect(el?.getAttribute('data-sigil-selected')).toBe('1')
     const badge = container.querySelector('[data-sigil-type-badge]') as HTMLElement
-    expect(badge.textContent).toBe('image')
+    expect(badge.textContent).toBe('版畫封面')
     expect(container.querySelector<HTMLButtonElement>('[aria-label="更換圖片"]')!.hidden).toBe(true)
     destroy()
     container.remove()
@@ -1386,6 +2998,87 @@ describe('createCanvas — selection chrome', () => {
       container.remove()
     }
   })
+
+  it.each([true, false])(
+    '依當前畫布裝置與圖片來源路由換圖，支援獨立手機回呼 %s',
+    async (supportsMobile) => {
+      const engine = createEngine({
+        doc: {
+          version: 1,
+          root: { id: 'page', type: 'section', children: [{ id: 'photo', type: 'image' }] },
+        },
+      })
+      const phone = 'data:image/png;base64,YWJj'
+      setMobileImageSource(engine, 'photo', phone)
+      const source = engine.getTree().children![0]!.children![0]!
+      const closeDefault = vi.fn(),
+        closeMobile = vi.fn()
+      const replace = vi.fn(() => closeDefault),
+        replaceMobile = vi.fn(() => closeMobile)
+      const host = document.createElement('div')
+      document.body.append(host)
+      const i18n = createI18n({
+        zh: { 'canvas.replace_image': '更換圖片', 'image.mobile_change': '更換手機圖片' },
+        en: {
+          'canvas.replace_image': 'Replace image',
+          'image.mobile_change': 'Change mobile image',
+        },
+      })
+      const canvas = createCanvas(engine, host, {
+        i18n,
+        onReplaceImage: replace,
+        ...(supportsMobile && { onReplaceMobileImage: replaceMobile }),
+      })
+      try {
+        await waitIframeLoad(canvas.iframe)
+        const doc = canvas.iframe.contentDocument!
+        await vi.waitFor(() => expect(doc.querySelector('img')).toBeTruthy())
+        vi.spyOn(doc, 'elementFromPoint').mockReturnValue(doc.querySelector('img'))
+        const overlay = host.querySelector<HTMLElement>('.sigil-canvas-overlay')!
+        const button = host.querySelector<HTMLButtonElement>('[data-image-action="replace"]')!
+        const activate = () => overlay.dispatchEvent(new MouseEvent('dblclick'))
+        activate()
+        expect(replace).toHaveBeenCalledExactlyOnceWith('photo', button)
+        canvas.setDevice('mobile')
+        expect(button.getAttribute('aria-label')).toBe(supportsMobile ? '更換手機圖片' : '更換圖片')
+        i18n.setLocale('en')
+        expect(button.title).toBe(supportsMobile ? 'Change mobile image' : 'Replace image')
+        button.click()
+        if (!supportsMobile) {
+          expect(replace).toHaveBeenCalledTimes(2)
+          expect(replaceMobile).not.toHaveBeenCalled()
+          return
+        }
+        expect(closeDefault).toHaveBeenCalledOnce()
+        expect(replaceMobile).toHaveBeenCalledExactlyOnceWith('photo', button)
+        engine.update(source.id, { locked: true })
+        expect(closeMobile).toHaveBeenCalledOnce()
+        expect(button.disabled).toBe(true)
+        activate()
+        expect(replaceMobile).toHaveBeenCalledTimes(1)
+        expect(replace).toHaveBeenCalledTimes(1)
+        engine.update(source.id, { locked: false })
+        activate()
+        expect(replaceMobile).toHaveBeenCalledTimes(2)
+        canvas.setDevice('tablet')
+        expect(closeMobile).toHaveBeenCalledTimes(2)
+        expect(button.getAttribute('aria-label')).toBe('Replace image')
+        canvas.setDevice('mobile')
+        activate()
+        expect(replaceMobile).toHaveBeenCalledTimes(3)
+        removeMobileImageSource(engine, 'photo')
+        expect(closeMobile).toHaveBeenCalledTimes(3)
+        expect(button.getAttribute('aria-label')).toBe('Replace image')
+        activate()
+        expect(replace).toHaveBeenCalledTimes(2)
+        engine.select('page')
+        expect(button.hidden).toBe(true)
+      } finally {
+        canvas.destroy()
+        host.remove()
+      }
+    },
+  )
 
   it('由宿主接管的圖片雙擊後開啟富文字編輯，非 img 元件不顯示換圖按鈕', async () => {
     const engine = createEngine({

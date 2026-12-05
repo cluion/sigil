@@ -42,6 +42,31 @@ function fixture(width = 1200, prepareDownload?: AppOptions['prepareDownload']) 
 }
 
 describe('匯出頁面連結', () => {
+  it('手機預覽離開修復視窗時還原匯出，關閉匯出時將焦點交還工具按鈕', () => {
+    const { mount, open } = fixture(320)
+    const preview = [...mount.querySelectorAll<HTMLButtonElement>('.sigil-topbar button')].find(
+      (button) => button.textContent === '預覽',
+    )!
+    const more = mount.querySelector<HTMLButtonElement>('[aria-controls^="sigil-tools-"]')!
+    preview.click()
+    more.click()
+    const { dialog } = open()
+    const repairButton = [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === '修復頁內連結',
+    )!
+    repairButton.click()
+    expect(preview.getAttribute('aria-pressed')).toBe('false')
+    mount.querySelector<HTMLButtonElement>('[data-repair-action="close"]')!.click()
+    expect(preview.getAttribute('aria-pressed')).toBe('true')
+    expect(document.activeElement?.textContent).toBe('修復頁內連結')
+    expect(more.getAttribute('aria-expanded')).toBe('false')
+    document.activeElement!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+    expect(document.querySelector('.sigil-dialog-backdrop')).toBeNull()
+    expect(document.activeElement).toBe(more)
+  })
+
   it('以同一份快照顯示 HTML 與連結，從預覽回到手機設定後編輯即時網址', () => {
     const { app, mount, open } = fixture(390)
     const preview = [...mount.querySelectorAll<HTMLButtonElement>('.sigil-topbar button')].find(

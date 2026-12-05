@@ -2,6 +2,62 @@ import { describe, expect, it, vi } from 'vitest'
 import { createEngine, createProjectPersistence, type SigilDoc } from '../src/index.js'
 
 describe('project persistence data boundaries', () => {
+  it('keeps the confirmed comparison snapshot detached from the draft, rejected writes and the caller', async () => {
+    const saved: SigilDoc = {
+      version: 1,
+      root: { id: 'r', type: 'text', content: 'Current server version' },
+    }
+    const engine = createEngine({
+      doc: { ...saved, root: { ...saved.root, content: 'Recovered' } },
+    })
+    const save = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(undefined)
+    const persistence = createProjectPersistence({
+      engine,
+      store: { load: () => null, save },
+      initiallyDirty: true,
+      initialSavedDocument: saved,
+      hooks: {
+        beforeSave(doc) {
+          doc.root.content += ' confirmed'
+        },
+      },
+    })
+    expect(persistence.getSavedDocument()?.root.content).toBe('Current server version')
+    saved.root.content = 'Unrelated host mutation'
+    await expect(persistence.save()).rejects.toThrow('offline')
+    expect(persistence.getSavedDocument()?.root.content).toBe('Current server version')
+    expect(persistence.getSavedDocumentVersion()).toBe(0)
+    const response = await persistence.save()
+    response.root.content = 'Caller modified its copy'
+    persistence.getSavedDocument()!.root.content = 'Reviewer modified its copy'
+    expect(persistence.getSavedDocument()?.root.content).toBe('Recovered confirmed')
+    expect(persistence.getSavedDocumentVersion()).toBe(1)
+    expect(engine.getTree().content).toBe('Recovered')
+    persistence.destroy()
+  })
+
+  it('starts locally recovered work dirty until an acknowledged write', async () => {
+    const engine = createEngine()
+    const save = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(undefined)
+    const persistence = createProjectPersistence({
+      engine,
+      store: { load: () => null, save },
+      initiallyDirty: true,
+    })
+    expect(persistence.isDirty()).toBe(true)
+    await expect(persistence.save()).rejects.toThrow('offline')
+    expect(persistence.isDirty()).toBe(true)
+    await persistence.save()
+    expect(persistence.isDirty()).toBe(false)
+    persistence.destroy()
+  })
+
   it('does not mark a completed history step when a save captured the middle of a batch', async () => {
     const engine = createEngine({
       doc: { version: 1, root: { id: 'title', type: 'text', content: 'First' } },
@@ -87,6 +143,52 @@ describe('project persistence data boundaries', () => {
     expect(saved.root.content).toBe('transformed')
     saved.root.content = 'caller mutation'
     expect(engine.getTree().content).toBe('live')
+    persistence.destroy()
+  })
+
+  it('uses metadata in dirty detection and checkpoints the submitted metadata before hooks', async () => {
+    const engine = createEngine()
+    const persistence = createProjectPersistence({
+      engine,
+      store: { load: () => null, save: () => {} },
+      hooks: {
+        beforeSave: (doc) => {
+          doc.meta!.seoTitle += ' exported'
+        },
+      },
+    })
+    expect(persistence.isDirty()).toBe(false)
+    engine.updatePageMetadata!(undefined, { seoTitle: 'Submitted' })
+    expect(persistence.isDirty()).toBe(true)
+    const saving = persistence.save()
+    engine.updatePageMetadata!(engine.toJSON().meta, { seoTitle: 'Later' })
+    expect((await saving).meta?.seoTitle).toBe('Submitted exported')
+    expect(persistence.isDirty()).toBe(true)
+    engine.undo()
+    expect(engine.toJSON().meta?.seoTitle).toBe('Submitted')
+    expect(persistence.isDirty()).toBe(false)
+    engine.undo()
+    expect(persistence.isDirty()).toBe(true)
+    persistence.destroy()
+  })
+
+  it('validates and tracks the embedded page icon independently of the tree', async () => {
+    const icon =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAANklEQVR42mMwM95DU8QwasGoBUPYgv8kgpFsAc3jYNSCgbdgNB+MpqLRZEo7C0br5FELBo8FAPt0shSRP96JAAAAAElFTkSuQmCC'
+    const engine = createEngine()
+    const store = { load: () => null, save: vi.fn() }
+    const persistence = createProjectPersistence({ engine, store })
+    expect(engine.updatePageMetadata!(undefined, { icon: icon.slice(0, -8) })).toBe(false)
+    expect(engine.canUndo()).toBe(false)
+    expect(engine.updatePageMetadata!(undefined, { icon })).toBe(true)
+    expect(persistence.isDirty()).toBe(true)
+    await persistence.save()
+    expect(store.save).toHaveBeenCalledWith(expect.objectContaining({ meta: { icon } }))
+    expect(engine.updatePageMetadata!(engine.toJSON().meta, { icon: undefined })).toBe(true)
+    expect(persistence.isDirty()).toBe(true)
+    engine.undo()
+    expect(engine.toJSON().meta?.icon).toBe(icon)
+    expect(persistence.isDirty()).toBe(false)
     persistence.destroy()
   })
 })

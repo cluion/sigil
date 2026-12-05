@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, findNode, renameHtmlAnchor, type ComponentNode } from '@cluion/sigil-core'
-import { createInspector } from '../src/inspector.js'
+import { createInspector, type InspectorOptions } from '../src/inspector.js'
 import { createLinkFields, isNativeLink } from '../src/link-fields.js'
+import { createPropsPanel } from '../src/props.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).forEach((cleanup) => cleanup()))
@@ -9,6 +10,8 @@ afterEach(() => cleanups.splice(0).forEach((cleanup) => cleanup()))
 function setup(
   extra: ComponentNode[] = [],
   attributes: Record<string, string> = { href: '/tickets', title: '連結' },
+  mount: typeof createPropsPanel = createInspector,
+  options?: InspectorOptions,
 ) {
   const engine = createEngine({
     doc: {
@@ -32,7 +35,7 @@ function setup(
   })
   const box = document.createElement('div')
   document.body.append(box)
-  const inspector = createInspector(engine, box)
+  const inspector = mount(engine, box, options)
   engine.select('cta')
   cleanups.push(() => {
     inspector.destroy()
@@ -53,6 +56,164 @@ function setup(
 }
 
 describe('連結內容設定', () => {
+  it('從可到達的原生標題建立可讀且唯一的錨點，並和連結一起復原', () => {
+    const { select, node, engine } = setup([
+      { id: 'reserved', type: 'section', attributes: { id: '材料與工具' } },
+      { id: 'encoded', type: 'section', attributes: { id: encodeURIComponent('材料與工具-2') } },
+      { id: 'heading', type: 'text', tagName: 'h2', content: '材料與工具' },
+      {
+        id: 'locked-section',
+        type: 'section',
+        locked: true,
+        children: [{ id: 'locked-heading', type: 'text', tagName: 'h3', content: '受保護' }],
+      },
+      {
+        id: 'style-branch',
+        type: 'section',
+        style: { display: 'none' },
+        children: [{ id: 'style-heading', type: 'text', tagName: 'h3', content: '暫時隱藏' }],
+      },
+      {
+        id: 'aria-heading',
+        type: 'text',
+        tagName: 'div',
+        content: '裝備一覽',
+        attributes: { role: 'heading', 'aria-level': '3' },
+      },
+    ])
+    const labels = () => Array.from(select().options, (option) => option.textContent)
+    expect(labels()).toContain('H2 · 材料與工具')
+    expect(labels()).toContain('H3 · 裝備一覽')
+    expect(labels()).not.toContain('H3 · 受保護')
+    expect(labels()).not.toContain('H3 · 暫時隱藏')
+    engine.update('style-branch', { style: { display: 'block' } })
+    expect(labels()).toContain('H3 · 暫時隱藏')
+    select().value = 'heading'
+    select().dispatchEvent(new Event('change'))
+    expect(node('heading').attributes?.id).toBe('材料與工具-3')
+    expect(node('cta').attributes?.href).toBe('#' + encodeURIComponent('材料與工具-3'))
+    engine.undo()
+    expect(node('heading').attributes?.id).toBeUndefined()
+    expect(node('cta').attributes?.href).toBe('/tickets')
+    engine.redo()
+    expect(select().value).toBe('heading')
+    engine.update('heading', { content: '調整過的標題' })
+    expect(node('heading').attributes?.id).toBe('材料與工具-3')
+    expect(labels()).toContain('H2 · 調整過的標題')
+  })
+
+  it('依章節與錨點篩選同名目的地，保留目前連結並即時更新章節名稱', () => {
+    const { select, box, node, engine } = setup(
+      [
+        { id: 'header', type: 'text', tagName: 'h1', content: '開放工作坊' },
+        ...['上午場', '晚場'].map((name, i): ComponentNode => ({
+          id: 'parent-' + i,
+          type: 'section',
+          name,
+          children: [
+            {
+              id: 'details-' + i,
+              type: 'section',
+              name: '報名方式',
+              attributes: { id: i === 0 ? 'morning-signup' : 'evening-signup' },
+            },
+          ],
+        })),
+      ],
+      { href: '#evening-signup' },
+    )
+    const filter = box.querySelector<HTMLInputElement>('.sigil-link-target-filter input')!
+    const status = box.querySelector<HTMLElement>('.sigil-link-target-filter [role=status]')!
+    const labels = () => Array.from(select().options, (option) => option.textContent)
+    function search(query: string) {
+      filter.value = query
+      filter.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+    expect(labels()).toContain('上午場 › 報名方式')
+    expect(labels()).toContain('晚場 › 報名方式')
+    search('上午場 報名')
+    expect(labels()).toEqual(['選擇區段…', '目前 · 晚場 › 報名方式', '上午場 › 報名方式'])
+    expect(status.textContent).toBe('找到 1 個區段')
+    expect(select().value).toBe('details-1')
+    search('#ＭＯＲＮＩＮＧ-signup')
+    expect(labels()).toContain('上午場 › 報名方式')
+    search('上午場 報名')
+    engine.update('parent-0', { name: '早場' })
+    expect(status.textContent).toBe('找不到符合的區段')
+    expect(node('cta').attributes?.href).toBe('#evening-signup')
+    search('早場 報名')
+    filter.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', cancelable: true }))
+    expect(document.activeElement).toBe(select())
+    select().value = 'details-0'
+    select().dispatchEvent(new Event('change'))
+    expect(node('cta').attributes?.href).toBe('#morning-signup')
+    expect(select().value).toBe('details-0')
+  })
+
+  for (const [name, mount] of [
+    ['Studio', createInspector],
+    ['SDK', createPropsPanel],
+  ] as const) {
+    it(name + ' 移除文字連結後保留選取並聚焦內容，復原後可再次設定連結', () => {
+      const { box, engine, node } = setup([], undefined, mount)
+      const remove = box.querySelector<HTMLButtonElement>('.sigil-text-link-remove')!
+      expect(remove.hidden).toBe(false)
+      remove.focus()
+      remove.click()
+      expect(engine.getSelection()).toBe('cta')
+      expect(node('cta').tagName).toBe('span')
+      expect(box.querySelector('.sigil-link-fields')).toBeNull()
+      const content = box.querySelector<HTMLInputElement>('.sigil-text-content')!
+      const feedback = box.querySelector('.sigil-link-removed')!
+      expect(content.value).toBe('報名')
+      expect(document.activeElement).toBe(content)
+      expect(content.getAttribute('aria-describedby')).toBe(feedback.id)
+      expect(feedback.getAttribute('role')).toBe('status')
+      expect(feedback.textContent).toBe('已移除連結，文字已保留。')
+      content.blur()
+      expect(feedback.isConnected).toBe(false)
+      expect(content.hasAttribute('aria-describedby')).toBe(false)
+      engine.undo()
+      expect(box.querySelector<HTMLInputElement>('.sigil-link-address input')?.value).toBe(
+        '/tickets',
+      )
+      expect(box.querySelector<HTMLButtonElement>('.sigil-text-link-remove')?.hidden).toBe(false)
+      remove.click()
+      expect(node('cta').attributes?.href).toBe('/tickets')
+    })
+  }
+
+  it('保留舊式 A NAME 目的地，移除後焦點回到文字而相同的面板可設定新網址', () => {
+    const { box, engine, node, address } = setup([], { href: '/tickets', NAME: 'archive' })
+    const remove = box.querySelector<HTMLButtonElement>('.sigil-text-link-remove')!
+    remove.click()
+    expect(node('cta').tagName?.toLowerCase()).toBe('a')
+    expect(node('cta').attributes).toEqual({ NAME: 'archive' })
+    expect(address().value).toBe('')
+    expect(remove.hidden).toBe(true)
+    expect(box.querySelector('.sigil-link-removed')?.textContent).toContain('文字已保留')
+    expect(document.activeElement).toBe(box.querySelector('.sigil-text-content'))
+    engine.update('cta', { attributes: { href: '/again' } })
+    expect(remove.hidden).toBe(false)
+  })
+
+  it('宿主接管父層時隱藏移除鈕，且舊控制項無法修改連結', () => {
+    const { box, engine, node } = setup([], undefined, createInspector, {
+      richText: { supports: (node) => node.attributes?.['data-rich'] === 'true', read: () => '' },
+    })
+    const remove = box.querySelector<HTMLButtonElement>('.sigil-text-link-remove')!
+    engine.update('root', { attributes: { 'data-rich': 'true' } })
+    expect(remove.hidden).toBe(true)
+    remove.click()
+    expect(node('cta').attributes?.href).toBe('/tickets')
+    engine.update('root', { removeAttributes: ['data-rich'] })
+    expect(remove.hidden).toBe(false)
+    engine.select('faq')
+    remove.click()
+    expect(node('cta').attributes?.href).toBe('/tickets')
+    expect(box.querySelector('.sigil-link-removed')).toBeNull()
+  })
+
   it('大小寫不同的既有 HTML 屬性可編輯，外部刪除後顯示真實值', () => {
     const { engine, node, select, address, newTab } = setup(
       [{ id: 'stage', type: 'section', attributes: { ID: "作者's展區" } }],
@@ -378,7 +539,7 @@ describe('連結內容設定', () => {
     engine.update('faq', { hidden: false })
     const before = engine.toJSON()
     const go = vi.fn(() => expect(engine.getSelection()).toBe('faq'))
-    const direct = createLinkFields(engine, node('cta'), undefined, go)
+    const direct = createLinkFields(engine, node('cta'), { onRevealLinkTarget: go })
     direct.el.querySelector<HTMLButtonElement>('.sigil-link-reveal')!.click()
     expect(go).toHaveBeenCalledOnce()
     expect(engine.toJSON()).toEqual(before)

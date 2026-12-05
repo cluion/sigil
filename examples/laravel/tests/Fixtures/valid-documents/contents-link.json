@@ -1,0 +1,36 @@
+{
+  "version": 1,
+  "root": {
+    "id": "page",
+    "type": "section",
+    "children": [
+      {
+        "id": "jump",
+        "type": "text",
+        "tagName": "a",
+        "content": "時段",
+        "attributes": {
+          "href": "#times"
+        },
+        "contentsSource": {
+          "headingId": "programme",
+          "labels": {
+            "desktop": "時段",
+            "mobile": "時段"
+          },
+          "custom": true,
+          "fragment": "#times"
+        }
+      },
+      {
+        "id": "programme",
+        "type": "text",
+        "tagName": "h2",
+        "content": "放映時刻",
+        "attributes": {
+          "id": "times"
+        }
+      }
+    ]
+  }
+}

@@ -3,9 +3,12 @@ import { createImageUrlForm } from '../src/image-url-form.js'
 
 const disposers: Array<() => void> = []
 
-function setup(acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean) {
+function setup(
+  acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean,
+  prepareSourceReview?: Parameters<typeof createImageUrlForm>[0]['prepareSourceReview'],
+) {
   const onInsert = vi.fn()
-  const form = createImageUrlForm({ acceptsImageAttribute, onInsert })
+  const form = createImageUrlForm({ acceptsImageAttribute, onInsert, prepareSourceReview })
   document.body.append(form.el)
   form.setActive(true)
   disposers.push(() => {
@@ -81,5 +84,29 @@ describe('圖片網址表單', () => {
     expect(onInsert).not.toHaveBeenCalled()
     expect(form.el.querySelector('img')).toBeNull()
     expect(status.textContent).toContain('此網站無法儲存')
+  })
+
+  it('修改網址時關閉批次核對，舊確認按鈕無法套用原預覽', () => {
+    const apply = vi.fn(() => true)
+    const { form, edit, preview, loaded } = setup(undefined, () => ({
+      current: { id: 'old', url: '/old.jpg' },
+      rows: [{ componentId: 'cover', variant: 'default', targets: [['cover', 'src']] }],
+      apply,
+    }))
+    const batch = form.el.querySelector<HTMLButtonElement>('button[aria-haspopup=dialog]')!
+    edit('/first.jpg')
+    const pending = preview()!
+    expect(batch.hidden).toBe(true)
+    loaded(pending, 320)
+    expect(batch.hidden).toBe(false)
+    batch.click()
+    const dialog = document.querySelector<HTMLDialogElement>('.sigil-image-source-review')!
+    const confirm = dialog.querySelector<HTMLButtonElement>('button[data-apply]')!
+    expect(dialog.open).toBe(true)
+    edit('/second.jpg')
+    expect(dialog.isConnected).toBe(false)
+    expect(batch.hidden).toBe(true)
+    confirm.click()
+    expect(apply).not.toHaveBeenCalled()
   })
 })

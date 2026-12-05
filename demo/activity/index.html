@@ -15,7 +15,21 @@
       <details class="host-options">
         <summary>本機草稿</summary>
         <div class="host-options-body">
+          <nav id="local-pages" aria-label="本機草稿" hidden>
+            <ul aria-label="草稿清單"></ul>
+            <button id="copy-activity" type="button" aria-haspopup="dialog" hidden>另存副本</button>
+            <form>
+              <label for="local-page-name">新草稿名稱</label>
+              <div>
+                <input id="local-page-name" type="text" required maxlength="80" />
+                <button type="submit">建立並開啟</button>
+              </div>
+            </form>
+            <p>切換草稿前會先儲存目前的修改。</p>
+            <p role="status"></p>
+          </nav>
           <p id="storage-guide">按「存檔」將活動頁存在此瀏覽器，下次開啟可繼續編輯。</p>
+          <p>選取元件後按「存為範本」，即可在此瀏覽器的區塊庫重複使用。</p>
           <p>
             草稿中的裝置照片儲存在此瀏覽器。下載 HTML 時會一併存入用到的裝置照片與範本封面。 可加入
             PNG、JPEG、WebP，每張最多 2 MiB、長寬各最多 4096 像素，總容量取決於瀏覽器剩餘空間。
@@ -24,10 +38,42 @@
         </div>
       </details>
     </header>
-    <div class="host-feedback" hidden>
+    <div class="host-feedback" id="draft-feedback" hidden>
       <p id="page-status" role="status" data-error="true"></p>
+      <button id="copy-conflict" type="button" aria-haspopup="dialog" hidden>另存目前修改</button>
+      <a id="default-draft-link" href="./" hidden>返回預設草稿</a>
     </div>
+    <div class="host-feedback" id="template-status" role="status" hidden></div>
     <main id="sigil-root" aria-label="活動頁編輯器"></main>
+    <dialog
+      id="activity-copy-dialog"
+      class="host-copy-dialog"
+      aria-labelledby="activity-copy-title"
+    >
+      <form novalidate>
+        <h2 id="activity-copy-title">另存副本</h2>
+        <div class="host-copy-fields">
+          <p id="activity-copy-help">
+            副本包含目前的編輯內容。名稱用於辨認草稿，活動頁上的標題會保留。
+          </p>
+          <label for="activity-copy-name">副本名稱</label>
+          <input
+            id="activity-copy-name"
+            name="name"
+            type="text"
+            required
+            autocomplete="off"
+            aria-describedby="activity-copy-help activity-copy-status"
+          />
+        </div>
+        <p id="activity-copy-status" role="status" aria-live="polite"></p>
+        <footer>
+          <button data-copy-close type="button">取消</button>
+          <button class="host-copy-primary" type="submit">儲存副本</button>
+          <a class="host-copy-primary" target="_blank" rel="noopener" hidden>開啟副本（新分頁）</a>
+        </footer>
+      </form>
+    </dialog>
     <script type="module" src="./main.ts"></script>
   </body>
 </html>

@@ -1,8 +1,15 @@
 import type { ComponentNode } from '@cluion/sigil-core'
 import { attribute } from './link-destination.js'
 
-/** Give the canvas leaf single-line editing semantics and restore its authored attributes on exit. */
-function setPlainEditingAttributes(element: HTMLElement, node: ComponentNode, label: string) {
+type EditingMode = 'single' | 'list' | 'multiline'
+
+/** Restore the canvas leaf's authored attributes when editing ends. */
+function setPlainEditingAttributes(
+  element: HTMLElement,
+  node: ComponentNode,
+  label: string,
+  mode: EditingMode = 'single',
+) {
   function temporary(key: string, value: string, set: (value: string) => void) {
     const original = element.getAttribute(key)
     set(value)
@@ -14,10 +21,18 @@ function setPlainEditingAttributes(element: HTMLElement, node: ComponentNode, la
     }
   }
   const restore = [
-    temporary('contenteditable', 'true', (v) => element.setAttribute('contenteditable', v)),
+    temporary('contenteditable', mode === 'single' ? 'true' : 'plaintext-only', (v) =>
+      element.setAttribute('contenteditable', v),
+    ),
     temporary('role', 'textbox', (v) => element.setAttribute('role', v)),
-    temporary('aria-multiline', 'false', (v) => element.setAttribute('aria-multiline', v)),
-    temporary('enterkeyhint', 'done', (v) => element.setAttribute('enterkeyhint', v)),
+    temporary('aria-multiline', String(mode === 'multiline'), (v) =>
+      element.setAttribute('aria-multiline', v),
+    ),
+    temporary(
+      'enterkeyhint',
+      mode === 'list' ? 'next' : mode === 'multiline' ? 'enter' : 'done',
+      (v) => element.setAttribute('enterkeyhint', v),
+    ),
   ]
   if (!element.hasAttribute('aria-label') && !element.hasAttribute('aria-labelledby'))
     restore.push(temporary('aria-label', label, (v) => element.setAttribute('aria-label', v)))
@@ -31,9 +46,30 @@ export function createPlainEditingSurface(
   original: HTMLElement,
   node: ComponentNode,
   label: string,
+  mode: EditingMode = 'single',
 ) {
+  if (node.children?.length) {
+    const text = original.firstChild!
+    const element = original.ownerDocument.createElement('span')
+    element.textContent = text.textContent
+    element.setAttribute('contenteditable', 'plaintext-only')
+    element.setAttribute('role', 'textbox')
+    element.setAttribute('aria-label', label)
+    element.setAttribute('aria-multiline', 'false')
+    element.setAttribute('enterkeyhint', 'done')
+    text.replaceWith(element)
+    return {
+      element,
+      restore() {
+        element.replaceWith(text)
+      },
+    }
+  }
   if (original.localName !== 'button') {
-    return { element: original, restore: setPlainEditingAttributes(original, node, label) }
+    return {
+      element: original,
+      restore: setPlainEditingAttributes(original, node, label, mode),
+    }
   }
   const surface = original.ownerDocument.createElement('span')
   surface.className = original.className

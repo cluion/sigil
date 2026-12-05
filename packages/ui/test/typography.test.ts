@@ -18,6 +18,7 @@ function mount(
   kind: 'inspector' | 'props',
   original: ComponentNode,
   acceptsTypographyValue?: AcceptsTypographyValue,
+  acceptsStyleDeclaration?: (property: string, value: string) => boolean,
 ) {
   const engine = createEngine({ doc: { version: 1, root: original } })
   engine.select(original.id)
@@ -25,8 +26,8 @@ function mount(
   document.body.append(div)
   const panel =
     kind === 'props'
-      ? createPropsPanel(engine, div, { acceptsTypographyValue })
-      : createInspector(engine, div, { acceptsTypographyValue })
+      ? createPropsPanel(engine, div, { acceptsTypographyValue, acceptsStyleDeclaration })
+      : createInspector(engine, div, { acceptsTypographyValue, acceptsStyleDeclaration })
   if (kind === 'inspector') {
     div.querySelector<HTMLButtonElement>('[role="tab"][id$="-style"]')!.click()
     Array.from(div.querySelectorAll<HTMLButtonElement>('.sigil-style-section-title button'))
@@ -177,6 +178,39 @@ describe.each(['inspector', 'props'] as const)('%s 的文字排版', (kind) => {
     press(custom, 'Enter')
     expect(custom.getAttribute('aria-invalid')).toBe('true')
     expect(engine.getTree().responsiveStyles?.mobile?.['font-weight']).toBeUndefined()
+  })
+
+  it('換行選項保留匯入值、遵守宿主限制並可回到上層設定', () => {
+    const { engine, div, panel } = mount(
+      kind,
+      {
+        id: 'n',
+        type: 'text',
+        style: { 'white-space': 'nowrap' },
+        responsiveStyles: { mobile: { 'white-space': 'preserve nowrap' } },
+      },
+      undefined,
+      (property, value) => property !== 'overflow-wrap' || value !== 'anywhere',
+    )
+    panel.setDevice('mobile')
+    const whitespace = div.querySelector<HTMLSelectElement>('[data-style-property="white-space"]')!
+    const words = div.querySelector<HTMLSelectElement>('[data-style-property="overflow-wrap"]')!
+    expect(whitespace.value).toBe('preserve nowrap')
+    expect(words.querySelector<HTMLOptionElement>('option[value="anywhere"]')?.disabled).toBe(true)
+    words.value = 'anywhere'
+    words.dispatchEvent(new Event('change'))
+    expect(engine.getTree().responsiveStyles?.mobile?.['overflow-wrap']).toBeUndefined()
+    words.value = 'break-word'
+    words.dispatchEvent(new Event('change'))
+    expect(engine.getTree().responsiveStyles?.mobile).toEqual({
+      'white-space': 'preserve nowrap',
+      'overflow-wrap': 'break-word',
+    })
+    div.querySelector<HTMLButtonElement>('[data-style-reset="white-space"]')!.click()
+    expect(document.activeElement).toBe(whitespace)
+    expect(whitespace.value).toBe('')
+    expect(engine.getTree().style).toEqual({ 'white-space': 'nowrap' })
+    expect(engine.getTree().responsiveStyles?.mobile).toEqual({ 'overflow-wrap': 'break-word' })
   })
 })
 

@@ -1,0 +1,81 @@
+import { createI18n } from '@cluion/sigil-core'
+import { expect, it, vi } from 'vitest'
+import { createInlineEditControls } from '../src/inline-edit-controls.js'
+
+it('keeps the native range when a mark is pressed and exposes the current state and shortcut', () => {
+  const dock = document.createElement('div')
+  const iframe = document.createElement('iframe')
+  document.body.append(dock, iframe)
+  const toggleTextMark = vi.fn()
+  const i18n = createI18n({
+    zh: {},
+    en: {
+      'canvas.bold': 'Bold',
+      'canvas.italic': 'Italic',
+      'canvas.text_format_failed': 'Formatting is unavailable for this text.',
+    },
+  })
+  const controls = createInlineEditControls(dock, iframe, i18n, {
+    toggleTextMark,
+    end: vi.fn(),
+    leave: vi.fn(),
+    resume: vi.fn(),
+  })
+  try {
+    controls.translate()
+    controls.show('開場', false)
+    expect(dock.querySelector('[data-inline-mark]')).toBeNull()
+    controls.setTextMarks({ strong: true, em: false })
+    const bold = dock.querySelector<HTMLButtonElement>('[aria-label="粗體"]')!
+    const italic = dock.querySelector<HTMLButtonElement>('[aria-label="斜體"]')!
+    expect(bold.getAttribute('aria-pressed')).toBe('true')
+    expect(italic.getAttribute('aria-pressed')).toBe('false')
+    expect(bold.getAttribute('aria-keyshortcuts')).toBe('Control+b Meta+b')
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    bold.dispatchEvent(down)
+    expect(down.defaultPrevented).toBe(true)
+    bold.click()
+    expect(toggleTextMark).toHaveBeenCalledWith('strong')
+    const shortcut = new KeyboardEvent('keydown', {
+      key: 'i',
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    bold.dispatchEvent(shortcut)
+    expect(shortcut.defaultPrevented).toBe(true)
+    expect(toggleTextMark).toHaveBeenLastCalledWith('em')
+    bold.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'i', metaKey: true, bubbles: true, repeat: true }),
+    )
+    controls.showError('format')
+    expect(dock.querySelector('[role=status]')?.textContent).toBe('無法在這段文字套用格式。')
+    i18n.setLocale('en')
+    controls.translate()
+    expect(italic.getAttribute('aria-label')).toBe('Italic')
+    expect(bold.title).toContain('Bold')
+    expect(dock.querySelector('[role=status]')?.textContent).toBe(
+      'Formatting is unavailable for this text.',
+    )
+
+    controls.setComposing(true)
+    italic.click()
+    expect(toggleTextMark).toHaveBeenCalledTimes(2)
+    controls.setComposing(false)
+    italic.focus()
+    controls.setTextMarks({ strong: false, em: null })
+    expect(dock.querySelector('[aria-label="Italic"]')).toBeNull()
+    expect(bold.getAttribute('aria-pressed')).toBe('false')
+    expect(document.activeElement).toBe(dock.querySelector('[data-finish-editing]'))
+    italic.click()
+    controls.hide()
+    bold.click()
+    expect(toggleTextMark).toHaveBeenCalledTimes(2)
+    controls.show('下一段', false)
+    expect(dock.querySelector('[data-inline-mark]')).toBeNull()
+  } finally {
+    controls.destroy()
+    dock.remove()
+    iframe.remove()
+  }
+})

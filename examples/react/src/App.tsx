@@ -90,8 +90,12 @@ export function App() {
       setStatus('無資料')
       return
     }
-    mount(store.importJSON(raw))
-    setStatus('已讀')
+    try {
+      mount(store.importJSON(raw))
+      setStatus('已讀')
+    } catch (error) {
+      setStatus(`讀取失敗：${error instanceof Error ? error.message : String(error)}`)
+    }
   }
 
   return (

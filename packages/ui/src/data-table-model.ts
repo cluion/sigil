@@ -1,0 +1,396 @@
+import {
+  createId,
+  findComponentPath,
+  findNode,
+  updateNode,
+  type ComponentNode,
+  type Engine,
+  type HistoryEngine,
+  type Patch,
+  type RichTextResolver,
+  type SigilDoc,
+} from '@cluion/sigil-core'
+import { isOpaqueComponent } from './component-name.js'
+import { attribute } from './link-destination.js'
+
+export interface DataTableDraft {
+  caption: string
+  headers: { id?: string; text: string }[]
+  rows: { id?: string; cells: string[] }[]
+}
+
+export interface DataTableOptions {
+  richText?: Pick<RichTextResolver, 'supports'>
+  validateDocument?(doc: SigilDoc): string | undefined
+  canEdit?(): boolean
+}
+
+export interface DataTableState {
+  tableId: string
+  table: ComponentNode
+  draft: DataTableDraft
+}
+
+const structuralHistory = new WeakMap<
+  ComponentNode,
+  {
+    engine: WeakRef<Engine>
+    before: WeakRef<ComponentNode>
+    previousId: number
+    currentId: number
+    tableId: string
+  }
+>()
+
+/** Replay a reviewed shape edit only between its recorded document snapshots. */
+export function dataTableHistoryPatch(
+  engine: Engine,
+  before: ComponentNode,
+  after: ComponentNode,
+  richText?: DataTableOptions['richText'],
+): Extract<Patch, { type: 'replace' }> | undefined {
+  const backward = structuralHistory.get(before),
+    forward = structuralHistory.get(after)
+  const undo = backward?.before.deref() === after
+  const edit = undo ? backward : forward?.before.deref() === before ? forward : undefined
+  if (edit?.engine.deref() !== engine || engine.getTree() !== after) return
+  const history = (engine as Partial<HistoryEngine>).getHistory?.()
+  if (history?.currentId !== (undo ? edit.previousId : edit.currentId)) return
+  const options = { richText }
+  if (
+    !canEditDataTable(before, edit.tableId, options) ||
+    !canEditDataTable(after, edit.tableId, options)
+  )
+    return
+  const table = findNode(after, edit.tableId)
+  if (table) return { type: 'replace', id: table.id, node: table }
+}
+
+interface TableParts {
+  table: ComponentNode
+  caption?: ComponentNode
+  head: ComponentNode
+  headerRow: ComponentNode
+  headers: ComponentNode[]
+  body: ComponentNode
+  rows: ComponentNode[]
+}
+
+function tag(node: ComponentNode | undefined) {
+  return node?.tagName?.toLowerCase()
+}
+
+function owned(node: ComponentNode, options: DataTableOptions): boolean {
+  return (
+    !!node.locked ||
+    isOpaqueComponent(node, options) ||
+    !!tag(node)?.includes('-') ||
+    attribute(node, 'is') !== undefined
+  )
+}
+
+// Toolbars query the current selection several times while they refresh.
+const lastLocation = new WeakMap<
+  ComponentNode,
+  {
+    id: string
+    path: ComponentNode[]
+    table: ComponentNode | undefined
+  }
+>()
+const nativeParts = new WeakMap<ComponentNode, TableParts | null>()
+
+function locate(root: ComponentNode, id: string) {
+  const last = lastLocation.get(root)
+  if (last?.id === id) return last
+  const path = findComponentPath(root, id)
+  const selected = path.at(-1)
+  const table =
+    path.reverse().find((n) => tag(n) === 'table') ??
+    (selected?.children?.length === 1 && tag(selected.children[0]) === 'table'
+      ? selected.children[0]
+      : undefined)
+  const location = { id, path, table }
+  lastLocation.set(root, location)
+  return location
+}
+
+function inspect(table: ComponentNode, options: DataTableOptions): TableParts | null {
+  const editable = (n: ComponentNode) =>
+    !owned(n, options) &&
+    (n.type === 'text' || n.type === 'section' || n.type === 'element' || n.type === 'column')
+  const branch = (n: ComponentNode | undefined, expectedTag: string): n is ComponentNode =>
+    !!n && tag(n) === expectedTag && editable(n) && !n.content && !!n.children
+  const plainText = (n: ComponentNode) => editable(n) && !n.children?.length
+  const cell = (n: ComponentNode, expectedTag: 'th' | 'td') => {
+    const scope = attribute(n, 'scope')?.toLowerCase()
+    return (
+      tag(n) === expectedTag &&
+      plainText(n) &&
+      (attribute(n, 'rowspan') ?? '1') === '1' &&
+      (attribute(n, 'colspan') ?? '1') === '1' &&
+      attribute(n, 'headers') === undefined &&
+      (scope === undefined || (expectedTag === 'th' && scope === 'col'))
+    )
+  }
+
+  if (!branch(table, 'table')) return null
+  const children = table.children!
+  const caption = tag(children[0]) === 'caption' ? children[0] : undefined
+  const head = children[caption ? 1 : 0]
+  const body = children[caption ? 2 : 1]
+  if (
+    (caption && !plainText(caption)) ||
+    children.length !== (caption ? 3 : 2) ||
+    !branch(head, 'thead') ||
+    head.children!.length !== 1 ||
+    !branch(body, 'tbody')
+  )
+    return null
+  const headerRow = head.children![0]
+  if (!branch(headerRow, 'tr')) return null
+  const headers = headerRow.children!
+  const rows = body.children!
+  if (
+    !headers.length ||
+    !headers.every((n) => cell(n, 'th')) ||
+    !rows.length ||
+    !rows.every(
+      (row) =>
+        branch(row, 'tr') &&
+        row.children!.length === headers.length &&
+        row.children!.every((n) => cell(n, 'td')),
+    )
+  )
+    return null
+  return { table, caption, head, headerRow, headers, body, rows }
+}
+
+function parts(root: ComponentNode, id: string, options: DataTableOptions) {
+  const { path, table } = locate(root, id)
+  if (!table || path.some((n) => owned(n, options))) return null
+  if (options.richText) return inspect(table, options)
+  if (!nativeParts.has(table)) nativeParts.set(table, inspect(table, options))
+  return nativeParts.get(table) ?? null
+}
+
+export function canEditDataTable(
+  root: ComponentNode,
+  id: string | null | undefined,
+  options: DataTableOptions = {},
+): boolean {
+  try {
+    return !!id && !!parts(root, id, options)
+  } catch {
+    return false
+  }
+}
+
+export function readDataTable(
+  root: ComponentNode,
+  id: string | null | undefined,
+  options: DataTableOptions = {},
+): DataTableState | null {
+  try {
+    if (!id) return null
+    const current = parts(root, id, options)
+    if (!current) return null
+    return {
+      table: current.table,
+      tableId: current.table.id,
+      draft: {
+        caption: current.caption?.content ?? '',
+        headers: current.headers.map((n) => ({ id: n.id, text: n.content ?? '' })),
+        rows: current.rows.map((row) => ({
+          id: row.id,
+          cells: row.children!.map((n) => n.content ?? ''),
+        })),
+      },
+    }
+  } catch {
+    return null
+  }
+}
+
+type Result =
+  | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' }
+  | { status: 'rejected'; message: string }
+
+function withChildren(node: ComponentNode, children: ComponentNode[]): ComponentNode {
+  return node.children?.length === children.length &&
+    children.every((n, i) => n === node.children![i])
+    ? node
+    : { ...node, children }
+}
+
+// Copy the visual treatment without duplicating HTML IDs, references or visibility settings.
+function fresh(tagName: 'caption' | 'tr' | 'td' | 'th', sample?: ComponentNode): ComponentNode {
+  return {
+    id: createId(),
+    type: tagName === 'tr' ? 'section' : 'text',
+    tagName,
+    ...(tagName === 'th' && { attributes: { scope: 'col' } }),
+    ...(sample?.className && { className: sample.className }),
+    ...(sample?.style && { style: sample.style }),
+    ...(sample?.responsiveStyles && { responsiveStyles: sample.responsiveStyles }),
+  }
+}
+
+function validIds(items: { id?: string }[], known: ReadonlyMap<string, unknown>) {
+  const seen = new Set<string>()
+  for (const { id } of items) {
+    if (id === undefined) continue
+    if (!known.has(id) || seen.has(id)) return false
+    seen.add(id)
+  }
+  return true
+}
+
+function hasRevision(actual: ComponentNode, expected: ComponentNode): boolean {
+  if (actual === expected) return true
+  return (
+    actual.id === expected.id &&
+    tag(actual) === tag(expected) &&
+    (actual.content ?? '') === (expected.content ?? '') &&
+    (actual.children?.length ?? 0) === (expected.children?.length ?? 0) &&
+    (expected.children ?? []).every((child, index) => hasRevision(actual.children![index]!, child))
+  )
+}
+
+function revise(current: TableParts, draft: DataTableDraft) {
+  const columns = new Map(current.headers.map((n, index) => [n.id, index]))
+  const rowsById = new Map(current.rows.map((n) => [n.id, n]))
+  if (
+    !draft ||
+    typeof draft.caption !== 'string' ||
+    !Array.isArray(draft.headers) ||
+    !draft.headers.length ||
+    !draft.headers.every((h) => h && typeof h.text === 'string' && h.text.trim()) ||
+    !Array.isArray(draft.rows) ||
+    !draft.rows.length ||
+    !draft.rows.every(
+      (r) =>
+        r &&
+        Array.isArray(r.cells) &&
+        r.cells.length === draft.headers.length &&
+        Array.from(r.cells).every((v) => typeof v === 'string'),
+    ) ||
+    !validIds(draft.headers, columns) ||
+    !validIds(draft.rows, rowsById)
+  )
+    return null
+
+  const updates = new Map<string, string>()
+  function text(n: ComponentNode, content: string) {
+    if ((n.content ?? '') === content) return n
+    updates.set(n.id, content)
+    return { ...n, content }
+  }
+  const positions = draft.headers.map((header) =>
+    header.id === undefined ? undefined : columns.get(header.id),
+  )
+  const headers = draft.headers.map((header, i) => {
+    const pos = positions[i]
+    return text(
+      pos === undefined ? fresh('th', current.headers.at(-1)) : current.headers[pos]!,
+      header.text,
+    )
+  })
+  const head = withChildren(current.head, [withChildren(current.headerRow, headers)])
+  const rows = draft.rows.map((draftRow) => {
+    const old = draftRow.id === undefined ? undefined : rowsById.get(draftRow.id)
+    const sample = old ?? current.rows.at(-1)!
+    const cells = draftRow.cells.map((value, i) => {
+      const pos = positions[i]
+      const existing = pos === undefined ? undefined : old?.children?.[pos]
+      return text(
+        existing ?? fresh('td', sample.children?.[pos ?? sample.children.length - 1]),
+        value,
+      )
+    })
+    return withChildren(old ?? fresh('tr', sample), cells)
+  })
+  const caption = current.caption ?? (draft.caption ? fresh('caption') : undefined)
+  const children = [
+    ...(caption ? [text(caption, draft.caption)] : []),
+    head,
+    withChildren(current.body, rows),
+  ]
+  const structural =
+    caption !== current.caption ||
+    headers.length !== current.headers.length ||
+    draft.headers.some((header, i) => header.id !== current.headers[i]?.id) ||
+    rows.length !== current.rows.length ||
+    draft.rows.some((row, i) => row.id !== current.rows[i]?.id)
+  return { table: withChildren(current.table, children), structural, updates }
+}
+
+/** Replace the reviewed rows and columns together, retaining component identity for surviving cells. */
+export function applyDataTable(
+  engine: Engine,
+  expected: DataTableState,
+  draft: DataTableDraft,
+  options: DataTableOptions = {},
+): Result {
+  const root = engine.getTree()
+  const selection = engine.getSelection()
+  const live = () =>
+    options.canEdit?.() !== false &&
+    engine.getTree() === root &&
+    engine.getSelection() === selection
+  try {
+    const current = parts(root, expected.tableId, options)
+    if (!live() || !current || current.table !== expected.table) return { status: 'stale' }
+    const next = revise(current, draft)
+    if (!next) return { status: 'invalid' }
+    if (next.table === current.table) return { status: 'unchanged' }
+    if (options.richText || options.validateDocument) {
+      const candidate = {
+        ...engine.toJSON(),
+        root: updateNode(root, expected.tableId, { children: next.table.children }),
+      }
+      if (options.richText && !parts(candidate.root, expected.tableId, options))
+        return { status: 'invalid' }
+      if (options.validateDocument) {
+        const message = options.validateDocument(structuredClone(candidate))
+        if (message !== undefined)
+          return typeof message === 'string' && message.trim()
+            ? { status: 'rejected', message }
+            : { status: 'invalid' }
+      }
+    }
+    if (!live()) return { status: 'stale' }
+    const history = engine as Partial<HistoryEngine>
+    const previousId = next.structural ? history.getHistory?.().currentId : undefined
+    if (!next.structural && engine.updateTextContents) engine.updateTextContents(next.updates)
+    else engine.update(expected.tableId, { children: next.table.children })
+    const after = engine.getTree()
+    const updated = findNode(after, expected.tableId)
+    if (!updated || !hasRevision(updated, next.table)) return { status: 'stale' }
+    if (previousId !== undefined) {
+      const current = history.getHistory?.()
+      if (
+        current &&
+        current.entries.at(-1)?.id === current.currentId &&
+        current.entries.at(-2)?.id === previousId
+      )
+        structuralHistory.set(after, {
+          engine: new WeakRef(engine),
+          before: new WeakRef(root),
+          previousId,
+          currentId: current.currentId,
+          tableId: expected.tableId,
+        })
+    }
+    if (
+      selection &&
+      engine.getSelection() === null &&
+      findNode(current.table, selection) &&
+      !findNode(updated, selection)
+    )
+      engine.select(updated.id)
+    return { status: 'applied' }
+  } catch {
+    return { status: 'invalid' }
+  }
+}

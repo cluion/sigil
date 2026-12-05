@@ -45,6 +45,56 @@ describe('renderer — mount', () => {
     expect((container.firstElementChild as HTMLElement).style.paddingTop).toBe('10px')
   })
 
+  it('單次推到宣告尾端的樣式更新同步畫布、裝置與復原歷程', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'card',
+          type: 'section',
+          style: { padding: '5px' },
+          responsiveStyles: { mobile: { 'padding-left': '24px', padding: '8px' } },
+        },
+      },
+    })
+    const mount = document.createElement('div')
+    const renderer = createRenderer({ device: 'mobile' })
+    renderer.mount(engine.getTree(), mount)
+    let updates = 0
+    const unsubscribe = engine.subscribe((event) => {
+      if (event.type === 'patch') {
+        updates++
+        renderer.applyPatch(event.patch)
+      } else if (event.type === 'tree') renderer.reconcile(event.tree)
+    })
+    try {
+      const card = () => mount.firstElementChild as HTMLElement
+      const initial = card()
+      expect(initial.style.paddingLeft).toBe('8px')
+      engine.update('card', {
+        responsiveStyles: { mobile: { 'padding-left': '24px', 'padding-top': '32px' } },
+        appendStyleDeclarations: true,
+      })
+      expect(updates).toBe(1)
+      expect(card()).toBe(initial)
+      expect(card().style.paddingLeft).toBe('24px')
+      expect(card().style.paddingTop).toBe('32px')
+      expect(engine.getHistory().entries.at(-1)?.kind).toBe('style')
+      renderer.setDevice('desktop')
+      expect(card().style.paddingLeft).toBe('5px')
+      renderer.setDevice('mobile')
+      expect(card().style.paddingTop).toBe('32px')
+      engine.undo()
+      expect(card().style.paddingLeft).toBe('8px')
+      expect(engine.canUndo()).toBe(false)
+      expect(engine.toJSON().root).not.toHaveProperty('appendStyleDeclarations')
+    } finally {
+      unsubscribe()
+      renderer.destroy()
+      engine.destroy()
+    }
+  })
+
   it('依裝置套用 desktop／tablet／mobile 樣式繼承', () => {
     const r = createRenderer()
     const container = document.createElement('div')

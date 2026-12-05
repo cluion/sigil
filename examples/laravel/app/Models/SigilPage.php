@@ -2,11 +2,24 @@
 
 namespace App\Models;
 
+use App\Support\ActivitySearch;
 use Illuminate\Database\Eloquent\Model;
 
 class SigilPage extends Model
 {
-    protected $fillable = ['user_id', 'key', 'revision', 'doc'];
+    protected $fillable = ['user_id', 'key', 'revision', 'doc', 'workspace_name', 'copy_digest'];
+
+    protected static function booted(): void
+    {
+        static::saving(function (self $page): void {
+            if ($page->isDirty(['doc', 'key'])) {
+                $page->forceFill(ActivitySearch::documentColumns($page->doc, $page->key));
+            }
+            if ($page->isDirty(['workspace_name', 'key'])) {
+                $page->search_identity = ActivitySearch::identity($page->key, $page->workspace_name);
+            }
+        });
+    }
 
     protected function casts(): array
     {
@@ -16,18 +29,11 @@ class SigilPage extends Model
 
     public function activityTitle(): string
     {
-        $doc = $this->doc;
-        $nodes = [$doc->root];
-        while ($nodes !== []) {
-            $node = array_pop($nodes);
-            if ($node->id === 'activity-title' && trim($node->content ?? '') !== '') {
-                return trim($node->content);
-            }
-            foreach ($node->children ?? [] as $child) {
-                $nodes[] = $child;
-            }
-        }
+        return $this->workspace_name ?? $this->documentTitle();
+    }
 
-        return trim($doc->meta->title ?? '') !== '' ? trim($doc->meta->title) : $this->key;
+    public function documentTitle(): string
+    {
+        return $this->document_title;
     }
 }

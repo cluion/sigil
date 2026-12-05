@@ -80,8 +80,12 @@ function load(): void {
     status.value = '無資料'
     return
   }
-  mount(store.importJSON(raw))
-  status.value = '已讀'
+  try {
+    mount(store.importJSON(raw))
+    status.value = '已讀'
+  } catch (error) {
+    status.value = `讀取失敗：${error instanceof Error ? error.message : String(error)}`
+  }
 }
 
 onMounted(() => mount(initialDoc()))

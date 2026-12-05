@@ -1,5 +1,7 @@
 import type { Attrs, ComponentNode, ComponentUpdate } from './types.js'
 import { createId } from './id.js'
+import { DEVICES } from './device-visibility.js'
+import { assertContentsSource } from './contents-source.js'
 import { mergeResponsiveStyles, mergeStyle } from './responsive-style.js'
 
 /**
@@ -12,6 +14,22 @@ export function findNode(root: ComponentNode, id: string): ComponentNode | null 
     if (found) return found
   }
   return null
+}
+
+/** Return the root-to-node path, or an empty array for an unknown component. */
+export function findComponentPath(root: ComponentNode, id: string): ComponentNode[] {
+  const path: ComponentNode[] = []
+  function visit(node: ComponentNode): boolean {
+    path.push(node)
+    if (node.id === id) return true
+    for (const child of node.children ?? []) {
+      if (visit(child)) return true
+    }
+    path.pop()
+    return false
+  }
+  visit(root)
+  return path
 }
 
 /**
@@ -125,6 +143,15 @@ export function updateNode(root: ComponentNode, id: string, patch: ComponentUpda
     const next: ComponentNode = { ...n }
     if (patch.type !== undefined) next.type = patch.type
     if (patch.tagName !== undefined) next.tagName = patch.tagName
+    if (patch.contentsSource !== undefined) {
+      if (next.tagName?.toLowerCase() !== 'a')
+        throw new TypeError('contentsSource requires an anchor element')
+      assertContentsSource(patch.contentsSource)
+      next.contentsSource = { ...patch.contentsSource, labels: { ...patch.contentsSource.labels } }
+    } else if (patch.tagName !== undefined && patch.tagName.toLowerCase() !== 'a') {
+      delete next.contentsSource
+    }
+    if (next.contentsSource && next.tagName?.toLowerCase() !== 'a') delete next.contentsSource
     if (patch.className !== undefined) next.className = patch.className
     if (patch.content !== undefined) next.content = patch.content
     if (patch.children !== undefined) next.children = patch.children
@@ -132,13 +159,17 @@ export function updateNode(root: ComponentNode, id: string, patch: ComponentUpda
     updateAttributes(next, patch.attributes, patch.removeAttributes)
     // 合併 style patch
     if (patch.style !== undefined) {
-      const merged = mergeStyle(n.style, patch.style)
+      const merged = mergeStyle(n.style, patch.style, patch.appendStyleDeclarations)
       if (Object.keys(merged).length) next.style = merged
       else delete next.style
     }
     // 合併 breakpoint patch
     if (patch.responsiveStyles !== undefined) {
-      const merged = mergeResponsiveStyles(n.responsiveStyles, patch.responsiveStyles)
+      const merged = mergeResponsiveStyles(
+        n.responsiveStyles,
+        patch.responsiveStyles,
+        patch.appendStyleDeclarations,
+      )
       if (Object.keys(merged).length) next.responsiveStyles = merged
       else delete next.responsiveStyles
     }
@@ -155,6 +186,14 @@ export function updateNode(root: ComponentNode, id: string, patch: ComponentUpda
     if (patch.hidden !== undefined) {
       if (patch.hidden) next.hidden = true
       else delete next.hidden
+    }
+    const hiddenOn = patch.hiddenOn
+    if (hiddenOn !== undefined) {
+      if (!Array.isArray(hiddenOn) || !hiddenOn.every((device) => DEVICES.includes(device)))
+        throw new TypeError('hiddenOn must be an array of desktop, tablet or mobile devices')
+      const devices = DEVICES.filter((device) => hiddenOn.includes(device))
+      if (devices.length) next.hiddenOn = devices
+      else delete next.hiddenOn
     }
     return next
   })
@@ -196,9 +235,24 @@ export function cloneWithNewIds(
   node: ComponentNode,
   idFactory: () => string = createId,
 ): ComponentNode {
-  const cloned: ComponentNode = { ...node, id: idFactory() }
-  if (node.children) {
-    cloned.children = node.children.map((c) => cloneWithNewIds(c, idFactory))
+  const ids = new Map<string, string>()
+  const links: ComponentNode[] = []
+  function clone(source: ComponentNode): ComponentNode {
+    const copy: ComponentNode = { ...source, id: idFactory() }
+    ids.set(source.id, copy.id)
+    if (source.hiddenOn) copy.hiddenOn = [...source.hiddenOn]
+    if (source.contentsSource) links.push(copy)
+    if (source.children) copy.children = source.children.map(clone)
+    return copy
+  }
+  const cloned = clone(node)
+  for (const link of links) {
+    const ref = link.contentsSource!
+    link.contentsSource = {
+      ...ref,
+      headingId: ids.get(ref.headingId) ?? ref.headingId,
+      labels: { ...ref.labels },
+    }
   }
   return cloned
 }

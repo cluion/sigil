@@ -1,14 +1,30 @@
-import { createId, type ComponentNode, type I18n, type RichTextResolver } from '@cluion/sigil-core'
-import { documentTag, findComponentPath, hasDocumentChildren } from './component-path.js'
+import {
+  createId,
+  type ComponentNode,
+  type I18n,
+  type ResponsiveDevice,
+  type RichTextResolver,
+} from '@cluion/sigil-core'
+import {
+  documentTag,
+  findComponentPath,
+  hasDocumentChildren,
+  pageDevices,
+} from './component-path.js'
 import { uiText } from './i18n.js'
-import { attribute, isHiddenTarget } from './link-destination.js'
+import { deviceLabel } from './style-device.js'
+import { visibleSectionDevices } from './layer-section.js'
+import { attribute, targetDevices } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
+import { highlightSearchText, normalizeSearchText } from './search-excerpt.js'
+import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
 
 /** 設定匯出前連結檢查的翻譯、富文字判斷及返回編輯的動作。 */
 export interface PageLinksPanelOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   onEdit?: (id: string) => void
+  view?: { open: boolean; onlyIssues: boolean; limit?: number; query?: string }
 }
 
 const PAGE_SIZE = 40
@@ -17,6 +33,7 @@ const STATUS = {
   missing: '找不到頁內目標',
   duplicate: '頁內目標重複',
   hidden: '頁內目標已隱藏',
+  partial: '頁內目標在部分裝置隱藏',
   unconfirmed: '需在預覽確認目標',
   page: '頁內連結',
   text: '文字片段',
@@ -28,7 +45,6 @@ type Status = keyof typeof STATUS
 
 function isHidden(node: ComponentNode): boolean {
   return (
-    !!node.hidden ||
     attribute(node, 'hidden') !== undefined ||
     attribute(node, 'aria-hidden')?.trim().toLowerCase() === 'true'
   )
@@ -49,67 +65,106 @@ function isSource(node: ComponentNode): boolean {
   )
 }
 
-interface Target {
-  count: number
-  hidden: boolean
+function linkDevices(node: ComponentNode, inherited: typeof pageDevices) {
+  const visible = targetDevices(node, inherited)
+  return visible.length && (node.style || node.responsiveStyles)
+    ? visibleSectionDevices(node, visible)
+    : visible
 }
 
-function statusFor(
+interface Target {
+  componentId: string
+  count: number
+  devices: typeof pageDevices
+}
+
+function inspectDestination(
   href: string,
+  devices: typeof pageDevices,
   find: (target: string) => Target | undefined,
   opaque: boolean,
-): Status {
+  hasDocumentBase: boolean,
+): { status: Status; unavailableOn?: typeof pageDevices } {
   const value = href.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')
-  if (!value) return 'unset'
-  if (/^mailto:/i.test(value)) return 'email'
-  if (/^tel:/i.test(value)) return 'phone'
-  if (!value.startsWith('#')) return 'url'
+  if (!value) return { status: 'unset' }
+  if (/^mailto:/i.test(value)) return { status: 'email' }
+  if (/^tel:/i.test(value)) return { status: 'phone' }
+  if (!value.startsWith('#')) return { status: 'url' }
+  if (hasDocumentBase) return { status: 'unconfirmed' }
   const target = resolveLinkFragment(value, (id) => !!find(id))
   const textDirective = value.includes(':~:text=') || /:~:[^#]*&text=/.test(value)
-  if (!target) return textDirective ? 'text' : 'page'
+  if (!target) return { status: textDirective ? 'text' : 'page' }
   const match = find(target)
-  if (match && match.count > 1) return 'duplicate'
-  if (match?.hidden) return 'hidden'
-  if (match || target.toLowerCase() === 'top') return 'page'
-  return opaque || textDirective ? 'unconfirmed' : 'missing'
+  if (match) {
+    if (match.count > 1) return { status: 'duplicate' }
+    const unavailableOn = devices.filter((device) => !match.devices.includes(device))
+    if (unavailableOn.length)
+      return {
+        status: unavailableOn.length === devices.length ? 'hidden' : 'partial',
+        unavailableOn,
+      }
+    return { status: 'page' }
+  }
+  if (target.toLowerCase() === 'top') return { status: 'page' }
+  return { status: opaque || textDirective ? 'unconfirmed' : 'missing' }
 }
 
-function indexLinks(root: ComponentNode, richText: PageLinksPanelOptions['richText']) {
+export function indexPageLinks(root: ComponentNode, richText: PageLinksPanelOptions['richText']) {
   const ids = new Map<string, Target>()
   const names = new Map<string, Target>()
-  const sources: { id: string; href: string; name: string }[] = []
+  const sources: {
+    id: string
+    href: string
+    name: string
+    context: string
+    devices: typeof pageDevices
+  }[] = []
+  const parents: string[] = []
   let opaque = false
+  let hasDocumentBase = false
 
-  function add(map: Map<string, Target>, value: string, hidden: boolean): void {
+  function add(
+    map: Map<string, Target>,
+    value: string,
+    componentId: string,
+    devices: typeof pageDevices,
+  ): void {
     const match = map.get(value)
     if (match) match.count++
-    else map.set(value, { count: 1, hidden })
+    else map.set(value, { componentId, count: 1, devices })
   }
   function visit(
     node: ComponentNode,
     visible: boolean,
-    ancestorHidden: boolean,
+    inherited = pageDevices,
     parentText?: string[],
   ): void {
-    const hidden = ancestorHidden || isHiddenTarget(node)
+    const devices = linkDevices(node, inherited)
     const id = attribute(node, 'id')
-    if (id) add(ids, id, hidden)
+    if (id) add(ids, id, node.id, devices)
     if (isShortcode(node)) {
       // The static shortcode host retains its authored ID; slot contents depend on the resolver.
       opaque = true
       return
     }
     const tag = documentTag(node)
+    if (tag === 'base' && attribute(node, 'href')?.trim()) hasDocumentBase = true
     if (tag === 'a') {
       const name = attribute(node, 'name')
-      if (name) add(names, name, hidden)
+      if (name) add(names, name, node.id, devices)
     }
     const rich = isRich(node, richText)
     opaque ||= rich
-    const shown = visible && !rich && !isHidden(node)
+    const shown = visible && devices.length > 0 && !rich && !isHidden(node)
     const source =
       shown && isSource(node)
-        ? { id: node.id, href: attribute(node, 'href') ?? '', name: '' }
+        ? {
+            id: node.id,
+            href: attribute(node, 'href') ?? '',
+            name: '',
+            context: parents.join(' › '),
+            devices,
+          }
         : undefined
     if (source) sources.push(source)
     const text = shown ? (source ? [] : parentText) : undefined
@@ -118,8 +173,13 @@ function indexLinks(root: ComponentNode, richText: PageLinksPanelOptions['richTe
       else if (tag === 'br') text.push(' ')
       else if (node.content) text.push(node.content)
     }
-    if (hasDocumentChildren(tag)) {
-      for (const child of node.children ?? []) visit(child, shown, hidden, text)
+    const children = hasDocumentChildren(tag) ? node.children : undefined
+    if (children?.length) {
+      const scope =
+        shown && node !== root && (node.name?.trim() || attribute(node, 'aria-label')?.trim())
+      if (scope) parents.push(scope)
+      for (const child of children) visit(child, shown, devices, text)
+      if (scope) parents.pop()
     }
     if (source && text) {
       const content = text.join('')
@@ -132,12 +192,31 @@ function indexLinks(root: ComponentNode, richText: PageLinksPanelOptions['richTe
         ''
     }
   }
-  visit(root, true, false)
+  visit(root, true)
   // HTML gives matching IDs precedence over legacy anchor names.
   const find = (name: string) => ids.get(name) ?? names.get(name)
-  const all = sources.map((source) => ({ ...source, status: statusFor(source.href, find, opaque) }))
+  const all = sources.map((source) => ({
+    ...source,
+    ...inspectDestination(source.href, source.devices, find, opaque, hasDocumentBase),
+  }))
   const issues = all.filter(({ status }) => needsAttention(status))
-  return { all, issues }
+  return { all, issues, findTarget: find, hasDocumentBase }
+}
+
+type PageLink = ReturnType<typeof indexPageLinks>['all'][number]
+
+export function pageLinkSearchKey(link: PageLink, i18n?: I18n): string {
+  const fragment = resolveLinkFragment(link.href.trim(), () => false)
+  return normalizeSearchText(
+    [
+      link.name || uiText(i18n, 'page_links.untitled', '未命名連結'),
+      link.context,
+      link.href,
+      fragment && '#' + fragment,
+      uiText(i18n, 'page_links.' + link.status, STATUS[link.status]),
+      ...(link.unavailableOn ?? []).map((device) => deviceLabel(device, i18n)),
+    ].join(' '),
+  )
 }
 
 function needsAttention(status: Status): boolean {
@@ -146,6 +225,7 @@ function needsAttention(status: Status): boolean {
     status === 'missing' ||
     status === 'duplicate' ||
     status === 'hidden' ||
+    status === 'partial' ||
     status === 'unconfirmed'
   )
 }
@@ -155,25 +235,48 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   const t = (key: string, fallback: string) => uiText(opts.i18n, 'page_links.' + key, fallback)
   const el = document.createElement('details')
   el.className = 'sigil-page-links'
+  el.open = opts.view?.open ?? false
   const summary = document.createElement('summary')
   const body = document.createElement('div')
   body.className = 'sigil-page-links-body'
   const scope = document.createElement('p')
   scope.className = 'sigil-page-links-scope'
+  const searchField = document.createElement('label')
+  searchField.className = 'sigil-page-links-search'
+  const searchLabel = document.createElement('span')
+  const search = document.createElement('input')
+  search.className = 'sigil-input'
+  search.type = 'search'
+  search.autocomplete = 'off'
+  search.value = opts.view?.query ?? ''
+  searchField.append(searchLabel, search)
   const controls = document.createElement('div')
   controls.className = 'sigil-page-links-controls'
+  const meta = document.createElement('div')
+  meta.className = 'sigil-page-links-meta'
   const count = document.createElement('span')
   count.className = 'sigil-page-links-count'
   count.setAttribute('role', 'status')
+  const actions = document.createElement('div')
+  actions.className = 'sigil-page-links-actions'
   const filter = document.createElement('button')
   filter.type = 'button'
   filter.className = 'sigil-btn sigil-page-links-filter'
-  filter.setAttribute('aria-pressed', 'false')
-  controls.append(count, filter)
+  filter.setAttribute('aria-pressed', String(opts.view?.onlyIssues ?? false))
+  const download = document.createElement('button')
+  download.type = 'button'
+  download.className = 'sigil-btn sigil-page-links-download'
+  const notice = document.createElement('span')
+  notice.className = 'sigil-page-links-notice'
+  notice.setAttribute('aria-live', 'polite')
+  actions.append(filter, download)
+  meta.append(count, notice)
+  controls.append(meta, actions)
   const list = document.createElement('ul')
   list.className = 'sigil-page-links-list'
   list.id = 'sigil-page-links-' + createId()
   list.setAttribute('role', 'list')
+  search.setAttribute('aria-controls', list.id)
   filter.setAttribute('aria-controls', list.id)
   const empty = document.createElement('p')
   empty.className = 'sigil-page-links-empty'
@@ -181,15 +284,17 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   more.type = 'button'
   more.className = 'sigil-btn sigil-page-links-more'
   more.setAttribute('aria-controls', list.id)
-  body.append(scope, controls, list, empty, more)
+  body.append(scope, searchField, controls, list, empty, more)
   el.append(summary, body)
   const events = new AbortController()
   const { signal } = events
-  let index: ReturnType<typeof indexLinks> | undefined
-  let limit = PAGE_SIZE
-  let onlyIssues = false
+  let index: ReturnType<typeof indexPageLinks> | undefined
+  const keywords = new Map<PageLink, string>()
+  const initialLimit = opts.view?.limit ?? PAGE_SIZE
+  let limit = Number.isSafeInteger(initialLimit) ? Math.max(PAGE_SIZE, initialLimit) : PAGE_SIZE
+  let onlyIssues = opts.view?.onlyIssues ?? false
 
-  function row(link: ReturnType<typeof indexLinks>['all'][number], position: number) {
+  function row(link: PageLink, position: number, terms: string[]) {
     const item = document.createElement('li')
     const entry = opts.onEdit ? document.createElement('button') : document.createElement('div')
     const name = link.name || t('untitled', '未命名連結')
@@ -198,73 +303,188 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     entry.dataset.attention = String(needsAttention(link.status))
     const title = document.createElement('span')
     title.className = 'sigil-page-link-name'
-    title.textContent = name
+    highlightSearchText(title, name, terms)
     const href = document.createElement('span')
     href.className = 'sigil-page-link-href'
     href.id = list.id + '-href-' + position
-    href.textContent = link.href || '—'
+    highlightSearchText(href, link.href || '—', terms)
     const status = document.createElement('span')
     status.className = 'sigil-page-link-status'
     status.id = list.id + '-status-' + position
-    status.textContent = t(link.status, STATUS[link.status])
+    highlightSearchText(status, t(link.status, STATUS[link.status]), terms)
+    entry.append(title, status)
+    const description = [href.id, status.id]
+    if (link.context) {
+      const context = document.createElement('span')
+      context.className = 'sigil-page-link-context'
+      context.id = list.id + '-context-' + position
+      highlightSearchText(context, link.context, terms)
+      description.unshift(context.id)
+      entry.append(context)
+    }
+    entry.append(href)
+    if (link.unavailableOn?.length) {
+      const devices = document.createElement('span')
+      devices.className = 'sigil-page-link-devices'
+      devices.id = list.id + '-devices-' + position
+      const label = t('affected_devices', '受影響裝置 · {devices}').replace(
+        '{devices}',
+        link.unavailableOn
+          .map((device) => deviceLabel(device, opts.i18n))
+          .join(t('device_separator', '、')),
+      )
+      highlightSearchText(devices, label, terms)
+      description.push(devices.id)
+      entry.append(devices)
+    }
     if (entry instanceof HTMLButtonElement) {
       entry.type = 'button'
       entry.setAttribute(
         'aria-label',
         t('inspect', '查看連結 {name}').replace('{name}', () => name),
       )
-      entry.setAttribute('aria-describedby', href.id + ' ' + status.id)
+      entry.setAttribute('aria-describedby', description.join(' '))
     }
-    entry.append(title, href, status)
     item.append(entry)
     return item
   }
 
+  function searchKey(link: PageLink) {
+    const previous = keywords.get(link)
+    if (previous !== undefined) return previous
+    const key = pageLinkSearchKey(link, opts.i18n)
+    keywords.set(link, key)
+    return key
+  }
+
+  function focusSource(id: string, preventScroll = false) {
+    const row = Array.from(
+      list.querySelectorAll<HTMLButtonElement>('button[data-page-link-id]'),
+    ).find((entry) => entry.dataset.pageLinkId === id)
+    const fallback = search.value.trim() ? search : filter
+    ;(row ?? fallback).focus({ preventScroll })
+  }
+
+  function results() {
+    index ??= indexPageLinks(root, opts.richText)
+    const available = onlyIssues ? index.issues : index.all
+    const query = normalizeSearchText(search.value)
+    const terms = query ? query.split(' ') : []
+    const matches = terms.length
+      ? available.filter((link) => terms.every((term) => searchKey(link).includes(term)))
+      : available
+    return { index, matches, terms }
+  }
+
   function render(append = false): void {
     if (!el.open || signal.aborted) return
-    index ??= indexLinks(root, opts.richText)
-    count.textContent = t('count', '共 {count} 個連結，{issues} 個待處理')
-      .replace('{count}', String(index.all.length))
-      .replace('{issues}', String(index.issues.length))
-    const matches = onlyIssues ? index.issues : index.all
-    const active = document.activeElement
-    const focusedIndex =
-      active && list.contains(active)
-        ? Array.from(list.children).indexOf(active.parentElement!)
-        : -1
+    const { index, matches, terms } = results()
+    const message = terms.length
+      ? t('matches', '找到 {count} 個連結').replace('{count}', String(matches.length))
+      : t('count', '共 {count} 個連結，{issues} 個待處理')
+          .replace('{count}', String(index.all.length))
+          .replace('{issues}', String(index.issues.length))
+    if (count.textContent !== message) count.textContent = message
+    download.disabled = !matches.length
+    download.textContent = t('download', '下載 TSV（{count} 筆）').replace(
+      '{count}',
+      String(matches.length),
+    )
+    const active = document.activeElement as HTMLElement | null
+    const focusedId = active && list.contains(active) ? active.dataset.pageLinkId : undefined
     const start = append ? list.children.length : 0
-    const rows = matches.slice(start, limit).map((link, i) => row(link, start + i))
+    const rows = matches.slice(start, limit).map((link, i) => row(link, start + i, terms))
     if (append) list.append(...rows)
     else {
       list.replaceChildren(...rows)
-      if (focusedIndex >= 0)
-        list.children[focusedIndex]?.querySelector('button')?.focus({ preventScroll: true })
+      if (focusedId !== undefined) focusSource(focusedId, true)
     }
     empty.hidden = matches.length > 0
-    empty.textContent = onlyIssues
-      ? t('clear', '沒有待處理的連結')
-      : t('empty', '這個頁面沒有元件連結')
+    empty.textContent = terms.length
+      ? t('no_matches', '找不到符合的連結。試試連結文字、容器名稱或網址。')
+      : onlyIssues
+        ? t('clear', '沒有待處理的連結')
+        : t('empty', '這個頁面沒有元件連結')
     more.hidden = matches.length <= limit
+  }
+
+  function saveResults(): void {
+    if (!el.open || signal.aborted) return
+    const { matches } = results()
+    if (!matches.length) return
+    const headers = [
+      t('column_name', '連結文字'),
+      t('column_context', '所在容器'),
+      t('column_destination', '目的地'),
+      t('column_status', '狀態'),
+      t('column_devices', '連結顯示裝置'),
+      t('column_affected_devices', '受影響裝置'),
+    ]
+    const devicesText = (devices: readonly ResponsiveDevice[] = []) =>
+      devices.map((device) => deviceLabel(device, opts.i18n)).join(t('device_separator', '、'))
+    const rows = matches.map((link) => [
+      link.name || t('untitled', '未命名連結'),
+      link.context,
+      link.href,
+      t(link.status, STATUS[link.status]),
+      devicesText(link.devices),
+      devicesText(link.unavailableOn),
+    ])
+    const started = downloadSpreadsheetText(
+      el,
+      writeTsvRows([headers, ...rows]),
+      'sigil-page-links.tsv',
+    )
+    notice.textContent = started
+      ? t('download_started', '已開始下載連結清單。')
+      : t('download_failed', '無法下載連結清單，請再試一次。')
   }
 
   function refreshLocale(): void {
     summary.textContent = t('title', '頁面連結')
     scope.textContent = t('scope', '檢查元件連結與頁內目標。外部連結僅列出網址。')
+    searchLabel.textContent = t('search', '搜尋頁面連結')
+    search.placeholder = t('search_hint', '連結文字、容器、網址或錨點')
     filter.textContent = t('filter', '只看待處理')
     more.textContent = t('more', '顯示更多連結')
+    notice.textContent = ''
+    keywords.clear()
+    render()
+  }
+  function applyFilters() {
+    limit = PAGE_SIZE
+    list.scrollTop = 0
+    notice.textContent = ''
     render()
   }
   el.addEventListener('toggle', () => render(), { signal })
+  search.addEventListener('input', applyFilters, { signal })
+  search.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.isComposing || event.keyCode === 229) return
+      if (event.key === 'Escape' && search.value) {
+        event.preventDefault()
+        event.stopPropagation()
+        search.value = ''
+        applyFilters()
+      } else if (event.key === 'ArrowDown' || event.key === 'Enter') {
+        event.preventDefault()
+        list.querySelector('button')?.focus()
+      }
+    },
+    { signal },
+  )
   filter.addEventListener(
     'click',
     () => {
       onlyIssues = !onlyIssues
       filter.setAttribute('aria-pressed', String(onlyIssues))
-      limit = PAGE_SIZE
-      render()
+      applyFilters()
     },
     { signal },
   )
+  download.addEventListener('click', saveResults, { signal })
   more.addEventListener(
     'click',
     () => {
@@ -288,28 +508,54 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     },
     { signal },
   )
+  function hasSource(current: ComponentNode, id: string): boolean {
+    const path = findComponentPath(current, id)
+    const node = path.at(-1)
+    return (
+      !!node &&
+      isSource(node) &&
+      path.reduce((devices, part) => linkDevices(part, devices), pageDevices).length > 0 &&
+      path.every(
+        (part) =>
+          !isHidden(part) &&
+          !isShortcode(part) &&
+          !isRich(part, opts.richText) &&
+          (part === node || hasDocumentChildren(documentTag(part))),
+      )
+    )
+  }
+
   refreshLocale()
   return {
     el,
+    view: () => ({ open: el.open, onlyIssues, limit, query: search.value }),
     refreshLocale,
-    hasSource(current: ComponentNode, id: string): boolean {
-      const path = findComponentPath(current, id)
-      const node = path.at(-1)
-      return (
-        !!node &&
-        isSource(node) &&
-        path.every(
-          (part) =>
-            !isHidden(part) &&
-            !isShortcode(part) &&
-            !isRich(part, opts.richText) &&
-            (part === node || hasDocumentChildren(documentTag(part))),
-        )
-      )
+    refresh(next: ComponentNode) {
+      if (root === next || signal.aborted) return
+      root = next
+      index = undefined
+      keywords.clear()
+      notice.textContent = ''
+      render()
     },
+    hasSource,
+    editDevice(
+      current: ComponentNode,
+      id: string,
+      preferred: ResponsiveDevice,
+    ): ResponsiveDevice | undefined {
+      if (signal.aborted || !hasSource(current, id)) return
+      const currentIndex =
+        root === current && index ? index : indexPageLinks(current, opts.richText)
+      const link = currentIndex.all.find((row) => row.id === id)
+      const devices = link?.unavailableOn?.length ? link.unavailableOn : link?.devices
+      return devices?.includes(preferred) ? preferred : devices?.[0]
+    },
+    focusSource,
     destroy() {
       events.abort()
       index = undefined
+      keywords.clear()
       el.remove()
     },
   }

@@ -15,6 +15,8 @@ export class PhotoError extends Error {
   }
 }
 
+export class MissingPhotoError extends PhotoError {}
+
 interface Photo extends AssetItem {
   size: number
   name: string
@@ -167,23 +169,32 @@ export function listPhotos(): Promise<Photo[]> {
 export async function photosById(ids: string[]): Promise<Photo[]> {
   const photos = await withPhotos('readonly', async (store) => {
     const rows = await Promise.all([...new Set(ids)].map((id) => query(store.get(id))))
-    if (rows.includes(undefined)) throw new PhotoError('草稿參照的本機照片已不存在。')
+    if (rows.includes(undefined)) throw new MissingPhotoError('草稿參照的本機照片已不存在。')
     return checkedPhotos(rows)
   })
   for (const photo of photos) await verifyPixels(photo.url)
   return photos
 }
 
+// Saving looks up the complete URL in IndexedDB before it creates a persistent photo reference.
+export function localPhotoSize(url: string): number | undefined {
+  const prefix = /^data:(image\/(?:jpeg|png|webp));base64,/.exec(url)
+  if (!prefix) return
+  const length = url.length - prefix[0].length
+  const padding = url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0
+  const size = (length * 3) / 4 - padding
+  if (!Number.isInteger(size) || size <= 0 || size > 2 * MiB) return
+  const encoded = url.slice(prefix[0].length)
+  if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) return
+  return headerType(atob(encoded.slice(0, 16))) === prefix[1] ? size : undefined
+}
+
 export async function photosForUrls(urls: string[]): Promise<Photo[]> {
   const wanted = new Set(urls)
   const sizes = new Set<number>()
   for (const url of wanted) {
-    const prefix = /^data:image\/(?:jpeg|png|webp);base64,/.exec(url)?.[0]
-    if (!prefix) throw new PhotoError('請從素材庫加入裝置照片後再存檔。')
-    const padding = url.endsWith('==') ? 2 : url.endsWith('=') ? 1 : 0
-    const size = ((url.length - prefix.length) * 3) / 4 - padding
-    if (!Number.isInteger(size) || size <= 0 || size > 2 * MiB)
-      throw new PhotoError('請從素材庫加入裝置照片後再存檔。')
+    const size = localPhotoSize(url)
+    if (size === undefined) throw new PhotoError('請從素材庫加入裝置照片後再存檔。')
     sizes.add(size)
   }
   const photos = await withPhotos('readonly', async (store) => {

@@ -18,6 +18,12 @@ import { deviceLabel, getDeviceStyleValue, updateDeviceStyle } from './style-dev
 
 type ColorProperty = 'color' | 'background-color'
 
+/** @inline */
+export interface PageColorFieldAction {
+  available?(): boolean
+  open(initialColor: string, trigger: HTMLButtonElement): void
+}
+
 export function createColorField(
   engine: Engine,
   node: ComponentNode,
@@ -26,6 +32,7 @@ export function createColorField(
   label: string,
   i18n?: I18n,
   acceptsColorValue?: (value: string) => boolean,
+  pageColorAction?: PageColorFieldAction,
 ) {
   const events = new AbortController()
   const { signal } = events
@@ -75,6 +82,15 @@ export function createColorField(
   empty.className = 'sigil-muted'
   empty.textContent = uiText(i18n, 'color.empty', '此頁尚無可重用的顏色')
   palette.append(options, empty)
+  const replace = pageColorAction && document.createElement('button')
+  if (replace && pageColorAction) {
+    replace.type = 'button'
+    replace.className = 'sigil-btn sigil-btn--ghost sigil-color-replace'
+    replace.textContent = uiText(i18n, 'page_color.title', '全頁換色')
+    replace.setAttribute('aria-haspopup', 'dialog')
+    replace.addEventListener('click', () => pageColorAction.open(currentValue, replace), { signal })
+    palette.append(replace)
+  }
   controls.append(picker, text, toggle)
   const error = document.createElement('p')
   error.className = 'sigil-color-error'
@@ -188,6 +204,7 @@ export function createColorField(
   }
 
   function renderPalette(): void {
+    if (replace) replace.disabled = pageColorAction?.available?.() === false
     const values = collectPageColors(engine.getTree(), device, acceptsColorValue)
     const previous = [...options.querySelectorAll('button')]
     if (!values.every((v, i) => previous[i]?.value === v) || values.length !== previous.length) {

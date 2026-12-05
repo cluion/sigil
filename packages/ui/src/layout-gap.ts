@@ -1,13 +1,16 @@
 import {
   findNode,
   type ComponentNode,
+  type ComponentUpdate,
   type Engine,
   type ResponsiveDevice,
   type Style,
 } from '@cluion/sigil-core'
 import { writeLayoutDeclaration } from './layout-declaration.js'
 
-type Axis = 'row' | 'column'
+export const layoutGapAxes = ['row', 'column'] as const
+export type LayoutGapAxis = (typeof layoutGapAxes)[number]
+type Axis = LayoutGapAxis
 const wideKeyword = /^(?:initial|inherit|unset|revert|revert-layer)$/i
 const substitution = /^(?:var|env|attr)\(/i
 
@@ -141,4 +144,26 @@ export function setUniformGap(
   value: string,
 ): void {
   write(engine, id, device, undefined, value)
+}
+
+/** Append the changed axes after any shorthand without disturbing the other declarations. */
+export function createLayoutGapPatch(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  values: Partial<Record<LayoutGapAxis, string>>,
+): ComponentUpdate | undefined {
+  const style: Style = {}
+  for (const axis of layoutGapAxes) {
+    const value = values[axis]
+    if (value === undefined) continue
+    const name = property(axis)
+    for (const key of Object.keys(layer(node, device) ?? {}))
+      if (key !== name && canonical(key) === name) style[key] = ''
+    style[name] = value
+  }
+  if (!Object.keys(style).length) return
+  return {
+    ...(device === 'desktop' ? { style } : { responsiveStyles: { [device]: style } }),
+    appendStyleDeclarations: true,
+  }
 }

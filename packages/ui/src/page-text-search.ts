@@ -1,13 +1,14 @@
 import {
   createTypeRegistry,
   getEffectiveStyle,
+  isHiddenOnDevice,
   type ComponentNode,
   type Engine,
   type ResponsiveDevice,
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
-import { hasDocumentChildren } from './component-path.js'
+import { findComponentPath, hasDocumentChildren } from './component-path.js'
 import { attribute } from './link-destination.js'
 
 export interface PageTextSearchOptions {
@@ -15,6 +16,7 @@ export interface PageTextSearchOptions {
   richText?: Pick<RichTextResolver, 'supports'>
   registry?: TypeRegistry
   device?: ResponsiveDevice
+  scopeId?: string
 }
 
 export interface PageTextMatch {
@@ -37,9 +39,16 @@ function visitPageText(
 ): void {
   const registry = options.registry ?? defaultRegistry
   const device = options.device ?? 'desktop'
-  function visit(node: ComponentNode, ancestorLocked: boolean, ancestorVisible: boolean): boolean {
+  const scopePath = options.scopeId === undefined ? [] : findComponentPath(root, options.scopeId)
+  if (options.scopeId !== undefined && !scopePath.length) return
+  function visit(
+    node: ComponentNode,
+    ancestorLocked: boolean,
+    ancestorVisible: boolean,
+    depth: number,
+  ): boolean {
     if (
-      node.hidden ||
+      isHiddenOnDevice(node, device) ||
       attribute(node, 'hidden') !== undefined ||
       attribute(node, 'aria-hidden')?.trim().toLowerCase() === 'true' ||
       node.shortcode ||
@@ -79,13 +88,15 @@ function visitPageText(
       else if (visibility === 'visible' || visibility === 'initial') visible = true
     }
     const locked = ancestorLocked || !!node.locked
+    const towardScope = scopePath[depth]
+    if (towardScope) return visit(towardScope, locked, visible, depth + 1)
     if (visible && node.content && visitor(node, node.content, locked)) return true
     for (const child of node.children ?? []) {
-      if (visit(child, locked, visible)) return true
+      if (visit(child, locked, visible, depth + 1)) return true
     }
     return false
   }
-  visit(root, false, true)
+  visit(root, false, true, 1)
 }
 
 function literalPattern(query: string, matchCase: boolean | undefined): RegExp {
@@ -176,11 +187,64 @@ export function replaceAll(
     })
     if (next !== content) updates.set(node.id, next)
   })
+  commitTexts(engine, updates)
+  return count
+}
+
+/** Apply only the exact reviewed occurrences, or leave the entire selection untouched. */
+export function replaceSelected(
+  engine: Engine,
+  query: string,
+  replacement: string,
+  selection: ReadonlySet<PageTextMatch>,
+  options: PageTextSearchOptions = {},
+): number {
+  if (!query || !selection.size) return 0
+  const picked = new Map<string, Map<number, PageTextMatch>>()
+  for (const match of selection) {
+    let positions = picked.get(match.nodeId)
+    if (!positions) picked.set(match.nodeId, (positions = new Map()))
+    if (positions.has(match.start) || match.locked) return 0
+    positions.set(match.start, match)
+  }
+  const root = engine.getTree()
+  const pattern = literalPattern(query, options.matchCase)
+  const updates = new Map<string, string>()
+  let count = 0
+  visitPageText(root, options, (node, content, locked) => {
+    const positions = picked.get(node.id)
+    if (!positions || locked) return
+    const parts: string[] = []
+    let end = 0
+    let found = 0
+    for (const match of content.matchAll(pattern)) {
+      const choice = positions.get(match.index)
+      if (!choice) continue
+      if (
+        choice.content !== content ||
+        choice.end !== match.index + match[0].length ||
+        match[0] === replacement
+      )
+        return
+      parts.push(content.slice(end, choice.start), replacement)
+      end = choice.end
+      found++
+    }
+    if (found !== positions.size) return
+    updates.set(node.id, parts.join('') + content.slice(end))
+    count += found
+    return count === selection.size
+  })
+  if (count !== selection.size || engine.getTree() !== root) return 0
+  commitTexts(engine, updates)
+  return count
+}
+
+function commitTexts(engine: Engine, updates: ReadonlyMap<string, string>): void {
   if (updates.size > 1 && engine.updateTextContents) engine.updateTextContents(updates)
   else if (updates.size) {
     engine.batch(() => {
       for (const [id, content] of updates) engine.update(id, { content })
     })
   }
-  return count
 }

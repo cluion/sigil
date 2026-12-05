@@ -4,6 +4,19 @@ import {
   blockSection,
   blockText,
   blockHeading,
+  blockList,
+  blockDataTable,
+  blockEventAgenda,
+  blockEventAgendaItem,
+  eventAgendaBlockDef,
+  blockHighlights,
+  blockHighlightCard,
+  highlightsBlockDef,
+  blockContactDetail,
+  blockContactInfo,
+  contactInfoBlockDef,
+  blockQuotation,
+  quotationBlockDef,
   defineBlock,
   normalizeBlocks,
   basicBlockDefs,
@@ -66,6 +79,31 @@ describe('blocks', () => {
     expect(def.create().type).toBe('section')
   })
 
+  it('資料表區塊包含可捲動的外框、公開標題與欄標頭，各份預覽和插入獨立', () => {
+    const definition = basicBlockDefs.find((block) => block.id === 'data-table')!
+    const preview = definition.preview!()
+    const inserted = definition.create()
+    const table = blockDataTable({
+      caption: 'Session <A>',
+      headers: ['When', 'Where'],
+      rows: [['9:00', 'Studio & Hall']],
+    })
+    const ids = (n: ComponentNode): string[] => [n.id, ...(n.children ?? []).flatMap(ids)]
+    const copies = [...ids(preview), ...ids(inserted), ...ids(basicBlocks['data-table']!())]
+    expect(new Set(copies).size).toBe(copies.length)
+    expect(table).toMatchObject({ attributes: { tabindex: '0' }, style: { 'overflow-x': 'auto' } })
+    const html = toHTML({ version: 1, root: table })
+    expect(html).toMatch(
+      /<table[^>]*><caption[^>]*>Session &lt;A&gt;<\/caption><thead><tr><th[^>]*scope="col"/,
+    )
+    expect(html).toMatch(
+      /<tbody><tr><td[^>]*>9:00<\/td><td[^>]*>Studio &amp; Hall<\/td><\/tr><\/tbody><\/table>/,
+    )
+    expect(() => blockDataTable({ caption: '', headers: ['H'], rows: [['x', 'y']] })).toThrow(
+      TypeError,
+    )
+  })
+
   it('normalizeBlocks 接受 Record 與陣列', () => {
     const fromRecord = normalizeBlocks(basicBlocks)
     expect(fromRecord.find((block) => block.id === 'link')?.create()).toMatchObject({
@@ -78,9 +116,57 @@ describe('blocks', () => {
     const fromDefs = normalizeBlocks(basicBlockDefs)
     expect(fromDefs.some((d) => d.category === '版面')).toBe(true)
   })
+
+  it('清單預覽和插入各自產生原生項目，並支援自訂步驟與空清單', () => {
+    const definition = basicBlockDefs.find((entry) => entry.id === 'list')!
+    const preview = definition.preview!()
+    const fromLibrary = definition.create()
+    const fromRecord = basicBlocks.list!()
+    const allIds = [preview, fromLibrary, fromRecord].flatMap((node) => [
+      node.id,
+      ...node.children!.map((item) => item.id),
+    ])
+    expect(new Set(allIds).size).toBe(12)
+    expect(fromLibrary.tagName).toBe('ul')
+    expect(fromLibrary.children?.map((item) => item.content)).toEqual([
+      '項目一',
+      '項目二',
+      '項目三',
+    ])
+    const list = blockList(['備料', '加熱 & 攪拌'], 'ol')
+    expect(list.children).toMatchObject([
+      { type: 'text', tagName: 'li', content: '備料' },
+      { type: 'text', tagName: 'li', content: '加熱 & 攪拌' },
+    ])
+    const html = toHTML({ version: 1, root: list })
+    expect(html).toContain('<ol')
+    expect(html).toContain('加熱 &amp; 攪拌</li>')
+    expect(blockList([]).children).toEqual([])
+  })
 })
 
 describe('templateToBlockDef', () => {
+  it('預覽使用獨立快照，並與插入後的根元件同樣可見', () => {
+    const source = {
+      ...blockSection(),
+      hidden: true,
+      locked: true,
+      children: [blockText('Original')],
+    }
+    const def = templateToBlockDef({ id: 'card', label: 'Card', node: source })
+    const sample = def.preview!()
+    expect(sample.hidden).toBeFalsy()
+    sample.children![0]!.content = 'Changed preview'
+    expect(def.create().children![0]!.content).toBe('Original')
+    expect(source.hidden).toBe(true)
+    expect(
+      [...basicBlockDefs, ...marketingBlockDefs].every(
+        (block) => typeof block.preview === 'function',
+      ),
+    ).toBe(true)
+    expect(normalizeBlocks(basicBlocks).every((block) => block.preview === undefined)).toBe(true)
+  })
+
   it('產生帶範本 category 的 BlockDef', () => {
     const def = templateToBlockDef({
       id: 'hero',
@@ -439,7 +525,146 @@ describe('marketing FAQ', () => {
       pricingBlockDef,
       faqBlockDef,
       accordionFAQBlockDef,
+      eventAgendaBlockDef,
+      highlightsBlockDef,
+      contactInfoBlockDef,
+      quotationBlockDef,
     ])
+  })
+})
+
+describe('引言與出處', () => {
+  it('keeps attribution outside the quotation and uses a visible source link', () => {
+    const node = blockQuotation({
+      quote: '保留 <原話>。\n也留下空間。',
+      author: '林老師',
+      source: '版畫訪談',
+      href: '#printmaking-interview',
+    })
+    const sample = quotationBlockDef.preview!()
+    const ids = [...collectIds(sample), ...collectIds(node)]
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(node.tagName).toBe('figure')
+    expect(node.children?.map((child) => child.tagName)).toEqual(['blockquote', 'figcaption'])
+    const html = toHTML({ version: 1, root: node })
+    expect(html).toMatch(
+      /<blockquote[^>]*><p[^>]*>保留 &lt;原話&gt;。\n也留下空間。<\/p><\/blockquote>/,
+    )
+    expect(html).toMatch(
+      /<figcaption[^>]*><span[^>]*>林老師<\/span><cite[^>]*><a[^>]*href="#printmaking-interview"[^>]*>版畫訪談<\/a><\/cite>/,
+    )
+    expect(toHTML({ version: 1, root: sample })).not.toContain('href=')
+  })
+
+  it('omits empty attribution and rejects unusable source destinations', () => {
+    const node = blockQuotation({ quote: '引言', author: '', source: '' })
+    expect(node.children?.map((child) => child.tagName)).toEqual(['blockquote'])
+    expect(() => blockQuotation({ source: '', href: '#notes' })).toThrow(TypeError)
+    expect(() => blockQuotation({ source: '手記', href: 'javascript:alert(1)' })).toThrow(TypeError)
+  })
+})
+
+describe('聯絡資訊', () => {
+  it('提供原生名詞與描述清單，並讓預覽和插入各自建立元件', () => {
+    expect(marketingBlockDefs).toContain(contactInfoBlockDef)
+    const preview = contactInfoBlockDef.preview!()
+    const inserted = contactInfoBlockDef.create()
+    const ids = [...collectIds(preview), ...collectIds(inserted)]
+    expect(new Set(ids).size).toBe(ids.length)
+    const list = inserted.children![1]!
+    expect(list.tagName).toBe('dl')
+    expect(list.children?.map((detail) => detail.children?.[0]?.content)).toEqual([
+      '電子郵件',
+      '電話',
+      '地點',
+    ])
+    const html = toHTML({ version: 1, root: inserted })
+    expect(html).toContain('repeat(auto-fit, minmax(min(100%, 14rem), 1fr))')
+    expect(html).toContain('填寫聯絡信箱')
+    expect(html).not.toContain('href=')
+  })
+
+  it('保留自訂文字、順序與可用的連結目的地', () => {
+    const block = blockContactInfo({
+      title: '洽詢與交通',
+      description: '',
+      details: [
+        { label: '信箱', value: 'studio@example.com', href: 'mailto:studio@example.com' },
+        { label: '地點', value: '<入口> & 大廳', href: '#venue' },
+      ],
+    })
+    const html = toHTML({ version: 1, root: block })
+    expect(html).toContain('href="mailto:studio@example.com"')
+    expect(html).toMatch(
+      /<dt[^>]*>地點<\/dt><dd[^>]*><a[^>]*href="#venue"[^>]*>&lt;入口&gt; &amp; 大廳/,
+    )
+    expect(html).not.toMatch(/<p[ >]/)
+    expect(() =>
+      blockContactDetail({ label: '連結', value: '報名', href: 'invalid address' }),
+    ).toThrow(TypeError)
+  })
+})
+
+describe('特色卡片', () => {
+  it('提供可預覽的行銷區塊，每次建立獨立的原生標題與清單', () => {
+    expect(marketingBlockDefs.find((def) => def.id === 'marketing-highlights')).toBe(
+      highlightsBlockDef,
+    )
+    const preview = highlightsBlockDef.preview!()
+    const inserted = highlightsBlockDef.create()
+    const ids = [...collectIds(preview), ...collectIds(inserted)]
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(inserted.children?.[0]?.children?.[0]).toMatchObject({
+      tagName: 'h2',
+      content: '活動亮點',
+    })
+    expect(inserted.children?.[1]).toMatchObject({
+      tagName: 'ul',
+      children: [
+        { tagName: 'li', children: [{ tagName: 'h3' }, { tagName: 'p' }] },
+        { tagName: 'li', children: [{ tagName: 'h3' }, { tagName: 'p' }] },
+        { tagName: 'li', children: [{ tagName: 'h3' }, { tagName: 'p' }] },
+      ],
+    })
+  })
+
+  it('支援自訂標題與單張卡片，HTML 保留純文字及容器自動換欄', () => {
+    const block = blockHighlights({ title: '活動重點', description: '', cards: [] })
+    const list = block.children![1]!
+    expect(list.children).toEqual([])
+    list.children!.push(blockHighlightCard({ title: '<版畫> & 印刷' }))
+    const html = toHTML({ version: 1, root: block })
+    expect(html).toMatch(/<h2[^>]*>活動重點<\/h2>/)
+    expect(html).toContain('<ul role="list"')
+    expect(html).toMatch(/<li[^>]*><h3[^>]*>&lt;版畫&gt; &amp; 印刷<\/h3><\/li>/)
+    expect(html).toContain('repeat(auto-fit, minmax(min(100%, 15rem), 1fr))')
+    expect(html).not.toMatch(/<p[ >]/)
+  })
+})
+
+describe('活動流程', () => {
+  it('區塊預覽與插入都會建立獨立的可編輯原生清單', () => {
+    const preview = eventAgendaBlockDef.preview!()
+    const node = eventAgendaBlockDef.create()
+    const list = node.children?.find((child) => child.tagName === 'ul')
+    expect(list?.attributes?.role).toBe('list')
+    expect(list?.children?.map((row) => row.tagName)).toEqual(['li', 'li', 'li'])
+    expect(list?.children?.[0]?.children?.[0]?.content).toBe('09:00–09:30')
+    expect(list?.children?.[0]?.children?.[1]?.children?.[0]?.content).toBe('報到與領取材料')
+    const ids = [...collectIds(preview), ...collectIds(node)]
+    expect(new Set(ids).size).toBe(ids.length)
+  })
+
+  it('支援空清單、個別場次與安全的純文字 HTML 輸出', () => {
+    const agenda = blockEventAgenda({ title: '作者交流', items: [] })
+    const list = agenda.children!.at(-1)!
+    expect(list.children).toEqual([])
+    list.children!.push(blockEventAgendaItem({ time: '午後', title: '<新作品> & 筆記' }))
+    const html = toHTML({ version: 1, root: agenda })
+    expect(html).toContain('<ul role="list"')
+    expect(html).toContain('午後</span>')
+    expect(html).toContain('&lt;新作品&gt; &amp; 筆記</h3>')
+    expect(html).not.toContain('<p')
   })
 })
 

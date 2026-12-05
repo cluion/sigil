@@ -209,6 +209,36 @@ describe('App persistence contract', () => {
     expect(document.activeElement).toBe(field)
   })
 
+  it('captures current canvas text for a copy and keeps the source save checkpoint', async () => {
+    const save = vi.fn()
+    const hooks = { beforeSave: vi.fn(), afterSave: vi.fn() }
+    const { subject, mount } = setup(save, hooks)
+    const text = await editText(mount)
+    text.dispatchEvent(new Event('compositionstart', { bubbles: true }))
+    typeText(text, 'ㄒ')
+    expect(() => subject.captureForSave()).toThrow('Inline editing is still in progress')
+    expect(text.getAttribute('contenteditable')).toBe('true')
+    expect(subject.engine.canUndo()).toBe(false)
+    typeText(text, '新版活動')
+    text.dispatchEvent(new Event('compositionend', { bubbles: true }))
+    expect(subject.toJSON()).toEqual(documentWith())
+
+    const snapshot = subject.captureForSave()
+    expect(snapshot).toEqual(documentWith('新版活動'))
+    snapshot.root.children![0]!.content = '副本名稱'
+    expect(subject.toJSON()).toEqual(documentWith('新版活動'))
+    const history = subject.engine.getHistory()
+    subject.captureForSave()
+    expect(subject.engine.getHistory()).toEqual(history)
+    expect(subject.isDirty()).toBe(true)
+    expect(save).not.toHaveBeenCalled()
+    expect(hooks.beforeSave).not.toHaveBeenCalled()
+    expect(hooks.afterSave).not.toHaveBeenCalled()
+    subject.engine.undo()
+    expect(subject.toJSON()).toEqual(documentWith())
+    expect(subject.isDirty()).toBe(false)
+  })
+
   it('retains unfinished composition for IME confirmation and allows a later explicit save', async () => {
     const save = vi.fn()
     const { subject, mount } = setup(save)

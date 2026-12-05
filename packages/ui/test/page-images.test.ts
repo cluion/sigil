@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { ComponentNode } from '@cluion/sigil-core'
-import { collectPageImages } from '../src/page-images.js'
+import { collectPageImages, pageImageLocationDevice } from '../src/page-images.js'
 
 function image(id: string, src: string): ComponentNode {
   return { id, type: 'image', attributes: { src } }
@@ -27,6 +27,7 @@ describe('本頁圖片', () => {
           },
         ]),
         id: 'hidden-section',
+        name: '活動節目',
         hidden: true,
       },
       image('other-variant', '/album/%E7%B4%99%E8%97%9D.webp?variant=small'),
@@ -37,7 +38,17 @@ describe('本頁圖片', () => {
         name: '封面',
         url,
         uses: 2,
-        searchTerms: ['紙藝.webp', '封面', '紙張', '海報', '工藝'],
+        searchTerms: ['紙藝.webp', '封面', '紙張', '海報', '工藝', '活動節目'],
+        locations: [
+          { componentId: 'hero', label: '封面', alt: '紙張', variant: 'default' },
+          {
+            componentId: 'poster',
+            label: '海報',
+            path: '活動節目',
+            alt: '工藝',
+            variant: 'default',
+          },
+        ],
       },
       {
         id: 'portrait',
@@ -45,6 +56,7 @@ describe('本頁圖片', () => {
         url: '/speaker.jpg',
         uses: 1,
         searchTerms: ['speaker.jpg'],
+        locations: [{ componentId: 'portrait', variant: 'default' }],
       },
       {
         id: 'other-variant',
@@ -52,8 +64,70 @@ describe('本頁圖片', () => {
         url: '/album/%E7%B4%99%E8%97%9D.webp?variant=small',
         uses: 1,
         searchTerms: ['紙藝.webp'],
+        locations: [{ componentId: 'other-variant', variant: 'default' }],
       },
     ])
+  })
+
+  it('可透過手機圖檔名或所屬圖層及 alt 找回來源，每一元件使用相同圖只算一處', () => {
+    const picture = (id: string, desktop: string, mobile: string, alt: string): ComponentNode => ({
+      id,
+      type: 'section',
+      tagName: 'picture',
+      children: [
+        {
+          id: id + '-choice',
+          type: 'section',
+          tagName: 'source',
+          attributes: {
+            'data-mobile-image': 'v1',
+            media: '(max-width: 480px)',
+            srcset: mobile,
+          },
+        },
+        { ...image(id + '-image', desktop), name: id, attributes: { src: desktop, alt } },
+      ],
+    })
+    const phone = '/uploads/phone.webp'
+    const root = page([
+      picture('Workshop', '/cover.jpg', phone, 'Ink on paper'),
+      picture('Venue', phone, phone, 'Printing press'),
+      picture('Imported', '/other.webp', 'other.png 1x, other@2x.png 2x', 'Other'),
+      picture('Adapter', '/managed-fallback.webp', '/managed-source.webp', 'Managed'),
+    ])
+    const assets = collectPageImages(root, { supports: (node) => node.id === 'Adapter-choice' })
+    expect(assets.map((asset) => asset.url)).toEqual([
+      '/cover.jpg',
+      phone,
+      '/other.webp',
+      '/managed-fallback.webp',
+    ])
+    expect(assets[1]).toEqual({
+      id: 'Workshop-choice',
+      name: 'phone.webp',
+      url: phone,
+      uses: 2,
+      searchTerms: ['phone.webp', 'Workshop', 'Ink on paper', 'Venue', 'Printing press'],
+      locations: [
+        {
+          componentId: 'Workshop-image',
+          label: 'Workshop',
+          alt: 'Ink on paper',
+          variant: 'mobile',
+        },
+        { componentId: 'Venue-image', label: 'Venue', alt: 'Printing press', variant: 'both' },
+      ],
+    })
+    const [mobileUse, sharedUse] = assets[1]!.locations!
+    const fallback = assets[0]!
+    expect(pageImageLocationDevice(root, mobileUse!, phone, 'tablet')).toBe('mobile')
+    expect(pageImageLocationDevice(root, sharedUse!, phone, 'tablet')).toBe('tablet')
+    expect(pageImageLocationDevice(root, fallback.locations![0]!, fallback.url, 'mobile')).toBe(
+      'desktop',
+    )
+    expect(pageImageLocationDevice(root, mobileUse!, '/replaced.webp', 'mobile')).toBeUndefined()
+    const hidden: ComponentNode = { ...root, hiddenOn: ['mobile'] }
+    expect(pageImageLocationDevice(hidden, mobileUse!, phone, 'tablet')).toBeUndefined()
   })
 
   it('忽略宿主產出的標記、無 src 的圖及不屬於文件的子樹', () => {
@@ -82,14 +156,29 @@ describe('本頁圖片', () => {
       image('escaped', 'https://assets.example.org/%EF%BF?view=thumb'),
     ])
     expect(collectPageImages(root)).toEqual([
-      { id: 'embedded', url: data, name: '活動海報', uses: 1, searchTerms: ['活動海報'] },
-      { id: 'session-photo', url: blob, name: 'session-photo', uses: 1, searchTerms: [] },
+      {
+        id: 'embedded',
+        url: data,
+        name: '活動海報',
+        uses: 1,
+        searchTerms: ['活動海報'],
+        locations: [{ componentId: 'embedded', alt: '活動海報', variant: 'default' }],
+      },
+      {
+        id: 'session-photo',
+        url: blob,
+        name: 'session-photo',
+        uses: 1,
+        searchTerms: [],
+        locations: [{ componentId: 'session-photo', variant: 'default' }],
+      },
       {
         id: 'escaped',
         url: 'https://assets.example.org/%EF%BF?view=thumb',
         name: '%EF%BF',
         uses: 1,
         searchTerms: ['%EF%BF'],
+        locations: [{ componentId: 'escaped', variant: 'default' }],
       },
     ])
   })

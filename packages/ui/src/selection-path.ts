@@ -1,16 +1,46 @@
-import { createId, findNode, type ComponentNode, type Engine, type I18n } from '@cluion/sigil-core'
+import {
+  createId,
+  findNode,
+  type ComponentNode,
+  type Engine,
+  type EngineEvent,
+  type I18n,
+  type Patch,
+  type RichTextResolver,
+} from '@cluion/sigil-core'
+import { componentDisplayName, componentNameUsesChildren } from './component-name.js'
 import { findComponentPath } from './component-path.js'
 import { subscribeLocale, uiText } from './i18n.js'
-import { imageLinkLabel } from './image-link-label.js'
+import type { PreviewSection } from './preview-sections.js'
+import { openRecentSelectionDialog } from './recent-selection-dialog.js'
+import { describeSelectionDestination } from './selection-navigation-label.js'
+import { createSelectionNavigation } from './selection-navigation.js'
+
+/** @inline */
+type Direction = 'back' | 'forward'
+/** @inline */
+type StepDirection = 'previous' | 'next'
 
 export interface SelectionPathOptions {
   i18n?: I18n
+  richText?: Pick<RichTextResolver, 'supports'>
   compact?: boolean
   /** 選取祖先後，可將畫布捲到該元件。 */
   onActivate?: (id: string) => void
+  beforeNavigate?: () => boolean
+  onNavigate?: (id: string, heading?: { focusToolbar: boolean }) => void
+  getAdjacentHeading?: (direction: StepDirection) => PreviewSection | undefined
 }
 
 export interface SelectionPathHandle {
+  canOpenRecent(): boolean
+  openRecent(trigger?: HTMLElement): boolean
+  canNavigate(direction: Direction): boolean
+  navigate(direction: Direction): boolean
+  canNavigateSibling(direction: StepDirection): boolean
+  navigateSibling(direction: StepDirection): boolean
+  canNavigateHeading(direction: StepDirection): boolean
+  navigateHeading(direction: StepDirection): boolean
   setCompact(compact: boolean): void
   setVisible(visible: boolean): void
   destroy(): void
@@ -21,29 +51,35 @@ interface Entry {
   label: string
 }
 
-function pathLabel(node: ComponentNode, root: boolean, i18n?: I18n): string {
-  if (node.name?.trim()) return node.name.trim()
-  const imageLink = imageLinkLabel(node, i18n)
-  if (imageLink) return imageLink
-  const attributes = Object.entries(node.attributes ?? {})
-  for (const key of ['aria-label', 'id']) {
-    const value = attributes.find(([name]) => name.toLowerCase() === key)?.[1]?.trim()
-    if (value) return value
-  }
-  if (root) return uiText(i18n, 'path.page', '頁面')
-  if (node.shortcode?.name) return node.shortcode.name
-  if (node.type === 'section') return uiText(i18n, 'move.section', '區段')
-  if (node.type === 'column') return uiText(i18n, 'move.column', '欄')
-  return node.tagName || node.type
+export function selectionPathLabel(
+  node: ComponentNode,
+  root: boolean,
+  i18n?: I18n,
+  richText?: Pick<RichTextResolver, 'supports'>,
+): string {
+  return componentDisplayName(node, { root, i18n, richText })
 }
 
 function isLabelAttribute(key: string): boolean {
   const name = key.toLowerCase()
-  return name === 'aria-label' || name === 'id' || name === 'href'
+  return ['aria-label', 'id', 'href', 'alt', 'aria-hidden', 'hidden'].includes(name)
+}
+
+function changesLabel(patch: Extract<Patch, { type: 'update' }>): boolean {
+  return (
+    patch.name !== undefined ||
+    patch.content !== undefined ||
+    patch.tagName !== undefined ||
+    patch.shortcode !== undefined ||
+    patch.hidden !== undefined ||
+    patch.hiddenOn !== undefined ||
+    !!(patch.attrs && Object.keys(patch.attrs).some(isLabelAttribute)) ||
+    !!patch.removeAttributes?.some(isLabelAttribute)
+  )
 }
 
 const styles = `
-.sigil-selection-path { min-inline-size: 0; max-inline-size: 100%; color: var(--sigil-color-text, inherit); }
+.sigil-selection-path { display: flex; align-items: center; min-inline-size: 0; max-inline-size: 100%; color: var(--sigil-color-text, inherit); }
 .sigil-selection-path[hidden], .sigil-selection-path [hidden] { display: none; }
 .sigil-selection-path ol { list-style: none; margin: 0; padding: 0; }
 .sigil-selection-path button { font: inherit; cursor: pointer; color: inherit; }
@@ -51,8 +87,58 @@ const styles = `
   outline: 2px solid var(--sigil-color-focus, #4f46e5); outline-offset: -2px;
 }
 .sigil-selection-path .sigil-path-trail {
-  display: flex; align-items: center; overflow-x: auto; scrollbar-width: thin;
+  display: flex; align-items: center; min-inline-size: 0; overflow-x: auto; scrollbar-width: thin;
 }
+.sigil-path-history { display: flex; flex: none; align-items: center; gap: 2px; }
+.sigil-path-history:not([hidden]) + .sigil-path-trail:not(:empty) {
+  margin-inline-start: 5px; padding-inline-start: 5px; border-inline-start: 1px solid var(--sigil-color-border, #e2e8f0);
+}
+.sigil-path-history button {
+  display: grid; place-items: center; min-inline-size: 28px; min-block-size: 28px;
+  padding: 0; border: 0; border-radius: 4px; background: transparent;
+}
+.sigil-path-history button:disabled { opacity: .4; cursor: default; background: transparent; }
+.sigil-path-arrow {
+  display: inline-block; flex: none; box-sizing: border-box; inline-size: 8px; block-size: 8px;
+  border-top: 1.5px solid currentColor; border-left: 1.5px solid currentColor; transform: rotate(-45deg);
+}
+[data-direction="forward"] .sigil-path-arrow { transform: rotate(135deg); }
+[data-direction="back"]:dir(rtl) .sigil-path-arrow { transform: rotate(135deg); }
+[data-direction="forward"]:dir(rtl) .sigil-path-arrow { transform: rotate(-45deg); }
+.sigil-path-history .sigil-path-detail {
+  position: absolute; inline-size: 1px; block-size: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
+}
+.sigil-path-dialog-history { display: grid; gap: 4px; padding: 8px; border-block-end: 1px solid var(--sigil-color-border, #e2e8f0); }
+.sigil-path-dialog-history button {
+  display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; column-gap: 5px;
+  box-sizing: border-box; inline-size: 100%; min-block-size: 44px; padding: 8px 10px; border: 0;
+  border-radius: 5px; background: var(--sigil-color-surface-2, transparent); text-align: start;
+}
+.sigil-path-dialog-history .sigil-path-arrow { grid-row: span 2; justify-self: center; }
+.sigil-path-dialog-history .sigil-path-action { font-weight: 600; }
+.sigil-path-dialog-history .sigil-path-detail { color: var(--sigil-color-muted, #475569); font-size: .875em; overflow-wrap: anywhere; }
+.sigil-path-clock {
+  position: relative;
+  display: inline-block;
+  box-sizing: border-box;
+  inline-size: 15px;
+  block-size: 15px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
+.sigil-path-clock::after {
+  content: '';
+  position: absolute;
+  inset: 2px auto auto 5px;
+  inline-size: 3px;
+  block-size: 4px;
+  border-left: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+}
+.sigil-path-dialog-history .sigil-path-clock {
+  justify-self: center;
+}
+@media (pointer: coarse) { .sigil-path-history button { min-inline-size: 44px; min-block-size: 44px; } }
 .sigil-path-trail > li { display: flex; align-items: center; flex: none; }
 .sigil-path-trail > li + li::before {
   content: ''; inline-size: 4px; block-size: 4px; margin-inline: 3px;
@@ -106,6 +192,18 @@ const styles = `
   font-weight: 600; color: var(--sigil-color-accent, #4338ca);
   background: var(--sigil-color-accent-soft, #eef2ff);
 }
+.sigil-path-steps {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 8px;
+  border-block-start: 1px solid var(--sigil-color-border, #e2e8f0);
+}
+.sigil-path-steps button {
+  display: grid; align-content: start; gap: 2px; min-block-size: 44px; min-inline-size: 0;
+  padding: 7px 8px; border: 1px solid var(--sigil-color-border, #e2e8f0); border-radius: 6px;
+  background: var(--sigil-color-surface-2, #f8fafc); text-align: start; overflow-wrap: anywhere;
+}
+.sigil-path-steps button:disabled {
+  color: var(--sigil-color-muted, #475569); background: transparent; cursor: default;
+}
 `
 
 /** 顯示目前選取元件的路徑，按祖先即可切換選取。 */
@@ -139,17 +237,423 @@ export function createSelectionPath(
   close.className = 'sigil-path-close'
   header.append(title, close)
   const list = doc.createElement('ol')
-  dialog.append(header, list)
-  nav.append(trail, trigger, dialog)
+  const history = doc.createElement('div')
+  history.className = 'sigil-path-history'
+  const dialogHistory = doc.createElement('div')
+  dialogHistory.className = 'sigil-path-dialog-history'
+  dialog.append(header, dialogHistory, list)
+  nav.append(history, trail, trigger, dialog)
   container.append(style, nav)
 
+  const directions = ['back', 'forward'] as const
+  function historyButton(group: HTMLElement, direction: Direction) {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.dataset.direction = direction
+    const icon = doc.createElement('span')
+    icon.className = 'sigil-path-arrow'
+    icon.setAttribute('aria-hidden', 'true')
+    const action = doc.createElement('span')
+    action.className = 'sigil-path-action'
+    action.hidden = group === history
+    const detail = doc.createElement('span')
+    detail.id = dialog.id + '-' + group.className + '-' + direction
+    detail.className = 'sigil-path-detail'
+    button.setAttribute('aria-describedby', detail.id)
+    button.append(icon, action, detail)
+    group.append(button)
+    button.addEventListener('click', () => {
+      if (button.closest('[hidden]') || (group === dialogHistory && !dialog.open)) return
+      button.focus({ preventScroll: true })
+      navigate(direction)
+    })
+    return { button, action, detail }
+  }
+  const controls = directions.map((direction) => ({
+    direction,
+    desktop: historyButton(history, direction),
+    mobile: historyButton(dialogHistory, direction),
+  }))
+  function recentButton(group: HTMLElement) {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.setAttribute('aria-haspopup', 'dialog')
+    button.className = 'sigil-path-recent'
+    const icon = doc.createElement('span')
+    icon.className = 'sigil-path-clock'
+    icon.setAttribute('aria-hidden', 'true')
+    const label = doc.createElement('span')
+    label.className = 'sigil-path-action'
+    label.hidden = group === history
+    button.append(icon, label)
+    group.append(button)
+    button.addEventListener('click', () => {
+      if (!button.closest('[hidden]') && (group !== dialogHistory || dialog.open))
+        openRecent(button)
+    })
+    return { button, label }
+  }
+  const desktopRecent = recentButton(history)
+  const mobileRecent = recentButton(dialogHistory)
+  function stepGroup(
+    kind: 'siblings' | 'headings',
+    read: (direction: StepDirection) => { id: string; label: string } | undefined,
+    navigate: (direction: StepDirection) => boolean,
+  ) {
+    const group = doc.createElement('div')
+    group.className = 'sigil-path-steps'
+    group.setAttribute('role', 'group')
+    group.hidden = true
+    dialog.append(group)
+    const steps = (['previous', 'next'] as const).map((direction) => {
+      const button = doc.createElement('button')
+      button.type = 'button'
+      const action = doc.createElement('span')
+      const detail = doc.createElement('small')
+      detail.id = dialog.id + '-' + kind + '-' + direction
+      detail.className = 'sigil-path-detail'
+      button.setAttribute('aria-describedby', detail.id)
+      button.append(action, detail)
+      group.append(button)
+      button.addEventListener('click', () => {
+        if (!dialog.open || group.hidden || button.disabled) return
+        button.focus({ preventScroll: true })
+        const target = read(direction)
+        if (!target || target.id !== button.dataset.destination) refresh()
+        else navigate(direction)
+      })
+      return { direction, button, action, detail }
+    })
+
+    function refresh() {
+      if (!dialog.open) return
+      const focused = steps.find(({ button }) => button === doc.activeElement)
+      for (const { direction, button, detail } of steps) {
+        const target = read(direction)
+        const label = target?.label ?? ''
+        if (detail.textContent !== label) detail.textContent = label
+        button.dataset.destination = target?.id ?? ''
+        button.disabled = !target
+      }
+      const available = steps.find(({ button }) => !button.disabled)
+      group.hidden = !available
+      if (focused?.button.disabled) (available?.button ?? close).focus({ preventScroll: true })
+    }
+
+    return {
+      refresh,
+      translate() {
+        const headings = kind === 'headings'
+        const labels = headings
+          ? ['上一個標題', '下一個標題']
+          : ['上一個同層元件', '下一個同層元件']
+        group.setAttribute(
+          'aria-label',
+          uiText(opts.i18n, 'path.' + kind, headings ? '相鄰標題' : '相鄰元件'),
+        )
+        for (const [index, { direction, button, action }] of steps.entries()) {
+          const name = uiText(
+            opts.i18n,
+            'path.' + direction + (headings ? '_heading' : '_sibling'),
+            labels[index]!,
+          )
+          action.textContent = name
+          button.setAttribute('aria-label', name)
+        }
+      },
+    }
+  }
+
+  const siblingSteps = stepGroup(
+    'siblings',
+    (direction) => {
+      const target = sibling(direction)
+      if (target)
+        return {
+          id: target.node.id,
+          label:
+            target.position +
+            '. ' +
+            selectionPathLabel(target.node, false, opts.i18n, opts.richText),
+        }
+    },
+    navigateSibling,
+  )
+  const headingSteps = stepGroup(
+    'headings',
+    (direction) => {
+      const heading = opts.getAdjacentHeading?.(direction)
+      if (heading)
+        return {
+          id: heading.id,
+          label: heading.section ? heading.title + ' · ' + heading.section : heading.title,
+        }
+    },
+    navigateHeading,
+  )
+  type Sibling = { node: ComponentNode; position: number }
+  let siblingCache:
+    ({ root: ComponentNode; id: string } & Partial<Record<StepDirection, Sibling>>) | undefined
+  let recentDialog: ReturnType<typeof openRecentSelectionDialog> | undefined
+  let openingRecent = false
+  const destinations = new Map<Direction, ReturnType<typeof describeSelectionDestination>>()
+  let navigating = false
+  let steppingTo: string | null = null
   let path: Entry[] = []
-  let containsAnchor = false
+  let pathNodes: ComponentNode[] = []
+  let labelBranch: ComponentNode | undefined
   let selected = engine.getSelection()
   let compact = opts.compact ?? false
   let visible = true
   let destroyed = false
   let revealPending = false
+  let navigationChanged = false
+  const navigation = createSelectionNavigation(engine, () => {
+    navigationChanged = true
+  })
+
+  function canNavigate(direction: Direction) {
+    return visible && !destroyed && navigation.target(direction) !== null
+  }
+
+  function navigate(direction: Direction) {
+    const id = navigation.target(direction)
+    return (
+      !!id &&
+      selectTarget(
+        id,
+        () => navigation.target(direction) === id,
+        () => navigation.navigate(direction),
+      )
+    )
+  }
+
+  function sibling(direction: StepDirection): Sibling | undefined {
+    const id = engine.getSelection()
+    if (!id) return
+    const root = engine.getTree()
+    if (siblingCache?.root === root && siblingCache.id === id) return siblingCache[direction]
+    const children = findComponentPath(root, id).at(-2)?.children ?? []
+    const index = children.findIndex((node) => node.id === id)
+    const previous = index > 0 ? children[index - 1] : undefined
+    const next = index >= 0 ? children[index + 1] : undefined
+    siblingCache = {
+      root,
+      id,
+      previous: previous && { node: previous, position: index },
+      next: next && { node: next, position: index + 2 },
+    }
+    return siblingCache[direction]
+  }
+
+  function canNavigateSibling(direction: StepDirection): boolean {
+    return visible && !destroyed && sibling(direction) !== undefined
+  }
+
+  function navigateSibling(direction: StepDirection): boolean {
+    const id = sibling(direction)?.node.id
+    if (!id) return false
+    return selectTarget(
+      id,
+      () => sibling(direction)?.node.id === id,
+      () => {
+        engine.select(id)
+        return id
+      },
+    )
+  }
+
+  function canNavigateHeading(direction: StepDirection): boolean {
+    return visible && !destroyed && !!opts.getAdjacentHeading?.(direction)
+  }
+
+  function navigateHeading(direction: StepDirection): boolean {
+    const id = opts.getAdjacentHeading?.(direction)?.id
+    if (!id) return false
+    return selectTarget(
+      id,
+      () => opts.getAdjacentHeading?.(direction)?.id === id,
+      () => {
+        engine.select(id)
+        return id
+      },
+      { focusToolbar: !dialog.open },
+    )
+  }
+
+  function selectTarget(
+    target: string,
+    available: () => boolean,
+    select: () => string | null,
+    heading?: { focusToolbar: boolean },
+  ) {
+    if (!visible || destroyed || navigating || !available()) return false
+    const original = engine.getSelection()
+    navigating = true
+    try {
+      if (
+        opts.beforeNavigate?.() === false ||
+        !visible ||
+        destroyed ||
+        !available() ||
+        engine.getSelection() !== original
+      )
+        return false
+      steppingTo = target
+      const id = select()
+      if (!id || destroyed || !visible || engine.getSelection() !== id) return false
+      if (opts.onNavigate) opts.onNavigate(id, heading)
+      else opts.onActivate?.(id)
+      return true
+    } finally {
+      steppingTo = null
+      navigating = false
+      flushNavigation()
+    }
+  }
+
+  function canOpenRecent() {
+    return (
+      visible &&
+      !destroyed &&
+      (navigation.current() !== null ||
+        navigation.recent().length > 0 ||
+        navigation.pinned().length > 0)
+    )
+  }
+
+  function openRecent(source?: HTMLElement) {
+    if (
+      !canOpenRecent() ||
+      recentDialog ||
+      openingRecent ||
+      navigating ||
+      !container.isConnected ||
+      container.closest('[hidden],[inert]')
+    )
+      return false
+    const active = doc.activeElement as HTMLElement | null
+    const modal = active?.closest('dialog[open]')
+    if (modal && modal !== dialog) return false
+    const original = engine.getSelection()
+    openingRecent = true
+    try {
+      if (
+        opts.beforeNavigate?.() === false ||
+        !canOpenRecent() ||
+        engine.getSelection() !== original
+      )
+        return false
+      const opener =
+        source ??
+        (active && active !== doc.body ? active : compact ? trigger : desktopRecent.button)
+      const fromPath = dialog.open
+      const pathScroll = dialog.scrollTop
+      if (fromPath) closeDialog(false)
+      recentDialog = openRecentSelectionDialog(container, {
+        i18n: opts.i18n,
+        richText: opts.richText,
+        root: () => engine.getTree(),
+        current: navigation.current,
+        recent: () => navigation.recent(),
+        pinned: navigation.pinned,
+        togglePin(id) {
+          const changed = visible && !destroyed && navigation.togglePin(id)
+          flushNavigation()
+          return changed
+        },
+        label: (node, root) => selectionPathLabel(node, root, opts.i18n, opts.richText),
+        pick: (id) =>
+          selectTarget(
+            id,
+            () => navigation.hasDestination(id),
+            () => navigation.selectRecent(id),
+          ),
+        onClose(picked) {
+          recentDialog = undefined
+          if (!visible || destroyed) return
+          if (!picked && fromPath && compact && !nav.hidden) {
+            openPathDialog()
+            dialog.scrollTop = pathScroll
+          }
+          const restore = picked && fromPath ? trigger : opener
+          const usable = (node: HTMLElement | null) =>
+            !!node?.isConnected &&
+            !node.closest('[hidden],[inert],dialog:not([open])') &&
+            !node.matches(':disabled')
+          if (usable(restore)) restore.focus({ preventScroll: true })
+          else if (!nav.hidden) {
+            const fallback = dialog.open
+              ? close
+              : compact
+                ? trigger
+                : desktopRecent.button.hidden
+                  ? trail.querySelector<HTMLElement>('[aria-current]')
+                  : desktopRecent.button
+            fallback?.focus({ preventScroll: true })
+          }
+        },
+      })
+      if (!visible || destroyed) {
+        recentDialog.close()
+        return false
+      }
+      return true
+    } finally {
+      openingRecent = false
+    }
+  }
+
+  function refreshDestinationLabels() {
+    for (const { direction, desktop, mobile } of controls) {
+      const id = navigation.target(direction)
+      const previous = destinations.get(direction)
+      let detail = ''
+      if (id && visible) {
+        const destination = describeSelectionDestination(
+          engine.getTree(),
+          id,
+          (node, root) => selectionPathLabel(node, root, opts.i18n, opts.richText),
+          previous,
+        )
+        destinations.set(direction, destination)
+        detail = destination.title
+      } else destinations.delete(direction)
+      if (desktop.detail.textContent !== detail)
+        desktop.detail.textContent = mobile.detail.textContent = detail
+      const tooltip = desktop.action.textContent + (detail ? ' · ' + detail : '')
+      if (desktop.button.title !== tooltip) desktop.button.title = tooltip
+    }
+  }
+
+  function refreshNavigation() {
+    refreshDestinationLabels()
+    const active = doc.activeElement
+    const focused = controls.find(
+      ({ desktop, mobile }) => desktop.button === active || mobile.button === active,
+    )
+    const hasDestination = canNavigate('back') || canNavigate('forward')
+    for (const { direction, desktop, mobile } of controls) {
+      const id = navigation.target(direction)
+      desktop.button.disabled = !id
+      desktop.button.hidden = !hasDestination
+      mobile.button.hidden = !id
+    }
+    showControls()
+    if (focused && !navigation.target(focused.direction) && !nav.hidden) {
+      const opposite = controls.find(({ direction }) => navigation.target(direction))
+      const next = dialog.open
+        ? (opposite?.mobile.button ?? close)
+        : (opposite?.desktop.button ?? trail.querySelector<HTMLElement>('[aria-current]'))
+      next?.focus({ preventScroll: true })
+    }
+  }
+
+  function flushNavigation() {
+    if (!navigationChanged || destroyed) return
+    navigationChanged = false
+    refreshNavigation()
+  }
 
   function revealCurrent() {
     if (revealPending || compact || nav.hidden) return
@@ -173,9 +677,13 @@ export function createSelectionPath(
   }
 
   function showControls() {
-    nav.hidden = !visible || !path.length
+    const recentAvailable = canOpenRecent()
+    desktopRecent.button.hidden = mobileRecent.button.hidden = !recentAvailable
+    dialogHistory.hidden = !canNavigate('back') && !canNavigate('forward') && !recentAvailable
+    nav.hidden = !visible || (!path.length && dialogHistory.hidden)
     trail.hidden = compact
     trigger.hidden = !compact
+    history.hidden = compact || dialogHistory.hidden
     if (nav.hidden || !compact) closeDialog(false)
   }
 
@@ -207,16 +715,26 @@ export function createSelectionPath(
 
   function refresh() {
     const nodes = selected ? findComponentPath(engine.getTree(), selected) : []
-    containsAnchor = nodes.some((node) => node.tagName?.toLowerCase() === 'a')
+    pathNodes = nodes
+    labelBranch = nodes.find((node) => node.children?.length && componentNameUsesChildren(node))
     const next = nodes.map((node, index) => ({
       id: node.id,
-      label: pathLabel(node, index === 0, opts.i18n),
+      label: selectionPathLabel(node, index === 0, opts.i18n, opts.richText),
     }))
-    if (
-      next.length === path.length &&
-      next.every((item, i) => item.id === path[i]!.id && item.label === path[i]!.label)
-    )
+    if (next.length === path.length && next.every((item, i) => item.id === path[i]!.id)) {
+      for (const [index, item] of next.entries()) {
+        if (item.label === path[index]!.label) continue
+        for (const control of [trail, list]) {
+          const current = control.children[index]?.firstElementChild as HTMLElement | undefined
+          if (!current) continue
+          current.textContent = item.label
+          current.title = item.label + ' · ' + item.id
+        }
+        revealCurrent()
+      }
+      path = next
       return
+    }
     const active = doc.activeElement
     const focusedId = nav.contains(active) ? active?.getAttribute('data-path-id') : null
     path = next
@@ -236,17 +754,45 @@ export function createSelectionPath(
     title.textContent = trigger.textContent = label
     nav.setAttribute('aria-label', label)
     close.textContent = uiText(opts.i18n, 'path.close', '關閉')
+    for (const { button, label } of [desktopRecent, mobileRecent]) {
+      button.title = label.textContent = uiText(opts.i18n, 'path.recent', '最近選取')
+      button.setAttribute('aria-label', button.title)
+    }
+    for (const { direction, desktop, mobile } of controls) {
+      const action =
+        direction === 'back'
+          ? uiText(opts.i18n, 'path.previous', '上一個選取')
+          : uiText(opts.i18n, 'path.next', '下一個選取')
+      for (const { button, action: text } of [desktop, mobile]) {
+        button.setAttribute('aria-label', action)
+        text.textContent = action
+      }
+    }
+    siblingSteps.translate()
+    headingSteps.translate()
+    destinations.clear()
     refresh()
+    refreshNavigation()
+    siblingSteps.refresh()
+    headingSteps.refresh()
+    recentDialog?.refresh(true)
   }
 
   trigger.setAttribute('aria-expanded', 'false')
-  trigger.addEventListener('click', () => {
+  function openPathDialog() {
     if (destroyed || !compact || nav.hidden || dialog.open) return
     fill(list)
     dialog.showModal()
     trigger.setAttribute('aria-expanded', 'true')
-    ;(list.querySelector<HTMLElement>('li:nth-last-child(2) > button') ?? close).focus()
-  })
+    siblingSteps.refresh()
+    headingSteps.refresh()
+    ;(
+      list.querySelector<HTMLElement>('li:nth-last-child(2) > button') ??
+      dialogHistory.querySelector<HTMLButtonElement>('button:not([hidden])') ??
+      close
+    ).focus()
+  }
+  trigger.addEventListener('click', openPathDialog)
   close.addEventListener('click', () => closeDialog(true))
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
@@ -272,42 +818,87 @@ export function createSelectionPath(
     opts.onActivate?.(id)
   })
 
-  const unsubscribe = engine.subscribe((event) => {
+  function updatePath(event: EngineEvent) {
     if (event.type === 'history') return
     const id = engine.getSelection()
     const patch = event.type === 'patch' ? event.patch : undefined
-    const refreshLink =
-      patch &&
-      containsAnchor &&
-      (patch.type !== 'update' ||
-        patch.tagName !== undefined ||
-        patch.shortcode !== undefined ||
-        (patch.content !== undefined && path.some((entry) => entry.id === patch.id)))
-    if (patch && selected === id && !refreshLink) {
+    const labelsChanged = patch?.type !== 'update' || changesLabel(patch) || !!opts.richText
+    if (
+      !navigationChanged &&
+      visible &&
+      destinations.size &&
+      event.type !== 'selection' &&
+      labelsChanged
+    )
+      refreshDestinationLabels()
+    if (patch && selected === id) {
       if (!id) return
-      if (
-        patch.type === 'update' &&
-        patch.name === undefined &&
-        patch.tagName === undefined &&
-        patch.shortcode === undefined &&
-        !(patch.attrs && Object.keys(patch.attrs).some(isLabelAttribute)) &&
-        !patch.removeAttributes?.some(isLabelAttribute)
-      )
-        return
-      if (patch.type === 'insert' || (patch.type === 'replace' && !path.length)) {
-        if (path.length || !findNode(patch.node, id)) return
-      } else if (!path.some((entry) => entry.id === patch.id)) return
+      const targetId = patch.type === 'insert' ? patch.parentId : patch.id
+      const target = pathNodes.find((node) => node.id === targetId)
+      const inLabel = (nodeId: string) => !!labelBranch && !!findNode(labelBranch, nodeId)
+      if (patch.type === 'update') {
+        if (!labelsChanged) return
+        if ((!target || (target.name?.trim() && patch.name === undefined)) && !inLabel(targetId))
+          return
+      } else {
+        const affectsTarget =
+          patch.type === 'insert' ? target && componentNameUsesChildren(target) : target
+        const affectsDestination =
+          patch.type === 'move' &&
+          (inLabel(patch.newParentId) ||
+            pathNodes.some(
+              (node) => node.id === patch.newParentId && componentNameUsesChildren(node),
+            ))
+        const loadsSelection =
+          !path.length &&
+          (patch.type === 'insert' || patch.type === 'replace') &&
+          findNode(patch.node, id)
+        if (!affectsTarget && !affectsDestination && !loadsSelection && !inLabel(targetId)) return
+      }
     }
-    if (selected !== id) closeDialog(true)
-    else if (event.type === 'selection') return
+    if (selected !== id) {
+      if (!steppingTo || steppingTo !== id) closeDialog(!recentDialog)
+    } else if (event.type === 'selection') return
     selected = id
     refresh()
+  }
+  const unsubscribe = engine.subscribe((event) => {
+    if (
+      recentDialog &&
+      event.type !== 'history' &&
+      (navigationChanged ||
+        event.type === 'selection' ||
+        event.type === 'tree' ||
+        (event.type === 'patch' &&
+          (event.patch.type !== 'update' ||
+            changesLabel(event.patch) ||
+            event.patch.attrs ||
+            event.patch.removeAttributes ||
+            event.patch.style ||
+            event.patch.responsiveStyles ||
+            opts.richText)))
+    )
+      recentDialog.refresh()
+    updatePath(event)
+    flushNavigation()
+    if (event.type !== 'history') {
+      siblingSteps.refresh()
+      if (dialog.open) queueMicrotask(headingSteps.refresh)
+    }
   })
   const unsubscribeLocale = subscribeLocale(opts.i18n, translate)
   translate()
   showControls()
 
   return {
+    canOpenRecent,
+    openRecent,
+    canNavigate,
+    navigate,
+    canNavigateSibling,
+    navigateSibling,
+    canNavigateHeading,
+    navigateHeading,
     setCompact(next) {
       if (destroyed || compact === next) return
       const hadFocus = nav.contains(doc.activeElement)
@@ -317,20 +908,26 @@ export function createSelectionPath(
       showControls()
       revealCurrent()
       if (hadFocus && !nav.hidden) {
-        const focus = compact ? trigger : trail.querySelector<HTMLElement>('[aria-current]')
+        const focus = compact
+          ? trigger
+          : (trail.querySelector<HTMLElement>('[aria-current]') ??
+            history.querySelector<HTMLButtonElement>('button:enabled'))
         focus?.focus({ preventScroll: true })
       }
     },
     setVisible(next) {
       if (destroyed || visible === next) return
       visible = next
-      showControls()
+      if (!next) recentDialog?.close()
+      refreshNavigation()
       revealCurrent()
     },
     destroy() {
       destroyed = true
+      recentDialog?.close()
       observer?.disconnect()
       unsubscribe()
+      navigation.destroy()
       unsubscribeLocale()
       closeDialog(false)
       nav.remove()

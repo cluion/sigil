@@ -58,6 +58,88 @@ function mount(children: ComponentNode[]) {
 }
 
 describe('標題大綱', () => {
+  it('依完整清單區分同名標題，查詢或容器改名後仍能定位正確的項目', () => {
+    const { engine, outline, query, results } = mount([
+      {
+        id: 'morning',
+        type: 'section',
+        name: '上午場',
+        children: [heading('morning-signup', 2, '報名')],
+      },
+      ...Array.from({ length: 40 }, (_, i) => heading('other-' + i, 2, '其他活動 ' + i)),
+      {
+        id: 'evening',
+        type: 'section',
+        name: '下午場',
+        children: [
+          heading('waitlist', 2, '報名'),
+          heading('evening-signup', 2, '報名'),
+          heading('special', 2, '特別場次'),
+        ],
+      },
+    ])
+    outline.setVisible(true)
+    const names = () => results().map((row) => row.getAttribute('aria-label'))
+    expect(results()).toHaveLength(40)
+    expect(names()[0]).toBe('H2 報名 · 上午場')
+    expect(names()[1]).toBe('H2 其他活動 0')
+
+    query('Ｈ２ 下午場 報名')
+    expect(names()).toEqual(['H2 報名 · 下午場 · 第 1 處', 'H2 報名 · 下午場 · 第 2 處'])
+    engine.update('evening', { name: '夜間場' })
+    expect(results()).toHaveLength(0)
+    query('報名 夜間場')
+    expect(names()).toEqual(['H2 報名 · 夜間場 · 第 1 處', 'H2 報名 · 夜間場 · 第 2 處'])
+    results()[1]!.click()
+    expect(engine.getSelection()).toBe('evening-signup')
+    query('夜間場 特別場次')
+    expect(names()).toEqual(['H2 特別場次 · 夜間場'])
+  })
+
+  it('以完整的標題順序維護收合範圍，巢狀狀態在改變層級後仍正確', () => {
+    const { engine, outline, results, key, status } = mount([
+      heading('morning', 2, '上午'),
+      heading('notes', 3, '備註'),
+      ...Array.from({ length: 55 }, (_, i) => heading('detail-' + i, 4, '說明 ' + i)),
+      heading('afternoon', 2, '下午'),
+      heading('agenda', 3, '日程'),
+    ])
+    outline.setVisible(true)
+    const ids = () => results().map((row) => row.dataset.headingId)
+    expect(results()).toHaveLength(40)
+    const [morning, notes] = results()
+    key(notes!, 'ArrowLeft')
+    expect(ids()).toEqual(['morning', 'notes', 'afternoon', 'agenda'])
+    key(morning!, 'ArrowLeft')
+    expect(ids()).toEqual(['morning', 'afternoon', 'agenda'])
+    expect(status()).toBe('顯示 3／59 個標題')
+    key(morning!, 'ArrowRight')
+    expect(ids()).toEqual(['morning', 'notes', 'afternoon', 'agenda'])
+    engine.update('detail-54', { tagName: 'h3' })
+    expect(ids()).toEqual(['morning', 'notes', 'detail-54', 'afternoon', 'agenda'])
+    expect(engine.getSelection()).toBeNull()
+  })
+
+  it('合併祖先與子層的可見裝置，更新設定後重新列出可閱讀的標題', () => {
+    const { engine, outline, results } = mount([
+      {
+        id: 'mobile-section',
+        type: 'section',
+        hiddenOn: ['desktop', 'tablet'],
+        children: [
+          { ...heading('closed', 2, '公告'), hiddenOn: ['mobile'] },
+          heading('open', 2, '簡介'),
+        ],
+      },
+    ])
+    outline.setVisible(true)
+    const ids = () => results().map((row) => row.dataset.headingId)
+    expect(ids()).toEqual(['open'])
+    engine.update('mobile-section', { hiddenOn: ['tablet'] })
+    expect(ids()).toEqual(['closed', 'open'])
+    engine.undo()
+    expect(ids()).toEqual(['open'])
+  })
   it('按文件順序讀出原生層級、行內內容、替代文字與空標題，不顯示隱藏或由 adapter 管理的節點', () => {
     const { outline, results, i18n, query, status } = mount([
       {
@@ -185,6 +267,27 @@ describe('標題大綱', () => {
     expect(results()[0]?.dataset.headingId).toBe('two')
     engine.redo()
     expect(results()).toHaveLength(0)
+  })
+
+  it('定位中的標題遭宿主移除時，回到原本的篩選結果和可用焦點', () => {
+    const { engine, outline, input, query, results } = mount([
+      heading('intro', 2, '開場'),
+      heading('details', 2, '活動資訊'),
+      { id: 'body', type: 'text', tagName: 'p', content: '說明' },
+    ])
+    outline.setVisible(true)
+    query('開場')
+    engine.select('body')
+    expect(outline.reveal('details')).toBe(true)
+    const back = outline.el.querySelector<HTMLButtonElement>('.sigil-heading-outline-back')!
+    back.focus()
+
+    engine.remove('details')
+    expect(back.hidden).toBe(true)
+    expect(input.value).toBe('開場')
+    expect(results().map((row) => row.dataset.headingId)).toEqual(['intro'])
+    expect(document.activeElement).toBe(input)
+    expect(engine.getSelection()).toBe('body')
   })
 
   it('低階圖層面板返回時保留空標題焦點，當 adapter 接管該標題時改焦點至仍可瀏覽的項目', () => {

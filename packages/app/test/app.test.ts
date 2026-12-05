@@ -51,6 +51,97 @@ function sanitizeRichText(input: string): string {
 }
 
 describe('createApp', () => {
+  it.each([1440, 375])('從圖層選單調整容器內距，關閉時回到可見的入口（%ipx）', async (width) => {
+    const mount = document.createElement('div')
+    vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width } as DOMRect)
+    document.body.append(mount)
+    const app = createApp({
+      mount,
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [{ id: 'card', type: 'section', name: '活動卡片', style: { padding: '12px' } }],
+        },
+      },
+    })
+    try {
+      await vi.waitFor(() =>
+        expect(
+          mount.querySelector('iframe')?.contentDocument?.querySelector('[data-sigil-id="card"]'),
+        ).toBeTruthy(),
+      )
+      if (width === 375)
+        mount.querySelector<HTMLButtonElement>('[data-panel-toggle="settings"]')!.click()
+      const row = mount.querySelector<HTMLElement>('[role=treeitem][data-layer-id="card"]')!
+      row.focus()
+      row.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true }))
+      const action = document.querySelector<HTMLButtonElement>(
+        '[role=menuitem][data-menu-item-id="adjust-padding"]',
+      )
+      expect(action).toBeTruthy()
+      action!.click()
+      const side = mount.querySelector<HTMLSelectElement>('[data-padding-side]')
+      expect(side).toBeTruthy()
+      expect(document.activeElement).toBe(side)
+      expect(side!.closest('[hidden],[inert]')).toBeNull()
+      const cancel = Array.from(
+        mount.querySelectorAll<HTMLButtonElement>('.sigil-padding-controls button[type=button]'),
+      ).find((button) => button.textContent === '取消')
+      expect(cancel).toBeTruthy()
+      cancel!.click()
+      expect(mount.querySelector('.sigil-padding-controls')).toBeNull()
+      const expected =
+        width === 375
+          ? mount.querySelector('.sigil-selection-toolbar [aria-label="調整內距"]')
+          : row
+      expect(document.activeElement).toBe(expected)
+      expect(app.isDirty()).toBe(false)
+    } finally {
+      app.destroy()
+      mount.remove()
+    }
+  })
+
+  it.each([1440, 375])('從其他面板開啟改名，取消後回到原圖層（%ipx）', async (width) => {
+    const mount = document.createElement('div')
+    vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width } as DOMRect)
+    document.body.append(mount)
+    const app = createApp({
+      mount,
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [{ id: 'card', type: 'text', name: '活動卡片', content: '秋日工作坊' }],
+        },
+      },
+    })
+    try {
+      app.engine.select('card')
+      const trigger =
+        width === 375 ? '.sigil-edit-selection' : '.sigil-workspace-rail [aria-label="新增區塊"]'
+      mount.querySelector<HTMLButtonElement>(trigger)!.click()
+      expect(await app.runCommand('rename-layer')).toBe(true)
+      const input = mount.querySelector<HTMLInputElement>('.sigil-layer-rename-form input')!
+      expect(input.value).toBe('活動卡片')
+      expect(input.closest('[hidden],[inert]')).toBeNull()
+      expect(document.activeElement).toBe(input)
+      input.value = '未確認的名稱'
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      expect(document.activeElement).toBe(
+        mount.querySelector('[role="treeitem"][data-layer-id="card"]'),
+      )
+      expect(app.toJSON().root.children?.[0]?.name).toBe('活動卡片')
+      expect(app.isDirty()).toBe(false)
+    } finally {
+      app.destroy()
+      mount.remove()
+    }
+  })
+
   it('把已提交的畫布草稿列入歷程，跳回開啟時的內容後仍可重做', async () => {
     const mount = document.createElement('div')
     document.body.append(mount)
@@ -141,8 +232,15 @@ describe('createApp', () => {
       app.setLocale('en')
       expect(path.getAttribute('aria-label')).toBe('Component path')
       app.engine.select(null)
-      expect(path.hidden).toBe(true)
       expect(status.firstElementChild?.textContent).toBe('Nothing selected')
+      expect(trail.children.length).toBe(0)
+      const previous = path.querySelector<HTMLButtonElement>(
+        'button[aria-label="Previous selection"]',
+      )!
+      expect(path.hidden).toBe(false)
+      previous.click()
+      expect(app.engine.getSelection()).toBe('hero')
+      expect(app.engine.canUndo()).toBe(false)
     } finally {
       app.destroy()
       mount.remove()
@@ -175,7 +273,7 @@ describe('createApp', () => {
         ).toBeTruthy(),
       )
       app.engine.select('title')
-      mount.querySelector<HTMLButtonElement>('[aria-label="Add block below"]')!.click()
+      mount.querySelector<HTMLButtonElement>('[aria-label="Add block here"]')!.click()
       const library = mount.querySelector<HTMLElement>('.sigil-block-library')!
       const placement = library.querySelector<HTMLElement>('.sigil-blocks-placement')!
       expect(placement.isConnected).toBe(true)
@@ -189,6 +287,101 @@ describe('createApp', () => {
         'footer',
         'added',
       ])
+    } finally {
+      app.destroy()
+      mount.remove()
+    }
+  })
+
+  it.each([1440, 375])(
+    'returns from a canvas insertion to its trigger or the new selection (%ipx)',
+    async (width) => {
+      const mount = document.createElement('div')
+      vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width } as DOMRect)
+      document.body.append(mount)
+      const app = createApp({
+        mount,
+        locale: 'en',
+        blocks: { Note: () => ({ id: 'note', type: 'text' }) },
+        doc: {
+          version: 1,
+          root: { id: 'page', type: 'section', children: [{ id: 'anchor', type: 'text' }] },
+        },
+      })
+      try {
+        const frame = mount.querySelector('iframe')!
+        const target = await vi.waitFor(() => {
+          const target = frame.contentDocument?.querySelector('[data-sigil-id="anchor"]')
+          expect(target).toBeTruthy()
+          return target!
+        })
+        vi.spyOn(target, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 20, 240, 60))
+        for (const el of [frame, frame.parentElement!])
+          Object.defineProperties(el, { clientWidth: { value: 300 }, clientHeight: { value: 400 } })
+        app.engine.select('anchor')
+        const handle = mount.querySelector<HTMLButtonElement>('[data-canvas-insert]')!
+        await vi.waitFor(() => expect(handle.getAttribute('data-position')).toBe('after'))
+        handle.click()
+        const search = mount.querySelector<HTMLInputElement>(
+          '.sigil-blocks-panel input[type=search]',
+        )!
+        expect(document.activeElement).toBe(search)
+        search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+        expect(mount.querySelector('.sigil-blocks-placement')).toBeNull()
+        expect(document.activeElement).toBe(handle)
+        expect(handle.closest('[hidden],[inert]')).toBeNull()
+        expect(app.isDirty()).toBe(false)
+        handle.click()
+        mount.querySelector<HTMLButtonElement>('.sigil-block-item')!.click()
+        expect(app.engine.getSelection()).toBe('note')
+        expect(document.activeElement).toBe(mount.querySelector('.sigil-selection-toolbar'))
+        expect(document.activeElement?.closest('[hidden],[inert]')).toBeNull()
+        app.engine.undo()
+        expect(app.engine.getTree().children?.map((node) => node.id)).toEqual(['anchor'])
+      } finally {
+        app.destroy()
+        mount.remove()
+      }
+    },
+  )
+
+  it('dismisses the compact insertion drawer if opening it moves the anchor', async () => {
+    const mount = document.createElement('div')
+    vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width: 375 } as DOMRect)
+    document.body.append(mount)
+    const factory = vi.fn(() => ({ id: 'note', type: 'text' }))
+    const app = createApp({
+      mount,
+      locale: 'en',
+      blocks: { Note: factory },
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            { id: 'anchor', type: 'text' },
+            { id: 'other', type: 'section', children: [] },
+          ],
+        },
+      },
+    })
+    try {
+      await vi.waitFor(() =>
+        expect(
+          mount.querySelector('iframe')?.contentDocument?.querySelector('[data-sigil-id="anchor"]'),
+        ).toBeTruthy(),
+      )
+      const drawer = mount.querySelector<HTMLElement>('[data-compact-panel="blocks"]')!
+      drawer
+        .querySelector<HTMLButtonElement>('.sigil-panel-close')!
+        .addEventListener('focus', () => app.engine.move('anchor', 'other'), { once: true })
+      app.engine.select('anchor')
+      mount.querySelector<HTMLButtonElement>('[aria-label="Add block here"]')!.click()
+      expect(app.engine.getTree().children?.[0]?.children?.[0]?.id).toBe('anchor')
+      expect(drawer.dataset.open).toBe('false')
+      expect(drawer.querySelector('.sigil-blocks-placement')).toBeNull()
+      expect(factory).not.toHaveBeenCalled()
     } finally {
       app.destroy()
       mount.remove()
@@ -355,7 +548,7 @@ describe('createApp', () => {
         '.sigil-selection-toolbar [aria-label="Replace image"]',
       )!
       const actions = replace.closest('.sigil-canvas-actions')!
-      expect(actions.previousElementSibling).toBe(frame.parentElement)
+      expect(actions.previousElementSibling).toBe(frame.closest('.sigil-canvas-host'))
       expect(actions.querySelector('[aria-label="Locate on canvas"]')).toBeTruthy()
       expect(replace.textContent).toBe('Replace image')
       replace.click()
@@ -427,6 +620,7 @@ describe('createApp', () => {
       'Ctrl/Cmd+Z — Undo',
       'Ctrl/Cmd+Shift+Z / Y — Redo',
       'Ctrl/Cmd+Shift+F — Find and replace',
+      'Ctrl/Cmd+K — Search commands',
       'Ctrl/Cmd+C / V — Copy / Paste',
       'Ctrl/Cmd+S — Save',
     ])
@@ -1142,7 +1336,11 @@ describe('createApp', () => {
         '本頁圖片',
       )
       expect(dialog.querySelector('[data-media-source="url"]')?.textContent).toBe('圖片網址')
-      dialog.querySelector<HTMLButtonElement>('.sigil-media-head button')!.click()
+      const close = [
+        ...dialog.querySelectorAll<HTMLButtonElement>('.sigil-media-head button'),
+      ].find((button) => button.textContent === '關閉')
+      expect(close).toBeDefined()
+      close!.click()
       expect(document.activeElement).toBe(insert)
       expect(app.engine.canUndo()).toBe(false)
       insert.click()
@@ -1401,6 +1599,56 @@ describe('createApp', () => {
     }
   })
 
+  it('預覽工具列保留選取，Escape 離開巢狀工具後才返回編輯', async () => {
+    const mount = document.createElement('div')
+    document.body.append(mount)
+    const app = createApp({
+      mount,
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [{ id: 'title', type: 'text', content: '夏季展覽' }],
+        },
+      },
+    })
+    const button = (name: string) =>
+      [...mount.querySelectorAll<HTMLButtonElement>('.sigil-topbar button')].find(
+        (b) => b.textContent === name,
+      )!
+    try {
+      app.engine.select('title')
+      app.engine.update('title', { content: '秋季展覽' })
+      const history = app.engine.getHistory()
+      button('預覽').click()
+      const edit = button('編輯')
+      expect(mount.querySelector<HTMLElement>('.sigil-inspector-wrap')!.inert).toBe(true)
+      for (const keys of [{ key: 'Delete' }, { key: 'Backspace' }, { key: 'z', ctrlKey: true }])
+        edit.dispatchEvent(
+          new KeyboardEvent('keydown', { ...keys, bubbles: true, cancelable: true }),
+        )
+      await Promise.resolve()
+      expect(app.engine.getHistory()).toEqual(history)
+      expect(app.toJSON().root.children?.[0]?.content).toBe('秋季展覽')
+      button('快捷鍵').click()
+      edit.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      )
+      expect(mount.querySelector<HTMLElement>('.sigil-help-panel')!.hidden).toBe(true)
+      expect(mount.querySelector('.sigil-app')?.getAttribute('data-mode')).toBe('preview')
+      edit.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      )
+      expect(mount.querySelector('.sigil-app')?.getAttribute('data-mode')).toBe('edit')
+      expect(document.activeElement).toBe(button('預覽'))
+      expect(app.engine.getSelection()).toBe('title')
+    } finally {
+      app.destroy()
+      mount.remove()
+    }
+  })
+
   it('compact 預設收起次要工具，預覽清空抽屜，回到編輯時保留選取', () => {
     const mount = document.createElement('div')
     vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width: 375 } as DOMRect)
@@ -1415,8 +1663,11 @@ describe('createApp', () => {
       const primary = mount.querySelector<HTMLElement>('.sigil-primary-tools')!
       const tools = button('更多工具')
       const selected = mount.querySelector<HTMLButtonElement>('.sigil-edit-selection')!
+      const width = mount.querySelector('.sigil-viewport-width-trigger')!
+      const status = mount.querySelector('.sigil-status')!
       expect(extra.hidden).toBe(true)
       expect(primary.contains(button('存檔'))).toBe(true)
+      expect(status.contains(width)).toBe(true)
       expect(extra.contains(button('匯出'))).toBe(true)
       tools.click()
       expect(tools.getAttribute('aria-expanded')).toBe('true')
@@ -1429,6 +1680,8 @@ describe('createApp', () => {
       app.engine.select('r')
       button('圖層／設定').click()
       button('預覽').click()
+      expect(primary.contains(width)).toBe(true)
+      expect(mount.querySelector<HTMLElement>('.sigil-compact-controls')!.hidden).toBe(true)
       expect(
         mount.querySelector<HTMLElement>('[data-compact-panel="settings"]')!.dataset.open,
       ).toBe('false')
@@ -1436,10 +1689,87 @@ describe('createApp', () => {
       expect(selected.hidden).toBe(true)
       expect(document.activeElement).toBe(button('編輯'))
       button('編輯').click()
+      expect(status.contains(width)).toBe(true)
       expect(selected.hidden).toBe(false)
-      expect(selected.textContent).toBe('編輯所選元件')
+      expect(selected.textContent).toBe('編輯 頁面')
       expect(button('圖層／設定').disabled).toBe(false)
       expect(document.activeElement).toBe(button('預覽'))
+    } finally {
+      app.destroy()
+      mount.remove()
+    }
+  })
+
+  it.each([1440, 375])('從預覽挑選元件可取消或直接開啟它的設定（%i px）', async (width) => {
+    const mount = document.createElement('div')
+    vi.spyOn(mount, 'getBoundingClientRect').mockReturnValue({ width } as DOMRect)
+    document.body.append(mount)
+    const app = createApp({
+      mount,
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            { id: 'title', type: 'text', content: '活動說明' },
+            { id: 'date', type: 'text', name: '活動日期', content: '十一月二十六日' },
+          ],
+        },
+      },
+    })
+    try {
+      const frame = mount.querySelector('iframe')!
+      const frameDoc = frame.contentDocument!
+      await vi.waitFor(() => expect(frameDoc.querySelector('[data-sigil-id="date"]')).toBeTruthy())
+      const date = frameDoc.querySelector('[data-sigil-id="date"]')!
+      const rect = new DOMRect(0, 0, 300, 120)
+      for (const item of [frame, date, mount.querySelector('.sigil-canvas-viewport')!])
+        vi.spyOn(item, 'getBoundingClientRect').mockReturnValue(rect)
+      Object.defineProperty(frameDoc, 'elementFromPoint', { configurable: true, value: () => date })
+      const pick = mount.querySelector<HTMLButtonElement>('.sigil-preview-pick')!
+      const preview = [...mount.querySelectorAll<HTMLButtonElement>('.sigil-topbar button')].find(
+        (b) => b.textContent === '預覽',
+      )!
+      const edit = mount.querySelector<HTMLButtonElement>('.sigil-edit-mode-btn')!
+      const overlay = mount.querySelector<HTMLElement>('.sigil-canvas-overlay')!
+      app.engine.select('title')
+      const history = app.engine.getHistory()
+      expect(pick.hidden).toBe(true)
+      preview.click()
+      expect(pick.hidden).toBe(false)
+      pick.click()
+      expect(pick.getAttribute('aria-label')).toBe('取消選取元件')
+      expect(edit.hasAttribute('aria-keyshortcuts')).toBe(false)
+      app.setLocale('en')
+      expect(pick.getAttribute('aria-label')).toBe('Cancel picking')
+      edit.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+      )
+      expect(document.activeElement).toBe(pick)
+      expect(pick.getAttribute('aria-label')).toBe('Pick a component to edit')
+      expect(mount.querySelector('.sigil-app')?.getAttribute('data-mode')).toBe('preview')
+      expect(app.engine.getSelection()).toBe('title')
+      pick.click()
+      overlay.dispatchEvent(
+        new MouseEvent('click', { clientX: 10, clientY: 20, bubbles: true, cancelable: true }),
+      )
+      expect(app.engine.getSelection()).toBe('date')
+      expect(pick.hidden).toBe(true)
+      const tab = mount.querySelector<HTMLElement>(
+        '.sigil-inspector [role=tab][aria-selected=true]',
+      )!
+      expect(tab.closest('[hidden],[inert]')).toBeNull()
+      expect(document.activeElement).toBe(tab)
+      if (width === 375) {
+        expect(tab.closest<HTMLElement>('[data-compact-panel]')?.dataset.open).toBe('true')
+        tab.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+        expect(document.activeElement).toBe(mount.querySelector('.sigil-edit-selection'))
+      }
+      expect(app.engine.getHistory()).toEqual(history)
+      expect(app.isDirty()).toBe(false)
     } finally {
       app.destroy()
       mount.remove()
@@ -1469,7 +1799,9 @@ describe('createApp', () => {
 
     const mount = document.createElement('div')
     document.body.appendChild(mount)
-    const app = createApp({ mount, doc: emptyDoc() })
+    const navigation = document.createElement('button')
+    const renderPageNavigation = vi.fn(() => navigation)
+    const app = createApp({ mount, doc: emptyDoc(), renderPageNavigation })
     const root = mount.querySelector('.sigil-app') as HTMLElement
     const blocks = mount.querySelector('[data-compact-panel="blocks"]') as HTMLElement
     const settings = mount.querySelector('[data-compact-panel="settings"]') as HTMLElement
@@ -1479,6 +1811,7 @@ describe('createApp', () => {
     ) as HTMLButtonElement
     const backdrop = mount.querySelector('.sigil-panel-backdrop') as HTMLElement
 
+    expect(blocks.contains(navigation)).toBe(true)
     const resizeCallback = observers.get(root)!
     resizeCallback(
       [{ target: root, contentRect: { width: 720 } } as unknown as ResizeObserverEntry],
@@ -1498,6 +1831,13 @@ describe('createApp', () => {
     settingsToggle.click()
     expect(blocks.dataset.open).toBe('false')
     expect(settings.dataset.open).toBe('true')
+    expect(settings.contains(navigation)).toBe(true)
+    expect(navigation.closest('[hidden], [inert]')).toBeNull()
+    app.engine.select(app.engine.getTree().id)
+    settings.querySelector<HTMLButtonElement>('[data-settings-view="inspector"]')!.click()
+    expect(navigation.closest('[hidden]')).not.toBeNull()
+    settings.querySelector<HTMLButtonElement>('[data-settings-view="layers"]')!.click()
+    expect(navigation.closest('[hidden]')).toBeNull()
 
     document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
     expect(settings.dataset.open).toBe('false')
@@ -1515,6 +1855,8 @@ describe('createApp', () => {
       {} as ResizeObserver,
     )
     expect(root.dataset.layout).toBe('desktop')
+    expect(navigation.closest('.sigil-document-structure')).not.toBeNull()
+    expect(renderPageNavigation).toHaveBeenCalledOnce()
     expect(blocks.contains(root.querySelector('[role="tree"]'))).toBe(true)
     expect(blocks.getAttribute('aria-hidden')).toBe('false')
     expect(settings.getAttribute('aria-hidden')).toBe('false')

@@ -19,6 +19,42 @@ const structuralAncestors = new Set('html table tbody tfoot thead tr dl ol ul me
 const leafTypes = new Set(['text', 'image', 'button', 'rich-text', 'shortcode'])
 const nativeTypes = createTypeRegistry()
 
+/** Check the native parent and ARIA context shared by block text format controls. */
+export function allowsTextFormatContext(
+  path: readonly ComponentNode[],
+  richText?: Pick<RichTextResolver, 'supports'>,
+): boolean {
+  const current = path.at(-1)
+  if (
+    !current ||
+    Object.keys(current.attributes ?? {}).some((key) =>
+      ['role', 'aria-level', 'href'].includes(key.toLowerCase()),
+    )
+  )
+    return false
+  for (const [index, ancestor] of path.slice(0, -1).entries()) {
+    if (ancestor.shortcode || leafTypes.has(ancestor.type) || richText?.supports(ancestor))
+      return false
+    if (
+      Object.entries(ancestor.attributes ?? {}).some(
+        ([name, role]) => name.toLowerCase() === 'role' && /\b(button|link|heading)\b/i.test(role),
+      )
+    )
+      return false
+    const parentTag = (
+      ancestor.tagName ??
+      nativeTypes.get(ancestor.type)?.tagName ??
+      'div'
+    ).toLowerCase()
+    if (
+      !flowParents.has(parentTag) &&
+      (index === path.length - 2 || !structuralAncestors.has(parentTag))
+    )
+      return false
+  }
+  return true
+}
+
 function textFormat(path: ComponentNode[], richText?: RichTextResolver): string | undefined {
   const node = path.at(-1)
   if (
@@ -30,32 +66,7 @@ function textFormat(path: ComponentNode[], richText?: RichTextResolver): string 
   )
     return
   const tag = (node.tagName ?? 'span').toLowerCase()
-  if (
-    !formats.includes(tag) ||
-    Object.keys(node.attributes ?? {}).some((key) =>
-      ['role', 'aria-level', 'href'].includes(key.toLowerCase()),
-    )
-  )
-    return
-  for (const [index, ancestor] of path.slice(0, -1).entries()) {
-    if (ancestor.shortcode || leafTypes.has(ancestor.type) || richText?.supports(ancestor)) return
-    if (
-      Object.entries(ancestor.attributes ?? {}).some(
-        ([name, role]) => name.toLowerCase() === 'role' && /\b(button|link|heading)\b/i.test(role),
-      )
-    )
-      return
-    const parentTag = (
-      ancestor.tagName ??
-      nativeTypes.get(ancestor.type)?.tagName ??
-      'div'
-    ).toLowerCase()
-    if (
-      !flowParents.has(parentTag) &&
-      (index === path.length - 2 || !structuralAncestors.has(parentTag))
-    )
-      return
-  }
+  if (!formats.includes(tag) || !allowsTextFormatContext(path, richText)) return
   return tag
 }
 

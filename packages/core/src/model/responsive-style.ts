@@ -17,12 +17,12 @@ const BREAKPOINTS: ResponsiveBreakpoint[] = ['tablet', 'mobile']
 /**
  * 合併 style patch 空物件清層 空字串刪 property
  */
-export function mergeStyle(current: Style | undefined, patch: Style): Style {
+export function mergeStyle(current: Style | undefined, patch: Style, append = false): Style {
   if (Object.keys(patch).length === 0) return {}
   const next: Style = { ...current }
   for (const [property, value] of Object.entries(patch)) {
-    if (value === '') delete next[property]
-    else next[property] = value
+    if (append || value === '') delete next[property]
+    if (value !== '') next[property] = value
   }
   return next
 }
@@ -33,13 +33,14 @@ export function mergeStyle(current: Style | undefined, patch: Style): Style {
 export function mergeResponsiveStyles(
   current: ResponsiveStyles | undefined,
   patch: ResponsiveStyles,
+  append = false,
 ): ResponsiveStyles {
   if (Object.keys(patch).length === 0) return {}
   const next: ResponsiveStyles = { ...current }
   for (const breakpoint of BREAKPOINTS) {
     const incoming = patch[breakpoint]
     if (incoming === undefined) continue
-    const merged = mergeStyle(current?.[breakpoint], incoming)
+    const merged = mergeStyle(current?.[breakpoint], incoming, append)
     if (Object.keys(merged).length === 0) delete next[breakpoint]
     else next[breakpoint] = merged
   }

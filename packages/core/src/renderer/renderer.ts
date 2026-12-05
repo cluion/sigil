@@ -1,12 +1,18 @@
 import type { ComponentNode, ResponsiveDevice, ResponsiveStyles, Style } from '../model/types.js'
 import type { TypeRegistry } from '../model/registry.js'
+import { acceptsUnwrapIn, canUnwrapContainer } from '../model/unwrap-container.js'
 import { createTypeRegistry } from '../model/registry.js'
+import { isHiddenOnDevice } from '../model/device-visibility.js'
+import { isManagedMobileSource } from '../model/mobile-image.js'
+import { scopeInlineDisplay } from '../model/visibility-style.js'
 import { htmlAttributeName, updateAttributes } from '../model/tree.js'
 import { getEffectiveStyle, mergeResponsiveStyles, mergeStyle } from '../model/responsive-style.js'
 import type { HtmlPolicy } from '../policy/html-policy.js'
-import type { Patch } from '../engine/types.js'
+import type { Patch, SiblingMove } from '../engine/types.js'
 import type { ShortcodeResolver, ShortcodeInstance } from './shortcode-resolver.js'
 import type { RichTextResolver } from './rich-text-resolver.js'
+import { moveMountedSiblings } from './reorder.js'
+import { preserveFocusAndSelection, replaceListElement } from './move-children.js'
 
 export interface RendererOptions {
   registry?: TypeRegistry
@@ -19,6 +25,16 @@ export interface RendererOptions {
 export interface Renderer {
   mount(root: ComponentNode, container: Element): void
   applyPatch(patch: Patch): void
+  /** Reuse the mounted children when applying a wrappedChildren tree event. */
+  applyWrap?(parentId: string, wrapper: ComponentNode, beforeIds?: readonly string[]): boolean
+  /** Promote mounted children in place when the wrapper still contains the expected DOM. */
+  applyUnwrap?(parentId: string, wrapper: ComponentNode): boolean
+  /** Move mounted siblings in place when consuming a reorderedChildren event. */
+  applyReorder?(
+    parentId: string,
+    moves: readonly SiblingMove[],
+    editingSurface?: { id: string; element: HTMLElement },
+  ): boolean
   reconcile(tree: ComponentNode): void
   setDevice(device: ResponsiveDevice): void
   destroy(): void
@@ -28,6 +44,7 @@ interface PresentationState {
   style?: Style
   responsiveStyles?: ResponsiveStyles
   hidden?: boolean
+  hiddenOn?: ResponsiveDevice[]
   locked?: boolean
 }
 
@@ -154,12 +171,16 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     if (patch.tagName !== undefined) next.tagName = patch.tagName
     updateAttributes(next, patch.attrs, patch.removeAttributes)
     if (patch.style !== undefined) {
-      const merged = mergeStyle(node.style, patch.style)
+      const merged = mergeStyle(node.style, patch.style, patch.appendStyleDeclarations)
       if (Object.keys(merged).length) next.style = merged
       else delete next.style
     }
     if (patch.responsiveStyles !== undefined) {
-      const merged = mergeResponsiveStyles(node.responsiveStyles, patch.responsiveStyles)
+      const merged = mergeResponsiveStyles(
+        node.responsiveStyles,
+        patch.responsiveStyles,
+        patch.appendStyleDeclarations,
+      )
       if (Object.keys(merged).length) next.responsiveStyles = merged
       else delete next.responsiveStyles
     }
@@ -169,6 +190,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     if (patch.name !== undefined) next.name = patch.name
     if (patch.locked !== undefined) next.locked = patch.locked
     if (patch.hidden !== undefined) next.hidden = patch.hidden
+    if (patch.hiddenOn !== undefined) next.hiddenOn = patch.hiddenOn
     return next
   }
 
@@ -196,23 +218,44 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     const state = presentation.get(id)
     if (!el || !state) return
 
-    for (const property of appliedStyleKeys.get(id) ?? []) {
-      el.style.removeProperty(property)
+    const previousKeys = appliedStyleKeys.get(id)
+    if (previousKeys?.size) {
+      const attrs = nodes.get(id)?.attributes
+      const inline =
+        attrs && Object.entries(attrs).find(([key]) => htmlAttributeName(key) === 'style')?.[1]
+      const authored = inline ? el.ownerDocument.createElement('span').style : undefined
+      if (authored) authored.cssText = inline!
+      for (const property of previousKeys) {
+        const value = authored?.getPropertyValue(property)
+        if (value) el.style.setProperty(property, value, authored!.getPropertyPriority(property))
+        else el.style.removeProperty(property)
+      }
     }
     const effective = getEffectiveStyle(state, device)
     const nextKeys = new Set<string>()
     for (const [property, value] of Object.entries(effective)) {
-      el.style.setProperty(property, value)
+      const priority = /\s*!\s*important\s*$/i
+      if (priority.test(value))
+        el.style.setProperty(property, value.replace(priority, ''), 'important')
+      else el.style.setProperty(property, value)
       nextKeys.add(property)
     }
     appliedStyleKeys.set(id, nextKeys)
 
-    if (state.hidden) {
+    if (isHiddenOnDevice(state, device)) {
       el.setAttribute('data-sigil-hidden', '1')
+      // Let preview CSS hide the element while edit mode retains its authored layout.
+      if (
+        el.style.getPropertyPriority('display') === 'important' ||
+        el.style.getPropertyPriority('all') === 'important'
+      ) {
+        el.style.cssText = scopeInlineDisplay(el.style.cssText)
+        nextKeys.add('display')
+      }
       el.style.opacity = '0.4'
+      nextKeys.add('opacity')
     } else {
       el.removeAttribute('data-sigil-hidden')
-      if (!nextKeys.has('opacity')) el.style.removeProperty('opacity')
     }
     if (state.locked) el.setAttribute('data-sigil-locked', '1')
     else el.removeAttribute('data-sigil-locked')
@@ -225,6 +268,8 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
     if (node.attributes) {
       for (const [k, v] of Object.entries(node.attributes)) el.setAttribute(k, v)
     }
+    // A source inside display:contents must not become an item in the surrounding grid or flexbox.
+    if (isManagedMobileSource(node)) el.hidden = true
     if (node.className) el.className = node.className
     if (node.shortcode) el.setAttribute('data-shortcode', node.shortcode.name)
     return el
@@ -233,7 +278,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
   /**
    * 把節點遞迴渲染成 DOM，順便填入 id→Element map
    */
-  function renderNode(node: ComponentNode): HTMLElement {
+  function renderNode(node: ComponentNode, renderChildren = true): HTMLElement {
     const el = createNodeElement(node, document)
     map.set(node.id, el)
     nodes.set(node.id, node)
@@ -241,6 +286,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
       style: node.style,
       responsiveStyles: node.responsiveStyles,
       hidden: node.hidden,
+      hiddenOn: node.hiddenOn,
       locked: node.locked,
     })
     applyInitialContent(node, el)
@@ -253,7 +299,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
         shortcodeHosts.add(el)
       }
     }
-    if (node.children?.length) {
+    if (renderChildren && node.children?.length) {
       if (node.shortcode) {
         const slot = el.querySelector('slot')
         if (slot) slot.replaceWith(...node.children.map((c) => renderNode(c)))
@@ -297,12 +343,19 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
         }
         case 'move': {
           const el = map.get(patch.id)
-          const parent = map.get(patch.newParentId)
-          const before = patch.beforeId ? map.get(patch.beforeId) : null
+          const parent:
+            (HTMLElement & { moveBefore?(node: Node, before: Node | null): void }) | undefined =
+            map.get(patch.newParentId)
+          const before = (patch.beforeId && map.get(patch.beforeId)) || null
           if (el && parent) {
             const previousParent = el.parentElement
+            if (parent === previousParent && el.nextSibling === before) break
             markContentEnd(parent)
-            parent.insertBefore(el, before ?? null)
+            preserveFocusAndSelection(el, () => {
+              if (parent.moveBefore && parent.isConnected && el.isConnected)
+                parent.moveBefore(el, before)
+              else parent.insertBefore(el, before)
+            })
             if (previousParent !== parent) clearEmptyContentEnd(previousParent)
           }
           break
@@ -317,11 +370,19 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
               { ...currentNode, tagName: patch.tagName },
               el.ownerDocument,
             )
-            while (el.firstChild) replacement.appendChild(el.firstChild)
             const end = contentEnds.get(el)
             if (end) contentEnds.set(replacement, end)
             if (shortcodeHosts.has(el)) shortcodeHosts.add(replacement)
-            el.replaceWith(replacement)
+            if (
+              el.isConnected &&
+              (el.localName === 'ol' || el.localName === 'ul') &&
+              (replacement.localName === 'ol' || replacement.localName === 'ul')
+            ) {
+              replaceListElement(el, replacement)
+            } else {
+              while (el.firstChild) replacement.appendChild(el.firstChild)
+              el.replaceWith(replacement)
+            }
             if (rootEl === el) rootEl = replacement
             map.set(patch.id, replacement)
             el = replacement
@@ -329,11 +390,15 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           }
           const nextNode = updateTrackedNode(currentNode, patch)
           nodes.set(patch.id, nextNode)
+          const hideMobileSource = isManagedMobileSource(nextNode)
+          if (!hideMobileSource && isManagedMobileSource(currentNode)) el.removeAttribute('hidden')
           if (patch.shortcode) {
             shortcodeInstances.get(patch.id)?.setProps(patch.shortcode.props)
           }
           if (patch.attrs) {
             for (const [k, v] of Object.entries(patch.attrs)) el.setAttribute(k, v)
+            if (Object.keys(patch.attrs).some((key) => htmlAttributeName(key) === 'style'))
+              restorePresentation = true
           }
           if (patch.removeAttributes?.length) {
             const authored = new Set([
@@ -351,22 +416,20 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
                 restorePresentation = true
             }
           }
+          if (hideMobileSource && !el.hidden) el.hidden = true
           const state = presentation.get(patch.id)
-          if (state && patch.style !== undefined) {
-            const merged = mergeStyle(state.style, patch.style)
-            state.style = Object.keys(merged).length ? merged : undefined
-          }
-          if (state && patch.responsiveStyles !== undefined) {
-            const merged = mergeResponsiveStyles(state.responsiveStyles, patch.responsiveStyles)
-            state.responsiveStyles = Object.keys(merged).length ? merged : undefined
-          }
+          if (state && patch.style !== undefined) state.style = nextNode.style
+          if (state && patch.responsiveStyles !== undefined)
+            state.responsiveStyles = nextNode.responsiveStyles
           if (state && patch.hidden !== undefined) state.hidden = patch.hidden
+          if (state && patch.hiddenOn !== undefined) state.hiddenOn = patch.hiddenOn
           if (state && patch.locked !== undefined) state.locked = patch.locked
           if (
             restorePresentation ||
             patch.style !== undefined ||
             patch.responsiveStyles !== undefined ||
             patch.hidden !== undefined ||
+            patch.hiddenOn !== undefined ||
             patch.locked !== undefined
           ) {
             applyPresentation(patch.id)
@@ -384,6 +447,134 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           break
         }
       }
+    },
+    applyReorder(parentId, moves, editingSurface) {
+      const parent:
+        (HTMLElement & { moveBefore?(node: Node, before: Node | null): void }) | undefined =
+        map.get(parentId)
+      if (
+        !parent ||
+        !rootEl?.contains(parent) ||
+        shortcodeHosts.has(parent) ||
+        richTextMarkup.has(parentId)
+      )
+        return false
+      const resolved: { el: HTMLElement; before: HTMLElement | null }[] = []
+      const mounted = (id: string) =>
+        editingSurface?.id === id ? editingSurface.element : map.get(id)
+      for (const move of moves) {
+        const el = mounted(move.id)
+        const before = move.beforeId === null ? null : mounted(move.beforeId)
+        if (
+          el?.parentElement !== parent ||
+          before === undefined ||
+          (before && before.parentElement !== parent)
+        )
+          return false
+        resolved.push({ el, before })
+      }
+      preserveFocusAndSelection(parent, () => moveMountedSiblings(parent, resolved))
+      return true
+    },
+    applyWrap(parentId, wrapper, beforeIds) {
+      const parent = map.get(parentId)
+      if (
+        !parent ||
+        map.has(wrapper.id) ||
+        !wrapper.children?.length ||
+        wrapper.shortcode ||
+        richTextResolver?.supports(wrapper) ||
+        shortcodeHosts.has(parent)
+      )
+        return false
+      const children: HTMLElement[] = []
+      if (beforeIds && beforeIds[0] !== wrapper.children[0]!.id) return false
+      let previous: HTMLElement | undefined
+      for (const id of beforeIds ?? wrapper.children.map((child) => child.id)) {
+        const el = map.get(id)
+        if (!el || el.parentElement !== parent || (previous && previous.nextElementSibling !== el))
+          return false
+        if (wrapper.children[children.length]?.id === id) children.push(el)
+        previous = el
+      }
+      if (children.length !== wrapper.children.length) return false
+      const group: HTMLElement & { moveBefore?(child: Node, before: Node | null): void } =
+        renderNode(wrapper, false)
+      parent.insertBefore(group, children[0]!)
+      for (const child of children) {
+        if (group.moveBefore && group.isConnected) group.moveBefore(child, null)
+        else group.appendChild(child)
+      }
+      return true
+    },
+    applyUnwrap(parentId, wrapper) {
+      const parent:
+        (HTMLElement & { moveBefore?(child: Node, before: Node | null): void }) | undefined =
+        map.get(parentId)
+      const group = map.get(wrapper.id)
+      const end = group && contentEnds.get(group)
+      const current = nodes.get(wrapper.id)
+      if (
+        !parent ||
+        !group ||
+        group.parentElement !== parent ||
+        !rootEl?.contains(group) ||
+        richTextMarkup.has(wrapper.id) ||
+        !end ||
+        end !== group.firstChild ||
+        !canUnwrapContainer(wrapper, registry) ||
+        !current ||
+        (current !== wrapper &&
+          !canUnwrapContainer({ ...current, children: wrapper.children! }, registry)) ||
+        shortcodeHosts.has(group) ||
+        richTextResolver?.supports(wrapper)
+      )
+        return false
+      for (let el: HTMLElement | null = parent; el; el = el.parentElement) {
+        const node = nodes.get(el.dataset.sigilId ?? '')
+        if (
+          !node ||
+          !acceptsUnwrapIn(node, registry) ||
+          shortcodeHosts.has(el) ||
+          richTextMarkup.has(node.id)
+        )
+          return false
+        if (el === rootEl) break
+      }
+
+      const members: HTMLElement[] = []
+      let next = end.nextSibling
+      for (const child of wrapper.children!) {
+        const el = map.get(child.id)
+        if (
+          !el ||
+          el !== next ||
+          shortcodeHosts.has(el) ||
+          richTextMarkup.has(child.id) ||
+          richTextResolver?.supports(child)
+        )
+          return false
+        members.push(el)
+        next = el.nextSibling
+      }
+      if (next) return false
+
+      const active = group.ownerDocument.activeElement as HTMLElement | null
+      const focused = active && group.contains(active) ? active : null
+      for (const el of members) {
+        if (parent.moveBefore && parent.isConnected) parent.moveBefore(el, group)
+        else parent.insertBefore(el, group)
+      }
+      group.remove()
+      forgetElement(wrapper.id, group)
+      if (
+        focused &&
+        parent.contains(focused) &&
+        group.ownerDocument.activeElement === group.ownerDocument.body
+      ) {
+        focused.focus({ preventScroll: true })
+      }
+      return true
     },
     // 回收 shortcode instance 後全量重建
     reconcile(tree) {

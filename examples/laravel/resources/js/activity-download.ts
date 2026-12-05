@@ -111,26 +111,43 @@ export function createActivityDownload(options: {
   return async (doc: SigilDoc, signal: AbortSignal): Promise<SigilDoc> => {
     signal.throwIfAborted()
     const prepared = structuredClone(doc)
-    const sources = new Map<string, ComponentNode[]>()
+    type Reference = { attributes: Record<string, string>; name: 'src' | 'srcset' }
+    const sources = new Map<string, Reference[]>()
     let remaining = 16 * MiB
-    function collect(node: ComponentNode): void {
-      if (node.tagName === 'hr' || node.tagName === 'br') return
-      if ((node.tagName ?? (node.type === 'image' ? 'img' : '')) === 'img') {
-        const url = sameOriginUrl(node.attributes?.src ?? '', origin)
-        if (!url) return
-        const managed = options.laravelMedia && !url.search && !url.hash
-        if (managed && url.pathname === '/placeholder.svg') {
-          remaining -= placeholderSize
-          if (remaining < 0) throw new Error('Image budget exhausted')
-          node.attributes!.src = placeholderData
-        } else if (url.href === cover || (managed && mediaPath.test(url.pathname))) {
-          const references = sources.get(url.href)
-          if (references) references.push(node)
-          else sources.set(url.href, [node])
-        }
+    function collectImage(node: ComponentNode, name: Reference['name']): void {
+      const attributes = node.attributes
+      const url = attributes && sameOriginUrl(attributes[name] ?? '', origin)
+      if (!url || !attributes) return
+      const managed = options.laravelMedia && !url.search && !url.hash
+      if (managed && url.pathname === '/placeholder.svg') {
+        remaining -= placeholderSize
+        if (remaining < 0) throw new Error('Image budget exhausted')
+        node.attributes = { ...attributes, [name]: placeholderData }
+      } else if (url.href === cover || (managed && mediaPath.test(url.pathname))) {
+        const reference = { attributes, name }
+        const references = sources.get(url.href)
+        if (references) references.push(reference)
+        else sources.set(url.href, [reference])
+      }
+    }
+    function collect(node: ComponentNode, inPicture = false): void {
+      const tag = node.tagName ?? (node.type === 'image' ? 'img' : '')
+      if (tag === 'img') {
+        collectImage(node, 'src')
         return
       }
-      for (const child of node.children ?? []) collect(child)
+      if (tag === 'source') {
+        if (
+          inPicture &&
+          node.attributes?.['data-mobile-image'] === 'v1' &&
+          node.attributes.media === '(max-width: 480px)'
+        )
+          collectImage(node, 'srcset')
+        return
+      }
+      if (tag === 'hr' || tag === 'br') return
+      const picture = tag === 'picture' && node.attributes?.['data-mobile-picture'] === 'v1'
+      for (const child of node.children ?? []) collect(child, picture)
     }
     collect(prepared.root)
     for (const [url, nodes] of sources) {
@@ -139,7 +156,7 @@ export function createActivityDownload(options: {
       if (limit < 1) throw new Error('Image budget exhausted')
       const image = await loadImage(url, limit, signal, request)
       remaining -= image.size * nodes.length
-      for (const node of nodes) node.attributes!.src = image.data
+      for (const { attributes, name } of nodes) attributes[name] = image.data
     }
     return prepared
   }

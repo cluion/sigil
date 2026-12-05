@@ -1,7 +1,15 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import type { ComponentNode } from '@cluion/sigil-core'
 import type { SigilApp } from '@cluion/sigil-app'
 import { prepareDemo } from './demo-fixture'
+
+async function saveTemplate(page: Page, label: string) {
+  await page.getByRole('button', { name: '存為範本', exact: true }).click()
+  const form = page.getByRole('dialog', { name: '存為範本' })
+  await form.getByRole('textbox', { name: '範本名稱' }).fill(label)
+  await form.getByRole('button', { name: '儲存範本', exact: true }).click()
+  await form.getByRole('button', { name: '在區塊庫查看', exact: true }).click()
+}
 
 interface DemoNode {
   id: string
@@ -398,7 +406,7 @@ test('桌面主流程：右鍵排序、Undo／Redo 與雙擊文字編輯', async
   await textBlock.press('Enter')
   await pageStructure.click()
   await expect(layerLabels).toHaveCount(layerCount + 1)
-  await expect(page.locator('.sigil-layer-row--active .sigil-layer-label')).toHaveText('text')
+  await expect(page.locator('.sigil-layer-row--active .sigil-layer-label')).toHaveText('文字')
 
   await page.getByText('主按鈕', { exact: true }).click({ button: 'right' })
   await page.getByRole('menuitem', { name: '上移', exact: true }).click()
@@ -455,7 +463,7 @@ test('桌面主流程：右鍵排序、Undo／Redo 與雙擊文字編輯', async
   await page.mouse.up()
   await pageStructure.click()
   await expect(layerLabels).toHaveCount(layerCount + 2)
-  await expect(layerLabels.nth(2)).toHaveText('text')
+  await expect(layerLabels.nth(2)).toHaveText('文字')
 
   const exportButton = page.getByRole('button', { name: '匯出', exact: true })
   await exportButton.focus()
@@ -550,12 +558,7 @@ test('範本流程：另存、重命名、再插入與刪除', async ({ page }) 
   await page.getByRole('button', { name: '頁面結構', exact: true }).click()
   await page.getByRole('treeitem', { name: '主按鈕', exact: true }).click()
 
-  page.once('dialog', async (dialog) => {
-    expect(dialog.type()).toBe('prompt')
-    await dialog.accept('E2E 範本')
-  })
-  await page.getByRole('button', { name: '存為範本', exact: true }).click()
-  await library.click()
+  await saveTemplate(page, 'E2E 範本')
   await expect(page.getByRole('button', { name: 'E2E 範本 範本操作', exact: true })).toBeVisible()
 
   const search = page.getByRole('searchbox', { name: '搜尋區塊', exact: true })
@@ -655,9 +658,7 @@ test('富文字：編輯、undo／redo、範本、save／load 與安全匯出', 
   await redo.click()
   await expect(rich.locator('strong em a')).toHaveText('富文字 E2E')
 
-  page.once('dialog', async (dialog) => dialog.accept('富文字範本'))
-  await page.getByRole('button', { name: '存為範本', exact: true }).click()
-  await page.getByRole('button', { name: '新增區塊', exact: true }).click()
+  await saveTemplate(page, '富文字範本')
   await expect(page.getByRole('button', { name: '富文字範本 範本操作', exact: true })).toBeVisible()
   await page.getByRole('button', { name: '插入 富文字範本', exact: true }).press('Enter')
   await expect(frame.getByText('富文字 E2E', { exact: true })).toHaveCount(2)

@@ -59,6 +59,16 @@ export function deviceLabel(device: ResponsiveDevice, i18n?: I18n): string {
   return uiText(i18n, `device.${device}`, labels[device])
 }
 
+export function appliedStylesMessage(count: number, device: ResponsiveDevice, i18n?: I18n): string {
+  const message =
+    count === 1
+      ? uiText(i18n, 'style.applied_one', '已將{device}樣式套用至 1 個元件。')
+      : uiText(i18n, 'style.applied_multiple', '已將{device}樣式套用至 {count} 個元件。')
+  return message
+    .replaceAll('{device}', deviceLabel(device, i18n))
+    .replaceAll('{count}', String(count))
+}
+
 export function inheritanceLabel(device: ResponsiveDevice, i18n?: I18n): string {
   if (device === 'desktop') return uiText(i18n, 'style.base', '基礎樣式')
   if (device === 'tablet') return uiText(i18n, 'style.inherit_desktop', '未覆寫時沿用桌面樣式')

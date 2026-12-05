@@ -22,16 +22,22 @@ const captions = {
   saved: ['已儲存', 'Saved'],
   close: ['關閉', 'Close'],
   restore: ['回到這一步', 'Restore this step'],
+  reviewChanges: ['檢查未儲存的修改', 'Review unsaved changes'],
 } as const
 const kinds = {
   initial: ['開啟文件', 'Opened document'],
   insert: ['新增元件', 'Added component'],
   remove: ['移除元件', 'Removed component'],
   move: ['移動元件', 'Moved component'],
+  reorder: ['排列子元件', 'Reordered children'],
   text: ['編輯文字', 'Edited text'],
   'replace-text': ['批次取代文字', 'Replaced page text'],
+  wrap: ['組成容器', 'Grouped components'],
+  unwrap: ['解除容器', 'Ungrouped container'],
   style: ['調整樣式', 'Changed styles'],
+  visibility: ['調整裝置顯示', 'Changed device visibility'],
   rename: ['重新命名元件', 'Renamed component'],
+  'page-metadata': ['修改頁面資料', 'Edited page details'],
   hide: ['隱藏元件', 'Hid component'],
   show: ['顯示元件', 'Showed component'],
   lock: ['鎖定元件', 'Locked component'],
@@ -131,6 +137,7 @@ export interface HistoryDialogOptions {
   trigger?: HTMLElement
   savedId?: number
   onClose?: () => void
+  onReviewChanges?: () => void
 }
 
 export function openHistoryDialog(opts: HistoryDialogOptions): {
@@ -178,6 +185,13 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   const lastSaved = button(pages, 'last_saved', () => choose(savedIndex))
   const earlier = button(pages, 'earlier', () => choose(Math.max(0, start - 1)))
   const later = button(pages, 'later', () => choose(start + pageSize))
+  const review =
+    opts.onReviewChanges &&
+    button(actions, 'reviewChanges', () => {
+      close()
+      opts.onReviewChanges?.()
+    })
+  review?.setAttribute('aria-haspopup', 'dialog')
   const dismiss = button(actions, 'close', close)
   const restore = button(actions, 'restore', () => {
     const entry = state.entries[selected]
@@ -323,6 +337,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     earlier.textContent = caption('earlier')
     later.textContent = caption('later')
     dismiss.textContent = caption('close')
+    if (review) review.textContent = caption('reviewChanges')
     restore.textContent = caption('restore')
     render(true)
     if (doc.activeElement === list) rendered.get(selected)?.scrollIntoView?.({ block: 'nearest' })

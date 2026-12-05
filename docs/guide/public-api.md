@@ -63,23 +63,46 @@ const doc: SigilDoc = {
 }
 ```
 
-`root` 是 `ComponentNode`，其中 `id`、`type` 必填；整棵樹的 ID 須唯一。屬性與樣式是 map，`children`、`stylesheets` 是陣列。後端必須保留空 map `{}` 與空陣列 `[]` 的差別，並保留文件支援的 `meta`、`stylesheets`、responsive styles 與 shortcode props。`meta` 現有欄位為 `title`、`device`、`updatedAt`；應用自訂 metadata 不應假設有任意頂層欄位的保留保證。
+`root` 是 `ComponentNode`，其中 `id`、`type` 必填；整棵樹的 ID 須唯一。屬性與樣式是 map，`children`、`stylesheets` 是陣列。後端必須保留空 map `{}` 與空陣列 `[]` 的差別，並保留文件支援的 `meta`、`stylesheets`、responsive styles 與 shortcode props。`meta` 現有欄位為 `title`、`seoTitle`、`description`、`language`、`direction`、`device`、`updatedAt`；應用自訂 metadata 不應假設有任意頂層欄位的保留保證。
 
 `migrate(unknown)` 提供資料版本閘門，遇到過新版本或缺少 migration step 會拋錯。它目前沒有完整的結構驗證、HTML 清理或任意舊格式轉換能力，不能代替宿主的輸入驗證。schema 未來若改變，必須另外說明讀寫範圍與 migration 路徑。
 
 資料所有權有明確區別：
 
 - `app.toJSON()`／`editor.toJSON()` 回傳 detached snapshot；修改快照不會修改 engine，也不會觸發保存。
+- `app.captureForSave()`／`editor.captureForSave()` 先提交當下的畫布文字，再回傳可寫入其他目的地的獨立快照。來源文件會保留自己的儲存狀態與復原紀錄，組字尚未完成時會拋錯。[保存契約](./persistence.md)
 - `engine.getTree()` 與 `engine.toJSON()` 會共享內部樹或其他巢狀資料的參考。請視為唯讀，透過 engine 方法修改文件；需要可修改副本時自行 `structuredClone()`。
 - 傳入 engine 的文件、tree helper 或記憶體 store 所持有的物件，也不應假設全部都會深拷貝。繞過 engine 直接改物件會破壞 history、訂閱與 dirty 判斷的前提。
 
 要修改已存在的普通文字標籤，可呼叫 `engine.update(id, { tagName: 'h3' })`。訂閱者可由 `update` patch 的 `tagName` 取得新標籤。原生 renderer 會保留相同節點 ID 與子元件；持有舊 DOM 元素的宿主應使用節點 ID 重新取得該元素。如果變更涉及 shortcode 宿主等需重新掛載的結構，訂閱者會收到 `replace` patch。
 
+自訂畫布工具列可用 `resolveComponentStructure(findComponentPath(engine.getTree(), id))` 取得選取元件的操作範圍。對於已指定手機圖的圖片，`node` 可包含整個 `<picture>` 及專用圖片連結，`parent` 為其直接父層。執行移動等修改前請檢查 `locked` 與父容器的限制。結果為 `null` 表示應改選外層容器，例如手寫 `<picture>` 中的圖源。要在複製後繼續編輯同一張圖，可對完整副本呼叫 `selectionIn(copy)`，再選取回傳的元件 ID。
+
+### 在自訂工作區搜尋指令
+
+Studio 和嵌入版可呼叫 `runCommand('command-palette')`。自組介面可從 `@cluion/sigil-ui` 匯入 `openCommandPalette({ mount, i18n, trigger, getCommands, run })`。在 `getCommands()` 傳回目前可用的 `{ id, label, keywords?, shortcut?, disabled? }` 清單。`keywords` 可放入其他語言的名稱，`shortcut` 是顯示給使用者的快捷鍵。
+
+面板執行前會重新讀取清單。使用者確認後，焦點先回到開啟位置，再呼叫 `run(id)`，下一個工具可以直接接手焦點。宿主可在選取或權限改變時呼叫回傳 handle 的 `refresh()`，卸載時呼叫 `close()`。
+
+`createApp()` 與 `createEditor()` 接受 `commandPaletteStorageKey?: string | false`。傳入帳號或工作區的本機儲存範圍，可在同一瀏覽器重開時保留最近使用與固定指令。省略時沿用宿主提供的 `blockPinStorageKey`，兩者均省略或設為 `false` 時只保留在目前編輯器。
+
+自組介面可用 `createCommandRecents(window, key, onChange)`，將回傳的 `ids` 傳給面板的 `getRecentCommands`，並在指令成功後呼叫 `record(id)`。要提供固定指令，將 `createCommandPins(window, key, onChange)` 的回傳值傳給 `commandPins`。可在 `onChange` 呼叫面板的 `refresh()`，以同步同一範圍內其他編輯器的偏好。卸載時呼叫 `destroy()`。
+
 ### 尋找與取代頁面文字
 
 Studio 與嵌入版都支援 `runCommand('find-replace')`。自組介面可使用 `@cluion/sigil-ui` 的 `openPageTextDialog({ mount, engine, device, richText, onReveal })`。傳入目前的裝置和富文字 resolver，搜尋結果便會遵循相同的元件範圍。選「跳到畫布」時，視窗會關閉並將目標元件 ID 傳給 `onReveal`。
 
+若要從結果直接編輯，將畫布的 `canEditTextMatch` 與 `editTextMatch` 分別傳給對話框的 `canEditMatch` 與 `onEditMatch`。兩者都接收 `PageTextMatch`，其中 `start` 和 `end` 是原始 `content` 的 UTF-16 起訖位置，`end` 不包含在範圍內。`onEditMatch` 會在視窗暫時解除模態後執行，成功選取指定文字時回傳 `true`。若內容已變更而無法編輯，回傳 `false` 可讓作者留在搜尋結果。
+
+要提供「返回搜尋結果」，請加上 `onResume(point)`，並在回呼中對同一份文件重新呼叫 `openPageTextDialog({ ...options, resume: point })`。`point` 的型別是 `PageTextResumePoint`。對話框會重新搜尋目前內容並恢復清單位置。若自訂 `onEditMatch(match, backToResults)`，請在作者選擇返回、且文字成功套用後呼叫 `backToResults?.()`。若格式操作將選取文字拆成新元件，可傳入該元件 ID，讓清單定位到實際編輯的文字。
+
 `createEngine().updateTextContents(updates)` 接受以元件 ID 為鍵、完整新文字為值的 `ReadonlyMap<string, string>`。批次修改建立一筆歷程，略過鎖定分支、shortcode 及內建富文字。由宿主自訂的富文字 resolver 與裝置可見性由搜尋端處理。訂閱者會收到一個 `tree` 事件。若畫布仍顯示 `textChanges.from`，可套用 `textChanges.patches` 保留現有 DOM。其他時候可使用事件內的完整文件樹。自訂 `Engine` 可繼續以 `batch` 與 `update` 支援對話框。
+
+內建引擎提供 `updateStyles(updates, device)`。以元件 ID 為鍵、CSS 宣告為值傳入 `ReadonlyMap<string, Style>`，可一次修改多個元件在指定裝置的樣式，回傳實際變更的元件數。宣告依傳入順序套用，鎖定分支會略過。單獨呼叫會將有變更的整批操作記為一步。訂閱者可在目前畫面仍對應 `styleChanges.from` 時套用 `styleChanges.patches`。在自訂 `Engine` 上此方法為選用，樣式面板也支援既有的 `batch` 與 `update`。
+
+Studio 與嵌入版的批次樣式面板內建「預覽變更」。如果自行組合 UI，可以在 `createInspector()` 或 `createPropsPanel()` 的選項傳入 `canvasFrame: canvas.iframe`，使用同一個引擎的畫布建立唯讀預覽。預覽採用與裝置比較相同的內容呈現方式。互動式嵌入內容會以靜態替代畫面顯示。
+
+`createApp()`、`createEditor()`、`createInspector()` 與 `createPropsPanel()` 都支援 `stylePresetStorageKey?: string | false`。傳入相同字串的編輯器可在同一來源、同一瀏覽器共用命名樣式預設。多帳號宿主可為各帳號或工作區提供不同字串。`createApp()` 與 `createEditor()` 預設沿用 `blockPinStorageKey`；兩者均未指定時使用網站預設範圍。傳入 `false` 只保留到該編輯器卸載。預設儲存在 IndexedDB；頁面文件和匯出 HTML 只包含編輯者實際套用的樣式。
 
 ### 讀取或跳至編輯歷程
 
@@ -95,9 +118,57 @@ Studio 與嵌入版都支援 `runCommand('find-replace')`。自組介面可使�
 
 要查詢或重新命名現有元件的 HTML ID，可從 `@cluion/sigil-core` 匯入 `getHtmlAnchorInfo(root, nodeId)` 與 `renameHtmlAnchor(engine, nodeId, name)`。前者提供名稱、可複製的網址片段、結構化參照的數目、重複與鎖定狀態。後者以單一復原步驟更新 HTML ID、同頁連結及相關 HTML／ARIA 屬性。空字串可移除沒有參照的錨點。名稱衝突或需更動鎖定元件時，回傳 `{ ok: false, reason }`。
 
+`listHtmlAnchorReferences(root, nodeId)` 會回傳同一個錨點的資訊與 `references`。每筆記錄提供來源元件 `nodeId`、原始屬性名稱 `attribute` 與完整 `value`。每個參照屬性算一筆；若 HTML ID 重複，清單會標示 `duplicate`。搜尋範圍為文件模型中明確宣告的同頁片段與 HTML／ARIA 識別碼參照。
+
+Studio 和嵌入版可在選取具有 HTML ID 的元件後執行 `runCommand('show-anchor-references')`。自訂宿主可從 `@cluion/sigil-ui` 匯入 `canInspectAnchorReferences(root, nodeId)` 及 `openAnchorReferencesDialog({ mount, engine, nodeId, device, onReveal })`。作者選擇某筆來源後，`onReveal(sourceId, device)` 可用來選取元件及切換到對應的畫布裝置。回呼的第三個參數為 `AnchorReferencesResume`。再次開啟時傳入 `resume`，即可沿用搜尋、類型及結果位置。
+
+`@cluion/sigil-blocks` 提供 `blockDataTable({ caption, headers, rows })`。每個欄名都是非空字串，每列的儲存格數與欄數一致。預設區塊庫的識別字是 `data-table`。Studio 與 SDK 可從任一表格儲存格執行 `runCommand('edit-data-table')`。宿主可在 `validateDataTableDocument(doc)` 檢查候選文件，回傳一段給作者的提示即可保留草稿並阻止套用。
+
+自組介面可從 `@cluion/sigil-ui` 匯入 `canEditDataTable(root, selectedId, { richText })` 和 `openDataTableDialog({ mount, engine, nodeId, trigger, richText, validateDocument })`。編輯器支援一列欄標題、單一表身且各列等寬的原生純文字表格。合併儲存格、宿主管理的內容及鎖定資料會保留原貌。
+
+自行掛載畫布 DOM 的宿主可從 `@cluion/sigil-core` 取得 `DATA_TABLE_READER_CSS` 加入樣式表，讓內建資料表格在水平捲動時保留標題與首欄。內建畫布與 HTML 匯出會自動提供這份樣式。
+
+自組工具列可使用同一套件的 `createAnchorReferencesControl(options)`。將它的 `returnButton` 加入工具列，並用 `open(nodeId, trigger)` 檢視所選元件的參照，作者即可從來源返回原本的搜尋位置。進入預覽時呼叫 `clear()`，卸載時呼叫 `destroy()`。
+
+Studio 與嵌入版的 `runCommand('copy-section-link')` 開啟目前選取元件的區段連結。宿主可以在建立編輯器時提供 `publicPageUrl`，例如 `https://example.org/workshop?day=1`。作者可複製完整的讀者網址或頁內片段。複製完整網址時會保留查詢參數並換成所選元件的片段。請提供讀者實際可開啟的 HTTP(S) 頁面；省略時只提供頁內片段。
+
+自組介面可從 `@cluion/sigil-ui` 匯入 `canShareSectionLink(root, nodeId, { richText, registry })` 來控制入口，並用 `openSectionLinkDialog({ mount, engine, nodeId, publicPageUrl, richText, registry, i18n, trigger, onClose })` 開啟視窗。`nodeId` 應為目前的選取項目。宿主卸載時可呼叫回傳物件的 `close()`。
+
 宿主使用 `engine.update()` 時，可用 `{ removeAttributes: ['title'] }` 明確移除已設定的 HTML 屬性。屬性名稱依 HTML 的大小寫規則比對，同一次更新中指定移除會優先於設定。
 
 自訂宿主可透過 `canvas.canMoveSelection?.()` 判斷目前是否能搬移選取元件，並用 `canvas.moveSelection?.(trigger)` 開啟目的地與位置選擇器。`CanvasOptions.onComponentMoved(id)` 會在搬移成功後、畫布捲到元件前執行，可用來收合宿主面板。使用 `createApp()` 或 `createEditor()` 的宿主也可以呼叫 `runCommand('move-to')`。
+
+以 `canvas.copySelectionTo?.(trigger)` 可直接進入建立副本模式，兩種模式共用目的地與位置選擇器。完成複製後，宿主可用 `CanvasOptions.onComponentCopied(copyId, sourceId)` 取得新元件與原元件的 ID。畫布會選取新元件，再定位到它。Studio 與嵌入版提供對應的 `runCommand('copy-to')`。
+
+同一選擇器也支援一次搬移或複製多個同層元件。自訂介面可呼叫 `engine.moveChildren?.(sourceParentId, ids, targetParentId, index)`，引擎依文件順序搬移這些直接子元件。`index` 從 0 起算，同父層時以移除這些元件後的位置計算。若已準備好各自具有唯一元件 ID 的新子樹，可用 `engine.insertChildren?.(targetParentId, nodes, index)` 一起插入。兩個方法成功時會回傳 `true`，各建立一筆歷程。多選複製的畫布回呼會傳回最初選取元件及其對應副本的 ID。
+
+跨父層搬移、整批插入及其復原可透過 `tree` 事件的 `childChanges` 更新自訂檢視。`parentIds` 列出受影響的父層。當檢視仍顯示 `childChanges.from` 時，依序套用 `patches` 可保留其他元件的 DOM；來源已變時，請從 `engine.getTree()` 同步。
+
+使用 `canvas.canReorderChildren?.()` 判斷目前容器能否排序，透過 `canvas.reorderChildren?.(trigger)` 或 `runCommand('reorder-children')` 開啟排序清單。自訂介面可呼叫 `engine.reorderChildren?.(parentId, expectedIds, orderedIds)`，兩份清單分別是預覽時的完整子元件 ID 順序與想套用的新順序。成功時回傳 `true` 並建立一筆歷程；原順序已變、ID 遺漏或重複、未改動順序、移動或跨越鎖定項目時，皆回傳 `false`。
+
+若目前選到相簿內的圖片，可用 `canvas.canReorderAlbumPhotos?.()` 和 `canvas.reorderAlbumPhotos?.(trigger)` 從這張照片開啟排序。Studio 和嵌入式編輯器都提供 `runCommand('reorder-album-photos')`。相簿可以是既有的原生容器，直接子項各是一張帶選填圖說的 `figure`。排序移動整個 `figure`，選取保留在原本的圖片。縮圖沿用畫布中可讀取的圖片像素，無法顯示縮圖時仍可搜尋文字。
+
+自訂渲染器訂閱 `EngineEvent` 時，`tree` 事件可能附有 `reorderedChildren`。若目前掛載的樹就是 `reorderedChildren.from`，可把 `parentId` 和 `moves` 交給 `renderer.applyReorder?.(parentId, moves)` 重用原有 DOM。掛載來源不同，或該方法回傳 `false` 時，請用 `renderer.reconcile(engine.getTree())` 同步最新文件。
+
+以 `canvas.canGroupSelection?.()` 判斷目前選取能否組成容器。`canvas.groupSelection?.(trigger)` 和 `runCommand('group-components')` 可開啟範圍、容器名稱與排列選擇。完成後 `CanvasOptions.onComponentsGrouped(groupId)` 會收到已選取的容器 ID。內建引擎也支援 `engine.wrapChildren?.(parentId, ids, wrapper)`，接收文件順序排列的連續子元件 ID 與具有新 ID 的空容器，將整項操作寫為一筆歷程。
+
+圖層多選的「組成容器」可將不相鄰的同層元件收入容器。容器放在第一個所選元件原本的位置，位於所選元件之間的其他圖層會以原順序留在容器之後。可從確認視窗為容器命名並設定排列。自組宿主可呼叫 `engine.wrapSelectedChildren?.(expectedRoot, parentId, ids, wrapper)`，提供檢視時的樹、文件順序排列的所選 ID，以及具新 ID 的空容器。處理 `wrappedChildren` 事件的自組畫布可將 `beforeIds` 傳給 `renderer.applyWrap?.(parentId, wrapper, beforeIds)`，讓渲染器核對目前掛載的元件及中間圖層。
+
+解除容器時，可用 `canvas.canUngroupSelection?.()` 判斷可用性，再用 `canvas.ungroupSelection?.(trigger)` 或 `runCommand('ungroup-components')` 開啟確認對話框。`CanvasOptions.onComponentsUngrouped(firstChildId, containerId)` 會收到目前選取的第一個子元件 ID 與已移除的外層 ID。低階引擎提供 `engine.unwrapChildren?.(parentId, containerId, expectedIds)`，子元件的 ID 與順序必須和目前文件一致。
+
+核心的 `canUnwrapContainer(node, registry?)` 只檢查容器本身與直接子元件。自訂工具列可直接使用畫布的 `canUngroupSelection`，它還會確認上層結構、目前的編輯狀態，以及宿主管理的富文字元件。
+
+用 `canvas.canAdjustPadding?.()` 判斷目前能否調整所選容器的內距。`canvas.adjustPadding?.(trigger)` 或 Studio 與嵌入版的 `runCommand('adjust-padding')` 會開啟畫布把手及數值欄位。自組畫布可透過 `CanvasOptions.acceptsSpacingValue` 驗證宿主可儲存的值。預覽期間 `toJSON()` 與 `toHTML()` 都使用已確認的文件。套用後，多邊修改會成為同一筆歷程。
+
+用 `canvas.canAdjustGridSpan?.()` 檢查所選元件是否支援跨欄。`canvas.adjustGridSpan?.(trigger)` 開啟即時預覽，成功開啟時回傳 `true`。傳入觸發按鈕可在套用或取消時恢復焦點。Studio 與嵌入版也可呼叫 `runCommand('adjust-grid-span')`。
+
+用 `canvas.canAdjustFlexLayout?.()` 或 `canvas.canAdjustGridColumns?.()` 檢查所選容器能否調整 Flex 或格線。`canvas.adjustFlexLayout?.(trigger)` 和 `canvas.adjustGridColumns?.(trigger)` 開啟該容器的即時預覽，成功開啟時回傳 `true`。Studio 與嵌入版也可呼叫 `runCommand('adjust-flex-layout')` 或 `runCommand('adjust-grid-columns')`。
+
+選取橫向、不換行的 Flex 容器或其中一張卡片時，可用 `canvas.canEqualizeFlexWidths?.()` 檢查能否開啟等寬試排，再呼叫 `canvas.equalizeFlexWidths?.(trigger)` 或 `runCommand('equalize-flex-widths')`。試排會保留目前選取，確認套用時會建立一筆修改歷程。
+
+自訂樣式控制可在 `engine.update(id, patch)` 的 patch 加入 `appendStyleDeclarations: true`，將指定的宣告移到該裝置樣式的末端。例如文件已有 `padding-left` 且後面跟著 `padding`，這樣可以用一次更新讓新左內距優先，同時保留簡寫提供的其餘三邊。宣告順序會保存在文件中。
+
+用 `canvas.canResizeImage?.()` 判斷所選圖片能否調整寬度，再呼叫 `canvas.resizeImage?.(trigger)` 或 `runCommand('resize-image')` 開啟畫布工具。作者可預覽目前裝置的百分比寬度，或在平板與手機移除獨立寬度以恢復繼承。套用變更時會建立一筆修改歷程。
 
 自行組裝畫布時，可在 `CanvasOptions.onEditImageLink(id, trigger)` 開啟 Inspector，再呼叫 `inspector.openImageLink?.(id)`，讓作者直接輸入該圖片的連結目的地。儲存文件使用原生 `a` 元件包住原圖；原圖的元件 ID 與替代文字會保留。若宿主樣式表以直接子元素選擇器定位圖片，須考量連結包覆後的 HTML 結構。
 
@@ -109,6 +180,57 @@ Studio 與嵌入版都支援 `runCommand('find-replace')`。自組介面可使�
 
 呼叫 `engine.update(id, { content })` 即可更新開頭文字並保留子元件。若另傳 `children`，引擎會以新陣列替換該節點的子樹，並建立獨立的復原步驟。`children: []` 會清空子元件。若目前選取的後代因此消失，宿主會收到清除選取的通知。
 
+### 從預覽選取元件
+
+自訂面板可由 `@cluion/sigil-ui` 匯入 `componentDisplayName(node, { root, i18n, richText })`，取得與編輯器一致的顯示名稱。三個選項都可省略。名稱反映目前節點，自訂元件可提供 `name` 或 `aria-label`。這個函式只讀取文件，沒有命名的節點仍可原樣儲存與匯出。
+
+在 `canvas.setMode('preview')` 後呼叫 `canvas.setPreviewPicking(true)` 可開始挑選。自訂工具列可透過 `canvas.getPreviewPicking()` 讀取目前狀態，並在 `onPreviewPickingChange(active)` 同步按鈕。取消時會留在預覽，確認時畫布會選取元件並切回編輯，此時可在 `onPreviewPick(nodeId)` 將焦點帶到宿主的設定面板。
+
+預覽中的自訂工具列也可呼叫 `canvas.openPreviewSections(trigger)`，搜尋目前裝置下文件的原生標題。確認時會捲動畫布並聚焦標題，取消時焦點回到 `trigger`。
+
+### 控制畫布寬度
+
+在預覽模式中，自組宿主可用 `openDeviceCompareDialog({ mount, engine, canvasFrame: canvas.iframe, i18n, trigger, onClose })` 開啟雙裝置比較。`mount`、`engine` 與 `canvasFrame` 為必要參數，畫布須已載入這個引擎的文件。視窗以開啟當下的內容比較兩個獨立視口。每欄依自己的寬度套用 `picture`、`srcset` 與 `sizes`，並沿用宿主螢幕的像素密度。用回傳的 `close()` 可在宿主卸載時清理視窗。
+
+每欄可帶入目前的畫布寬度。傳入 `onEditComponent(id, device, returnState)` 即可啟用「選取元件來編輯」。視窗會先關閉，再通知宿主。「檢查橫向溢出」的編輯入口另提供第 4 個參數 `styleProperty`，供宿主定位相關 CSS 欄位。搭配 `createCanvas()` 和 `createInspector()` 時，可把選取欄的寬度和目標欄位帶回樣式面板。
+
+```ts
+openDeviceCompareDialog({
+  mount,
+  engine,
+  canvasFrame: canvas.iframe,
+  onEditComponent(id, device, returnState, styleProperty) {
+    const width = returnState.panes[returnState.editedPane].viewportWidth
+    if (canvas.editComparedComponent(id, device, width))
+      inspector.openStyles?.(id, styleProperty ? { property: styleProperty } : undefined)
+  },
+})
+```
+
+`editComparedComponent` 會檢查目標是否仍可編輯，以及指定寬度是否落在該裝置的斷點範圍，再回報是否成功選取。省略寬度會使用該裝置的預設值。自訂富文字宿主可將 resolver 傳入對話框的 `richText` 選項，使挑選時的名稱與畫布一致。
+
+若要讓作者直接回看修改結果，可用 `createDeviceCompareControl({ mount, engine, canvas, onEdit, onError })`。將其 `returnButton` 放在編輯面板，透過 `setMode(mode)` 同步畫布模式，於預覽工具列呼叫 `open(trigger)`。控制項會在作者挑選元件後顯示返回按鈕，並以最新草稿重新開啟原先的雙欄比較。卸載時呼叫 `destroy()`。
+
+自組 SDK 設定面板時，可在 `onEdit(id, styleProperty)` 顯示設定面板。收到 `styleProperty` 時，再呼叫 `props.revealStyleField?.(styleProperty)` 定位目前裝置的欄位。
+
+自行管理按鈕時，可以保留 `onEditComponent(id, device, destination)` 的第三個參數，再透過 `returnState: destination` 開啟視窗。作者關閉回訪的比較視窗時，`onClose(destination)` 會提供最新位置。這個狀態僅供目前的編輯器實例使用。
+
+從溢出清單進入編輯時，`destination.overflowReview` 會記錄原欄寬度、元件名稱和編輯前的溢出量。完整傳回 `returnState` 時，比較視窗會重開溢出報告並用目前草稿重新量測。
+
+兩欄預設各自捲動。作者啟用「同步捲動」後，回傳的 `DeviceCompareReturnState.scrollLinked` 為 `true`。使用該狀態返回比較時，兩欄會以剛編輯的欄位為準重新對齊。
+
+自組工作區可呼叫 `canvas.setViewportWidth(600)`，以 600 個 CSS 像素編輯並預覽頁面。同一個 `canvas.getDevice()` 會回報 `'tablet'`，可用 `canvas.subscribeDevice(device => inspector.setDevice(device))` 同步樣式面板。
+
+`canvas.setViewportWidth(width)` 接受 1 至 7680 的整數，無效寬度會拋出 `RangeError`。`canvas.getViewportWidth()` 回傳目前指定的寬度，使用裝置預設時回傳 `null`。`canvas.subscribeViewportWidth(listener)` 會立即以目前值呼叫 `listener`，之後在寬度設定改變時再次通知，並提供取消訂閱函式。`canvas.setDevice(canvas.getDevice())` 恢復目前裝置的預設寬度。若設定 `chrome: false`，可用 `createViewportWidthControl()` 將相同的寬度按鈕放在宿主工具列。
+
+自組工具列也可傳入 `observeWidthOf: canvas.iframe`，讓按鈕在預設模式中透過 `getCurrentWidth()` 顯示實際寬度。當 iframe 尺寸改變時，按鈕會自動更新。
+
+自組畫布可用 `previewViewportResize` 控制預覽的寬度把手，預設跟隨 `chrome` 選項。拖曳或用方向鍵調整後，同一個 `subscribeViewportWidth()` 訂閱可取得新寬度。
+
+`createApp()`、`createEditor()` 和 `createCanvas()` 提供 `viewportWidthPinStorageKey` 來區隔常用畫布寬度。App 和 SDK 預設採用 `blockPinStorageKey` 提供的範圍，未設定時使用同源預設範圍。傳入 `false` 時只在目前編輯器保留。自組工具列可在 `createViewportWidthControl()` 的選項中傳入 `pinStorageKey: 'workspace-id'` 啟用相同功能。
+
+自組的比較視窗可將寬度控制項的 `getPinnedWidths` 傳給 `openDeviceCompareDialog()`，使兩欄可套用相同的常用寬度。
+
 ### 在自訂工作區顯示元件路徑
 
 從 `@cluion/sigil-ui` 匯入 `createSelectionPath`。傳入 engine、掛載元素與選項後，路徑會跟著目前選取及文件結構更新。宿主可在選取上層後將畫布捲到該元件，並在進入預覽時收起路徑。
@@ -117,6 +239,7 @@ Studio 與嵌入版都支援 `runCommand('find-replace')`。自組介面可使�
 const path = createSelectionPath(engine, footer, {
   i18n,
   onActivate: () => canvas.revealSelection?.(),
+  onNavigate: () => canvas.revealSelection?.(),
 })
 const canvas = createCanvas(engine, canvasHost, {
   i18n,
@@ -126,17 +249,103 @@ const canvas = createCanvas(engine, canvasHost, {
 
 嵌入區域變窄時可呼叫 `path.setCompact(true)`，讓使用者從按鈕開啟整條路徑。卸載時呼叫 `path.destroy()` 與 `canvas.destroy()`。
 
+Studio 與嵌入版可用 `runCommand('selection-back')` 和 `runCommand('selection-forward')` 切換最近選取過的元件。自訂宿主可用 `path.canNavigate(direction)` 查詢是否有目標，再用 `path.navigate(direction)` 導覽。方向參數可傳 `'back'` 或 `'forward'`。成功時會選取目標並回傳 `true`。若宿主必須先結束文字編輯，可在 `beforeNavigate` 回傳 `false` 以保留當下的選取與輸入。工作區最多保留最近 50 次選取。卸載後紀錄會清除，文件的復原、重做仍只記錄內容變更。
+
+Studio 與嵌入版可用 `runCommand('recent-selections')` 開啟最近選取清單。自訂宿主可用 `path.canOpenRecent()` 查詢是否有目的地，再呼叫 `path.openRecent(trigger)`。可選的 `trigger` 是關閉後要還原焦點的元素。清單最多列出 20 個其他元件，可依名稱、上層路徑或所屬章節標題搜尋。選取清單項目後，可用「上一個選取」回到跳轉前的位置。
+
 ### 在圖層搜尋與設定之間切換
 
 使用 `headingOutline: true` 可在圖層面板加入「標題大綱」。面板會依文件順序列出元件模型中的 H1–H6，選擇標題時選取該元件並觸發 `onActivate(id)`。`createApp()` 與 `createEditor()` 預設啟用此檢視。若自訂宿主有提供富文字編輯器，可將同一個 `richText` resolver 傳給圖層面板。大綱只列出可獨立定位的標題元件。
+
+Studio 與嵌入版可用 `runCommand('review-heading-levels')` 開啟標題層級檢查，預設檢查目前的畫布裝置。自組宿主為圖層面板提供 `onReviewHeadingLevels(trigger)` 時，大綱會顯示檢查按鈕。可從 `@cluion/sigil-ui` 匯入 `openHeadingLevelDialog({ mount, engine, device, i18n, richText, trigger, onClose })` 開啟視窗。只有 `mount` 與 `engine` 為必填。`device` 預設為 `'desktop'`，`trigger` 用於關閉後返回焦點。使用者關閉時 `onClose` 收到 `'done'`，宿主呼叫回傳物件的 `close()` 時收到 `'dismiss'`。
 
 自訂宿主可對 `createLayersPanel()` 傳入 `searchable: true` 與 `preserveSearchOnActivate: () => isCompact`。每次選取搜尋結果時，若回傳 `true`，圖層面板會保留搜尋詞及已載入的結果數；預設行為會清除查詢並回到圖層樹。宿主自行控制面板的顯示與鍵盤焦點。隱藏面板時呼叫 `layers.setSearchVisible(false)`，可將搜尋更新延到重新顯示時，再以 `layers.setSearchVisible(true)` 刷新結果。
 
 從元件設定返回面板後，呼叫 `layers.focus()` 可把鍵盤焦點移回目前檢視。若要讓使用者立即輸入新的搜尋詞，使用 `layers.focus('search')`。
 
+圖層多選時，「動作」集中提供移動、建立副本、組成容器、裝置顯示及刪除。
+
+要在同一工作區的不同頁面重用圖層，把同一個 `LayerClipboard` 傳給 `createApp()`、`createEditor()` 或 `createLayersPanel()` 的 `layerClipboard`。在 Studio 與 SDK 的元件操作或右鍵選單，可用「複製到暫存圖層」複製單一元件。從多選工具的「動作」也可以複製整批。切換至目的地頁面後，選取元件並使用「在此貼上圖層」，可先預覽放在所選元件後的位置。也可以從圖層面板的「貼上暫存圖層」搜尋目的地。兩個入口皆可調整容器和插入位置，確認前可查看相鄰元件的排列。貼上可一次復原，副本內的頁內連結會跟隨副本。宿主從儲存空間讀回暫存資料時，應先驗證 `LayerClipboardSnapshot` 中的元件樹。若另有文件格式或容量限制，可讓 `validatePaste(doc)` 拒絕不符合限制的候選文件。
+
+圖層多選模式支援「刪除所選」。鍵盤焦點在圖層列時，`Delete` 或 `Backspace` 也可開啟確認。確認前可檢查會失去原目標的頁內連結與 HTML ID 參照。所選圖層若包含鎖定子圖層，必須先解鎖。自組宿主可用 `listHtmlReferencesAffectedByRemoval(root, removedIds)` 檢查保留的參照，並呼叫 `engine.removeChildren(expectedRoot, parentId, ids)` 一次刪除並建立一筆歷史紀錄。若檢查後文件已改變，方法回傳 `false`。
+
+圖層多選的「裝置顯示」可在桌面、平板和手機分別選擇保留原設定、全部顯示或全部隱藏。確認視窗顯示預計變更的圖層數，並提醒上層或既有樣式中可辨識的隱藏設定。自組宿主可呼叫 `engine.updateDeviceVisibility?.(expectedRoot, parentId, ids, { mobile: false })` 統一在手機隱藏所選圖層。這個方法回傳更新的圖層數，並發出 `visibilityChanges` 事件，可將其中的 `patches` 交給仍顯示 `from` 文件的渲染器。將原本全域隱藏的圖層顯示在指定裝置時，引擎會以各裝置的隱藏設定保留其餘裝置原有的顯示結果。
+
+在多選的「批次命名」輸入前綴及起始編號，可依圖層順序預覽並套用連續名稱，一次復原整批名稱。宿主可用 `isValidComponentName(name)` 驗證自訂名稱，再呼叫 `engine.renameChildren?.(expectedRoot, parentId, names)` 套用直接子圖層的名稱。方法回傳實際更名的數量，並提供 `layerNameChanges` 事件中的 `patches` 供仍顯示 `from` 文件的渲染器使用。
+
+在圖層樹按住 Shift 點選，或按 `Shift+↑`／`Shift+↓`，可擴大或縮小同層選取。`Shift+Home`／`Shift+End` 會延伸到鎖定界線內的首末圖層。連選保留先前個別加入的圖層。觸控使用者可先多選一列，再按「選取同層」，一次選取與該列位於同一鎖定區間的圖層。
+
+Studio 與嵌入版可在畫布按住 Shift 點選同一容器內的元件。窄版也可按畫布下方的「多選」，逐一點選或取消選取同層元件，並用「取消多選」或 Esc 回到單選。畫布與圖層樹共用選取範圍。桌面可從任一已選元件拖曳整批，桌面與窄版都可透過「圖層動作」直接移動、建立副本、分組、調整裝置顯示或刪除。
+
+要從內層元件切換到整張卡片，可在畫布的「圖層動作」選「選取父層」。此後點同層卡片內的內容即可選取或取消選取整張卡片。選取範圍會停在鎖定圖層前。
+
+自組宿主可呼叫 `canvas.setLayerSelection(layers.canvasSelection)` 接上選取及動作，並在 `createCanvas()` 傳入 `layerSelectionToggleContainer` 放置畫布多選按鈕。傳入 `onOpenLayerActions` 可在選單中提供「在圖層面板查看」。
+
+Studio 與嵌入版的 `runCommand('reveal-layer')` 會開啟圖層面板、展開目前選取的祖先，並聚焦該元件的樹列。自訂宿主可先用 `layers.canRevealSelection()` 判斷指令是否可用，顯示面板後再呼叫 `layers.revealSelection()`。後者在定位成功時回傳 `true`。若正在重新命名，兩者都回傳 `false` 並保留草稿。從圖層搜尋或標題大綱切到樹中時，面板提供返回入口，作者可接著操作原先的結果。
+
+Studio 與嵌入版提供 `runCommand('search-within-container')`，可開啟圖層面板並搜尋所選容器內的元件。自訂宿主若啟用 `searchable: true`，可用 `layers.canSearchWithin(id)` 判斷是否有可用範圍，再顯示面板並呼叫 `layers.searchWithin(id)`。傳入葉節點會使用它的非根父容器。成功時會聚焦搜尋欄並回傳 `true`；選取結果後仍保留範圍。這項操作只影響該面板，文件與復原紀錄皆維持原狀。
+
+要讓結果取得鍵盤焦點時在畫布標出對應元件，將 `onPreviewLayer: canvas.previewLayer` 傳給 `createLayersPanel()`。自行提供回呼時，傳入的 `id` 代表暫時定位的元件，回傳 `false` 可提示使用者畫布目前無法顯示它。`id` 為 `null` 表示結束定位，確認選取時會另外傳入 `{ keepScroll: true }`，讓畫布留在確認位置。
+
+Studio 與嵌入版可用 `runCommand('rename-layer')` 開啟目前選取元件的改名欄位。自訂宿主應先顯示圖層面板，再呼叫 `layers.startRenaming(id)`。開啟成功時回傳 `true`，並展開該列的祖先及聚焦名稱欄位，畫布維持原選取。使用者選「套用並編輯下一個同層」後，畫布才會跟著選到下一個元件。名稱保存在元件的 `name` 欄位，下載的 HTML 沿用原本的內容與屬性。
+
+### 插入讀者目錄
+
+使用 `runCommand('insert-table-of-contents')` 可讓作者選擇標題並插入原生 `nav`。Studio 與嵌入版的 `validateTableOfContentsDocument(doc)` 可檢查包含目錄及新錨點的完整候選文件。回傳 `undefined` 表示接受，回傳的錯誤文字會顯示在編輯視窗中。
+
+自組宿主可在圖層面板提供 `onInsertTableOfContents(trigger)`，從 `@cluion/sigil-ui` 匯入 `openTableOfContentsDialog({ mount, engine, i18n, richText, registry, trigger, validateDocument, onClose, onInserted })`。只有 `mount` 與 `engine` 為必填。`trigger` 用於返回焦點，`validateDocument` 的簽名與上述驗證函式相同。使用者關閉視窗時，`onClose` 收到 `'done'`，成功插入後另呼叫 `onInserted(navId)`，宿主可據此選取並顯示新元件。宿主呼叫回傳物件的 `close()` 時，`onClose` 收到 `'dismiss'`。
+
+`createEngine()` 提供 `insertLinkedNavigation(expectedRoot, parentId, index, nav, anchors)`。它會將導覽元件與指定的 HTML ID 寫入同一步編輯歷程。呼叫端負責挑選目的地並產生唯一的錨點名稱。`anchors` 以元件 ID 為鍵，值為 `{ name, value }`，其中 `name` 是 HTML ID 屬性的原始拼法。送出後若文件已變更或無法執行，回傳 `false`。自訂 renderer 收到 `tree` 事件時可照完整樹更新，也可在目前掛載的樹與 `linkedNavigationChanges.from` 相同時，使用其中的 `structure` 與 `anchors` 增量更新。
+
+選取既有目錄或其中一個連結後，Studio 與 SDK 提供 `runCommand('update-table-of-contents')`。自訂宿主可先用 `findTableOfContentsForSelection(root, selectedId, { richText })` 判斷選取位置是否屬於可更新的目錄，再呼叫 `openTableOfContentsUpdateDialog({ mount, engine, nodeId, validateDocument, onUpdated })`。兩者皆自 `@cluion/sigil-ui` 匯入。`nodeId` 可指定目錄或其中一個元件，`validateDocument`、`trigger` 和 `onClose` 的用法與插入視窗相同。更新成功後會呼叫 `onUpdated(navId)`。預覽與套用之間若文件改變，作者須重新核對。
+
+Studio 與 SDK 的 `runCommand('review-page-contents')` 可檢查整頁目錄，作者可以從清單開啟個別目錄的更新預覽。自訂匯出流程可從 `@cluion/sigil-ui` 匯入 `scanTableOfContents(root, { richText, registry })`，取得 `menus`。每份目錄包含 `navId`、`title`、所在的 `section`、`status`、受影響的列數 `affectedRows` 和逐列的 `issues`。狀態分為 `current`（已同步）、`changed`（有可更新項目）、`unmatched`（只有未配對項目）及 `cannotReview`（結構受保護或無法安全更新）。掃描只讀取頁面，直接呼叫 `toHTML()` 仍會輸出目前文件。
+
+若要沿用內建介面，可呼叫 `openContentsHealthDialog({ mount, engine, validateDocument })`，或在既有頁面內使用 `createContentsHealthPanel(mount, { root, onReview(navId, trigger) { … } })`。面板的 `refresh(root)` 可更新清單，`focusMenu(navId)` 將焦點送回該列，`destroy()` 會釋放面板。
+
+新目錄的原生連結會在 `ComponentNode.contentsSource` 保存目標元件 ID、各裝置上次核對的文字，以及自訂命名、頁內連結和縮排等編輯資訊。匯出的 HTML 只包含讀者所需的導覽。自訂 JSON 儲存層若使用欄位白名單，請同步支援這個選填欄位。Laravel 範例提供用戶端與伺服器端驗證。
+
+直接使用引擎時，`updateLinkedNavigation(expectedRoot, nav, anchors)` 可以同一步編輯歷程替換指定 ID 的目錄並更新錨點。`tree` 事件可攜帶 `linkedNavigationUpdate`，提供來源樹、目錄的 `replace` 與各錨點的屬性變更。自訂 renderer 可沿用完整樹更新。
+
 ### 區塊庫的釘選偏好
 
 `createApp()`、`createEditor()` 與 `createBlocksPanel()` 都接受選項 `blockPinStorageKey`。預設使用同源瀏覽器儲存中的 `sigil-block-pins` 命名空間。宿主可依帳號或工作區指定自己的字串，或傳入 `false` 讓偏好只保留至面板卸載。釘選以區塊定義的 `id` 辨識，自訂範本重新命名時會保留偏好。文件存檔、復原與匯出只處理頁面內容。
+
+「最近插入」以區塊定義的 `id` 記住最後插入的 8 種區塊。三個入口均可透過 `blockRecentStorageKey` 指定命名空間，也可以傳入 `false` 只保留至該面板卸載。省略此選項會沿用宿主的 `blockPinStorageKey` 設定。兩個選項都省略時，最近紀錄使用 `sigil-block-recents` 命名空間。後續插入會使用目前區塊庫提供的工廠。
+
+### 指定區塊插入位置
+
+自訂畫布可在 `CanvasOptions.onInsertBlock(id, trigger)` 顯示區塊面板，再呼叫 `panel.beginInsertAt?.(id, onFinish)`。面板會依元件種類提供同層之前與之後、容器內開頭或結尾，並將焦點移至位置選單。`onFinish(inserted)` 回報是否已插入。將 `() => panel.cancelInsertion?.()` 回傳給畫布，即可在離開編輯模式時收起選擇器。若使用自訂元件型別或富文字，請將畫布使用的 `registry` 與富文字 resolver 傳給面板的 `registry`、`richText` 選項。
+
+使用 `onInsertAfter` 和 `beginInsertAfter` 的既有宿主仍會開啟固定同層下方的流程。當畫布同時提供兩個回呼時，「在此新增區塊」使用 `onInsertBlock`。
+
+若要啟用畫布插入線上的「＋」，請提供 `CanvasOptions.onInsertAt(id, trigger, position)`。畫布會先選取目標元件，傳入同層的 `before` 或 `after`，或傳入 `last` 以加入空容器。顯示區塊庫後呼叫 `panel.beginInsertAt?.(id, onFinish, position)` 會預選該位置並聚焦搜尋。宿主可回傳關閉選擇器的函式，供畫布在預覽或卸載時呼叫。
+
+從區塊庫直接拖到畫布時，以實際放開的位置插入。自組拖放可向 `startInsertDrag()` 傳入 `canInsert(target)`，依目前狀態回傳該落點是否可用。拖經元件與放開滑鼠時都會檢查這個條件。若區塊工廠在建立期間發現來源失效，可以回傳 `null` 取消此次拖放。
+
+### 區塊版面預覽
+
+區塊定義可提供 `preview?: () => ComponentNode`。區塊庫只在使用者開啟預覽時呼叫這個函式，切換桌面與手機會沿用同一份內容。按「插入區塊」才會呼叫 `create()`。宿主可回傳一份能代表動態元件的靜態範例。覆寫既有區塊的 `create` 時，若輸出也改變，請一併更新它的 `preview`。
+
+`templateToBlockDef()` 會將儲存的元件提供給範本圖庫。自組 `BlockDef` 或 `BlockDefinition` 可提供 `templateSource?: ComponentNode`，用靜態元件顯示圖卡。搜尋可比對圖卡所擷取的標題、內文、替代文字及圖片檔名。圖庫可顯示內嵌點陣圖，以及編輯畫布已載入且可讀取的同源圖片。來源尚未載入時會顯示檔名或「無縮圖」。瀏覽與搜尋都不會呼叫 `preview()` 或 `create()`。
+
+預覽以原生元件與文件中的裝置樣式呈現版面。可顯示內嵌點陣圖，另可顯示編輯畫布已載入且可讀取的同源圖片，每次預覽最多 12 種。同源圖片沿用瀏覽器快取規則，需要時會向原站重新取得。其他圖片以替代文字表示，動態元件以名稱表示。宿主樣式表與 shortcode 的最終外觀可在頁面預覽中確認。
+
+單一預覽最多顯示 200 個元件，超過時會在畫面說明，插入時仍使用完整內容。自組 `createBlocksPanel()` 可傳入 `previewMount` 指定預覽視窗的編輯器範圍，並在切離編輯模式時呼叫 `panel.closePreview?.()`。
+
+### 儲存與定位元件範本
+
+`createApp()` 與 `createEditor()` 在提供 `templates: TemplateStore` 時會註冊 `save-as-template`。選取元件後可用 `runCommand('save-as-template')` 開啟表單。等候這個命令可等到成功寫入並完成首次清單查詢，或等到使用者關閉視窗。
+
+自組介面可用 `openSaveTemplateDialog({ mount, engine, library, i18n, trigger, onReveal })`，將 `createTemplateLibraryController()` 回傳的物件傳給 `library`。使用者選「在區塊庫查看」時，`onReveal(templateId)` 會收到範本 ID。先顯示區塊面板，再呼叫 `panel.revealBlock?.('template:' + templateId)` 即可聚焦該項目。面板會保留仍符合的篩選條件，找不到項目或面板隱藏時回傳 `false`。宿主卸載時呼叫視窗 handle 的 `close()`。
+
+自訂儲存命令可用 `getTemplateSource(root, selectionId, richText?)` 取得可存為範本的元件。選取 Sigil 手機圖片的 `img` 時，會取得完整 `picture` 與包住它的專用連結。無可用來源時回傳 `null`。若宿主有自訂富文字元件，可將同一份 `richText` 傳給此函式與 `openSaveTemplateDialog()`。從區塊庫插入這類封面會選取副本中的照片，方便接著編輯。
+
+若宿主自行製作表單，可用 `library.saveWithResult(template)` 區分三種結果。`saved` 代表已寫入且可在清單中找到，`failed` 可在修正後重新儲存，`saved-needs-reload` 則可呼叫 `library.reloadSaved(template.id)` 重新查詢已寫入的資料。
+
+更新既有範本時，用 `library.listForUpdate()` 取得可選範本，將選定的原始快照與新版元件傳給 `library.updateWithResult(expected, node)`。回傳 `stale` 表示需要重新載入並選取版本。更新成功保留同一個範本 ID。共用表單可接受 `device` 和 `canvasFrame`，使用者能在預覽內切換裝置。新舊版本只差手機圖時會先顯示手機版。比較時可重用該畫布最近看過的同源響應式照片；尚未載入的網址會顯示替代資訊。
+
+只提供 `list` 與 `save` 的儲存介面會在寫入前再比對快照。若宿主允許多人同時更新，請實作 `TemplateStore.updateIfCurrent(expected, next, canWrite?)`，在儲存端把版本比對和寫入放進同一筆交易。可用 `sameTemplateSnapshot(a, b)` 比較範本內容。接受更新後回傳 `true`，目標已變更或移除時回傳 `false`。若提供了 `canWrite`，應在提交前確認來源仍然有效。
 
 ### 自訂格線欄寬的宿主限制
 
@@ -206,11 +415,55 @@ App／Editor 沒有 `load()` API，也不會自動呼叫 `ProjectStore.load()`�
 
 `AppOptions` 與 `EditorOptions` 均接受 `assets?: AssetStore`，可搭配文件 store、templates、blocks、shortcodes、rich text、hooks 與自訂 commands。既有 `basicBlocks` 的 record 形式與 `BlockDefinition[]` 都是受支援輸入。
 
-`createApp` 的頁尾插圖入口接受圖片網址。`AppOptions.acceptsImageAttribute(name, value)` 可依宿主的保存規則檢查 `'src'` 或 `'alt'`，回傳 `false` 會在對應欄位提示作者修改。自組選圖器可在 `openMediaPicker` 提供同一個檢查函式及 `onInsertUrl(url, alt)` 啟用此分頁。選用既有圖片時仍會呼叫 `onPick(item)`。
+`BlockDefinition.rootTag` 可提供區塊預期的 HTML 標籤。區塊庫據此在拖曳期間判斷清單能否接收它，放下時還會檢查工廠實際產生的元件。`@cluion/sigil-core` 的 `nativeListTag(node)` 可辨識直接子元件皆為 `li` 的原生清單（含空清單），回傳 `'ul'`、`'ol'` 或 `undefined`。`canPlaceListChild(parent, child)` 可檢查新增、移動或貼上時的清單父子關係。
 
-`@cluion/sigil-ui` 提供 `collectPageImages(root, richText?)`。它依文件順序整理原生 `<img src>`，相同 `src` 共用一筆結果，`id` 是第一次使用該來源的元件 ID。`uses` 記錄使用次數，`searchTerms` 包含各處的圖層名稱、替代文字及檔名。自訂選圖介面可把這個函式接到 `openMediaPicker` 的選用回呼 `pageImages`，首次瀏覽本頁圖片時才讀取文件。
+自行組裝 `createPropsPanel` 或 `createInspector` 時，可將 `mayReloadListFrames(id)` 接到 `canvas.mayReloadListFrames?.(id) ?? false`。若切換清單標籤會使內嵌頁面重載，編輯者會先看到確認提示。`revealListSelection` 可接到 `() => canvas.revealSelection?.()`，讓作者從面板點選項目時能在畫布看見它。`createApp` 與 `createEditor` 會自動接上這兩個回呼。
+
+將同一引擎的 `canvas.iframe` 傳入面板的 `canvasFrame`，圖片構圖就能根據畫布實際載入的照片與框尺寸顯示裁切結果。「原圖」仍可單獨使用。[圖片構圖操作](./responsive-styles.md#調整活動主圖的構圖)
+
+樣式筆也使用 `canvasFrame` 讓作者在畫布挑選套用樣式的元件。若設定面板會遮住畫布，可用 `prepareStyleBrush` 暫時收起面板，並回傳接收 `returnToPanel: boolean` 的函式。作者確認或取消且仍在原元件與裝置時，面板以 `true` 通知宿主還原。改選元件、切換裝置或卸載時傳入 `false`。
+
+`createApp` 的頁尾插圖入口接受圖片網址。`AppOptions.acceptsImageAttribute(name, value)` 可依宿主的保存規則檢查 `'src'` 或 `'alt'`，回傳 `false` 會在對應欄位提示作者修改。自組選圖器可在 `openMediaPicker` 提供同一個檢查函式及 `onInsertUrl(url, alt)` 啟用此分頁。選用既有圖片時仍會呼叫 `onPick(item)`。若是替現有元件選擇圖源，可改用 `onSelectUrl(url)`，網址表單會沿用該元件的替代文字。在此模式下，素材庫與本頁圖片的選擇也會經過 `acceptsImageAttribute('src', url)`。
+
+`@cluion/sigil-ui` 提供 `collectPageImages(root, richText?)`。它依文件順序整理原生 `<img src>` 及在「手機版圖片」指定的來源。同一圖片元件的桌面與手機網址相同時只計一次。相同網址共用一筆結果，`id` 是第一次使用該來源的元件 ID。`uses` 記錄使用次數，`searchTerms` 包含各處的區段、圖層名稱、替代文字及檔名。回傳的 `locations` 保存各處的名稱、區段路徑、替代文字和來源類型。自訂選圖介面可把這個函式接到 `openMediaPicker` 的選用回呼 `pageImages`，首次瀏覽本頁圖片時才讀取文件。宿主自行提供 `PageImage` 時可省略 `locations`。
+
+若要讓選圖器定位到實際使用處，可將 `canvas.preparePageImageLocation` 傳給 `openMediaPicker`。定位使用位置的 `componentId`，連同當前圖源和可顯示的裝置一起檢查。選圖器會先關閉，再執行定位。覆蓋畫布的面板可由 `CanvasOptions.beforeRevealPageImage` 收起。
+
+Studio 與嵌入版的圖片設定可批次替換同一個網址。`engine.replaceImageSources(expectedRoot, source, replacement, targets)` 接受已核對的元件 ID 與 `src`／`srcset` 屬性名稱。引擎會驗證目前的版本、原網址與鎖定邊界，才一起套用到原生圖片和可編輯的手機圖源。每批替換只產生一步復原。
+
+素材卡可用 `AssetItem.thumbUrl` 顯示縮圖，「查看大圖」會讀取 `AssetItem.url`。若 `openMediaPicker` 提供 `currentUrl`，作者可將其他候選圖與目前圖源並列比較。
+
+批次匯入會依序呼叫同一個 `AssetStore.upload(file)`，每次只有一個上傳請求。宿主可用 `describeUploadError(error)` 控制該檔的提示及重試。已上傳的項目可在素材庫中預覽，`onPick` 會在作者選用圖片時觸發。關閉視窗時，選圖器會放棄未送出的檔案，忽略已送出請求的延遲回應。
+
+自組選圖器可在 `openMediaPicker` 提供 `onInsertGallery(photos)` 啟用相簿。作者確認後，回呼會依編排順序收到 `readonly MediaAlbumPhoto[]`，每項包含 `item: AssetItem`、`alt: string` 與 `caption: string`。回傳 `true` 或 `void` 表示成功；回傳 `false` 或給作者的錯誤訊息會保留草稿。單張選用仍走原本的回呼。
+
+Studio 預設將相簿插入頁尾。`AppOptions.acceptsGalleryCaption(text)` 可檢查個別圖說。`validateGalleryDocument(doc, operation)` 收到變更後的完整文件副本，宿主可檢查節點數與儲存容量。新增整個相簿或在既有相簿補入照片時，`operation` 為 `'insert-album'`，從圖片設定編輯既有頁面的圖說時為 `'edit-caption'`。回傳 `undefined` 接受變更，或回傳字串在原表單提示作者修正。
+
+Studio 與嵌入式編輯器提供 `runCommand('add-album-photos')`。選取相簿內的原生圖片後，從指定照片的後方加入一批照片。自組面板可使用 `inspector.canAddAlbumPhotos?.()` 和 `inspector.addAlbumPhotos?.(trigger)`，或在 `createPropsPanel` 回傳的 handle 上呼叫同名方法。兩個面板的 `onAlbumPhotosAdded(count)` 可在成功後顯示新增數量。
+
+自組選圖器可傳 `galleryDestination: { albumName, photoLabel }` 和 `onInsertGallery(photos)`，直接進入新照片的多選流程。確認前可再次排列與編輯，提交回傳錯誤時保留草稿。若宿主允許編輯期間換圖，可在目的地提供 `hasChanged()` 和 `confirmChange()`。前者判斷原照片是否已更新，後者在作者核對時回傳新的 `{ albumName, photoLabel }`。作者仍需再次確認加入。若要在頁尾建立新相簿，可從 `@cluion/sigil-ui` 呼叫 `insertPhotoAlbum(engine, photos, { name, canInsert, validateGalleryDocument })`。
+
+`createEditor`、`createInspector` 與 `createPropsPanel` 也可傳入這兩個檢查函式。選取原生 `figure` 中的單張圖片即可新增、修改或移除純文字 `figcaption`，專用圖片連結或響應式 `picture` 包住的圖片也適用。具有格式化子內容的圖說會保留原有的編輯方式。
+
+Studio 和嵌入式編輯器均支援 `runCommand('page-color-replace')`。自組介面可從 `@cluion/sigil-ui` 匯入 `openPageColorDialog({ mount, engine, device, canvasFrame, initialColor, acceptsColorValue, acceptsStyleDeclaration, onClose })`。選填的 `canvasFrame` 指向已掛載的編輯畫布，提供後即可在換色對話框內預覽整頁，以及檢查受影響文字換色前後的對比。
+
+`initialColor` 可預選來源色，`acceptsColorValue` 檢查新色值，`acceptsStyleDeclaration(property, value)` 檢查換色後整條 CSS 宣告的值。任一勾選的宣告不符合宿主限制，整次套用就會暫停。`onClose(changed)` 回傳實際改動的元件數，取消時為零。回傳的 `close()` 可在切換裝置或卸載時關閉視窗。
+
+透過 `app.runCommand('page-image-alt')`、`editor.runCommand('page-image-alt')` 或 `openPageImageAltDialog({ mount, engine, i18n, richText, acceptsImageAttribute, onReveal, onClose })` 可以開啟逐張圖片的替代文字檢查。自組宿主可用 `onReveal(id)` 將選取移到畫布，並用回傳 handle 的 `close()` 在退出編輯時關閉視窗。`onClose(reason)` 的值為 `done`、`reveal` 或 `dismiss`。檢查器遵循元件與祖先的鎖定狀態，套用前會再次核對圖片來源和原有描述。
+
+`app.runCommand('repair-page-links')` 與 `editor.runCommand('repair-page-links')` 開啟頁內連結修復。自組介面可從 `@cluion/sigil-ui` 匯入 `openLinkRepairDialog({ mount, engine, i18n, richText, trigger, onClose })`。提供畫布的富文字 resolver，讓修復視窗辨識由宿主管理的內容。使用者關閉時，`onClose` 收到 `'done'`。宿主呼叫回傳物件的 `close()` 時，則收到 `'dismiss'`。內建引擎會把整組修復存成一筆歷史紀錄。自訂引擎需實作 `Engine.updateLinkAttributes` 才能套用。
+
+Studio 與嵌入式編輯器可從多選圖層的動作選單批次修改原生連結的目的地。`engine.updateLinkDestinations(expectedRoot, updates)` 接收元件 ID 對應的 `{ name, value }`。傳入現有的 `href` 屬性名稱與新目的地，保留原本的大小寫。引擎會核對文件快照、鎖定狀態和目的地格式，並以一步復原套用整批變更。`isLinkDestination(value)` 可用於驗證目的地格式。
 
 `AppOptions.prepareDownload(doc, signal)` 可選填，接收開啟匯出視窗時的文件副本，回傳準備好的 `SigilDoc` 或 `Promise<SigilDoc>`。例如 Laravel 會把本站照片內嵌到下載的 HTML。關閉對話框或銷毀 App 會觸發 `AbortSignal`。處理失敗時，使用者可重試或依原網址下載。HTML 片段、複製及 `toHTML()` 都以原文件輸出。
+
+Studio 和嵌入式編輯器可執行 `runCommand('page-metadata')`，修改讀者的分頁標題與頁面摘要。Studio 在匯出視窗也提供入口。結果保存於 `meta.seoTitle` 與 `meta.description`，可分別填 120 與 320 個 Unicode 字元。Studio 下載完整 HTML 時，會將兩者寫入頁首。分頁標題留空時，依序使用宿主的 `getExportTitle`、文件名稱、根元件名稱與預設標題。
+
+在同一個視窗選擇 PNG 可預覽分頁圖示。套用後，正規化的 32 × 32 PNG 會儲存在 `meta.icon`，並內嵌到 Studio 下載的完整 HTML，離線開啟時仍可讀取。原圖可為 1 MB 以內、最長邊 1024 px 的 PNG。
+
+嵌入式宿主可從 `toJSON().meta` 取得這些欄位。自訂介面可從 `@cluion/sigil-ui` 呼叫 `openPageMetadataDialog({ mount, engine, i18n, trigger, onClose })`，也可先讀取 `engine.toJSON().meta` 並作為 `engine.updatePageMetadata(expected, patch)` 的基準。更新物件可只包含有變更的欄位，文字欄位可用空字串清除，圖示可傳 `{ icon: undefined }` 清除。成功更新以一步復原記錄，並透過 `metadata` 事件通知訂閱者。`isPageMetadataText`、`PAGE_METADATA_LIMITS` 和 `readPageIcon` 可用於宿主輸入驗證。
+
+Studio 與 SDK 可執行 `runCommand('page-reading-settings')`，搭配預覽設定頁面內容語言與閱讀方向。自訂介面可將 `section: 'reading'` 傳給 `openPageMetadataDialog`。`meta.language` 接受最多 255 個字元的 BCP 47 語言標籤，`meta.direction` 接受 `'ltr'` 或 `'rtl'`。畫布、裝置比較與 Studio 下載的完整 HTML 會採用這些資料。留空語言或選取預設方向會移除對應設定。宿主可用 `isPageLanguageTag` 與 `isPageDirection` 驗證輸入。
 
 `RichTextAdapter` 透過同步的 resolver 讀取內容，`start(context)` 回傳含 `focus()`、`getValue()`、`destroy()` 的 session；session 應能安全重複清理。啟用 rich text 時必須提供同步 `sanitize`，目前這個配對要求會在執行期檢查，並未由 options 型別完全表達。見[Rich text adapter](/guide/rich-text)。
 

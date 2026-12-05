@@ -1,6 +1,7 @@
 import { createI18n, type ComponentNode } from '@cluion/sigil-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPageLinksPanel } from '../src/page-links.js'
+import { pageTargets } from '../src/link-destination.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -39,14 +40,69 @@ function mount(doc: ComponentNode, options?: Parameters<typeof createPageLinksPa
     )
   const filter = panel.el.querySelector<HTMLButtonElement>('.sigil-page-links-filter')!
   const more = panel.el.querySelector<HTMLButtonElement>('.sigil-page-links-more')!
+  const search = panel.el.querySelector<HTMLInputElement>('input[type="search"]')!
+  function query(value: string) {
+    search.value = value
+    search.dispatchEvent(new Event('input'))
+  }
   function open(value = true) {
     panel.el.open = value
     panel.el.dispatchEvent(new Event('toggle'))
   }
-  return { panel, rows, statuses, filter, more, open }
+  return { panel, rows, statuses, filter, more, open, search, query }
 }
 
 describe('匯出快照的頁面連結', () => {
+  it('只略過在所有裝置都看不到的來源和目的地，包括父子隱藏設定的組合', () => {
+    const doc = root([
+      link('public', '#never'),
+      link('another', '#small'),
+      { ...link('desktop-only', '#small'), hiddenOn: ['tablet', 'mobile'] },
+      {
+        id: 'branch',
+        type: 'section',
+        hiddenOn: ['desktop', 'tablet'],
+        children: [
+          { ...target('never', 'never'), hiddenOn: ['mobile'] },
+          target('small', 'small'),
+          { ...link('invisible', '#small'), hiddenOn: ['mobile'] },
+          link('readable', '#small'),
+        ],
+      },
+    ])
+    const { open, statuses, panel, rows, filter } = mount(doc)
+    open()
+    expect(statuses()).toEqual({
+      public: '頁內目標已隱藏',
+      another: '頁內目標在部分裝置隱藏',
+      'desktop-only': '頁內目標已隱藏',
+      readable: '頁內連結',
+    })
+    expect(panel.hasSource(doc, 'invisible')).toBe(false)
+    expect(panel.hasSource(doc, 'readable')).toBe(true)
+    expect(panel.editDevice(doc, 'another', 'mobile')).toBe('desktop')
+    expect(panel.editDevice(doc, 'another', 'tablet')).toBe('tablet')
+    expect(panel.editDevice(doc, 'readable', 'tablet')).toBe('mobile')
+    expect(panel.editDevice(doc, 'invisible', 'mobile')).toBeUndefined()
+    const updated = root([link('another', '#small'), target('small', 'small')])
+    expect(panel.editDevice(updated, 'another', 'mobile')).toBe('mobile')
+    filter.click()
+    expect(rows().map((row) => row.dataset.pageLinkId)).toEqual([
+      'public',
+      'another',
+      'desktop-only',
+    ])
+    expect(rows()[1]?.querySelector('.sigil-page-link-devices')?.textContent).toBe(
+      '受影響裝置 · 桌面、平板',
+    )
+    expect(rows()[2]?.querySelector('.sigil-page-link-devices')?.textContent).toBe(
+      '受影響裝置 · 桌面',
+    )
+    const options = pageTargets(doc, 'public')
+    expect(pageTargets(doc, 'desktop-only').targets).toEqual([])
+    expect(options.targets.map((node) => node.id)).toEqual(['small'])
+    expect(options.hasTarget('never')).toBe(true)
+  })
   it('依照 HTML fragment 的 literal/decoded 及 ID/name 順序處理隱藏目標、重複、頁首和文字片段', () => {
     const { open, statuses, filter } = mount(
       root([
@@ -265,5 +321,134 @@ describe('匯出快照的頁面連結', () => {
     filter.click()
     expect(rows()).toHaveLength(0)
     expect(panel.el.querySelector('.sigil-page-links-empty')?.textContent).toBe('沒有待處理的連結')
+  })
+
+  it('下載全部符合搜尋和待處理篩選的連結，包含尚未顯示的列', async () => {
+    const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:sigil-links')
+    const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    cleanups.push(() => {
+      createUrl.mockRestore()
+      revokeUrl.mockRestore()
+      click.mockRestore()
+    })
+    const { panel, open, filter, rows, query } = mount(
+      root([
+        {
+          id: 'studio',
+          type: 'section',
+          name: '手作區',
+          children: [
+            ...Array.from({ length: 41 }, (_, i) =>
+              link(i === 40 ? '=2+2' : `項目 ${i + 1}`, `#缺少-${i + 1}`),
+            ),
+            link('返回頁首', '#top'),
+          ],
+        },
+        link('其他區域', '#missing'),
+      ]),
+    )
+    open()
+    filter.click()
+    query('手作區')
+    expect(rows()).toHaveLength(40)
+    const download = panel.el.querySelector<HTMLButtonElement>('.sigil-page-links-download')!
+    const notice = panel.el.querySelector('.sigil-page-links-notice')!
+    expect(download.textContent).toBe('下載 TSV（41 筆）')
+    download.click()
+    expect(click).toHaveBeenCalledOnce()
+    expect(click.mock.instances[0]).toHaveProperty('download', 'sigil-page-links.tsv')
+    expect(revokeUrl).toHaveBeenCalledWith('blob:sigil-links')
+    const payload = createUrl.mock.calls[0]![0] as Blob
+    const lines = (await payload.text()).replace(/^\uFEFF/u, '').split('\r\n')
+    expect(lines).toHaveLength(42)
+    expect(lines[0]).toBe('連結文字\t所在容器\t目的地\t狀態\t連結顯示裝置\t受影響裝置')
+    expect(lines[1]).toBe('項目 1\t手作區\t#缺少-1\t找不到頁內目標\t桌面、平板、手機\t""')
+    expect(lines.at(-1)).toBe('\'=2+2\t手作區\t#缺少-41\t找不到頁內目標\t桌面、平板、手機\t""')
+    expect(notice.textContent).toBe('已開始下載連結清單。')
+
+    createUrl.mockImplementationOnce(() => {
+      throw new Error('Download unavailable')
+    })
+    download.click()
+    expect(notice.textContent).toBe('無法下載連結清單，請再試一次。')
+    query('沒有結果')
+    expect(download.disabled).toBe(true)
+    expect(notice.textContent).toBe('')
+    download.click()
+    expect(createUrl).toHaveBeenCalledTimes(2)
+  })
+
+  it('以同名連結的容器、原文錨點與狀態搜尋，返回時接續原查詢', () => {
+    const href = '#' + encodeURIComponent('報名方式')
+    const branch = (name: string, id: string) => ({
+      id: name,
+      type: 'section',
+      name,
+      children: [{ ...link(id, href), content: '立即報名' }],
+    })
+    const morning = branch('上午場', 'morning')
+    const evening = branch('晚場', 'evening')
+    const doc = root([morning, evening])
+    const original = mount(doc, { onEdit: vi.fn() })
+    original.open()
+    original.filter.click()
+    original.query('晚場 ＃報名方式 找不到')
+    expect(original.rows().map((row) => row.dataset.pageLinkId)).toEqual(['evening'])
+    expect(original.rows()[0]?.querySelector('.sigil-page-link-context mark')?.textContent).toBe(
+      '晚場',
+    )
+    const view = original.panel.view()
+    original.panel.destroy()
+    const restored = mount(doc, { view, onEdit: vi.fn() })
+    restored.panel.focusSource('evening')
+    expect(document.activeElement).toBe(restored.rows()[0])
+    expect(restored.search.value).toBe('晚場 ＃報名方式 找不到')
+    restored.panel.refresh(root([morning, evening, target('tickets', '報名方式')]))
+    expect(restored.rows()).toHaveLength(0)
+    expect(document.activeElement).toBe(restored.search)
+    restored.filter.click()
+    expect(restored.rows()).toHaveLength(0)
+    restored.query('晚場 ＃報名方式')
+    expect(restored.rows().map((row) => row.dataset.pageLinkId)).toEqual(['evening'])
+  })
+
+  it('返回連結清單會保留已展開的頁數，篩掉原連結時把焦點交還篩選', () => {
+    const doc = root(Array.from({ length: 62 }, (_, i) => link('link-' + i, '#missing')))
+    const original = mount(doc, { onEdit: vi.fn() })
+    original.open()
+    original.filter.click()
+    original.more.click()
+    const view = original.panel.view()
+    original.panel.destroy()
+    const restored = mount(doc, { view, onEdit: vi.fn() })
+    expect(restored.rows()).toHaveLength(62)
+    expect(restored.filter.getAttribute('aria-pressed')).toBe('true')
+    restored.panel.focusSource('link-61')
+    expect(document.activeElement).toBe(restored.rows().at(-1))
+    restored.panel.refresh(root(doc.children!.slice(0, 61)))
+    restored.panel.focusSource('link-61')
+    expect(document.activeElement).toBe(restored.filter)
+  })
+
+  it('計入祖先的裝置樣式，並且只列出來源在該裝置出現的問題', () => {
+    const doc = root([
+      { ...link('everyone', '#details'), hiddenOn: ['tablet'] },
+      { ...link('desktop', '#details'), hiddenOn: ['tablet', 'mobile'] },
+      { ...link('source-hidden', '#details'), style: { display: 'none' } },
+      {
+        id: 'wrapper',
+        type: 'section',
+        responsiveStyles: { mobile: { display: 'none' } },
+        children: [target('details', 'details')],
+      },
+    ])
+    const { open, rows, statuses, panel } = mount(doc)
+    open()
+    expect(statuses()).toEqual({ everyone: '頁內目標在部分裝置隱藏', desktop: '頁內連結' })
+    expect(rows()[0]?.querySelector('.sigil-page-link-devices')?.textContent).toBe(
+      '受影響裝置 · 手機',
+    )
+    expect(panel.hasSource(doc, 'source-hidden')).toBe(false)
   })
 })

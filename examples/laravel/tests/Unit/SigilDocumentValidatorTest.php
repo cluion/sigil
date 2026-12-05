@@ -38,7 +38,7 @@ final class SigilDocumentValidatorTest extends TestCase
 
     public static function validFixtureNames(): iterable
     {
-        foreach (['activity.json', 'basic.json', 'official-marketing.json', 'edited-metadata.json'] as $name) {
+        foreach (['activity.json', 'basic.json', 'official-marketing.json', 'edited-metadata.json', 'contents-link.json'] as $name) {
             yield $name => [$name];
         }
     }
@@ -75,11 +75,26 @@ final class SigilDocumentValidatorTest extends TestCase
         yield 'duplicate ID' => [['root', 'children'], [(object) ['id' => 'root', 'type' => 'text']]];
         yield 'children map' => [['root', 'children'], new stdClass];
         yield 'child primitive' => [['root', 'children'], ['text']];
+        yield 'scope outside a table header' => [['root', 'attributes'], (object) ['scope' => 'col']];
+        yield 'unknown table header scope' => [['root', 'children'], [(object) [
+            'id' => 'time', 'type' => 'text', 'tagName' => 'th', 'attributes' => (object) ['scope' => 'grid'],
+        ]]];
+        yield 'positive focus order on a table' => [['root', 'children'], [(object) [
+            'id' => 'scroll', 'type' => 'section', 'tagName' => 'div', 'attributes' => (object) ['data-table-block' => 'v1', 'tabindex' => '2'],
+        ]]];
         yield 'attributes list' => [['root', 'attributes'], []];
         yield 'style list' => [['root', 'style'], []];
         yield 'responsive list' => [['root', 'responsiveStyles'], []];
         yield 'responsive nested list' => [['root', 'responsiveStyles'], (object) ['mobile' => []]];
         yield 'unknown breakpoint' => [['root', 'responsiveStyles'], (object) ['desktop' => new stdClass]];
+        yield 'malformed contents labels' => [['root', 'children'], [(object) [
+            'id' => 'jump', 'type' => 'text', 'tagName' => 'a',
+            'contentsSource' => (object) ['headingId' => 'chapter', 'labels' => (object) ['watch' => 'Title']],
+        ]]];
+        yield 'non-fragment contents source' => [['root', 'children'], [(object) [
+            'id' => 'jump', 'type' => 'text', 'tagName' => 'a',
+            'contentsSource' => (object) ['headingId' => 'chapter', 'labels' => (object) ['desktop' => 'Title'], 'fragment' => '/elsewhere'],
+        ]]];
         yield 'unknown node field' => [['root', 'danger'], 'ignored?'];
         yield 'shortcode field' => [['root', 'shortcode'], (object) ['name' => 'untrusted', 'props' => new stdClass]];
         yield 'shortcode type' => [['root', 'type'], 'shortcode'];
@@ -89,6 +104,10 @@ final class SigilDocumentValidatorTest extends TestCase
             yield 'tag '.$tag => [['root', 'tagName'], $tag];
         }
         yield 'boolean string' => [['root', 'hidden'], 'false'];
+        yield 'hidden devices object' => [['root', 'hiddenOn'], (object) ['mobile' => true]];
+        yield 'hidden device repeated' => [['root', 'hiddenOn'], ['tablet', 'tablet']];
+        yield 'unknown hidden device' => [['root', 'hiddenOn'], ['watch']];
+        yield 'non-string hidden device' => [['root', 'hiddenOn'], [[]]];
         yield 'numeric boolean' => [['root', 'locked'], 0];
         yield 'null name' => [['root', 'name'], null];
         yield 'content object' => [['root', 'content'], new stdClass];
@@ -106,13 +125,17 @@ final class SigilDocumentValidatorTest extends TestCase
         foreach (['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:image/png;base64,AA', 'blob:https://example.com/id', '//evil.test/image', '/\\evil.test/image', "https://example.com/\nimage", 'https://example.com/%0aimage', 'https://user:pass@example.com/image', 'file:///etc/passwd', 'https://', 'mailto:test@example.com', '#image'] as $url) {
             yield 'unsafe source '.$url => [['root', 'attributes'], (object) ['src' => $url]];
         }
-        foreach (['behavior', '-moz-binding', '--untrusted', 'background-image', 'position'] as $property) {
+        foreach (['behavior', '-moz-binding', '--untrusted', 'position'] as $property) {
             yield 'CSS property '.$property => [['root', 'style'], (object) [$property => 'none']];
         }
         foreach (['url(https://evil.test/image)', 'URL(data:image/png;base64,AA)', 'u\\72l(test)', 'u/**/rl(test)', 'expression(alert(1))', 'var(--unsafe)', 'attr(data-secret)', 'image-set(test)', 'red; display:none', 'red!important', '<style>', 'rgb(1,2,3', 'rgb(1,2,3))', "red\n", '', str_repeat('calc(', 17).'1'.str_repeat(')', 17)] as $value) {
             yield 'unsafe CSS value '.$value => [['root', 'style'], (object) ['background' => $value]];
         }
         yield 'numeric CSS value' => [['root', 'style'], (object) ['width' => 100]];
+        yield 'border side unsafe tokens' => [['root', 'style'], (object) ['border-left' => '1px solid url(sample.png)']];
+        yield 'background image URL' => [['root', 'style'], (object) ['background-image' => 'url(sample.png)']];
+        yield 'URL mixed into a gradient' => [['root', 'style'], (object) ['background-image' => 'linear-gradient(red, blue), url(sample.png)']];
+        yield 'non-image CSS value' => [['root', 'style'], (object) ['background-image' => 'red']];
         yield 'unsafe font family' => [['root', 'style'], (object) ['font-family' => 'Arial; color:red']];
         yield 'meta list' => [['meta'], []];
         yield 'meta unknown key' => [['meta'], (object) ['html' => '<script>']];
@@ -128,6 +151,65 @@ final class SigilDocumentValidatorTest extends TestCase
         }
     }
 
+    private function mobilePicture(): object
+    {
+        return (object) [
+            'id' => 'picture', 'type' => 'section', 'tagName' => 'picture',
+            'attributes' => (object) ['data-mobile-picture' => 'v1'], 'style' => (object) ['display' => 'contents'],
+            'children' => [
+                (object) ['id' => 'mobile', 'type' => 'section', 'tagName' => 'source', 'attributes' => (object) ['data-mobile-image' => 'v1', 'media' => '(max-width: 480px)', 'srcset' => '/mobile,red.png']],
+                (object) ['id' => 'photo', 'type' => 'image', 'attributes' => (object) ['src' => '/desktop.webp', 'alt' => 'Workshop cover']],
+            ],
+        ];
+    }
+
+    public function test_managed_picture_keeps_both_image_sources(): void
+    {
+        $doc = $this->document();
+        $doc->root = $this->mobilePicture();
+        $before = serialize($doc);
+        $this->validator()->validate($doc);
+        self::assertSame($before, serialize($doc));
+    }
+
+    public function test_hidden_picture_and_fallback_must_have_distinct_node_ids(): void
+    {
+        $doc = $this->document();
+        $doc->root = $this->mobilePicture();
+        $doc->root->hiddenOn = ['tablet'];
+        $doc->root->children[1]->id = $doc->root->id;
+        $this->expectException(ValidationException::class);
+        $this->validator()->validate($doc);
+    }
+
+    #[DataProvider('invalidMobileSources')]
+    public function test_mobile_source_requires_its_picture_and_one_persistent_url(string $field, string $value): void
+    {
+        $doc = $this->document();
+        $doc->root = $this->mobilePicture();
+        $source = $doc->root->children[0];
+        if ($field === 'parent') {
+            $doc->root = $source;
+        } else {
+            $source->attributes->$field = $value;
+        }
+        $this->expectException(ValidationException::class);
+        $this->validator()->validate($doc);
+    }
+
+    public static function invalidMobileSources(): iterable
+    {
+        yield 'orphan source' => ['parent', ''];
+        yield 'wrong breakpoint' => ['media', '(max-width: 900px)'];
+        yield 'missing URL' => ['srcset', ''];
+        yield 'candidate list' => ['srcset', '/small.png 400w, /large.png 800w'];
+        yield 'non-breaking space' => ['srcset', "/small\u{00a0}.png"];
+        yield 'trailing comma' => ['srcset', '/small.png,'];
+        yield 'ephemeral URL' => ['srcset', 'blob:local'];
+        yield 'URL credentials' => ['srcset', 'https://user@host.test/image'];
+        yield 'other source attribute' => ['src', '/unrelated.png'];
+    }
+
     public function test_all_official_style_properties_and_safe_function_families_are_accepted(): void
     {
         $doc = $this->document();
@@ -138,10 +220,16 @@ final class SigilDocumentValidatorTest extends TestCase
             'padding' => 'clamp(1rem, 4vw, 3rem) 2rem',
             'width' => 'calc(100% - 2rem)',
             'transform' => 'translateY(-0.75rem)',
+            'rotate' => '18.5deg',
+            'scale' => '-1.2 0.95',
             'box-shadow' => '0 0.75rem 1.75rem rgba(79, 70, 229, 0.24)',
+            'border-bottom' => '2px solid rgba(79, 70, 229, 0.24)',
             'color' => 'hsl(240, 50%, 50%)',
         ];
-        $doc->root->responsiveStyles = (object) ['tablet' => (object) ['display' => 'grid'], 'mobile' => new stdClass];
+        $doc->root->responsiveStyles = (object) [
+            'tablet' => (object) ['display' => 'grid', 'background-image' => 'linear-gradient(45deg, #f8fafc 0%, #eef2ff 100%)', 'border-left' => '4px dashed rgb(79, 70, 229)'],
+            'mobile' => new stdClass,
+        ];
         $doc->root->content = '文字 < 10 > 5 & "quotes" are plain text, even <script>alert(1)</script>.';
         $this->validator()->validate($doc);
         self::assertInstanceOf(stdClass::class, $doc->root->responsiveStyles->mobile);

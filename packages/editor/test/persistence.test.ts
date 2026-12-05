@@ -140,6 +140,69 @@ describe('Editor persistence contract', () => {
     expect(subject.toJSON()).toEqual(documentWith())
   })
 
+  it('keeps an unreadable rich edit open, then captures its value and document data for a copy', async () => {
+    const doc = documentWith('original')
+    doc.root.children![0]!.type = 'rich-text'
+    doc.meta = { title: 'Workshop' }
+    doc.stylesheets = [{ id: 'paper', rules: 'section { color: navy; }' }]
+    const mount = document.createElement('div')
+    document.body.append(mount)
+    const save = vi.fn()
+    const hooks = { beforeSave: vi.fn(), afterSave: vi.fn() }
+    const getValue = vi.fn(() => 'original')
+    const destroy = vi.fn()
+    const editor = createEditor({
+      mount,
+      doc,
+      store: { load: () => null, save },
+      hooks,
+      richText: {
+        resolver: {
+          supports: (node) => node.type === 'rich-text',
+          read: (node) => node.content ?? '',
+        },
+        start: () => ({ focus: vi.fn(), getValue, destroy }),
+      },
+      sanitize: (value) => value.replaceAll('<', '&lt;'),
+    })
+    try {
+      const frame = mount.querySelector('iframe')!
+      await vi.waitFor(() =>
+        expect(frame.contentDocument?.querySelector('[data-sigil-id="text"]')).toBeTruthy(),
+      )
+      const element = frame.contentDocument!.querySelector<HTMLElement>('[data-sigil-id="text"]')!
+      vi.spyOn(frame.contentDocument!, 'elementFromPoint').mockReturnValue(element)
+      mount.querySelector('.sigil-canvas-overlay')!.dispatchEvent(new MouseEvent('dblclick'))
+      getValue.mockImplementationOnce(() => {
+        throw new Error('Draft is unavailable')
+      })
+      expect(() => editor.captureForSave()).toThrow('Draft is unavailable')
+      expect(destroy).not.toHaveBeenCalled()
+      expect(editor.engine.canUndo()).toBe(false)
+
+      getValue.mockReturnValue('Edited programme')
+      expect(editor.toJSON()).toEqual(doc)
+      const snapshot = editor.captureForSave()
+      expect(snapshot.root.children?.[0]?.content).toBe('Edited programme')
+      expect(snapshot.stylesheets).toEqual(doc.stylesheets)
+      snapshot.stylesheets![0]!.rules = ''
+      snapshot.meta!.title = 'Another workshop'
+      expect(editor.toJSON().stylesheets).toEqual(doc.stylesheets)
+      expect(editor.toJSON().meta?.title).toBe('Workshop')
+      expect(destroy).toHaveBeenCalledOnce()
+      expect(save).not.toHaveBeenCalled()
+      expect(hooks.beforeSave).not.toHaveBeenCalled()
+      expect(hooks.afterSave).not.toHaveBeenCalled()
+      expect(editor.isDirty()).toBe(true)
+      editor.engine.undo()
+      expect(editor.toJSON()).toEqual(doc)
+      expect(editor.isDirty()).toBe(false)
+    } finally {
+      editor.destroy()
+      mount.remove()
+    }
+  })
+
   it('keeps the canvas draft while translating its edit, finish and cancel controls', async () => {
     const storeSave = vi.fn()
     const { subject, mount } = setup(storeSave)
@@ -158,9 +221,12 @@ describe('Editor persistence contract', () => {
     subject.setLocale('en')
     const group = dock.querySelector<HTMLElement>('[role="group"][aria-label="Editing text"]')!
     expect(group.hidden).toBe(false)
-    const [finish, cancel] = group.querySelectorAll('button')
+    const finish = group.querySelector<HTMLButtonElement>('[data-finish-editing]')
+    const cancel = Array.from(group.querySelectorAll('button')).find(
+      (button) => button.textContent === 'Cancel editing',
+    )
     expect(finish?.textContent).toBe('Done editing')
-    expect(cancel?.textContent).toBe('Cancel editing')
+    expect(cancel).toBeDefined()
     expect(draft.isConnected).toBe(true)
     expect(subject.toJSON()).toEqual(documentWith())
     expect(subject.isDirty()).toBe(true)

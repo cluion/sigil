@@ -1,0 +1,252 @@
+import { findNode, type ComponentNode, type Engine, type EngineEvent } from '@cluion/sigil-core'
+
+type Direction = 'back' | 'forward'
+type Visit = { id: string }
+const limit = 50
+const recentLimit = 20
+const noIds: readonly string[] = Object.freeze([])
+
+function mayRemoveVisits(previous: ComponentNode, event?: EngineEvent): boolean {
+  if (event?.type === 'patch')
+    return event.patch.type === 'remove' || event.patch.type === 'replace'
+  if (event?.type === 'tree') {
+    const stable =
+      event.textChanges ??
+      event.styleChanges ??
+      event.attributeChanges ??
+      event.reorderedChildren ??
+      event.wrappedChildren
+    if (stable?.from === previous) return false
+    const structural = event.listChanges ?? event.childChanges
+    if (structural?.from === previous)
+      return structural.patches.some((patch) => patch.type === 'remove' || patch.type === 'replace')
+  }
+  return true
+}
+
+/** Classify visited IDs in one walk of the changed branch. */
+function locateIds(root: ComponentNode, ids: Iterable<string>) {
+  const missing = new Set(ids)
+  const present = new Set<string>()
+  function visit(node: ComponentNode) {
+    if (missing.delete(node.id)) present.add(node.id)
+    for (const child of node.children ?? []) {
+      if (!missing.size) break
+      visit(child)
+    }
+  }
+  if (missing.size) visit(root)
+  return { missing, present }
+}
+
+/** Locate the former patch target without descending into unchanged siblings. */
+function previousTarget(
+  before: ComponentNode,
+  after: ComponentNode,
+  id: string,
+): ComponentNode | undefined {
+  if (before === after) return
+  if (before.id === id) return before
+  const children = before.children ?? []
+  const next = after.children ?? []
+  if (next.length !== children.length) return children.find((child) => child.id === id)
+  for (const [index, child] of children.entries()) {
+    const sibling = next[index]!
+    if (child !== sibling && child.id === sibling.id) {
+      const found = previousTarget(child, sibling, id)
+      if (found) return found
+    }
+  }
+}
+
+export function createSelectionNavigation(engine: Engine, onChange: () => void) {
+  let tree = engine.getTree()
+  let visits: Visit[] = []
+  let recentIds = noIds
+  let pinnedIds = noIds
+  // When selection is cleared, the cursor stays immediately before the forward visits.
+  let cursor = -1
+  let active: string | null = null
+  let observed: string | null = null
+  let requested: { id: string; visit?: Visit } | undefined
+  let destroyed = false
+
+  function destination(direction: Direction): Visit | undefined {
+    const step = direction === 'back' ? -1 : 1
+    let i = direction === 'back' && active === null ? cursor : cursor + step
+    while (visits[i] && visits[i]!.id === active) i += step
+    return visits[i]
+  }
+
+  function forget(missing: Set<string>) {
+    if (!missing.size) return
+    const past = visits.slice(0, cursor + 1)
+    cursor -= past.filter((visit) => missing.has(visit.id)).length
+    visits = visits.filter((visit) => !missing.has(visit.id))
+    if (recentIds.some((id) => missing.has(id)))
+      recentIds = Object.freeze(recentIds.filter((id) => !missing.has(id)))
+    if (pinnedIds.some((id) => missing.has(id)))
+      pinnedIds = Object.freeze(pinnedIds.filter((id) => !missing.has(id)))
+    if (active !== null && missing.has(active)) active = null
+    if (requested && missing.has(requested.id)) requested = undefined
+  }
+
+  function trackedIds() {
+    return [...visits.map((visit) => visit.id), ...recentIds, ...pinnedIds]
+  }
+
+  function reconcileTree(nextTree: ComponentNode, event?: EngineEvent) {
+    if ((!visits.length && !recentIds.length && !pinnedIds.length) || tree === nextTree) return
+    if (event?.type === 'tree' && event.unwrappedChildren?.from === tree) {
+      forget(new Set([event.unwrappedChildren.wrapper.id]))
+      return
+    }
+    if (event?.type === 'patch') {
+      const patch = event.patch
+      if (patch.type === 'insert') {
+        // A host can reinsert a deleted branch before its outer remove event reaches us.
+        forget(locateIds(patch.node, trackedIds()).present)
+        return
+      }
+      if (patch.type === 'remove' || patch.type === 'replace') {
+        const before = previousTarget(tree, nextTree, patch.id)
+        if (before) {
+          const affected = locateIds(before, trackedIds()).present
+          if (patch.type === 'remove') forget(affected)
+          else forget(locateIds(patch.node, affected).missing)
+          return
+        }
+      }
+    }
+    if (mayRemoveVisits(tree, event)) forget(locateIds(nextTree, trackedIds()).missing)
+  }
+
+  function synchronize(event?: EngineEvent) {
+    const nextTree = engine.getTree()
+    const id = engine.getSelection()
+    if (nextTree.id !== tree.id) {
+      visits = []
+      recentIds = pinnedIds = noIds
+      cursor = -1
+      active = observed = null
+      requested = undefined
+    } else reconcileTree(nextTree, event)
+    tree = nextTree
+    const previous = active
+    if (id === null) {
+      active = null
+      if (observed !== null || event?.type === 'selection') requested = undefined
+    } else if (
+      id !== active &&
+      (id !== observed ||
+        event?.type === 'selection' ||
+        event?.type === 'tree' ||
+        (event?.type === 'patch' &&
+          (event.patch.type === 'insert' || event.patch.type === 'replace')))
+    ) {
+      active = findNode(tree, id) ? id : null
+      if (active !== null) {
+        if (requested?.id === id && requested.visit) {
+          cursor = visits.indexOf(requested.visit)
+        } else if (visits[cursor]?.id !== id) {
+          visits.splice(cursor + 1, visits.length, { id })
+          if (visits.length > limit) visits.shift()
+          cursor = visits.length - 1
+        } else if (requested?.id === id) visits.splice(cursor + 1)
+      }
+      requested = undefined
+    }
+    if (
+      previous !== active &&
+      (previous !== null || (active !== null && recentIds.includes(active)))
+    ) {
+      const recent = recentIds.filter((id) => id !== active && id !== previous)
+      if (previous !== null) recent.unshift(previous)
+      recentIds = Object.freeze(recent.slice(0, recentLimit))
+    }
+    observed = id
+  }
+
+  function refresh(event?: EngineEvent) {
+    const back = destination('back')
+    const forward = destination('forward')
+    const recent = recentIds
+    const pinned = pinnedIds
+    synchronize(event)
+    if (
+      back !== destination('back') ||
+      forward !== destination('forward') ||
+      recent !== recentIds ||
+      pinned !== pinnedIds
+    )
+      onChange()
+  }
+
+  function select(id: string, visit?: Visit): string | null {
+    requested = { id, visit }
+    try {
+      engine.select(id)
+    } catch (error) {
+      requested = undefined
+      throw error
+    }
+    if (destroyed) return null
+    refresh()
+    return active === id ? active : null
+  }
+
+  function hasDestination(id: string): boolean {
+    return pinnedIds.includes(id) || recentIds.includes(id)
+  }
+
+  synchronize()
+  const unsubscribe = engine.subscribe((event) => {
+    if (event.type !== 'history') refresh(event)
+  })
+  return {
+    target(direction: Direction): string | null {
+      return destination(direction)?.id ?? null
+    },
+    recent(): readonly string[] {
+      return recentIds
+    },
+    pinned(): readonly string[] {
+      return pinnedIds
+    },
+    current(): string | null {
+      return active
+    },
+    togglePin(id: string): boolean {
+      if (destroyed) return false
+      refresh()
+      if (destroyed || (active !== id && !hasDestination(id))) return false
+      pinnedIds = Object.freeze(
+        pinnedIds.includes(id) ? pinnedIds.filter((pinned) => pinned !== id) : [id, ...pinnedIds],
+      )
+      onChange()
+      return true
+    },
+    hasDestination,
+    selectRecent(id: string): string | null {
+      if (destroyed) return null
+      refresh()
+      if (destroyed || !hasDestination(id)) return null
+      return active === id ? id : select(id)
+    },
+    navigate(direction: Direction): string | null {
+      if (destroyed) return null
+      refresh()
+      const visit = destination(direction)
+      return visit && !destroyed ? select(visit.id, visit) : null
+    },
+    destroy() {
+      destroyed = true
+      unsubscribe()
+      visits = []
+      recentIds = pinnedIds = noIds
+      cursor = -1
+      active = observed = null
+      requested = undefined
+    },
+  }
+}

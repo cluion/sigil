@@ -63,6 +63,18 @@ async function expectNoOverflow(page: Page): Promise<void> {
     .toEqual([0, 0, 0])
 }
 
+async function expectSingleToolbarRow(page: Page): Promise<void> {
+  const topbar = page.locator('.sigil-topbar')
+  expect((await topbar.boundingBox())!.height).toBeLessThanOrEqual(64)
+  const centers = await topbar.locator(':scope > div').evaluateAll((groups) =>
+    groups.map((group) => {
+      const bounds = group.getBoundingClientRect()
+      return bounds.top + bounds.height / 2
+    }),
+  )
+  expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(1)
+}
+
 test('桌面中文亮色', async ({ page }) => {
   const errors = await openVisualDemo(page)
   const app = page.locator('.sigil-app')
@@ -71,6 +83,7 @@ test('桌面中文亮色', async ({ page }) => {
   await expect(page.locator('.sigil-tab')).toHaveText(['內容', '樣式', '進階'])
   await expect(app.getByRole('combobox', { name: '文字格式' })).toHaveValue('span')
   await expect(page.getByRole('button', { name: '主題: 亮色', exact: true })).toBeVisible()
+  await expectSingleToolbarRow(page)
   await expectNoOverflow(page)
   await page.mouse.move(0, 0)
   await expect(
@@ -92,11 +105,31 @@ test('桌面英文暗色', async ({ page }) => {
   await expect(
     page.frameLocator('iframe[title="Canvas"]').getByText('建立你的下一個頁面'),
   ).toBeVisible()
+  await expectSingleToolbarRow(page)
   await expectNoOverflow(page)
   await page.mouse.move(0, 0)
   await expect(
     app.filter({ has: page.getByRole('combobox', { name: 'Text format' }) }),
   ).toHaveScreenshot('desktop-en-dark.png')
+
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await expectSingleToolbarRow(page)
+  await expectNoOverflow(page)
+  await page.setViewportSize({ width: 940, height: 900 })
+  await expect(app).toHaveAttribute('data-layout', 'desktop')
+  await expectNoOverflow(page)
+  const topbar = app.locator('.sigil-topbar')
+  const deviceTools = (await topbar.locator('.sigil-desktop-canvas-tools').boundingBox())!
+  const outputTools = (await topbar.locator('.sigil-desktop-end').boundingBox())!
+  expect(outputTools.y).toBeGreaterThanOrEqual(deviceTools.y + deviceTools.height)
+  await topbar.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  await expect(page.getByRole('dialog', { name: 'Command palette' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  const focus = topbar.getByRole('button', { name: 'Focus canvas', exact: true })
+  await focus.press('Enter')
+  await expect(app).toHaveAttribute('data-canvas-focus', '')
+  await topbar.getByRole('button', { name: 'Show editing panels', exact: true }).press('Enter')
+  await expect(app).not.toHaveAttribute('data-canvas-focus')
   expect(errors).toEqual([])
 })
 

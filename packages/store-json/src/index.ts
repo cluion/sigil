@@ -6,7 +6,7 @@ import type {
   TemplateDef,
   TemplateStore,
 } from '@cluion/sigil-core'
-import { createId, migrate } from '@cluion/sigil-core'
+import { createId, migrate, sameTemplateSnapshot } from '@cluion/sigil-core'
 
 /**
  * JsonProjectStore — 記憶體保存 + JSON 匯入匯出
@@ -19,7 +19,7 @@ export class JsonProjectStore implements ProjectStore {
   }
 
   save(doc: SigilDoc): void {
-    this.doc = doc
+    this.doc = migrate(doc)
   }
 
   exportJSON(doc: SigilDoc): string {
@@ -82,6 +82,14 @@ export class MemoryTemplateStore implements TemplateStore {
     const idx = this.items.findIndex((t) => t.id === template.id)
     if (idx >= 0) this.items[idx] = template
     else this.items = [...this.items, template]
+  }
+
+  updateIfCurrent(expected: TemplateDef, next: TemplateDef, canWrite?: () => boolean): boolean {
+    if (expected.id !== next.id || canWrite?.() === false) return false
+    const index = this.items.findIndex((item) => item.id === expected.id)
+    if (index < 0 || !sameTemplateSnapshot(this.items[index]!, expected)) return false
+    this.items[index] = next
+    return true
   }
 
   remove(id: string): void {

@@ -116,17 +116,26 @@ describe('createInspector — 圖層名稱', () => {
   })
 
   it('保留進階設定的焦點，只有改名時才新增復原步驟', () => {
-    const { box, engine } = mediaInspector('image')
+    const { box, engine, i18n } = mediaInspector('image')
     box.querySelector<HTMLButtonElement>('[role="tab"][id$="-advanced"]')!.click()
     const rename = box.querySelector<HTMLButtonElement>('.sigil-rename-layer')!
-    const prompt = vi.spyOn(window, 'prompt')
-    cleanups.push(() => prompt.mockRestore())
-    prompt.mockReturnValueOnce(null).mockReturnValueOnce('').mockReturnValueOnce('封面')
+    const field = () => box.querySelector<HTMLInputElement>('.sigil-layer-rename-form input')!
+    const key = (value: string) =>
+      field().dispatchEvent(
+        new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true }),
+      )
     rename.focus()
     rename.click()
+    expect(document.activeElement).toBe(field())
+    key('Escape')
+    expect(document.activeElement).toBe(rename)
     rename.click()
+    key('Enter')
     expect(engine.canUndo()).toBe(false)
     rename.click()
+    field().value = '封面'
+    field().dispatchEvent(new Event('input', { bubbles: true }))
+    key('Enter')
     expect(document.activeElement).toBe(rename)
     expect(box.querySelector('.sigil-inspector-head')?.textContent).toBe('封面')
     expect(engine.getTree().children?.[0]).toMatchObject({
@@ -136,8 +145,28 @@ describe('createInspector — 圖層名稱', () => {
     })
     engine.undo()
     expect(engine.getSelection()).toBe('media')
-    expect(box.querySelector('.sigil-inspector-head')?.textContent).toBe('image')
+    expect(box.querySelector('.sigil-inspector-head')?.textContent).toBe('圖片')
+    i18n.setLocale('en')
+    expect(box.querySelector('.sigil-inspector-head')?.textContent).toBe('Image')
     expect(engine.canUndo()).toBe(false)
+  })
+
+  it('進階面板刷新其他元件時保留改名草稿，切換選取後收起舊欄位', () => {
+    const { box, engine } = mediaInspector('image')
+    box.querySelector<HTMLButtonElement>('[role="tab"][id$="-advanced"]')!.click()
+    box.querySelector<HTMLButtonElement>('.sigil-rename-layer')!.click()
+    const input = box.querySelector<HTMLInputElement>('.sigil-layer-rename-form input')!
+    input.value = '封面草稿'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    engine.update('other', { name: '頁尾' })
+    engine.undo()
+    expect(box.querySelector('.sigil-layer-rename-form input')).toBe(input)
+    expect(document.activeElement).toBe(input)
+    expect(input.value).toBe('封面草稿')
+    engine.select('other')
+    expect(input.isConnected).toBe(false)
+    expect(box.querySelector('.sigil-layer-rename-form')).toBeNull()
+    expect(engine.getTree().children?.[0]?.name).toBeUndefined()
   })
 })
 

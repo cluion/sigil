@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, createI18n, type I18n } from '@cluion/sigil-core'
-import { createSelectionPath } from '../src/selection-path.js'
+import * as componentPath from '../src/component-path.js'
+import * as layerSection from '../src/layer-section.js'
+import { createSelectionPath, type SelectionPathOptions } from '../src/selection-path.js'
 
 const cleanup: Array<() => void> = []
 afterEach(() => {
   for (const destroy of cleanup.splice(0)) destroy()
 })
 
-function setup(compact = false, i18n?: I18n) {
+function setup(compact = false, i18n?: I18n, options: SelectionPathOptions = {}) {
   const engine = createEngine({
     doc: {
       version: 1,
@@ -36,11 +38,11 @@ function setup(compact = false, i18n?: I18n) {
   const mount = document.createElement('div')
   document.body.append(mount)
   const onActivate = vi.fn()
-  const handle = createSelectionPath(engine, mount, { i18n, compact, onActivate })
+  const handle = createSelectionPath(engine, mount, { i18n, compact, onActivate, ...options })
   const nav = mount.querySelector('nav')!
   const trail = nav.querySelector('ol')!
   const labels = () => Array.from(trail.querySelectorAll('[data-path-id]'), (el) => el.textContent)
-  const trigger = nav.querySelector<HTMLButtonElement>('[aria-haspopup]')!
+  const trigger = nav.querySelector<HTMLButtonElement>('.sigil-selection-path-trigger')!
   const dialog = nav.querySelector('dialog')!
   cleanup.push(() => {
     handle.destroy()
@@ -51,6 +53,51 @@ function setup(compact = false, i18n?: I18n) {
 }
 
 describe('元件路徑', () => {
+  it('changes an inline link label in place when visible children change, move or disappear', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'r',
+          type: 'section',
+          children: [
+            {
+              id: 'cta',
+              type: 'text',
+              tagName: 'a',
+              children: [
+                { id: 'first', type: 'text', tagName: 'strong', content: '前往' },
+                { id: 'child', type: 'text', tagName: 'span', content: '報名' },
+              ],
+            },
+            { id: 'later', type: 'text', tagName: 'em', content: '表' },
+          ],
+        },
+      },
+    })
+    const mount = document.body.appendChild(document.createElement('div'))
+    engine.select('child')
+    const handle = createSelectionPath(engine, mount)
+    const link = mount.querySelector<HTMLButtonElement>('[data-path-id="cta"]')!
+    try {
+      link.focus()
+      expect(link.textContent).toBe('前往報名')
+      engine.update('first', { attributes: { 'aria-hidden': 'true' } })
+      expect(link.textContent).toBe('報名')
+      engine.move('later', 'cta')
+      expect(link.textContent).toBe('報名表')
+      engine.remove('later')
+      expect(link.textContent).toBe('報名')
+      engine.undo()
+      expect(link.textContent).toBe('報名表')
+      expect(document.activeElement).toBe(link)
+      expect(mount.querySelector('[data-path-id="cta"]')).toBe(link)
+    } finally {
+      handle.destroy()
+      engine.destroy()
+      mount.remove()
+    }
+  })
   it('從根到目前項顯示名稱與 ID，以鍵盤原生按鈕選取祖先並保留文件', () => {
     const { engine, onActivate, nav, trail, labels } = setup()
     expect(nav.hidden).toBe(true)
@@ -74,13 +121,15 @@ describe('元件路徑', () => {
     expect(labels()).toEqual(['頁面'])
     expect(trail.querySelector('button')).toBeNull()
     engine.select(null)
-    expect(nav.hidden).toBe(true)
+    expect(nav.hidden).toBe(false)
+    expect(trail.children.length).toBe(0)
   })
 
   it('內容、樣式、無關分支或相同選取不重掃整棵樹，也不重建已聚焦的路徑', () => {
     const { engine, trail } = setup()
     engine.select('cta')
-    const getTree = vi.spyOn(engine, 'getTree')
+    const search = vi.spyOn(componentPath, 'findComponentPath')
+    cleanup.push(() => search.mockRestore())
     const button = trail.querySelector('button')!
     button.focus()
     engine.update('cta', { content: '報名' })
@@ -91,7 +140,7 @@ describe('元件路徑', () => {
     engine.move('other', 'r')
     engine.remove('other')
     engine.select('cta')
-    expect(getTree).not.toHaveBeenCalled()
+    expect(search).not.toHaveBeenCalled()
     expect(trail.querySelector('button')).toBe(button)
     expect(document.activeElement).toBe(button)
   })
@@ -169,7 +218,7 @@ describe('元件路徑', () => {
       locked: true,
       children: [{ id: 'missing', type: 'text', tagName: 'small' }],
     })
-    expect(labels()).toEqual(['頁面', '活動資訊', 'calendar', 'small'])
+    expect(labels()).toEqual(['頁面', '活動資訊', 'sc:calendar', 'small'])
     trail.querySelector<HTMLButtonElement>('[data-path-id="embed"]')!.click()
     expect(engine.getSelection()).toBe('embed')
   })
@@ -238,5 +287,361 @@ describe('元件路徑', () => {
     expect(nav.isConnected).toBe(false)
     trigger.click()
     expect(dialog.open).toBe(false)
+  })
+
+  it('桌面從空白回到上一個選取，前後切換保留焦點與文件的復原狀態', () => {
+    const { engine, handle, nav, trail, onActivate } = setup()
+    const history = nav.querySelector<HTMLElement>('.sigil-path-history')!
+    const back = history.querySelector<HTMLButtonElement>('[data-direction="back"]')!
+    const forward = history.querySelector<HTMLButtonElement>('[data-direction="forward"]')!
+    engine.select('cta')
+    expect(back.hidden).toBe(true)
+    expect(forward.hidden).toBe(true)
+    engine.select('info')
+    expect(history.hidden).toBe(false)
+    expect(back.hidden).toBe(false)
+    expect(back.title).toContain('主要行動')
+    expect(forward.disabled).toBe(true)
+    engine.select(null)
+    expect(nav.hidden).toBe(false)
+    expect(back.title).toContain('活動資訊')
+    back.click()
+    expect(engine.getSelection()).toBe('info')
+    expect(document.activeElement).toBe(back)
+    back.click()
+    expect(trail.querySelector('[aria-current]')?.textContent).toBe('主要行動')
+    expect(document.activeElement).toBe(forward)
+    forward.click()
+    expect(trail.querySelector('[aria-current]')?.textContent).toBe('活動資訊')
+    expect(document.activeElement).toBe(back)
+    expect(onActivate.mock.calls.map(([id]) => id)).toEqual(['info', 'cta', 'info'])
+    expect(engine.canUndo()).toBe(false)
+    handle.setVisible(false)
+    expect(handle.canNavigate('back')).toBe(false)
+    expect(handle.navigate('back')).toBe(false)
+    expect(nav.hidden).toBe(true)
+    handle.setVisible(true)
+    expect(handle.canNavigate('back')).toBe(true)
+    handle.destroy()
+    expect(handle.navigate('back')).toBe(false)
+  })
+
+  it('手機保持對話框並逐次更新目前路徑，同名目標的順序、改名與語系隨文件變動', () => {
+    const i18n = createI18n({
+      zh: {},
+      en: {
+        'path.page': 'Page',
+        'path.previous': 'Previous selection',
+        'path.next': 'Next selection',
+      },
+    })
+    const onNavigate = vi.fn()
+    const { engine, dialog, trigger, onActivate } = setup(true, i18n, { onNavigate })
+    const back = dialog.querySelector<HTMLButtonElement>('[data-direction="back"]')!
+    const forward = dialog.querySelector<HTMLButtonElement>('[data-direction="forward"]')!
+    engine.update('hero', { name: '活動' })
+    engine.update('info', { name: '活動' })
+    engine.select('hero')
+    engine.select('cta')
+    engine.select('info')
+    trigger.click()
+    expect(back.textContent).toContain('1. 活動 › 活動簡介 › 主要行動')
+    back.click()
+    expect(document.activeElement).toBe(back)
+    expect(dialog.querySelector('[aria-current]')?.textContent).toBe('主要行動')
+    expect(back.textContent).toContain('1. 活動')
+    expect(forward.textContent).toContain('2. 活動')
+    i18n.setLocale('en')
+    expect(back.getAttribute('aria-label')).toBe('Previous selection')
+    expect(back.textContent).toContain('Page › 1. 活動')
+    engine.update('hero', { name: '主題' })
+    expect(back.textContent).toContain('Page › 1. 主題')
+    engine.move('hero', 'r', 1)
+    expect(back.textContent).toContain('Page › 2. 主題')
+    back.click()
+    expect(dialog.querySelector('[aria-current]')?.textContent).toBe('主題')
+    expect(document.activeElement).toBe(forward)
+    forward.click()
+    expect(dialog.querySelector('[aria-current]')?.textContent).toBe('主要行動')
+    expect(dialog.open).toBe(true)
+    dialog.querySelector<HTMLButtonElement>('.sigil-path-close')!.click()
+    expect(document.activeElement).toBe(trigger)
+    expect(onNavigate.mock.calls.map(([id]) => id)).toEqual(['cta', 'hero', 'cta'])
+    expect(onActivate).not.toHaveBeenCalled()
+  })
+
+  it('宿主可保留未提交的編輯，前置操作變更選取或目的地時不會跳到其他元件', () => {
+    const beforeNavigate = vi.fn<() => boolean>()
+    const { engine, handle, onActivate } = setup(false, undefined, { beforeNavigate })
+    engine.select('cta')
+    expect(handle.navigate('back')).toBe(false)
+    expect(beforeNavigate).not.toHaveBeenCalled()
+    engine.select('info')
+    beforeNavigate.mockReturnValueOnce(false)
+    expect(handle.navigate('back')).toBe(false)
+    expect(engine.getSelection()).toBe('info')
+    beforeNavigate.mockImplementationOnce(() => {
+      engine.remove('cta')
+      return true
+    })
+    expect(handle.navigate('back')).toBe(false)
+    engine.select('hero')
+    beforeNavigate.mockImplementationOnce(() => {
+      engine.select('r')
+      return true
+    })
+    expect(handle.navigate('back')).toBe(false)
+    expect(engine.getSelection()).toBe('r')
+    expect(onActivate).not.toHaveBeenCalled()
+  })
+
+  it('已有前後選取目標時，一般文字及樣式編輯重用位置且不搜尋整份文件', () => {
+    const { engine, handle, nav } = setup()
+    engine.select('cta')
+    engine.select('hero')
+    engine.select('info')
+    handle.navigate('back')
+    const back = nav.querySelector<HTMLButtonElement>('button[data-direction="back"]')!
+    const forward = nav.querySelector<HTMLButtonElement>('button[data-direction="forward"]')!
+    const search = vi.spyOn(componentPath, 'findComponentPath')
+    cleanup.push(() => search.mockRestore())
+    engine.update('cta', { name: '報名' })
+    engine.update('info', { name: '說明' })
+    engine.update('intro', { style: { color: 'blue' } })
+    engine.update('info', { content: '更新內文' })
+    expect(back.title).toContain('報名')
+    expect(forward.title).toContain('說明')
+    expect(search).not.toHaveBeenCalled()
+  })
+
+  it.each([false, true])('從空白回到唯一目的地時保留鍵盤焦點 (compact=%s)', (compact) => {
+    const { engine, nav, dialog, trail, trigger } = setup(compact)
+    engine.select('cta')
+    engine.select(null)
+    if (compact) trigger.click()
+    const back = (compact ? dialog : nav).querySelector<HTMLButtonElement>(
+      '[data-direction="back"]',
+    )!
+    back.click()
+    expect(engine.getSelection()).toBe('cta')
+    expect(nav.hidden).toBe(false)
+    expect(dialog.open).toBe(compact)
+    expect(document.activeElement).toBe(
+      compact ? dialog.querySelector('.sigil-path-close') : trail.querySelector('[aria-current]'),
+    )
+  })
+
+  it('窄版同層導覽更新相鄰名稱，走到邊界時可在原視窗反向', () => {
+    const { engine, handle, dialog, trigger, onActivate } = setup(true)
+    engine.select('hero')
+    trigger.click()
+    const previous = dialog.querySelector<HTMLButtonElement>('[aria-label="上一個同層元件"]')!
+    const next = dialog.querySelector<HTMLButtonElement>('[aria-label="下一個同層元件"]')!
+    const detail = () =>
+      document.getElementById(next.getAttribute('aria-describedby')!)?.textContent
+    expect(previous.disabled).toBe(true)
+    expect(detail()).toBe('2. 活動資訊')
+    engine.update('info', { name: '最新場次' })
+    expect(detail()).toBe('2. 最新場次')
+    const history = engine.getHistory().currentId
+    next.click()
+    expect(engine.getSelection()).toBe('info')
+    expect(dialog.open).toBe(true)
+    expect(document.activeElement).toBe(previous)
+    expect(next.disabled).toBe(true)
+    previous.click()
+    expect(engine.getSelection()).toBe('hero')
+    expect(document.activeElement).toBe(next)
+    expect(onActivate.mock.calls).toEqual([['info'], ['hero']])
+    expect(engine.getHistory().currentId).toBe(history)
+
+    engine.select('cta')
+    expect(handle.canNavigateSibling('previous')).toBe(false)
+    expect(handle.canNavigateSibling('next')).toBe(false)
+  })
+
+  it('套用草稿時宿主重新排序，會重新核對原本的相鄰位置', () => {
+    const beforeNavigate = vi.fn(() => true)
+    const { engine, handle, onActivate } = setup(false, undefined, { beforeNavigate })
+    engine.select('hero')
+    expect(handle.canNavigateSibling('next')).toBe(true)
+    beforeNavigate.mockImplementationOnce(() => {
+      engine.move('info', 'r', 0)
+      return true
+    })
+    expect(handle.navigateSibling('next')).toBe(false)
+    expect(engine.getSelection()).toBe('hero')
+    expect(onActivate).not.toHaveBeenCalled()
+    expect(handle.navigateSibling('previous')).toBe(true)
+    expect(engine.getSelection()).toBe('info')
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith('info')
+  })
+
+  it('最近選取依名稱與父路徑搜尋，Enter 直接跳轉且可以回到原元件', () => {
+    const { engine, handle, nav, onActivate } = setup()
+    const button = nav.querySelector<HTMLButtonElement>('.sigil-path-recent')!
+    engine.select('cta')
+    expect(button.hidden).toBe(false)
+    expect(handle.canOpenRecent()).toBe(true)
+    engine.select('intro')
+    engine.select('info')
+    expect(button.hidden).toBe(false)
+    button.click()
+    const modal = document.querySelector<HTMLDialogElement>('.sigil-recent-dialog')!
+    const input = modal.querySelector('input')!
+    expect(document.activeElement).toBe(input)
+    expect(modal.querySelectorAll('[role=option]')).toHaveLength(2)
+    input.value = '主要 主視覺'
+    input.dispatchEvent(new Event('input'))
+    expect(modal.querySelector('[aria-selected=true]')?.textContent).toContain('主要行動')
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect(engine.getSelection()).toBe('cta')
+    expect(modal.isConnected).toBe(false)
+    expect(document.activeElement).toBe(button)
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith('cta')
+    expect(handle.navigate('back')).toBe(true)
+    expect(engine.getSelection()).toBe('info')
+    expect(engine.canUndo()).toBe(false)
+  })
+
+  it('保留查詢、焦點與語系，動態改名搬移或刪除時不讓 Enter 誤選下一筆', () => {
+    const i18n = createI18n({
+      zh: {},
+      en: {
+        'path.recent': 'Recent selections',
+        'path.search_recent': 'Search recent selections',
+        'path.no_recent_matches': 'No matching components',
+      },
+    })
+    const { engine, handle } = setup(false, i18n)
+    engine.select('intro')
+    engine.select('cta')
+    engine.select('info')
+    expect(handle.openRecent()).toBe(true)
+    const modal = document.querySelector<HTMLDialogElement>('.sigil-recent-dialog')!
+    const input = modal.querySelector('input')!
+    engine.move('cta', 'r')
+    engine.update('cta', { name: '立即報名' })
+    expect(modal.querySelector('[aria-selected=true]')?.getAttribute('aria-label')).toContain(
+      '頁面 › 3. 立即報名',
+    )
+    engine.remove('cta')
+    expect(input.hasAttribute('aria-activedescendant')).toBe(false)
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect(engine.getSelection()).toBe('info')
+    input.value = 'abcd'
+    input.dispatchEvent(new Event('input'))
+    i18n.setLocale('en')
+    expect(input.getAttribute('aria-label')).toBe('Search recent selections')
+    expect(input.value).toBe('abcd')
+    expect(document.activeElement).toBe(input)
+    expect(modal.querySelector('[role=status]')?.textContent).toBe('No matching components')
+    input.value = ''
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect(engine.getSelection()).toBe('intro')
+  })
+
+  it('手機取消回原路徑面板，成功後收起面板並把焦點交回元件路徑', () => {
+    const { engine, trigger, dialog } = setup(true)
+    engine.select('cta')
+    engine.select('info')
+    trigger.click()
+    const opener = dialog.querySelector<HTMLButtonElement>('.sigil-path-recent')!
+    opener.click()
+    const modal = () => document.querySelector<HTMLDialogElement>('.sigil-recent-dialog')!
+    expect(dialog.open).toBe(false)
+    modal()
+      .querySelector('input')!
+      .dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    expect(dialog.open).toBe(true)
+    expect(document.activeElement).toBe(opener)
+    opener.click()
+    modal().querySelector<HTMLElement>('[role=option]')!.click()
+    expect(engine.getSelection()).toBe('cta')
+    expect(dialog.open).toBe(false)
+    expect(modal()).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('拒絕開啟時保留原焦點，拒絕選取時保留查詢，預覽與卸載清除對話框', () => {
+    const beforeNavigate = vi.fn(() => false)
+    const { engine, handle, trigger } = setup(true, undefined, { beforeNavigate })
+    engine.select('cta')
+    engine.select('info')
+    trigger.focus()
+    expect(handle.openRecent()).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+    beforeNavigate.mockReturnValueOnce(true)
+    expect(handle.openRecent()).toBe(true)
+    const input = document.querySelector<HTMLInputElement>('.sigil-recent-dialog input')!
+    input.value = '主要'
+    input.dispatchEvent(new Event('input'))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect(input.value).toBe('主要')
+    expect(document.activeElement).toBe(input)
+    expect(engine.getSelection()).toBe('info')
+    handle.setVisible(false)
+    expect(input.isConnected).toBe(false)
+    expect(handle.openRecent()).toBe(false)
+    handle.setVisible(true)
+    beforeNavigate.mockReturnValue(true)
+    expect(handle.openRecent()).toBe(true)
+    handle.destroy()
+    expect(document.querySelector('.sigil-recent-dialog')).toBeNull()
+    expect(handle.canOpenRecent()).toBe(false)
+  })
+
+  it('只在清單開啟時解析章節標題，搜尋與顯示會跟隨標題語意與可見性', () => {
+    const { engine, handle } = setup()
+    const index = vi.spyOn(layerSection, 'indexLayerSections')
+    cleanup.push(() => index.mockRestore())
+    engine.insert('r', { id: 'early', type: 'text', tagName: 'h2', content: '早場' }, 0)
+    engine.insert('r', { id: 'late', type: 'text', tagName: 'div', content: '晚場' }, 2)
+    engine.select('cta')
+    engine.select('info')
+    engine.select('r')
+    expect(index).not.toHaveBeenCalled()
+    handle.openRecent()
+    expect(index).toHaveBeenCalledTimes(1)
+    const modal = document.querySelector<HTMLDialogElement>('.sigil-recent-dialog')!
+    const input = modal.querySelector('input')!
+    input.value = '晚場'
+    input.dispatchEvent(new Event('input'))
+    const row = () => modal.querySelector('[role=option]')
+    expect(row()).toBeNull()
+    engine.update('late', { attributes: { role: 'heading', 'aria-level': '2' } })
+    expect(row()?.getAttribute('aria-label')).toContain('晚場')
+    expect(row()?.querySelector('small')?.textContent).toContain('晚場')
+    engine.update('late', { style: { display: 'none' } })
+    expect(row()).toBeNull()
+    engine.undo()
+    expect(row()?.textContent).toContain('晚場')
+    engine.update('late', { content: '午場' })
+    expect(row()).toBeNull()
+    input.value = '午場'
+    input.dispatchEvent(new Event('input'))
+    expect(row()?.getAttribute('aria-label')).toContain('活動資訊')
+  })
+
+  it('中文組字的 Enter 或 Escape 保留最近清單，送出最後一鍵後再接受選擇', async () => {
+    const { engine, handle } = setup()
+    engine.select('cta')
+    engine.select('info')
+    handle.openRecent()
+    const input = document.querySelector<HTMLInputElement>('.sigil-recent-dialog input')!
+    input.dispatchEvent(new Event('compositionstart'))
+    const enter = () =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+    enter()
+    expect(engine.getSelection()).toBe('info')
+    input.value = '主要'
+    input.dispatchEvent(new Event('compositionend'))
+    enter()
+    expect(input.isConnected).toBe(true)
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    enter()
+    expect(engine.getSelection()).toBe('cta')
   })
 })

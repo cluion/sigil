@@ -111,6 +111,11 @@ export function resolveHtmlIdConflicts(
 
   function rewrite(element: ComponentNode): ComponentNode {
     const copy = { ...element }
+    const source = element.contentsSource
+    if (source?.fragment) {
+      const fragment = rewriteFragment(source.fragment, targets, documentIds)
+      if (fragment !== source.fragment) copy.contentsSource = { ...source, fragment }
+    }
     if (element.attributes) {
       const attributes = { ...element.attributes }
       for (const [key, value] of Object.entries(attributes)) {

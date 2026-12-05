@@ -58,6 +58,49 @@ function setup(children: ComponentNode[] = [photo], i18n?: I18n) {
 }
 
 describe('圖片連結欄位', () => {
+  it('圖片只列出與其顯示裝置相容的可寫入標題，並可一次復原包裝和錨點', () => {
+    const mobilePhoto: ComponentNode = { ...photo, hiddenOn: ['desktop', 'tablet'] }
+    const h = setup([
+      mobilePhoto,
+      { id: 'others', type: 'text', tagName: 'h2', content: '寬版章節', hiddenOn: ['mobile'] },
+      { id: 'mobile', type: 'text', tagName: 'h2', content: '報名須知', attributes: { id: '' } },
+    ])
+    const original = h.engine.getTree()
+    const labels = Array.from(h.section.options, (option) => option.textContent)
+    expect(labels).toEqual(['選擇區段…', 'H2 · 報名須知'])
+    h.section.value = 'mobile'
+    h.section.dispatchEvent(new Event('change'))
+    expect(h.node('mobile').attributes?.id).toBe('報名須知')
+    expect(h.parent().attributes?.href).toBe('#' + encodeURIComponent('報名須知'))
+    h.engine.undo()
+    expect(h.engine.getTree()).toBe(original)
+  })
+
+  it('可依錨點篩選目的地，搜尋本身不包裝圖片或增加復原紀錄', () => {
+    const sections = Array.from({ length: 9 }, (_, i): ComponentNode => ({
+      id: 'chapter-' + i,
+      type: 'section',
+      name: '內容 ' + (i + 1),
+      attributes: { id: 'part-' + (i + 1) },
+    }))
+    const h = setup([photo, ...sections])
+    const root = h.engine.getTree()
+    const filter = h.field.el.querySelector<HTMLInputElement>('.sigil-link-target-filter input')!
+    expect(filter.closest('[hidden]')).toBeNull()
+    filter.value = '#part-9'
+    filter.dispatchEvent(new Event('input', { bubbles: true }))
+    expect(Array.from(h.section.options, (option) => option.textContent)).toEqual([
+      '選擇區段…',
+      '內容 9',
+    ])
+    expect(h.engine.getTree()).toBe(root)
+    h.section.value = 'chapter-8'
+    h.section.dispatchEvent(new Event('change'))
+    expect(h.parent().attributes?.href).toBe('#part-9')
+    h.engine.undo()
+    expect(h.engine.getTree()).toBe(root)
+  })
+
   it('草稿與無效網址不改文件；Enter 套用、移除與復原都同步顯示', () => {
     const h = setup()
     const original = h.engine.getTree()

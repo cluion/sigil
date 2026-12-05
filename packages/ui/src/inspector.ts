@@ -8,9 +8,18 @@ import type {
   RichTextResolver,
 } from '@cluion/sigil-core'
 import { createId, findNode, type ComponentNode } from '@cluion/sigil-core'
-import { createFAQFields, type FAQEditingOptions } from './faq-fields.js'
-import { createColorField } from './color-field.js'
+import { createComponentHeading } from './component-heading.js'
+import { createDeviceVisibilityField, preserveDeviceVisibilityFocus } from './device-visibility.js'
+import type { DeclarationComparisonSession } from './device-declaration-comparison.js'
+import { mountDeviceStyleDeclarations } from './device-style-declarations.js'
+import { createListFields } from './list-fields.js'
+import type { CreateEventAgendaItem } from './event-agenda-fields.js'
+import type { CreateContactDetail } from './contact-fields.js'
+import type { CreateQuotation } from './quotation-fields.js'
+import { createFAQFields, createFAQTools, type FAQEditingOptions } from './faq-fields.js'
+import { createColorField, type PageColorFieldAction } from './color-field.js'
 import { createTypographyFields, preserveTypographyFocus } from './typography-fields.js'
+import { createSizeFields, preserveSizeFocus } from './size-fields.js'
 import type { AcceptsTypographyValue } from './typography.js'
 import {
   bindBoxShorthand,
@@ -22,6 +31,7 @@ import { createAnchorField } from './anchor-field.js'
 import { createGridColumns, supportsGridColumns } from './grid-columns.js'
 import { createGridItem } from './grid-item.js'
 import { createFlexWrapField, readFlexDirection, setFlexDirection } from './flex-wrap-field.js'
+import { flexDirectionChoices, flexMainAxisChoices, flexCrossAxisChoices } from './flex-options.js'
 import {
   createLayoutGapField,
   gapValidationMessage,
@@ -30,18 +40,29 @@ import {
 } from './layout-gap-field.js'
 import { setUniformGap } from './layout-gap.js'
 import { bindStyleDraft } from './style-draft.js'
-import { renameLayer } from './layers.js'
+import { mountStyleSearch, type StyleSearchField } from './style-search.js'
+import { createLayerRenameForm } from './layer-rename.js'
 import { createImageFraming, supportsImageFraming } from './image-framing.js'
 import { createPropForm } from './form.js'
 import { subscribeLocale, uiText } from './i18n.js'
-import { createImageFields, createImageReplacement } from './image-fields.js'
+import { createImageFields, createImageReplacement, type ReplaceImage } from './image-fields.js'
+import type { PreparePageImageLocation } from './page-images.js'
+import { createFigureCaptionField } from './figure-caption-field.js'
+import { createAlbumPhotoActions } from './album-order-dialog.js'
+import type { FigureCaptionOptions } from './figure-caption.js'
 import { createImageLinkField } from './image-link-field.js'
 import { readImageLink } from './image-link.js'
 import { richTextSummary } from './rich-text.js'
 import { mountTextFormat } from './text-format.js'
 import { canEditPlainContent, createTextContent } from './text-content.js'
-import { createLinkFields, isNativeLink } from './link-fields.js'
-import { createStyleTransfer } from './style-transfer.js'
+import { createLinkFields, isNativeLink, supportsLinkSettings } from './link-fields.js'
+import type { LinkTargetVisit } from './link-target-visit.js'
+import type { LinkTargetViewport } from './link-target-reveal.js'
+import {
+  createStyleTransfer,
+  type PrepareStyleBrush,
+  type StylePresetCommands,
+} from './style-transfer.js'
 import {
   clearDeviceStyles,
   decorateStyleControl,
@@ -63,29 +84,60 @@ function hasAnchorShortcut(node: ComponentNode): boolean {
 }
 
 export interface InspectorOptions {
+  preparePageImageLocation?: PreparePageImageLocation
+  /** 同一引擎的編輯畫布，供預覽批次變更或直接刷樣式。 */
+  canvasFrame?: HTMLIFrameElement
+  acceptsStyleDeclaration?(property: string, value: string): boolean
+  /** 開始刷樣式前暫時收起面板，可回傳在確認或取消後還原面板的函式。 */
+  prepareStyleBrush?: PrepareStyleBrush
+  /** 樣式預設的本機儲存範圍，false 僅保留在目前面板。 */
+  stylePresetStorageKey?: string | false
+  onStylePresetsChange?(): void
   /** 檢查文字樣式是否可在宿主儲存。 */
   acceptsTypographyValue?: AcceptsTypographyValue
   /** 檢查單邊間距是否可在宿主儲存。 */
   acceptsSpacingValue?: (value: string) => boolean
   /** 檢查色值是否可在宿主儲存。 */
   acceptsColorValue?: (value: string) => boolean
+  pageColorAction?: PageColorFieldAction
   /** 檢查通過瀏覽器語法驗證的自訂欄寬是否可在宿主儲存。 */
   acceptsCustomGridTracks?: (value: string) => boolean
-  onRevealLinkTarget?: () => void
+  onRevealLinkTarget?: (visit: LinkTargetVisit) => void
+  linkTargetViewport?: LinkTargetViewport
+  onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
+  /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
+  mayReloadListFrames?: (listId: string) => boolean
+  /** 從清單內容欄選取項目或返回清單時，在畫布捲動至選取處。 */
+  revealListSelection?: () => void
+  createEventAgendaItem?: CreateEventAgendaItem
+  createContactDetail?: CreateContactDetail
+  createQuotation?: CreateQuotation
   faq?: FAQEditingOptions
   getShortcodeSchema?: (name: string) => PropSchema[] | undefined
   richText?: RichTextResolver
   assets?: AssetStore
+  /** 檢查手機版圖片網址是否可由宿主儲存。 */
+  acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
+  acceptsGalleryCaption?: FigureCaptionOptions['acceptsGalleryCaption']
+  validateGalleryDocument?: FigureCaptionOptions['validateGalleryDocument']
+  onAlbumPhotosAdded?(count: number): void
   i18n?: I18n
   device?: ResponsiveDevice
+  /** 宿主切換畫布後，應同步呼叫面板的 setDevice。 */
+  onStyleDeviceRequest?: (device: ResponsiveDevice) => void
   /** select optionsFrom 用的非同步能力 */
   fetchJSON?: (url: string, signal?: AbortSignal) => Promise<unknown>
 }
 
 export interface InspectorHandle {
   setDevice(device: ResponsiveDevice): void
+  stylePresetCommands?: StylePresetCommands
+  /** Show responsive styles and optionally focus the search or a CSS property. */
+  openStyles?: (id: string, focus?: 'search' | { property: string }) => void
   /** Open the asset picker for the selected image and return its close callback. */
-  replaceImage?: (id: string, trigger: HTMLElement) => (() => void) | undefined
+  replaceImage?: ReplaceImage
+  canAddAlbumPhotos?: () => boolean
+  addAlbumPhotos?: (trigger?: HTMLElement) => void
   openImageFraming?: (id: string) => void
   openImageLink?: (id: string) => void
   openLeadingText?: (id: string) => void
@@ -114,10 +166,18 @@ export function createInspector(
   body.id = `sigil-inspector-${createId()}`
   body.setAttribute('role', 'tabpanel')
 
+  const head = document.createElement('h3')
+  head.className = 'sigil-inspector-head'
+  const heading = createComponentHeading(head, engine, opts)
+
   let tab: InspectorTab = 'content'
   let device: ResponsiveDevice = opts?.device ?? 'desktop'
+  const declarationComparison: DeclarationComparisonSession = {}
+  let revealDeclaration: ((property: string) => void) | undefined
   let destroyed = false
-  const imageReplacement = createImageReplacement(engine, opts)
+  const imageReplacement = createImageReplacement(engine, opts, () => device)
+  const figureCaption = createFigureCaptionField(engine, opts)
+  const albumActions = createAlbumPhotoActions(engine, container, opts)
   const tabBtns: Record<InspectorTab, HTMLButtonElement> = {
     content: makeTab('content', uiText(opts?.i18n, 'inspector.tab_content', '內容')),
     style: makeTab('style', uiText(opts?.i18n, 'inspector.tab_style', '樣式')),
@@ -179,9 +239,13 @@ export function createInspector(
   }
 
   const openStyleSections = new Set(['layout'])
-  const styleTransfer = createStyleTransfer(engine, opts?.i18n)
+  const recentStyleFields: string[] = []
+  const styleTransfer = createStyleTransfer(engine, opts)
+  const list = createListFields(engine, opts)
+  const faqTools = createFAQTools(engine, container, opts)
   const contentDisposers: (() => void)[] = []
   const contentLocaleRefreshers: (() => void)[] = []
+  let rename: { id: string; form: ReturnType<typeof createLayerRenameForm> } | undefined
 
   function openImageFraming(id: string): void {
     if (destroyed || engine.getSelection() !== id) return
@@ -194,7 +258,7 @@ export function createInspector(
   function openLinkSettings(id: string, focus: 'kind' | 'address' = 'kind'): void {
     if (destroyed || engine.getSelection() !== id) return
     const node = findNode(engine.getTree(), id)
-    if (!node || !isNativeLink(node)) return
+    if (!node || !supportsLinkSettings(engine.getTree(), node, opts)) return
     tabBtns.content.click()
     const selector = focus === 'address' ? '.sigil-link-address input' : '[data-link-kind]'
     const field = body.querySelector<HTMLInputElement | HTMLSelectElement>(selector)
@@ -231,11 +295,18 @@ export function createInspector(
   }
 
   function disposeContent(): void {
+    list.detach()
+    revealDeclaration = undefined
     for (const dispose of contentDisposers.splice(0)) dispose()
     contentLocaleRefreshers.length = 0
   }
 
-  function addShortcut(className: string, key: string, fallback: string, open: () => void): void {
+  function addShortcut(
+    className: string,
+    key: string,
+    fallback: string,
+    open: () => void,
+  ): HTMLButtonElement {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'sigil-btn sigil-btn--ghost ' + className
@@ -247,14 +318,36 @@ export function createInspector(
     body.append(button)
     contentLocaleRefreshers.push(caption)
     contentDisposers.push(() => button.removeEventListener('click', open))
+    return button
+  }
+
+  function stopRenaming(restoreFocus = false): void {
+    if (!rename) return
+    const { form } = rename
+    rename = undefined
+    form.destroy()
+    const button = body.querySelector<HTMLButtonElement>('.sigil-rename-layer')
+    if (!button) return
+    button.hidden = false
+    if (restoreFocus && button.isConnected && !button.closest('[hidden],[inert]'))
+      button.focus({ preventScroll: true })
   }
 
   function render(): void {
     if (destroyed) return
+    const id = engine.getSelection()
+    const node = id ? findNode(engine.getTree(), id) : null
+    const refocusCaption = figureCaption.preserveFocus()
+    figureCaption.bind(tab === 'content' ? node : null)
+    albumActions.bind(tab === 'content' ? node : null)
+    if (tab !== 'advanced' || rename?.id !== id) stopRenaming()
+    const refocusFAQ = faqTools.review.preserveFocus(body)
     const refocusStyle =
       preserveTypographyFocus(body, engine.getSelection()) ??
+      preserveSizeFocus(body, engine.getSelection()) ??
       preserveBoxSpacingFocus(body, engine.getSelection()) ??
-      preserveLayoutFocus(body, engine.getSelection())
+      preserveLayoutFocus(body, engine.getSelection()) ??
+      preserveDeviceVisibilityFocus(body, engine.getSelection())
     const active = document.activeElement
     const restoreFormat =
       active instanceof HTMLSelectElement &&
@@ -263,9 +356,12 @@ export function createInspector(
     syncTabs()
     styleTransfer.detach()
     disposeContent()
-    body.replaceChildren()
-    const id = engine.getSelection()
+    // Keep the live input mounted while an undo or a tree update refreshes the other fields.
+    if (rename) {
+      for (const child of Array.from(body.children)) if (child !== rename.form.el) child.remove()
+    } else body.replaceChildren()
     if (!id) {
+      heading.show(null)
       const empty = document.createElement('div')
       empty.className = 'sigil-empty'
       const t = document.createElement('p')
@@ -291,24 +387,26 @@ export function createInspector(
       })
       return
     }
-    const node = findNode(engine.getTree(), id)
     if (!node) return
 
-    const head = document.createElement('div')
-    head.className = 'sigil-inspector-head'
-    head.textContent = node.name?.trim() || node.type
-    body.appendChild(head)
+    heading.show(node)
+    body.prepend(head)
 
     if (tab === 'content') {
-      renderContent(
-        body,
-        engine,
-        node,
-        opts,
-        (fn) => contentDisposers.push(fn),
-        (fn) => contentLocaleRefreshers.push(fn),
-        imageReplacement.replaceImageAttributes,
-      )
+      if (!list.mount(body, node))
+        renderContent(
+          body,
+          engine,
+          node,
+          faqTools,
+          opts,
+          (fn) => contentDisposers.push(fn),
+          (fn) => contentLocaleRefreshers.push(fn),
+          imageReplacement.replaceImageAttributes,
+          [figureCaption.el, ...albumActions.elements],
+        )
+      refocusCaption?.()
+      refocusFAQ?.()
       if (restoreFormat)
         body.querySelector<HTMLSelectElement>('[data-text-format]')?.focus({ preventScroll: true })
       if (supportsImageFraming(node)) {
@@ -327,24 +425,50 @@ export function createInspector(
         })
       }
     } else if (tab === 'style') {
-      renderStyle(
+      revealDeclaration = renderStyle(
         body,
         engine,
         node,
         device,
         openStyleSections,
+        recentStyleFields,
         styleTransfer,
         (fn) => contentDisposers.push(fn),
+        declarationComparison,
         opts,
+        opts?.onStyleDeviceRequest &&
+          ((target, property) => {
+            if (device !== target) opts.onStyleDeviceRequest?.(target)
+            if (device === target && tab === 'style' && engine.getSelection() === node.id)
+              revealDeclaration?.(property)
+          }),
       )
       refocusStyle?.()
     } else {
-      addShortcut('sigil-rename-layer', 'layers.rename', '重新命名圖層', () => {
+      const button = addShortcut('sigil-rename-layer', 'layers.rename', '重新命名圖層', () => {
+        if (
+          destroyed ||
+          rename ||
+          engine.getSelection() !== id ||
+          button.closest('[hidden],[inert]')
+        )
+          return
         const current = findNode(engine.getTree(), id)
-        if (current) renameLayer(engine, current, opts?.i18n)
+        if (!current) return
+        const form = createLayerRenameForm(engine, current, {
+          document: body.ownerDocument,
+          i18n: opts?.i18n,
+          richText: opts?.richText,
+          onClose: () => stopRenaming(true),
+        })
+        rename = { id, form }
+        button.after(form.el)
+        button.hidden = true
+        form.focus()
       })
+      button.hidden = !!rename
       if (!node.shortcode) {
-        const anchor = createAnchorField(engine, node, opts?.i18n)
+        const anchor = createAnchorField(engine, node, opts?.i18n, opts?.onInspectAnchorReferences)
         body.append(anchor.el)
         contentDisposers.push(anchor.destroy)
         contentLocaleRefreshers.push(anchor.refreshLocale)
@@ -356,16 +480,22 @@ export function createInspector(
   }
 
   const unsub = engine.subscribe((ev) => {
+    if (ev.type === 'selection' && ev.id !== declarationComparison.current?.nodeId)
+      declarationComparison.current = undefined
     if (ev.type === 'selection' || ev.type === 'tree') {
       render()
     } else if (ev.type === 'patch') {
       const selection = engine.getSelection()
       if (ev.patch.type === 'replace' && selection && findNode(ev.patch.node, selection)) render()
-      if (ev.patch.type === 'update' && ev.patch.name !== undefined && ev.patch.id === selection) {
-        const node = findNode(engine.getTree(), ev.patch.id)
-        const head = body.querySelector<HTMLElement>('.sigil-inspector-head')
-        if (node && head) head.textContent = node.name?.trim() || node.type
-      }
+      else if (
+        tab === 'content' &&
+        ev.patch.type === 'update' &&
+        ev.patch.id === selection &&
+        ev.patch.tagName &&
+        (ev.patch.tagName.toLowerCase() === 'a' || body.querySelector('[data-link-kind]'))
+      )
+        render()
+      else heading.refresh(ev.patch)
     }
   })
   const unsubLocale = subscribeLocale(opts?.i18n, () => {
@@ -373,12 +503,30 @@ export function createInspector(
     tabBtns.style.textContent = uiText(opts?.i18n, 'inspector.tab_style', '樣式')
     tabBtns.advanced.textContent = uiText(opts?.i18n, 'inspector.tab_advanced', '進階')
     if (tab !== 'style') {
+      heading.refresh()
+      list.refreshLocale()
+      figureCaption.refreshLocale()
       for (const refresh of contentLocaleRefreshers) refresh()
     } else render()
   })
   render()
   return {
     replaceImage: imageReplacement.replaceImage,
+    stylePresetCommands: styleTransfer.presetCommands(container.ownerDocument),
+    canAddAlbumPhotos: albumActions.canAdd,
+    addAlbumPhotos: albumActions.addPhotos,
+    openStyles(id, focus) {
+      if (destroyed || engine.getSelection() !== id) return
+      tabBtns.style.click()
+      if (typeof focus === 'object' && revealDeclaration) {
+        revealDeclaration(focus.property)
+        return
+      }
+      const search =
+        focus === 'search' && body.querySelector<HTMLElement>('.sigil-style-search input')
+      if (search) search.focus()
+      else tabBtns.style.focus({ preventScroll: true })
+    },
     openImageFraming,
     openImageLink,
     openLeadingText,
@@ -392,9 +540,14 @@ export function createInspector(
     destroy() {
       if (destroyed) return
       destroyed = true
+      faqTools.destroy()
+      stopRenaming()
       imageReplacement.destroy()
+      figureCaption.destroy()
+      albumActions.destroy()
       styleTransfer.destroy()
       disposeContent()
+      list.destroy()
       unsub()
       unsubLocale()
     },
@@ -405,14 +558,16 @@ function renderContent(
   container: HTMLElement,
   engine: Engine,
   node: ComponentNode,
+  faqTools: ReturnType<typeof createFAQTools>,
   opts?: InspectorOptions,
   registerDestroy?: (fn: () => void) => void,
   registerLocaleRefresh?: (fn: () => void) => void,
   replaceImage?: InspectorHandle['replaceImage'],
+  photoControls?: readonly HTMLElement[],
 ): void {
   const isRichText = opts?.richText?.supports(node) ?? false
   if (!isRichText) {
-    const faq = createFAQFields(container, engine, node, opts?.faq, opts?.i18n)
+    const faq = createFAQFields(container, engine, node, faqTools, opts?.faq, opts?.i18n)
     if (faq) {
       registerDestroy?.(faq.destroy)
       registerLocaleRefresh?.(faq.refreshLocale)
@@ -457,20 +612,20 @@ function renderContent(
       registerLocaleRefresh?.(format.refreshLocale)
     }
   }
-  if (isNativeLink(node)) {
-    const link = createLinkFields(engine, node, opts?.i18n, opts?.onRevealLinkTarget)
+  if (supportsLinkSettings(engine.getTree(), node, opts)) {
+    const link = createLinkFields(engine, node, opts)
     container.append(link.el)
     registerDestroy?.(link.destroy)
     registerLocaleRefresh?.(link.refreshLocale)
   }
   if (node.type === 'image' && !isRichText) {
     const pick = supportsImageFraming(node) || opts?.assets ? replaceImage : undefined
-    const fields = createImageFields(engine, node, pick, opts?.i18n)
+    const fields = createImageFields(engine, node, pick, opts, photoControls)
     container.append(...fields.elements)
     registerDestroy?.(fields.destroy)
     registerLocaleRefresh?.(fields.refreshLocale)
     if (supportsImageFraming(node)) {
-      const imageLink = createImageLinkField(engine, node, opts?.i18n, opts?.richText)
+      const imageLink = createImageLinkField(engine, node, opts?.i18n, opts?.richText, opts)
       container.append(imageLink.el)
       registerDestroy?.(imageLink.destroy)
       registerLocaleRefresh?.(imageLink.refreshLocale)
@@ -558,8 +713,6 @@ const styleLabels: Record<string, StyleCaption> = {
   gap: ['項目間距', 'Item gap'],
   margin: ['外距', 'Margin'],
   padding: ['內距', 'Padding'],
-  width: ['寬度', 'Width'],
-  height: ['高度', 'Height'],
   'text-align': ['文字對齊', 'Text alignment'],
   color: ['文字顏色', 'Text color'],
   'background-color': ['背景顏色', 'Background color'],
@@ -567,12 +720,6 @@ const styleLabels: Record<string, StyleCaption> = {
   'border-radius': ['圓角', 'Corner radius'],
   'box-shadow': ['陰影', 'Shadow'],
 }
-
-const alignChoices: readonly StyleChoice[] = [
-  ['flex-start', '起點', 'Start'],
-  ['center', '置中', 'Center'],
-  ['flex-end', '終點', 'End'],
-]
 
 const styleChoices: Record<string, readonly StyleChoice[]> = {
   display: [
@@ -584,23 +731,9 @@ const styleChoices: Record<string, readonly StyleChoice[]> = {
     ['grid', '格線', 'Grid'],
     ['none', '隱藏', 'Hidden'],
   ],
-  'flex-direction': [
-    ['row', '橫向', 'Row'],
-    ['column', '直向', 'Column'],
-    ['row-reverse', '反向橫排', 'Reverse row'],
-    ['column-reverse', '反向直排', 'Reverse column'],
-  ],
-  'justify-content': [
-    ...alignChoices,
-    ['space-between', '兩端對齊', 'Space between'],
-    ['space-around', '項目兩側均分', 'Space around'],
-    ['space-evenly', '全部間距相等', 'Space evenly'],
-  ],
-  'align-items': [
-    ['stretch', '拉伸', 'Stretch'],
-    ...alignChoices,
-    ['baseline', '文字基線', 'Text baseline'],
-  ],
+  'flex-direction': flexDirectionChoices,
+  'justify-content': flexMainAxisChoices,
+  'align-items': flexCrossAxisChoices,
   gap: [
     ['0', '無間距', 'None'],
     ['0.5rem', '緊湊', 'Compact'],
@@ -625,15 +758,20 @@ function renderStyle(
   node: ComponentNode,
   device: ResponsiveDevice,
   expanded: Set<string>,
+  recentStyleFields: string[],
   styleTransfer: ReturnType<typeof createStyleTransfer>,
   registerDestroy: (dispose: () => void) => void,
+  declarationComparison: DeclarationComparisonSession,
   options?: InspectorOptions,
-): void {
+  onRevealDeclaration?: (device: ResponsiveDevice, property: string) => void,
+): (property: string) => void {
   const i18n = options?.i18n
   const listeners = new AbortController()
   const { signal } = listeners
   registerDestroy(() => listeners.abort())
   const refreshers: ((current: ComponentNode) => void)[] = []
+  const sections = new Map<HTMLElement, HTMLButtonElement>()
+  const nestedSearchFields: StyleSearchField[] = []
   function watch(refresh: (current: ComponentNode) => void): void {
     refresh(node)
     refreshers.push(refresh)
@@ -658,8 +796,11 @@ function renderStyle(
   contextHint.textContent = inheritanceLabel(device, i18n)
   context.append(contextTitle, contextHint)
   container.appendChild(context)
+  const visibility = createDeviceVisibilityField(engine, node, i18n)
+  container.appendChild(visibility.el)
+  registerDestroy(visibility.destroy)
   if (supportsImageFraming(node)) {
-    const framing = createImageFraming(engine, node, device, i18n)
+    const framing = createImageFraming(engine, node, device, i18n, options?.canvasFrame)
     container.appendChild(framing.el)
     registerDestroy(framing.destroy)
   }
@@ -691,6 +832,7 @@ function renderStyle(
     )
     heading.appendChild(toggle)
     container.append(heading, body)
+    sections.set(body, toggle)
     return body
   }
 
@@ -957,6 +1099,7 @@ function renderStyle(
       options?.acceptsSpacingValue,
     )
     gaps.append(separate.el)
+    nestedSearchFields.push(...separate.searchFields)
     registerDestroy(separate.destroy)
   }
   layout.append(flex, gaps)
@@ -1018,13 +1161,26 @@ function renderStyle(
       options?.acceptsSpacingValue,
     )
     layout.append(spacing.el)
+    nestedSearchFields.push(...spacing.searchFields)
     watch(spacing.refresh)
     registerDestroy(spacing.destroy)
   }
   addSides('padding')
   textField(layout, 'margin')
   addSides('margin')
-  for (const prop of ['width', 'height']) textField(layout, prop)
+  const sizes = createSizeFields({
+    engine,
+    node,
+    device,
+    signal,
+    expanded,
+    i18n,
+    accepts: options?.acceptsStyleDeclaration,
+    liveSize: true,
+  })
+  layout.append(sizes.el)
+  nestedSearchFields.push(...sizes.searchFields)
+  watch(sizes.refresh)
 
   function colorField(parent: HTMLElement, property: 'color' | 'background-color'): void {
     const control = createColorField(
@@ -1035,6 +1191,7 @@ function renderStyle(
       label(property),
       i18n,
       options?.acceptsColorValue,
+      options?.pageColorAction,
     )
     parent.append(control.el)
     registerDestroy(control.destroy)
@@ -1047,6 +1204,7 @@ function renderStyle(
     signal,
     i18n,
     options?.acceptsTypographyValue,
+    options?.acceptsStyleDeclaration,
   )
   typography.append(typeFields.el)
   watch(typeFields.refresh)
@@ -1055,6 +1213,26 @@ function renderStyle(
   const appearance = section('appearance', '外觀')
   colorField(appearance, 'background-color')
   for (const prop of ['border', 'border-radius', 'box-shadow']) textField(appearance, prop)
+
+  const styleSearch = mountStyleSearch(
+    context,
+    sections,
+    nestedSearchFields,
+    recentStyleFields,
+    signal,
+    i18n,
+  )
+  watch(styleSearch.refresh)
+  const declarations = mountDeviceStyleDeclarations(
+    context,
+    engine,
+    node,
+    device,
+    expanded,
+    styleSearch.findField,
+    { signal, i18n, onReveal: onRevealDeclaration, comparison: declarationComparison },
+  )
+  watch(declarations.refresh)
 
   const reset = document.createElement('button')
   reset.type = 'button'
@@ -1069,6 +1247,7 @@ function renderStyle(
     reset.disabled = !!current.locked || !styles || !Object.keys(styles).length
   })
   container.appendChild(reset)
+  return declarations.reveal
 }
 
 function renderAdvanced(

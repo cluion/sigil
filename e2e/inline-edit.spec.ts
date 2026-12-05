@@ -11,6 +11,59 @@ const edit = (page: Page) =>
     .getByRole('toolbar', { name: '元件操作', exact: true })
     .getByRole('button', { name: '編輯文字', exact: true })
 
+test('SDK edits a button destination and leaves controls with a host action as buttons', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?button-links')
+  const action = page.locator('.sigil-selection-toolbar').getByRole('button', { name: 'Edit link' })
+  const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+  const source = page
+    .frameLocator('.sigil-canvas-iframe')
+    .locator('[data-sigil-id="button-contact"]')
+  await tree
+    .getByRole('treeitem', { name: 'Open the registration dialog', exact: true })
+    .press('Enter')
+  await expect(action).toBeHidden()
+  await tree.getByRole('treeitem', { name: 'Contact the workshop', exact: true }).press('Enter')
+  await action.press('Enter')
+  const kind = page.getByRole('combobox', { name: 'Link type', exact: true })
+  await expect(kind).toBeFocused()
+  await kind.selectOption('email')
+  const email = page.getByRole('textbox', { name: 'Email address', exact: true })
+  await email.fill('studio@example.org')
+  await email.press('Enter')
+  await expect(source).toHaveAttribute('href', 'mailto:studio@example.org')
+  await expect(email).toBeFocused()
+
+  await kind.selectOption('url')
+  const address = page.getByRole('textbox', { name: 'Link address', exact: true })
+  await address.fill('/workshop')
+  await address.press('Enter')
+  const newTab = page.getByRole('checkbox', { name: 'Open in a new tab', exact: true })
+  await newTab.press('Space')
+  await expect(source).toHaveAttribute('target', '_blank')
+  await expect(source).toHaveAttribute('rel', 'noopener')
+  await page.getByLabel('Link to section', { exact: true }).selectOption('heading')
+  const reveal = page.getByRole('button', { name: 'Show section on canvas', exact: true })
+  await reveal.press('Enter')
+  await expect(
+    page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="heading"]'),
+  ).toHaveAttribute('data-sigil-selected', '1')
+  await page.getByRole('button', { name: 'Back to link source', exact: true }).press('Enter')
+  await expect(source).toHaveAttribute('data-sigil-selected', '1')
+  await expect(reveal).toBeFocused()
+  await page
+    .getByRole('button', { name: 'Remove link and restore button', exact: true })
+    .press('Enter')
+  await expect(source).toHaveAttribute('type', 'button')
+  await expect(source).not.toHaveAttribute('href')
+  await expect(source).not.toHaveAttribute('target')
+  await expect(kind).toBeFocused()
+  expect(errors).toEqual([])
+})
+
 async function activateLayer(page: Page, name: string) {
   const tree = page.getByRole('tree', { name: '圖層', exact: true })
   const item = (label: string) => tree.getByRole('treeitem', { name: label, exact: true })
@@ -181,7 +234,9 @@ for (const width of [375, 320]) {
       await expect(linkCaption).toBeVisible()
       expect(await linkCaption.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
       const linkActions = await actionSizes(selection)
-      expect(linkActions).toHaveLength(8)
+      expect(linkActions.map(({ label }) => label)).toEqual(
+        expect.arrayContaining(['選取父層', '編輯文字', '編輯連結', '組成容器']),
+      )
       expect(new Set(linkActions.map(({ rect }) => Math.round(rect.y))).size).toBeLessThanOrEqual(2)
       for (const { label, rect } of linkActions) {
         expect(Math.min(rect.width, rect.height), label ?? '').toBeGreaterThanOrEqual(44)

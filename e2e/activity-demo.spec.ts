@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 import { pathToFileURL } from 'node:url'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
@@ -67,7 +68,7 @@ const titleLayer = (page: Page) => activityLayer(page, ['活動頁', '主視覺'
 const insertAfterSelection = (page: Page) =>
   page
     .getByRole('toolbar', { name: '元件操作' })
-    .getByRole('button', { name: '在下方新增區塊', exact: true })
+    .getByRole('button', { name: '在此新增區塊', exact: true })
 
 function faqLibrary(page: Page) {
   const library = page.locator('.sigil-blocks-panel')
@@ -216,6 +217,14 @@ test('鍵盤新增標題區塊並進入文字格式選單，復原與存檔保�
   await insertAfterSelection(page).press('Enter')
   const library = page.locator('.sigil-blocks-panel')
   const search = library.getByRole('searchbox', { name: '搜尋區塊' })
+  const position = library.getByRole('combobox', { name: '插入位置' })
+  await expect(position).toBeFocused()
+  await expect(position).toHaveValue('after')
+  await page.keyboard.press('Tab')
+  await expect(library.getByRole('button', { name: '取消', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(library.getByRole('button', { name: '只看已釘選', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(search).toBeFocused()
   await search.fill('heading')
   await library.getByRole('button', { name: '插入 標題', exact: true }).press('Enter')
@@ -418,6 +427,9 @@ test('從畫布調整文字排版，整組套用與復原後仍可單獨編輯�
     })
   }
   await save.press('Enter')
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
   await expect(save).toBeDisabled()
   await page.reload()
   await expect.poll(() => readTypography(title)).toEqual(heading)
@@ -744,6 +756,7 @@ test('四邊間距可從現有簡寫單獨調整，保留其他三邊並一次�
   await expect(bottom).toHaveValue('1.5rem')
   await page.emulateMedia({ colorScheme: 'dark' })
   await expect(page.locator('.sigil-app')).toHaveClass(/sigil-theme-dark/)
+  await expect(page.locator('.host-header')).toHaveCSS('background-color', 'rgb(29, 35, 46)')
   const errorColors = []
   for (const control of [bottom, shorthand]) {
     const previous = await control.inputValue()
@@ -793,6 +806,7 @@ test('四邊間距可從現有簡寫單獨調整，保留其他三邊並一次�
   })
   await page.emulateMedia({ colorScheme: 'light' })
   await expect(page.locator('.sigil-app')).not.toHaveClass(/sigil-theme-dark/)
+  await expect(page.locator('.host-header')).toHaveCSS('background-color', 'rgb(255, 255, 255)')
   await bottom.fill('52px')
   await bottom.press('Enter')
   const asymmetric = ['8px', '24px', '52px', '24px']
@@ -1001,8 +1015,11 @@ test('元件路徑可從深層按鈕跳到區段，並隨改名、搬移與復�
 
   await cta.press('Enter')
   const rename = '工作坊介紹'
-  page.once('dialog', (dialog) => dialog.accept(rename))
   await page.getByRole('treeitem', { name: '活動簡介', exact: true }).press('F2')
+  const renameInput = page.getByRole('textbox', { name: '圖層名稱', exact: true })
+  await expect(renameInput).toHaveValue('活動簡介')
+  await renameInput.fill(rename)
+  await renameInput.press('Enter')
   await expect(ancestors).toHaveText(['活動頁', '主視覺', rename])
   await expect(current).toHaveText('主要行動')
   await undo.click()
@@ -1717,6 +1734,21 @@ test('英文暗色介面的頁面連結可辨識隱藏區段中的目的地', as
   await expect(
     links.getByRole('button', { name: 'Inspect link Contact the studio' }),
   ).toContainText('Email')
+  const search = links.getByRole('searchbox', { name: 'Search page links', exact: true })
+  await search.fill('STUDIO email')
+  await expect(links.getByRole('status')).toHaveText('Matching links: 1')
+  const downloading = page.waitForEvent('download')
+  await links.getByRole('button', { name: 'Download TSV (1)', exact: true }).click()
+  const report = await readFile(await (await downloading).path(), 'utf8')
+  expect(report.slice(1).split('\r\n')).toEqual([
+    'Link text\tContainer\tDestination\tStatus\tLink visible on\tAffected devices',
+    'Contact the studio\t""\tmailto:studio@example.test\tEmail\tDesktop, Tablet, Mobile\t""',
+  ])
+  await expect(links.getByText('Link list download started.', { exact: true })).toBeVisible()
+  await search.press('Enter')
+  await expect(links.getByRole('button', { name: 'Inspect link Contact the studio' })).toBeFocused()
+  await search.press('Escape')
+  await expect(links.getByRole('status')).toHaveText('Total links: 2 · Needs attention: 1')
   if (testInfo.project.name === 'chromium') {
     await page.screenshot({
       path: testInfo.outputPath('page-links-english-dark.png'),
@@ -1768,6 +1800,20 @@ test('5,000 節點的頁面連結分批顯示，篩選能直接找到末尾缺�
   await expect(details.getByRole('status').filter({ hasText: '共 101 個連結' })).toContainText(
     '1 個待處理',
   )
+  await expect(rows).toHaveCount(40)
+  const downloading = page.waitForEvent('download')
+  await details.getByRole('button', { name: '下載 TSV（101 筆）', exact: true }).press('Enter')
+  const report = await readFile(await (await downloading).path(), 'utf8')
+  const reportLines = report.split('\r\n')
+  expect(reportLines).toHaveLength(102)
+  expect(reportLines.at(-1)).toContain('導覽 4998\t""\t#missing\t找不到頁內目標')
+  await expect(rows).toHaveCount(40)
+  const search = details.getByRole('searchbox', { name: '搜尋頁面連結', exact: true })
+  await search.fill('導覽 4900 #top')
+  await expect(details.getByRole('status')).toHaveText('找到 1 個連結')
+  await expect(rows).toHaveAttribute('data-page-link-id', 'entry-4900')
+  await search.press('Escape')
+  await expect(search).toHaveValue('')
   await expect(rows).toHaveCount(40)
   await details.getByRole('button', { name: '顯示更多連結', exact: true }).press('Enter')
   await expect(rows).toHaveCount(80)
@@ -1905,7 +1951,7 @@ test('區塊庫釘選可跨分頁、重開，搜尋後能用鍵盤插在標題�
     await block.filter.press('Space')
     await expect(block.filter).toHaveAttribute('aria-pressed', 'true')
     await expect(block.results).toHaveCount(1)
-    await expect(block.library.getByText(/插入於「活動標題」下方/)).toBeVisible()
+    await expect(block.library.getByText(/插入於「活動標題」之後/)).toBeVisible()
     await block.search.fill('圖片')
     await expect(block.library.getByText('無符合區塊', { exact: true })).toBeVisible()
     await expect(block.results).toHaveCount(0)
@@ -1929,6 +1975,9 @@ test('區塊庫釘選可跨分頁、重開，搜尋後能用鍵盤插在標題�
     await page.getByRole('button', { name: '重做', exact: true }).click()
     await expect(block.afterTitle).toHaveAttribute('data-sigil-id', id!)
     await save.click()
+    await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+      '活動頁已儲存到此瀏覽器。',
+    )
     await expect(save).toBeDisabled()
     await page.reload()
     await expect(block.afterTitle).toHaveAttribute('data-sigil-id', id!)
@@ -2014,7 +2063,8 @@ test('鍵盤在所選標題下方新增區塊，可取消、復原與重開草�
   await insertAfter.press('Enter')
   const library = page.locator('.sigil-blocks-panel')
   const search = library.getByRole('searchbox', { name: '搜尋區塊' })
-  await expect(search).toBeFocused()
+  const position = library.getByRole('combobox', { name: '插入位置' })
+  await expect(position).toBeFocused()
   await expect(library.getByText(/活動標題/)).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(insertAfter).toBeFocused()
@@ -2023,6 +2073,12 @@ test('鍵盤在所選標題下方新增區塊，可取消、復原與重開草�
   await expect(save).toBeDisabled()
 
   await page.keyboard.press('Enter')
+  await expect(position).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(library.getByRole('button', { name: '取消', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(library.getByRole('button', { name: '只看已釘選', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(search).toBeFocused()
   await search.fill('文字')
   await page.keyboard.press('Tab')
@@ -2039,6 +2095,9 @@ test('鍵盤在所選標題下方新增區塊，可取消、復原與重開草�
   await page.getByRole('button', { name: '重做', exact: true }).press('Enter')
   await expect(afterTitle).toHaveText('文字')
   await save.press('Enter')
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
   await expect(save).toBeDisabled()
   await page.reload()
   await expect(afterTitle).toHaveText('文字')
@@ -2079,7 +2138,7 @@ test('標題大綱依章節順序用鍵盤定位，改字、變更層級與復�
   const allLayers = page.getByRole('button', { name: '所有圖層', exact: true })
   const headings = page.getByRole('button', { name: '標題大綱', exact: true })
   const outline = page.locator('.sigil-heading-outline')
-  const filter = outline.getByRole('searchbox', { name: '搜尋標題', exact: true })
+  const filter = outline.getByRole('searchbox', { name: '搜尋標題或區段', exact: true })
   const question = '沒有經驗也能參加嗎？'
   const result = outline.getByRole('button', { name: 'H3 ' + question, exact: true })
   const target = canvas(page).getByRole('heading', { level: 3, name: question, exact: true })
@@ -3687,7 +3746,7 @@ test.describe('本機活動頁觸控', () => {
     const layers = drawer.getByRole('button', { name: '圖層', exact: true })
     const headings = drawer.getByRole('button', { name: '標題大綱', exact: true })
     const outline = drawer.locator('.sigil-heading-outline')
-    const filter = outline.getByRole('searchbox', { name: '搜尋標題', exact: true })
+    const filter = outline.getByRole('searchbox', { name: '搜尋標題或區段', exact: true })
     const title = '需要自備工具嗎？'
     const result = outline.getByRole('button', { name: 'H3 ' + title, exact: true })
     const target = canvas(page).getByRole('heading', { level: 3, name: title, exact: true })
@@ -3998,7 +4057,8 @@ test.describe('本機活動頁觸控', () => {
     const dialog = page.getByRole('dialog', { name: '匯出 HTML' })
     for (const control of [
       ...(await dialog.getByRole('button').all()),
-      ...(await dialog.locator('summary').all()),
+      ...(await dialog.locator('summary:visible').all()),
+      dialog.getByRole('textbox', { name: '下載檔名', exact: true }),
     ]) {
       await expect(control).toBeInViewport({ ratio: 1 })
       const bounds = (await control.boundingBox())!
@@ -4007,6 +4067,6 @@ test.describe('本機活動頁觸控', () => {
     }
     const downloading = page.waitForEvent('download')
     await dialog.getByRole('button', { name: '下載 .html', exact: true }).tap()
-    expect((await downloading).suggestedFilename()).toBe('sigil-page.html')
+    expect((await downloading).suggestedFilename()).toBe('秋日設計工作坊.html')
   })
 })

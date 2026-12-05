@@ -59,7 +59,7 @@ function anchor(extra: Partial<ComponentNode> = {}): ComponentNode {
 
 describe('圖片原生連結', () => {
   it('圖層及元件路徑以中英文命名，能從圖片選取整個連結，保留作者名稱或無障礙標籤', () => {
-    const engine = page(image)
+    const engine = page({ ...image, attributes: { ...image.attributes, alt: '' } })
     setImageLink(engine, 'photo', '/event')
     const id = state(engine).link!.id
     const i18n = createI18n({

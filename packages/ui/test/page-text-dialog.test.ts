@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, createI18n, type ComponentNode } from '@cluion/sigil-core'
-import { openPageTextDialog } from '../src/index.js'
+import { openPageTextDialog, type ReturnToPageTextResults } from '../src/index.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
@@ -20,11 +20,15 @@ const children: ComponentNode[] = [
 ]
 function fixture(
   nodes = children,
-  options: Partial<Parameters<typeof openPageTextDialog>[0]> = {},
+  options: Partial<Omit<Parameters<typeof openPageTextDialog>[0], 'engine'>> & {
+    engine?: ReturnType<typeof createEngine>
+  } = {},
 ) {
-  const engine = createEngine({
-    doc: { version: 1, root: { id: 'root', type: 'section', children: nodes } },
-  })
+  const engine =
+    options.engine ??
+    createEngine({
+      doc: { version: 1, root: { id: 'root', type: 'section', children: nodes } },
+    })
   const mount = document.createElement('div')
   const trigger = document.createElement('button')
   mount.append(trigger)
@@ -33,7 +37,7 @@ function fixture(
   const handle = openPageTextDialog({ mount, engine, initialQuery: '春天', trigger, ...options })
   cleanups.push(() => {
     handle.close()
-    engine.destroy()
+    if (!options.engine) engine.destroy()
     mount.remove()
   })
   const dialog = mount.querySelector('dialog')!
@@ -73,7 +77,324 @@ function fixture(
   }
 }
 
+function reviewSession(nodes: ComponentNode[], initialQuery = '春天', initialMatchCase = false) {
+  let returnToResults: ((nodeId?: string) => void) | undefined
+  let resumed: ReturnType<typeof fixture>
+  const ui = fixture(nodes, {
+    initialQuery,
+    initialMatchCase,
+    onEditMatch(_match, back) {
+      returnToResults = back
+      return true
+    },
+    onResume(point) {
+      resumed = fixture([], { engine: ui.engine, resume: point })
+    },
+  })
+  return {
+    ui,
+    resume(editedNodeId?: string) {
+      expect(returnToResults).toBeTypeOf('function')
+      returnToResults!(editedNodeId)
+      return resumed
+    },
+  }
+}
+
 describe('尋找與取代對話框', () => {
+  it('直接校稿只在原容器內前進，略過鎖定與無法編輯的命中', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [
+            {
+              id: 'scope',
+              type: 'section',
+              children: [
+                { id: 'first', type: 'text', content: '春天・春天' },
+                { id: 'locked', type: 'text', content: '春天', locked: true },
+                { id: 'unavailable', type: 'text', content: '春天' },
+                { id: 'last', type: 'text', content: '春天' },
+              ],
+            },
+            { id: 'outside', type: 'text', content: '春天' },
+          ],
+        },
+      },
+    })
+    cleanups.push(() => engine.destroy())
+    engine.select('first')
+    const resumed = vi.fn()
+    const visited: Array<[string, number]> = []
+    let continuation: ReturnToPageTextResults | undefined
+    const ui = fixture([], {
+      engine,
+      canEditMatch: (match) => match.nodeId !== 'unavailable',
+      onEditMatch(match, back) {
+        visited.push([match.nodeId, match.start])
+        engine.select(match.nodeId)
+        continuation = back
+        return true
+      },
+      onResume: resumed,
+    })
+    const scope = ui.dialog.querySelector('select')!
+    scope.value = 'scope'
+    scope.dispatchEvent(new Event('change', { bubbles: true }))
+    ui.input(ui.replacement, '夏天')
+    ui.button('edit').click()
+    engine.update('first', { content: '晚春天・春天' })
+    continuation!.next!('first', 3)
+    expect(visited).toEqual([
+      ['first', 0],
+      ['first', 4],
+    ])
+    continuation!.next!('first', 6)
+    expect(visited.at(-1)).toEqual(['last', 0])
+    continuation!.next!('last', 2)
+    expect(resumed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        scope: { rootId: 'root', sourceId: 'first', containerId: 'scope' },
+        replacement: '夏天',
+        reachedEnd: true,
+      }),
+    )
+    expect(visited).toHaveLength(3)
+  })
+
+  it('容器被移除時解除取代確認，範圍相同 ID 重現仍須手動選擇範圍', async () => {
+    const active: ComponentNode = {
+      id: 'active',
+      name: '工作坊',
+      type: 'section',
+      children: [{ id: 'paragraph', type: 'text', content: '春天' }],
+    }
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [{ id: 'other', type: 'text', content: '春天' }, active],
+        },
+      },
+    })
+    cleanups.push(() => engine.destroy())
+    engine.select('paragraph')
+    const ui = fixture([], { engine })
+    const scope = ui.dialog.querySelector('select')!
+    const changeScope = (id: string) => {
+      scope.value = id
+      scope.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    changeScope('active')
+    expect(ui.rows()).toHaveLength(1)
+    ui.input(ui.replacement, '秋天')
+    ui.button('replace_all').click()
+    expect(ui.button('confirm').hidden).toBe(false)
+    engine.remove('active')
+    await Promise.resolve()
+    expect(ui.status.textContent).toContain('原搜尋範圍已失效')
+    expect(ui.button('confirm').hidden).toBe(true)
+    expect(ui.button('replace_all').disabled).toBe(true)
+    engine.undo()
+    await Promise.resolve()
+    expect(scope.value).toBe('active')
+    expect(ui.rows()).toHaveLength(0)
+    changeScope('')
+    expect(ui.rows()).toHaveLength(2)
+    expect(ui.replacement.value).toBe('秋天')
+    expect(ui.button('replace_all').disabled).toBe(false)
+    expect(engine.getTree().children?.[0]?.content).toBe('春天')
+  })
+
+  it('可從結果按 F2 在畫布編輯同元件的指定命中，焦點交給宿主', () => {
+    const closed = vi.fn()
+    const target = document.createElement('button')
+    const edit = vi.fn(() => {
+      expect(ui.dialog.open).toBe(false)
+      target.focus()
+      return true
+    })
+    const ui = fixture([{ id: 'title', type: 'text', content: '🌷春天的春天' }], {
+      onEditMatch: edit,
+      onClose: closed,
+    })
+    ui.dialog.before(target)
+    expect(ui.button('edit').getAttribute('aria-keyshortcuts')).toBe('F2')
+    ui.key(ui.query, 'ArrowDown')
+    ui.key(ui.list, 'ArrowDown')
+    expect(ui.key(ui.list, 'F2', { shiftKey: true })).toBe(false)
+    expect(ui.key(ui.list, 'F2', { repeat: true })).toBe(true)
+    expect(edit).not.toHaveBeenCalled()
+    expect(ui.dialog.open).toBe(true)
+    expect(ui.key(ui.list, 'F2')).toBe(true)
+    expect(edit).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ nodeId: 'title', content: '🌷春天的春天', start: 5, end: 7 }),
+    )
+    expect(ui.dialog.isConnected).toBe(false)
+    expect(document.activeElement).toBe(target)
+    expect(ui.engine.canUndo()).toBe(false)
+    expect(closed).toHaveBeenCalledOnce()
+  })
+
+  it('改完後返回後頁，保留大小寫、取代草稿，選取同段下一處並聚焦結果', () => {
+    const nodes = Array.from({ length: 34 }, (_, i) => ({
+      id: 'p' + i,
+      type: 'text',
+      content: 'Tea',
+    }))
+    nodes.push({ id: 'last', type: 'text', content: 'tea, Tea A, Tea B, Tea C' })
+    const { ui, resume } = reviewSession(nodes, 'Tea', true)
+    ui.input(ui.replacement, '綠茶')
+    ui.key(ui.query, 'ArrowDown')
+    ui.key(ui.list, 'End')
+    ui.key(ui.list, 'ArrowUp')
+    expect(ui.selected()?.getAttribute('aria-posinset')).toBe('36')
+    ui.key(ui.list, 'F2')
+    ui.engine.update('last', { content: 'tea, Tea A, 綠茶飲品 B, Tea C' })
+    const returned = resume()
+    expect(returned.query.value).toBe('Tea')
+    expect(returned.matchCase.checked).toBe(true)
+    expect(returned.replacement.value).toBe('綠茶')
+    expect(returned.rows()).toHaveLength(30)
+    expect(returned.selected()?.getAttribute('aria-posinset')).toBe('36')
+    expect(returned.selected()?.getAttribute('aria-setsize')).toBe('36')
+    expect(returned.selected()?.querySelector('mark')?.nextSibling?.textContent).toBe(' C')
+    expect(returned.list.getAttribute('aria-activedescendant')).toBe(returned.selected()?.id)
+    expect(document.activeElement).toBe(returned.list)
+  })
+
+  it('結果前新增其他命中、段首文字縮短時，能回到原本仍符合的那一處', () => {
+    const { ui, resume } = reviewSession([
+      { id: 'intro', type: 'text', content: '序' },
+      { id: 'body', type: 'text', content: '前言加長五個字，春天 A，春天 B，春天 C' },
+    ])
+    ui.rows()[1]!.click()
+    ui.button('edit').click()
+    ui.engine.update('intro', { content: '春天・春天' })
+    ui.engine.update('body', { content: '春天 A，春天 B，春天 C' })
+    const returned = resume()
+    expect(returned.selected()?.getAttribute('aria-posinset')).toBe('4')
+    expect(returned.selected()?.querySelector('mark')?.nextSibling?.textContent).toBe(' B，春天 C')
+  })
+
+  it.each(['春天', '夏天'])('格式拆成多個文字元件後，接續畫布實際編輯的範圍（%s）', (edited) => {
+    const { ui, resume } = reviewSession([
+      { id: 'mark', type: 'text', tagName: 'strong', content: '春天，春天，春天' },
+    ])
+    ui.rows()[1]!.click()
+    ui.button('edit').click()
+    ui.engine.update('mark', {
+      tagName: 'span',
+      content: '',
+      children: [
+        { id: 'before', type: 'text', tagName: 'strong', content: '春天，' },
+        { id: 'edited', type: 'text', content: edited },
+        { id: 'after', type: 'text', tagName: 'strong', content: '，春天' },
+      ],
+    })
+    const returned = resume('edited')
+    expect(returned.selected()?.getAttribute('aria-posinset')).toBe('2')
+    expect(returned.selected()?.querySelector('.sigil-page-text-name')?.textContent).toBe(
+      edited === '春天' ? '春天' : '，春天',
+    )
+  })
+
+  it.each([false, true])('元件失去命中或被移除時，依文件順序接續（移除 %s）', (remove) => {
+    const { ui, resume } = reviewSession([
+      { id: 'before', type: 'text', content: '前言' },
+      { id: 'edited', type: 'text', content: '春天・春天' },
+      { id: 'new', type: 'text', content: '空' },
+      { id: 'after', type: 'text', content: '春天・尾' },
+    ])
+    ui.rows()[1]!.click()
+    ui.button('edit').click()
+    ui.engine.update('before', { content: '春天・春天・春天' })
+    if (remove) ui.engine.remove('edited')
+    else {
+      ui.engine.update('edited', { content: '夏日' })
+      ui.engine.update('new', { content: '春天・新' })
+    }
+    const returned = resume()
+    expect(returned.selected()?.getAttribute('aria-posinset')).toBe('4')
+    expect(returned.selected()?.querySelector('mark')?.nextSibling?.textContent).toBe(
+      remove ? '・尾' : '・新',
+    )
+  })
+
+  it.each([false, true])('最後一筆失去命中時回到末筆，清空時聚焦搜尋（只剩一筆 %s）', (only) => {
+    const { ui, resume } = reviewSession([
+      { id: 'before', type: 'text', content: only ? '夏天' : '春天' },
+      { id: 'last', type: 'text', content: '春天' },
+    ])
+    ui.rows().at(-1)!.click()
+    ui.button('edit').click()
+    ui.engine.update('last', { content: '秋天' })
+    const returned = resume()
+    expect(document.activeElement).toBe(only ? returned.query : returned.list)
+    expect(returned.status.textContent).toBe(only ? '找不到相符文字' : '找到 1 處')
+    expect(returned.selected()?.getAttribute('aria-posinset')).toBe(only ? undefined : '1')
+  })
+
+  it('無編輯回呼時保留原來的操作，鎖定、宿主唯讀、組字和批次確認期間禁止直接編輯', () => {
+    const legacy = fixture()
+    expect(legacy.button('edit')).toBeNull()
+    legacy.handle.close()
+    const edit = vi.fn(() => true)
+    const ui = fixture(children, {
+      onEditMatch: edit,
+      canEditMatch: (match) => match.nodeId !== 'mixed',
+    })
+    ui.rows()[2]!.click()
+    expect(ui.button('edit').disabled).toBe(true)
+    expect(ui.button('reveal').disabled).toBe(false)
+    ui.rows().at(-1)!.click()
+    expect(ui.button('edit').disabled).toBe(true)
+    expect(ui.key(ui.list, 'F2')).toBe(false)
+    ui.rows()[0]!.click()
+    ui.query.dispatchEvent(new Event('compositionstart'))
+    ui.button('edit').click()
+    expect(ui.key(ui.list, 'F2')).toBe(false)
+    ui.query.dispatchEvent(new Event('compositionend'))
+    ui.button('replace_all').click()
+    expect(ui.button('edit').hidden).toBe(true)
+    expect(ui.key(ui.list, 'F2')).toBe(false)
+    expect(edit).not.toHaveBeenCalled()
+  })
+
+  it('畫布開啟失敗可在原搜尋繼續，保留命中、取代文字與鍵盤焦點', async () => {
+    const closed = vi.fn()
+    const edit = vi.fn(() => false)
+    const ui = fixture(children, { onEditMatch: edit, onClose: closed })
+    ui.input(ui.replacement, '冬天')
+    ui.rows()[1]!.click()
+    ui.button('edit').click()
+    // Native close events may arrive after the dialog has reopened.
+    ui.dialog.dispatchEvent(new Event('close'))
+    expect(ui.dialog.open).toBe(true)
+    expect(ui.selected()?.getAttribute('aria-posinset')).toBe('2')
+    expect(ui.query.value).toBe('春天')
+    expect(ui.replacement.value).toBe('冬天')
+    expect(ui.status.textContent).toContain('無法在畫布編輯這一處')
+    expect(document.activeElement).toBe(ui.list)
+    expect(closed).not.toHaveBeenCalled()
+    ui.engine.update('lead', { locked: true })
+    ui.button('edit').click()
+    await Promise.resolve()
+    expect(edit).toHaveBeenCalledTimes(1)
+    expect(ui.button('edit').disabled).toBe(true)
+    expect(ui.dialog.open).toBe(true)
+    ui.key(ui.list, 'ArrowDown')
+    expect(ui.status.textContent).not.toContain('無法在畫布編輯這一處')
+    ui.key(ui.list, 'Escape')
+    expect(document.activeElement).toBe(ui.trigger)
+    expect(closed).toHaveBeenCalledOnce()
+  })
+
   it('為每次命中標出實際內文，可單獨取代同元件的第二處並繼續到下一處', () => {
     const ui = fixture()
     expect(document.activeElement).toBe(ui.query)
@@ -101,6 +422,18 @@ describe('尋找與取代對話框', () => {
     const originalHistory = ui.engine.getHistory().entries.length
     ui.button('replace_all').click()
     expect(ui.button('confirm').textContent).toBe('確認刪除 4 處')
+    const review = ui.dialog.querySelector('[aria-label="取代預覽"]')!
+    expect(review.children).toHaveLength(4)
+    expect(review.querySelectorAll('del')).toHaveLength(4)
+    expect(review.querySelectorAll('ins')).toHaveLength(0)
+    expect(
+      review.children[0]?.querySelector('.sigil-page-text-after .sigil-page-text-context')
+        ?.textContent,
+    ).toBe('・')
+    expect(
+      review.children[3]?.querySelector('.sigil-page-text-after .sigil-page-text-context')
+        ?.textContent,
+    ).toBe('空白')
     expect(document.activeElement).toBe(ui.button('back'))
     expect(ui.engine.getTree()).toBe(tree)
     ui.button('back').click()
@@ -132,6 +465,8 @@ describe('尋找與取代對話框', () => {
     ui.input(ui.replacement, '夏天')
     ui.button('replace_all').click()
     expect(ui.button('confirm').textContent).toBe('確認取代 4 處')
+    ui.key(ui.replacement, 'Enter')
+    expect(ui.engine.getTree().children?.[0]?.content).toBe('春天・春天')
     ui.engine.update('locked', { locked: false })
     ui.button('confirm').click()
     expect(ui.engine.getTree().children?.[0]?.content).toBe('春天・春天')
@@ -146,6 +481,36 @@ describe('尋找與取代對話框', () => {
     ui.engine.update('inner', { content: '潮汐' })
     await Promise.resolve()
     expect(ui.selected()?.textContent).toContain('潮汐')
+  })
+
+  it('預覽依實際修改分批，返回後保留搜尋清單的位置', () => {
+    const nodes = Array.from({ length: 34 }, (_, i) => ({
+      id: 'p' + i,
+      type: 'text',
+      content: i === 1 ? 'TEA' : 'Tea ' + i,
+      locked: i === 0,
+    }))
+    const ui = fixture(nodes, { initialQuery: 'tea' })
+    ui.input(ui.replacement, 'TEA')
+    ui.key(ui.list, 'End')
+    const last = ui.list.getAttribute('aria-activedescendant')
+    ui.button('replace_all').click()
+    const review = ui.dialog.querySelector<HTMLOListElement>('[aria-label="取代預覽"]')!
+    expect(ui.list.hidden).toBe(true)
+    expect(review.children).toHaveLength(30)
+    expect(review.firstElementChild).toHaveProperty('textContent', 'Tea 2原文Tea 2取代後TEA 2')
+    expect(ui.button('confirm').textContent).toBe('確認取代 32 處')
+    ui.button('next').click()
+    expect(document.activeElement).toBe(review)
+    expect(review.children).toHaveLength(2)
+    expect(review.lastElementChild?.getAttribute('aria-posinset')).toBe('32')
+    expect(ui.button('next').disabled).toBe(true)
+    ui.button('previous').click()
+    expect(review.children).toHaveLength(30)
+    ui.button('back').click()
+    expect(review.hidden).toBe(true)
+    expect(ui.list.getAttribute('aria-activedescendant')).toBe(last)
+    expect(ui.engine.getTree().children?.[33]?.content).toBe('Tea 33')
   })
 
   it('組字時不查詢、關閉或取代，完成時只通知一次並保留大小寫與語系切換中的輸入', () => {

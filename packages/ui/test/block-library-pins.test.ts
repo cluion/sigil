@@ -52,6 +52,7 @@ function setup(defs: BlockDef[], options: BlocksPanelOptions = {}) {
       .find((row) => row.dataset.blockId === id)!
       .querySelector<HTMLButtonElement>('.sigil-block-item')!
   const filter = box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-filter')!
+  const recent = box.querySelector<HTMLButtonElement>('.sigil-blocks-recent-filter')!
   const search = box.querySelector<HTMLInputElement>('[type=search]')!
   function query(value: string) {
     search.value = value
@@ -64,6 +65,7 @@ function setup(defs: BlockDef[], options: BlocksPanelOptions = {}) {
     pin,
     item,
     filter,
+    recent,
     search,
     query,
     ids: () => rows().map((row) => row.dataset.blockId),
@@ -285,5 +287,99 @@ describe('區塊釘選與結果導覽', () => {
     }
     expect(first.pin('a').getAttribute('aria-pressed')).toBe('false')
     expect(second.ids()).toEqual([])
+  })
+})
+
+describe('最近插入的區塊', () => {
+  it('依插入順序區分同名分類，與釘選互切並保留搜尋和鍵盤焦點', () => {
+    let count = 0
+    const card = (category: string) => ({
+      ...definition(category, '報名卡', category),
+      create: () => ({ id: 'card-' + ++count, type: 'text', content: category }),
+    })
+    const lib = setup([card('上午'), card('下午'), definition('note', '提醒')])
+    expect(lib.recent.hidden).toBe(true)
+    lib.pin('下午').click()
+    expect(lib.recent.hidden).toBe(true)
+    lib.item('下午').click()
+    expect(lib.recent.hidden).toBe(false)
+    lib.item('上午').click()
+    lib.query('報名卡')
+    lib.recent.focus()
+    expect(press(lib.recent, 'ArrowDown')).toBe(true)
+    expect(document.activeElement).toBe(lib.recent)
+    lib.recent.click()
+    expect(lib.ids()).toEqual(['上午', '下午'])
+    expect(lib.box.querySelector('.sigil-blocks-category')).toBeNull()
+    for (const id of ['上午', '下午']) {
+      const item = lib.item(id)
+      expect(item.getAttribute('aria-label')).toBe('插入 報名卡')
+      expect(document.getElementById(item.getAttribute('aria-describedby')!)?.textContent).toBe(id)
+    }
+    const afternoon = lib.item('下午')
+    const bodyKeydown = vi.fn()
+    document.body.addEventListener('keydown', bodyKeydown)
+    try {
+      expect(press(lib.recent, 'ArrowDown')).toBe(false)
+      expect(document.activeElement).toBe(lib.item('上午'))
+      lib.recent.focus()
+      expect(press(lib.recent, 'ArrowUp')).toBe(false)
+      expect(document.activeElement).toBe(afternoon)
+      expect(bodyKeydown).not.toHaveBeenCalled()
+    } finally {
+      document.body.removeEventListener('keydown', bodyKeydown)
+    }
+    press(afternoon, 'Enter')
+    expect(lib.ids()).toEqual(['下午', '上午'])
+    expect(document.activeElement).toBe(afternoon)
+    press(afternoon, 'ArrowDown')
+    expect(document.activeElement).toBe(lib.item('上午'))
+    lib.engine.undo()
+    lib.engine.redo()
+    expect(lib.ids()).toEqual(['下午', '上午'])
+    expect(
+      lib.engine
+        .getTree()
+        .children?.slice(2)
+        .map((node) => node.content),
+    ).toEqual(['下午', '上午', '下午'])
+    lib.filter.click()
+    expect(lib.ids()).toEqual(['下午'])
+    expect(lib.recent.getAttribute('aria-pressed')).toBe('false')
+    expect(lib.search.value).toBe('報名卡')
+    lib.recent.click()
+    expect(lib.filter.getAttribute('aria-pressed')).toBe('false')
+    expect(lib.ids()).toEqual(['下午', '上午'])
+    lib.recent.click()
+    expect(lib.ids()).toEqual(['上午', '下午'])
+    lib.query('')
+    expect(lib.ids()).toEqual(['上午', '下午', 'note'])
+  })
+
+  it('使用範本目前的名稱與工廠，移除後保持空清單並可跳至庫中其他區塊', () => {
+    const card = definition('template:card', '報名卡')
+    const note = definition('note', '提醒')
+    const lib = setup([card, note])
+    lib.item(card.id).click()
+    lib.recent.click()
+    lib.panel.reload([
+      {
+        ...card,
+        label: '新版報名卡',
+        create: () => ({ id: 'summer', type: 'text', content: '夏季限定' }),
+      },
+      note,
+    ])
+    expect(lib.item(card.id).getAttribute('aria-label')).toBe('插入 新版報名卡')
+    lib.item(card.id).click()
+    expect(lib.engine.getTree().children?.at(-1)?.content).toBe('夏季限定')
+    expect(card.create).toHaveBeenCalledOnce()
+    lib.panel.reload([note])
+    expect(lib.ids()).toEqual([])
+    expect(lib.recent.hidden).toBe(false)
+    expect(lib.box.querySelector('.sigil-muted')?.textContent).toBe('目前沒有可用的最近區塊')
+    expect(lib.panel.revealBlock?.('note')).toBe(true)
+    expect(lib.recent.hidden).toBe(true)
+    expect(document.activeElement).toBe(lib.item('note'))
   })
 })

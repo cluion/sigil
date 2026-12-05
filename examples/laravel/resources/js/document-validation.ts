@@ -1,4 +1,10 @@
-import type { SigilDoc } from '@cluion/sigil-core'
+import {
+  isPageDirection,
+  isPageLanguageTag,
+  readPageIcon,
+  isPageMetadataText,
+  type SigilDoc,
+} from '@cluion/sigil-core'
 
 // Match this example's server admission policy; this is intentionally a native-block subset.
 const nodeTypes = new Set(['section', 'column', 'text', 'image', 'button'])
@@ -25,6 +31,7 @@ const tags = new Set([
   'i',
   'small',
   'blockquote',
+  'cite',
   'ul',
   'ol',
   'li',
@@ -34,13 +41,23 @@ const tags = new Set([
   'a',
   'button',
   'img',
+  'picture',
+  'source',
   'figure',
   'figcaption',
   'details',
   'summary',
+  'table',
+  'caption',
+  'thead',
+  'tbody',
+  'tr',
+  'th',
+  'td',
   'hr',
   'br',
 ])
+const devices = ['desktop', 'tablet', 'mobile']
 const nodeFields = [
   'id',
   'type',
@@ -54,6 +71,8 @@ const nodeFields = [
   'name',
   'locked',
   'hidden',
+  'hiddenOn',
+  'contentsSource',
 ]
 const styleProperties = new Set([
   'box-sizing',
@@ -104,11 +123,20 @@ const styleProperties = new Set([
   'color',
   'background',
   'background-color',
+  'background-image',
   'border',
   'border-width',
   'border-style',
   'border-color',
+  'border-top',
+  'border-right',
+  'border-bottom',
+  'border-left',
   'border-radius',
+  'border-top-left-radius',
+  'border-top-right-radius',
+  'border-bottom-right-radius',
+  'border-bottom-left-radius',
   'box-shadow',
   'font-family',
   'font-size',
@@ -127,6 +155,8 @@ const styleProperties = new Set([
   'cursor',
   'opacity',
   'transform',
+  'rotate',
+  'scale',
   'object-fit',
   'object-position',
   'aspect-ratio',
@@ -169,8 +199,18 @@ const attributeNames = new Set([
   'width',
   'height',
   'loading',
+  'scope',
+  'tabindex',
 ])
 const encoder = new TextEncoder()
+export const maxDocumentDepth = 32
+export class DocumentSizeError extends Error {}
+class DocumentNodeLimitError extends Error {}
+const maxDocumentNodes = 5000
+
+export function isDocumentByteLimit(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -195,6 +235,7 @@ function assertFields(value: Record<string, unknown>, allowed: string[], path: s
 function isValidText(value: unknown, maxBytes: number): value is string {
   return (
     typeof value === 'string' &&
+    !/\p{Cs}/u.test(value) &&
     encoder.encode(value).length <= maxBytes &&
     Array.from(value).every((character) => {
       const code = character.charCodeAt(0)
@@ -249,7 +290,61 @@ export function isPersistentAssetUrl(value: unknown): value is string {
   )
 }
 
-/** Match new image attributes to the PHP document validator before preview and insertion. */
+const maxContentBytes = 100000
+
+export function acceptsGalleryCaption(value: string): boolean {
+  return isValidText(value, maxContentBytes)
+}
+
+export function validateGalleryDocument(
+  doc: SigilDoc,
+  maxBytes: number,
+  operation: 'insert-album' | 'edit-caption' = 'insert-album',
+): string | undefined {
+  try {
+    assertDocument(doc, maxBytes)
+  } catch (error) {
+    if (error instanceof DocumentNodeLimitError) {
+      if (operation === 'edit-caption')
+        return '新增圖說會超過 5,000 個元件。請先移除頁面中不需要的元件，再加入圖說。'
+      return '加入相簿後會超過 5,000 個元件。請減少照片或清除部分圖說，再試一次。'
+    }
+    if (error instanceof DocumentSizeError) {
+      if (operation === 'edit-caption') return '套用後會超過頁面的儲存容量。請縮短圖說，再試一次。'
+      return '加入相簿後會超過頁面的儲存容量。請縮短文字或減少照片，再試一次。'
+    }
+    if (operation === 'edit-caption') return '這段圖說無法儲存到目前的頁面。請檢查圖說與頁面內容。'
+    return '這份相簿無法儲存到目前的頁面。請檢查照片與圖說。'
+  }
+}
+
+export function validateDataTableDocument(doc: SigilDoc, maxBytes: number): string | undefined {
+  try {
+    assertDocument(doc, maxBytes)
+  } catch (error) {
+    if (error instanceof DocumentNodeLimitError)
+      return '套用表格後會超過 5,000 個元件。請減少資料列或欄位。'
+    if (error instanceof DocumentSizeError)
+      return '套用表格後會超過頁面的儲存容量。請縮短文字或減少資料列。'
+    return '這份表格無法儲存到目前的頁面。請檢查表格內容。'
+  }
+}
+
+export function validateTableOfContentsDocument(
+  doc: SigilDoc,
+  maxBytes: number,
+): string | undefined {
+  try {
+    assertDocument(doc, maxBytes)
+  } catch (error) {
+    if (error instanceof DocumentNodeLimitError)
+      return '加入目錄後會超過 5,000 個元件。請減少章節或移除頁面中的元件。'
+    if (error instanceof DocumentSizeError)
+      return '加入目錄後會超過頁面的儲存容量。請減少章節或縮短目錄名稱。'
+    return '目前的目錄無法儲存到這份文件。請檢查章節與頁面內容。'
+  }
+}
+
 export function acceptsImageAttribute(name: 'src' | 'alt', value: string): boolean {
   if (name === 'alt') return isValidText(value, 2048)
   if (!isPersistentAssetUrl(value)) return false
@@ -267,7 +362,23 @@ export function acceptsImageAttribute(name: 'src' | 'alt', value: string): boole
   )
 }
 
-function assertAttributes(value: unknown, path: string): void {
+function assertMobileSource(node: Record<string, unknown>, inPicture: boolean): void {
+  const attributes = node.attributes
+  if (node.type !== 'section' || !inPicture) invalid('node.tagName')
+  assertRecord(attributes, 'source.attributes')
+  assertFields(attributes, ['data-mobile-image', 'media', 'srcset'], 'source.attributes')
+  if (
+    attributes['data-mobile-image'] !== 'v1' ||
+    attributes.media !== '(max-width: 480px)' ||
+    typeof attributes.srcset !== 'string' ||
+    attributes.srcset.endsWith(',') ||
+    /[\s\p{Cc}]/u.test(attributes.srcset) ||
+    !acceptsImageAttribute('src', attributes.srcset)
+  )
+    invalid('source.attributes')
+}
+
+function assertAttributes(value: unknown, path: string, tag: unknown): void {
   assertRecord(value, path)
   for (const [name, attribute] of Object.entries(value)) {
     if (
@@ -279,6 +390,16 @@ function assertAttributes(value: unknown, path: string): void {
     if ((name === 'src' || name === 'href') && !isSafeUrl(attribute, name === 'href')) invalid(path)
     if (name === 'target' && !['_self', '_blank'].includes(attribute)) invalid(path)
     if (name === 'type' && attribute !== 'button') invalid(path)
+    if (
+      name === 'scope' &&
+      (tag !== 'th' || !['col', 'row', 'colgroup', 'rowgroup'].includes(attribute))
+    )
+      invalid(path)
+    if (
+      name === 'tabindex' &&
+      (attribute !== '0' || tag !== 'div' || value['data-table-block'] !== 'v1')
+    )
+      invalid(path)
     if (name === 'loading' && !['lazy', 'eager'].includes(attribute)) invalid(path)
     if (['width', 'height'].includes(name) && !matchesEntire(attribute, /^[1-9][0-9]{0,4}$/))
       invalid(path)
@@ -297,6 +418,11 @@ function isAcceptedCssValue(value: unknown, property: string): boolean {
     value.includes('*/')
   )
     return false
+  if (
+    property === 'background-image' &&
+    !matchesEntire(value.trim(), /^(?:none|(?:repeating-)?(?:linear|radial)-gradient\(.*\))$/i)
+  )
+    return false
   for (const match of value.matchAll(/([A-Za-z][A-Za-z0-9-]*)\s*\(/g)) {
     if (!styleFunctions.has(match[1]!.toLowerCase())) return false
   }
@@ -310,6 +436,10 @@ function isAcceptedCssValue(value: unknown, property: string): boolean {
 
 export function acceptsCustomGridTracks(value: string): boolean {
   return isAcceptedCssValue(value, 'grid-template-columns')
+}
+
+export function acceptsStyleDeclaration(property: string, value: string): boolean {
+  return styleProperties.has(property) && isAcceptedCssValue(value, property)
 }
 
 export function acceptsColorValue(value: string): boolean {
@@ -334,12 +464,19 @@ function assertStyle(value: unknown, path: string): void {
 
 function assertMeta(value: unknown): void {
   assertRecord(value, 'meta')
-  assertFields(value, ['title', 'device', 'updatedAt'], 'meta')
-  if ('title' in value) assertText(value.title, 1000, 'meta.title')
-  if (
-    'device' in value &&
-    (typeof value.device !== 'string' || !['desktop', 'tablet', 'mobile'].includes(value.device))
+  assertFields(
+    value,
+    ['title', 'seoTitle', 'description', 'icon', 'language', 'direction', 'device', 'updatedAt'],
+    'meta',
   )
+  if ('title' in value) assertText(value.title, 1000, 'meta.title')
+  for (const field of ['seoTitle', 'description'] as const) {
+    if (field in value && !isPageMetadataText(field, value[field])) invalid(`meta.${field}`)
+  }
+  if ('icon' in value && !readPageIcon(value.icon)) invalid('meta.icon')
+  if ('language' in value && !isPageLanguageTag(value.language)) invalid('meta.language')
+  if ('direction' in value && !isPageDirection(value.direction)) invalid('meta.direction')
+  if ('device' in value && (typeof value.device !== 'string' || !devices.includes(value.device)))
     invalid('meta.device')
   if ('updatedAt' in value) {
     assertText(value.updatedAt, 40, 'meta.updatedAt')
@@ -407,13 +544,18 @@ function assertStylesheets(value: unknown): void {
 }
 
 /** Reject unsupported data before mounting; accepted data is returned without normalization. */
-export function assertDocument(value: unknown): asserts value is SigilDoc {
+export function assertDocument(value: unknown, maxBytes = 1048576): asserts value is SigilDoc {
+  if (!isDocumentByteLimit(maxBytes)) invalid('document byte limit')
   assertRecord(value, 'doc')
   assertFields(value, ['version', 'root', 'meta', 'stylesheets'], 'doc')
-  if (value.version !== 1 || encoder.encode(JSON.stringify(value)).length > 1048576) invalid('doc')
+  if (value.version !== 1) invalid('doc')
+  if (encoder.encode(JSON.stringify(value)).length > maxBytes)
+    throw new DocumentSizeError('Invalid document: document exceeds the byte limit')
   const ids = new Set<string>()
-  function visit(node: unknown, depth: number): void {
-    if (depth > 32 || ids.size >= 5000) invalid('root limits')
+  function visit(node: unknown, depth: number, inPicture = false): void {
+    if (depth > maxDocumentDepth) invalid('root limits')
+    if (ids.size >= maxDocumentNodes)
+      throw new DocumentNodeLimitError('Invalid document: root limits')
     assertRecord(node, 'node')
     assertFields(node, nodeFields, 'node')
     assertIdentifier(node.id, 'node.id')
@@ -424,7 +566,7 @@ export function assertDocument(value: unknown): asserts value is SigilDoc {
       invalid('node.tagName')
     for (const [field, limit] of [
       ['name', 500],
-      ['content', 100000],
+      ['content', maxContentBytes],
       ['className', 2048],
     ] as const) {
       if (field in node) assertText(node[field], limit, `node.${field}`)
@@ -437,7 +579,56 @@ export function assertDocument(value: unknown): asserts value is SigilDoc {
     for (const field of ['locked', 'hidden']) {
       if (field in node && typeof node[field] !== 'boolean') invalid(`node.${field}`)
     }
-    if ('attributes' in node) assertAttributes(node.attributes, 'node.attributes')
+    if ('hiddenOn' in node) {
+      const hidden = node.hiddenOn
+      if (
+        !Array.isArray(hidden) ||
+        hidden.length > devices.length ||
+        hidden.some((device) => typeof device !== 'string' || !devices.includes(device)) ||
+        new Set(hidden).size !== hidden.length
+      )
+        invalid('node.hiddenOn')
+    }
+    if ('contentsSource' in node) {
+      const source = node.contentsSource
+      assertRecord(source, 'node.contentsSource')
+      assertFields(
+        source,
+        ['headingId', 'labels', 'custom', 'fragment', 'indent'],
+        'node.contentsSource',
+      )
+      assertIdentifier(source.headingId, 'node.contentsSource.headingId')
+      assertRecord(source.labels, 'node.contentsSource.labels')
+      assertFields(source.labels, devices, 'node.contentsSource.labels')
+      if (node.tagName !== 'a' || !Object.keys(source.labels).length) invalid('node.contentsSource')
+      for (const label of Object.values(source.labels))
+        assertText(label, maxContentBytes, 'node.contentsSource.labels')
+      if ('custom' in source && typeof source.custom !== 'boolean')
+        invalid('node.contentsSource.custom')
+      if (
+        'indent' in source &&
+        (typeof source.indent !== 'number' ||
+          !Number.isInteger(source.indent) ||
+          source.indent < 0 ||
+          source.indent > 3)
+      )
+        invalid('node.contentsSource.indent')
+      if ('fragment' in source) {
+        assertText(source.fragment, 2048, 'node.contentsSource.fragment')
+        if (!source.fragment.startsWith('#')) invalid('node.contentsSource.fragment')
+      }
+    }
+    const picture = node.tagName === 'picture'
+    if (
+      picture &&
+      (node.type !== 'section' ||
+        !isRecord(node.attributes) ||
+        node.attributes['data-mobile-picture'] !== 'v1')
+    )
+      invalid('picture.attributes')
+    if (node.tagName === 'source') assertMobileSource(node, inPicture)
+    else if ('attributes' in node)
+      assertAttributes(node.attributes, 'node.attributes', node.tagName)
     if ('style' in node) assertStyle(node.style, 'node.style')
     if ('responsiveStyles' in node) {
       assertRecord(node.responsiveStyles, 'node.responsiveStyles')
@@ -447,7 +638,7 @@ export function assertDocument(value: unknown): asserts value is SigilDoc {
     }
     if ('children' in node) {
       if (!Array.isArray(node.children)) invalid('node.children')
-      for (const child of node.children) visit(child, depth + 1)
+      for (const child of node.children) visit(child, depth + 1, picture)
     }
   }
   visit(value.root, 1)
