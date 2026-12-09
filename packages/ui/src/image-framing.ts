@@ -11,6 +11,8 @@ import { findComponentPath } from './component-path.js'
 import { attribute } from './link-destination.js'
 import { uiText } from './i18n.js'
 import {
+  heightLimitOverrides,
+  imageFramingRatios as ratios,
   panImageCrop,
   parseImageFocus as position,
   type FocusPoint,
@@ -20,16 +22,17 @@ import {
 import {
   createCropView,
   observeCanvasImage,
+  previewImageRatio,
   sameImageFrame,
   type CanvasImageFrame,
 } from './image-framing-preview.js'
 import { isImageLinkLayout, readImageLink } from './image-link.js'
 import { getDeviceStyleValue } from './style-device.js'
 
-const ratios = ['1 / 1', '4 / 3', '16 / 9', '3 / 4'] as const
 const fitChoices = { cover: '填滿裁切', contain: '完整顯示', fill: '伸展填滿' } as const
 const heightProperties = ['height', 'min-height', 'max-height'] as const
 const frameProperties = ['aspect-ratio', ...heightProperties, 'object-fit'] as const
+const fieldColumns = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px'
 
 export function supportsImageFraming(node: ComponentNode): boolean {
   return node.type === 'image' && !node.shortcode && (node.tagName ?? 'img').toLowerCase() === 'img'
@@ -39,24 +42,26 @@ function isImageSourceAttribute(name: string): boolean {
   return ['src', 'srcset', 'sizes'].includes(name.toLowerCase())
 }
 
-function normalizedRatio(value: string | undefined) {
-  const match = /^(\d*\.?\d+)\s*(?:\/\s*(\d*\.?\d+))?$/.exec(value?.trim() ?? '')
-  if (!match) return
-  const ratio = Number(match[1]) / Number(match[2] ?? 1)
-  return ratios.find((choice) => {
-    const [w, h] = choice.split(' / ').map(Number)
-    return Math.abs(w! / h! - ratio) < 0.000001
-  })
+function positiveRatio(width: number, height: number) {
+  const ratio = width / height
+  return width > 0 && height > 0 && Number.isFinite(ratio) && ratio > 0 ? ratio : undefined
 }
 
-function heightLimitOverrides(style: Style): Style {
-  const overrides: Style = {}
-  const min = style['min-height']?.trim().toLowerCase()
-  const max = style['max-height']?.trim().toLowerCase()
-  if (min && !['auto', 'initial', 'unset'].includes(min) && !/^0+(?:\.0+)?(?:[a-z]+|%)?$/.test(min))
-    overrides['min-height'] = '0'
-  if (max && !['none', 'initial', 'unset'].includes(max)) overrides['max-height'] = 'none'
-  return overrides
+function readRatio(value: string | undefined) {
+  const match = /^(\+?\d*\.?\d+(?:e[+-]?\d+)?)\s*(?:\/\s*(\+?\d*\.?\d+(?:e[+-]?\d+)?))?$/i.exec(
+    value?.trim() ?? '',
+  )
+  if (!match) return
+  const width = Number(match[1])
+  const height = Number(match[2] ?? 1)
+  const ratio = positiveRatio(width, height)
+  if (ratio) return { width, height, ratio }
+}
+
+function sameRatio(original: string | undefined, proposed: string) {
+  const before = readRatio(original)?.ratio
+  const after = readRatio(proposed)?.ratio
+  return before !== undefined && after !== undefined && Math.abs(before / after - 1) < 0.000001
 }
 
 function allowsAspectRatio(style: Style = {}, limits = heightLimitOverrides(style)): boolean {
@@ -83,17 +88,21 @@ export function createImageFraming(
   el.setAttribute('aria-labelledby', title.id)
   const modes = document.createElement('div')
   modes.className = 'sigil-framing-modes'
+  modes.style.cssText = fieldColumns
   const axes = document.createElement('div')
   axes.className = 'sigil-framing-coordinates'
+  axes.style.cssText = fieldColumns
   const actions = document.createElement('div')
   actions.className = 'sigil-framing-actions'
 
   function field(parent: HTMLElement, input: HTMLSelectElement | HTMLInputElement) {
     const label = document.createElement('label')
     label.className = 'sigil-field'
+    label.style.cssText = 'display:grid;gap:4px;min-width:0'
     const caption = document.createElement('span')
     caption.className = 'sigil-field-label'
     input.className = 'sigil-input'
+    input.style.minWidth = '0'
     label.append(caption, input)
     parent.append(label)
     return caption
@@ -116,8 +125,42 @@ export function createImageFraming(
   }
   const ratioOther = option(ratio.input, '', '', true)
   for (const value of ratios) option(ratio.input, value, value.replace(' / ', ':'))
+  const ratioCustom = option(ratio.input, 'custom', '')
   const fitOther = option(fit.input, '', '', true)
   for (const [key, label] of Object.entries(fitChoices)) option(fit.input, key, label)
+
+  const ratioEditor = document.createElement('div')
+  ratioEditor.hidden = true
+  const dimensions = document.createElement('div')
+  dimensions.style.cssText = fieldColumns
+  const ratioError = document.createElement('p')
+  ratioError.id = title.id + '-ratio-error'
+  ratioError.className = 'sigil-muted'
+  ratioError.setAttribute('role', 'status')
+  function dimension() {
+    const input = document.createElement('input')
+    input.type = 'number'
+    input.step = 'any'
+    input.inputMode = 'decimal'
+    input.style.cssText = 'box-sizing:border-box;width:100%;min-width:0;min-height:44px'
+    input.setAttribute('aria-describedby', ratioError.id)
+    return { input, caption: field(dimensions, input) }
+  }
+  const width = dimension()
+  const height = dimension()
+  const ratioActions = document.createElement('div')
+  ratioActions.style.cssText = 'display:flex;flex-wrap:wrap;gap:8px;margin-block:8px'
+  const cancelRatio = document.createElement('button')
+  cancelRatio.type = 'button'
+  cancelRatio.className = 'sigil-btn sigil-btn--ghost'
+  cancelRatio.style.minHeight = '44px'
+  const applyRatioButton = document.createElement('button')
+  applyRatioButton.type = 'button'
+  applyRatioButton.className = 'sigil-btn sigil-btn--primary'
+  applyRatioButton.style.minHeight = '44px'
+  ratioActions.append(cancelRatio, applyRatioButton)
+  ratioEditor.append(dimensions, ratioError, ratioActions)
+  let editingRatio = false
 
   const photo = document.createElement('div')
   photo.className = 'sigil-framing-photo'
@@ -220,7 +263,7 @@ export function createImageFraming(
     signal,
   )
   const canvasImage = observeCanvasImage(canvasFrame, node.id, sync, signal)
-  el.append(title, modes, view.group, photo, missing, hint, custom, axes, actions)
+  el.append(title, modes, ratioEditor, view.group, photo, missing, hint, custom, axes, actions)
 
   let src: string | undefined
   let loaded = false
@@ -288,33 +331,89 @@ export function createImageFraming(
     if (point.x === old?.x && point.y === old.y) return
     update(current, { 'object-position': point.x + '% ' + point.y + '%' })
   }
+  function applyRatio(value: string) {
+    const current = selected()
+    if (!current || !canEdit(current)) return
+    const layout = imageLayout(current)
+    if (layout && !layout.canEdit) return
+    const effective = getEffectiveStyle(current, device)
+    const limits = heightLimitOverrides(effective)
+    const box = layout && getEffectiveStyle(layout.link, device)
+    const boxLimits = heightLimitOverrides(box ?? {})
+    if (
+      sameRatio(effective['aspect-ratio'], value) &&
+      effective.height === 'auto' &&
+      effective['object-fit'] &&
+      !Object.keys(limits).length &&
+      allowsAspectRatio(box, boxLimits)
+    )
+      return
+    const changes: Style = { 'aspect-ratio': value, height: 'auto', ...limits }
+    if (!effective['object-fit']) changes['object-fit'] = 'cover'
+    engine.batch(() => {
+      // 裁切時同步調整連結承接的高度，讓點擊範圍貼齊圖片。
+      if (layout) update(layout.link, { height: 'auto', ...boxLimits })
+      update(current, changes)
+    })
+  }
+
+  function closeRatioEditor() {
+    editingRatio = false
+    sync()
+    ratio.input.focus({ preventScroll: true })
+  }
+
+  function commitCustomRatio() {
+    if (!editingRatio || applyRatioButton.disabled) return
+    const w = width.input.valueAsNumber
+    const h = height.input.valueAsNumber
+    if (!positiveRatio(w, h)) return
+    editingRatio = false
+    applyRatio(`${w} / ${h}`)
+    closeRatioEditor()
+  }
+
   ratio.input.addEventListener(
     'change',
     () => {
-      const current = selected()
-      const value = ratios.find((value) => ratio.input.value === value)
-      if (!current || !value || !canEdit(current)) return
-      const layout = imageLayout(current)
-      if (layout && !layout.canEdit) return
-      const effective = getEffectiveStyle(current, device)
-      const limits = heightLimitOverrides(effective)
-      const box = layout && getEffectiveStyle(layout.link, device)
-      const boxLimits = heightLimitOverrides(box ?? {})
-      if (
-        normalizedRatio(effective['aspect-ratio']) === value &&
-        effective.height === 'auto' &&
-        effective['object-fit'] &&
-        !Object.keys(limits).length &&
-        allowsAspectRatio(box, boxLimits)
-      )
+      const value = ratio.input.value
+      if (value === ratioCustom.value) {
+        const current = selected()
+        if (!editingRatio && current && !ratio.input.disabled) {
+          const defined = readRatio(getEffectiveStyle(current, device)['aspect-ratio'])
+          width.input.value = String(defined?.width ?? 1)
+          height.input.value = String(defined?.height ?? 1)
+          cancelGesture()
+          editingRatio = true
+          sync()
+          width.input.focus({ preventScroll: true })
+        }
         return
-      const changes: Style = { 'aspect-ratio': value, height: 'auto', ...limits }
-      if (!effective['object-fit']) changes['object-fit'] = 'cover'
-      engine.batch(() => {
-        // 裁切時同步調整連結承接的高度，讓點擊範圍貼齊圖片。
-        if (layout) update(layout.link, { height: 'auto', ...boxLimits })
-        update(current, changes)
-      })
+      }
+      editingRatio = false
+      const preset = ratios.find((preset) => preset === value)
+      if (preset) applyRatio(preset)
+      sync()
+    },
+    { signal },
+  )
+  width.input.addEventListener('input', sync, { signal })
+  height.input.addEventListener('input', sync, { signal })
+  applyRatioButton.addEventListener('click', commitCustomRatio, { signal })
+  cancelRatio.addEventListener('click', closeRatioEditor, { signal })
+  el.addEventListener(
+    'keydown',
+    (event) => {
+      if (!editingRatio || event.isComposing || event.keyCode === 229) return
+      if (
+        event.key === 'Escape' ||
+        (event.key === 'Enter' && (event.target === width.input || event.target === height.input))
+      ) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.key === 'Escape') closeRatioEditor()
+        else commitCustomRatio()
+      }
     },
     { signal },
   )
@@ -369,9 +468,25 @@ export function createImageFraming(
     layoutId = layout?.link.id
     const box = layout && getEffectiveStyle(layout.link, device)
     const frame = style['aspect-ratio']
-    const preset = allowsAspectRatio(style) && allowsAspectRatio(box) && normalizedRatio(frame)
+    const preset =
+      allowsAspectRatio(style) &&
+      allowsAspectRatio(box) &&
+      ratios.find((value) => sameRatio(frame, value))
+    ratio.input.disabled = locked || !!(layout && !layout.canEdit)
+    if (ratio.input.disabled) editingRatio = false
     ratioOther.textContent = frame ? t('custom', '自訂') + ' · ' + frame : t('original', '原有尺寸')
-    ratio.input.value = preset || ''
+    ratio.input.value = editingRatio ? ratioCustom.value : preset || ''
+    const proposed = editingRatio
+      ? positiveRatio(width.input.valueAsNumber, height.input.valueAsNumber)
+      : undefined
+    ratioEditor.hidden = !editingRatio
+    ratioError.hidden = !editingRatio || proposed !== undefined
+    applyRatioButton.disabled = proposed === undefined
+    for (const field of [width, height]) {
+      if (editingRatio && proposed === undefined && !(field.input.valueAsNumber > 0))
+        field.input.setAttribute('aria-invalid', 'true')
+      else field.input.removeAttribute('aria-invalid')
+    }
     const mode = measured?.fit || style['object-fit'] || 'fill'
     fitOther.textContent = t('custom', '自訂') + ' · ' + mode
     fitOther.hidden = Object.hasOwn(fitChoices, mode)
@@ -382,19 +497,24 @@ export function createImageFraming(
     const point = draft ?? position(value)
     custom.hidden = !!point
     if (!point) custom.textContent = t('custom_position', '自訂焦點') + ' · ' + value
-    view.sync(loaded ? measured : undefined, point, t)
+    const preview =
+      proposed &&
+      measured &&
+      previewImageRatio(measured, proposed, style['object-fit'] ? mode : 'cover')
+    view.sync(loaded ? preview || measured : undefined, point, t, !!preview)
     displayPoint(point)
-    for (const control of [fit.input, x.input, y.input]) control.disabled = locked
-    ratio.input.disabled = locked || !!(layout && !layout.canEdit)
-    surface.disabled = locked || !loaded
+    for (const control of [fit.input, x.input, y.input]) control.disabled = locked || editingRatio
+    surface.disabled = locked || !loaded || editingRatio
+    hint.hidden = editingRatio
     photo.hidden = !loaded
     missing.hidden = !!src && !failed
     const own = device === 'desktop' ? current?.style : current?.responsiveStyles?.[device]
-    resetFocus.disabled = locked || !own?.['object-position']
+    resetFocus.disabled = locked || editingRatio || !own?.['object-position']
     const outer =
       device === 'desktop' ? layout?.link.style : layout?.link.responsiveStyles?.[device]
     resetFrame.disabled =
       ratio.input.disabled ||
+      editingRatio ||
       (!frameProperties.some((key) => own?.[key]) && !heightProperties.some((key) => outer?.[key]))
   }
 
@@ -577,6 +697,12 @@ export function createImageFraming(
   function refreshLocale(): void {
     title.textContent = t('title', '圖片構圖')
     ratio.caption.textContent = t('ratio', '裁切比例')
+    ratioCustom.textContent = t('custom_ratio', '自訂比例')
+    width.caption.textContent = t('ratio_width', '比例寬')
+    height.caption.textContent = t('ratio_height', '比例高')
+    ratioError.textContent = t('invalid_ratio', '請輸入大於 0 的寬和高。')
+    cancelRatio.textContent = t('cancel_ratio', '取消')
+    applyRatioButton.textContent = t('apply_ratio', '套用比例')
     fit.caption.textContent = t('fit', '圖片適應方式')
     for (const entry of Array.from(fit.input.options).slice(1)) {
       const key = entry.value as keyof typeof fitChoices
@@ -597,6 +723,7 @@ export function createImageFraming(
   const unsubscribe = engine.subscribe((event) => {
     if (event.type === 'tree' || event.type === 'selection') {
       editing = undefined
+      editingRatio = false
       cancelGesture()
       sync()
       return

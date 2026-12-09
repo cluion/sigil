@@ -1,4 +1,5 @@
 import { isViewportWidth } from './viewport-width.js'
+import { createViewportPresetNames, normalizeViewportPresetName } from './viewport-preset-names.js'
 
 export const MAX_PINNED_WIDTHS = 8
 
@@ -15,6 +16,10 @@ export function createViewportWidthPins(
   } catch {
     // Unavailable storage keeps pins in this editor.
   }
+  const names = createViewportPresetNames(
+    storage,
+    'sigil:viewport-pin-name:' + JSON.stringify(scope) + ':',
+  )
 
   function list() {
     if (storage) {
@@ -54,14 +59,26 @@ export function createViewportWidthPins(
         pending.delete(width)
         if (pinned) saved.add(width)
         else saved.delete(width)
+        if (!pinned) names.write(String(width))
         return { pinned, persisted: true }
       } catch {
         // Keep this operation available until the editor closes.
       }
     }
     pending.set(width, pinned)
+    if (!pinned) names.clearLocally(String(width))
     return { pinned, persisted: false }
   }
 
-  return { list, setPinned }
+  function readName(width: number): string | undefined {
+    return names.read(String(width))
+  }
+
+  function setName(width: number, value: string) {
+    const name = normalizeViewportPresetName(value)
+    if (name === undefined || !list().includes(width)) return
+    return { persisted: names.write(String(width), name || undefined) }
+  }
+
+  return { list, setPinned, readName, setName }
 }

@@ -5,10 +5,11 @@ export interface PageTextChange {
   after: { content: string; start: number; end: number }
 }
 
-/** Project the reviewed matches in search order, including nearby changes in the same text. */
+/** Project each reviewed occurrence in the text produced by the included replacements. */
 export function projectPageTextChanges(
   matches: readonly PageTextMatch[],
-  replacement: string,
+  replacement: (match: PageTextMatch) => string,
+  included: ReadonlySet<PageTextMatch>,
 ): PageTextChange[] {
   const changes: PageTextChange[] = []
   let index = 0
@@ -21,10 +22,11 @@ export function projectPageTextChanges(
     while (matches[index]?.nodeId === nodeId) {
       const match = matches[index++]!
       const start = match.start + delta
-      parts.push(content.slice(cursor, match.start), replacement)
+      const text = included.has(match) ? replacement(match) : content.slice(match.start, match.end)
+      parts.push(content.slice(cursor, match.start), text)
       cursor = match.end
-      delta += replacement.length - (match.end - match.start)
-      changes.push({ match, after: { content: '', start, end: start + replacement.length } })
+      delta += text.length - (match.end - match.start)
+      changes.push({ match, after: { content: '', start, end: start + text.length } })
     }
     parts.push(content.slice(cursor))
     const next = parts.join('')

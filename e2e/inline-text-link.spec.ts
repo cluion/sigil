@@ -598,6 +598,14 @@ test.describe('320px 觸控畫布', () => {
     const { note, errors } = await openWorkshop(page, { link: registrationLink })
     const settings = page.locator('[data-compact-panel="settings"]')
     const inspector = await openExistingLink(page, note, true)
+    const naming = inspector.locator('.sigil-link-name-field')
+    await naming.locator('summary').tap()
+    const name = '查看工作坊' + label
+    await naming.getByRole('textbox', { name: '自訂連結名稱', exact: true }).fill(name)
+    await naming.getByRole('button', { name: '套用名稱', exact: true }).tap()
+    const link = note.getByRole('link', { name, exact: true })
+    await expect(link).toHaveText(label)
+    await expect(link).toHaveAttribute('href', '#event-info')
     const remove = inspector.getByRole('button', { name: '移除連結，保留文字', exact: true })
     await remove.scrollIntoViewIfNeeded()
     const box = (await remove.boundingBox())!
@@ -612,6 +620,7 @@ test.describe('320px 觸控畫布', () => {
     await screenshot(page, info, 'compact-remove-text-link')
     await remove.tap()
     await checkUnlinked(note)
+    await expect(note.getByText(label, { exact: true })).not.toHaveAttribute('aria-label')
     await expect(settings).toHaveAttribute('data-open', 'true')
     const content = inspector.getByRole('textbox', { name: '內容', exact: true })
     await expect(content).toBeFocused()

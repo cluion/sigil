@@ -45,7 +45,7 @@ async function openOccurrence(page: Page, tag: 'strong' | 'a') {
   await (await showTool('尋找與取代')).tap()
   const find = page.getByRole('dialog', { name: '尋找與取代' })
   await find.getByRole('searchbox').fill('場次')
-  await find.getByRole('option').nth(1).tap()
+  await find.getByRole('listbox').getByRole('option').nth(1).tap()
   await find.getByRole('button', { name: '在畫布編輯', exact: true }).tap()
   const paragraph = page
     .frameLocator('iframe[title="編輯畫布"]')

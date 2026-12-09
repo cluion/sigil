@@ -208,6 +208,30 @@ describe('native data table model', () => {
     expect(read().draft).toEqual(state.draft)
     expect(findNode(engine.getTree(), sibling.id)?.content).toBe('外部更新')
   })
+  it('protects a cell referenced after a row removal was staged', () => {
+    const { engine, read, retained } = fixture()
+    const state = read()
+    const draft = { ...state.draft, rows: state.draft.rows.slice(0, 1) }
+    engine.insert('page', {
+      id: 'reference',
+      type: 'text',
+      tagName: 'a',
+      content: 'Go to session',
+      attributes: { href: '#late-class' },
+    })
+    const before = engine.getTree()
+    const history = engine.getHistory()
+    expect(applyDataTable(engine, state, draft)).toEqual({ status: 'referenced' })
+    expect(engine.getTree()).toBe(before)
+    expect(engine.getHistory()).toEqual(history)
+
+    engine.remove('reference')
+    expect(applyDataTable(engine, state, draft)).toEqual({ status: 'applied' })
+    expect(findNode(engine.getTree(), retained.id)).toBeNull()
+    engine.undo()
+    expect(findNode(engine.getTree(), retained.id)).toBe(retained)
+    engine.destroy()
+  })
   it('rejects unsupported native shapes, managed or locked children and locked ancestors', () => {
     for (const modify of [
       (table: ComponentNode) => {

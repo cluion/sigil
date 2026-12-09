@@ -532,32 +532,36 @@ describe('畫布行內編輯操作', () => {
     }
   })
 
-  it('routes native formatting requests into the document only for an active selection outside IME composition', async () => {
-    const ui = await setup([{ id: 'p', type: 'text', tagName: 'p', content: '報到時間' }])
-    try {
-      ui.canvas.startEditing('p')
-      const el = ui.element('p')
-      const format = () =>
-        el.dispatchEvent(
-          new InputEvent('beforeinput', { inputType: 'formatItalic', cancelable: true }),
-        )
-      chooseText(el, 0, 2)
-      el.dispatchEvent(new Event('compositionstart'))
-      expect(format()).toBe(false)
-      el.dispatchEvent(new Event('compositionend'))
-      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, repeat: true }))
-      expect(ui.engine.canUndo()).toBe(false)
-      chooseText(el, 1, 1)
-      expect(format()).toBe(false)
-      expect(ui.engine.canUndo()).toBe(false)
-      chooseText(el, 0, 2)
-      expect(format()).toBe(false)
-      expect(ui.element('p').querySelector('em')?.textContent).toBe('報到')
-      expect(ui.engine.getTree().children![0]!.children![0]!.tagName).toBe('em')
-    } finally {
-      ui.cleanup()
-    }
-  })
+  it.each([
+    ['formatItalic', 'em'],
+    ['formatUnderline', 'u'],
+  ])(
+    'applies native %s only for an active selection outside IME composition',
+    async (inputType, tag) => {
+      const ui = await setup([{ id: 'p', type: 'text', tagName: 'p', content: '報到時間' }])
+      try {
+        ui.canvas.startEditing('p')
+        const el = ui.element('p')
+        const format = () =>
+          el.dispatchEvent(new InputEvent('beforeinput', { inputType, cancelable: true }))
+        chooseText(el, 0, 2)
+        el.dispatchEvent(new Event('compositionstart'))
+        expect(format()).toBe(false)
+        el.dispatchEvent(new Event('compositionend'))
+        el.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', metaKey: true, repeat: true }))
+        expect(ui.engine.canUndo()).toBe(false)
+        chooseText(el, 1, 1)
+        expect(format()).toBe(false)
+        expect(ui.engine.canUndo()).toBe(false)
+        chooseText(el, 0, 2)
+        expect(format()).toBe(false)
+        expect(ui.element('p').querySelector(tag)?.textContent).toBe('報到')
+        expect(ui.engine.getTree().children![0]!.children![0]!.tagName).toBe(tag)
+      } finally {
+        ui.cleanup()
+      }
+    },
+  )
 
   it('gates link creation on a live range in the editable leaf and closes on external ownership changes', async () => {
     const ui = await setup([
@@ -1506,6 +1510,7 @@ describe('createCanvas — preview mode', () => {
       expect(canvas.editComparedComponent('t1', 'mobile')).toBe(false)
       expect(canvas.editComparedComponent('t1', 'tablet', 480)).toBe(false)
       expect(canvas.editComparedComponent('t1', 'desktop', 7681)).toBe(false)
+      expect(canvas.editComparedComponent('t1', 'desktop', 1024, undefined, 0)).toBe(false)
       expect(canvas.getViewportWidth()).toBe(600)
       expect(engine.getSelection()).toBeNull()
       const history = engine.getHistory()
@@ -1544,6 +1549,29 @@ describe('createCanvas — preview mode', () => {
     } finally {
       canvas.destroy()
       host.remove()
+    }
+  })
+
+  it('比較編輯使用指定高度，切回預覽會接續畫布原有的預覽高度', async () => {
+    const engine = createEngine({ doc: docWithText })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const canvas = createCanvas(engine, host)
+    try {
+      await waitIframeLoad(canvas.iframe)
+      canvas.setMode('preview')
+      canvas.previewSize!.set(390, 844)
+      expect(canvas.editComparedComponent('t1', 'mobile', 390, undefined, 420)).toBe(true)
+      expect(canvas.previewSize!.readHeight()).toBe(420)
+      expect(canvas.iframe.style.height).toBe('420px')
+      canvas.setMode('preview')
+      expect(canvas.previewSize!.readHeight()).toBe(844)
+      canvas.setMode('edit')
+      expect(canvas.previewSize!.readHeight()).toBeUndefined()
+    } finally {
+      canvas.destroy()
+      host.remove()
+      engine.destroy()
     }
   })
 
@@ -1831,24 +1859,34 @@ describe('createCanvas — preview mode', () => {
       await waitIframeLoad(canvas.iframe)
       await nextCanvasFrame(canvas.iframe)
       const frame = canvas.iframe.contentDocument!
+      const win = frame.defaultView!
       const paragraph = frame.querySelector('[data-sigil-id="t1"]')!
       for (const el of [canvas.iframe.parentElement!, canvas.iframe])
         Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
       Object.defineProperty(frame.scrollingElement ?? frame.documentElement, 'scrollHeight', {
         value: 1200,
       })
+      let scrollY = 0
+      vi.spyOn(win, 'scrollY', 'get').mockImplementation(() => scrollY)
       vi.spyOn(paragraph, 'getBoundingClientRect').mockImplementation(
-        () => new DOMRect(12, top, 90, 40),
+        () => new DOMRect(12, top - scrollY, 90, 40),
       )
-      const scroll = vi.spyOn(canvas.iframe.contentWindow!, 'scrollBy').mockImplementation(() => {})
+      const scroll = vi
+        .spyOn(win, 'scrollBy')
+        .mockImplementation((options: number | ScrollToOptions, y?: number) => {
+          scrollY += typeof options === 'object' ? (options.top ?? 0) : (y ?? 0)
+        })
       engine.select('t1')
       canvas.setMode('preview')
+      await nextCanvasFrame(canvas.iframe)
       await nextCanvasFrame(canvas.iframe)
       expect(canvas.iframe.contentDocument).toBe(frame)
       expect(frame.querySelector('[data-sigil-id="t1"]')).toBe(paragraph)
       expect(scroll).toHaveBeenCalledExactlyOnceWith(0, 552)
+      expect(paragraph.getBoundingClientRect().top).toBe(48)
       canvas.setMode('edit')
       scroll.mockClear()
+      scrollY = 0
       top = 600
       canvas.setMode('preview')
       await nextCanvasFrame(canvas.iframe)
@@ -1974,6 +2012,65 @@ describe('createCanvas — preview mode', () => {
     } finally {
       canvas.destroy()
       container.remove()
+    }
+  })
+})
+
+describe('createCanvas — section navigation focus', () => {
+  it.each([
+    { moveFocus: false, outcome: 'moves focus from the canvas to the toolbar' },
+    { moveFocus: true, outcome: 'keeps focus on the next command' },
+  ])('$outcome when revealing an offscreen heading', async ({ moveFocus }) => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [{ id: 'heading', type: 'text', tagName: 'h2', content: 'Workshop' }],
+        },
+      },
+    })
+    const host = document.createElement('div')
+    const commandEntry = document.createElement('button')
+    document.body.append(commandEntry, host)
+    const canvas = createCanvas(engine, host)
+    try {
+      await waitIframeLoad(canvas.iframe)
+      await nextCanvasFrame(canvas.iframe)
+      const frame = canvas.iframe.contentDocument!
+      const win = frame.defaultView!
+      const heading = frame.querySelector('[data-sigil-id="heading"]')!
+      const overlay = host.querySelector('.sigil-canvas-overlay')!
+      const toolbar = host.querySelector('.sigil-selection-toolbar')!
+      for (const el of [canvas.iframe.parentElement!, canvas.iframe])
+        Object.defineProperties(el, { clientWidth: { value: 400 }, clientHeight: { value: 320 } })
+      Object.defineProperty(frame.scrollingElement ?? frame.documentElement, 'scrollHeight', {
+        value: 1200,
+      })
+      let scrollY = 0
+      vi.spyOn(win, 'scrollY', 'get').mockImplementation(() => scrollY)
+      vi.spyOn(win, 'scrollBy').mockImplementation(
+        (options: number | ScrollToOptions, y?: number) => {
+          scrollY += typeof options === 'object' ? (options.top ?? 0) : (y ?? 0)
+        },
+      )
+      vi.spyOn(heading, 'getBoundingClientRect').mockImplementation(
+        () => new DOMRect(12, 600 - scrollY, 90, 40),
+      )
+      engine.select('heading')
+      canvas.revealSelectedHeading!('heading', true)
+      expect(document.activeElement).toBe(overlay)
+      if (moveFocus) commandEntry.focus()
+      await nextCanvasFrame(canvas.iframe)
+      await nextCanvasFrame(canvas.iframe)
+      expect(heading.getBoundingClientRect().top).toBe(48)
+      expect(document.activeElement).toBe(moveFocus ? commandEntry : toolbar)
+    } finally {
+      canvas.destroy()
+      host.remove()
+      commandEntry.remove()
+      engine.destroy()
     }
   })
 })

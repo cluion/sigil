@@ -1,17 +1,73 @@
 import type { SigilApp } from '@cluion/sigil-app'
+import { readPageMetadataUrl, type LinkPage } from '@cluion/sigil-core'
+import { highlightSearchText, normalizeSearchText, searchExcerpt } from '@cluion/sigil-ui'
 import {
   ActivityCopyError,
   mountActivityCopy,
 } from '../../examples/laravel/resources/js/activity-copy-dialog'
 import { PhotoError } from './local-photos'
-import { encodeDraft } from './photo-draft'
+import { encodeDraft, readDraftDocument } from './photo-draft'
+import { DraftBackupError, prepareBackupDraft } from './draft-backup'
+import { DraftBackupNameError, mountDraftBackup } from './draft-backup-dialog'
+import { mountDraftComparison } from './draft-comparison'
+import { mountDraftSearchReview, type DraftReviewSearch } from './draft-search-review'
 import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
+import {
+  createDraftShortcuts,
+  draftGroupPrefix,
+  draftLabelPrefix,
+  draftPinPrefix,
+  draftViews,
+  normalizeDraftGroup,
+  normalizeDraftLabel,
+  type DraftSearchResult,
+  type DraftSearchState,
+  type DraftView,
+} from './draft-shortcuts'
+import {
+  createDraftContentSearch,
+  type DraftContentMatch,
+  type DraftContentResults,
+} from './draft-content-search'
 
 const prefix = 'sigil-demo-activity-page-v1:'
 const defaultLabel = '預設草稿'
+const draftPageSize = 24
+const matchPageSize = 8
+const draftOrder = new Intl.Collator('zh-Hant', { numeric: true })
+const draftViewNames: Record<DraftView, string> = {
+  all: '草稿清單',
+  pinned: '已釘選草稿',
+  recent: '最近開啟的草稿',
+}
+
+type DraftEntry = {
+  id: string
+  label: string
+  originalLabel: string
+  searchKey: string
+  href?: string
+  stored: boolean
+  group: string
+}
+
+function foldDraftName(value: string) {
+  return value
+    .normalize('NFKC')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/(\p{Script=Latin})\p{Mark}+/gu, '$1')
+    .normalize('NFC')
+}
 
 function validName(name: string) {
   return !!name && name.length <= 80 && !/[\p{Cc}\p{Cs}]/u.test(name) && name !== defaultLabel
+}
+
+function draftNameForKey(key: string): string | null | undefined {
+  if (key === draftKey(null)) return null
+  const name = key.slice(prefix.length)
+  return key.startsWith(prefix) && validName(name) ? name : undefined
 }
 
 export function currentDraftName(): string | null | undefined {
@@ -25,9 +81,35 @@ export function draftKey(name: string | null) {
   return name === null ? 'sigil-demo-activity-v1' : prefix + name
 }
 
+export async function listDraftLinkPages(current: string | null, signal: AbortSignal) {
+  const currentKey = draftKey(current)
+  const pages: LinkPage[] = []
+  const keys = Object.keys(localStorage).filter(
+    (key) => key !== currentKey && draftNameForKey(key) !== undefined,
+  )
+  for (const [index, key] of keys.entries()) {
+    if (index && index % 4 === 0)
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 0))
+    if (signal.aborted) return []
+    const saved = localStorage.getItem(key)
+    if (!saved) continue
+    try {
+      const { meta } = readDraftDocument(saved)
+      const url = readPageMetadataUrl(meta?.canonicalUrl)
+      if (url)
+        pages.push({ title: meta?.title?.trim() || draftNameForKey(key) || defaultLabel, url })
+    } catch {
+      // Unreadable drafts remain available in the draft list.
+    }
+  }
+  return pages.sort((a, b) => draftOrder.compare(a.title, b.title))
+}
+
 function draftUrl(name: string | null) {
   const url = new URL(location.href)
   url.hash = ''
+  url.searchParams.delete('component')
+  url.searchParams.delete('component-device')
   if (name === null) url.searchParams.delete('draft')
   else url.searchParams.set('draft', name)
   return url.href
@@ -51,66 +133,673 @@ async function createDraft(
 export function mountDraftNavigation(
   app: SigilApp,
   current: string | null,
-  initialDocument: (name: string) => string,
+  initialDocument: (name: string | null) => string,
+  onCurrentLabelChange: (label: string) => void,
 ) {
   const menu = document.querySelector<HTMLDetailsElement>('.host-options')!
+  const summary = menu.querySelector('summary')!
   const navigation = document.getElementById('local-pages')!
-  const list = navigation.querySelector('ul')!
+  const returnToDraft = navigation.querySelector<HTMLButtonElement>('#return-to-draft')!
+  const search = navigation.querySelector<HTMLInputElement>('#local-draft-query')!
+  const searchField = navigation.querySelector<HTMLSelectElement>('#local-draft-search-field')!
+  const groupFilterRow = navigation.querySelector<HTMLElement>('#local-draft-group-row')!
+  const groupFilter = navigation.querySelector<HTMLSelectElement>('#local-draft-group-filter')!
+  const groupDialog = document.querySelector<HTMLDialogElement>('#draft-group-dialog')!
+  const groupForm = groupDialog.querySelector('form')!
+  const groupDraftName = groupDialog.querySelector<HTMLElement>('#draft-group-draft')!
+  const groupInput = groupDialog.querySelector<HTMLInputElement>('#draft-group-name')!
+  const groupSuggestions = groupDialog.querySelector<HTMLDataListElement>('#draft-group-options')!
+  const groupStatus = groupDialog.querySelector<HTMLElement>('#draft-group-status')!
+  const labelDialog = document.querySelector<HTMLDialogElement>('#draft-label-dialog')!
+  const labelForm = labelDialog.querySelector('form')!
+  const originalName = labelDialog.querySelector<HTMLElement>('#draft-label-original')!
+  const labelInput = labelDialog.querySelector<HTMLInputElement>('#draft-label-name')!
+  const labelStatus = labelDialog.querySelector<HTMLElement>('#draft-label-status')!
+  const views = Array.from(navigation.querySelectorAll<HTMLButtonElement>('[data-draft-view]'))
+  const clearQuery = navigation.querySelector<HTMLButtonElement>('#clear-local-draft-query')!
+  const count = navigation.querySelector<HTMLElement>('#local-draft-count')!
+  const place = navigation.querySelector<HTMLButtonElement>('#local-draft-last-result')!
+  const startReview = navigation.querySelector<HTMLButtonElement>('#local-draft-start-review')!
+  const list = navigation.querySelector<HTMLUListElement>('#local-draft-results')!
+  const more = navigation.querySelector<HTMLButtonElement>('#more-local-drafts')!
   const form = navigation.querySelector('form')!
   const nameInput = form.querySelector('input')!
   const create = form.querySelector('button')!
   const status = navigation.querySelector<HTMLElement>('[role=status]')!
-  let busy = false
-
-  function renderList() {
-    if (!menu.open) return
+  const shortcuts = createDraftShortcuts(window)
+  const currentKey = draftKey(current)
+  let currentLabel = ''
+  function syncCurrentLabel() {
+    let label: string
     try {
-      const names = Object.keys(localStorage)
-        .filter((key) => key.startsWith(prefix))
-        .map((key) => key.slice(prefix.length))
-        .filter(validName)
-        .sort((a, b) => a.localeCompare(b, 'zh-Hant'))
-      const focused = list.contains(document.activeElement)
-        ? document.activeElement?.getAttribute('href')
-        : null
-      const items = document.createDocumentFragment()
-      for (const name of [null, ...names]) {
-        const item = document.createElement('li')
-        const label = name ?? defaultLabel
-        if (name === current) {
-          item.setAttribute('aria-current', 'page')
-          item.textContent = label
-        } else {
-          const link = document.createElement('a')
-          link.href = draftUrl(name)
-          link.textContent = label
-          item.append(link)
-        }
-        items.append(item)
-      }
-      list.replaceChildren(items)
-      if (focused)
-        Array.from(list.querySelectorAll('a'))
-          .find((a) => a.href === focused)
-          ?.focus()
+      label = shortcuts.readDraftLabel(currentKey)
     } catch {
-      status.textContent = '無法讀取此瀏覽器的草稿清單。'
+      // The draft storage error already appears in the editor when the browser denies access.
+      return
+    }
+    if (currentLabel === label) return
+    currentLabel = label
+    onCurrentLabelChange(label)
+  }
+  syncCurrentLabel()
+  const comparison = mountDraftComparison(
+    app.engine,
+    () => ({
+      label: currentLabel || (current ?? defaultLabel),
+      snapshot: app.engine.toJSON(),
+      dirty: app.isDirty(),
+    }),
+    (id, device) => {
+      if (busy) return false
+      menu.open = false
+      return app.revealComponent(id, device)
+    },
+  )
+  const contentSearch = createDraftContentSearch(
+    currentKey,
+    () => app.engine.getTree(),
+    (key) => localStorage.getItem(key),
+  )
+  shortcuts.rememberVisit(currentKey)
+  let busy = false
+  let defaultSnapshot: string | undefined
+  let inventory: DraftEntry[] | undefined
+  let groupNames: string[] = []
+  let editingGroup: DraftEntry | undefined
+  let editingLabel: DraftEntry | undefined
+  let previousDraftUrl: string | undefined
+  let pinned: ReadonlySet<string> = new Set()
+  let limit = draftPageSize
+  let composing = false
+  let imeSettling: number | undefined
+  let scannedPhrase = ''
+  let contentResults: DraftContentResults | undefined
+  let scan: AbortController | undefined
+  let scanTimer: number | undefined
+  let savedSearch: DraftSearchState | undefined
+  let resultPosition: { index: number; draftKey: string; detailIndex?: number } | undefined
+  let reviewStart: DraftReviewSearch | undefined
+  const visibleMatchCounts = new Map<string, number>()
+  const draftLinks = new WeakMap<HTMLAnchorElement, DraftSearchResult>()
+  const review = mountDraftSearchReview({
+    currentKey,
+    search: contentSearch,
+    isDraftKey: (key) => draftNameForKey(key) !== undefined,
+    open: (state, notice) => void revealReview(state, notice),
+    returnToSearch() {
+      menu.open = true
+      search.focus()
+    },
+    finish() {
+      forgetReview()
+      if (menu.open) search.focus()
+      else summary.focus()
+    },
+  })
+
+  function restoreSearch() {
+    savedSearch = shortcuts.readNavigation().search
+    search.value = savedSearch?.query ?? ''
+    searchField.value = savedSearch?.field ?? 'name'
+    visibleMatchCounts.clear()
+    limit = draftPageSize
+    review.sync(savedSearch)
+  }
+  restoreSearch()
+
+  function searchSnapshot(result?: DraftSearchResult): DraftSearchState | undefined {
+    const query = search.value
+    if (!query.trim()) return
+    const field = searchField.value === 'content' ? 'content' : 'name'
+    if (result) return { field, query, result }
+    if (savedSearch?.field === field && savedSearch.query === query) return savedSearch
+    return { field, query }
+  }
+
+  function rememberSearch(next: DraftSearchState | undefined) {
+    savedSearch = next
+    shortcuts.setSearch(next)
+    review.sync(next)
+  }
+
+  function forgetReview() {
+    if (savedSearch?.review) rememberSearch({ ...savedSearch, review: undefined })
+  }
+
+  async function revealReview(state: DraftReviewSearch, notice: HTMLElement) {
+    if (busy) return
+    const { draftKey, match } = state.result
+    const name = draftNameForKey(draftKey)
+    notice.textContent = ''
+    if (name === undefined) return
+    if (draftKey === currentKey) {
+      if (app.revealComponent(match.id, match.device)) {
+        menu.open = false
+        rememberSearch(state)
+      } else {
+        notice.textContent = '目前無法定位這處文字。請先完成畫布上的編輯，再試一次。'
+      }
+      return
+    }
+    const url = new URL(draftUrl(name))
+    url.searchParams.set('component', match.id)
+    url.searchParams.set('component-device', match.device)
+    await open(url.href, { reviewState: state, notice })
+  }
+
+  function contentPhrase() {
+    return searchField.value === 'content' ? normalizeSearchText(search.value) : ''
+  }
+
+  function stopContentSearch() {
+    window.clearTimeout(scanTimer)
+    scan?.abort()
+    scan = undefined
+    contentResults = undefined
+    scannedPhrase = ''
+  }
+
+  function scheduleContentSearch(invalidate = false) {
+    const phrase = contentPhrase()
+    if (!invalidate && phrase === scannedPhrase) return
+    stopContentSearch()
+    if (!phrase || !inventory || !menu.open) return
+    scannedPhrase = phrase
+    const { group } = shortcuts.readNavigation()
+    const keys = inventory
+      .filter(
+        (draft) =>
+          (draft.id === currentKey || draft.stored) &&
+          (group === undefined || draft.group === group),
+      )
+      .map((draft) => draft.id)
+    const controller = new AbortController()
+    scan = controller
+    scanTimer = window.setTimeout(async () => {
+      const results = await contentSearch.search(keys, phrase, controller.signal)
+      if (!results || controller.signal.aborted) return
+      contentResults = results
+      scan = undefined
+      renderResults()
+    }, 100)
+  }
+
+  function draftsForView(view: DraftView, recent: readonly string[]): DraftEntry[] | undefined {
+    if (!inventory) return
+    if (view === 'pinned') return inventory.filter((entry) => pinned.has(entry.id))
+    if (view === 'recent') {
+      const entries = new Map(inventory.map((entry) => [entry.id, entry]))
+      return recent.flatMap((key) => {
+        const entry = entries.get(key)
+        return entry ? [entry] : []
+      })
+    }
+    if (!pinned.size) return inventory
+    return [
+      ...inventory.filter((entry) => pinned.has(entry.id)),
+      ...inventory.filter((entry) => !pinned.has(entry.id)),
+    ]
+  }
+
+  function updateGroupFilter() {
+    const filter = shortcuts.readNavigation().group
+    groupNames = [...new Set(inventory?.map(({ group }) => group).filter(Boolean))].sort(
+      draftOrder.compare,
+    )
+    const names = filter && !groupNames.includes(filter) ? [...groupNames, filter] : groupNames
+    groupFilter.options.length = 2
+    for (const name of names) groupFilter.add(new Option(name, 'group:' + name))
+    groupFilter.value = filter === undefined ? '' : filter ? 'group:' + filter : 'ungrouped'
+    groupFilterRow.hidden = !groupNames.length && filter === undefined
+    if (groupFilterRow.hidden && document.activeElement === groupFilter) search.focus()
+  }
+
+  function openGroupDialog(entry: DraftEntry) {
+    if (groupDialog.open || busy) return
+    editingGroup = entry
+    groupDraftName.textContent = entry.label
+    groupInput.value = entry.group
+    groupInput.removeAttribute('aria-invalid')
+    groupStatus.textContent = ''
+    groupSuggestions.replaceChildren(...groupNames.map((name) => new Option(name, name)))
+    groupDialog.showModal()
+    groupInput.focus()
+    groupInput.select()
+  }
+
+  function openLabelDialog(entry: DraftEntry) {
+    if (labelDialog.open || busy) return
+    editingLabel = entry
+    originalName.textContent = `原始名稱「${entry.originalLabel}」`
+    labelInput.value = entry.label
+    labelInput.removeAttribute('aria-invalid')
+    labelStatus.textContent = ''
+    labelDialog.showModal()
+    labelInput.focus()
+    labelInput.select()
+  }
+
+  function draftLink(entry: DraftEntry, match?: DraftContentMatch, individual = false) {
+    const link = document.createElement('a')
+    const target = new URL(entry.href ?? draftUrl(current))
+    if (match) {
+      target.searchParams.set('component', match.id)
+      target.searchParams.set('component-device', match.device)
+    }
+    draftLinks.set(link, {
+      draftKey: entry.id,
+      ...(match && { match: { id: match.id, device: match.device, detail: individual } }),
+    })
+    link.href = target.href
+    link.dataset.draftFocus = (individual ? 'match:' : 'draft:') + link.href
+    return link
+  }
+
+  function appendExcerpt(element: HTMLElement, match: DraftContentMatch) {
+    const terms = [scannedPhrase]
+    highlightSearchText(element, searchExcerpt(match.text, terms), terms)
+  }
+
+  function matchRow(entry: DraftEntry, match: DraftContentMatch) {
+    const item = document.createElement('li')
+    const link = draftLink(entry, match, true)
+    const matchContext = [
+      match.label !== match.text.trim() ? match.label : undefined,
+      match.device === 'tablet' ? '平板版' : match.device === 'mobile' ? '手機版' : undefined,
+    ].filter(Boolean)
+    if (matchContext.length) {
+      const meta = document.createElement('small')
+      meta.textContent = matchContext.join(' · ')
+      link.append(meta)
+    }
+    const excerpt = document.createElement('span')
+    appendExcerpt(excerpt, match)
+    link.append(excerpt)
+    item.append(link)
+    return item
+  }
+
+  function matchDisclosure(entry: DraftEntry, matches: DraftContentMatch[]) {
+    const visible = visibleMatchCounts.get(entry.id) ?? 0
+    const resultId = `local-draft-matches-${encodeURIComponent(entry.id)}`
+    const group = document.createElement('div')
+    group.className = 'local-draft-match-group'
+    const toggle = document.createElement('button')
+    toggle.type = 'button'
+    toggle.dataset.draftDisclosure = ''
+    toggle.dataset.draftFocus = 'matches:' + entry.id
+    toggle.setAttribute('aria-controls', resultId)
+    toggle.setAttribute('aria-expanded', String(visible > 0))
+    toggle.textContent = `${visible ? '收合' : '查看'} ${matches.length} 個元件`
+    toggle.setAttribute('aria-label', `${toggle.textContent}（${entry.label}）`)
+    toggle.addEventListener('click', () => {
+      if (visible) visibleMatchCounts.delete(entry.id)
+      else visibleMatchCounts.set(entry.id, matchPageSize)
+      renderResults()
+    })
+    const results = document.createElement('ul')
+    results.id = resultId
+    results.className = 'local-draft-match-list'
+    results.hidden = !visible
+    results.setAttribute('role', 'list')
+    results.setAttribute('aria-label', `「${entry.label}」的符合元件`)
+    for (const match of matches.slice(0, visible)) results.append(matchRow(entry, match))
+    group.append(toggle, results)
+    if (visible && visible < matches.length) {
+      const showMore = document.createElement('button')
+      showMore.type = 'button'
+      showMore.dataset.draftMoreMatches = ''
+      showMore.dataset.draftFocus = 'more-matches:' + entry.id
+      showMore.textContent = `顯示更多元件（${matches.length - visible}）`
+      showMore.setAttribute('aria-controls', resultId)
+      showMore.setAttribute('aria-label', `${showMore.textContent} · ${entry.label}`)
+      showMore.addEventListener('click', () => {
+        visibleMatchCounts.set(entry.id, visible + matchPageSize)
+        renderResults()
+        document.getElementById(resultId)?.children[visible]?.querySelector('a')?.focus()
+      })
+      group.append(showMore)
+    }
+    return group
+  }
+
+  function compareDraft(
+    start: DraftEntry,
+    entries: readonly DraftEntry[],
+    phrase: string,
+    hits?: DraftContentResults['hits'],
+  ) {
+    if (busy) return
+    const targets = entries
+      .filter((entry) => entry.href)
+      .map((entry) => ({
+        id: entry.id,
+        label: entry.label,
+        initialDevice: hits?.get(entry.id)?.[0]?.device,
+        read() {
+          return (
+            localStorage.getItem(entry.id) ??
+            (entry.id === draftKey(null) ? (defaultSnapshot ??= initialDocument(null)) : null)
+          )
+        },
+        open(match?: DraftContentMatch, device?: DraftContentMatch['device']) {
+          const destination = draftLink(entry, match, !!match)
+          const url = new URL(destination.href)
+          if (match && device) url.searchParams.set('component-device', device)
+          void open(url.href, { result: draftLinks.get(destination) })
+        },
+      }))
+    comparison.open({
+      choices: targets,
+      selected: start.id,
+      phrase,
+      restoreFocus() {
+        if (!menu.open) {
+          summary.focus({ preventScroll: true })
+          return
+        }
+        const trigger = Array.from(
+          list.querySelectorAll<HTMLButtonElement>('[data-draft-compare]'),
+        ).find((button) => button.dataset.draftFocus === 'compare:' + start.id)
+        ;(trigger ?? search).focus({ preventScroll: true })
+      },
+    })
+  }
+
+  function row(
+    entry: DraftEntry,
+    matches: DraftContentMatch[] | undefined,
+    compareEntry: () => void,
+  ) {
+    const { id, label, href } = entry
+    const first = matches?.[0]
+    const matchCount = matches?.length ?? 0
+    const item = document.createElement('li')
+    item.dataset.draftRow = ''
+    const link = href || first ? draftLink(entry, first) : undefined
+    const title = link ?? document.createElement('span')
+    title.textContent = label
+    if (id === currentKey) title.setAttribute('aria-current', 'page')
+    if (!link) {
+      title.tabIndex = -1
+      title.dataset.draftFocus = 'current-draft:' + id
+    }
+    item.append(title)
+    if (href && link) {
+      const compare = document.createElement('button')
+      compare.type = 'button'
+      compare.dataset.draftCompare = ''
+      compare.dataset.draftFocus = 'compare:' + id
+      compare.textContent = '比對'
+      compare.setAttribute('aria-label', `與「${label}」比對`)
+      compare.setAttribute('aria-haspopup', 'dialog')
+      compare.addEventListener('click', compareEntry)
+      item.append(compare)
+    }
+    const pin = document.createElement('button')
+    pin.className = 'local-draft-pin'
+    pin.type = 'button'
+    pin.dataset.draftPin = id
+    pin.setAttribute('aria-pressed', String(pinned.has(id)))
+    pin.setAttribute('aria-label', `釘選草稿「${label}」`)
+    pin.title = pinned.has(id) ? '取消釘選' : '釘選草稿'
+    const groupButton = document.createElement('button')
+    groupButton.type = 'button'
+    groupButton.dataset.draftGroup = ''
+    groupButton.dataset.draftFocus = 'group:' + id
+    groupButton.textContent = '分組'
+    groupButton.setAttribute('aria-label', `設定「${label}」的草稿群組`)
+    groupButton.setAttribute('aria-haspopup', 'dialog')
+    groupButton.addEventListener('click', () => openGroupDialog(entry))
+    const labelButton = document.createElement('button')
+    labelButton.type = 'button'
+    labelButton.dataset.draftLabel = ''
+    labelButton.dataset.draftFocus = 'label:' + id
+    labelButton.textContent = '改名'
+    labelButton.setAttribute('aria-label', `重新命名草稿「${label}」`)
+    labelButton.setAttribute('aria-haspopup', 'dialog')
+    labelButton.addEventListener('click', () => openLabelDialog(entry))
+    item.append(groupButton, labelButton, pin)
+    if (entry.group) {
+      const group = document.createElement('small')
+      group.className = 'local-draft-group-name'
+      group.dir = 'auto'
+      group.textContent = entry.group
+      item.append(group)
+    }
+    if (first && !(matchCount > 1 && visibleMatchCounts.has(id))) {
+      const excerpt = document.createElement('small')
+      excerpt.className = 'local-draft-excerpt'
+      if (matchCount === 1) excerpt.append('1 個元件 · ')
+      appendExcerpt(excerpt, first)
+      item.append(excerpt)
+    }
+    if (matches && matches.length > 1) item.append(matchDisclosure(entry, matches))
+    return item
+  }
+
+  function locateResult(entries: DraftEntry[] | undefined) {
+    const result = searchSnapshot()?.result
+    if (!entries || !result) return
+    const index = entries.findIndex((entry) => entry.id === result.draftKey)
+    if (index < 0) return
+    if (!result.match) return { index, draftKey: result.draftKey }
+    const { id, device, detail } = result.match
+    const hits = contentResults?.hits.get(result.draftKey) ?? []
+    const matchIndex = hits.findIndex((hit) => hit.id === id && hit.device === device)
+    if (matchIndex < 0) return
+    const detailIndex = hits.length > 1 && (detail || matchIndex > 0) ? matchIndex : undefined
+    return { index, draftKey: result.draftKey, detailIndex }
+  }
+
+  function renderResults(resetScroll = false) {
+    const { view, recent, group } = shortcuts.readNavigation()
+    const previousDraft = draftsForView('recent', recent)?.find((entry) => entry.href)
+    const returnWasFocused = document.activeElement === returnToDraft
+    previousDraftUrl = previousDraft?.href
+    returnToDraft.hidden = !previousDraft
+    if (previousDraft) returnToDraft.textContent = `切回「${previousDraft.label}」`
+    else if (returnWasFocused) search.focus()
+    for (const button of views)
+      button.setAttribute('aria-pressed', String(button.dataset.draftView === view))
+    const phrase = contentPhrase()
+    const terms =
+      searchField.value === 'name'
+        ? foldDraftName(search.value).trim().split(/\s+/).filter(Boolean)
+        : []
+    const matches = draftsForView(view, recent)?.filter(
+      (entry) =>
+        (group === undefined || entry.group === group) &&
+        (phrase
+          ? contentResults?.hits.has(entry.id)
+          : terms.every((term) => entry.searchKey.includes(term))),
+    )
+    resultPosition = locateResult(matches)
+    place.hidden = !resultPosition
+    if (place.hidden && document.activeElement === place) search.focus()
+    const hits = phrase ? contentResults?.hits : undefined
+    reviewStart = undefined
+    const firstDraft = matches?.[resultPosition?.index ?? 0]
+    const matching = firstDraft && hits?.get(firstDraft.id)
+    const offset = resultPosition?.detailIndex ?? 0
+    const firstMatch = matching?.[offset]
+    if (matches && firstDraft && firstMatch) {
+      reviewStart = {
+        field: 'content',
+        query: search.value,
+        result: {
+          draftKey: firstDraft.id,
+          match: { id: firstMatch.id, device: firstMatch.device, detail: true },
+        },
+        review: { draftKeys: matches.map(({ id }) => id), offset },
+      }
+    }
+    startReview.hidden = !reviewStart
+    if (startReview.hidden && document.activeElement === startReview) search.focus()
+    const active = document.activeElement as HTMLElement | null
+    const focused = active && list.contains(active) ? active : null
+    const focusedAction = focused?.dataset.draftFocus
+    const focusedPin = focused?.dataset.draftPin
+    const scrollTop = list.scrollTop
+    const items = document.createDocumentFragment()
+    const visible = matches?.slice(0, limit) ?? []
+    for (const entry of visible) {
+      items.append(
+        row(entry, hits?.get(entry.id), () => compareDraft(entry, matches ?? [], phrase, hits)),
+      )
+    }
+    list.replaceChildren(items)
+    list.hidden = !visible.length
+    list.scrollTop = resetScroll ? 0 : scrollTop
+    list.setAttribute(
+      'aria-label',
+      phrase
+        ? '草稿內容搜尋結果'
+        : group !== undefined
+          ? '草稿群組結果'
+          : terms.length && view === 'all'
+            ? '草稿搜尋結果'
+            : draftViewNames[view],
+    )
+    clearQuery.hidden = !search.value
+    more.hidden = !matches || matches.length <= limit
+    let statusText = ''
+    if (phrase && scan) statusText = '正在搜尋草稿內容…'
+    else if (matches?.length === 0) {
+      if (phrase) statusText = '找不到含有這段文字的草稿。'
+      else if (terms.length) statusText = '找不到符合名稱的草稿。'
+      else if (group !== undefined) statusText = '這個範圍沒有符合群組的草稿。'
+      else if (view === 'pinned') statusText = '尚未釘選草稿。'
+      else if (view === 'recent') statusText = '還沒有最近開啟的草稿。'
+    } else if (matches && visible.length < matches.length) {
+      statusText = `顯示 ${visible.length}／${matches.length} 份草稿。`
+    } else if (matches && (phrase || terms.length || group !== undefined)) {
+      statusText = `找到 ${matches.length} 份草稿。`
+    }
+    const unavailable = phrase ? (contentResults?.unavailable ?? 0) : 0
+    const message = unavailable ? `${statusText}有 ${unavailable} 份草稿無法讀取內容。` : statusText
+    if (count.textContent !== message) count.textContent = message
+    if (focusedPin) {
+      const matchingPin = Array.from(
+        list.querySelectorAll<HTMLButtonElement>('[data-draft-pin]'),
+      ).find((button) => button.dataset.draftPin === focusedPin)
+      const activeView = views.find((button) => button.dataset.draftView === view)
+      ;(matchingPin ?? activeView)?.focus()
+    } else if (focusedAction) {
+      const matchingAction = Array.from(
+        list.querySelectorAll<HTMLElement>('[data-draft-focus]'),
+      ).find((element) => element.dataset.draftFocus === focusedAction)
+      ;(matchingAction ?? search).focus()
     }
   }
 
-  async function open(url: string, newName?: string) {
+  function refreshList(contentChanged = false) {
+    if (!menu.open) {
+      inventory = undefined
+      stopContentSearch()
+      return
+    }
+    const readError = '無法讀取此瀏覽器的草稿清單。'
+    const previous = inventory
+    try {
+      const keys = Object.keys(localStorage)
+      const stored = new Set(keys)
+      const names = keys
+        .filter((key) => key.startsWith(prefix))
+        .map((key) => key.slice(prefix.length))
+        .filter(validName)
+        .filter((name) => name !== current)
+      pinned = shortcuts.readPins(keys)
+      const entryFor = (name: string | null): DraftEntry => {
+        const id = draftKey(name)
+        const originalLabel = name ?? defaultLabel
+        const label =
+          (stored.has(draftLabelPrefix + id) && shortcuts.readDraftLabel(id)) || originalLabel
+        return {
+          id,
+          label,
+          originalLabel,
+          searchKey: foldDraftName(label === originalLabel ? label : `${label} ${originalLabel}`),
+          href: name === current ? undefined : draftUrl(name),
+          stored: stored.has(id),
+          group: stored.has(draftGroupPrefix + id) ? shortcuts.readDraftGroup(id) : '',
+        }
+      }
+      inventory = [
+        entryFor(null),
+        ...(current === null ? [] : [entryFor(current)]),
+        ...names.map(entryFor).sort((a, b) => draftOrder.compare(a.label, b.label)),
+      ]
+      if (status.textContent === readError) status.textContent = ''
+    } catch {
+      inventory = undefined
+      status.textContent = readError
+    }
+    const activeGroup = shortcuts.readNavigation().group
+    const inventoryChanged =
+      previous?.length !== inventory?.length ||
+      previous?.some((entry, index) => {
+        const next = inventory?.[index]
+        return (
+          entry.id !== next?.id ||
+          entry.stored !== next.stored ||
+          (activeGroup !== undefined &&
+            (entry.group === activeGroup) !== (next.group === activeGroup))
+        )
+      })
+    scheduleContentSearch(contentChanged || inventoryChanged)
+    updateGroupFilter()
+    renderResults()
+  }
+
+  function updateQuery() {
+    if (!search.value.trim() && savedSearch) rememberSearch(undefined)
+    else if (
+      savedSearch?.review &&
+      (searchField.value !== savedSearch.field || search.value !== savedSearch.query)
+    )
+      forgetReview()
+    limit = draftPageSize
+    if (contentPhrase() !== scannedPhrase) visibleMatchCounts.clear()
+    if (inventory) {
+      scheduleContentSearch()
+      renderResults(true)
+    } else refreshList()
+  }
+
+  function clearSearch() {
+    search.value = ''
+    search.focus()
+    updateQuery()
+  }
+
+  async function open(
+    url: string,
+    options?: {
+      newName?: string
+      result?: DraftSearchResult
+      reviewState?: DraftReviewSearch
+      notice?: HTMLElement
+    },
+  ) {
     if (busy) return
+    const { newName, result: chosen, reviewState, notice = status } = options ?? {}
+    const query = reviewState ?? searchSnapshot(chosen)
+    const startingSearch = savedSearch
+    const startingNavigation = reviewState ? shortcuts.readNavigation() : undefined
     busy = true
+    review.setNavigating(true)
     create.disabled = true
+    returnToDraft.setAttribute('aria-disabled', 'true')
     nameInput.readOnly = true
-    status.textContent = ''
+    notice.textContent = ''
     try {
       if (app.isDirty() || app.isSaving()) {
-        status.textContent = '正在儲存目前草稿…'
+        notice.textContent = '正在儲存目前草稿…'
         try {
           await app.save()
         } catch {
-          status.textContent = '目前草稿未能儲存。請處理存檔訊息後再切換。'
+          notice.textContent = '目前草稿未能儲存。請處理存檔訊息後再切換。'
           return
         }
       }
@@ -118,34 +807,293 @@ export function mountDraftNavigation(
       const result =
         newName === undefined ? null : await createDraft(newName, initialDocument, canLeave)
       if (result === 'exists') {
-        status.textContent = '已有同名草稿。請從清單開啟，或輸入其他名稱。'
+        notice.textContent = '已有同名草稿。請從清單開啟，或輸入其他名稱。'
         nameInput.focus()
         return
       }
+      if (reviewState) {
+        const target = reviewState.result
+        const hits = await contentSearch.search(
+          [target.draftKey],
+          normalizeSearchText(reviewState.query),
+          new AbortController().signal,
+        )
+        if (
+          !hits?.hits
+            .get(target.draftKey)
+            ?.some(({ id, device }) => id === target.match.id && device === target.match.device)
+        ) {
+          notice.textContent = '目的草稿已變更，請核對更新後的搜尋結果。'
+          review.refresh()
+          if (menu.open) refreshList(true)
+          return
+        }
+      }
       if (result === 'changed' || !canLeave()) {
-        status.textContent = '編輯內容又有變更，請儲存後再切換草稿。'
+        notice.textContent = '編輯內容又有變更，請儲存後再切換草稿。'
         return
       }
+      const latest = searchSnapshot()
+      if (
+        reviewState &&
+        (startingSearch !== savedSearch ||
+          startingNavigation?.view !== shortcuts.readNavigation().view ||
+          startingNavigation?.group !== shortcuts.readNavigation().group ||
+          latest?.field !== reviewState.field ||
+          latest.query !== reviewState.query)
+      ) {
+        notice.textContent = '搜尋條件已變更，請從目前的結果重新開始核對。'
+        return
+      }
+      rememberSearch(
+        query?.field === latest?.field && query?.query === latest?.query ? query : latest,
+      )
       location.assign(url)
     } catch (error) {
-      status.textContent =
+      notice.textContent =
         error instanceof DraftLockError
           ? error.message
           : '無法開啟草稿。請確認瀏覽器允許儲存資料，且有足夠空間。'
     } finally {
       busy = false
+      review.setNavigating(false)
       create.disabled = false
+      returnToDraft.removeAttribute('aria-disabled')
       nameInput.readOnly = false
-      renderList()
+      refreshList()
     }
   }
 
+  returnToDraft.addEventListener('click', () => {
+    if (previousDraftUrl) void open(previousDraftUrl)
+  })
+  startReview.addEventListener('click', () => {
+    if (reviewStart) void revealReview(reviewStart, status)
+  })
   list.addEventListener('click', (event) => {
+    const pin =
+      event.target instanceof Element && event.target.closest<HTMLButtonElement>('[data-draft-pin]')
+    if (pin && pin.dataset.draftPin) {
+      const key = pin.dataset.draftPin
+      const pinError = '目前無法儲存釘選，這次變更會保留在此頁。'
+      if (!shortcuts.setPinned(key, pin.getAttribute('aria-pressed') !== 'true'))
+        status.textContent = pinError
+      else if (status.textContent === pinError) status.textContent = ''
+      refreshList()
+      return
+    }
     const link = event.target instanceof Element && event.target.closest('a')
     if (!link || event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)
       return
     event.preventDefault()
-    void open(link.href)
+    const result = draftLinks.get(link)
+    if (result?.draftKey === currentKey && result.match) {
+      if (!busy && app.revealComponent(result.match.id, result.match.device)) {
+        rememberSearch(searchSnapshot(result))
+        menu.open = false
+      }
+      return
+    }
+    void open(link.href, { result })
+  })
+  search.addEventListener('compositionstart', () => {
+    composing = true
+    window.clearTimeout(imeSettling)
+    imeSettling = undefined
+  })
+  search.addEventListener('compositionend', () => {
+    composing = false
+    updateQuery()
+    imeSettling = window.setTimeout(() => {
+      imeSettling = undefined
+    }, 0)
+  })
+  search.addEventListener('input', () => {
+    if (!composing) updateQuery()
+  })
+  search.addEventListener('focus', () => {
+    if (!inventory) refreshList()
+  })
+  searchField.addEventListener('change', () => {
+    updateQuery()
+    search.focus()
+  })
+  groupFilter.addEventListener('change', () => {
+    const value = groupFilter.value
+    forgetReview()
+    shortcuts.setGroupFilter(
+      value === '' ? undefined : value === 'ungrouped' ? '' : value.slice('group:'.length),
+    )
+    stopContentSearch()
+    updateQuery()
+  })
+  groupForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (!editingGroup) return
+    const name = normalizeDraftGroup(groupInput.value)
+    if (name === undefined) {
+      groupStatus.textContent = '群組名稱最多 40 字，且不可包含控制字元。'
+      groupInput.setAttribute('aria-invalid', 'true')
+      groupInput.focus()
+      return
+    }
+    try {
+      if (editingGroup.id !== currentKey && localStorage.getItem(editingGroup.id) === null) {
+        groupStatus.textContent = '找不到這份草稿。請關閉視窗後重新整理清單。'
+        return
+      }
+      shortcuts.setDraftGroup(editingGroup.id, name)
+    } catch {
+      groupStatus.textContent = '無法儲存群組。請確認此瀏覽器允許儲存資料。'
+      return
+    }
+    if (shortcuts.readNavigation().group !== undefined) forgetReview()
+    refreshList()
+    groupDialog.close()
+  })
+  groupDialog
+    .querySelector('#draft-group-cancel')!
+    .addEventListener('click', () => groupDialog.close())
+  groupDialog.addEventListener('close', () => {
+    const key = editingGroup && 'group:' + editingGroup.id
+    editingGroup = undefined
+    const button = Array.from(list.querySelectorAll<HTMLButtonElement>('[data-draft-group]')).find(
+      (item) => item.dataset.draftFocus === key,
+    )
+    ;(button ?? (groupFilterRow.hidden ? search : groupFilter)).focus()
+  })
+  labelForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (!editingLabel) return
+    const { id, originalLabel } = editingLabel
+    const label = normalizeDraftLabel(labelInput.value)
+    if (label === undefined) {
+      labelStatus.textContent = '工作區名稱最多 80 字，且不可包含控制字元。'
+      labelInput.setAttribute('aria-invalid', 'true')
+      labelInput.focus()
+      return
+    }
+    try {
+      if (id !== currentKey && id !== draftKey(null) && localStorage.getItem(id) === null) {
+        labelStatus.textContent = '找不到這份草稿。請關閉視窗後重新整理清單。'
+        return
+      }
+      shortcuts.setDraftLabel(id, label === originalLabel ? '' : label)
+    } catch {
+      labelStatus.textContent = '無法儲存名稱。請確認此瀏覽器允許儲存資料。'
+      return
+    }
+    if (id === currentKey) syncCurrentLabel()
+    refreshList()
+    labelDialog.close()
+  })
+  labelDialog
+    .querySelector('#draft-label-cancel')!
+    .addEventListener('click', () => labelDialog.close())
+  labelDialog.addEventListener('close', () => {
+    const focusKey = editingLabel && 'label:' + editingLabel.id
+    editingLabel = undefined
+    const button = Array.from(list.querySelectorAll<HTMLButtonElement>('[data-draft-label]')).find(
+      (item) => item.dataset.draftFocus === focusKey,
+    )
+    ;(button ?? search).focus()
+  })
+  for (const button of views) {
+    button.addEventListener('click', () => {
+      const view = draftViews.find((mode) => mode === button.dataset.draftView)
+      if (!view) return
+      if (view !== shortcuts.readNavigation().view) forgetReview()
+      shortcuts.setView(view)
+      updateQuery()
+    })
+  }
+  clearQuery.addEventListener('click', clearSearch)
+  place.addEventListener('click', () => {
+    if (!resultPosition) return
+    const { index, draftKey, detailIndex } = resultPosition
+    limit = Math.max(limit, Math.ceil((index + 1) / draftPageSize) * draftPageSize)
+    if (detailIndex !== undefined) {
+      const shown = Math.ceil((detailIndex + 1) / matchPageSize) * matchPageSize
+      visibleMatchCounts.set(draftKey, Math.max(visibleMatchCounts.get(draftKey) ?? 0, shown))
+    }
+    renderResults()
+    const row = list.children[index]
+    const result =
+      detailIndex === undefined
+        ? row?.querySelector<HTMLElement>(':scope > a, :scope > span')
+        : row?.querySelector('.local-draft-match-list')?.children[detailIndex]?.querySelector('a')
+    ;(result ?? search).focus()
+  })
+  more.addEventListener('click', () => {
+    const previous = limit
+    limit += draftPageSize
+    renderResults()
+    const next = list.children[previous]?.querySelector<HTMLElement>('a,[data-draft-pin]')
+    ;(next ?? search).focus()
+  })
+  summary.setAttribute('aria-keyshortcuts', 'ArrowDown')
+  menu.addEventListener('keydown', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      composing ||
+      imeSettling !== undefined ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return
+    if (event.target === summary) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault()
+        menu.open = true
+        search.focus()
+      }
+      return
+    }
+    const inSearch = event.target === search
+    const actions = Array.from(
+      list.querySelectorAll<HTMLElement>('a,[data-draft-disclosure],[data-draft-more-matches]'),
+    )
+    const target = event.target as HTMLElement
+    const index = actions.indexOf(target)
+    if (!inSearch && index === -1) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      const expanded = target
+        .closest('[data-draft-row]')
+        ?.querySelector<HTMLButtonElement>('[data-draft-disclosure][aria-expanded="true"]')
+      if (expanded) {
+        expanded.focus()
+        expanded.click()
+      } else if (search.value) clearSearch()
+      else {
+        menu.open = false
+        summary.focus()
+      }
+      return
+    }
+    const firstLink = actions[0]
+    if (inSearch && event.key === 'Enter' && search.value.trim() && firstLink) {
+      event.preventDefault()
+      firstLink.click()
+      return
+    }
+    const next =
+      event.key === 'ArrowDown'
+        ? actions[index + 1]
+        : event.key === 'ArrowUp' && !inSearch
+          ? index === 0
+            ? search
+            : actions[index - 1]
+          : undefined
+    if (next) {
+      event.preventDefault()
+      next.focus()
+    }
   })
   form.addEventListener('submit', (event) => {
     event.preventDefault()
@@ -155,17 +1103,48 @@ export function mountDraftNavigation(
       nameInput.focus()
       return
     }
-    void open(draftUrl(name), name)
+    void open(draftUrl(name), { newName: name })
   })
-  menu.addEventListener('toggle', renderList)
+  menu.addEventListener('toggle', () => {
+    if (!menu.open || !inventory) refreshList()
+  })
   window.addEventListener('storage', (event) => {
-    if (event.key === null || event.key.startsWith(prefix)) renderList()
+    comparison.notifyStorageChange(event.key)
+    const contentChanged =
+      event.key === null || event.key === draftKey(null) || event.key.startsWith(prefix)
+    if (contentChanged) {
+      contentSearch.forget(event.key)
+      review.refresh()
+    }
+    const groupChanged = event.key === null || event.key.startsWith(draftGroupPrefix)
+    const labelChanged = event.key === null || event.key.startsWith(draftLabelPrefix)
+    if (groupChanged && shortcuts.readNavigation().group !== undefined) forgetReview()
+    if (event.key === null || event.key === draftLabelPrefix + currentKey) syncCurrentLabel()
+    if (contentChanged || groupChanged || labelChanged || event.key?.startsWith(draftPinPrefix))
+      refreshList(contentChanged)
+  })
+  app.engine.subscribe((event) => {
+    if (event.type !== 'patch' && event.type !== 'tree') return
+    review.refresh(100)
+    if (menu.open && contentPhrase()) {
+      scheduleContentSearch(true)
+      renderResults()
+    }
+  })
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      syncCurrentLabel()
+      shortcuts.rememberVisit(currentKey)
+      restoreSearch()
+      refreshList(true)
+    }
   })
   const copyButton = document.querySelector<HTMLButtonElement>('#copy-activity')!
   mountActivityCopy({
     trigger: copyButton,
     recoveryTrigger: document.querySelector<HTMLButtonElement>('#copy-conflict')!,
-    sourceName: () => current ?? document.getElementById('workspace-title')!.textContent ?? '',
+    sourceName: () =>
+      currentLabel || (current ?? document.getElementById('workspace-title')!.textContent ?? ''),
     capture: () => app.captureForSave(),
     async saveCopy(name, doc) {
       if (!validName(name) || name === current)
@@ -181,11 +1160,36 @@ export function mountDraftNavigation(
           throw new ActivityCopyError(error.message)
         throw new ActivityCopyError('無法儲存副本。請確認內容與圖片可儲存，且此瀏覽器有足夠空間。')
       }
-      renderList()
+      refreshList()
+      return draftUrl(name)
+    },
+  })
+  mountDraftBackup({
+    status,
+    name: current,
+    capture: () => app.captureForSave(),
+    async restore(name, backup) {
+      if (!validName(name) || name === current)
+        throw new DraftBackupNameError('請使用與目前草稿及「預設草稿」不同的名稱。')
+      const conflict = '已有同名草稿。請輸入其他名稱再還原。'
+      try {
+        if (localStorage.getItem(draftKey(name)) !== null) throw new DraftBackupNameError(conflict)
+        const encoded = await prepareBackupDraft(backup)
+        const result = await createDraft(name, () => encoded)
+        if (result === 'exists') throw new DraftBackupNameError(conflict)
+      } catch (error) {
+        if (error instanceof DraftBackupError) throw error
+        if (error instanceof DraftLockError || error instanceof PhotoError)
+          throw new DraftBackupError(error.message)
+        throw new DraftBackupError(
+          '無法建立還原草稿。已加入的照片會留在素材庫，釋出儲存空間後可重試。',
+        )
+      }
+      refreshList()
       return draftUrl(name)
     },
   })
   copyButton.hidden = false
   navigation.hidden = false
-  renderList()
+  refreshList()
 }

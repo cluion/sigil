@@ -1,15 +1,45 @@
-import { isEditableMobileSource, mobileSourceUrl, type ComponentNode } from '@cluion/sigil-core'
+import {
+  findResponsivePictureSource,
+  isEditableResponsiveImageSource,
+  type ComponentNode,
+} from '@cluion/sigil-core'
 import { documentTag, hasDocumentChildren } from './component-path.js'
 import { isOpaqueComponent } from './component-name.js'
 import { supportsImageFraming } from './image-framing.js'
 import { attribute } from './link-destination.js'
 import type { MobileImageOptions } from './mobile-image-source.js'
-import { collectPageImages, type PageImageLocation } from './page-images.js'
+import {
+  collectPageImages,
+  pageImageLocationVariants,
+  type PageImageLocation,
+  type PageImageVariant,
+} from './page-images.js'
+
+type Unavailable = 'locked' | 'unsupported'
+export type ImageSourceReplacementSlot = { variant: PageImageVariant } & (
+  | { target: readonly [id: string, attribute: string]; unavailable?: never }
+  | { target?: never; unavailable: Unavailable }
+)
 
 export type ImageSourceReplacementRow = PageImageLocation & {
   componentId: string
-  targets: readonly (readonly [id: string, attribute: string])[]
-  unavailable?: 'locked' | 'unsupported'
+  sources: readonly ImageSourceReplacementSlot[]
+}
+
+/** Resolve the leading source at the actual iframe width before offering a crop. */
+export function renderedImageSourceId(image: HTMLImageElement): string | undefined {
+  const picture = image.parentElement
+  const view = image.ownerDocument.defaultView
+  if (picture?.localName === 'picture' && view) {
+    for (const element of picture.children) {
+      if (element === image) break
+      if (element.localName !== 'source' || !element.getAttribute('srcset')?.trim()) continue
+      const media = element.getAttribute('media')
+      if (media && !view.matchMedia(media).matches) continue
+      return element.getAttribute('data-sigil-id') ?? undefined
+    }
+  }
+  return image.getAttribute('data-sigil-id') ?? undefined
 }
 
 export function planImageSourceReplacement(
@@ -34,45 +64,40 @@ export function planImageSourceReplacement(
     const keys = Object.keys(node.attributes ?? {}).filter((key) => key.toLowerCase() === attribute)
     return keys.length === 1 && node.attributes?.[keys[0]!] === url ? keys[0] : undefined
   }
-  function visit(
+  function sourceSlot(
+    variant: PageImageVariant,
     node: ComponentNode,
     parent?: ComponentNode,
-    unavailable?: ImageSourceReplacementRow['unavailable'],
-  ) {
+    unavailable?: Unavailable,
+  ): ImageSourceReplacementSlot {
+    if (unavailable) return { variant, unavailable }
+    if (variant === 'default') {
+      const src = supportsImageFraming(node) && !attribute(node, 'srcset') && sourceKey(node, 'src')
+      return src ? { variant, target: [node.id, src] } : { variant, unavailable: 'unsupported' }
+    }
+    if (parent?.children?.some((child) => child.locked)) return { variant, unavailable: 'locked' }
+    const source =
+      parent && documentTag(parent) === 'picture'
+        ? findResponsivePictureSource(parent, variant)
+        : undefined
+    const srcset = source && sourceKey(source, 'srcset')
+    return source &&
+      srcset &&
+      isEditableResponsiveImageSource(source) &&
+      parent?.children?.every(supported)
+      ? { variant, target: [source.id, srcset] }
+      : { variant, unavailable: 'unsupported' }
+  }
+  function visit(node: ComponentNode, parent?: ComponentNode, unavailable?: Unavailable) {
     const status =
       unavailable ?? (node.locked ? 'locked' : supported(node) ? undefined : 'unsupported')
     const location = locations.get(node.id)
     if (location) {
-      let reason = status
-      const targets: [string, string][] = []
-      if (!reason && location.variant !== 'mobile') {
-        const src =
-          supportsImageFraming(node) && !attribute(node, 'srcset') && sourceKey(node, 'src')
-        if (src) targets.push([node.id, src])
-        else reason = 'unsupported'
-      }
-      if (!reason && location.variant !== 'default') {
-        const source =
-          parent && documentTag(parent) === 'picture' ? parent.children?.[0] : undefined
-        const srcset = source && sourceKey(source, 'srcset')
-        if (parent?.children?.some((child) => child.locked)) reason = 'locked'
-        else if (
-          source &&
-          srcset &&
-          mobileSourceUrl(source) === url &&
-          isEditableMobileSource(source) &&
-          parent?.children?.every(supported)
-        )
-          targets.push([source.id, srcset])
-        else reason = 'unsupported'
-      }
-      if (!reason) targetCount += targets.length
-      rows.push({
-        ...location,
-        componentId: node.id,
-        targets: reason ? [] : targets,
-        unavailable: reason,
-      })
+      const sources = pageImageLocationVariants(location).map((variant) =>
+        sourceSlot(variant, node, parent, status),
+      )
+      targetCount += sources.filter((source) => source.target).length
+      rows.push({ ...location, componentId: node.id, sources })
     }
     if (hasDocumentChildren(documentTag(node)))
       node.children?.forEach((child) => visit(child, node, status))

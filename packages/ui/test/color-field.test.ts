@@ -1,11 +1,73 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, type ComponentNode, type ResponsiveDevice } from '@cluion/sigil-core'
+import { createColorPins } from '../src/color-pins.js'
 import { createInspector } from '../src/inspector.js'
 import { createPropsPanel } from '../src/props.js'
 
 const cleanup: Array<() => void> = []
 afterEach(() => {
   for (const dispose of cleanup.splice(0).reverse()) dispose()
+})
+
+describe('釘選色彩', () => {
+  it('以等價色去重，保留原色值並隔離各儲存範圍', () => {
+    const win = {
+      localStorage,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    } as unknown as Window
+    const first = createColorPins(win, 'editor-a')
+    const second = createColorPins(win, 'editor-a')
+    const unrelated = createColorPins(win, 'editor-b')
+    cleanup.push(() => {
+      first.unpin('#336699')
+      first.unpin('#fd0')
+    })
+    expect(first.pin('var(--brand)')).toBe('invalid')
+    expect(first.pin('#369')).toBe('saved')
+    expect(second.pin('#336699')).toBe('saved')
+    expect(second.pin('#fd0')).toBe('saved')
+    expect(first.list().map(({ value }) => value)).toEqual(['#369', '#fd0'])
+    expect(unrelated.list()).toEqual([])
+    expect(first.unpin('#336699')).toBe('saved')
+    expect(second.list().map(({ value }) => value)).toEqual(['#fd0'])
+  })
+
+  it('明確回報儲存失敗，工作階段範圍仍可使用', () => {
+    const win = {
+      get localStorage(): Storage {
+        throw new Error('Storage disabled')
+      },
+    } as Window
+    const persistent = createColorPins(win, 'closed')
+    const session = createColorPins(win, false)
+    expect(persistent.pin('#369')).toBe('storage')
+    expect(persistent.list()).toEqual([])
+    expect(session.pin('#369')).toBe('saved')
+    expect(session.list()).toEqual([{ key: '#336699', value: '#369' }])
+    expect(createColorPins(win, false).list()).toEqual([])
+  })
+
+  it('可命名舊色票並與相同範圍的選色器共用，清空名稱可恢復原色值', () => {
+    const win = document.defaultView!
+    const first = createColorPins(win, 'named-brand')
+    const second = createColorPins(win, 'named-brand')
+    const key = 'sigil:color-pin:"named-brand":#336699'
+    localStorage.setItem(key, '#369')
+    cleanup.push(() => localStorage.removeItem(key))
+    expect(first.list()).toEqual([{ key: '#336699', value: '#369' }])
+    expect(first.rename('#336699', ' 品牌主色 ')).toBe('saved')
+    expect(second.list()).toEqual([{ key: '#336699', value: '#369', name: '品牌主色' }])
+    expect(second.pin('#336699')).toBe('saved')
+    expect(second.rename('#369', '第 1 行\n第 2 行')).toBe('invalid_name')
+    expect(first.list()[0]).toMatchObject({ value: '#369', name: '品牌主色' })
+    expect(second.rename('#369', '')).toBe('saved')
+    expect(localStorage.getItem(key)).toBe('#369')
+    expect(first.list()).toEqual([{ key: '#336699', value: '#369' }])
+    expect(second.unpin('#369')).toBe('saved')
+    expect(first.rename('#369', '已移除')).toBe('missing')
+    expect(first.list()).toEqual([])
+  })
 })
 
 function mount(

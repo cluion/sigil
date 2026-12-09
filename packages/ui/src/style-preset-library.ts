@@ -5,8 +5,14 @@ import {
   type ResponsiveDevice,
   type Style,
 } from '@cluion/sigil-core'
+import { downloadFile, downloadFilename } from './download-file.js'
 import { uiText } from './i18n.js'
 import { createStylePresetDetails, stylePresetDetailsCss } from './style-preset-details.js'
+import {
+  readStylePresetFile,
+  STYLE_PRESET_FILE_LIMIT,
+  writeStylePresetFile,
+} from './style-preset-file.js'
 import type { StylePreset, StylePresets, StylePresetResult } from './style-presets.js'
 import { styleTransferGroup, styleTransferGroups } from './style-transfer-values.js'
 
@@ -20,6 +26,22 @@ const words = {
   name: ['預設名稱', 'Preset name'],
   save: ['儲存預設', 'Save preset'],
   load: ['載入預設', 'Load preset'],
+  import: ['匯入預設', 'Import preset'],
+  export: ['匯出預設', 'Export preset'],
+  reviewImport: ['核對後儲存', 'Save imported preset'],
+  imported: ['已匯入預設「{name}」。', 'Imported preset “{name}”.'],
+  exported: ['已開始下載「{name}」。', 'Download started for “{name}”.'],
+  reading: ['正在讀取預設檔案…', 'Reading preset file…'],
+  invalidFile: [
+    '無法讀取此預設。請選擇由 Sigil 匯出的樣式預設 JSON。',
+    'Choose a valid Sigil style preset JSON file.',
+  ],
+  unsupportedFile: [
+    '此檔案的樣式預設版本不受支援。',
+    'This style preset file version is unsupported.',
+  ],
+  largeFile: ['預設檔案上限為 4 MiB。', 'Preset files can be up to 4 MiB.'],
+  downloadFailed: ['無法下載預設。請再試一次。', 'Could not download the preset. Try again.'],
   pinnedTitle: ['已釘選', 'Pinned presets'],
   loadPinned: ['載入「{name}」', 'Load “{name}”'],
   pin: ['釘選預設', 'Pin preset'],
@@ -120,7 +142,8 @@ type Word = keyof typeof words
 type Notice = { key: Word; name?: string; session?: boolean }
 type Draft = { device: ResponsiveDevice; values: Style }
 type Editor =
-  { kind: 'add'; draft: Draft } | { kind: 'rename' | 'remove'; id: string; original: string }
+  | { kind: 'add' | 'import'; draft: Draft }
+  | { kind: 'rename' | 'remove'; id: string; original: string }
 
 interface Options {
   i18n?: I18n
@@ -171,9 +194,10 @@ function elements(doc: Document) {
   actions.className = 'sigil-preset-actions'
   const load = button('load'),
     pin = button(),
+    exportPreset = button(),
     rename = button(),
     remove = button()
-  actions.append(load, pin, rename, remove)
+  actions.append(load, pin, exportPreset, rename, remove)
   const details = createStylePresetDetails(doc)
   fields.append(label, summary, details.element, actions)
   const hint = doc.createElement('p')
@@ -181,6 +205,14 @@ function elements(doc: Document) {
   const empty = doc.createElement('p')
   empty.className = 'sigil-preset-meta'
   const add = button()
+  const importPreset = button()
+  const create = doc.createElement('div')
+  create.className = 'sigil-preset-actions'
+  create.append(add, importPreset)
+  const file = doc.createElement('input')
+  file.type = 'file'
+  file.accept = 'application/json,.json'
+  file.hidden = true
   const form = doc.createElement('div')
   form.className = 'sigil-preset-editor'
   const entry = doc.createElement('label')
@@ -191,11 +223,13 @@ function elements(doc: Document) {
   entry.append(entryLabel, input)
   const prompt = doc.createElement('p')
   prompt.id = panel.id + '-prompt'
+  prompt.tabIndex = -1
   const buttons = doc.createElement('div')
   buttons.className = 'sigil-preset-actions'
   const confirm = button('submit'),
     cancel = button()
   buttons.append(confirm, cancel)
+  const importDetails = createStylePresetDetails(doc)
   form.append(prompt, entry, buttons)
   const message = doc.createElement('p')
   message.setAttribute('role', 'status')
@@ -203,7 +237,7 @@ function elements(doc: Document) {
   message.id = panel.id + '-status'
   const storage = doc.createElement('p')
   storage.className = 'sigil-preset-meta'
-  panel.append(pins, fields, empty, hint, add, form, message, storage)
+  panel.append(pins, fields, empty, hint, create, file, form, message, storage)
   root.append(style, toggle, panel)
   return {
     root,
@@ -220,15 +254,20 @@ function elements(doc: Document) {
     empty,
     load,
     pin,
+    exportPreset,
     rename,
     remove,
     hint,
     add,
+    importPreset,
+    importDetails,
+    file,
     form,
     entry,
     entryLabel,
     input,
     prompt,
+    buttons,
     confirm,
     cancel,
     message,
@@ -246,7 +285,7 @@ export function createStylePresetLibrary(options: Options) {
   let needsChoice = false
   let edit: Editor | undefined
   let notice: Notice | undefined
-  let pending: 'write' | 'load' | undefined
+  let pending: 'write' | 'load' | 'read' | undefined
   let focusAfterMount: HTMLElement | undefined
   let disconnect: (() => void) | undefined
   let scope = 0
@@ -279,6 +318,7 @@ export function createStylePresetLibrary(options: Options) {
   }
   function leaveContext() {
     context++
+    if (pending === 'read') pending = undefined
     if (pending === 'load') {
       pending = undefined
       options.onLoadStateChange?.()
@@ -335,7 +375,7 @@ export function createStylePresetLibrary(options: Options) {
     selectedId = current?.id ?? ''
     if (
       edit &&
-      edit.kind !== 'add' &&
+      'id' in edit &&
       !pending &&
       (edit.id !== current?.id || edit.original !== current.name)
     ) {
@@ -372,23 +412,41 @@ export function createStylePresetLibrary(options: Options) {
     u.select.disabled = !!pending
     u.summary.textContent = current ? describe(current) : ''
     u.summary.hidden = !current
-    const count = current ? Object.keys(current.values).length : 0
-    u.details.update(
-      current?.id,
-      current?.values,
-      count === 1 ? t('detail') : t('details').replaceAll('{count}', String(count)),
-    )
+    function describeDetails(details: typeof u.details, id?: string, values?: Style) {
+      const count = values ? Object.keys(values).length : 0
+      details.update(
+        id,
+        values,
+        count === 1 ? t('detail') : t('details').replaceAll('{count}', String(count)),
+      )
+    }
+    describeDetails(u.details, current?.id, current?.values)
+    if (edit?.kind === 'import') {
+      if (!u.importDetails.element.parentElement) {
+        u.form.insertBefore(u.importDetails.element, u.buttons)
+        u.importDetails.element.open = true
+      }
+      describeDetails(u.importDetails, 'import', edit.draft.values)
+    } else {
+      describeDetails(u.importDetails)
+      u.importDetails.element.remove()
+    }
     u.load.textContent = t('load')
     u.pin.textContent = t(current?.pinned ? 'unpin' : 'pin')
     u.rename.textContent = t('rename')
     u.remove.textContent = t('remove')
     u.add.textContent = t('add')
+    u.importPreset.textContent = t('import')
+    u.exportPreset.textContent = t('export')
     u.add.hidden = !!edit
+    u.importPreset.hidden = !!edit
     u.add.disabled = !!pending || !available || !ready
+    u.importPreset.disabled = !!pending || !ready
     u.load.disabled =
       u.pin.disabled =
       u.remove.disabled =
       u.rename.disabled =
+      u.exportPreset.disabled =
         !!pending || !ready || !current
     u.empty.hidden = !!edit || !!presets.length || !ready
     u.empty.textContent = t('empty')
@@ -400,14 +458,20 @@ export function createStylePresetLibrary(options: Options) {
     u.prompt.textContent =
       edit?.kind === 'remove'
         ? t('question', edit.original)
-        : edit?.kind === 'add'
+        : edit && 'draft' in edit
           ? describe(edit.draft)
           : ''
     u.prompt.hidden = !u.prompt.textContent
     if (edit?.kind === 'remove') u.cancel.setAttribute('aria-describedby', u.prompt.id)
     else u.cancel.removeAttribute('aria-describedby')
     u.confirm.textContent = t(
-      edit?.kind === 'remove' ? 'confirm' : edit?.kind === 'rename' ? 'saveName' : 'save',
+      edit?.kind === 'remove'
+        ? 'confirm'
+        : edit?.kind === 'rename'
+          ? 'saveName'
+          : edit?.kind === 'import'
+            ? 'reviewImport'
+            : 'save',
     )
     u.cancel.textContent = t('cancel')
     u.input.readOnly = !!pending
@@ -419,6 +483,7 @@ export function createStylePresetLibrary(options: Options) {
     else u.input.removeAttribute('aria-describedby')
     let status = pending === 'write' ? t('writing') : notice ? t(notice.key, notice.name) : ''
     if (pending === 'load') status = t('loading')
+    if (pending === 'read') status = t('reading')
     if (notice?.session && !pending) status += ' ' + t('session')
     if (u.message.textContent !== status) u.message.textContent = status
     u.message.hidden = !status
@@ -445,10 +510,66 @@ export function createStylePresetLibrary(options: Options) {
       ui.input.select()
     }
   }
+  async function beginImport(file: File) {
+    if (!ui || !store || !expanded || edit || pending || !canFocus()) return
+    if (file.size > STYLE_PRESET_FILE_LIMIT) {
+      notice = { key: 'largeFile' }
+      refresh()
+      return
+    }
+    const generation = scope
+    const binding = context
+    pending = 'read'
+    notice = undefined
+    refresh()
+    let result: ReturnType<typeof readStylePresetFile>
+    try {
+      result = readStylePresetFile(await file.text())
+    } catch {
+      result = { ok: false, reason: 'invalidFile' }
+    }
+    if (generation !== scope || binding !== context || !ui) return
+    pending = undefined
+    if (!expanded || !canFocus()) return
+    const doc = ui.root.ownerDocument
+    const focusReview = doc.activeElement === doc.body || ui.root.contains(doc.activeElement)
+    if (result.ok) {
+      edit = { kind: 'import', draft: result.preset }
+      ui.input.value = result.preset.name
+    } else notice = { key: result.reason }
+    refresh()
+    if (focusReview) (result.ok ? ui.prompt : ui.importPreset).focus({ preventScroll: true })
+  }
+  function exportPreset() {
+    if (!ui || !store || !expanded || edit || pending || !canFocus()) return
+    const preset = store.list().find(({ id }) => id === selectedId)
+    if (!preset) return
+    try {
+      const blob = new Blob([writeStylePresetFile(preset)], {
+        type: 'application/json;charset=utf-8',
+      })
+      if (blob.size > STYLE_PRESET_FILE_LIMIT) notice = { key: 'largeFile' }
+      else {
+        const filename = downloadFilename(preset.name, 'style-preset', 'json')
+        notice = downloadFile(ui.root, blob, filename)
+          ? { key: 'exported', name: preset.name }
+          : { key: 'downloadFailed' }
+      }
+    } catch {
+      notice = { key: 'downloadFailed' }
+    }
+    refresh()
+  }
   function cancel() {
     if (!ui || pending) return
     const target =
-      edit?.kind === 'remove' ? ui.remove : edit?.kind === 'rename' ? ui.rename : ui.add
+      edit?.kind === 'remove'
+        ? ui.remove
+        : edit?.kind === 'rename'
+          ? ui.rename
+          : edit?.kind === 'import'
+            ? ui.importPreset
+            : ui.add
     edit = undefined
     notice = undefined
     refresh()
@@ -467,7 +588,7 @@ export function createStylePresetLibrary(options: Options) {
       ui.message.focus({ preventScroll: true })
     let result: StylePresetResult
     try {
-      if (action.kind === 'add')
+      if ('draft' in action)
         result = await store.add(name, action.draft.device, action.draft.values)
       else if (action.kind === 'rename')
         result = await store.rename(action.id, name, action.original)
@@ -481,7 +602,14 @@ export function createStylePresetLibrary(options: Options) {
       selectedId = action.kind === 'remove' ? '' : result.id
       needsChoice = action.kind === 'remove'
       notice = {
-        key: action.kind === 'add' ? 'saved' : action.kind === 'remove' ? 'removed' : 'renamed',
+        key:
+          action.kind === 'import'
+            ? 'imported'
+            : action.kind === 'add'
+              ? 'saved'
+              : action.kind === 'remove'
+                ? 'removed'
+                : 'renamed',
         name: action.kind === 'remove' ? action.original : name.trim(),
         session: !result.persistent,
       }
@@ -619,6 +747,17 @@ export function createStylePresetLibrary(options: Options) {
       { signal },
     )
     u.add.addEventListener('click', () => begin('add'), { signal })
+    u.importPreset.addEventListener('click', () => u.file.click(), { signal })
+    u.file.addEventListener(
+      'change',
+      () => {
+        const file = u.file.files?.[0]
+        u.file.value = ''
+        if (file) void beginImport(file)
+      },
+      { signal },
+    )
+    u.exportPreset.addEventListener('click', exportPreset, { signal })
     u.rename.addEventListener('click', () => begin('rename'), { signal })
     u.remove.addEventListener('click', () => begin('remove'), { signal })
     u.pin.addEventListener('click', () => void setPinned(), { signal })

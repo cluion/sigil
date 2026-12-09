@@ -7,16 +7,24 @@ import {
 import { subscribeLocale, uiText } from './i18n.js'
 import { createViewportWidthPins, MAX_PINNED_WIDTHS } from './viewport-width-pins.js'
 import {
+  MAX_VIEWPORT_PRESET_NAME_LENGTH,
+  normalizeViewportPresetName,
+} from './viewport-preset-names.js'
+import {
   deviceForViewportWidth,
+  isViewportDimension,
   isViewportWidth,
   MAX_VIEWPORT_WIDTH,
   MIN_VIEWPORT_WIDTH,
+  CANVAS_ZOOM_CHOICES,
+  type CanvasZoom,
 } from './viewport-width.js'
 
 export interface ViewportWidthControlOptions {
   mount: HTMLElement
   i18n?: I18n
   getTitle?(): string
+  getTriggerLabel?(): string
   getReferenceWidth?(): number | null
   /** Watch a viewport and show its measured width while a preset is active. */
   observeWidthOf?: Element
@@ -24,16 +32,29 @@ export interface ViewportWidthControlOptions {
   pinStorageKey?: string | false
   /** Offer shortcuts owned by the surrounding editor. */
   getPinnedWidths?(): readonly number[]
+  getPinnedWidthName?(width: number): string | undefined
   getViewportWidth(): number | null
   getCurrentWidth(): number
   setViewportWidth(width: number): void
   resetViewportWidth(): void
+  previewZoom?: { read(): CanvasZoom | undefined; set(zoom: CanvasZoom): void }
+  previewSize?: {
+    readHeight(): number | null | undefined
+    set(width: number | null, height: number | null, zoom?: CanvasZoom): void
+  }
+  editingZoom?: { read(): CanvasZoom | undefined; set(zoom: CanvasZoom): void }
 }
 
 const labels = {
   title: ['畫布寬度', 'Canvas width'],
   trigger: ['寬度', 'Width'],
   field: ['寬度（px）', 'Width (px)'],
+  height: ['高度（px）', 'Height (px)'],
+  automatic_height: ['自動', 'Automatic'],
+  swap: ['互換寬高', 'Swap width and height'],
+  zoom: ['預覽倍率', 'Preview zoom'],
+  editing_zoom: ['編輯倍率', 'Editing zoom'],
+  zoom_fit: ['符合工作區', 'Fit to workspace'],
   style: ['對應樣式 · {device}', 'Styles at this width · {device}'],
   mobile: ['手機', 'Mobile'],
   tablet: ['平板', 'Tablet'],
@@ -49,6 +70,16 @@ const labels = {
   unpinned_status: ['已取消固定 {width} px。', 'Unpinned {width} px.'],
   pin_session: ['這項變更只保留到編輯器關閉。', 'This change lasts until the editor closes.'],
   pin_limit: ['最多可固定 {limit} 個寬度。', 'You can pin up to {limit} widths.'],
+  manage_pins: ['管理常用寬度', 'Manage pinned widths'],
+  manage_width: ['選擇常用寬度', 'Choose a pinned width'],
+  width_name: ['寬度名稱', 'Width name'],
+  width_name_hint: ['留空會顯示寬度與裝置。', 'Leave blank to show the width and device.'],
+  save_name: ['儲存名稱', 'Save name'],
+  saved_name: ['已更新 {width} px 的名稱。', 'Updated the name for {width} px.'],
+  invalid_name: ['請輸入 {limit} 字以內的名稱。', 'Enter a name up to {limit} characters.'],
+  missing_pin: ['這個寬度已取消固定。', 'This width is no longer pinned.'],
+  no_pins: ['目前沒有常用寬度。', 'There are no pinned widths.'],
+  back_to_width: ['返回寬度設定', 'Back to width settings'],
   choice: ['{width} px · {device}', '{width} px · {device}'],
   reference: ['使用畫布 {width} px', 'Use canvas width {width} px'],
   reset: ['使用裝置預設寬度', 'Use device preset'],
@@ -80,10 +111,15 @@ const css = `
 .sigil-viewport-width-dialog::backdrop {background:#0f172a70;}
 .sigil-viewport-width-dialog h2 {margin:0 0 16px;font-size:1.125rem;line-height:1.3;}
 .sigil-viewport-width-dialog label {display:block;font-weight:600;}
-.sigil-viewport-width-dialog :is(input,button) {box-sizing:border-box;min-height:44px;max-width:100%;
+.sigil-viewport-width-dialog :is(input,button,select) {box-sizing:border-box;min-height:44px;max-width:100%;
   padding:6px 12px;border:1px solid var(--vw-line);border-radius:6px;background:var(--vw-paper);color:inherit;font:inherit;}
 .sigil-viewport-width-dialog input {width:100%;margin:4px 0;font-size:16px;font-variant-numeric:tabular-nums;}
-.sigil-viewport-width-dialog :is(input,button):focus-visible {outline:2px solid var(--sigil-color-focus,var(--vw-accent));outline-offset:1px;}
+.sigil-viewport-width-dialog :is(input,button,select):focus-visible {outline:2px solid var(--sigil-color-focus,var(--vw-accent));outline-offset:1px;}
+.sigil-viewport-width-dialog .sigil-viewport-width-zoom {display:grid; gap:4px; margin-block:12px;}
+.sigil-viewport-width-height {display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; margin-block-start:12px;}
+.sigil-viewport-width-height button {margin-block-end:4px; max-inline-size:10rem;}
+.sigil-viewport-width-height button:disabled {opacity:.55; cursor:default;}
+.sigil-viewport-width-zoom select {width:100%; font-size:16px;}
 .sigil-viewport-width-dialog input[aria-invalid=true] {border-color:var(--vw-error);}
 .sigil-viewport-width-dialog p {margin:2px 0;color:var(--vw-muted);}
 .sigil-viewport-width-dialog [role=alert] {color:var(--vw-error);}
@@ -106,6 +142,10 @@ const css = `
 .sigil-viewport-width-pin button {min-width:44px;}
 .sigil-viewport-width-pin button:disabled {opacity:.5;cursor:default;}
 .sigil-viewport-width-pin p {flex:1 1 8rem;font-size:.875em;}
+.sigil-viewport-width-manager select {width:100%;margin-block:4px 12px;font-size:16px;text-overflow:ellipsis;}
+.sigil-viewport-width-manager [role=status] {min-height:1.25em;margin-block-start:8px;}
+.sigil-viewport-width-manager button:disabled {opacity:.5;cursor:default;}
+.sigil-viewport-width-manager .sigil-width-unpin {color:var(--vw-error);justify-self:start;margin-block-start:10px;}
 .sigil-viewport-width-dialog footer {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:12px;}
 .sigil-viewport-width-dialog button[type=submit] {border-color:var(--vw-accent);background:var(--vw-accent);color:var(--vw-on-accent);}
 .sigil-viewport-width-dialog button[hidden] {display:none;}
@@ -116,6 +156,132 @@ const css = `
 }
 @media (hover:hover) { .sigil-viewport-width-dialog button:hover {text-decoration:underline;text-underline-offset:3px;} }
 `
+
+function createWidthManager(
+  doc: Document,
+  pins: ReturnType<typeof createViewportWidthPins>,
+  t: (key: keyof typeof labels) => string,
+  describe: (width: number) => string,
+  goBack: () => void,
+) {
+  const form = doc.createElement('form')
+  form.className = 'sigil-viewport-width-manager'
+  form.hidden = true
+  const fields = doc.createElement('div')
+  const widthLabel = doc.createElement('label')
+  const select = doc.createElement('select')
+  select.id = 'sigil-pinned-width-' + createId()
+  widthLabel.htmlFor = select.id
+  const nameLabel = doc.createElement('label')
+  const nameInput = doc.createElement('input')
+  nameInput.type = 'text'
+  nameInput.autocomplete = 'off'
+  nameInput.maxLength = MAX_VIEWPORT_PRESET_NAME_LENGTH
+  nameInput.id = select.id + '-name'
+  nameLabel.htmlFor = nameInput.id
+  const hint = doc.createElement('p')
+  hint.id = nameInput.id + '-hint'
+  const status = doc.createElement('p')
+  status.id = nameInput.id + '-status'
+  status.setAttribute('role', 'status')
+  nameInput.setAttribute('aria-describedby', `${hint.id} ${status.id}`)
+  const remove = doc.createElement('button')
+  remove.type = 'button'
+  remove.className = 'sigil-width-unpin'
+  const empty = doc.createElement('p')
+  const footer = doc.createElement('footer')
+  const back = doc.createElement('button')
+  back.type = 'button'
+  const save = doc.createElement('button')
+  save.type = 'submit'
+  fields.append(widthLabel, select, nameLabel, nameInput, hint, remove)
+  footer.append(back, save)
+  form.append(fields, empty, status, footer)
+  let widths: number[] = []
+  let selected: number | undefined
+  let message: { key: keyof typeof labels; width?: number; persisted?: boolean } | undefined
+
+  function render() {
+    widthLabel.textContent = t('manage_width')
+    nameLabel.textContent = t('width_name')
+    hint.textContent = t('width_name_hint')
+    back.textContent = t('back_to_width')
+    save.textContent = t('save_name')
+    empty.textContent = t('no_pins')
+    remove.textContent = t('unpin').replace('{width}', String(selected ?? ''))
+    select.replaceChildren(
+      ...widths.map((width) => {
+        const option = doc.createElement('option')
+        option.value = String(width)
+        const name = pins.readName(width)
+        option.textContent = name ? `${name} · ${describe(width)}` : describe(width)
+        return option
+      }),
+    )
+    select.value = selected === undefined ? '' : String(selected)
+    fields.hidden = save.hidden = !widths.length
+    empty.hidden = !!widths.length
+    status.textContent = message
+      ? t(message.key)
+          .replace('{width}', String(message.width ?? ''))
+          .replace('{limit}', String(MAX_VIEWPORT_PRESET_NAME_LENGTH)) +
+        (message.persisted === false ? ' ' + t('pin_session') : '')
+      : ''
+  }
+
+  function selectWidth(prefer?: number) {
+    widths = pins.list()
+    selected = prefer !== undefined && widths.includes(prefer) ? prefer : widths[0]
+    nameInput.value = selected === undefined ? '' : (pins.readName(selected) ?? '')
+    nameInput.removeAttribute('aria-invalid')
+    render()
+  }
+
+  select.addEventListener('change', () => {
+    message = undefined
+    selectWidth(Number(select.value))
+  })
+  nameInput.addEventListener('input', () => {
+    nameInput.removeAttribute('aria-invalid')
+    status.textContent = ''
+    message = undefined
+  })
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (form.hidden || selected === undefined) return
+    if (normalizeViewportPresetName(nameInput.value) === undefined) {
+      nameInput.setAttribute('aria-invalid', 'true')
+      message = { key: 'invalid_name' }
+      render()
+      nameInput.focus()
+      return
+    }
+    const result = pins.setName(selected, nameInput.value)
+    message = result ? { key: 'saved_name', width: selected, ...result } : { key: 'missing_pin' }
+    selectWidth(selected)
+    if (!widths.length) back.focus()
+  })
+  remove.addEventListener('click', () => {
+    if (form.hidden || selected === undefined) return
+    const result = pins.setPinned(selected, false)
+    message = result ? { key: 'unpinned_status', width: selected, ...result } : undefined
+    selectWidth()
+    ;(widths.length ? select : back).focus()
+  })
+  back.addEventListener('click', goBack)
+  return {
+    form,
+    open(width: number) {
+      message = undefined
+      selectWidth(width)
+      form.hidden = false
+      ;(widths.length ? nameInput : back).focus()
+    },
+    render,
+    first: () => (widths.length ? select : back),
+    last: () => (widths.length ? save : back),
+  }
+}
 
 /** Host the dialog in the editor theme and place the returned button in its toolbar. */
 export function createViewportWidthControl(options: ViewportWidthControlOptions) {
@@ -142,12 +308,22 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
   }
 
   function renderButton() {
+    const height = options.previewSize?.readHeight()
     const width = Math.round(
-      options.getViewportWidth() ?? (observeWidthOf ? options.getCurrentWidth() : 0),
+      options.getViewportWidth() ??
+        (observeWidthOf || height != null ? options.getCurrentWidth() : 0),
     )
-    const size = width > 0 && Number.isSafeInteger(width) ? `${width} px` : null
+    const size =
+      width > 0 && Number.isSafeInteger(width)
+        ? height == null
+          ? `${width} px`
+          : `${width} × ${height} px`
+        : null
     const title = options.getTitle?.() ?? t('title')
-    const label = size ?? t('trigger')
+    const label =
+      size && height != null
+        ? `${width}×${height}`
+        : (size ?? options.getTriggerLabel?.() ?? t('trigger'))
     const name = size ? `${title} (${size})` : title
     if (button.textContent !== label) button.textContent = label
     if (button.title !== name) {
@@ -165,6 +341,17 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
   function getPinnedWidths(): readonly number[] {
     const supplied = pins?.list() ?? options.getPinnedWidths?.() ?? []
     return Array.isArray(supplied) ? [...new Set(supplied.filter(isViewportWidth))] : []
+  }
+
+  function getPinnedWidthName(width: number): string | undefined {
+    const name = pins ? pins.readName(width) : options.getPinnedWidthName?.(width)
+    return typeof name === 'string' ? normalizeViewportPresetName(name) || undefined : undefined
+  }
+
+  function describe(width: number) {
+    return t('choice')
+      .replace('{width}', String(width))
+      .replace('{device}', () => t(deviceForViewportWidth(width)))
   }
 
   function open(trigger: HTMLElement = button) {
@@ -206,14 +393,76 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     const footer = doc.createElement('footer')
     footer.append(cancel, apply)
     const breakpoints = createChoices('breakpoints', breakpointWidths)
+    const initialEditingZoom = options.editingZoom?.read()
+    const initialZoom = initialEditingZoom ?? options.previewZoom?.read()
+    const zoomField = initialZoom !== undefined ? doc.createElement('label') : undefined
+    const zoomCaption = zoomField && doc.createElement('span')
+    const zoom = zoomField && doc.createElement('select')
+    const fitOption = zoom && doc.createElement('option')
+    if (zoomField && zoom && zoomCaption && fitOption) {
+      zoomField.className = 'sigil-viewport-width-zoom'
+      for (const choice of CANVAS_ZOOM_CHOICES) {
+        const item = choice === 'fit' ? fitOption : doc.createElement('option')
+        item.value = String(choice)
+        if (typeof choice === 'number') item.textContent = `${Math.round(choice * 100)}%`
+        zoom.append(item)
+      }
+      zoom.value = String(initialZoom)
+      zoomField.append(zoomCaption, zoom)
+    }
+    const initialHeight = options.previewSize?.readHeight()
+    const heightRow = initialHeight !== undefined ? doc.createElement('div') : undefined
+    const heightLabel = heightRow && doc.createElement('label')
+    const heightCaption = heightRow && doc.createElement('span')
+    const height = heightRow && doc.createElement('input')
+    const heightError = heightRow && doc.createElement('p')
+    const swap = heightRow && doc.createElement('button')
+    let zoomAdjusted = false
+    zoom?.addEventListener('change', () => (zoomAdjusted = true))
+    if (heightRow && heightLabel && heightCaption && height && heightError && swap) {
+      heightRow.className = 'sigil-viewport-width-height'
+      height.type = 'number'
+      height.inputMode = 'numeric'
+      height.min = input.min
+      height.max = input.max
+      height.step = '1'
+      height.value = initialHeight == null ? '' : String(initialHeight)
+      heightError.id = input.id + '-height-error'
+      heightError.setAttribute('role', 'alert')
+      height.setAttribute('aria-describedby', heightError.id)
+      heightLabel.append(heightCaption, height)
+      swap.type = 'button'
+      swap.addEventListener('click', () => {
+        const width = input.valueAsNumber
+        const value = height.valueAsNumber
+        if (!isViewportWidth(width) || !isViewportDimension(value)) return
+        input.value = String(value)
+        height.value = String(width)
+        render()
+      })
+      height.addEventListener('input', () => {
+        if (initialHeight === null && zoom && !zoomAdjusted)
+          zoom.value = height.value ? 'fit' : String(initialZoom)
+        render()
+      })
+      heightRow.append(heightLabel, swap)
+    }
     const pinPanel = pins && doc.createElement('div')
     const pin = pins && doc.createElement('button')
+    const manage = pins && doc.createElement('button')
     const pinStatus = pins && doc.createElement('p')
-    if (pinPanel && pin && pinStatus) {
+    const manager = pins && createWidthManager(doc, pins, t, describe, backToWidth)
+    if (pinPanel && pin && manage && pinStatus && manager) {
       pinPanel.className = 'sigil-viewport-width-pin'
-      pin.type = 'button'
+      pin.type = manage.type = 'button'
+      manage.addEventListener('click', () => {
+        if (!dialog.open || form.hidden) return
+        form.hidden = true
+        title.textContent = t('manage_pins')
+        manager.open(input.valueAsNumber)
+      })
       pinStatus.setAttribute('role', 'status')
-      pinPanel.append(pin, pinStatus)
+      pinPanel.append(pin, manage, pinStatus)
     }
     let pinnedWidths: readonly number[] = []
     let pinnedChoices: ReturnType<typeof createChoices> | undefined
@@ -230,11 +479,14 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       reference.addEventListener('click', () => choose(referenceWidth))
     }
     form.append(label, input, device, error)
+    if (heightRow && heightError) form.append(heightRow, heightError)
+    if (zoomField) form.append(zoomField)
     if (pinPanel) form.append(pinPanel)
     if (reference) form.append(reference)
     form.append(breakpoints.group, reset, footer)
     updateShortcuts()
     dialog.append(style, title, form)
+    if (manager) dialog.append(manager.form)
     mount.append(dialog)
     let submitted = false
     function fit() {
@@ -265,25 +517,21 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       const choices = widths.map((width) => {
         const item = doc.createElement('button')
         item.type = 'button'
-        const number = doc.createElement('strong')
-        number.textContent = width + ' px'
+        const name = doc.createElement('strong')
         const label = doc.createElement('span')
-        item.append(number, label)
+        item.append(name, label)
         item.addEventListener('click', () => choose(width))
         grid.append(item)
-        return { item, label, width }
+        return { item, name, label, width }
       })
       function render(current: number | null) {
         heading.textContent = t(key)
-        for (const { item, label, width } of choices) {
-          const deviceName = t(deviceForViewportWidth(width))
-          label.textContent = deviceName
-          item.setAttribute(
-            'aria-label',
-            t('choice')
-              .replace('{width}', String(width))
-              .replace('{device}', () => deviceName),
-          )
+        for (const { item, name, label, width } of choices) {
+          const named = key === 'pinned' ? getPinnedWidthName(width) : undefined
+          const description = describe(width)
+          name.textContent = named ?? `${width} px`
+          label.textContent = named ? description : t(deviceForViewportWidth(width))
+          item.setAttribute('aria-label', named ? `${named} · ${description}` : description)
           item.setAttribute('aria-pressed', String(current === width))
         }
       }
@@ -293,15 +541,38 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       pinnedWidths = getPinnedWidths()
       pinnedChoices?.group.remove()
       recentChoices?.group.remove()
-      const unpinnedRecent = recent.filter((width) => !pinnedWidths.includes(width))
+      const recentShortcuts = recent.filter(
+        (width) => width !== referenceWidth && !pinnedWidths.includes(width),
+      )
       pinnedChoices = pinnedWidths.length ? createChoices('pinned', pinnedWidths) : undefined
-      recentChoices = unpinnedRecent.length ? createChoices('recent', unpinnedRecent) : undefined
+      recentChoices = recentShortcuts.length ? createChoices('recent', recentShortcuts) : undefined
       if (pinnedChoices) form.insertBefore(pinnedChoices.group, breakpoints.group)
       if (recentChoices) form.insertBefore(recentChoices.group, breakpoints.group)
     }
     function render() {
+      if (form.hidden && manager) {
+        title.textContent = t('manage_pins')
+        manager.render()
+        return
+      }
       title.textContent = options.getTitle?.() ?? t('title')
       label.textContent = t('field')
+      if (zoomCaption && fitOption) {
+        zoomCaption.textContent = t(initialEditingZoom === undefined ? 'zoom' : 'editing_zoom')
+        fitOption.textContent = t('zoom_fit')
+      }
+      if (height && heightCaption && heightError && swap) {
+        heightCaption.textContent = t('height')
+        height.placeholder = t('automatic_height')
+        const invalid = submitted && draftHeight() === undefined
+        height.setAttribute('aria-invalid', String(invalid))
+        heightError.textContent = invalid
+          ? t('invalid').replace('{min}', height.min).replace('{max}', height.max)
+          : ''
+        swap.textContent = t('swap')
+        swap.disabled =
+          !isViewportWidth(input.valueAsNumber) || !isViewportDimension(height.valueAsNumber)
+      }
       reset.textContent = t('reset')
       const current = options.getViewportWidth()
       reset.hidden = current === null
@@ -323,6 +594,10 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         ? t('invalid').replace('{min}', input.min).replace('{max}', input.max)
         : ''
       if (pin && pinStatus) {
+        if (manage) {
+          manage.textContent = t('manage_pins')
+          manage.hidden = !pinnedWidths.length
+        }
         pin.disabled = !valid
         pin.textContent = valid
           ? t(pinnedWidths.includes(width) ? 'unpin' : 'pin').replace('{width}', String(width))
@@ -338,6 +613,15 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       }
     }
 
+    function backToWidth() {
+      if (!manager || manager.form.hidden) return
+      manager.form.hidden = true
+      form.hidden = false
+      updateShortcuts()
+      render()
+      ;(manage && !manage.hidden ? manage : input).focus()
+    }
+
     function close(restoreFocus: boolean) {
       if (active?.close !== close) return
       active = undefined
@@ -350,11 +634,47 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (restoreFocus && trigger.isConnected && !trigger.closest('[hidden],[inert]'))
         trigger.focus({ preventScroll: true })
     }
-    function choose(width: number) {
-      if (active?.close !== close || !dialog.open || !dialog.isConnected) return
-      options.setViewportWidth(width)
+    function chosenZoom() {
+      return CANVAS_ZOOM_CHOICES.find((choice) => String(choice) === zoom?.value)
+    }
+    function draftHeight(): number | null | undefined {
+      if (!height || (!height.value && !height.validity.badInput)) return null
+      const value = height.valueAsNumber
+      if (isViewportDimension(value)) return value
+    }
+    function applyPreviewSize(width: number | null, trackWidth = false): boolean {
+      if (!height || !options.previewSize) return false
+      const value = draftHeight()
+      if (value === undefined) {
+        submitted = true
+        render()
+        height.focus()
+        return true
+      }
+      if (value === initialHeight) return false
+      options.previewSize.set(width, value, chosenZoom())
+      if (trackWidth && width !== null) remember(width)
+      close(true)
+      return true
+    }
+    function remember(width: number): void {
       if (options.getViewportWidth() === width && !breakpointWidths.includes(width))
         recent = [width, ...recent.filter((past) => past !== width)].slice(0, recentLimit)
+    }
+    function applyZoom() {
+      const choice = chosenZoom()
+      if (choice === undefined || choice === initialZoom) return
+      if (initialEditingZoom === undefined) options.previewZoom?.set(choice)
+      else options.editingZoom?.set(choice)
+    }
+    function choose(width: number, keepWidth = false) {
+      if (active?.close !== close || !dialog.open || !dialog.isConnected) return
+      if (applyPreviewSize(keepWidth ? options.getViewportWidth() : width, !keepWidth)) return
+      if (!keepWidth) {
+        options.setViewportWidth(width)
+        remember(width)
+      }
+      applyZoom()
       close(true)
     }
     input.addEventListener('input', () => {
@@ -381,17 +701,21 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         input.focus()
         return
       }
-      choose(width)
+      const viewChanged = chosenZoom() !== initialZoom || draftHeight() !== (initialHeight ?? null)
+      choose(width, width === initial && viewChanged)
     })
     reset.addEventListener('click', () => {
       if (!dialog.open || !dialog.isConnected || options.getViewportWidth() === null) return
+      if (applyPreviewSize(null)) return
       options.resetViewportWidth()
+      applyZoom()
       close(true)
     })
     cancel.addEventListener('click', () => close(true))
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault()
-      close(true)
+      if (form.hidden) backToWidth()
+      else close(true)
     })
     dialog.addEventListener('close', () => close(true))
     dialog.addEventListener('keydown', (event) => {
@@ -399,11 +723,14 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        close(true)
+        if (form.hidden) backToWidth()
+        else close(true)
       } else if (event.key === 'Tab') {
-        if (doc.activeElement === (event.shiftKey ? input : apply)) {
+        const first = form.hidden ? manager?.first() : input
+        const last = form.hidden ? manager?.last() : apply
+        if (doc.activeElement === (event.shiftKey ? first : last)) {
           event.preventDefault()
-          ;(event.shiftKey ? apply : input).focus()
+          ;(event.shiftKey ? last : first)?.focus()
         }
       }
     })
@@ -428,6 +755,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     open,
     refresh,
     getPinnedWidths,
+    getPinnedWidthName,
     destroy() {
       destroyed = true
       active?.close(false)

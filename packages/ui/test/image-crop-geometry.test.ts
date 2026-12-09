@@ -1,11 +1,45 @@
 import { describe, expect, it } from 'vitest'
-import { getImageCrop, panImageCrop } from '../src/image-crop-geometry.js'
+import {
+  focusFromCropOrigin,
+  getImageCrop,
+  getImageObjectCrop,
+  panImageCrop,
+} from '../src/image-crop-geometry.js'
 
 const landscape = { width: 1600, height: 800 }
 const portraitFrame = { width: 180, height: 240 }
 const point = { x: 75, y: 12.5 }
 
 describe('圖片填滿裁切與平移', () => {
+  it('比較圖片實際保留的範圍，涵蓋不縮放與原圖完整呈現', () => {
+    expect(
+      getImageObjectCrop(
+        { width: 480, height: 320 },
+        { width: 240, height: 160 },
+        'none',
+        '75% 25%',
+      ),
+    ).toEqual({
+      left: 0.375,
+      top: 0.125,
+      width: 0.5,
+      height: 0.5,
+    })
+    for (const fit of ['contain', 'fill', 'scale-down']) {
+      expect(getImageObjectCrop(landscape, portraitFrame, fit, 'right bottom')).toEqual({
+        left: 0,
+        top: 0,
+        width: 1,
+        height: 1,
+      })
+    }
+    expect(getImageObjectCrop(landscape, portraitFrame, 'cover', '75% 12.5%')).toEqual(
+      getImageCrop(landscape, portraitFrame, 'cover', point),
+    )
+    expect(
+      getImageObjectCrop(landscape, portraitFrame, 'cover', 'right 12px bottom 4px'),
+    ).toBeUndefined()
+  })
   it('按照剩餘寬度定位直式框中實際看見的原圖範圍', () => {
     const crop = getImageCrop(landscape, portraitFrame, 'cover', point)
     // At scale 0.3 the image is 480 px wide. Its left edge is 225 px outside the frame.
@@ -32,6 +66,15 @@ describe('圖片填滿裁切與平移', () => {
     expect(panImageCrop(crop, point, preview, 500, 0)).toEqual({ x: 0, y: 12.5 })
     expect(panImageCrop(crop, point, preview, -500, 0)).toEqual({ x: 100, y: 12.5 })
     expect(panImageCrop(crop, { x: 0, y: 12.5 }, preview, -30, 0)).toEqual({ x: 20, y: 12.5 })
+  })
+
+  it('在原圖上移動裁切框時依原圖剩餘空間換算焦點，並保留完整顯示的軸', () => {
+    const crop = getImageCrop(landscape, portraitFrame, 'cover', point)!
+    expect(focusFromCropOrigin(crop, point, { x: 0.25, y: -0.4 })).toEqual({ x: 40, y: 12.5 })
+    expect(focusFromCropOrigin(crop, point, { x: 0.9, y: 0.6 })).toEqual({ x: 100, y: 12.5 })
+    expect(focusFromCropOrigin(crop, point, { x: -0.2, y: 0 })).toEqual({ x: 0, y: 12.5 })
+    const both = { left: 0.1, top: 0.2, width: 0.5, height: 0.2 }
+    expect(focusFromCropOrigin(both, point, { x: 0.125, y: 0.3 })).toEqual({ x: 25, y: 37.5 })
   })
 
   it('極寬海報的小範圍與分數像素的預覽也可逆推位移', () => {

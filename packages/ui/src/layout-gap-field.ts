@@ -38,6 +38,8 @@ export function readUniformGap(node: ComponentNode, device: ResponsiveDevice) {
   }
 }
 const focusTargets = [
+  '[data-style-property="display"]',
+  '[data-style-reset="display"]',
   '[data-gap-toggle]',
   '[data-style-property="row-gap"]',
   '[data-style-property="column-gap"]',

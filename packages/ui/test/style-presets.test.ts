@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createStylePresets, type StylePresets } from '../src/style-presets.js'
+import { readStylePresetFile, writeStylePresetFile } from '../src/style-preset-file.js'
 
 const stores: StylePresets[] = []
 function open(key: string | false = false, view: Window | null = window, onChange = vi.fn()) {
@@ -13,6 +14,64 @@ afterEach(() => {
 })
 
 describe('named style presets', () => {
+  it('round-trips a portable preset with declaration order and without local metadata', () => {
+    const preset = {
+      id: 'local-id',
+      pinned: true,
+      name: '夏季封面',
+      device: 'tablet',
+      values: {
+        '--Workshop-Ink': '#eeeeee',
+        background: '#14534c',
+        'background-color': '#214f52',
+        color: 'var(--Workshop-Ink) !important',
+      },
+    } as const
+    const serialized = writeStylePresetFile(preset)
+    expect(JSON.parse(serialized)).toEqual({
+      format: 'sigil-style-preset',
+      version: 1,
+      name: preset.name,
+      device: preset.device,
+      values: preset.values,
+    })
+    const result = readStylePresetFile(serialized)
+    expect(result).toEqual({
+      ok: true,
+      preset: {
+        name: preset.name,
+        device: preset.device,
+        values: preset.values,
+      },
+    })
+    if (result.ok) expect(Object.keys(result.preset.values)).toEqual(Object.keys(preset.values))
+  })
+
+  it('rejects foreign formats, a newer version and malformed declarations before review', () => {
+    const file = {
+      format: 'sigil-style-preset',
+      version: 1,
+      device: 'mobile',
+      name: 'Ticket',
+      values: { color: 'blue' },
+    }
+    expect(readStylePresetFile(JSON.stringify({ ...file, version: 2 }))).toEqual({
+      ok: false,
+      reason: 'unsupportedFile',
+    })
+    for (const invalid of [
+      '{',
+      JSON.stringify({ ...file, format: 'another-file' }),
+      JSON.stringify({ ...file, version: '1' }),
+      JSON.stringify({ ...file, name: '' }),
+      JSON.stringify({ ...file, device: 'tv' }),
+      JSON.stringify({ ...file, values: [['color', 'blue']] }),
+      JSON.stringify({ ...file, values: { color: { value: 'blue' } } }),
+      JSON.stringify({ ...file, values: JSON.parse('{"__proto__":"unsafe"}') }),
+    ])
+      expect(readStylePresetFile(invalid)).toEqual({ ok: false, reason: 'invalidFile' })
+  })
+
   it('does not touch the database for an unopened library', async () => {
     const view = Object.create(window) as Window
     const storage = vi.fn(() => undefined)

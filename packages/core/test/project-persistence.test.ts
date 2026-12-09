@@ -172,6 +172,24 @@ describe('project persistence data boundaries', () => {
     persistence.destroy()
   })
 
+  it('tracks and persists publication metadata without changing the content tree', async () => {
+    const engine = createEngine()
+    const tree = engine.getTree()
+    const persistence = createProjectPersistence({
+      engine,
+      store: { load: () => null, save: () => {} },
+    })
+    const canonicalUrl = 'https://example.com/workshop'
+    engine.updatePageMetadata!(engine.toJSON().meta, { canonicalUrl })
+    expect(engine.getTree()).toBe(tree)
+    expect(persistence.isDirty()).toBe(true)
+    expect((await persistence.save()).meta?.canonicalUrl).toBe(canonicalUrl)
+    expect(persistence.isDirty()).toBe(false)
+    engine.undo()
+    expect(persistence.isDirty()).toBe(true)
+    persistence.destroy()
+  })
+
   it('validates and tracks the embedded page icon independently of the tree', async () => {
     const icon =
       'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAANklEQVR42mMwM95DU8QwasGoBUPYgv8kgpFsAc3jYNSCgbdgNB+MpqLRZEo7C0br5FELBo8FAPt0shSRP96JAAAAAElFTkSuQmCC'

@@ -1,3 +1,9 @@
+import { downloadFile, downloadFilename } from './download-file.js'
+
+export { copyPlainText as copySpreadsheetText } from './clipboard-text.js'
+
+export type SpreadsheetFormat = 'tsv' | 'csv'
+
 export function needsSpreadsheetTextPrefix(value: string) {
   return /^[\s\p{Cc}\p{Cf}]*(?:[=+\-@＝＋－＠]|sep=)/iu.test(value)
 }
@@ -6,60 +12,47 @@ export function spreadsheetTextValue(value: string) {
   return needsSpreadsheetTextPrefix(value) ? "'" + value : value
 }
 
-function formatCell(value: string) {
+function formatCell(value: string, delimiter: ',' | '\t') {
   const text = spreadsheetTextValue(value)
   // Quote empty cells so trailing blank single-column rows survive import.
-  return !text || /["\t\r\n\uFEFF]/.test(text) ? '"' + text.replaceAll('"', '""') + '"' : text
+  return !text || text.includes(delimiter) || /["\r\n\uFEFF]/.test(text)
+    ? '"' + text.replaceAll('"', '""') + '"'
+    : text
+}
+
+function writeRows(rows: Iterable<readonly string[]>, delimiter: ',' | '\t') {
+  return Array.from(rows, (row) =>
+    row.map((value) => formatCell(value, delimiter)).join(delimiter),
+  ).join('\r\n')
 }
 
 export function writeTsvRows(rows: Iterable<readonly string[]>) {
-  return Array.from(rows, (row) => row.map(formatCell).join('\t')).join('\r\n')
+  return writeRows(rows, '\t')
 }
 
-export function spreadsheetFilename(caption: string, fallback = 'data-table') {
-  const name = Array.from(
-    caption.replace(/[<>:"/\\|?*\p{Cc}\p{Cf}]+/gu, '-').replace(/^[.\s]+|[.\s]+$/g, ''),
-  )
-    .slice(0, 60)
-    .join('')
-  return `sigil-${name || fallback}.tsv`
+export function writeCsvRows(rows: Iterable<readonly string[]>) {
+  return writeRows(rows, ',')
 }
 
-export async function copySpreadsheetText(doc: Document, text: string): Promise<boolean> {
-  try {
-    const clipboard = doc.defaultView?.navigator.clipboard
-    if (!clipboard?.writeText) return false
-    await clipboard.writeText(text)
-    return true
-  } catch {
-    return false
-  }
+export function spreadsheetFilename(
+  caption: string,
+  fallback = 'data-table',
+  format: SpreadsheetFormat = 'tsv',
+) {
+  return downloadFilename(caption, fallback, format)
 }
 
 export function downloadSpreadsheetText(
   mount: HTMLElement,
   text: string,
   filename: string,
+  format: SpreadsheetFormat = 'tsv',
 ): boolean {
-  const doc = mount.ownerDocument
-  const url = doc.defaultView?.URL
-  const link = doc.createElement('a')
-  let href: string | undefined
+  const type =
+    format === 'csv' ? 'text/csv;charset=utf-8' : 'text/tab-separated-values;charset=utf-8'
   try {
-    href = url?.createObjectURL(
-      new Blob(['\uFEFF', text], { type: 'text/tab-separated-values;charset=utf-8' }),
-    )
-    if (!href) return false
-    link.href = href
-    link.download = filename
-    link.rel = 'noopener'
-    mount.append(link)
-    link.click()
-    return true
+    return downloadFile(mount, new Blob(['\uFEFF', text], { type }), filename)
   } catch {
     return false
-  } finally {
-    link.remove()
-    if (href) url?.revokeObjectURL(href)
   }
 }

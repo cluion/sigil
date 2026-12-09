@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, type ComponentNode } from '@cluion/sigil-core'
 import { createInspector } from '../src/inspector.js'
 import { createPropsPanel } from '../src/props.js'
+import { openLayerTypographyDialog } from '../src/layer-typography-dialog.js'
 import {
   typographyValues,
   writeTypography,
@@ -63,6 +64,22 @@ function press(field: HTMLElement, key: string, ctrlKey = false) {
 }
 
 describe.each(['inspector', 'props'] as const)('%s 的文字排版', (kind) => {
+  it('宿主限制公式時，流體字級僅顯示預覽，取消會回到字級工具', () => {
+    const original = { id: 'n', type: 'text', content: '活動標題', style: { 'font-size': '24px' } }
+    const { engine, div } = mount(kind, original, (_property, value) => !value.includes('calc('))
+    const trigger = div.querySelector<HTMLButtonElement>('[data-typography-fluid]')!
+    trigger.click()
+    const dialog = document.querySelector<HTMLDialogElement>('.sigil-fluid-font')!
+    expect(dialog.open).toBe(true)
+    expect(dialog.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(true)
+    expect(dialog.querySelector('output')?.textContent).toBe('18 px')
+    expect(engine.getTree()).toEqual(original)
+    dialog.querySelector<HTMLButtonElement>('button[type=button]')!.click()
+    expect(dialog.isConnected).toBe(false)
+    expect(document.activeElement).toBe(trigger)
+    expect(engine.canUndo()).toBe(false)
+  })
+
   it('以單步歷程套用預設；手機只寫入和較寬裝置相異的值，保留標籤/其他樣式/焦點', () => {
     const original = {
       id: 'n',
@@ -170,14 +187,62 @@ describe.each(['inspector', 'props'] as const)('%s 的文字排版', (kind) => {
     const weight = div.querySelector<HTMLSelectElement>('[data-style-property="font-weight"]')!
     weight.value = '__sigil_custom__'
     weight.dispatchEvent(new Event('change'))
-    const custom = div.querySelector<HTMLInputElement>(
-      '.sigil-typography-fields .sigil-style-custom',
-    )!
+    const custom = div.querySelector<HTMLInputElement>('[data-typography-custom="font-weight"]')!
     custom.value = '700'
     custom.dispatchEvent(new Event('input'))
     press(custom, 'Enter')
     expect(custom.getAttribute('aria-invalid')).toBe('true')
     expect(engine.getTree().responsiveStyles?.mobile?.['font-weight']).toBeUndefined()
+  })
+
+  it('讓本裝置的字型覆寫贏過 font 簡寫，清除覆寫會保留原樣式', () => {
+    const font = 'italic 500 24px/1.5 Georgia, serif'
+    const { engine, div, panel } = mount(
+      kind,
+      {
+        id: 'n',
+        type: 'text',
+        style: { 'font-family': 'system-ui' },
+        responsiveStyles: { mobile: { 'font-family': 'sans-serif', font } },
+      },
+      undefined,
+      (property, value) => property !== 'font-family' || !value.includes('Blocked'),
+    )
+    panel.setDevice('mobile')
+    const select = () =>
+      div.querySelector<HTMLSelectElement>('select[data-style-property="font-family"]')!
+    const input = () =>
+      div.querySelector<HTMLInputElement>('[data-typography-custom="font-family"]')!
+    const choose = (value: string) => {
+      select().value = value
+      select().dispatchEvent(new Event('change'))
+    }
+    const before = engine.getTree()
+    choose('ui-monospace, monospace')
+    const layout = engine.getTree().responsiveStyles?.mobile
+    expect(Object.keys(layout!)).toEqual(['font', 'font-family'])
+    expect(layout).toEqual({ font, 'font-family': 'ui-monospace, monospace' })
+    engine.undo()
+    expect(engine.getTree()).toEqual(before)
+    engine.redo()
+    choose('__sigil_custom__')
+    expect(document.activeElement).toBe(input())
+    input().value = 'Blocked Font, serif'
+    input().dispatchEvent(new Event('input'))
+    press(input(), 'Enter')
+    expect(input().getAttribute('aria-invalid')).toBe('true')
+    expect(engine.getTree().responsiveStyles?.mobile).toEqual(layout)
+    input().value = 'Courier New, monospace'
+    input().dispatchEvent(new Event('input'))
+    press(input(), 'Enter')
+    expect(input().hasAttribute('aria-invalid')).toBe(false)
+    expect(engine.getTree().responsiveStyles?.mobile?.['font-family']).toBe(
+      'Courier New, monospace',
+    )
+    div.querySelector<HTMLButtonElement>('[data-style-reset="font-family"]')!.click()
+    expect(engine.getTree().responsiveStyles?.mobile).toEqual({ font })
+    expect(engine.getTree().style).toEqual(before.style)
+    expect(document.activeElement).toBe(select())
   })
 
   it('換行選項保留匯入值、遵守宿主限制並可回到上層設定', () => {
@@ -212,6 +277,166 @@ describe.each(['inspector', 'props'] as const)('%s 的文字排版', (kind) => {
     expect(engine.getTree().style).toEqual({ 'white-space': 'nowrap' })
     expect(engine.getTree().responsiveStyles?.mobile).toEqual({ 'overflow-wrap': 'break-word' })
   })
+
+  it('讓換行分布覆寫排在 text-wrap 簡寫之後，復原與清除保留換行模式', () => {
+    const { engine, div, panel } = mount(
+      kind,
+      {
+        id: 'n',
+        type: 'text',
+        style: { 'text-wrap-style': 'auto' },
+        responsiveStyles: { mobile: { 'text-wrap-style': 'auto', 'text-wrap': 'nowrap' } },
+      },
+      undefined,
+      (property, value) => property !== 'text-wrap-style' || value !== 'pretty',
+    )
+    panel.setDevice('mobile')
+    const field = div.querySelector<HTMLSelectElement>('[data-style-property="text-wrap-style"]')!
+    expect(field.querySelector<HTMLOptionElement>('option[value="pretty"]')?.disabled).toBe(true)
+    const before = engine.getTree()
+    field.value = 'balance'
+    field.dispatchEvent(new Event('change'))
+    const styles = engine.getTree().responsiveStyles!.mobile!
+    expect(Object.keys(styles)).toEqual(['text-wrap', 'text-wrap-style'])
+    expect(styles).toEqual({ 'text-wrap': 'nowrap', 'text-wrap-style': 'balance' })
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    engine.redo()
+    div.querySelector<HTMLButtonElement>('[data-style-reset="text-wrap-style"]')!.click()
+    expect(engine.getTree().responsiveStyles?.mobile).toEqual({ 'text-wrap': 'nowrap' })
+    expect(engine.getTree().style).toEqual(before.style)
+    expect(document.activeElement).toBe(
+      div.querySelector('[data-style-property="text-wrap-style"]'),
+    )
+  })
+})
+
+it('批次排版遵守宿主限制，裝置或文件變更後停止套用', () => {
+  const children: ComponentNode[] = [
+    { id: 'a', type: 'text', content: '甲' },
+    { id: 'b', type: 'text', content: '乙' },
+  ]
+  const engine = createEngine({ doc: { version: 1, root: { id: 'r', type: 'section', children } } })
+  const trigger = document.createElement('button')
+  document.body.append(trigger)
+  let sameDevice = true
+  const onClose = vi.fn()
+  const close = openLayerTypographyDialog({
+    engine,
+    trigger,
+    members: children,
+    device: 'mobile',
+    accepts: (_property, value) => !value.startsWith('clamp(') && value !== '40px',
+    isCurrent: () => sameDevice,
+    onClose,
+  })
+  cleanups.push(() => {
+    close()
+    trigger.remove()
+    engine.destroy()
+  })
+  const dialog = document.querySelector<HTMLDialogElement>('.sigil-layer-type-dialog')!
+  const preset = dialog.querySelector('select')!
+  const apply = dialog.querySelector<HTMLButtonElement>('[type="submit"]')!
+  expect(preset.querySelector<HTMLOptionElement>('[value="display"]')!.disabled).toBe(true)
+  preset.value = 'custom'
+  preset.dispatchEvent(new Event('change'))
+  const size = dialog.querySelector<HTMLInputElement>('input[placeholder="1.25rem"]')!
+  const height = dialog.querySelector<HTMLInputElement>('input[placeholder="1.45"]')!
+  height.value = '1.5'
+  size.value = '40px'
+  size.dispatchEvent(new Event('input', { bubbles: true }))
+  expect(size.getAttribute('aria-invalid')).toBe('true')
+  expect(apply.disabled).toBe(true)
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(engine.canUndo()).toBe(false)
+  size.value = '24px'
+  size.dispatchEvent(new Event('input', { bubbles: true }))
+  expect(apply.disabled).toBe(false)
+  sameDevice = false
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(apply.disabled).toBe(true)
+  expect(engine.canUndo()).toBe(false)
+  sameDevice = true
+  engine.update('a', { content: '新內容' })
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(apply.disabled).toBe(true)
+  expect(engine.getTree().children?.map((layer) => layer.responsiveStyles)).toEqual([
+    undefined,
+    undefined,
+  ])
+  close()
+  expect(onClose).toHaveBeenCalledWith(0)
+})
+
+it('批次使用繼承會清除所選裝置的長寫，保留含簡寫的欄位並一次復原', () => {
+  const children: ComponentNode[] = [
+    {
+      id: 'a',
+      type: 'text',
+      content: '甲',
+      responsiveStyles: {
+        tablet: { 'line-height': '1.7' },
+        mobile: { 'LINE-HEIGHT': '1.2', color: 'red' },
+      },
+    },
+    {
+      id: 'b',
+      type: 'text',
+      content: '乙',
+      responsiveStyles: {
+        mobile: {
+          font: 'italic 500 20px/1.5 serif',
+          'line-height': '1.3',
+          'letter-spacing': '1px',
+        },
+      },
+    },
+    {
+      id: 'c',
+      type: 'text',
+      content: '丙',
+      responsiveStyles: { mobile: { all: 'unset', 'letter-spacing': '.5px' } },
+    },
+  ]
+  const engine = createEngine({ doc: { version: 1, root: { id: 'r', type: 'section', children } } })
+  const before = engine.getTree()
+  const trigger = document.createElement('button')
+  document.body.append(trigger)
+  const onClose = vi.fn()
+  const close = openLayerTypographyDialog({
+    engine,
+    trigger,
+    members: children,
+    device: 'mobile',
+    isCurrent: () => true,
+    onClose,
+  })
+  cleanups.push(() => {
+    close()
+    trigger.remove()
+    engine.destroy()
+  })
+  const dialog = document.querySelector<HTMLDialogElement>('.sigil-layer-type-dialog')!
+  const preset = dialog.querySelector('select')!
+  preset.value = 'inherit'
+  preset.dispatchEvent(new Event('change'))
+  const fields = [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+  fields.find((input) => input.labels?.item(0)?.textContent === '行高')!.click()
+  fields.find((input) => input.labels?.item(0)?.textContent === '字距')!.click()
+  expect(dialog.querySelector('[role="status"]')?.textContent).toBe('將更新 2 個圖層')
+  expect(dialog.querySelector('li:nth-child(2) small')?.textContent).toContain('保留 行高')
+  expect(dialog.querySelector('li:nth-child(3) small')?.textContent).toContain('保留 行高、字距')
+  expect(engine.getTree()).toBe(before)
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(engine.getTree().children?.map(({ responsiveStyles }) => responsiveStyles)).toEqual([
+    { tablet: { 'line-height': '1.7' }, mobile: { color: 'red' } },
+    { mobile: { font: 'italic 500 20px/1.5 serif', 'line-height': '1.3' } },
+    children[2]!.responsiveStyles,
+  ])
+  expect(onClose).toHaveBeenCalledExactlyOnceWith(2)
+  engine.undo()
+  expect(engine.getTree()).toBe(before)
 })
 
 it('編輯相同裝置的舊長寫時移到 font 簡寫後；保留字型家族、字型樣式和其他裝置', () => {

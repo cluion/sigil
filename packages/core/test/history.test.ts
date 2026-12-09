@@ -166,6 +166,89 @@ describe('可跳轉的編輯歷程', () => {
     ])
   })
 
+  it('一次更名跨容器的圖層，鎖定或未知來源會阻止整批修改', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [
+            {
+              id: 'morning',
+              type: 'section',
+              children: [{ id: 'first', type: 'button', name: '第一場' }],
+            },
+            {
+              id: 'evening',
+              type: 'section',
+              children: [{ id: 'second', type: 'button', content: '報名' }],
+            },
+            {
+              id: 'locked',
+              type: 'section',
+              locked: true,
+              children: [{ id: 'third', type: 'button' }],
+            },
+          ],
+        },
+      },
+    })
+    const before = engine.getTree()
+    const edits = new Map([
+      ['first', '上午報名'],
+      ['second', '傍晚報名'],
+    ])
+    for (const [id, name] of [
+      ['third', '鎖定'],
+      ['missing', '不存在'],
+      ['root', '頁名'],
+      ['second', '無效\u007f'],
+    ] as const) {
+      expect(engine.renameLayers!(before, new Map([...edits, [id, name]]))).toBe(0)
+      expect(engine.getTree()).toBe(before)
+    }
+    engine.select('second')
+    const events: EngineEvent[] = []
+    engine.subscribe((event) => events.push(event))
+    expect(engine.renameLayers!(before, edits)).toBe(2)
+    const after = engine.getTree()
+    expect(after.children?.[2]).toBe(before.children?.[2])
+    expect(after.children?.[1]?.children?.[0]).toMatchObject({ name: '傍晚報名', content: '報名' })
+    expect(engine.getSelection()).toBe('second')
+    expect(engine.getHistory().entries).toHaveLength(2)
+    expect(engine.renameLayers!(before, edits)).toBe(0)
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    engine.redo()
+    expect(engine.getTree()).toBe(after)
+    expect(
+      events.flatMap((event) => (event.type === 'tree' ? [event.layerNameChanges] : [])),
+    ).toEqual([
+      {
+        from: before,
+        patches: [
+          { type: 'update', id: 'first', name: '上午報名' },
+          { type: 'update', id: 'second', name: '傍晚報名' },
+        ],
+      },
+      {
+        from: after,
+        patches: [
+          { type: 'update', id: 'first', name: '第一場' },
+          { type: 'update', id: 'second', name: '' },
+        ],
+      },
+      {
+        from: before,
+        patches: [
+          { type: 'update', id: 'first', name: '上午報名' },
+          { type: 'update', id: 'second', name: '傍晚報名' },
+        ],
+      },
+    ])
+  })
+
   it('整頁文字一次更新，保留鎖定子樹、選取與前後歷程', () => {
     const engine = setup()
     engine.insert('root', {
@@ -457,6 +540,45 @@ describe('可跳轉的編輯歷程', () => {
     expect(events).toEqual([])
     renderer.destroy()
     persistence.destroy()
+  })
+
+  it('唯讀回傳舊步驟的頁面資料，且無法取得已被新分支取代的文件', () => {
+    const stylesheets = [{ id: 'page', rules: '.workshop { color: red }' }]
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        meta: { language: 'zh-Hant' },
+        root: { id: 'heading', type: 'text', content: '原標題' },
+        stylesheets,
+      },
+    })
+    const read = engine.getHistoryDocument!
+    const initial = engine.getTree()
+    engine.update('heading', { content: '新標題' })
+    const later = engine.getHistory().currentId
+    engine.updatePageMetadata!(engine.toJSON().meta, { language: 'en' })
+    const current = engine.getHistory().currentId
+    const events = vi.fn()
+    const stop = engine.subscribe(events)
+    expect(read(0)).toEqual({
+      version: 1,
+      root: initial,
+      meta: { language: 'zh-Hant' },
+      stylesheets,
+    })
+    expect(read(later)?.meta?.language).toBe('zh-Hant')
+    expect(read(current)?.meta?.language).toBe('en')
+    expect(read(later)?.root.content).toBe('新標題')
+    expect(engine.getHistory().currentId).toBe(current)
+    expect(events).not.toHaveBeenCalled()
+    expect(read(NaN)).toBeUndefined()
+    expect(engine.goToHistory(0)).toBe(true)
+    engine.update('heading', { content: '不同版本' })
+    expect(read(later)).toBeUndefined()
+    expect(read(current)).toBeUndefined()
+    expect(read(0)?.root).toBe(initial)
+    stop()
+    engine.destroy()
   })
 
   it('忽略相同值、缺失目標及淨結果相同的批次，維持 redo 分支和原文件參照', () => {

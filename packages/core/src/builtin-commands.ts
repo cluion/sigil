@@ -3,6 +3,7 @@ import { resolveComponentStructure } from './model/component-structure.js'
 import { mobileImageFallback } from './model/mobile-image.js'
 import { resolveHtmlIdConflicts } from './model/html-ids.js'
 import { canPlaceListChild, nativeListTag } from './model/native-list.js'
+import { wouldNestForm } from './model/native-form.js'
 import type { ComponentNode } from './model/types.js'
 import { defineCommand, type CommandContext, type CommandDefinition } from './commands.js'
 
@@ -49,9 +50,10 @@ function pasteTarget(ctx: CommandContext, clip: ComponentNode): ComponentNode | 
   let destination = selected?.parent ?? ctx.engine.getTree()
   if (selected && clip.tagName?.toLowerCase() === 'li' && nativeListTag(selected.node))
     destination = selected.node
+  const path = findComponentPath(ctx.engine.getTree(), destination.id)
+  if (wouldNestForm(path, clip)) return
   if (mobileImageFallback(clip)) {
     const linked = clip.tagName?.toLowerCase() === 'a'
-    const path = findComponentPath(ctx.engine.getTree(), destination.id)
     if (path.some((node) => node.locked || (linked && node.tagName?.toLowerCase() === 'a'))) return
   }
   return !destination.locked && canPlaceListChild(destination, clip) ? destination : undefined

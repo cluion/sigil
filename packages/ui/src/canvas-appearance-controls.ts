@@ -1,16 +1,18 @@
 import { createId, type I18n, type ReactiveI18n, type ResponsiveDevice } from '@cluion/sigil-core'
+import { canvasColorPaletteStyles } from './canvas-color-palette.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { deviceLabel } from './style-device.js'
 
 type Copy = readonly [zh: string, en: string]
 export type AppearanceResult = 'changed' | 'unchanged' | 'invalid' | 'unsupported'
 export type CanvasAppearanceTool =
-  'border' | 'radius' | 'shadow' | 'gradient' | 'opacity' | 'orientation'
+  'border' | 'radius' | 'shadow' | 'background-color' | 'gradient' | 'opacity' | 'orientation'
 
 const tools = {
   border: ['邊框', 'Border'],
   radius: ['圓角', 'Corners'],
   shadow: ['陰影', 'Shadow'],
+  'background-color': ['底色', 'Fill'],
   gradient: ['漸層', 'Gradient'],
   opacity: ['透明度', 'Opacity'],
   orientation: ['方向', 'Orientation'],
@@ -83,6 +85,7 @@ export interface AppearanceControlsOptions<Scope extends string> {
 export interface AppearanceValueField {
   element: HTMLElement
   focusTarget: HTMLElement
+  destroy?(): void
   read(): string
   write(value: string): void
   refresh(state: {
@@ -95,12 +98,23 @@ export interface AppearanceValueField {
   }): void
 }
 
+export interface AppearancePreviewFeedback {
+  element: HTMLElement
+  refresh(state: {
+    value: string
+    variant: 'original' | 'preview' | 'inherited'
+    language: 0 | 1
+  }): void
+  destroy(): void
+}
+
 const styles = `
 .sigil-appearance-controls {box-sizing:border-box;display:grid;grid-template-columns:minmax(0,1fr);
  grid-template-rows:auto minmax(0,1fr);align-items:start;gap:6px;
  max-block-size:var(--sigil-appearance-max-block,50dvh);
- min-width:0;padding:8px;background:var(--sigil-color-surface,#fff);color:var(--sigil-color-text,#172033);
- border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:7px;font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);}
+ min-width:0;padding:8px;background:var(--sigil-color-surface,var(--chrome-surface,#fff));color:var(--sigil-color-text,var(--chrome-text,#172033));
+ border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));border-radius:7px;font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);}
+.sigil-theme-dark .sigil-appearance-controls {color-scheme:dark;}
 .sigil-appearance-controls--floating {position:absolute;z-index:9;inset:auto 4px 4px;}
 .sigil-appearance-controls [hidden] {display:none;}
 .sigil-appearance-title {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px;}
@@ -108,41 +122,28 @@ const styles = `
 .sigil-appearance-fields {display:flex;flex-wrap:wrap;align-items:end;align-content:start;gap:6px 10px;
  overflow:auto;scroll-padding:4px;min-block-size:0;padding:4px;}
 .sigil-appearance-commit {justify-content:flex-end;padding:6px 4px 0;
- border-block-start:1px solid var(--sigil-color-border,#e2e8f0);}
+ border-block-start:1px solid var(--sigil-color-border,var(--chrome-line,#e2e8f0));}
 .sigil-appearance-tools {display:flex;flex-wrap:wrap;gap:4px;margin-inline-end:auto;}
-.sigil-appearance-tools button[aria-pressed=true] {color:var(--sigil-color-accent,#4338ca);
- background:var(--sigil-color-accent-soft,#eef2ff);border-color:currentColor;font-weight:650;}
-.sigil-appearance-title small,.sigil-appearance-controls label > span:first-child,.sigil-appearance-detail {color:var(--sigil-color-muted,#475569);}
+.sigil-appearance-tools button[aria-pressed=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
+ background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;font-weight:650;}
+.sigil-appearance-title small,.sigil-appearance-controls label > span:first-child,.sigil-appearance-detail {color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
 .sigil-appearance-detail {flex-basis:100%;}
 .sigil-appearance-controls label {display:grid;gap:2px;flex:1 1 9em;min-width:0;}
 .sigil-appearance-controls .sigil-appearance-scope {flex:0 1 9em;}
+.sigil-appearance-controls:is([data-appearance-tool=text-spacing],[data-appearance-tool=text-wrap]) .sigil-appearance-scope {flex-grow:1;}
 .sigil-appearance-scope-input {position:relative;}
 .sigil-appearance-scope-input::after {content:'';position:absolute;inset-inline-end:10px;top:50%;
  width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-75%) rotate(45deg);pointer-events:none;}
 .sigil-appearance-controls :is(input,select,textarea) {width:100%;}
 .sigil-appearance-controls :is(input,select,textarea,button) {box-sizing:border-box;min-height:32px;min-width:44px;
- padding:4px 8px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:5px;
- color:inherit;background:var(--sigil-color-surface,#fff);font:inherit;}
+ padding:4px 8px;border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));border-radius:5px;
+ color:inherit;background:var(--sigil-color-surface,var(--chrome-surface,#fff));font:inherit;}
 .sigil-appearance-controls select {appearance:none;padding-inline-end:24px;}
 .sigil-appearance-value-fields {display:flex;flex:1 1 24em;align-items:start;flex-wrap:wrap;gap:8px;min-width:0;}
 .sigil-appearance-value-fields label {flex:1 1 5.5em;}
-.sigil-appearance-color-field {display:grid;gap:2px;flex:1 1 10em;min-width:0;}
-.sigil-appearance-color-field label {color:var(--sigil-color-muted,#475569);}
-.sigil-appearance-color-heading {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:2px 6px;}
-.sigil-appearance-color-heading label {flex:0 1 auto;}
-.sigil-appearance-color-row {display:grid;grid-template-columns:44px minmax(0,1fr);gap:6px;}
-.sigil-appearance-color-row input[type=color] {padding:3px;}
-.sigil-appearance-palette-toggle[aria-expanded=true] {color:var(--sigil-color-accent,#4338ca);
- background:var(--sigil-color-accent-soft,#eef2ff);border-color:currentColor;}
-.sigil-appearance-palette {display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:thin;
- padding:4px;scroll-padding-inline:4px;}
-.sigil-appearance-palette button {display:grid;flex:none;place-items:center;padding:4px;inline-size:44px;}
-.sigil-appearance-palette button[aria-pressed=true] {border-color:var(--sigil-color-accent,#4338ca);
- box-shadow:inset 0 0 0 1px var(--sigil-color-accent,#4338ca);}
-.sigil-appearance-palette button span {display:block;inline-size:24px;block-size:20px;pointer-events:none;
- border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:3px;
- background:linear-gradient(var(--sigil-appearance-color),var(--sigil-appearance-color)),
- conic-gradient(#d8e1ec 25%,#fff 0 50%,#d8e1ec 0 75%,#fff 0) 0 0 / 8px 8px;}
+.sigil-appearance-step-field {display:grid;grid-template-columns:minmax(0,1fr) auto auto;
+ align-items:end;gap:6px;flex:1 1 14em;min-inline-size:0;}
+${canvasColorPaletteStyles}
 .sigil-appearance-shadow-fields {display:grid;flex:1 1 100%;gap:6px;min-width:0;}
 .sigil-appearance-shadow-heading {display:flex;flex-wrap:wrap;align-items:end;gap:6px;}
 .sigil-appearance-shadow-heading label {flex:1 1 7em;max-inline-size:11em;}
@@ -150,22 +151,21 @@ const styles = `
 .sigil-appearance-shadow-fields textarea {resize:vertical;min-block-size:3.5em;}
 .sigil-appearance-shadow-fields .sigil-appearance-value-fields > button {align-self:end;}
 .sigil-appearance-shadow-fields .sigil-appearance-value-fields > button[aria-pressed=true] {
- color:var(--sigil-color-accent,#4338ca);background:var(--sigil-color-accent-soft,#eef2ff);border-color:currentColor;}
-.sigil-appearance-shadow-fields :is(input,textarea)[aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
+ color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;}
+.sigil-appearance-controls :is(input,textarea)[aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
 .sigil-appearance-range-field {display:grid;flex:1 1 100%;grid-template-columns:minmax(7em,9em) minmax(44px,1fr);
  align-items:end;gap:8px;min-inline-size:0;}
-.sigil-appearance-range-field input[type=range] {accent-color:var(--sigil-color-accent,#4338ca);margin:0;}
-.sigil-appearance-range-field input[aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
+.sigil-appearance-range-field input[type=range] {accent-color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));margin:0;}
 .sigil-appearance-orientation {display:grid;flex:1 1 100%;gap:6px;min-inline-size:0;}
-.sigil-appearance-orientation button[aria-pressed=true]{color:var(--sigil-color-accent,#4338ca);
- background:var(--sigil-color-accent-soft,#eef2ff);border-color:currentColor;}
+.sigil-appearance-orientation button[aria-pressed=true]{color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
+ background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;}
 .sigil-appearance-gradient-fields {display:flex;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:6px 8px;min-width:0;}
 .sigil-appearance-gradient-fields .sigil-appearance-value-fields {flex-basis:100%;}
 .sigil-appearance-gradient-angle {display:grid;grid-template-columns:minmax(0,68px) minmax(44px,1fr);align-items:end;flex:2 1 9em;gap:6px;}
-.sigil-appearance-gradient-angle input[type=range] {padding-inline:4px;accent-color:var(--sigil-color-accent,#4338ca);}
+.sigil-appearance-gradient-angle input[type=range] {padding-inline:4px;accent-color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));}
 .sigil-appearance-gradient-ramp {--sigil-gradient-thumb-size:20px;position:relative;flex:1 1 100%;direction:ltr;}
 .sigil-appearance-gradient-track {position:absolute;inset-inline:calc(var(--sigil-gradient-thumb-size) / 2);top:50%;transform:translateY(-50%);block-size:14px;
- border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:4px;background-color:var(--sigil-color-surface-2,#f1f5f9);pointer-events:none;}
+ border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));border-radius:4px;background-color:var(--sigil-color-surface-2,#f1f5f9);pointer-events:none;}
 .sigil-appearance-gradient-track span {position:absolute;top:50%;inline-size:2px;block-size:10px;transform:translate(-50%,-50%);
  background:#172033;box-shadow:0 0 0 1px #fff;}
 .sigil-appearance-gradient-ramp input[type=range] {appearance:none;position:relative;display:block;margin:0;padding:0;border:0;background:transparent;cursor:ew-resize;touch-action:pan-y;}
@@ -174,27 +174,39 @@ const styles = `
 .sigil-appearance-gradient-ramp input::-webkit-slider-runnable-track {block-size:22px;background:transparent;}
 .sigil-appearance-gradient-ramp input::-moz-range-track {block-size:22px;background:transparent;}
 .sigil-appearance-gradient-ramp input::-webkit-slider-thumb {appearance:none;box-sizing:border-box;inline-size:var(--sigil-gradient-thumb-size);block-size:22px;
- border:2px solid #fff;border-radius:4px;background:var(--sigil-gradient-thumb-color,#64748b);box-shadow:0 0 0 1px var(--sigil-color-text,#172033);}
+ border:2px solid #fff;border-radius:4px;background:var(--sigil-gradient-thumb-color,#64748b);box-shadow:0 0 0 1px var(--sigil-color-text,var(--chrome-text,#172033));}
 .sigil-appearance-gradient-ramp input::-moz-range-thumb {box-sizing:border-box;inline-size:var(--sigil-gradient-thumb-size);block-size:22px;
- border:2px solid #fff;border-radius:4px;background:var(--sigil-gradient-thumb-color,#64748b);box-shadow:0 0 0 1px var(--sigil-color-text,#172033);}
+ border:2px solid #fff;border-radius:4px;background:var(--sigil-gradient-thumb-color,#64748b);box-shadow:0 0 0 1px var(--sigil-color-text,var(--chrome-text,#172033));}
 .sigil-appearance-gradient-stops {display:flex;flex-wrap:wrap;gap:4px;}
 .sigil-appearance-gradient-stops button {display:inline-flex;align-items:center;justify-content:center;gap:4px;}
-.sigil-appearance-gradient-stops button[aria-pressed=true] {color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
-.sigil-appearance-controls :is(input,select,textarea,button):focus-visible {outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:1px;}
+.sigil-appearance-gradient-stops button[aria-pressed=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));border-color:currentColor;}
+.sigil-appearance-controls :is(input,select,textarea,button):focus-visible {outline:2px solid var(--sigil-color-focus,var(--chrome-accent,#4f46e5));outline-offset:1px;}
 .sigil-appearance-presets,.sigil-appearance-actions {display:flex;flex-wrap:wrap;gap:4px;}
 .sigil-appearance-presets[data-samples] {gap:8px;}
 .sigil-appearance-presets[data-samples] button {display:inline-flex;align-items:center;justify-content:center;gap:6px;}
 .sigil-appearance-swatch {display:inline-block;inline-size:14px;block-size:12px;flex:none;
  box-sizing:border-box;border:1px solid #94a3b8;border-radius:3px;background:#fff;}
-.sigil-appearance-presets button[aria-pressed=true] {color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
-.sigil-appearance-actions button:is([type=submit],[data-appearance-switch-apply]):not(:disabled) {color:var(--sigil-color-on-accent,#fff);background:var(--sigil-color-accent,#4338ca);border-color:transparent;}
+.sigil-appearance-presets button[aria-pressed=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));border-color:currentColor;}
+.sigil-appearance-actions button:is([type=submit],[data-appearance-switch-apply]):not(:disabled) {color:var(--sigil-color-on-accent,var(--chrome-on-accent,#fff));background:var(--sigil-color-accent,var(--chrome-accent,#4338ca));border-color:transparent;}
 .sigil-appearance-switch {display:grid;gap:8px;min-block-size:0;align-self:stretch;overflow:auto;padding:4px;}
 .sigil-appearance-controls button:disabled {opacity:.55;}
-.sigil-appearance-controls [role=status] {flex-basis:100%;margin:0;color:var(--sigil-color-muted,#475569);}
+.sigil-appearance-controls [role=status] {flex-basis:100%;margin:0;color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
+.sigil-appearance-controls .sigil-appearance-contrast {
+  box-sizing:border-box;min-block-size:calc(2lh + 8px);padding:4px 8px;border-radius:5px;line-height:1.45;overflow-wrap:anywhere;
+  background:var(--sigil-color-surface-2,var(--chrome-tint,#f1f5f9));
+  color:var(--sigil-color-text,var(--chrome-text,#172033));font-variant-numeric:tabular-nums;
+}
+.sigil-appearance-contrast-source {
+  position:absolute;inset:0 auto auto 0;inline-size:0;block-size:0;overflow:hidden;pointer-events:none;opacity:0;
+}
 .sigil-appearance-controls [role=status]:empty {display:none;}
 @media(pointer:coarse),(max-width:760px){.sigil-appearance-controls :is(input,select,textarea,button){min-height:44px;}.sigil-appearance-controls :is(input,select,textarea){font-size:16px;}}
 @media(max-width:760px){
  .sigil-appearance-controls{--sigil-appearance-max-block:42dvh;}
+ .sigil-appearance-controls:is([data-appearance-tool=grid-flow],[data-appearance-tool=text-wrap]){--sigil-appearance-max-block:45dvh;}
+ .sigil-appearance-controls[data-appearance-tool=text-wrap] .sigil-appearance-presets{flex-basis:100%;}
+ .sigil-appearance-controls[data-appearance-tool=grid-flow] .sigil-appearance-presets:not([hidden]){
+  flex-basis:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
  .sigil-appearance-shadow-heading:has(label:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr) auto;}
  .sigil-appearance-shadow-heading:has(label:not([hidden])) .sigil-appearance-actions{grid-row:2;grid-column:1/-1;}
  .sigil-appearance-shadow-fields .sigil-appearance-value-fields:not([hidden]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
@@ -215,21 +227,44 @@ const styles = `
 @media(max-height:650px){
  .sigil-appearance-controls{--sigil-appearance-max-block:36dvh;}
 }
+@media(max-width:760px) and (max-height:650px){
+ .sigil-appearance-controls[data-appearance-tool=max-width]{--sigil-appearance-max-block:min(50dvh,17rem);}
+ .sigil-appearance-controls[data-appearance-tool=max-width]:has(.sigil-section-width-fields){--sigil-appearance-max-block:min(54dvh,18.5rem);}
+}
+@media(max-width:480px) and (min-height:700px){
+ .sigil-appearance-controls[data-appearance-tool=text-color]{--sigil-appearance-max-block:46dvh;}
+}
 `
 
 export function createCanvasAppearanceControls<Scope extends string>(
   options: AppearanceControlsOptions<Scope> & {
-    name: CanvasAppearanceTool
+    name:
+      | CanvasAppearanceTool
+      | 'min-height'
+      | 'max-width'
+      | 'font-size'
+      | 'grid-flow'
+      | 'text-spacing'
+      | 'text-wrap'
+      | 'text-align'
+      | 'text-color'
     primary: Scope
-    scopes?: Readonly<Record<Scope, Copy>>
+    scopes?: Readonly<Partial<Record<Scope, Copy>>>
     labels: AppearanceLabels
     presets: readonly {
       value: string
       label?: Copy
       sample?: 'boxShadow' | 'border' | 'backgroundImage'
+      scope?: Scope
     }[]
-    valueField?: (doc: Document, onInput: () => void) => AppearanceValueField
+    valueField?:
+      | false
+      | ((doc: Document, onInput: () => void, onOtherInput: () => void) => AppearanceValueField)
     detail?: (scope: Scope) => Copy | undefined
+    announceDetail?: boolean
+    pinDetail?: boolean
+    compactInheritance?: boolean
+    feedback?: AppearancePreviewFeedback
   },
 ) {
   const { container, mount, device, i18n, draft, labels, primary, scopes } = options
@@ -259,6 +294,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
   const toolGroup = doc.createElement('div')
   toolGroup.className = 'sigil-appearance-tools'
   toolGroup.setAttribute('role', 'group')
+  toolGroup.hidden = options.availableTools.length === 0
   const toolButtons = options.availableTools.map((tool) => {
     const trigger = button()
     trigger.setAttribute('aria-pressed', String(tool === options.name))
@@ -268,28 +304,39 @@ export function createCanvasAppearanceControls<Scope extends string>(
   })
   heading.append(title, toolGroup, deviceText)
   const scopeFields = scopes && createScopeFields(scopes)
-  function createScopeFields(choices: Readonly<Record<Scope, Copy>>) {
+  function createScopeFields(choices: Readonly<Partial<Record<Scope, Copy>>>) {
     const field = doc.createElement('label')
     field.className = 'sigil-appearance-scope'
     const caption = doc.createElement('span')
     const control = doc.createElement('span')
     control.className = 'sigil-appearance-scope-input'
     const select = doc.createElement('select')
-    const entries = (Object.keys(choices) as Scope[]).map((property) => {
+    const entries = (Object.keys(choices) as Scope[]).flatMap((property) => {
+      const label = choices[property]
+      if (!label) return []
       const choice = doc.createElement('option')
       choice.value = property
       select.append(choice)
-      return { property, choice }
+      return [{ property, choice, label }]
     })
+    select.value = primary
     control.append(select)
     field.append(caption, control)
     return { field, caption, select, entries }
   }
-  const field = (options.valueField ?? createTextValueField)(doc, updateInput)
-  field.write(draft.value(primary))
+  const field =
+    options.valueField === false
+      ? undefined
+      : (options.valueField ?? createTextValueField)(doc, updateInput, () => {
+          issue = undefined
+          refresh()
+        })
+  let chosenValue = draft.value(primary)
+  field?.write(chosenValue)
   const detail = doc.createElement('small')
   detail.className = 'sigil-appearance-detail'
   detail.id = title.id + '-detail'
+  if (options.announceDetail) detail.setAttribute('role', 'status')
   const presets = doc.createElement('div')
   presets.className = 'sigil-appearance-presets'
   presets.setAttribute('role', 'group')
@@ -303,7 +350,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
     'data-samples',
     options.presets.some((preset) => preset.sample),
   )
-  const presetButtons = options.presets.map(({ value, label, sample }) => {
+  const presetButtons = options.presets.map(({ value, label, sample, scope: presetScope }) => {
     const preset = button()
     const caption = doc.createElement('span')
     if (sample) {
@@ -315,11 +362,13 @@ export function createCanvasAppearanceControls<Scope extends string>(
     }
     preset.append(caption)
     preset.addEventListener('click', () => {
-      field.write(value)
+      if (presetScope !== undefined && presetScope !== scope) return
+      chosenValue = value
+      field?.write(value)
       updateInput()
     })
     presets.append(preset)
-    return { element: preset, value, label, caption }
+    return { element: preset, value, label, caption, presetScope }
   })
   const previewActions = doc.createElement('div')
   previewActions.className = 'sigil-appearance-actions'
@@ -353,9 +402,11 @@ export function createCanvasAppearanceControls<Scope extends string>(
     })
   })
   fields.append(status)
-  if (options.detail) fields.append(detail)
+  if (options.detail) (options.pinDetail ? heading : fields).append(detail)
   if (scopeFields) fields.append(scopeFields.field)
-  fields.append(field.element, presets, previewActions)
+  if (field) fields.append(field.element)
+  if (options.feedback) fields.append(options.feedback.element)
+  fields.append(presets, previewActions)
   editor.append(fields, commitActions)
   const confirmation = doc.createElement('div')
   confirmation.className = 'sigil-appearance-switch'
@@ -411,24 +462,26 @@ export function createCanvasAppearanceControls<Scope extends string>(
     const original = draft.comparison.showingOriginal
     const protectedScope = draft.protected(scope)
     const frozen = protectedScope || original || inheriting
+    const compactInheritance = !!options.compactInheritance && inheriting
+    if (field) field.element.hidden = compactInheritance
     title.textContent = text('title')
     deviceText.textContent = deviceLabel(device, i18n)
     const language = languageIndex()
     if (scopeFields && scopes) {
       scopeFields.caption.textContent = text('scope')
       scopeFields.select.disabled = original || inheriting
-      for (const { property, choice } of scopeFields.entries) {
+      for (const { property, choice, label } of scopeFields.entries) {
         choice.textContent = uiText(
           i18n,
           'canvas.' + options.name + '_scope_' + property,
-          scopes[property][language],
+          label[language],
         )
       }
     }
     const detailText = options.detail?.(scope)?.[language]
-    detail.textContent = detailText ?? ''
+    if (detail.textContent !== (detailText ?? '')) detail.textContent = detailText ?? ''
     detail.hidden = !detailText
-    field.refresh({
+    field?.refresh({
       label: text('value'),
       hint: text(scope !== primary && labels.cornerHint ? 'cornerHint' : 'hint'),
       disabled: frozen,
@@ -437,12 +490,15 @@ export function createCanvasAppearanceControls<Scope extends string>(
       language,
     })
     presets.setAttribute('aria-label', text('presets'))
-    const currentValue = field.read().trim()
-    for (const { element, value, label, caption } of presetButtons) {
+    const currentValue = (field?.read() ?? draft.value(scope)).trim()
+    for (const { element, value, label, caption, presetScope } of presetButtons) {
       caption.textContent = label?.[language] ?? value
+      element.hidden = presetScope !== undefined && presetScope !== scope
       element.disabled = frozen
       element.setAttribute('aria-pressed', String(!frozen && currentValue === value))
+      if (!field) element.setAttribute('aria-describedby', status.id)
     }
+    presets.hidden = compactInheritance || presetButtons.every(({ element }) => element.hidden)
     compare.hidden = !draft.comparison.available()
     compare.textContent = text(original ? 'resume' : 'original')
     inherit.hidden = !inheriting && !draft.canInherit(scope)
@@ -468,13 +524,24 @@ export function createCanvasAppearanceControls<Scope extends string>(
             : undefined)
     const message = original ? text('originalShown') : note ? text(note) : ''
     if (status.textContent !== message) status.textContent = message
+    options.feedback?.refresh({
+      language,
+      value: draft.value(scope),
+      variant: original
+        ? 'original'
+        : inheriting
+          ? 'inherited'
+          : draft.changed()
+            ? 'preview'
+            : 'original',
+    })
     refreshSwitch(language)
   }
 
   function updateInput(): void {
     issue = undefined
     inheriting = false
-    result = draft.set(scope, field.read())
+    result = draft.set(scope, field?.read() ?? chosenValue)
     refresh()
   }
 
@@ -512,11 +579,12 @@ export function createCanvasAppearanceControls<Scope extends string>(
 
   scopeFields?.select.addEventListener('change', () => {
     const next = scopeFields.select.value as Scope
-    if (!scopes || !Object.hasOwn(scopes, next)) return
+    if (!scopes?.[next]) return
     scope = next
     result = 'unchanged'
     issue = undefined
-    field.write(draft.value(scope))
+    chosenValue = draft.value(scope)
+    field?.write(chosenValue)
     refresh()
   })
   compare.addEventListener('click', () => {
@@ -561,18 +629,26 @@ export function createCanvasAppearanceControls<Scope extends string>(
         block: 'nearest',
         inline: 'nearest',
       })
-  const focus = draft.protected(scope) ? (scopeFields?.select ?? cancel) : field.focusTarget
+  const visiblePresets = presetButtons.filter(({ element }) => !element.hidden)
+  const focus = draft.protected(scope)
+    ? (scopeFields?.select ?? cancel)
+    : (field?.focusTarget ??
+      visiblePresets.find(({ value }) => value === chosenValue)?.element ??
+      visiblePresets[0]?.element ??
+      cancel)
   focus.focus()
   return {
     destroy() {
       stopLocale()
+      field?.destroy?.()
+      options.feedback?.destroy()
       style.remove()
       form.remove()
     },
   }
 }
 
-function createTextValueField(doc: Document, onInput: () => void): AppearanceValueField {
+export function createTextValueField(doc: Document, onInput: () => void): AppearanceValueField {
   const field = doc.createElement('label')
   const label = doc.createElement('span')
   const input = doc.createElement('input')

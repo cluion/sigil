@@ -93,6 +93,34 @@ it('adds a palette command only after completion and updates a palette already r
   expect(mount.querySelector('[role="option"][data-command-id="make-report"]')).toBeTruthy()
 })
 
+it('keeps an available host shortcut ahead of the default pinned command shortcut', () => {
+  let enabled = true
+  const run = vi.fn()
+  const { mount, trigger } = studio({
+    commands: [{ id: 'host-command', shortcut: 'alt+ctrl+k', when: () => enabled, run }],
+  })
+  const palette = () => mount.querySelector<HTMLElement>('dialog.sigil-command-palette[open]')
+  trigger.focus()
+  trigger.click()
+  palette()!.querySelector<HTMLButtonElement>('.sigil-command-palette-manage')!.click()
+  const search = palette()!.querySelector<HTMLInputElement>('input[role=combobox]')!
+  search.value = '尋找與取代'
+  search.dispatchEvent(new Event('input', { bubbles: true }))
+  const find = () => palette()?.querySelector<HTMLElement>('[data-command-id="find-replace"]')
+  find()!.click()
+  expect(find()?.getAttribute('aria-checked')).toBe('true')
+  palette()!.querySelector<HTMLButtonElement>('header button')!.click()
+  expect(document.activeElement).toBe(trigger)
+  expect(shortcut(trigger, { altKey: true })).toBe(true)
+  expect(run).toHaveBeenCalledOnce()
+  expect(palette()).toBeNull()
+  enabled = false
+  expect(shortcut(trigger, { altKey: true })).toBe(true)
+  expect(
+    palette()?.querySelector('.sigil-command-palette-scopes [aria-pressed="true"]')?.textContent,
+  ).toBe('已固定')
+})
+
 it('indexes localized and host commands and checks availability immediately before activation', async () => {
   let enabled = true
   const run = vi.fn()

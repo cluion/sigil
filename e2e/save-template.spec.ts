@@ -1,4 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
+import type { SigilDoc } from '@cluion/sigil-core'
 import { registrationCardPage } from './copy-destination'
 import { storedActivityTemplates } from './activity-template-store'
 import { prepareDemo } from './demo-fixture'
@@ -48,11 +50,283 @@ async function openSaveDialog(page: Page, touch = false) {
   return dialog
 }
 
+const templateBatchDocument: SigilDoc = {
+  version: 1,
+  root: {
+    id: 'batch-page',
+    type: 'section',
+    children: [
+      {
+        id: 'batch-origin',
+        type: 'section',
+        name: '範本來源區段',
+        attributes: { id: 'batch-origin' },
+        children: [
+          {
+            id: 'batch-heading',
+            type: 'text',
+            tagName: 'h2',
+            attributes: { id: 'workshop-session' },
+            content: '工作坊場次',
+            responsiveStyles: { mobile: { 'font-size': '18px' } },
+          },
+          { id: 'batch-skipped', type: 'text', tagName: 'p', content: '原頁額外說明' },
+          {
+            id: 'batch-link',
+            type: 'text',
+            tagName: 'a',
+            attributes: { href: '#workshop-session' },
+            content: '前往課程',
+          },
+        ],
+      },
+    ],
+  },
+}
+
 for (const touch of [false, true]) {
   test.describe(touch ? '375px 觸控' : '1440px 鍵盤', () => {
     test.use({
       viewport: { width: touch ? 375 : 1440, height: touch ? 812 : 900 },
       hasTouch: touch,
+    })
+
+    test('多選跨過中間圖層直接存成範本，重用時保留組內連結', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/')
+      await page.evaluate(
+        (doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)),
+        templateBatchDocument,
+      )
+      await button(page, '讀 localStorage').click()
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const origin = frame.locator('section#batch-origin')
+      const link = origin.getByRole('link', { name: '前往課程' })
+      const childIds = () =>
+        origin
+          .locator(':scope > [data-sigil-id]')
+          .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-sigil-id')))
+      const original = await childIds()
+      const tree = page.getByRole('tree', { name: '圖層', exact: true })
+      if (touch && !(await tree.isVisible())) {
+        await button(page, '圖層／設定').tap()
+        if (!(await tree.isVisible()))
+          await page
+            .locator('[data-compact-panel="settings"]')
+            .getByRole('button', { name: '圖層', exact: true })
+            .tap()
+      }
+      const parent = tree.getByRole('treeitem', { name: '範本來源區段', exact: true })
+      if ((await parent.getAttribute('aria-expanded')) === 'false') await parent.press('ArrowRight')
+      await press(button(page, '多選圖層'), touch)
+      for (const name of ['工作坊場次', '前往課程']) {
+        const row = tree.getByRole('treeitem', { name, exact: true })
+        if (touch) await row.tap()
+        else await row.press('Space')
+      }
+      await expect(page.locator('.sigil-layer-batch').getByRole('status')).toHaveText(
+        '已選 2 個元件',
+      )
+      await press(button(page, '更多圖層動作'), touch)
+      await press(page.getByRole('menuitem', { name: '將所選圖層存為範本', exact: true }), touch)
+      const dialog = page.getByRole('dialog', { name: '將所選圖層存為範本', exact: true })
+      const name = dialog.getByRole('textbox', { name: '範本名稱' })
+      await expect(name).toBeFocused()
+      await expect(dialog).toContainText('已選 2 個圖層')
+      await name.fill('課程入口組合')
+      const layout = dialog.getByRole('combobox', { name: '範本排列' })
+      await press(dialog.locator('summary').filter({ hasText: '預覽範本' }), touch)
+      const preview = dialog.frameLocator('iframe')
+      const previewTitle = preview.getByRole('heading', { name: '工作坊場次' })
+      await expect(previewTitle).toBeVisible()
+      await expect(preview.getByText('原頁額外說明')).toHaveCount(0)
+      await layout.selectOption('row')
+      await expect(previewTitle.locator('..')).toHaveCSS('flex-direction', 'row')
+      await expect(previewTitle.locator('..')).toHaveCSS('flex-wrap', 'wrap')
+      await press(dialog.getByRole('button', { name: '手機', exact: true }), touch)
+      await expect(previewTitle).toHaveCSS('font-size', '18px')
+      await expect(dialog.getByRole('button', { name: '目前範本', exact: true })).toHaveCount(0)
+      if (!touch) {
+        expect(
+          await name.evaluate((input) => {
+            const { x, y, width, height } = input.getBoundingClientRect()
+            return input.ownerDocument.elementFromPoint(x + width / 2, y + height / 2) === input
+          }),
+        ).toBe(true)
+      }
+      if (info.project.name === 'chromium') {
+        await info.attach(touch ? 'template-group-375' : 'template-group-desktop', {
+          body: await settledScreenshot(page),
+          contentType: 'image/png',
+        })
+      }
+
+      await press(dialog.getByRole('button', { name: '儲存範本', exact: true }), touch)
+      await expect(dialog.getByRole('status')).toContainText('已儲存「課程入口組合」')
+      expect(await childIds()).toEqual(original)
+      await expect(link).toHaveAttribute('href', '#workshop-session')
+      await press(dialog.getByRole('button', { name: '在區塊庫查看' }), touch)
+      const insert = button(page, '插入 課程入口組合')
+      await press(insert, touch)
+      const copiedTitle = frame
+        .locator('h2:not(#workshop-session)')
+        .filter({ hasText: '工作坊場次' })
+      const copy = copiedTitle.locator('..')
+      await expect(copy).toHaveCSS('flex-direction', 'row')
+      await expect(copy.locator(':scope > [data-sigil-id]')).toHaveCount(2)
+      const anchor = await copiedTitle.getAttribute('id')
+      expect(anchor).toBeTruthy()
+      expect(anchor).not.toBe('workshop-session')
+      await expect(copy.getByRole('link', { name: '前往課程' })).toHaveAttribute(
+        'href',
+        '#' + anchor,
+      )
+      await expect(link).toHaveAttribute('href', '#workshop-session')
+      expect(await childIds()).toEqual(original)
+      expect(errors).toEqual([])
+    })
+
+    test('從區塊庫變更範本分類並建立可獨立插入的變體', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/')
+      await page.evaluate(
+        (doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)),
+        registrationCardPage,
+      )
+      await button(page, '讀 localStorage').click()
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const source = frame.locator('article#workshop-card')
+      await chooseOnCanvas(page, source, touch)
+      const save = await openSaveDialog(page, touch)
+      const original = '週末活動卡片'
+      await save.getByRole('textbox', { name: '範本名稱' }).fill(original)
+      await save.getByRole('textbox', { name: '分類（選填）' }).fill('一般活動')
+      await press(save.getByRole('button', { name: '儲存範本' }), touch)
+      await press(save.getByRole('button', { name: '在區塊庫查看' }), touch)
+      const menu = button(page, original + ' 範本操作')
+      await press(menu, touch)
+      await press(page.getByRole('menuitem', { name: '編輯範本資料', exact: true }), touch)
+      const details = page.getByRole('dialog', { name: '編輯範本資料', exact: true })
+      await expect(details.getByRole('textbox', { name: '範本名稱' })).toBeFocused()
+      const category = details.getByRole('textbox', { name: '分類', exact: true })
+      await expect(category).toHaveValue('一般活動')
+      await expect(details.getByRole('button', { name: '儲存變更' })).toBeDisabled()
+      await category.fill('秋季活動')
+      await press(details.getByRole('button', { name: '儲存變更' }), touch)
+      await expect(details.getByRole('status')).toHaveText('已儲存「週末活動卡片」。')
+      await press(details.getByRole('button', { name: '關閉' }), touch)
+      await expect(menu).toBeFocused()
+      await expect(
+        page.locator('.sigil-blocks-category').getByText('秋季活動', { exact: true }),
+      ).toBeVisible()
+
+      await press(menu, touch)
+      await press(page.getByRole('menuitem', { name: '複製範本', exact: true }), touch)
+      const variant = page.getByRole('dialog', { name: '複製範本', exact: true })
+      const name = variant.getByRole('textbox', { name: '範本名稱' })
+      await expect(name).toBeFocused()
+      await expect(name).toHaveValue(original + ' 副本')
+      await expect(variant.getByRole('textbox', { name: '分類' })).toHaveValue('秋季活動')
+      await name.fill('冬季報名卡片')
+      await variant.getByRole('textbox', { name: '分類' }).fill('冬季活動')
+      if (info.project.name === 'chromium')
+        await info.attach('template-variant-form', {
+          body: await settledScreenshot(page),
+          contentType: 'image/png',
+        })
+      await press(variant.getByRole('button', { name: '建立副本' }), touch)
+      await expect(variant.getByRole('status')).toHaveText('已儲存「冬季報名卡片」。')
+      await expect(frame.locator('article')).toHaveCount(1)
+      await press(variant.getByRole('button', { name: '在區塊庫查看' }), touch)
+      const insert = button(page, '插入 冬季報名卡片')
+      await expect(insert).toBeFocused()
+      await expect(
+        page.locator('.sigil-blocks-category').getByText('冬季活動', { exact: true }),
+      ).toBeVisible()
+      await press(insert, touch)
+      await expect(frame.locator('article')).toHaveCount(2)
+      const duplicate = frame.locator('article:not(#workshop-card)')
+      const anchor = await duplicate.locator('h2').getAttribute('id')
+      expect(anchor).toBeTruthy()
+      expect(anchor).not.toBe('terms')
+      await expect(duplicate.locator('a')).toHaveAttribute('href', '#' + anchor)
+      await expect(source.locator('a')).toHaveAttribute('href', '#terms')
+      expect(errors).toEqual([])
+    })
+
+    test('插入前編輯範本文案，可查看放置結果並一次復原副本', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/')
+      await page.evaluate(
+        (doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)),
+        registrationCardPage,
+      )
+      await button(page, '讀 localStorage').click()
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const source = frame.locator('article#workshop-card')
+      await chooseOnCanvas(page, source, touch)
+      const save = await openSaveDialog(page, touch)
+      await save.getByRole('textbox', { name: '範本名稱' }).fill('工作坊報名範本')
+      await press(save.getByRole('button', { name: '儲存範本', exact: true }), touch)
+      await press(save.getByRole('button', { name: '在區塊庫查看', exact: true }), touch)
+      const preview = button(page, '預覽 工作坊報名範本')
+      const modal = page.getByRole('dialog', { name: '區塊預覽', exact: true })
+      const control = (name: string) => modal.getByRole('button', { name, exact: true })
+      const copy = modal.getByRole('region', { name: '這次插入的文案' })
+      const heading = copy.getByRole('textbox', { name: '報名標題' })
+      const link = copy.getByRole('textbox', { name: '須知連結' })
+      const sample = modal.frameLocator('iframe')
+      const replacement = '冬季工作坊報名'
+      const action = '查看冬季報名須知'
+      const open = async () => {
+        await press(preview, touch)
+        await press(control('編輯插入文案'), touch)
+        await expect(heading).toBeFocused()
+        await expect(heading).toHaveValue('報名須知')
+      }
+      await open()
+      await heading.fill('預覽後捨棄的文案')
+      await expect(sample.getByRole('heading', { name: '預覽後捨棄的文案' })).toBeVisible()
+      await press(control('關閉'), touch)
+      await expect(frame.locator('article')).toHaveCount(1)
+      await expect(source.getByRole('heading', { name: '報名須知', exact: true })).toBeVisible()
+
+      await open()
+      await heading.fill(replacement)
+      await link.fill(action)
+      await expect(sample.getByRole('heading', { name: replacement, exact: true })).toBeVisible()
+      await press(control('手機'), touch)
+      await expect(heading).toHaveValue(replacement)
+      await expect(sample.getByRole('heading', { name: replacement, exact: true })).toBeVisible()
+      await press(control('在頁面預覽'), touch)
+      await expect(sample.getByRole('heading', { name: replacement, exact: true })).toBeVisible()
+      await expect(sample.getByRole('heading', { name: '報名須知', exact: true })).toBeVisible()
+      await expect(frame.locator('article')).toHaveCount(1)
+      if (info.project.name === 'chromium') {
+        await link.scrollIntoViewIfNeeded()
+        await info.attach(touch ? 'template-copy-375' : 'template-copy-desktop', {
+          body: await settledScreenshot(page),
+          contentType: 'image/png',
+        })
+      }
+      await press(control('插入區塊'), touch)
+      const inserted = frame.locator('article:not(#workshop-card)')
+      const anchor = await inserted.getByRole('heading', { name: replacement }).getAttribute('id')
+      expect(anchor).toBeTruthy()
+      expect(anchor).not.toBe('terms')
+      await expect(inserted.getByRole('link', { name: action })).toHaveAttribute(
+        'href',
+        '#' + anchor,
+      )
+      await expect(source.getByRole('link', { name: '閱讀本卡須知' })).toHaveAttribute(
+        'href',
+        '#terms',
+      )
+      const undo = button(page, '復原')
+      if (touch && !(await undo.isVisible())) await button(page, '更多工具').tap()
+      await press(undo, touch)
+      await expect(frame.locator('article')).toHaveCount(1)
+      expect(errors).toEqual([])
     })
 
     test('範本分類、定位和獨立編輯插入的報名卡', async ({ page }, testInfo) => {
@@ -437,6 +711,51 @@ for (const touch of [false, true]) {
     })
   })
 }
+
+test('英文嵌入版的多選範本會在來源更新時阻止儲存舊內容', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?templates&sections')
+  await page.evaluate((source) => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, { children: source.root.children })
+    engine.select('batch-heading')
+  }, templateBatchDocument)
+  await button(page, 'Select multiple layers').press('Enter')
+  for (const name of ['工作坊場次', '前往課程']) {
+    await page.getByRole('treeitem', { name, exact: true }).press('Space')
+  }
+  await expect(page.locator('.sigil-layer-batch').getByRole('status')).toHaveText(
+    '2 components selected',
+  )
+  const actions = button(page, 'More layer actions')
+  const selectMenu = page.getByRole('menuitem', {
+    name: 'Save selected layers as template',
+    exact: true,
+  })
+  const dialog = page.getByRole('dialog', { name: 'Save selected layers as template', exact: true })
+  await actions.press('Enter')
+  await selectMenu.press('Enter')
+  await expect(dialog.getByRole('button', { name: 'Save template', exact: true })).toBeEnabled()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('batch-heading', { content: 'Updated programme' })
+  })
+  await expect(dialog.getByRole('status')).toContainText(
+    'The source component or selection changed',
+  )
+  await expect(dialog.getByRole('button', { name: 'Save template', exact: true })).toBeDisabled()
+  await button(page, 'Cancel').press('Enter')
+  await expect(actions).toBeFocused()
+  await actions.press('Enter')
+  await selectMenu.press('Enter')
+  await expect(dialog.getByRole('textbox', { name: 'Template name' })).toHaveValue(
+    'Updated programme',
+  )
+  await dialog.getByRole('combobox', { name: 'Template layout' }).selectOption('column')
+  await dialog.getByRole('button', { name: 'Save template', exact: true }).press('Enter')
+  await expect(dialog.getByRole('status')).toHaveText('Saved “Updated programme”.')
+  expect(errors).toEqual([])
+})
 
 test('英文嵌入版依分類更新同名範本，保留另一份內容', async ({ page }, info) => {
   const errors = await prepareDemo(page)

@@ -3,6 +3,7 @@ import {
   createTypeRegistry,
   getEffectiveStyle,
   isImageLinkLayout,
+  linkRelForNewTab,
   type ComponentNode,
   type ComponentUpdate,
   type Engine,
@@ -148,10 +149,10 @@ function canUnwrap(
   )
     return false
   if (
-    Object.keys(link.attributes ?? {}).some(
-      (key) =>
-        !basicLinkAttributes.has(key.toLowerCase()) && !(own && key.toLowerCase() === marker),
-    )
+    Object.keys(link.attributes ?? {}).some((key) => {
+      const name = key.toLowerCase()
+      return !basicLinkAttributes.has(name) && !(own && (name === marker || name === 'aria-label'))
+    })
   )
     return false
   if (own) {
@@ -261,11 +262,8 @@ function linkChanges(link: ComponentNode, href: string, newTab?: boolean): Compo
     if (newTab === true) {
       if (target?.toLowerCase() !== '_blank') attrs[attributeKey(link, 'target')] = '_blank'
       const rel = attribute(link, 'rel') ?? ''
-      const tokens = rel
-        .split(/[\t\n\f\r ]+/)
-        .filter((token) => token && token.toLowerCase() !== 'opener')
-      if (!tokens.some((token) => token.toLowerCase() === 'noopener')) tokens.push('noopener')
-      if (tokens.join(' ') !== rel) attrs[attributeKey(link, 'rel')] = tokens.join(' ')
+      const nextRel = linkRelForNewTab(rel)
+      if (nextRel !== rel) attrs[attributeKey(link, 'rel')] = nextRel
     } else if (newTab === false && target !== undefined) remove.push('target')
   } else if (target?.toLowerCase() === '_blank') remove.push('target')
   const patch: ComponentUpdate = {}

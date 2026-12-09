@@ -33,6 +33,19 @@ export interface LinkRepairGroup {
   reason: 'missing' | 'hidden'
   sources: (Location & { href: string; locked: boolean; unavailableOn?: typeof pageDevices })[]
 }
+export function linkRepairSourceDevices(
+  group: LinkRepairGroup,
+  source: LinkRepairGroup['sources'][number],
+): typeof pageDevices {
+  return group.reason === 'missing' ? source.devices : (source.unavailableOn ?? [])
+}
+
+function selectedSources(group: LinkRepairGroup, ids?: ReadonlySet<string>) {
+  if (!ids) return group.sources
+  const sources = group.sources.filter((source) => ids.has(source.id))
+  return sources.length === ids.size ? sources : []
+}
+
 type OriginalVisibility = {
   mode: 'show-original'
   parentId: string
@@ -229,8 +242,16 @@ export function inspectLinkRepairs(root: ComponentNode, richText?: RichText) {
     }
   }
 
-  function originalFor(group: LinkRepairGroup): LinkRepairTarget | undefined {
-    if (byFragment.get(group.fragment) !== group || group.reason !== 'hidden') return
+  function originalFor(
+    group: LinkRepairGroup,
+    ids?: ReadonlySet<string>,
+  ): LinkRepairTarget | undefined {
+    if (
+      byFragment.get(group.fragment) !== group ||
+      group.reason !== 'hidden' ||
+      selectedSources(group, ids).length !== group.sources.length
+    )
+      return
     const match = links.findTarget(group.fragment)
     if (match?.count !== 1) return
     const path = findComponentPath(root, match.componentId)
@@ -287,13 +308,17 @@ export function inspectLinkRepairs(root: ComponentNode, richText?: RichText) {
     }
   }
 
-  function targetsFor(group: LinkRepairGroup): LinkRepairTarget[] {
-    if (byFragment.get(group.fragment) !== group || !group.sources.length) return []
+  function targetsFor(group: LinkRepairGroup, ids?: ReadonlySet<string>): LinkRepairTarget[] {
+    if (byFragment.get(group.fragment) !== group) return []
+    const sources = selectedSources(group, ids)
+    if (!sources.length) return []
+    const entireGroup = sources.length === group.sources.length
     const sourceIds = new Set(group.sources.map((s) => s.id))
-    const devices = [...new Set(group.sources.flatMap((s) => s.devices))]
-    const canRewrite = group.sources.every((s) => !s.locked)
+    const devices = [...new Set(sources.flatMap((s) => s.devices))]
+    const canRewrite = sources.every((s) => !s.locked)
     const assignedHref = sectionHref(group.fragment, (id) => id === group.fragment || hasTarget(id))
     const canAssign =
+      entireGroup &&
       group.reason === 'missing' &&
       validAnchor(group.fragment) &&
       !forbiddenAliases.has(group.fragment) &&
@@ -313,7 +338,7 @@ export function inspectLinkRepairs(root: ComponentNode, richText?: RichText) {
       if (locked) return []
       if (canAssign)
         return [{ ...target, mode: 'assign', anchor: group.fragment, href: assignedHref! }]
-      if (group.reason === 'hidden' && canRewrite)
+      if ((group.reason === 'hidden' || !entireGroup) && canRewrite)
         return [{ ...target, mode: 'create-and-retarget', ...newAnchor(target) }]
       return []
     })
@@ -329,6 +354,7 @@ export function inspectLinkRepairs(root: ComponentNode, richText?: RichText) {
 function sameLocation(a: Location, b: Location) {
   return (
     a.id === b.id &&
+    a.id === b.id &&
     a.label === b.label &&
     a.context === b.context &&
     a.owners.length === b.owners.length &&
@@ -342,7 +368,7 @@ export function applyLinkRepair(
   engine: Engine,
   expected: LinkRepairGroup,
   choice: LinkRepairTarget,
-  opts: { richText?: RichText; canApply?(): boolean } = {},
+  opts: { richText?: RichText; canApply?(): boolean; sourceIds?: ReadonlySet<string> } = {},
 ): 'applied' | 'stale' | 'unavailable' {
   if (opts.canApply?.() === false) return 'unavailable'
   if (
@@ -367,10 +393,11 @@ export function applyLinkRepair(
     })
   )
     return 'stale'
+  const sourcesToRepair = selectedSources(group, opts.sourceIds)
   const target =
     choice.mode === 'show-original'
-      ? index.originalFor(group)
-      : index.targetsFor(group).find((t) => t.id === choice.id)
+      ? index.originalFor(group, opts.sourceIds)
+      : index.targetsFor(group, opts.sourceIds).find((t) => t.id === choice.id)
   if (
     !target ||
     !sameLocation(target, choice) ||
@@ -400,7 +427,7 @@ export function applyLinkRepair(
   }
   const updates = new Map<string, { name: string; value: string }>()
   const { id: targetId, mode } = target
-  const sources = new Set(mode === 'assign' ? [] : group.sources.map((s) => s.id))
+  const sources = new Set(mode === 'assign' ? [] : sourcesToRepair.map((s) => s.id))
   function visit(node: ComponentNode): ComponentNode {
     let next = node
     const key =

@@ -1,12 +1,15 @@
 import {
+  findNode,
   type ComponentNode,
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import { readAlbumOrder, readAlbumPhoto } from './album-order.js'
+import { openAlbumCaptionsDialog } from './album-captions-dialog.js'
 import { openAddAlbumPhotos, type AlbumPickerOptions } from './add-album-photos.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { openReorderDialog } from './reorder-dialog.js'
@@ -14,6 +17,7 @@ import { needsFrameReload } from './reorder-frames.js'
 
 interface AlbumOrderOptions {
   canvasFrame?: HTMLIFrameElement
+  device?: ResponsiveDevice
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   registry?: TypeRegistry
@@ -74,6 +78,7 @@ export function createAlbumPhotoActions(
   order.dataset.reorderAlbumPhotos = ''
   const add = actionButton()
   add.dataset.addAlbumPhotos = ''
+  const captions = actionButton()
   let imageId: string | undefined
   let openFor: string | undefined
   let close: (() => void) | undefined
@@ -88,10 +93,11 @@ export function createAlbumPhotoActions(
     )
   }
   function sync() {
-    order.hidden =
-      !imageId || !engine.reorderChildren || !readAlbumOrder(engine.getTree(), imageId, opts)
-    add.hidden =
-      !imageId || !engine.insertChildren || !readAlbumPhoto(engine.getTree(), imageId, opts)
+    const root = engine.getTree()
+    const photo = imageId && readAlbumPhoto(root, imageId, opts)
+    order.hidden = !imageId || !engine.reorderChildren || !readAlbumOrder(root, imageId, opts)
+    add.hidden = !photo || !engine.insertChildren
+    captions.hidden = !photo || (findNode(root, photo.albumId)?.children?.length ?? 0) < 2
   }
   function label() {
     const lang =
@@ -107,6 +113,11 @@ export function createAlbumPhotoActions(
       opts.i18n,
       'media.album.add_after',
       en ? 'Add photos after this photo' : '在此照片後加入',
+    )
+    captions.textContent = uiText(
+      opts.i18n,
+      'album_captions.title',
+      en ? 'Edit album captions' : '編輯相簿圖說',
     )
   }
   function ended() {
@@ -128,6 +139,13 @@ export function createAlbumPhotoActions(
   add.addEventListener('click', () => {
     if (!add.hidden) addPhotos()
   })
+  captions.addEventListener('click', () => {
+    if (destroyed || !imageId || openFor || captions.hidden) return
+    openFor = imageId
+    const dismiss = openAlbumCaptionsDialog(engine, captions, opts, ended)
+    if (openFor && dismiss) close = dismiss
+    else ended()
+  })
   order.addEventListener('click', () => {
     if (destroyed || !imageId || openFor || order.hidden) return
     openFor = imageId
@@ -146,7 +164,7 @@ export function createAlbumPhotoActions(
   })
   const stopLocale = subscribeLocale(opts.i18n, label)
   return {
-    elements: [order, add],
+    elements: [order, add, captions],
     canAdd,
     addPhotos,
     bind(node?: ComponentNode | null) {
@@ -163,6 +181,7 @@ export function createAlbumPhotoActions(
       imageId = undefined
       order.remove()
       add.remove()
+      captions.remove()
     },
   }
 }

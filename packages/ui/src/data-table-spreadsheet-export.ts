@@ -1,5 +1,5 @@
 import type { DataTableDraft } from './data-table-model.js'
-import { writeTsvRows } from './spreadsheet-tsv.js'
+import { writeCsvRows, writeTsvRows } from './spreadsheet-tsv.js'
 
 export {
   needsSpreadsheetTextPrefix,
@@ -38,4 +38,8 @@ export function* spreadsheetRows(draft: DataTableDraft, region: SpreadsheetRegio
 
 export function writeSpreadsheetTsv(draft: DataTableDraft, region: SpreadsheetRegion): string {
   return writeTsvRows(spreadsheetRows(draft, region))
+}
+
+export function writeSpreadsheetCsv(draft: DataTableDraft, region: SpreadsheetRegion): string {
+  return writeCsvRows(spreadsheetRows(draft, region))
 }

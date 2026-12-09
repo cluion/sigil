@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 import { readTablePaste } from '../packages/ui/src/data-table-dialog-paste'
@@ -15,6 +15,226 @@ const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const resume = (page: Page) =>
   page.getByRole('button', { name: /^(返回裝置比較|Return to device comparison)$/ })
 const frame = (dialog: Locator, index: number) => dialog.locator('iframe').nth(index)
+const devices = (dialog: Locator) =>
+  dialog.getByRole('combobox', { name: /個預覽裝置$| preview device$/ })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 裝置顯示捷徑' : '桌面裝置顯示捷徑', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 790 }, hasTouch: touch })
+
+    test('從比較欄依序處理樣式隱藏來源並回到原寬度', async ({ page }, info) => {
+      await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.insert('agenda', {
+          id: 'booking-layout',
+          name: 'Booking schedule',
+          type: 'section',
+          responsiveStyles: { tablet: { display: 'none' } },
+          children: [
+            {
+              id: 'booking-details',
+              name: 'Booking details',
+              type: 'section',
+              responsiveStyles: { tablet: { visibility: 'hidden' } },
+              children: [
+                {
+                  id: 'booking-content',
+                  name: 'Booking content',
+                  type: 'section',
+                  responsiveStyles: { tablet: { 'content-visibility': 'hidden' } },
+                  children: [
+                    {
+                      id: 'booking-location',
+                      type: 'text',
+                      tagName: 'h2',
+                      content: 'Booking location',
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        })
+        engine.select('booking-location')
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, 'Preview'))
+      await use(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await expect(button(dialog, 'Swap previews')).toBeEnabled()
+      await use(dialog.getByRole('button', { name: /^Second preview size/ }))
+      const width = page.getByRole('dialog', { name: 'Second preview size', exact: true })
+      await width.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ }).fill('420')
+      await width.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ }).press('Enter')
+      await expect(width).toBeHidden()
+      await use(button(dialog, 'Locate selection'))
+
+      const editor = page.locator('iframe.sigil-canvas-iframe')
+      const changes = [
+        { property: 'display', source: 'Booking schedule', value: 'block' },
+        { property: 'content-visibility', source: 'Booking content', value: 'visible' },
+        { property: 'visibility', source: 'Booking details', value: 'visible' },
+      ]
+      for (const { property, source, value } of changes) {
+        const action = button(dialog, `Edit ${property} for ${source} on Mobile`)
+        await expect(
+          dialog
+            .getByRole('status')
+            .filter({ hasText: `${source} is hidden by its ${property} style.` }),
+        ).toBeVisible()
+        if (property === 'display')
+          await capture(page, info, touch ? 'visibility-style-320' : 'visibility-style-desktop')
+        await use(action)
+        await expect(dialog).toBeHidden()
+        const field = page.locator(`select[data-style-property="${property}"]`)
+        await expect(field).toBeFocused()
+        await expect(field).toHaveAttribute('data-style-source', 'tablet')
+        await expect
+          .poll(() => editor.evaluate((el: HTMLIFrameElement) => el.contentWindow!.innerWidth))
+          .toBe(420)
+        await field.selectOption(value)
+        await expect(field).toHaveAttribute('data-style-source', 'mobile')
+        await use(resume(page))
+        await expect(frame(dialog, 1)).toHaveAttribute('title', /Mobile · 420 px/)
+        await expect(action).toBeHidden()
+      }
+      await expect(
+        frame(dialog, 1).contentFrame().getByRole('heading', { name: 'Booking location' }),
+      ).toBeVisible()
+      await expect(dialog.getByRole('button', { name: /^Edit .* on Mobile$/ })).toHaveCount(0)
+    })
+
+    test('從比較欄找到隱藏內容的容器並開啟該裝置的顯示設定', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.insert('agenda', {
+          id: 'booking-panel',
+          name: 'Booking panel',
+          type: 'section',
+          hiddenOn: ['tablet', 'mobile'],
+          children: [
+            { id: 'booking-heading', type: 'text', tagName: 'h2', content: 'Booking details' },
+          ],
+        })
+        engine.select('booking-heading')
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, 'Preview'))
+      await use(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await expect(button(dialog, 'Swap previews')).toBeEnabled()
+      await use(dialog.getByRole('button', { name: /^Second preview size/ }))
+      const width = page.getByRole('dialog', { name: 'Second preview size', exact: true })
+      await width.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ }).fill('420')
+      await width.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ }).press('Enter')
+      await expect(width).toBeHidden()
+      const locate = button(dialog, 'Locate selection')
+      if (touch) {
+        await use(button(dialog, 'Jump to section'))
+        const chapters = page.getByRole('dialog', { name: 'Jump to section', exact: true })
+        await chapters.getByRole('searchbox').fill('Booking details')
+        await use(chapters.getByRole('button', { name: /^H2 Booking details/ }))
+      } else await use(locate)
+      await expect(
+        dialog.getByRole('status').filter({ hasText: 'Booking panel is hidden on Mobile.' }),
+      ).toBeVisible()
+      const editVisibility = button(dialog, 'Edit Mobile visibility for Booking panel')
+      await expect(editVisibility).toBeInViewport()
+      await capture(page, info, touch ? 'edit-visibility-320' : 'edit-visibility-desktop')
+      const setLocked = (locked: boolean) =>
+        page.evaluate((locked) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          engine.update('booking-panel', { locked })
+        }, locked)
+      await setLocked(true)
+      await use(editVisibility)
+      await expect(dialog).toBeVisible()
+      await expect(editVisibility).toBeHidden()
+      await setLocked(false)
+      await use(locate)
+      const state = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          const panel = engine.getTree().children!.find((node) => node.id === 'booking-panel')
+          return { history: engine.getHistory(), hiddenOn: panel?.hiddenOn }
+        })
+      const before = await state()
+      await use(editVisibility)
+      await expect(dialog).toBeHidden()
+      const visibility = page.getByRole('group', { name: 'Device visibility', exact: true })
+      const mobile = visibility.getByRole('checkbox', { name: 'Mobile', exact: true })
+      await expect(mobile).toBeFocused()
+      await expect(mobile).not.toBeChecked()
+      await expect(visibility.getByRole('checkbox', { name: 'Tablet' })).not.toBeChecked()
+      expect(await state()).toEqual(before)
+      const editorCanvas = page.locator('iframe.sigil-canvas-iframe')
+      await expect
+        .poll(() => editorCanvas.evaluate((el: HTMLIFrameElement) => el.contentWindow!.innerWidth))
+        .toBe(420)
+      if (touch) await mobile.tap()
+      else await mobile.press('Space')
+      await expect(mobile).toBeChecked()
+      const after = await state()
+      expect(after.hiddenOn).toEqual(['tablet'])
+      expect(after.history.entries).toHaveLength(before.history.entries.length + 1)
+      await use(resume(page))
+      await expect(
+        frame(dialog, 1).contentFrame().getByRole('heading', { name: 'Booking details' }),
+      ).toBeVisible()
+      await expect(frame(dialog, 1)).toHaveAttribute('title', /Mobile · 420 px/)
+      await expect(editVisibility).toBeHidden()
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}
+
+test('Studio 從樣式隱藏來源聚焦手機可見性並回到比較', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 790 })
+  await prepareDemo(page)
+  await page.goto('/')
+  const doc: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'schedule',
+      type: 'section',
+      children: [
+        {
+          id: 'schedule-panel',
+          type: 'section',
+          name: '報名區',
+          responsiveStyles: { mobile: { visibility: 'hidden' } },
+          children: [{ id: 'schedule-heading', type: 'text', tagName: 'h1', content: '報名資訊' }],
+        },
+      ],
+    },
+  }
+  await page.evaluate((doc) => localStorage.setItem('sigil-demo', JSON.stringify(doc)), doc)
+  await button(page, '讀 localStorage').click()
+  await page.getByRole('treeitem', { name: '報名資訊', exact: true }).press('Enter')
+  await button(page, '預覽').press('Enter')
+  await button(page, '比較裝置').press('Enter')
+  const dialog = compare(page)
+  await button(dialog, '定位選取元件').press('Enter')
+  const action = button(dialog, '編輯「報名區」的手機 visibility')
+  await expect(action).toBeVisible()
+  await action.press('Enter')
+  await expect(dialog).toBeHidden()
+  const field = page.getByRole('combobox', { name: '可見性', exact: true })
+  await expect(field).toBeFocused()
+  await expect(field).toHaveValue('hidden')
+  await field.selectOption('visible')
+  await resume(page).press('Enter')
+  await expect(
+    frame(dialog, 1).contentFrame().getByRole('heading', { name: '報名資訊' }),
+  ).toBeVisible()
+  await expect(action).toBeHidden()
+})
 
 async function reading(view: Locator, selector: string) {
   return view.evaluate((el: HTMLIFrameElement, selector) => {
@@ -53,6 +273,7 @@ async function reading(view: Locator, selector: string) {
       x: region.scrollLeft,
       nested: node.scrollTop,
       width: el.contentWindow!.innerWidth,
+      scale,
     }
   }, selector)
 }
@@ -367,8 +588,8 @@ test('Studio 返回原來的手機與平板比較，直接看見未存檔的文�
   const dialog = compare(page),
     first = frame(dialog, 0),
     second = frame(dialog, 1)
-  await dialog.getByRole('combobox').last().selectOption('tablet')
-  await dialog.getByRole('combobox').first().selectOption('mobile')
+  await devices(dialog).last().selectOption('tablet')
+  await devices(dialog).first().selectOption('mobile')
   await button(dialog, '原尺寸').click()
   await dialog.getByRole('region').last().press('ArrowDown')
   await dialog.getByRole('region').last().press('ArrowDown')
@@ -394,8 +615,8 @@ test('Studio 返回原來的手機與平板比較，直接看見未存檔的文�
   await expect(canvas(page).locator('h1')).toHaveText(title)
   const back = resume(page)
   await back.click()
-  await expect(dialog.getByRole('combobox').first()).toHaveValue('mobile')
-  await expect(dialog.getByRole('combobox').last()).toHaveValue('tablet')
+  await expect(devices(dialog).first()).toHaveValue('mobile')
+  await expect(devices(dialog).last()).toHaveValue('tablet')
   await expect(button(dialog, '原尺寸')).toHaveAttribute('aria-pressed', 'true')
   await expect(dialog.getByRole('region').first()).toBeFocused()
   await expect
@@ -430,6 +651,50 @@ test('Studio 返回原來的手機與平板比較，直接看見未存檔的文�
   expect(errors).toEqual([])
 })
 
+test('放大裝置比較保留實際視窗、閱讀位置與返回編輯前的倍率', async ({ page }) => {
+  await page.setViewportSize({ width: 1040, height: 720 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?named-link=1')
+  await button(page, 'Preview').press('Enter')
+  await button(page, 'Compare devices').press('Enter')
+  const dialog = compare(page)
+  const first = frame(dialog, 0)
+  const second = frame(dialog, 1)
+  await expect.poll(() => reading(first, '#fees')).toMatchObject({ width: 1024 })
+  await expect.poll(() => reading(second, 'h1')).toMatchObject({ width: 375 })
+  const zoom = dialog.getByRole('combobox', { name: 'Zoom percentage' })
+  await zoom.selectOption('1.5')
+  const view = dialog.getByRole('region').first()
+  await view.press('ArrowRight')
+  await view.press('ArrowDown')
+  await expect.poll(async () => (await reading(first, '#fees')).x).toBeGreaterThan(15)
+  await expect.poll(async () => (await reading(first, '#fees')).y).toBeGreaterThan(15)
+  const before = await reading(first, '#fees')
+  expect(before.scale).toBe(1.5)
+  await zoom.selectOption('2')
+  await expect(button(dialog, 'Fit to panel')).toHaveAttribute('aria-pressed', 'false')
+  await expect(button(dialog, 'Actual size')).toHaveAttribute('aria-pressed', 'false')
+  await expect.poll(() => reading(first, '#fees')).toMatchObject({ width: 1024, scale: 2 })
+  const enlarged = await reading(first, '#fees')
+  expect(Math.abs(enlarged.x / 2 - before.x / 1.5)).toBeLessThan(2)
+  expect(Math.abs(enlarged.y - before.y)).toBeLessThan(2)
+
+  await button(dialog, 'Select component to edit').press('Enter')
+  await pick(page, second, 'h1')
+  await resume(page).press('Enter')
+  await expect(zoom).toHaveValue('2')
+  await expect.poll(() => reading(second, 'h1')).toMatchObject({ width: 375, scale: 2 })
+  const returned = await reading(first, '#fees')
+  expect(Math.abs(returned.x - enlarged.x)).toBeLessThan(2)
+  expect(Math.abs(returned.y - enlarged.y)).toBeLessThan(2)
+
+  await zoom.selectOption('0.5')
+  await expect.poll(() => reading(second, 'h1')).toMatchObject({ width: 375, scale: 0.5 })
+  await button(dialog, 'Fit to panel').press('Enter')
+  await expect(zoom).toHaveValue('')
+  expect(errors).toEqual([])
+})
+
 test('英文 SDK 保留兩欄的瀏覽位置和原尺寸橫移，按 Esc 回到編輯', async ({ page }, info) => {
   await page.setViewportSize({ width: 1040, height: 720 })
   const errors = await prepareDemo(page)
@@ -439,8 +704,8 @@ test('英文 SDK 保留兩欄的瀏覽位置和原尺寸橫移，按 Esc 回到�
   const dialog = compare(page),
     first = frame(dialog, 0),
     second = frame(dialog, 1)
-  await dialog.getByRole('combobox').last().selectOption('tablet')
-  await dialog.getByRole('combobox').first().selectOption('tablet')
+  await devices(dialog).last().selectOption('tablet')
+  await devices(dialog).first().selectOption('tablet')
   await button(dialog, 'Actual size').press('Enter')
   const left = dialog.getByRole('region').first(),
     right = dialog.getByRole('region').last()
@@ -552,8 +817,8 @@ test('英文 SDK 保留兩欄的瀏覽位置和原尺寸橫移，按 Esc 回到�
   await expect(canvas(page).locator('#fees')).toHaveAttribute('data-sigil-selected', '1')
   await button(page, 'Preview').press('Enter')
   await button(page, 'Compare devices').press('Enter')
-  await expect(dialog.getByRole('combobox').first()).toHaveValue('desktop')
-  await expect(dialog.getByRole('combobox').last()).toHaveValue('mobile')
+  await expect(devices(dialog).first()).toHaveValue('desktop')
+  await expect(devices(dialog).last()).toHaveValue('mobile')
   await expect(button(dialog, 'Fit to panel')).toHaveAttribute('aria-pressed', 'true')
   await page.keyboard.press('Escape')
   await expect(button(page, 'Compare devices')).toBeFocused()
@@ -563,6 +828,103 @@ test('英文 SDK 保留兩欄的瀏覽位置和原尺寸橫移，按 Esc 回到�
 
 test.describe('320 px 手機', () => {
   test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('從單欄編輯後回到手機，顯示雙欄時還原另一欄的收合與捲動', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    const doc: SigilDoc = {
+      version: 1,
+      root: {
+        id: 'workshop',
+        type: 'section',
+        children: [
+          { id: 'title', type: 'text', tagName: 'h1', content: '工作室場次' },
+          {
+            id: 'schedule',
+            type: 'section',
+            tagName: 'details',
+            children: [
+              { id: 'summary', type: 'text', tagName: 'summary', content: '完整場次' },
+              { id: 'schedule-heading', type: 'text', tagName: 'h2', content: '版畫報名場次' },
+              {
+                id: 'sessions',
+                type: 'section',
+                style: { height: '160px', overflow: 'auto' },
+                children: Array.from({ length: 10 }, (_, index) => ({
+                  id: 'session-' + index,
+                  type: 'text',
+                  tagName: 'p',
+                  content: '版畫場次 ' + (index + 1),
+                  style: { height: '48px', margin: '0' },
+                })),
+              },
+            ],
+          },
+        ],
+      },
+    }
+    await page.addInitScript(
+      (data) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(data)),
+      doc,
+    )
+    await page.goto('/activity/')
+    await button(page, '預覽').tap()
+    await button(page, '比較裝置').tap()
+    const dialog = compare(page)
+    const desktop = frame(dialog, 0)
+    const mobile = frame(dialog, 1)
+    const schedule = '[data-sigil-id="schedule"]'
+    const sessions = '[data-sigil-id="sessions"]'
+    const target = '[data-sigil-id="session-0"]'
+    const isExpanded = (pane: Locator) =>
+      pane.evaluate(
+        (el: HTMLIFrameElement, selector) =>
+          el.contentDocument?.querySelector(selector)?.hasAttribute('open'),
+        schedule,
+      )
+    await button(dialog, '跳至章節').tap()
+    await page
+      .getByRole('dialog', { name: '跳至章節' })
+      .getByRole('button', { name: /^H2 版畫報名場次/ })
+      .tap()
+    await expect.poll(() => isExpanded(desktop)).toBe(true)
+    await expect.poll(() => isExpanded(mobile)).toBe(true)
+    const point = (await reading(desktop, sessions)).point!
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.wheel(0, 140)
+    await expect.poll(async () => (await reading(desktop, sessions)).nested).toBeGreaterThan(100)
+    const previous = (await reading(desktop, sessions)).nested
+    await button(dialog, '只顯示第二欄預覽').tap()
+    await expect(desktop).toBeHidden()
+    await button(dialog, '選取元件來編輯').tap()
+    await pick(page, mobile, target, true)
+    const selected = canvas(page).locator(target)
+    await expect(selected).toHaveAttribute('data-sigil-selected', '1')
+    const inspector = page.locator('.sigil-inspector')
+    await inspector.getByRole('tab', { name: '內容', exact: true }).tap()
+    await inspector.getByRole('textbox', { name: '內容', exact: true }).fill('上午版畫加開場')
+    await expect(selected).toHaveText('上午版畫加開場')
+    const back = resume(page)
+    await back.tap()
+    await expect(desktop).toBeHidden()
+    await expect(dialog.getByRole('region')).toBeFocused()
+    await expect.poll(() => isExpanded(mobile)).toBe(true)
+    await expect
+      .poll(() => reading(mobile, target))
+      .toMatchObject({ text: '上午版畫加開場', width: 375 })
+    await capture(page, info, 'compact-resumed-focus')
+
+    await button(dialog, '關閉').tap()
+    await expect(back).toBeFocused()
+    await back.tap()
+    await expect(desktop).toBeHidden()
+    await button(dialog, '恢復雙欄比較').tap()
+    await expect(desktop).toBeVisible()
+    await expect.poll(() => isExpanded(desktop)).toBe(true)
+    await expect.poll(async () => (await reading(desktop, sessions)).nested).toBe(previous)
+    await expect.poll(() => isExpanded(mobile)).toBe(true)
+    expect(errors).toEqual([])
+  })
+
   test('挑選後可在設定抽屜直接返回，上下比較保留獨立的內層捲動', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     const doc: SigilDoc = {
@@ -598,7 +960,7 @@ test.describe('320 px 手機', () => {
     const dialog = compare(page),
       top = frame(dialog, 0),
       bottom = frame(dialog, 1)
-    await dialog.getByRole('combobox').first().selectOption('tablet')
+    await devices(dialog).first().selectOption('tablet')
     await button(dialog, '原尺寸').tap()
     const times = '[data-sigil-id="times"]'
     const scroll = async (v: Locator, delta: number) => {
@@ -715,11 +1077,11 @@ test('重複返回沿用剛看的裝置；宿主開啟另一份同 ID 文件會�
   await button(dialog, '選取元件來編輯').click()
   await pick(page, frame(dialog, 1), 'h1')
   await resume(page).click()
-  await dialog.getByRole('combobox').first().selectOption('tablet')
+  await devices(dialog).first().selectOption('tablet')
   await button(dialog, '原尺寸').click()
   await button(dialog, '關閉').click()
   await resume(page).press('Enter')
-  await expect(dialog.getByRole('combobox').first()).toHaveValue('tablet')
+  await expect(devices(dialog).first()).toHaveValue('tablet')
   await expect(button(dialog, '原尺寸')).toHaveAttribute('aria-pressed', 'true')
   await button(dialog, '選取元件來編輯').click()
   await pick(page, frame(dialog, 0), 'h1')
@@ -729,7 +1091,7 @@ test('重複返回沿用剛看的裝置；宿主開啟另一份同 ID 文件會�
   await expect(resume(page)).toHaveCount(0)
   await button(page, '預覽').click()
   await button(page, '比較裝置').click()
-  await expect(dialog.getByRole('combobox').first()).toHaveValue('desktop')
+  await expect(devices(dialog).first()).toHaveValue('desktop')
   await expect(button(dialog, '符合面板')).toHaveAttribute('aria-pressed', 'true')
   await expect(button(dialog, '返回閱讀位置')).toBeHidden()
   await expect.poll(() => reading(frame(dialog, 1), 'h1')).toMatchObject({ text: '春季課程' })
@@ -840,8 +1202,9 @@ test('單欄與交換位置保留手機章節的展開狀態、提示和編輯�
     )
   await expect.poll(() => open(0)).toBe(false)
   await expect.poll(() => open(1)).toBe(true)
-  const missing = dialog.getByText('目前的裝置無法顯示此章節。', { exact: true })
-  await expect(missing.locator('..').getByRole('combobox')).toHaveValue('desktop')
+  const missing = dialog.getByText('「手機報到路線」在桌面隱藏。', { exact: true })
+  const hidingPane = missing.locator('xpath=../..')
+  await expect(hidingPane.getByRole('combobox')).toHaveValue('desktop')
   const focus = button(dialog, '只顯示第一欄預覽')
   await focus.press('Enter')
   const both = button(dialog, '恢復雙欄比較')
@@ -849,6 +1212,8 @@ test('單欄與交換位置保留手機章節的展開狀態、提示和編輯�
   await expect(sync).toBeHidden()
   await expect(button(dialog, '交換位置')).toBeHidden()
   await expect(button(dialog, '編輯手機樣式')).toBeHidden()
+  await page.keyboard.press('Tab')
+  await expect(button(dialog, '編輯「手機報到路線」的桌面顯示')).toBeFocused()
   await page.keyboard.press('Tab')
   const preview = dialog.getByRole('region')
   await expect(preview).toBeFocused()
@@ -878,10 +1243,7 @@ test('單欄與交換位置保留手機章節的展開狀態、提示和編輯�
   await expect(sync).toHaveAttribute('aria-pressed', 'true')
   await expect.poll(() => open(0)).toBe(true)
   await expect.poll(() => open(1)).toBe(false)
-  await expect(missing.locator('..').getByRole('combobox')).toHaveAttribute(
-    'aria-label',
-    '第二個預覽裝置',
-  )
+  await expect(hidingPane.getByRole('combobox')).toHaveAttribute('aria-label', '第二個預覽裝置')
   await button(dialog, '跳至章節').press('Enter')
   await expect(query).toHaveValue('工作坊')
   await expect(filter).toHaveAttribute('aria-pressed', 'true')
@@ -1041,10 +1403,10 @@ test('裝置樣式編輯後回到原搜尋的標題，繼續查閱同一批結�
 test.describe('窄版章節可見性比較', () => {
   test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
   async function setWidth(page: Page, dialog: Locator, pane: 0 | 1, size: number) {
-    const label = pane === 0 ? 'First preview width' : 'Second preview width'
+    const label = pane === 0 ? 'First preview size' : 'Second preview size'
     await dialog.getByRole('button', { name: new RegExp('^' + label) }).tap()
     const widthDialog = page.getByRole('dialog', { name: label, exact: true })
-    const width = widthDialog.getByRole('spinbutton')
+    const width = widthDialog.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ })
     await width.fill(String(size))
     await width.press('Enter')
     await expect(widthDialog).toBeHidden()
@@ -1470,6 +1832,134 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('儲存相同寬度的不同高度，編輯後可從預設重開', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const label = (en: string, zh: string) => (touch ? en : zh)
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const pairButton = button(comparison, label('Size pairs', '尺寸組合'))
+      const pairs = page.getByRole('dialog', {
+        name: label('Comparison size pairs', '比較尺寸組合'),
+        exact: true,
+      })
+      const edit = page.getByRole('dialog', {
+        name: label('Edit saved sizes', '修改已儲存的尺寸'),
+        exact: true,
+      })
+      const saved = pairs.getByRole('list', { name: label('Saved size pairs', '已儲存的尺寸組合') })
+      const opening = pairs.getByRole('combobox', {
+        name: label('Start comparisons with', '下次開啟時使用'),
+      })
+      const saveCurrent = button(pairs, label('Save current pair', '儲存目前尺寸'))
+      const closePairs = button(pairs, label('Close', '關閉'))
+      const apply = button(pairs, label('Apply sizes', '套用尺寸'))
+      const firstWidth = pairs.getByRole('spinbutton', {
+        name: label('First width (px)', '第一欄寬度 (px)'),
+      })
+      const secondWidth = pairs.getByRole('spinbutton', {
+        name: label('Second width (px)', '第二欄寬度 (px)'),
+      })
+      const firstHeight = pairs.getByRole('spinbutton', {
+        name: label('First height (px)', '第一欄高度 (px)'),
+      })
+      const secondHeight = pairs.getByRole('spinbutton', {
+        name: label('Second height (px)', '第二欄高度 (px)'),
+      })
+      const named = 'Phone QA'
+      const portrait = '375 × 667 px / 375 × 812 px'
+      const landscape = '375 × 667 px / 375 × 280 px'
+      const revised = '375 × 667 px / 375 × 844 px'
+      const authored = async (rightHeight: number) =>
+        expect
+          .poll(() =>
+            comparison.locator('iframe').evaluateAll((elements) =>
+              elements.map((element) => {
+                const win = (element as HTMLIFrameElement).contentWindow!
+                return [win.innerWidth, win.innerHeight]
+              }),
+            ),
+          )
+          .toEqual([
+            [375, 667],
+            [375, rightHeight],
+          ])
+      async function openComparison() {
+        await use(button(page, label('Preview', '預覽')))
+        await use(button(page, label('Compare devices', '比較裝置')))
+        await expect(pairButton).toBeEnabled()
+      }
+
+      await openComparison()
+      await use(pairButton)
+      await use(saveCurrent)
+      await firstWidth.fill('375')
+      await secondWidth.fill('375')
+      await use(button(pairs, label('Height', '高度')))
+      await firstHeight.fill('667')
+      await secondHeight.fill('812')
+      await use(apply)
+      await authored(812)
+      await use(pairButton)
+      await use(saveCurrent)
+      await use(button(saved, label(`Rename ${portrait}`, `命名 ${portrait}`)))
+      await pairs.getByRole('textbox', { name: label('Pair name', '組合名稱') }).fill(named)
+      await use(button(pairs, label('Save name', '儲存名稱')))
+      await opening.selectOption(portrait)
+      await use(closePairs)
+
+      await use(pairButton)
+      await secondHeight.fill('280')
+      await use(apply)
+      await authored(280)
+      await use(pairButton)
+      await use(saveCurrent)
+      await expect(saved.getByRole('listitem')).toHaveCount(3)
+      await expect(button(saved, label(`Apply ${landscape}`, `套用 ${landscape}`))).toHaveAttribute(
+        'aria-current',
+        'true',
+      )
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('saved-viewport-sizes-320.png') })
+      const search = pairs.getByRole('searchbox', {
+        name: label('Search size pairs', '搜尋尺寸組合'),
+      })
+      await search.fill('375x812')
+      await expect(saved.getByRole('listitem')).toHaveCount(1)
+      await use(
+        button(
+          saved,
+          label(`Edit sizes for ${named} · ${portrait}`, `修改 ${named} · ${portrait} 的尺寸`),
+        ),
+      )
+      const editedHeight = edit.getByRole('spinbutton', {
+        name: label('Second height (px)', '第二欄高度 (px)'),
+      })
+      await expect(editedHeight).toHaveValue('812')
+      await editedHeight.fill('844')
+      await use(button(edit, label('Save sizes', '儲存尺寸')))
+      await expect(opening).toHaveValue(revised)
+      await use(closePairs)
+      await authored(280)
+
+      await page.reload()
+      await openComparison()
+      await authored(844)
+      await use(pairButton)
+      await expect(
+        button(saved, label(`Apply ${named} · ${revised}`, `套用 ${named} · ${revised}`)),
+      ).toBeVisible()
+      await expect(opening).toHaveValue(revised)
+      await use(button(saved, label('Apply 1024 px / 375 px', '套用 1024 px / 375 px')))
+      await use(pairButton)
+      await expect(firstWidth).toHaveValue('1024')
+      await expect(secondWidth).toHaveValue('375')
+      await use(button(pairs, label('Height', '高度')))
+      await expect(firstHeight).toHaveValue('')
+      await expect(secondHeight).toHaveValue('')
+      expect(errors).toEqual([])
+    })
+
     test('儲存實際比較尺寸，重開可套用並移除', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
@@ -1506,11 +1996,11 @@ for (const touch of [false, true]) {
       }
       async function setWidth(index: 0 | 1, size: number) {
         const label = touch
-          ? (index === 0 ? 'First' : 'Second') + ' preview width'
-          : (index === 0 ? '第一欄' : '第二欄') + '預覽寬度'
+          ? (index === 0 ? 'First' : 'Second') + ' preview size'
+          : (index === 0 ? '第一欄' : '第二欄') + '預覽尺寸'
         await use(comparison.getByRole('button', { name: new RegExp('^' + label) }))
         const modal = page.getByRole('dialog', { name: label, exact: true })
-        const input = modal.getByRole('spinbutton')
+        const input = modal.getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ })
         await input.fill(String(size))
         await input.press('Enter')
         await expect(modal).toBeHidden()
@@ -1535,7 +2025,10 @@ for (const touch of [false, true]) {
       await widths(right, left)
       await use(pairButton)
       await use(save)
-      await expect(pairs.getByRole('listitem')).toHaveCount(2)
+      const saved = pairs.getByRole('list', {
+        name: touch ? 'Saved size pairs' : '已儲存的尺寸組合',
+      })
+      await expect(saved.getByRole('listitem')).toHaveCount(2)
       await use(button(pairs, touch ? 'Close' : '關閉'))
 
       await page.reload()
@@ -1569,6 +2062,541 @@ for (const touch of [false, true]) {
       await expect(apply(left, right)).toBeVisible()
       await expect(apply(right, left)).toHaveCount(0)
       if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+      expect(errors).toEqual([])
+    })
+
+    test('命名比較尺寸組合後，可搜尋名稱或數值並保持兩欄順序', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const pairButton = button(comparison, touch ? 'Size pairs' : '尺寸組合')
+      const pairs = page.getByRole('dialog', {
+        name: touch ? 'Comparison size pairs' : '比較尺寸組合',
+        exact: true,
+      })
+      const save = button(pairs, touch ? 'Save current pair' : '儲存目前尺寸')
+      const close = button(pairs, touch ? 'Close' : '關閉')
+      const swap = button(comparison, touch ? 'Swap previews' : '交換位置')
+      const query = pairs.getByRole('searchbox', {
+        name: touch ? 'Search size pairs' : '搜尋尺寸組合',
+      })
+      const name = pairs.getByRole('textbox', { name: touch ? 'Pair name' : '組合名稱' })
+      const saveName = button(pairs, touch ? 'Save name' : '儲存名稱')
+      const base = '1024 px / 375 px'
+      const reversed = '375 px / 1024 px'
+      const label = 'Launch QA'
+      const named = `${label} · ${reversed}`
+      const apply = (description: string) =>
+        button(pairs, (touch ? 'Apply ' : '套用 ') + description)
+      const rename = (description: string) =>
+        button(pairs, (touch ? 'Rename ' : '命名 ') + description)
+
+      async function openComparison() {
+        await use(button(page, touch ? 'Preview' : '預覽'))
+        await use(button(page, touch ? 'Compare devices' : '比較裝置'))
+        await expect(pairButton).toBeEnabled()
+      }
+
+      await openComparison()
+      await use(pairButton)
+      await use(save)
+      await use(close)
+      await use(swap)
+      await expect(pairButton).toBeEnabled()
+      await use(pairButton)
+      await use(save)
+      await use(rename(reversed))
+      await expect(name).toBeFocused()
+      await name.fill(label)
+      await use(saveName)
+      await expect(rename(named)).toBeFocused()
+      await expect(apply(named)).toHaveAttribute('aria-current', 'true')
+      await use(rename(named))
+      await name.fill('Draft label')
+      await name.press('Escape')
+      await expect(rename(named)).toBeFocused()
+      await expect(apply(named)).toBeVisible()
+      await close.press('Escape')
+      await expect(pairButton).toBeFocused()
+
+      await page.reload()
+      await openComparison()
+      const sync = button(comparison, touch ? 'Sync scrolling' : '同步捲動')
+      await use(sync)
+      await use(pairButton)
+      await query.fill('1024x375')
+      await expect(apply(base)).toBeVisible()
+      await expect(apply(named)).toBeHidden()
+      await query.fill('nothing here')
+      await expect(pairs.getByRole('status')).toHaveText(
+        touch ? 'No matching size pairs.' : '找不到符合的尺寸組合。',
+      )
+      await query.fill('ＬＡＵＮＣＨ  ｑａ')
+      await expect(apply(base)).toBeHidden()
+      await expect(apply(named)).toBeVisible()
+      expect(await pairs.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (touch && info.project.name === 'chromium') {
+        await query.fill(label)
+        await page.screenshot({
+          path: info.outputPath('named-size-pairs-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await query.press('ArrowDown')
+      await expect(apply(named)).toBeFocused()
+      if (touch) await apply(named).tap()
+      else await query.press('Enter')
+      await expect(pairs).toBeHidden()
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect
+        .poll(() =>
+          comparison
+            .locator('iframe')
+            .evaluateAll((frames) =>
+              frames.map((el) => (el as HTMLIFrameElement).contentWindow!.innerWidth),
+            ),
+        )
+        .toEqual([375, 1024])
+      await expect(pairButton).toBeFocused()
+
+      await use(pairButton)
+      await use(rename(named))
+      await name.fill('')
+      await use(saveName)
+      await expect(apply(reversed)).toBeVisible()
+      await expect(apply(reversed)).toHaveAttribute('aria-current', 'true')
+      expect(errors).toEqual([])
+    })
+
+    test('直接套用斷點兩側的尺寸，修改已儲存的組合時先填入草稿', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const pairButton = button(comparison, touch ? 'Size pairs' : '尺寸組合')
+      const pairs = page.getByRole('dialog', {
+        name: touch ? 'Comparison size pairs' : '比較尺寸組合',
+        exact: true,
+      })
+      const edit = page.getByRole('dialog', {
+        name: touch ? 'Edit saved sizes' : '修改已儲存的尺寸',
+        exact: true,
+      })
+      const label = touch ? 'Breakpoint edges' : '斷點兩側'
+      const edges = (scope: Locator) => scope.getByRole('group', { name: label, exact: true })
+      const mobile = touch ? 'Mobile and tablet' : '手機與平板'
+      const tablet = touch ? 'Tablet and desktop' : '平板與桌面'
+      const apply = (scope: Locator, name: string, sizes: string) =>
+        button(edges(scope), `${touch ? 'Apply' : '套用'} ${name} · ${sizes}`)
+      const sync = button(comparison, touch ? 'Sync scrolling' : '同步捲動')
+      async function sizes(left: number, right: number) {
+        await expect
+          .poll(() =>
+            comparison
+              .locator('iframe')
+              .evaluateAll((frames) =>
+                frames.map((el) => (el as HTMLIFrameElement).contentWindow!.innerWidth),
+              ),
+          )
+          .toEqual([left, right])
+      }
+
+      await use(button(page, touch ? 'Preview' : '預覽'))
+      await use(button(page, touch ? 'Compare devices' : '比較裝置'))
+      await sizes(1024, 375)
+      await use(sync)
+      await use(pairButton)
+      await use(button(pairs, touch ? 'Save current pair' : '儲存目前尺寸'))
+      const toggle = button(pairs, label)
+      await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      await use(toggle)
+      const mobileOption = apply(pairs, mobile, '480 px / 481 px')
+      const tabletOption = apply(pairs, tablet, '768 px / 769 px')
+      await mobileOption.press('Escape')
+      await expect(toggle).toBeFocused()
+      await expect(edges(pairs)).toBeHidden()
+      await use(toggle)
+      if (touch) {
+        for (const option of [mobileOption, tabletOption]) {
+          await expect(option).toBeInViewport({ ratio: 1 })
+          expect((await option.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        }
+        expect(await pairs.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      }
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(`compare-breakpoint-edges-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+      await use(mobileOption)
+      await sizes(480, 481)
+      await expect(frame(comparison, 0)).toHaveAttribute(
+        'title',
+        touch ? /Mobile · 480 px/ : /手機 · 480 px/,
+      )
+      await expect(frame(comparison, 1)).toHaveAttribute(
+        'title',
+        touch ? /Tablet · 481 px/ : /平板 · 481 px/,
+      )
+      await expect(pairButton).toBeFocused()
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await use(pairButton)
+      await use(toggle)
+      await expect(mobileOption).toHaveAttribute('aria-current', 'true')
+      await use(tabletOption)
+      await sizes(768, 769)
+      await expect(frame(comparison, 0)).toHaveAttribute(
+        'title',
+        touch ? /Tablet · 768 px/ : /平板 · 768 px/,
+      )
+      await expect(frame(comparison, 1)).toHaveAttribute(
+        'title',
+        touch ? /Desktop · 769 px/ : /桌面 · 769 px/,
+      )
+
+      await use(pairButton)
+      const editSizes = button(
+        pairs,
+        touch ? 'Edit sizes for 1024 px / 375 px' : '修改 1024 px / 375 px 的尺寸',
+      )
+      await use(editSizes)
+      await use(button(edit, label))
+      await use(button(edges(edit), `${touch ? 'Fill in' : '填入'} ${mobile} · 480 px / 481 px`))
+      await expect(
+        edit.getByRole('spinbutton', {
+          name: touch ? 'First width (px)' : '第一欄寬度 (px)',
+          exact: true,
+        }),
+      ).toHaveValue('480')
+      await expect(
+        edit.getByRole('spinbutton', {
+          name: touch ? 'Second width (px)' : '第二欄寬度 (px)',
+          exact: true,
+        }),
+      ).toHaveValue('481')
+      await expect(button(edit, touch ? 'Save sizes' : '儲存尺寸')).toBeFocused()
+      await use(button(edit, touch ? 'Cancel' : '取消'))
+      await expect(editSizes).toBeFocused()
+      await use(button(pairs, touch ? 'Close' : '關閉'))
+      await sizes(768, 769)
+      expect(errors).toEqual([])
+    })
+
+    test('從最近使用的比較尺寸返回未儲存的兩欄並保留同步捲動', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const launch = button(page, touch ? 'Compare devices' : '比較裝置')
+      const pairButton = button(comparison, touch ? 'Size pairs' : '尺寸組合')
+      const pairs = page.getByRole('dialog', {
+        name: touch ? 'Comparison size pairs' : '比較尺寸組合',
+        exact: true,
+      })
+      const recent = pairs.getByRole('region', {
+        name: touch ? 'Recently used size pairs' : '最近使用的比較尺寸',
+      })
+      const sync = button(comparison, touch ? 'Sync scrolling' : '同步捲動')
+      const save = button(pairs, touch ? 'Save current pair' : '儲存目前尺寸')
+      const apply = (scope: Locator, left: number, right: number) =>
+        button(scope, `${touch ? 'Apply' : '套用'} ${left} px / ${right} px`)
+      async function sizes(left: number, right: number) {
+        await expect
+          .poll(() =>
+            comparison
+              .locator('iframe')
+              .evaluateAll((frames) =>
+                frames.map((el) => (el as HTMLIFrameElement).contentWindow!.innerWidth),
+              ),
+          )
+          .toEqual([left, right])
+      }
+      async function setWidths(left: number, right: number) {
+        await pairs
+          .getByRole('spinbutton', {
+            name: touch ? 'First width (px)' : '第一欄寬度 (px)',
+            exact: true,
+          })
+          .fill(String(left))
+        await pairs
+          .getByRole('spinbutton', {
+            name: touch ? 'Second width (px)' : '第二欄寬度 (px)',
+            exact: true,
+          })
+          .fill(String(right))
+        await use(button(pairs, touch ? 'Apply sizes' : '套用尺寸'))
+        await sizes(left, right)
+        await use(pairButton)
+      }
+
+      await use(button(page, touch ? 'Preview' : '預覽'))
+      await use(launch)
+      await sizes(1024, 375)
+      await use(sync)
+      await use(pairButton)
+      await use(save)
+      await setWidths(480, 481)
+      await setWidths(390, 768)
+      await expect(recent.getByRole('button')).toHaveCount(1)
+      const query = pairs.getByRole('searchbox')
+      await query.fill('480x481')
+      const previous = apply(recent, 480, 481)
+      await expect(previous).toBeVisible()
+      if (touch) {
+        await expect(previous).toBeInViewport({ ratio: 1 })
+        expect((await previous.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(`recent-compare-sizes-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+      }
+      if (touch) await previous.tap()
+      else {
+        await query.press('ArrowDown')
+        await expect(previous).toBeFocused()
+        await query.press('Enter')
+      }
+      await sizes(480, 481)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect(pairButton).toBeFocused()
+      await use(pairButton)
+      await use(save)
+      await use(apply(recent, 390, 768))
+      await use(button(comparison, touch ? 'Swap previews' : '交換位置'))
+      await sizes(768, 390)
+      await use(button(comparison, touch ? 'Close' : '關閉'))
+      await use(launch)
+      await sizes(1024, 375)
+      await use(pairButton)
+      await expect(recent.getByRole('button')).toHaveCount(2)
+      await expect(recent.getByRole('button').first()).toHaveAccessibleName(/768 px \/ 390 px/)
+      await expect(apply(recent, 390, 768)).toBeVisible()
+      await expect(apply(recent, 480, 481)).toBeHidden()
+
+      await page.reload()
+      await use(button(page, touch ? 'Preview' : '預覽'))
+      await use(launch)
+      await use(pairButton)
+      await expect(recent).toBeHidden()
+      await expect(apply(pairs, 480, 481)).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('直接修改已儲存的比較尺寸，保留名稱和開啟預設', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const pairButton = button(comparison, touch ? 'Size pairs' : '尺寸組合')
+      const pairs = page.getByRole('dialog', {
+        name: touch ? 'Comparison size pairs' : '比較尺寸組合',
+        exact: true,
+      })
+      const edit = page.getByRole('dialog', {
+        name: touch ? 'Edit saved sizes' : '修改已儲存的尺寸',
+        exact: true,
+      })
+      const base = '1024 px / 375 px'
+      const updated = '1024 px / 390 px'
+      const label = 'Market launch'
+      const named = `${label} · ${base}`
+      const save = button(pairs, touch ? 'Save current pair' : '儲存目前尺寸')
+      const close = button(pairs, touch ? 'Close' : '關閉')
+      const opening = pairs.getByRole('combobox', {
+        name: touch ? 'Start comparisons with' : '下次開啟時使用',
+      })
+      const editSizes = (description: string) =>
+        button(pairs, touch ? `Edit sizes for ${description}` : `修改 ${description} 的尺寸`)
+      async function openComparison() {
+        await use(button(page, touch ? 'Preview' : '預覽'))
+        await use(button(page, touch ? 'Compare devices' : '比較裝置'))
+        await expect(pairButton).toBeEnabled()
+      }
+      async function expectWidths(left: number, right: number) {
+        await expect
+          .poll(() =>
+            comparison
+              .locator('iframe')
+              .evaluateAll((frames) =>
+                frames.map((el) => (el as HTMLIFrameElement).contentWindow!.innerWidth),
+              ),
+          )
+          .toEqual([left, right])
+      }
+
+      await openComparison()
+      await use(pairButton)
+      await use(save)
+      await use(button(pairs, (touch ? 'Rename ' : '命名 ') + base))
+      await pairs.getByRole('textbox', { name: touch ? 'Pair name' : '組合名稱' }).fill(label)
+      await use(button(pairs, touch ? 'Save name' : '儲存名稱'))
+      await opening.selectOption(base)
+      await use(close)
+      await use(button(comparison, touch ? 'Swap previews' : '交換位置'))
+      await expectWidths(375, 1024)
+      await use(pairButton)
+      await use(save)
+
+      const draft = pairs.getByRole('spinbutton', {
+        name: touch ? 'First width (px)' : '第一欄寬度 (px)',
+      })
+      await draft.fill('480')
+      await use(editSizes(named))
+      const first = edit.getByRole('spinbutton', {
+        name: touch ? 'First width (px)' : '第一欄寬度 (px)',
+        exact: true,
+      })
+      const second = edit.getByRole('spinbutton', {
+        name: touch ? 'Second width (px)' : '第二欄寬度 (px)',
+        exact: true,
+      })
+      const saveSizes = button(edit, touch ? 'Save sizes' : '儲存尺寸')
+      await expect(first).toBeFocused()
+      if (touch) {
+        await expect(saveSizes).toBeInViewport({ ratio: 1 })
+        expect((await saveSizes.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        expect(await edit.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      }
+      await first.fill('0')
+      await use(saveSizes)
+      await expect(first).toHaveAttribute('aria-invalid', 'true')
+      await first.press('Escape')
+      await expect(draft).toHaveValue('480')
+      await expect(editSizes(named)).toBeFocused()
+
+      await use(editSizes(named))
+      await first.fill('375')
+      await second.fill('1024')
+      await use(saveSizes)
+      await expect(edit.getByRole('alert')).toHaveText(
+        touch ? 'A pair with these sizes already exists.' : '已有相同的尺寸組合。',
+      )
+      await first.fill('1024')
+      await second.fill('390')
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(`edit-saved-size-pair-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+      }
+      await use(saveSizes)
+      await expect(opening).toHaveValue(updated)
+      await expect(editSizes(`${label} · ${updated}`)).toBeFocused()
+      await expect(editSizes(named)).toHaveCount(0)
+      await use(close)
+      await expectWidths(375, 1024)
+
+      await page.reload()
+      await openComparison()
+      await expectWidths(1024, 390)
+      await use(pairButton)
+      await pairs.getByRole('searchbox').fill('390px')
+      await expect(
+        button(pairs, (touch ? 'Apply ' : '套用 ') + `${label} · ${updated}`),
+      ).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('新比較使用預設尺寸組合，返回編輯後沿用檢查中的寬度', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/activity/')
+      const comparison = compare(page)
+      const pairButton = button(comparison, touch ? 'Size pairs' : '尺寸組合')
+      const pairs = page.getByRole('dialog', {
+        name: touch ? 'Comparison size pairs' : '比較尺寸組合',
+        exact: true,
+      })
+      const closePairs = button(pairs, touch ? 'Close' : '關閉')
+      const closeComparison = button(comparison, touch ? 'Close' : '關閉')
+      const launch = button(page, touch ? 'Compare devices' : '比較裝置')
+      const opening = pairs.getByRole('combobox', {
+        name: touch ? 'Start comparisons with' : '下次開啟時使用',
+      })
+      const preferred = '420 px / 650 px'
+
+      async function openComparison() {
+        await use(button(page, touch ? 'Preview' : '預覽'))
+        await use(launch)
+        await expect(pairButton).toBeEnabled()
+      }
+      async function widths(first: number, second: number) {
+        await expect
+          .poll(() =>
+            comparison
+              .locator('iframe')
+              .evaluateAll((elements) =>
+                elements.map((el) => (el as HTMLIFrameElement).contentWindow!.innerWidth),
+              ),
+          )
+          .toEqual([first, second])
+      }
+      async function setWidth(index: 0 | 1, width: number) {
+        const label = touch
+          ? (index === 0 ? 'First' : 'Second') + ' preview size'
+          : (index === 0 ? '第一欄' : '第二欄') + '預覽尺寸'
+        await use(comparison.getByRole('button', { name: new RegExp('^' + label) }))
+        const field = page
+          .getByRole('dialog', { name: label, exact: true })
+          .getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ })
+        await field.fill(String(width))
+        await field.press('Enter')
+      }
+
+      await openComparison()
+      await setWidth(0, 420)
+      await setWidth(1, 650)
+      await widths(420, 650)
+      await use(pairButton)
+      await use(button(pairs, touch ? 'Save current pair' : '儲存目前尺寸'))
+      await use(closePairs)
+      await use(button(comparison, touch ? 'Swap previews' : '交換位置'))
+      await widths(650, 420)
+      await use(pairButton)
+      await expect(opening).toHaveValue('')
+      await opening.focus()
+      await opening.selectOption(preferred)
+      await expect(pairs.getByRole('status')).toContainText(
+        touch ? 'Starting sizes updated' : '已更新下次開啟比較時的尺寸',
+      )
+      await expect(opening).toBeFocused()
+      await opening.selectOption('')
+      await expect(opening).toHaveValue('')
+      await opening.selectOption(preferred)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('default-size-pair-320.png'),
+          animations: 'disabled',
+        })
+      await use(closePairs)
+      await widths(650, 420)
+      await use(closeComparison)
+      await use(launch)
+      await widths(420, 650)
+      await expect(pairButton).toBeEnabled()
+
+      await setWidth(0, 600)
+      await widths(600, 650)
+      await use(button(comparison, touch ? 'Select component to edit' : '選取元件來編輯'))
+      await pick(page, frame(comparison, 0), 'h1', touch)
+      await use(resume(page))
+      await widths(600, 650)
+
+      await page.reload()
+      await openComparison()
+      await widths(420, 650)
+      await use(pairButton)
+      await expect(opening).toHaveValue(preferred)
+      await use(button(pairs, (touch ? 'Remove ' : '移除 ') + preferred))
+      await expect(opening).toBeHidden()
+      await use(closePairs)
+      await widths(420, 650)
+      await use(closeComparison)
+      await use(launch)
+      await widths(1024, 375)
       expect(errors).toEqual([])
     })
   })

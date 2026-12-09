@@ -1,4 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
+import { mkdir, writeFile } from 'node:fs/promises'
+import { pathToFileURL } from 'node:url'
+import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 
 const frame = (page: Page) => page.frameLocator('iframe[title="編輯畫布"]')
@@ -63,6 +66,421 @@ test('SDK edits a button destination and leaves controls with a host action as b
   await expect(kind).toBeFocused()
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px touch' : 'Desktop keyboard', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1440, height: touch ? 650 : 900 },
+      hasTouch: touch,
+    })
+    test('applies inline copy and moves through nested text within the starting card', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const node = (id: string) => canvas.locator(`[data-sigil-id="${id}"]`)
+      const first = node('copy-title')
+      const description = node('copy-description')
+      const last = node('copy-action')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'copy-card',
+              type: 'section',
+              children: [
+                { id: 'copy-title', type: 'text', tagName: 'h2', content: 'Workshop registration' },
+                { id: 'copy-locked', type: 'text', content: 'Legal notice', locked: true },
+                { id: 'copy-hidden', type: 'text', content: 'Internal note', hidden: true },
+                {
+                  id: 'copy-css-hidden',
+                  type: 'text',
+                  content: 'Draft caption',
+                  style: { display: 'none' },
+                },
+                { id: 'copy-spacer', type: 'section', style: { 'min-height': '850px' } },
+                {
+                  id: 'copy-locked-group',
+                  type: 'section',
+                  locked: true,
+                  children: [{ id: 'copy-locked-child', type: 'text', content: 'Fixed notice' }],
+                },
+                {
+                  id: 'copy-hidden-group',
+                  type: 'section',
+                  style: { display: 'none' },
+                  children: [{ id: 'copy-hidden-child', type: 'text', content: 'Hidden note' }],
+                },
+                {
+                  id: 'copy-description-group',
+                  type: 'column',
+                  style: { display: 'contents' },
+                  children: [
+                    {
+                      id: 'copy-description-inner',
+                      type: 'section',
+                      children: [
+                        {
+                          id: 'copy-description',
+                          type: 'text',
+                          tagName: 'p',
+                          content: 'Bring a laptop',
+                        },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  id: 'copy-action',
+                  type: 'button',
+                  tagName: 'a',
+                  content: 'Reserve a seat',
+                  attributes: { href: '/register' },
+                },
+              ],
+            },
+            {
+              id: 'different-card',
+              type: 'section',
+              children: [{ id: 'different-copy', type: 'text', content: 'Another workshop' }],
+            },
+          ],
+        })
+        engine.select('copy-title')
+      })
+      await use(page.getByRole('button', { name: 'Edit text', exact: true }))
+      const editing = page.getByRole('group', { name: 'Editing text' })
+      const previous = editing.getByRole('button', { name: 'Apply and edit previous text' })
+      const next = editing.getByRole('button', { name: 'Apply and edit next text' })
+      if (!touch) await expect(page.locator('.sigil-sdk-settings')).toBeVisible()
+      await expect(first).toBeFocused()
+      await expect(previous).toBeDisabled()
+      await expect(next).toHaveAttribute('title', /Bring a laptop/)
+      expect((await next.boundingBox())!.height).toBeGreaterThanOrEqual(touch ? 44 : 30)
+      if (touch && info.project.name === 'chromium') {
+        await info.attach('inline-sibling-navigation-320', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await first.fill('Register for the workshop')
+      if (touch) await use(next)
+      else {
+        await first.dispatchEvent('compositionstart')
+        await expect(next).toBeDisabled()
+        await page.keyboard.press('Alt+Enter')
+        await expect(first).toBeFocused()
+        await first.dispatchEvent('compositionend')
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          const update = engine.update
+          engine.update = (id, patch) => {
+            if (id === 'copy-title' && patch.content === 'Register for the workshop') {
+              engine.update = update
+              return
+            }
+            update.call(engine, id, patch)
+          }
+        })
+        await page.keyboard.press('Alt+Enter')
+        await expect(editing.getByRole('status')).not.toBeEmpty()
+        await expect(first).toBeFocused()
+        await expect(first).toHaveText('Register for the workshop')
+        await page.keyboard.press('Alt+Enter')
+      }
+      await expect(description).toBeFocused()
+      await expect(description).toBeInViewport()
+      await expect(first).not.toHaveAttribute('contenteditable')
+      await expect(first).toHaveText('Register for the workshop')
+      await expect(next).toHaveAttribute('title', /Reserve a seat/)
+      await expect(previous).toHaveAttribute('title', /Register for the workshop/)
+      await description.fill('Bring your laptop')
+      if (touch) await use(next)
+      else await page.keyboard.press('Alt+Enter')
+      await expect(last).toBeFocused()
+      await expect(description).toHaveText('Bring your laptop')
+      await expect(last).toHaveAttribute('href', '/register')
+      await expect(next).toBeDisabled()
+      await expect(previous).toBeEnabled()
+      expect(await last.evaluate((el) => el.ownerDocument.getSelection()?.toString())).toBe(
+        'Reserve a seat',
+      )
+
+      await last.fill('Book a seat')
+      if (touch) await use(previous)
+      else {
+        await page.keyboard.press('Alt+Enter')
+        await expect(last).toBeFocused()
+        await page.keyboard.press('Alt+Shift+Enter')
+      }
+      await expect(description).toBeFocused()
+      await expect(last).toHaveText('Book a seat')
+      if (touch) await use(previous)
+      else await page.keyboard.press('Alt+Shift+Enter')
+      await expect(first).toBeFocused()
+      await first.fill('Discard this draft')
+      await use(editing.getByRole('button', { name: 'Cancel editing' }))
+      await expect(first).toHaveText('Register for the workshop')
+      const undo = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+        )
+      expect(await undo()).toBe(true)
+      await expect(last).toHaveText('Reserve a seat')
+      await expect(first).toHaveText('Register for the workshop')
+      expect(await undo()).toBe(true)
+      await expect(description).toHaveText('Bring a laptop')
+      expect(await undo()).toBe(true)
+      await expect(first).toHaveText('Workshop registration')
+      await expect(node('copy-locked')).toHaveText('Legal notice')
+      await expect(node('copy-locked-child')).toHaveText('Fixed notice')
+      await expect(node('different-copy')).toHaveText('Another workshop')
+      expect(errors).toEqual([])
+    })
+
+    test('keeps intentional line breaks when editing a paragraph on the canvas', async ({
+      page,
+      browser,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const original = 'Bring your booking confirmation.\nCheck-in opens at 09:00.'
+      const updated = original + '\n\nUse the east entrance.'
+      const whiteSpace = touch ? 'pre-wrap' : 'pre-line'
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await page.evaluate(
+        ({ original, whiteSpace }) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, {
+            children: [
+              {
+                id: 'multiline-heading',
+                type: 'text',
+                tagName: 'h2',
+                content: 'Check-in',
+                style: { 'white-space': whiteSpace },
+              },
+              {
+                id: 'multiline-copy',
+                type: 'text',
+                tagName: 'p',
+                content: original,
+                attributes: { id: 'arrival-instructions' },
+                style: { 'white-space': whiteSpace, padding: '8px' },
+              },
+            ],
+          })
+          engine.select('multiline-copy')
+        },
+        { original, whiteSpace },
+      )
+
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const launch = button(page, label('編輯文字', 'Edit text'))
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const paragraph = canvas.locator('#arrival-instructions')
+      const dock = page.getByRole('group', {
+        name: label('正在編輯文字', 'Editing text'),
+        exact: true,
+      })
+      const finish = dock.getByRole('button', {
+        name: label('完成編輯', 'Done editing'),
+        exact: true,
+      })
+      const text = () => paragraph.evaluate((element) => element.textContent)
+      await use(launch)
+      await expect(paragraph).toBeFocused()
+      await expect(paragraph).toHaveAttribute('aria-multiline', 'true')
+      await expect(paragraph).toHaveAttribute('enterkeyhint', 'enter')
+      await expect(dock.getByText(label('Enter 可換行', 'Enter for line break'))).toBeVisible()
+      await expect(finish).toHaveAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter')
+      await page.keyboard.press('ArrowRight')
+      await page.keyboard.press('Enter')
+      await page.keyboard.press('Enter')
+      await page.keyboard.insertText('Use the east entrance.')
+      await expect(paragraph).toBeFocused()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('editing-multiline-320.png'),
+          animations: 'disabled',
+        })
+      if (touch) await use(finish)
+      else await page.keyboard.press('ControlOrMeta+Enter')
+      await expect(dock).toBeHidden()
+      await expect.poll(text).toBe(updated)
+      await expect(paragraph).toHaveCSS('white-space', whiteSpace)
+
+      await use(button(page, label('預覽', 'Preview')))
+      await expect.poll(() => paragraph.innerText()).toBe(updated)
+      await use(button(page, label('編輯', 'Back to editing')))
+      const html = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML(),
+      )
+      const file = info.outputPath('arrival.html')
+      await mkdir(info.outputDir, { recursive: true })
+      await writeFile(file, html)
+      const reader = await browser.newContext({ javaScriptEnabled: false, serviceWorkers: 'block' })
+      try {
+        await reader.route(/^https?:/, (route) => route.abort())
+        const exported = await reader.newPage()
+        await exported.goto(pathToFileURL(file).href)
+        const copy = exported.locator('#arrival-instructions')
+        await expect(copy).toHaveCSS('white-space', whiteSpace)
+        await expect.poll(() => copy.innerText()).toBe(updated)
+      } finally {
+        await reader.close()
+      }
+      const undo = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      expect(undo).toBe(true)
+      await expect.poll(text).toBe(original)
+
+      if (touch)
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(
+            'open-component-properties',
+          ),
+        )
+      const content = page.locator('textarea.sigil-text-content')
+      await expect(content).toHaveAccessibleName(label('內容', 'Content:'))
+      await expect(content).toHaveValue(original)
+      await content.fill(updated)
+      await expect.poll(text).toBe(updated)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('properties-multiline-320.png'),
+          animations: 'disabled',
+        })
+      await content.fill(original)
+      await expect.poll(text).toBe(original)
+
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('multiline-heading'),
+      )
+      await use(launch)
+      const heading = canvas.locator('[data-sigil-id="multiline-heading"]')
+      await expect(heading).toHaveAttribute('aria-multiline', 'false')
+      await heading.press('Enter')
+      await expect(dock).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
+    test('opens matching addresses from the link field and carries its draft into the batch', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const old = 'https://bookings.example/register?season=spring'
+      const next = 'https://bookings.example/register?season=summer'
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await page.evaluate((href) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const link = (id: string, content: string, url = href) => ({
+          id,
+          type: 'text',
+          tagName: 'a',
+          content,
+          attributes: { href: url },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              ...link('registration', 'Register'),
+              attributes: { href, target: '_blank', rel: 'noopener' },
+            },
+            {
+              id: 'event-details',
+              type: 'section',
+              name: 'Event details',
+              children: [link('reserve', 'Reserve a seat'), link('details', 'Event registration')],
+            },
+            { ...link('footer', 'Footer registration'), hiddenOn: ['mobile'] },
+            {
+              id: 'archive',
+              type: 'section',
+              locked: true,
+              children: [link('archived', 'Archived link')],
+            },
+            link('school', 'School bookings', href + '&group=school'),
+          ],
+        })
+        engine.select('registration')
+      }, old)
+      const run = (id: string) =>
+        page.evaluate(
+          (id) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(id),
+          id,
+        )
+      if (touch) await run('open-component-properties')
+      const t = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const address = page.getByRole('textbox', {
+        name: t('連結網址', 'Link address'),
+        exact: true,
+      })
+      const shortcut = button(page, t('更換相同網址', 'Replace matching addresses'))
+      const batch = page.getByRole('dialog', {
+        name: t('批次更換連結網址', 'Replace link addresses'),
+        exact: true,
+      })
+      const checkbox = (name: string) => batch.getByRole('checkbox', { name, exact: true })
+      await address.fill(next)
+      await use(shortcut)
+      await expect(checkbox(t('選取所有可編輯的連結', 'Select all editable links'))).toBeFocused()
+      await expect(checkbox('Archived link')).toBeDisabled()
+      await expect(checkbox('School bookings')).toHaveCount(0)
+      await expect(checkbox('Footer registration')).toBeChecked()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('matching-addresses-320.png'),
+          animations: 'disabled',
+        })
+      if (touch) await use(batch.getByRole('button', { name: 'Close', exact: true }))
+      else await page.keyboard.press('Escape')
+      await expect(batch).toBeHidden()
+      await expect(shortcut).toBeFocused()
+      await expect(address).toHaveValue(next)
+
+      await use(shortcut)
+      await checkbox('Footer registration').uncheck()
+      if (touch) await checkbox('Register').uncheck()
+      await use(
+        batch.getByRole('button', { name: t('設定新目的地', 'Set new destination'), exact: true }),
+      )
+      const change = page.getByRole('dialog', {
+        name: t('批次修改連結', 'Change link destinations'),
+      })
+      const destination = change.getByRole('textbox', {
+        name: t('網站網址', 'Web address'),
+        exact: true,
+      })
+      await expect(destination).toHaveValue(next)
+      await use(
+        change.getByRole('button', { name: t('套用目的地', 'Apply destination'), exact: true }),
+      )
+      await expect(batch).toBeHidden()
+      await expect(address).toBeFocused()
+      await expect(address).toHaveValue(next)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const source = (id: string) => canvas.locator(`[data-sigil-id="${id}"]`)
+      await expect(source('registration')).toHaveAttribute('href', touch ? old : next)
+      await expect(source('registration')).toHaveAttribute('target', '_blank')
+      await expect(source('reserve')).toHaveAttribute('href', next)
+      await expect(source('details')).toHaveAttribute('href', next)
+      await expect(source('footer')).toHaveAttribute('href', old)
+      await expect(source('archived')).toHaveAttribute('href', old)
+      await expect(source('school')).toHaveAttribute('href', old + '&group=school')
+      expect(await run('undo')).toBe(true)
+      await expect(source('registration')).toHaveAttribute('href', old)
+      await expect(source('reserve')).toHaveAttribute('href', old)
+      await expect(source('details')).toHaveAttribute('href', old)
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 async function activateLayer(page: Page, name: string) {
   const tree = page.getByRole('tree', { name: '圖層', exact: true })
@@ -148,7 +566,13 @@ test.describe('畫布直接編輯文字與按鈕', () => {
     await expect(heading).toBeFocused()
     await page.keyboard.press('Tab')
     await expect(done).toBeFocused()
-    await page.keyboard.press('Tab')
+    const actions = editing(page).locator('button:enabled:visible')
+    const actionCount = await actions.count()
+    await expect(actions.last()).toHaveText('取消編輯')
+    for (let index = 1; index < actionCount; index++) {
+      await page.keyboard.press('Tab')
+      await expect(actions.nth(index)).toBeFocused()
+    }
     await expect(cancel).toBeFocused()
     await page.keyboard.press('Enter')
     await expect(heading).toHaveText(original)
@@ -237,6 +661,16 @@ for (const width of [375, 320]) {
       expect(linkActions.map(({ label }) => label)).toEqual(
         expect.arrayContaining(['選取父層', '編輯文字', '編輯連結', '組成容器']),
       )
+      const parent = selection.getByRole('button', { name: '選取父層', exact: true })
+      const wrap = selection.getByRole('button', { name: '組成容器', exact: true })
+      for (const [shortcut, caption] of [
+        [parent, '父層'],
+        [wrap, '組成容器'],
+      ] as const) {
+        const label = shortcut.getByText(caption, { exact: true })
+        await expect(label).toBeVisible()
+        expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      }
       expect(new Set(linkActions.map(({ rect }) => Math.round(rect.y))).size).toBeLessThanOrEqual(2)
       for (const { label, rect } of linkActions) {
         expect(Math.min(rect.width, rect.height), label ?? '').toBeGreaterThanOrEqual(44)
@@ -246,6 +680,20 @@ for (const width of [375, 320]) {
       if (width === 320 && testInfo.project.name === 'chromium') {
         await page.screenshot({ path: testInfo.outputPath('link-320.png'), animations: 'disabled' })
       }
+      await wrap.tap()
+      const wrapDialog = page.getByRole('dialog', { name: '組成容器', exact: true })
+      await expect(wrapDialog).toBeVisible()
+      await wrapDialog.getByRole('button', { name: '取消', exact: true }).tap()
+      await expect(wrap).toBeFocused()
+      const parentId = await contact.evaluate((el) =>
+        el.parentElement?.closest('[data-sigil-id]')?.getAttribute('data-sigil-id'),
+      )
+      await parent.tap()
+      await expect(frame(page).locator('[data-sigil-selected="1"]')).toHaveAttribute(
+        'data-sigil-id',
+        parentId!,
+      )
+      await tapCanvas(page, contact)
       await edit(page).tap()
       await expect(contact).toBeFocused()
       await expect(contact).toHaveAttribute('contenteditable', 'true')
@@ -259,7 +707,12 @@ for (const width of [375, 320]) {
       await page.keyboard.insertText(revised)
       await expect(contact).toHaveText(revised)
       const actions = await actionSizes(group)
-      expect(actions).toHaveLength(2)
+      expect(actions.map(({ label }) => label)).toEqual([
+        '完成編輯',
+        '套用並編輯上一段文字',
+        '套用並編輯下一段文字',
+        '取消編輯',
+      ])
       for (const { label, rect } of actions) {
         expect(Math.min(rect.width, rect.height), label ?? '').toBeGreaterThanOrEqual(44)
         expect(rect.left).toBeGreaterThanOrEqual(0)

@@ -8,13 +8,24 @@ import {
   type Patch,
   type RichTextResolver,
 } from '@cluion/sigil-core'
-import { componentDisplayName, componentNameUsesChildren } from './component-name.js'
-import { findComponentPath } from './component-path.js'
+import {
+  componentDisplayName,
+  componentNameUsesChildren,
+  isOpaqueComponent,
+} from './component-name.js'
+import { documentTag, findComponentPath, hasDocumentChildren } from './component-path.js'
+import type { MenuActionItem } from './context-menu.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import type { PreviewSection } from './preview-sections.js'
 import { openRecentSelectionDialog } from './recent-selection-dialog.js'
+import {
+  hasBrowsableChildren,
+  openSelectionChildrenDialog,
+  selectionChildrenText,
+} from './selection-children-dialog.js'
 import { describeSelectionDestination } from './selection-navigation-label.js'
 import { createSelectionNavigation } from './selection-navigation.js'
+import type { SelectionPinViewport } from './selection-pins.js'
 
 /** @inline */
 type Direction = 'back' | 'forward'
@@ -25,6 +36,12 @@ export interface SelectionPathOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   compact?: boolean
+  /** Persist pinned components under a stable document-specific key. */
+  selectionPinStorageKey?: string | false
+  pinViewport?: {
+    read(): SelectionPinViewport
+    restore(viewport: SelectionPinViewport): void
+  }
   /** 選取祖先後，可將畫布捲到該元件。 */
   onActivate?: (id: string) => void
   beforeNavigate?: () => boolean
@@ -35,6 +52,7 @@ export interface SelectionPathOptions {
 export interface SelectionPathHandle {
   canOpenRecent(): boolean
   openRecent(trigger?: HTMLElement): boolean
+  pinAction(): MenuActionItem | undefined
   canNavigate(direction: Direction): boolean
   navigate(direction: Direction): boolean
   canNavigateSibling(direction: StepDirection): boolean
@@ -84,14 +102,14 @@ const styles = `
 .sigil-selection-path ol { list-style: none; margin: 0; padding: 0; }
 .sigil-selection-path button { font: inherit; cursor: pointer; color: inherit; }
 .sigil-selection-path button:focus-visible, .sigil-selection-path [aria-current]:focus-visible {
-  outline: 2px solid var(--sigil-color-focus, #4f46e5); outline-offset: -2px;
+  outline: 2px solid var(--sigil-color-focus, var(--chrome-accent, #4f46e5)); outline-offset: -2px;
 }
 .sigil-selection-path .sigil-path-trail {
   display: flex; align-items: center; min-inline-size: 0; overflow-x: auto; scrollbar-width: thin;
 }
 .sigil-path-history { display: flex; flex: none; align-items: center; gap: 2px; }
 .sigil-path-history:not([hidden]) + .sigil-path-trail:not(:empty) {
-  margin-inline-start: 5px; padding-inline-start: 5px; border-inline-start: 1px solid var(--sigil-color-border, #e2e8f0);
+  margin-inline-start: 5px; padding-inline-start: 5px; border-inline-start: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0));
 }
 .sigil-path-history button {
   display: grid; place-items: center; min-inline-size: 28px; min-block-size: 28px;
@@ -108,15 +126,15 @@ const styles = `
 .sigil-path-history .sigil-path-detail {
   position: absolute; inline-size: 1px; block-size: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
 }
-.sigil-path-dialog-history { display: grid; gap: 4px; padding: 8px; border-block-end: 1px solid var(--sigil-color-border, #e2e8f0); }
+.sigil-path-dialog-history { display: grid; gap: 4px; padding: 8px; border-block-end: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0)); }
 .sigil-path-dialog-history button {
   display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; column-gap: 5px;
   box-sizing: border-box; inline-size: 100%; min-block-size: 44px; padding: 8px 10px; border: 0;
-  border-radius: 5px; background: var(--sigil-color-surface-2, transparent); text-align: start;
+  border-radius: 5px; background: var(--sigil-color-surface-2, var(--chrome-surface, transparent)); text-align: start;
 }
 .sigil-path-dialog-history .sigil-path-arrow { grid-row: span 2; justify-self: center; }
 .sigil-path-dialog-history .sigil-path-action { font-weight: 600; }
-.sigil-path-dialog-history .sigil-path-detail { color: var(--sigil-color-muted, #475569); font-size: .875em; overflow-wrap: anywhere; }
+.sigil-path-dialog-history .sigil-path-detail { color: var(--sigil-color-muted, var(--chrome-muted, #475569)); font-size: .875em; overflow-wrap: anywhere; }
 .sigil-path-clock {
   position: relative;
   display: inline-block;
@@ -135,47 +153,76 @@ const styles = `
   border-left: 1.5px solid currentColor;
   border-bottom: 1.5px solid currentColor;
 }
-.sigil-path-dialog-history .sigil-path-clock {
+.sigil-path-bookmark {
+  display: inline-block; inline-size: 11px; block-size: 15px; background: currentColor;
+  clip-path: polygon(0 0, 100% 0, 100% 100%, 50% 72%, 0 100%);
+}
+@media (forced-colors: active) {
+  .sigil-path-bookmark { background: ButtonText; forced-color-adjust: none; }
+}
+.sigil-path-dialog-history :is(.sigil-path-clock, .sigil-path-bookmark) {
   justify-self: center;
+}
+.sigil-path-pin-controls {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr)); gap: 4px;
+}
+.sigil-path-pin-controls > button {
+  border: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0));
+}
+.sigil-path-pin-controls .sigil-path-action { min-inline-size: 0; overflow-wrap: anywhere; }
+.sigil-path-pin-notice {
+  position: absolute; inline-size: 1px; block-size: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%);
 }
 @media (pointer: coarse) { .sigil-path-history button { min-inline-size: 44px; min-block-size: 44px; } }
 .sigil-path-trail > li { display: flex; align-items: center; flex: none; }
 .sigil-path-trail > li + li::before {
   content: ''; inline-size: 4px; block-size: 4px; margin-inline: 3px;
-  border-block-start: 1px solid var(--sigil-color-muted, #64748b);
-  border-inline-end: 1px solid var(--sigil-color-muted, #64748b); transform: rotate(45deg);
+  border-block-start: 1px solid var(--sigil-color-muted, var(--chrome-muted, #64748b));
+  border-inline-end: 1px solid var(--sigil-color-muted, var(--chrome-muted, #64748b)); transform: rotate(45deg);
 }
 .sigil-path-trail button, .sigil-path-trail [aria-current] {
   display: block; box-sizing: border-box; max-inline-size: 16em; padding: 4px 6px;
   overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border: 0; border-radius: 4px;
   background: transparent; line-height: 1.4;
 }
-.sigil-path-trail button { color: var(--sigil-color-muted, #475569); }
+.sigil-path-trail button { color: var(--sigil-color-muted, var(--chrome-muted, #475569)); }
 .sigil-path-trail [aria-current] { font-weight: 600; }
-.sigil-selection-path button:hover { background-color: var(--sigil-color-accent-soft, #eef2ff); }
+.sigil-selection-path button:hover { background-color: var(--sigil-color-accent-soft, var(--chrome-tint, #eef2ff)); }
 .sigil-selection-path-trigger, .sigil-path-close {
   min-inline-size: 44px; min-block-size: 44px; padding: 0 9px; white-space: nowrap;
-  border: 1px solid var(--sigil-color-border-strong, #cbd5e1); border-radius: 6px;
-  background: var(--sigil-color-surface, #fff);
+  border: 1px solid var(--sigil-color-border-strong, var(--chrome-line, #cbd5e1)); border-radius: 6px;
+  background: var(--sigil-color-surface, var(--chrome-surface, #fff));
+}
+.sigil-path-children-trigger {
+  flex: none; margin-inline-start: 5px; min-block-size: 28px; padding: 3px 7px;
+  border: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0)); border-radius: 5px;
+  background: var(--sigil-color-surface-2, var(--chrome-surface, transparent)); white-space: nowrap;
+}
+.sigil-path-dialog > .sigil-path-children-trigger {
+  margin: 0 8px 8px; min-block-size: 44px; white-space: normal;
+}
+@media (pointer: coarse) {
+  .sigil-path-children-trigger { min-block-size: 44px; min-inline-size: 44px; }
 }
 .sigil-path-dialog {
   box-sizing: border-box; inline-size: min(24rem, calc(100% - 2rem)); max-inline-size: 100%;
   max-block-size: calc(100dvh - 2rem); overflow: auto; overscroll-behavior: contain;
-  margin: auto; padding: 0; border: 1px solid var(--sigil-color-border-strong, #cbd5e1);
-  border-radius: 12px; color: var(--sigil-color-text, #172033);
-  background: var(--sigil-color-surface, #fff); box-shadow: 0 18px 60px #0f172a40;
+  margin: auto; padding: 0; border: 1px solid var(--sigil-color-border-strong, var(--chrome-line, #cbd5e1));
+  border-radius: 12px; color: var(--sigil-color-text, var(--chrome-text, #172033));
+  background: var(--sigil-color-surface, var(--chrome-surface, #fff)); box-shadow: 0 18px 60px #0f172a40;
   font: 400 14px/1.4 var(--sigil-font-sans, system-ui, sans-serif);
 }
+.sigil-theme-dark .sigil-path-dialog { color-scheme: dark; }
 .sigil-path-dialog::backdrop { background: rgb(15 23 42 / 42%); }
 .sigil-path-dialog header {
   position: sticky; inset-block-start: 0; z-index: 1; display: flex; align-items: center;
   justify-content: space-between; gap: 12px; padding: 10px 14px;
-  border-block-end: 1px solid var(--sigil-color-border, #e2e8f0);
-  background: var(--sigil-color-surface, #fff);
+  border-block-end: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0));
+  background: var(--sigil-color-surface, var(--chrome-surface, #fff));
 }
 .sigil-path-dialog h2 { margin: 0; font: 600 1.1rem/1.3 var(--sigil-font-sans, system-ui, sans-serif); }
 .sigil-path-dialog ol { padding: 8px; }
-.sigil-path-dialog li + li { border-block-start: 1px solid var(--sigil-color-border, #e2e8f0); }
+.sigil-path-dialog li + li { border-block-start: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0)); }
 .sigil-path-dialog li > * {
   display: flex; align-items: center; box-sizing: border-box; inline-size: 100%; min-block-size: 44px;
   padding: 8px 10px; overflow-wrap: anywhere; text-align: start; border: 0; border-radius: 4px;
@@ -185,24 +232,24 @@ const styles = `
 .sigil-path-dialog li + li > *::before {
   content: ''; flex: none; inline-size: 7px; block-size: 8px;
   margin-inline-end: 9px; margin-block-start: -4px;
-  border-inline-start: 1px solid var(--sigil-color-border-strong, #94a3b8);
-  border-block-end: 1px solid var(--sigil-color-border-strong, #94a3b8);
+  border-inline-start: 1px solid var(--sigil-color-border-strong, var(--chrome-line, #94a3b8));
+  border-block-end: 1px solid var(--sigil-color-border-strong, var(--chrome-line, #94a3b8));
 }
 .sigil-path-dialog [aria-current] {
-  font-weight: 600; color: var(--sigil-color-accent, #4338ca);
-  background: var(--sigil-color-accent-soft, #eef2ff);
+  font-weight: 600; color: var(--sigil-color-accent, var(--chrome-accent, #4338ca));
+  background: var(--sigil-color-accent-soft, var(--chrome-tint, #eef2ff));
 }
 .sigil-path-steps {
   display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 8px;
-  border-block-start: 1px solid var(--sigil-color-border, #e2e8f0);
+  border-block-start: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0));
 }
 .sigil-path-steps button {
   display: grid; align-content: start; gap: 2px; min-block-size: 44px; min-inline-size: 0;
-  padding: 7px 8px; border: 1px solid var(--sigil-color-border, #e2e8f0); border-radius: 6px;
-  background: var(--sigil-color-surface-2, #f8fafc); text-align: start; overflow-wrap: anywhere;
+  padding: 7px 8px; border: 1px solid var(--sigil-color-border, var(--chrome-line, #e2e8f0)); border-radius: 6px;
+  background: var(--sigil-color-surface-2, var(--chrome-surface, #f8fafc)); text-align: start; overflow-wrap: anywhere;
 }
 .sigil-path-steps button:disabled {
-  color: var(--sigil-color-muted, #475569); background: transparent; cursor: default;
+  color: var(--sigil-color-muted, var(--chrome-muted, #475569)); background: transparent; cursor: default;
 }
 `
 
@@ -241,8 +288,19 @@ export function createSelectionPath(
   history.className = 'sigil-path-history'
   const dialogHistory = doc.createElement('div')
   dialogHistory.className = 'sigil-path-dialog-history'
-  dialog.append(header, dialogHistory, list)
-  nav.append(history, trail, trigger, dialog)
+  function childrenTrigger() {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = 'sigil-path-children-trigger'
+    button.hidden = true
+    button.setAttribute('aria-haspopup', 'dialog')
+    button.addEventListener('click', () => openChildren(button))
+    return button
+  }
+  const desktopChildren = childrenTrigger()
+  const mobileChildren = childrenTrigger()
+  dialog.append(header, dialogHistory, list, mobileChildren)
+  nav.append(history, trail, desktopChildren, trigger, dialog)
   container.append(style, nav)
 
   const directions = ['back', 'forward'] as const
@@ -274,13 +332,13 @@ export function createSelectionPath(
     desktop: historyButton(history, direction),
     mobile: historyButton(dialogHistory, direction),
   }))
-  function recentButton(group: HTMLElement) {
+  function recentButton(group: HTMLElement, pinned = false) {
     const button = doc.createElement('button')
     button.type = 'button'
     button.setAttribute('aria-haspopup', 'dialog')
-    button.className = 'sigil-path-recent'
+    button.className = pinned ? 'sigil-path-pinned' : 'sigil-path-recent'
     const icon = doc.createElement('span')
-    icon.className = 'sigil-path-clock'
+    icon.className = pinned ? 'sigil-path-bookmark' : 'sigil-path-clock'
     icon.setAttribute('aria-hidden', 'true')
     const label = doc.createElement('span')
     label.className = 'sigil-path-action'
@@ -288,13 +346,41 @@ export function createSelectionPath(
     button.append(icon, label)
     group.append(button)
     button.addEventListener('click', () => {
-      if (!button.closest('[hidden]') && (group !== dialogHistory || dialog.open))
-        openRecent(button)
+      if (!button.closest('[hidden]') && (group === history || dialog.open))
+        openRecent(button, pinned)
     })
     return { button, label }
   }
   const desktopRecent = recentButton(history)
   const mobileRecent = recentButton(dialogHistory)
+  const desktopPinned = recentButton(history, true)
+  const mobilePins = doc.createElement('div')
+  mobilePins.className = 'sigil-path-pin-controls'
+  dialogHistory.append(mobilePins)
+  const mobilePinned = recentButton(mobilePins, true)
+  const mobilePin = doc.createElement('button')
+  mobilePin.type = 'button'
+  const mobilePinIcon = doc.createElement('span')
+  mobilePinIcon.className = 'sigil-path-bookmark'
+  mobilePinIcon.setAttribute('aria-hidden', 'true')
+  const mobilePinLabel = doc.createElement('span')
+  mobilePinLabel.className = 'sigil-path-action'
+  mobilePin.append(mobilePinIcon, mobilePinLabel)
+  mobilePin.addEventListener('click', () => {
+    if (dialog.open) pinAction()?.run()
+  })
+  mobilePins.append(mobilePin)
+
+  function pinNotice(parent: HTMLElement) {
+    const notice = doc.createElement('span')
+    notice.className = 'sigil-path-pin-notice'
+    notice.setAttribute('aria-live', 'polite')
+    notice.setAttribute('aria-atomic', 'true')
+    parent.append(notice)
+    return notice
+  }
+  const desktopPinNotice = pinNotice(nav)
+  const mobilePinNotice = pinNotice(dialog)
   function stepGroup(
     kind: 'siblings' | 'headings',
     read: (direction: StepDirection) => { id: string; label: string } | undefined,
@@ -395,6 +481,7 @@ export function createSelectionPath(
   let siblingCache:
     ({ root: ComponentNode; id: string } & Partial<Record<StepDirection, Sibling>>) | undefined
   let recentDialog: ReturnType<typeof openRecentSelectionDialog> | undefined
+  let childrenDialog: ReturnType<typeof openSelectionChildrenDialog> | undefined
   let openingRecent = false
   const destinations = new Map<Direction, ReturnType<typeof describeSelectionDestination>>()
   let navigating = false
@@ -408,9 +495,19 @@ export function createSelectionPath(
   let destroyed = false
   let revealPending = false
   let navigationChanged = false
-  const navigation = createSelectionNavigation(engine, () => {
-    navigationChanged = true
-  })
+  const navigation = createSelectionNavigation(
+    engine,
+    (fromStorage) => {
+      navigationChanged = true
+      if (fromStorage) {
+        recentDialog?.refresh()
+        flushNavigation()
+      }
+    },
+    opts.selectionPinStorageKey
+      ? { view: doc.defaultView, key: opts.selectionPinStorageKey }
+      : undefined,
+  )
 
   function canNavigate(direction: Direction) {
     return visible && !destroyed && navigation.target(direction) !== null
@@ -522,10 +619,55 @@ export function createSelectionPath(
     )
   }
 
-  function openRecent(source?: HTMLElement) {
+  function pinLabel(pinned: boolean) {
+    return pinned
+      ? uiText(opts.i18n, 'path.unpin_current_selection', '取消固定目前元件')
+      : uiText(opts.i18n, 'path.pin_current_selection', '固定目前元件')
+  }
+
+  function pinAction(): MenuActionItem | undefined {
+    if (!visible || destroyed || !container.isConnected || container.closest('[hidden],[inert]'))
+      return
+    const id = navigation.current()
+    if (id === null) return
+    navigation.syncPins()
+    const pinned = navigation.pinned().includes(id)
+    const rootId = engine.getTree().id
+    return {
+      id: 'toggle-component-pin',
+      label: pinLabel(pinned),
+      run() {
+        if (
+          !visible ||
+          destroyed ||
+          !container.isConnected ||
+          container.closest('[hidden],[inert]')
+        )
+          return
+        const root = engine.getTree()
+        if (root.id !== rootId || engine.getSelection() !== id) return
+        navigation.syncPins()
+        if (navigation.pinned().includes(id) !== pinned || !navigation.togglePin(id)) return
+        flushNavigation()
+        const node = findNode(root, id)
+        if (!node) return
+        const message = pinned
+          ? uiText(opts.i18n, 'path.pin_removed', '已取消固定「{name}」。')
+          : uiText(opts.i18n, 'path.pin_added', '已固定「{name}」。')
+        const name = selectionPathLabel(node, node === root, opts.i18n, opts.richText)
+        const notice = dialog.open ? mobilePinNotice : desktopPinNotice
+        notice.textContent = message.replace('{name}', () => name)
+      },
+    }
+  }
+
+  function openRecent(source?: HTMLElement, pinned = false) {
+    navigation.syncPins()
     if (
       !canOpenRecent() ||
+      (pinned && !navigation.pinned().length) ||
       recentDialog ||
+      childrenDialog ||
       openingRecent ||
       navigating ||
       !container.isConnected ||
@@ -541,6 +683,7 @@ export function createSelectionPath(
       if (
         opts.beforeNavigate?.() === false ||
         !canOpenRecent() ||
+        (pinned && !navigation.pinned().length) ||
         engine.getSelection() !== original
       )
         return false
@@ -553,22 +696,52 @@ export function createSelectionPath(
       recentDialog = openRecentSelectionDialog(container, {
         i18n: opts.i18n,
         richText: opts.richText,
+        initiallyPinned: pinned,
         root: () => engine.getTree(),
         current: navigation.current,
         recent: () => navigation.recent(),
         pinned: navigation.pinned,
+        pinnedName: navigation.pinnedName,
+        renamePin(id, previous, draft) {
+          const changed = visible && !destroyed && navigation.renamePin(id, previous, draft)
+          flushNavigation()
+          return changed
+        },
+        pinnedViewport: navigation.pinnedViewport,
+        currentViewport: opts.pinViewport?.read,
+        setPinnedViewport(id, viewport) {
+          const changed = visible && !destroyed && navigation.setPinnedViewport(id, viewport)
+          flushNavigation()
+          return changed
+        },
+        hasSessionPins: navigation.hasSessionPins,
         togglePin(id) {
           const changed = visible && !destroyed && navigation.togglePin(id)
           flushNavigation()
           return changed
         },
+        movePin(id, direction) {
+          const position = visible && !destroyed ? navigation.movePin(id, direction) : undefined
+          flushNavigation()
+          return position
+        },
         label: (node, root) => selectionPathLabel(node, root, opts.i18n, opts.richText),
-        pick: (id) =>
-          selectTarget(
+        pick(id, keepCurrentViewport) {
+          navigation.syncPins()
+          const rootId = engine.getTree().id
+          return selectTarget(
             id,
             () => navigation.hasDestination(id),
-            () => navigation.selectRecent(id),
-          ),
+            () => {
+              const selected = navigation.selectRecent(id)
+              if (!selected || destroyed || !visible || engine.getTree().id !== rootId) return null
+              const viewport = navigation.pinnedViewport(selected)
+              if (!keepCurrentViewport && viewport && engine.getSelection() === selected)
+                opts.pinViewport?.restore(viewport)
+              return selected
+            },
+          )
+        },
         onClose(picked) {
           recentDialog = undefined
           if (!visible || destroyed) return
@@ -583,8 +756,9 @@ export function createSelectionPath(
             !node.matches(':disabled')
           if (usable(restore)) restore.focus({ preventScroll: true })
           else if (!nav.hidden) {
+            const resumePath = pinned && !mobileRecent.button.hidden ? mobileRecent.button : close
             const fallback = dialog.open
-              ? close
+              ? resumePath
               : compact
                 ? trigger
                 : desktopRecent.button.hidden
@@ -602,6 +776,74 @@ export function createSelectionPath(
     } finally {
       openingRecent = false
     }
+  }
+
+  function refreshChildrenTriggers() {
+    const hasChildren = hasBrowsableChildren(pathNodes.at(-1), opts)
+    desktopChildren.hidden = compact || !hasChildren
+    mobileChildren.hidden = !hasChildren
+  }
+
+  function openChildren(opener: HTMLButtonElement) {
+    if (destroyed || nav.hidden || opener.hidden || childrenDialog || recentDialog) return
+    const parentId = engine.getSelection()
+    const rootId = engine.getTree().id
+    const readBranch = () => {
+      const root = engine.getTree()
+      if (
+        !parentId ||
+        selected !== parentId ||
+        engine.getSelection() !== parentId ||
+        root.id !== rootId
+      )
+        return
+      const parent = findNode(root, parentId)
+      if (parent && hasDocumentChildren(documentTag(parent)) && !isOpaqueComponent(parent, opts))
+        return parent
+    }
+    if (!hasBrowsableChildren(readBranch(), opts)) return
+    function canPick(id: string, includeNested: boolean) {
+      const parent = readBranch()
+      if (!parent) return false
+      if (!includeNested) return !!parent.children?.some((child) => child.id === id)
+      const path = findComponentPath(parent, id)
+      return path.length > 1 && path.slice(0, -1).every((node) => hasBrowsableChildren(node, opts))
+    }
+    const fromPath = dialog.open
+    const scroll = dialog.scrollTop
+    if (fromPath) closeDialog(false)
+    childrenDialog = openSelectionChildrenDialog(nav, {
+      i18n: opts.i18n,
+      richText: opts.richText,
+      root: parentId === rootId,
+      fromPath,
+      branch: readBranch,
+      pick: (id, includeNested) =>
+        selectTarget(
+          id,
+          () => canPick(id, includeNested),
+          () => {
+            engine.select(id)
+            return id
+          },
+        ),
+      onClose(picked) {
+        childrenDialog = undefined
+        if (!visible || destroyed || nav.hidden) return
+        if (!picked && fromPath && compact) {
+          openPathDialog()
+          dialog.scrollTop = scroll
+          ;(mobileChildren.hidden ? close : mobileChildren).focus({ preventScroll: true })
+        } else {
+          const target = compact
+            ? trigger
+            : desktopChildren.hidden
+              ? trail.querySelector<HTMLElement>('[aria-current]')
+              : desktopChildren
+          target?.focus({ preventScroll: true })
+        }
+      },
+    })
   }
 
   function refreshDestinationLabels() {
@@ -679,12 +921,28 @@ export function createSelectionPath(
   function showControls() {
     const recentAvailable = canOpenRecent()
     desktopRecent.button.hidden = mobileRecent.button.hidden = !recentAvailable
+    const pinned = navigation.pinned()
+    const active = doc.activeElement
+    const losingPinFocus =
+      !pinned.length && (active === desktopPinned.button || active === mobilePinned.button)
+    desktopPinned.button.hidden = mobilePinned.button.hidden = !pinned.length
+    const current = navigation.current()
+    mobilePin.hidden = current === null
+    mobilePins.hidden = mobilePinned.button.hidden && mobilePin.hidden
+    const pinText = pinLabel(current !== null && pinned.includes(current))
+    if (mobilePinLabel.textContent !== pinText) mobilePinLabel.textContent = pinText
     dialogHistory.hidden = !canNavigate('back') && !canNavigate('forward') && !recentAvailable
     nav.hidden = !visible || (!path.length && dialogHistory.hidden)
     trail.hidden = compact
     trigger.hidden = !compact
     history.hidden = compact || dialogHistory.hidden
+    refreshChildrenTriggers()
     if (nav.hidden || !compact) closeDialog(false)
+    if (losingPinFocus && recentAvailable) {
+      ;(dialog.open ? mobileRecent.button : compact ? trigger : desktopRecent.button).focus({
+        preventScroll: true,
+      })
+    }
   }
 
   function fill(target: HTMLOListElement) {
@@ -716,6 +974,7 @@ export function createSelectionPath(
   function refresh() {
     const nodes = selected ? findComponentPath(engine.getTree(), selected) : []
     pathNodes = nodes
+    refreshChildrenTriggers()
     labelBranch = nodes.find((node) => node.children?.length && componentNameUsesChildren(node))
     const next = nodes.map((node, index) => ({
       id: node.id,
@@ -754,8 +1013,17 @@ export function createSelectionPath(
     title.textContent = trigger.textContent = label
     nav.setAttribute('aria-label', label)
     close.textContent = uiText(opts.i18n, 'path.close', '關閉')
+    desktopChildren.textContent = mobileChildren.textContent = selectionChildrenText(
+      doc,
+      opts.i18n,
+      'title',
+    )
     for (const { button, label } of [desktopRecent, mobileRecent]) {
       button.title = label.textContent = uiText(opts.i18n, 'path.recent', '最近選取')
+      button.setAttribute('aria-label', button.title)
+    }
+    for (const { button, label } of [desktopPinned, mobilePinned]) {
+      button.title = label.textContent = uiText(opts.i18n, 'path.pinned', '已固定的元件')
       button.setAttribute('aria-label', button.title)
     }
     for (const { direction, desktop, mobile } of controls) {
@@ -776,6 +1044,7 @@ export function createSelectionPath(
     siblingSteps.refresh()
     headingSteps.refresh()
     recentDialog?.refresh(true)
+    childrenDialog?.refresh(true)
   }
 
   trigger.setAttribute('aria-expanded', 'false')
@@ -841,6 +1110,11 @@ export function createSelectionPath(
         if ((!target || (target.name?.trim() && patch.name === undefined)) && !inLabel(targetId))
           return
       } else {
+        const childrenChanged =
+          (patch.type === 'insert' && patch.parentId === id) ||
+          (patch.type === 'move' && patch.newParentId === id) ||
+          ((patch.type === 'remove' || patch.type === 'move') &&
+            pathNodes.at(-1)?.children?.some((child) => child.id === patch.id))
         const affectsTarget =
           patch.type === 'insert' ? target && componentNameUsesChildren(target) : target
         const affectsDestination =
@@ -853,7 +1127,14 @@ export function createSelectionPath(
           !path.length &&
           (patch.type === 'insert' || patch.type === 'replace') &&
           findNode(patch.node, id)
-        if (!affectsTarget && !affectsDestination && !loadsSelection && !inLabel(targetId)) return
+        if (
+          !childrenChanged &&
+          !affectsTarget &&
+          !affectsDestination &&
+          !loadsSelection &&
+          !inLabel(targetId)
+        )
+          return
       }
     }
     if (selected !== id) {
@@ -882,6 +1163,7 @@ export function createSelectionPath(
     updatePath(event)
     flushNavigation()
     if (event.type !== 'history') {
+      if (!navigating) childrenDialog?.refresh()
       siblingSteps.refresh()
       if (dialog.open) queueMicrotask(headingSteps.refresh)
     }
@@ -893,6 +1175,7 @@ export function createSelectionPath(
   return {
     canOpenRecent,
     openRecent,
+    pinAction,
     canNavigate,
     navigate,
     canNavigateSibling,
@@ -918,13 +1201,17 @@ export function createSelectionPath(
     setVisible(next) {
       if (destroyed || visible === next) return
       visible = next
-      if (!next) recentDialog?.close()
+      if (!next) {
+        recentDialog?.close()
+        childrenDialog?.close()
+      }
       refreshNavigation()
       revealCurrent()
     },
     destroy() {
       destroyed = true
       recentDialog?.close()
+      childrenDialog?.close()
       observer?.disconnect()
       unsubscribe()
       navigation.destroy()

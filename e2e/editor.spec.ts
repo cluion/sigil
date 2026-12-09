@@ -202,20 +202,29 @@ test('畫布元件工具列停靠在畫布下方，可選父層、複製、刪�
   await parent.focus()
   await parent.press('Enter')
   await expect(toolbar).toContainText('活動資訊')
-  await parent.press('ArrowRight')
-  const duplicate = toolbar.getByRole('button', { name: '複製元件' })
-  await expect(duplicate).toBeFocused()
+  async function reachAction(name: string) {
+    const action = toolbar.getByRole('button', { name, exact: true })
+    const count = await toolbar.getByRole('button').count()
+    for (let step = 0; step < count; step++) {
+      if (await action.evaluate((element) => element === element.ownerDocument.activeElement)) break
+      await page.keyboard.press('ArrowRight')
+    }
+    await expect(action).toBeFocused()
+    return action
+  }
+  const duplicate = await reachAction('複製元件')
   await duplicate.press('Enter')
   await expect(title).toHaveCount(2)
   await expect(frame.locator('[data-sigil-id="tool-group"] + [data-sigil-selected]')).toContainText(
     '週末工作坊',
   )
-  await duplicate.press('ArrowRight')
-  const remove = toolbar.getByRole('button', { name: '刪除元件' })
-  await expect(remove).toBeFocused()
+  const remove = await reachAction('刪除元件')
   await remove.press('Enter')
   await expect(title).toHaveCount(1)
-  await expect(toolbar).toBeFocused()
+  await expect(toolbar).toContainText('頁面')
+  expect(
+    await toolbar.evaluate((element) => element.contains(element.ownerDocument.activeElement)),
+  ).toBe(true)
   await page.getByRole('button', { name: '復原', exact: true }).click()
   await expect(title).toHaveCount(2)
   await page.getByRole('button', { name: '重做', exact: true }).click()
@@ -226,7 +235,9 @@ test('畫布元件工具列停靠在畫布下方，可選父層、複製、刪�
   await expect(duplicate).toBeDisabled()
   await expect(toolbar.getByRole('button', { name: '刪除元件' })).toBeDisabled()
   await parent.click()
-  await expect(toolbar.getByRole('button')).toHaveCount(0)
+  await expect(toolbar).toContainText('頁面')
+  await expect(duplicate).toHaveCount(0)
+  await expect(remove).toHaveCount(0)
   await page.getByRole('button', { name: '預覽', exact: true }).click()
   await expect(toolbar).toBeHidden()
   expect(errors).toEqual([])
@@ -569,11 +580,14 @@ test('範本流程：另存、重命名、再插入與刪除', async ({ page }) 
   await expect(pin).toHaveAttribute('aria-pressed', 'true')
   await pinnedOnly.click()
   await page.getByRole('button', { name: 'E2E 範本 範本操作', exact: true }).click()
-  page.once('dialog', async (dialog) => {
-    expect(dialog.type()).toBe('prompt')
-    await dialog.accept('E2E 已改名')
-  })
-  await page.getByRole('menuitem', { name: '重新命名', exact: true }).click()
+  await page.getByRole('menuitem', { name: '編輯範本資料', exact: true }).click()
+  const details = page.getByRole('dialog', { name: '編輯範本資料', exact: true })
+  const templateName = details.getByRole('textbox', { name: '範本名稱' })
+  await expect(templateName).toBeFocused()
+  await templateName.fill('E2E 已改名')
+  await details.getByRole('button', { name: '儲存變更', exact: true }).click()
+  await expect(details.getByRole('status')).toHaveText('已儲存「E2E 已改名」。')
+  await details.getByRole('button', { name: '關閉', exact: true }).click()
   await expect(page.getByRole('button', { name: 'E2E 已改名 範本操作', exact: true })).toBeVisible()
   await expect(search).toHaveValue('範本 Ｅ２Ｅ')
   await expect(page.getByRole('button', { name: '釘選 E2E 已改名', exact: true })).toHaveAttribute(

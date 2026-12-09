@@ -6,7 +6,11 @@ import {
   type ComponentNode,
 } from '@cluion/sigil-core'
 import { describe, expect, it, vi } from 'vitest'
-import { collectPageImageAlts, setPageImageAlt } from '../src/page-image-alt.js'
+import {
+  collectPageImageAlts,
+  reviewDecorativeImageEdits,
+  setPageImageAlt,
+} from '../src/page-image-alt.js'
 
 const photo = '/images/%E6%98%A5%E5%AD%A3.jpg?size=600#portrait'
 const image = (id: string, alt?: string): ComponentNode => ({
@@ -32,6 +36,82 @@ const link = (
   ...extra,
 })
 const engineFor = (root: ComponentNode) => createEngine({ doc: { version: 1, root } })
+
+describe('批次檢查裝飾圖片', () => {
+  it('checks the final batch when multiple photos name one control', () => {
+    const root = page(link('action', [image('first', '購票'), image('second', '看展')]))
+    expect(
+      reviewDecorativeImageEdits(
+        root,
+        new Map([
+          ['first', ''],
+          ['second', ''],
+        ]),
+      ),
+    ).toEqual(
+      new Map([
+        ['first', 'name-required'],
+        ['second', 'name-required'],
+      ]),
+    )
+    expect(
+      reviewDecorativeImageEdits(
+        root,
+        new Map([
+          ['first', ''],
+          ['second', '查看購票資訊'],
+        ]),
+      ).size,
+    ).toBe(0)
+  })
+
+  it('tracks every image that supplies a referenced label outside the control, including blank alt', () => {
+    const root = page(
+      link('action', [], { attributes: { href: '#tickets', 'aria-labelledby': 'poster-label' } }),
+      {
+        ...page(image('first', '購票'), image('second', '工作坊'), image('third')),
+        id: 'posters',
+        attributes: { id: 'poster-label' },
+      },
+    )
+    const allDecorative = new Map([
+      ['first', ''],
+      ['second', ''],
+      ['third', ''],
+    ])
+    expect(reviewDecorativeImageEdits(root, allDecorative)).toEqual(
+      new Map([
+        ['first', 'name-required'],
+        ['second', 'name-required'],
+        ['third', 'name-required'],
+      ]),
+    )
+    expect(
+      reviewDecorativeImageEdits(root, new Map(allDecorative).set('third', '查看報名方式')).size,
+    ).toBe(0)
+  })
+
+  it('protects names on every device and rejects decorative images with another accessible name', () => {
+    const root = page(
+      link('action', [image('mobile', '購票'), { ...image('wide', '活動'), hiddenOn: ['mobile'] }]),
+      { ...image('named'), attributes: { src: photo, 'aria-label': '作品封面' } },
+    )
+    expect(
+      reviewDecorativeImageEdits(
+        root,
+        new Map([
+          ['mobile', ''],
+          ['named', ''],
+        ]),
+      ),
+    ).toEqual(
+      new Map([
+        ['mobile', 'name-required'],
+        ['named', 'other-name'],
+      ]),
+    )
+  })
+})
 
 describe('逐張檢查圖片替代文字', () => {
   it('在任一裝置上作為連結唯一名稱的圖片都需要替代文字', () => {

@@ -211,6 +211,8 @@ Hosted job 未啟用預算硬門檻，成功只代表量測完整完成，不能
 
 ## 程式路徑與後續判讀
 
-`packages/core/src/model/tree.ts` 使用不可變樹與共享子樹，更新仍需走訪樹；`packages/core/src/engine/engine.ts` 保存歷史 root。`packages/ui/src/layers.ts` 現在只更新選取列與單一變動節點；結構變動、多節點歷史差異及語系切換仍完整重建圖層。`packages/core/src/renderer/renderer.ts` 對 Undo／Redo 的 tree 事件仍完整重建畫布，是剩餘的同步工作來源之一；本次沒有對其另做細分 CPU profile。
+`packages/core/src/model/tree.ts` 使用不可變樹與共享子樹，更新仍需走訪樹。`packages/core/src/engine/engine.ts` 保存歷史 root。`packages/ui/src/layers.ts` 只更新選取列與單一變動節點。結構變動、多節點歷史差異及語系切換仍完整重建圖層。
+
+Undo／Redo 時，若只有單一原生文字葉節點的內容變動，`packages/ui/src/plain-text-history.ts` 會產生局部更新，畫布保留原有元素與其他區塊的展開狀態。無法產生局部更新的歷史差異仍交由畫布完整重建。
 
 若後續環境的 Undo／Redo 仍超標，下一步應先細分 Canvas reconcile 與 layout 的成本，再決定是否重用未變子樹。跨瀏覽器、低階裝置、冷載入、真後端保存、大型富文字與長時間記憶體趨勢仍需各自驗收，不能由這次 Chromium baseline 代替。

@@ -68,16 +68,39 @@ export function highlightSearchText(line: HTMLElement, text: string, terms: stri
 
 export function searchExcerpt(text: string, terms: string[], destination = false): string {
   const clean = text.replace(/\s+/g, ' ').trim()
-  const limit = 84
   const firstMatch = matchRanges(clean, terms, true)[0]?.start
-  if (destination && firstMatch === undefined && clean.length > limit) {
+  if (destination && firstMatch === undefined && clean.length > 84) {
     return clean.slice(0, 20) + '…' + clean.slice(-24)
   }
+  const { start, end } = excerptBounds(clean, firstMatch)
+  return (start ? '…' : '') + clean.slice(start, end).trimEnd() + (end < clean.length ? '…' : '')
+}
+
+export function searchExcerptAt(
+  text: string,
+  match: { start: number; end: number },
+  leadingContext = 6,
+) {
+  const { start, end } = excerptBounds(text, match.start, match.end, leadingContext)
+  return {
+    before: (start ? '…' : '') + text.slice(start, match.start),
+    match: text.slice(match.start, match.end),
+    after: text.slice(match.end, end).trimEnd() + (end < text.length ? '…' : ''),
+  }
+}
+
+function excerptBounds(clean: string, firstMatch?: number, matchEnd = 0, leadingContext = 6) {
   // Keep the matched words on the first lines of a narrow results panel.
-  const start = firstMatch !== undefined && firstMatch > 12 ? firstMatch - 6 : 0
-  return (
-    (start ? '…' : '') +
-    clean.slice(start, start + limit) +
-    (start + limit < clean.length ? '…' : '')
-  )
+  let start =
+    firstMatch !== undefined && firstMatch > 12 ? Math.max(0, firstMatch - leadingContext) : 0
+  if (start) {
+    const wordStart = clean.lastIndexOf(' ', start - 1) + 1
+    if (start - wordStart <= 8) start = wordStart
+  }
+  let end = Math.min(clean.length, Math.max(start + 84, matchEnd))
+  if (end < clean.length) {
+    const wordEnd = clean.indexOf(' ', end)
+    if (wordEnd >= 0 && wordEnd - end <= 8) end = wordEnd
+  }
+  return { start, end }
 }

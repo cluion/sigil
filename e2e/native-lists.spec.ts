@@ -85,6 +85,166 @@ async function touchSize(control: Locator) {
   })
 }
 
+test('貼上從第七項開始的清單後，可以存檔、修改編號並復原', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 })
+  await page.goto('/activity/')
+  const w = workspace(page, false)
+  await w.openLibrary('')
+  await w.use(button(w.library, '批次加入'))
+  const picker = page.locator('dialog.sigil-block-batch-dialog')
+  await w.use(button(picker, '貼上文字'))
+  const items = ['確認報到資料', '領取版畫材料']
+  await picker.getByRole('textbox', { name: '要加入的文字' }).fill(`7. ${items[0]}\n8. ${items[1]}`)
+  await picker.getByRole('checkbox', { name: '辨識 Markdown 格式' }).check()
+  const addText = button(picker, '加入這批')
+  await expect(addText).toBeEnabled()
+  await w.use(addText)
+  if (await button(picker, '確認目前位置').isVisible()) await w.use(button(picker, '確認目前位置'))
+  await w.use(button(picker, '一次加入'))
+
+  const list = w.canvas.locator('ol[start="7"]').filter({ hasText: items[0] })
+  await expect(list.getByRole('listitem')).toHaveText(items)
+  const id = await list.getAttribute('data-sigil-id')
+  await w.use(button(page, '存檔'))
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
+  await page.reload()
+  await expect(list).toHaveAttribute('data-sigil-id', id!)
+  await expect(list).toHaveJSProperty('start', 7)
+  await expect(list.getByRole('listitem')).toHaveText(items)
+
+  await page.locator(`[role="treeitem"][data-layer-id="${id}"]`).press('Enter')
+  const numbering = w.panel.getByRole('group', { name: '清單編號' })
+  const start = numbering.getByRole('spinbutton', { name: '起始編號' })
+  const reverse = numbering.getByRole('checkbox', { name: '倒序編號' })
+  const apply = button(numbering, '套用編號')
+  const liveList = w.canvas.locator(`[data-sigil-id="${id}"]`)
+  await expect(start).toHaveValue('7')
+  await start.fill('2.5')
+  await expect(start).toHaveAttribute('aria-invalid', 'true')
+  await expect(apply).toBeDisabled()
+  await expect(liveList).toHaveJSProperty('start', 7)
+  await start.fill('14')
+  await reverse.check()
+  await expect(liveList).toHaveJSProperty('start', 7)
+  await expect(liveList).toHaveJSProperty('reversed', false)
+  await w.use(apply)
+  await expect(numbering.getByRole('status')).toHaveText('已更新清單編號。')
+  await expect(start).toBeFocused()
+  await expect(liveList).toHaveJSProperty('start', 14)
+  await expect(liveList).toHaveJSProperty('reversed', true)
+
+  await w.history('復原')
+  await expect(start).toHaveValue('7')
+  await expect(reverse).not.toBeChecked()
+  await expect(liveList).toHaveJSProperty('start', 7)
+  await expect(liveList).toHaveJSProperty('reversed', false)
+  await w.history('重做')
+  await expect(start).toHaveValue('14')
+  await expect(reverse).toBeChecked()
+  await start.clear()
+  await start.press('Enter')
+  await expect(liveList).not.toHaveAttribute('start')
+  await expect(liveList).toHaveJSProperty('reversed', true)
+  await w.history('復原')
+  await expect(start).toHaveValue('14')
+  await w.format.selectOption('ul')
+  await expect(numbering).toBeHidden()
+  await expect(liveList).toHaveJSProperty('localName', 'ul')
+  await expect(liveList).not.toHaveAttribute('start')
+  await expect(liveList).not.toHaveAttribute('reversed')
+  await w.history('復原')
+  await expect(liveList).toHaveJSProperty('start', 14)
+  await expect(liveList).toHaveJSProperty('reversed', true)
+
+  await w.use(button(page, '存檔'))
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
+  await page.reload()
+  await expect(liveList).toHaveJSProperty('start', 14)
+  await expect(liveList).toHaveJSProperty('reversed', true)
+  await expect(liveList.getByRole('listitem')).toHaveText(items)
+})
+
+test('單一清單項目可指定及清除編號，存檔後保留倒序的接續號碼', async ({ page }) => {
+  await page.setViewportSize({ width: 1360, height: 860 })
+  await page.addInitScript(() => {
+    const key = 'sigil-demo-activity-v1'
+    if (localStorage.getItem(key) !== null) return
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        version: 1,
+        root: {
+          id: 'activity',
+          type: 'section',
+          children: [
+            {
+              id: 'check-in-steps',
+              type: 'section',
+              tagName: 'ol',
+              name: '報到流程',
+              attributes: { start: '7', reversed: '' },
+              children: ['報到', '領取識別證', '進場'].map((content, index) => ({
+                id: `check-in-${index}`,
+                type: 'text',
+                tagName: 'li',
+                content,
+              })),
+            },
+          ],
+        },
+      }),
+    )
+  })
+  await page.goto('/activity/')
+  const w = workspace(page, false)
+  const listRow = page.getByRole('treeitem', { name: '報到流程', exact: true })
+  const second = w.canvas.locator('[data-sigil-id="check-in-1"]')
+  await listRow.press('Enter')
+  await w.use(button(w.items, '領取識別證'))
+  const numbering = w.panel.getByRole('group', { name: '項目編號' })
+  const number = numbering.getByRole('spinbutton', { name: '指定編號' })
+  const apply = button(numbering, '套用編號')
+  await expect(number).toHaveValue('')
+  await number.fill('2.5')
+  await expect(number).toHaveAttribute('aria-invalid', 'true')
+  await expect(apply).toBeDisabled()
+  await number.fill('0')
+  await expect(second).not.toHaveAttribute('value')
+  await w.use(apply)
+  await expect(numbering.getByRole('status')).toHaveText('已更新項目編號。')
+  await expect(number).toBeFocused()
+  await expect(second).toHaveAttribute('value', '0')
+
+  await number.clear()
+  await number.press('Enter')
+  await expect(second).not.toHaveAttribute('value')
+  await w.history('復原')
+  await expect(number).toHaveValue('0')
+  await expect(second).toHaveAttribute('value', '0')
+  await w.use(button(page, '存檔'))
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
+  await page.reload()
+  await expect(second).toHaveAttribute('value', '0')
+
+  await listRow.press('Enter')
+  await w.use(button(page, '搜尋指令'))
+  const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+  const query = palette.getByRole('combobox')
+  await query.fill('匯出元件 HTML')
+  await query.press('Enter')
+  const exported = page.getByRole('dialog', { name: '匯出元件 HTML', exact: true })
+  await w.use(button(exported, '純文字'))
+  await expect(exported.getByRole('textbox', { name: '純文字' })).toHaveValue(
+    '7. 報到\n0. 領取識別證\n-1. 進場',
+  )
+})
+
 for (const width of [1440, 375]) {
   const touch = width === 375
   test.describe(width + 'px 活動步驟清單', () => {
@@ -142,6 +302,20 @@ for (const width of [1440, 375]) {
         display: 'list-item',
         style: 'decimal',
       })
+      if (touch) {
+        const numbering = w.panel.getByRole('group', { name: '清單編號' })
+        const start = numbering.getByRole('spinbutton', { name: '起始編號' })
+        const apply = button(numbering, '套用編號')
+        await start.fill('8')
+        expect((await touchSize(apply)).height).toBeGreaterThanOrEqual(44)
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('list-numbering-375.png'),
+            animations: 'disabled',
+          })
+        await apply.tap()
+        await expect(list).toHaveJSProperty('start', 8)
+      }
       expect(await list.getAttribute('data-sigil-id')).toBe(listId)
       expect(
         await rows.evaluateAll((nodes) =>
@@ -168,6 +342,19 @@ for (const width of [1440, 375]) {
           await expect(content).toBeFocused()
         }
         await content.fill(to)
+        if (touch && from === originals[0]) {
+          const numbering = w.panel.getByRole('group', { name: '項目編號' })
+          await numbering.getByRole('spinbutton', { name: '指定編號' }).fill('12')
+          const apply = button(numbering, '套用編號')
+          expect((await touchSize(apply)).height).toBeGreaterThanOrEqual(44)
+          if (info.project.name === 'chromium')
+            await page.screenshot({
+              path: info.outputPath('list-item-numbering-375.png'),
+              animations: 'disabled',
+            })
+          await apply.tap()
+          await expect(rows.first()).toHaveAttribute('value', '12')
+        }
         if (checkReveal) {
           await heading.evaluate((el) => el.scrollIntoView({ block: 'start' }))
           await expect(list).not.toBeInViewport()
@@ -216,6 +403,13 @@ for (const width of [1440, 375]) {
         })
       }
       expect(await marker(list)).toEqual(numbered)
+      if (touch) {
+        await expect(list).toHaveJSProperty('start', 8)
+        await expect(w.canvas.locator(`[data-sigil-id="${originalIds[0]}"]`)).toHaveAttribute(
+          'value',
+          '12',
+        )
+      }
       expect(await list.getAttribute('data-sigil-id')).toBe(listId)
       expect(errors).toEqual([])
       await info.attach('list-workflow', {

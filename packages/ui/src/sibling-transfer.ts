@@ -1,4 +1,5 @@
 import {
+  canPlaceListChild,
   cloneWithNewIds,
   findComponentPath,
   findNode,
@@ -8,8 +9,10 @@ import {
   type Engine,
   type RichTextResolver,
 } from '@cluion/sigil-core'
+import { projectBlockCopy } from './block-copy-editor.js'
 import { acceptsFlowComponents } from './flow-container.js'
-import { headingRank, startsSectionAtOrAbove } from './layer-section.js'
+import { headingRank, sectionEndIndex } from './layer-section.js'
+import { rememberTransferDestination } from './transfer-destination-history.js'
 
 type RichText = Pick<RichTextResolver, 'supports'>
 type TransferMode = 'move' | 'copy'
@@ -37,6 +40,63 @@ export function isTransferableSibling(parent: ComponentNode, child: ComponentNod
     child.tagName?.toLowerCase() !== 'summary' &&
     resolveComponentStructure([parent, child])?.locked === false
   )
+}
+
+export interface LayerSearchGroup {
+  key: string
+  path: readonly ComponentNode[]
+  members: readonly ComponentNode[]
+}
+
+export function groupMatchingLayers(
+  root: ComponentNode,
+  ids: readonly string[],
+  unlocking: boolean,
+  richText?: RichText,
+): LayerSearchGroup[] {
+  const matches = new Set(ids)
+  const groups: LayerSearchGroup[] = []
+  const path: ComponentNode[] = []
+
+  function add(key: string, members: ComponentNode[]): void {
+    if (members.length >= 2) groups.push({ key, path: [...path], members })
+  }
+
+  function visit(parent: ComponentNode): void {
+    const children = parent.children
+    if (
+      !children?.length ||
+      parent.locked ||
+      (!unlocking && !acceptsFlowComponents(parent, richText))
+    )
+      return
+    path.push(parent)
+    if (unlocking) {
+      add(
+        parent.id,
+        children.filter((child) => child.locked && matches.has(child.id)),
+      )
+    } else {
+      let key: string | undefined
+      let members: ComponentNode[] = []
+      for (const child of children) {
+        if (!isTransferableSibling(parent, child)) {
+          if (key !== undefined) add(key, members)
+          key = undefined
+          members = []
+          continue
+        }
+        key ??= child.id
+        if (matches.has(child.id)) members.push(child)
+      }
+      if (key !== undefined) add(key, members)
+    }
+    for (const child of children) visit(child)
+    path.pop()
+  }
+
+  visit(root)
+  return groups
 }
 
 /** Only adjacent unlocked siblings on this side of a protected component can join the selection. */
@@ -88,14 +148,19 @@ export function sectionSiblings(
   const children = location.parent.children ?? []
   const position = children.indexOf(location.node)
   if (position < 0) return
-  let end = position + 1
-  while (end < children.length && !startsSectionAtOrAbove(children[end]!, level, richText)) end++
-  return children.slice(position, end)
+  return children.slice(position, sectionEndIndex(children, position, level, richText))
 }
 
-export function cloneSiblingCopies(members: readonly ComponentNode[], destination: ComponentNode) {
+export function cloneSiblingCopies(
+  members: readonly ComponentNode[],
+  destination: ComponentNode,
+  textEdits?: ReadonlyMap<string, string>,
+) {
   // Resolve references across copies together. Only the children enter the document.
-  const scope = cloneWithNewIds({ id: '', type: 'section', children: [...members] })
+  const children = textEdits?.size
+    ? members.map((member) => projectBlockCopy(member, textEdits))
+    : [...members]
+  const scope = cloneWithNewIds({ id: '', type: 'section', children })
   return resolveHtmlIdConflicts(scope, destination).children!
 }
 
@@ -107,7 +172,10 @@ function placement(
   mode: TransferMode,
   richText?: RichText,
 ) {
-  const source = selectedTransferMembers(location, ids, richText)
+  const source =
+    mode === 'copy' && ids.length === 1 && ids[0] === location.node.id
+      ? { members: [location.node], candidates: [] }
+      : selectedTransferMembers(location, ids, richText)
   if (!source) return
   const { candidates, members } = source
   const chosen = new Set(ids)
@@ -115,6 +183,7 @@ function placement(
   const target = path.at(-1)
   if (!target || path.some((node) => chosen.has(node.id) || !acceptsFlowComponents(node, richText)))
     return
+  if (mode === 'copy' && members.some((node) => !canPlaceListChild(target, node))) return
   const children = target.children ?? []
   const sameParentMove = mode === 'move' && targetId === location.parent.id
   const length = children.length - (sameParentMove ? members.length : 0)
@@ -207,6 +276,8 @@ interface SiblingTransfer {
   index: number
   mode: TransferMode
   richText?: RichText
+  expectedSelection?: string | null
+  copyTextEdits?: ReadonlyMap<string, string>
 }
 
 export interface SiblingTransferResult {
@@ -218,7 +289,9 @@ export function applySiblingTransfer(options: SiblingTransfer): SiblingTransferR
   const { engine, id, sourceParentId, ids, targetId, index, mode, richText } = options
   const tree = engine.getTree()
   const selection = engine.getSelection()
-  if (selection !== null && selection !== id) return null
+  const expected = options.expectedSelection
+  if (expected === undefined ? selection !== null && selection !== id : selection !== expected)
+    return null
   const location = transferSourceLocation(tree, id, richText)
   if (!location || location.parent.id !== sourceParentId) return null
   const members = placement(location, ids, targetId, index, mode, richText)
@@ -228,7 +301,7 @@ export function applySiblingTransfer(options: SiblingTransfer): SiblingTransferR
   let placed = members
   if (mode === 'copy') {
     if (!engine.insertChildren) return null
-    placed = cloneSiblingCopies(members, tree)
+    placed = cloneSiblingCopies(members, tree, options.copyTextEdits)
     selectedId = location.selectionIn(placed[members.indexOf(location.node)]!).id
     if (!engine.insertChildren(targetId, placed, index)) return null
   } else if (!engine.moveChildren?.(sourceParentId, ids, targetId, index)) return null
@@ -245,4 +318,43 @@ export function applySiblingTransfer(options: SiblingTransfer): SiblingTransferR
   return findNode(anchor, selectedId)
     ? { selectedId, placedIds: placed.map((node) => node.id) }
     : null
+}
+
+type CopyDrop = { parentId: string; index: number }
+
+export function prepareDragCopy(
+  engine: Engine,
+  id: string,
+  batch?: SiblingBatch,
+  richText?: RichText,
+) {
+  if (!engine.insertChildren) return
+  const root = engine.getTree()
+  const source = transferSourceLocation(root, id, richText)
+  if (!source || (batch && batch.parentId !== source.parent.id)) return
+  const ids = batch?.ids ?? [source.node.id]
+  const expectedSelection = engine.getSelection()
+  const canPlace = ({ parentId, index }: CopyDrop) =>
+    engine.getTree() === root &&
+    engine.getSelection() === expectedSelection &&
+    canPlaceSiblingTransfer(source, ids, parentId, index, 'copy', richText)
+  return {
+    canPlace,
+    apply(target: CopyDrop) {
+      if (!canPlace(target)) return null
+      const result = applySiblingTransfer({
+        engine,
+        id,
+        sourceParentId: source.parent.id,
+        ids,
+        targetId: target.parentId,
+        index: target.index,
+        mode: 'copy',
+        richText,
+        expectedSelection,
+      })
+      if (result) rememberTransferDestination(engine, target.parentId)
+      return result
+    },
+  }
 }

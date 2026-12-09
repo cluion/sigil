@@ -121,7 +121,7 @@ test('從搜尋中的另一張體驗卡定位圖層，再回到原範圍第二�
   await treeRow(page, 'card-0').click()
   await button(panel(page), '搜尋此容器').click()
   const query = panel(page).getByRole('searchbox')
-  const filter = panel(page).getByRole('combobox')
+  const filter = panel(page).getByRole('combobox', { name: '元件類型', exact: true })
   await query.fill('報名')
   await filter.selectOption('link')
   await expect(panel(page).locator('[data-layer-result]')).toHaveCount(30)
@@ -262,7 +262,8 @@ test.describe('320px 英文嵌入', () => {
     await pick(page, 'cover-photo', 'tap')
     const toolbar = page.getByRole('toolbar', { name: 'Component actions' })
     const show = button(toolbar, 'Show in Layers')
-    if (!(await show.isVisible())) await button(toolbar, 'More component actions').tap()
+    await button(toolbar, 'More component actions').tap()
+    await toolbar.getByRole('searchbox', { name: 'Search component actions' }).fill('show layers')
     await show.tap()
     await expect(button(toolbar, 'Back to component actions')).toBeHidden()
     const located = await expectShown(page, 'cover-photo')
@@ -338,6 +339,66 @@ test.describe('320px 英文嵌入', () => {
   })
 })
 
+test('Studio 可聚焦容器的巢狀圖層並回到原本的展開狀態', async ({ page }, info) => {
+  const errors = await openActivity(page)
+  const firstCard = treeRow(page, 'card-0')
+  const secondCard = treeRow(page, 'card-1')
+  await firstCard.getByRole('button', { name: /展開/ }).press('Enter')
+  await secondCard.press('Enter')
+  await expect(secondCard).toHaveAttribute('aria-expanded', 'false')
+
+  async function focusContainer() {
+    await button(page, '搜尋指令').press('Enter')
+    const palette = page.getByRole('dialog', { name: '指令面板' })
+    await palette.getByRole('combobox').fill('只看此容器的圖層')
+    await palette.getByRole('option', { name: '只看此容器的圖層', exact: true }).press('Enter')
+  }
+
+  await focusContainer()
+  const canvasScope = page.getByRole('group', { name: '畫布圖層範圍' })
+  const canvasExit = button(canvasScope, '結束聚焦')
+  const branch = node(page, 'card-1')
+  await expect(canvasScope.getByText('容器 · 體驗卡', { exact: true })).toBeVisible()
+  await expect(branch).toHaveAttribute('data-sigil-layer-branch-root', '')
+  await expect(branch).toHaveCSS('outline-style', 'dashed')
+  await expectShown(page, 'card-1')
+  await expect(secondCard).toHaveAttribute('aria-level', '1')
+  await expect(firstCard).toHaveCount(0)
+  const list = treeRow(page, 'schedule-1')
+  await expect(list).toHaveAttribute('aria-level', '2')
+  await list.press('ArrowRight')
+  await expect(treeRow(page, 'slot-1-0')).toHaveAttribute('aria-level', '3')
+  await expect(node(page, 'title-0')).toBeVisible()
+  const exit = button(page, '查看全部圖層')
+  await expect(exit).toBeVisible()
+  await screenshot(page, info, 'container-only')
+  await button(page, '預覽').press('Enter')
+  await expect(canvasScope).toBeHidden()
+  await expect(branch).not.toHaveAttribute('data-sigil-layer-branch-root')
+  await button(page, '編輯').press('Enter')
+  await expect(canvasScope).toBeVisible()
+  await expect(branch).toHaveAttribute('data-sigil-layer-branch-root', '')
+  await canvasExit.press('Enter')
+  await expect(page.locator('.sigil-canvas-overlay')).toBeFocused()
+  await expect(secondCard).toHaveAttribute('aria-selected', 'true')
+  await expect(secondCard).toHaveAttribute('aria-level', '2')
+  await expect(exit).toBeHidden()
+  await expect(canvasScope).toBeHidden()
+  await expect(branch).not.toHaveAttribute('data-sigil-layer-branch-root')
+  await expect(firstCard).toHaveAttribute('aria-expanded', 'true')
+  await expect(secondCard).toHaveAttribute('aria-expanded', 'false')
+  await expect(treeRow(page, 'schedule-1')).toHaveCount(0)
+
+  await focusContainer()
+  await pick(page, 'title-0')
+  await expect(exit).toBeHidden()
+  await expect(canvasScope).toBeHidden()
+  await expect(firstCard).toHaveAttribute('aria-expanded', 'true')
+  await expect(treeRow(page, 'title-0')).toHaveAttribute('aria-selected', 'true')
+  await expect(button(page, '存檔')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px 嵌入版的一般圖層樹', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
   test('在英文 SDK 收合其他區段後可用觸控還原展開', async ({ page }, info) => {
@@ -384,6 +445,42 @@ test.describe('320px 嵌入版的一般圖層樹', () => {
     await expect(treeRow(page, 'Morning-signup')).toBeVisible()
     await expectShown(page, 'Evening-signup')
     await expect(node(page, 'Evening-signup')).toHaveAttribute('data-sigil-selected', '1')
+    async function command(name: string) {
+      await button(page, 'Search commands').tap()
+      await palette.getByRole('combobox').fill(name)
+      await palette.getByRole('option', { name, exact: true }).tap()
+    }
+    await treeRow(page, 'Evening').press('Enter')
+    await command('Focus container layers')
+    const exit = button(page, 'Show all layers')
+    await expect(treeRow(page, 'Evening')).toHaveAttribute('aria-level', '1')
+    await expect(treeRow(page, 'Morning')).toHaveCount(0)
+    await exit.scrollIntoViewIfNeeded()
+    const exitSize = await hit(exit)
+    expect(exitSize.hit).toBe(true)
+    expect(exitSize.height).toBeGreaterThanOrEqual(44)
+    await screenshot(page, info, 'compact-container-only')
+    await exit.press('Escape')
+    await expect(exit).toBeHidden()
+    await expect(treeRow(page, 'Morning-signup')).toBeVisible()
+
+    await command('Focus container layers')
+    const canvasScope = page.getByRole('group', { name: 'Canvas layer scope' })
+    await command('Toggle canvas focus')
+    await expect(page.locator('.sigil-sdk-settings')).toBeHidden()
+    await expect(canvasScope.getByText('Container · Evening workshop')).toBeVisible()
+    const canvasExit = button(canvasScope, 'Exit layer focus')
+    const canvasExitSize = await hit(canvasExit)
+    expect(canvasExitSize.hit).toBe(true)
+    expect(canvasExitSize.height).toBeGreaterThanOrEqual(44)
+    await screenshot(page, info, 'canvas-layer-scope-compact')
+    await canvasExit.tap()
+    await expect(canvasScope).toBeHidden()
+    await expect(node(page, 'Evening')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(node(page, 'Evening')).not.toHaveAttribute('data-sigil-layer-branch-root')
+    await button(page, 'Show editing panels').tap()
+    await expect(treeRow(page, 'Morning-signup')).toBeVisible()
+    await expect(treeRow(page, 'Evening')).not.toHaveAttribute('aria-level', '1')
     expect(
       await page.evaluate(() =>
         JSON.stringify((window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON()),
@@ -564,8 +661,157 @@ test('同名標題可依所在章節搜尋並按順序選取', async ({ page }, 
   expect(errors).toEqual([])
 })
 
+test('切換大綱裝置會保留查詢，選取標題才切換畫布並定位', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const doc: SigilDoc = {
+    ...draft,
+    root: {
+      ...draft.root,
+      children: [
+        { id: 'title-0', type: 'text', tagName: 'h1', content: '工藝教室' },
+        { id: 'space', type: 'section', style: { 'min-height': '1000px' } },
+        {
+          id: 'desktop-signup',
+          type: 'text',
+          tagName: 'h2',
+          content: '工作坊報名表',
+          hiddenOn: ['tablet', 'mobile'],
+        },
+        {
+          id: 'mobile-section',
+          type: 'section',
+          hiddenOn: ['desktop', 'tablet'],
+          children: [
+            { id: 'mobile-signup', type: 'text', tagName: 'h2', content: '工作坊快速報名' },
+            { id: 'mobile-note-heading', type: 'text', tagName: 'h3', content: '報名注意事項' },
+            { id: 'mobile-detail', type: 'text', tagName: 'p', content: '請保留預約通知。' },
+          ],
+        },
+      ],
+    },
+  }
+  const errors = await openActivity(page, doc)
+  const canvas = page.locator('.sigil-canvas-wrap')
+  await button(page, '標題大綱').click()
+  const outline = page.locator('.sigil-heading-outline')
+  const scope = outline.getByRole('combobox', { name: '大綱裝置' })
+  const levels = outline.getByRole('combobox', { name: '顯示層級' })
+  const query = outline.getByRole('searchbox')
+  await query.fill('報名')
+  await expect(button(outline, 'H2 工作坊報名表 · 顯示於桌面')).toBeVisible()
+  await expect(button(outline, 'H2 工作坊快速報名 · 顯示於手機')).toBeVisible()
+  await expect(button(outline, 'H3 報名注意事項 · 顯示於手機')).toBeVisible()
+  await levels.selectOption('2')
+  await expect(query).toHaveValue('報名')
+  await expect(outline.locator('[data-level="3"]')).toHaveCount(0)
+
+  await scope.selectOption('mobile')
+  await expect(query).toHaveValue('報名')
+  await expect(canvas).toHaveAttribute('data-device', 'desktop')
+  await expect(outline.getByRole('status')).toHaveText('共 1 個標題')
+  const mobile = button(outline, 'H2 工作坊快速報名')
+  await query.press('ArrowDown')
+  await expect(mobile).toBeFocused()
+  await mobile.press('Enter')
+  await expect(canvas).toHaveAttribute('data-device', 'mobile')
+  await expect(node(page, 'mobile-signup')).toHaveAttribute('data-sigil-selected', '1')
+  await expect
+    .poll(async () => (await node(page, 'mobile-signup').boundingBox())?.y ?? -1)
+    .toBeGreaterThan(0)
+  await expect
+    .poll(async () => (await node(page, 'mobile-signup').boundingBox())?.y ?? 9999)
+    .toBeLessThan(900)
+  await page.locator('.sigil-viewport-width-trigger').click()
+  const width = page.getByRole('dialog', { name: '畫布寬度' }).getByRole('spinbutton')
+  await width.fill('400')
+  await width.press('Enter')
+  await mobile.press('Enter')
+  await expect
+    .poll(() =>
+      node(page, 'mobile-signup').evaluate((el) => el.ownerDocument.defaultView!.innerWidth),
+    )
+    .toBe(400)
+  await screenshot(page, info, 'outline-device-studio')
+
+  await scope.selectOption('desktop')
+  await pick(page, 'mobile-detail', 'context')
+  await page.getByRole('menuitem', { name: '在大綱中顯示目前章節', exact: true }).click()
+  const details = button(outline, 'H3 報名注意事項')
+  await expect(details).toHaveAttribute('aria-current', 'location')
+  await expect(levels).toBeHidden()
+  await details.press('Escape')
+  await expect(scope).toHaveValue('desktop')
+  await expect(levels).toHaveValue('2')
+  await expect(query).toHaveValue('報名')
+  await expect(button(outline, 'H2 工作坊報名表')).toBeVisible()
+  await expect(canvas).toHaveAttribute('data-device', 'mobile')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px 標題大綱', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
+
+  test('以觸控查看指定裝置的標題並定位到畫布', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: [
+          {
+            id: 'title-desktop',
+            type: 'text',
+            tagName: 'h2',
+            content: 'Full schedule',
+            hiddenOn: ['tablet', 'mobile'],
+          },
+          {
+            id: 'title-tablet',
+            type: 'text',
+            tagName: 'h2',
+            content: 'Tablet schedule',
+            hiddenOn: ['desktop', 'mobile'],
+          },
+          {
+            id: 'note-tablet',
+            type: 'text',
+            tagName: 'h3',
+            content: 'Tablet schedule notes',
+            hiddenOn: ['desktop', 'mobile'],
+          },
+        ],
+      })
+    })
+    await button(page, 'Heading outline').tap()
+    const outline = page.locator('.sigil-heading-outline')
+    const scope = outline.getByRole('combobox', { name: 'Outline device' })
+    const levels = outline.getByRole('combobox', { name: 'Heading levels' })
+    expect((await hit(scope)).height).toBeGreaterThanOrEqual(44)
+    expect((await hit(levels)).height).toBeGreaterThanOrEqual(44)
+    expect((await hit(levels)).hit).toBe(true)
+    await scope.selectOption('mobile')
+    await expect(outline.getByRole('status')).toHaveText('No visible headings on this device')
+    await scope.selectOption('tablet')
+    await expect(outline.locator('[data-heading-id]')).toHaveCount(2)
+    await levels.selectOption('2')
+    await expect(outline.locator('[data-heading-id]')).toHaveCount(1)
+    await expect(outline.getByRole('status')).toHaveText('Showing 1 of 2 headings')
+    const tablet = button(outline, 'H2 Tablet schedule')
+    await expect(tablet).toBeVisible()
+    expect((await hit(tablet)).hit).toBe(true)
+    await screenshot(page, info, 'outline-device-sdk-320')
+    await tablet.tap()
+    await expect(node(page, 'title-tablet')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(node(page, 'title-tablet')).not.toHaveAttribute('data-sigil-hidden', '1')
+    await expect(page.locator('.sigil-canvas-chrome button[data-device="tablet"]')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
   test('觸控依容器名稱找到正確的同名標題', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -596,6 +842,47 @@ test.describe('320px 標題大綱', () => {
     await screenshot(page, info, 'outline-context-sdk')
     await match.tap()
     await expect(node(page, 'signup-1')).toHaveAttribute('data-sigil-selected', '1')
+    expect(errors).toEqual([])
+  })
+
+  test('貼入含錨點的網址能找到並定位同名標題', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: ['east-registration', '西翼-報名'].map((anchor, i) => ({
+          id: 'signup-' + i,
+          type: 'text',
+          tagName: 'h2',
+          content: 'Sign up',
+          attributes: { id: anchor },
+        })),
+      })
+    })
+    await button(page, 'Heading outline').tap()
+    const outline = page.locator('.sigil-heading-outline')
+    const query = outline.getByRole('searchbox', { name: 'Search headings or sections' })
+    await expect(query).toHaveAttribute('placeholder', 'Heading, section or #anchor')
+    await expect(query).toHaveAccessibleDescription(
+      'You can also paste a page URL with a fragment.',
+    )
+    await query.fill('#')
+    await expect(outline.locator('[data-heading-id]')).toHaveCount(2)
+    await query.fill('https://example.test/schedule#' + encodeURIComponent('西翼-報名'))
+    const match = outline.getByRole('button', { name: /H2 Sign up.*#西翼-報名/ })
+    await expect(outline.locator('[data-heading-id]')).toHaveCount(1)
+    await expect(match).toHaveAttribute('data-heading-id', 'signup-1')
+    const anchor = match.locator('.sigil-heading-outline-anchor')
+    await expect(anchor).toHaveText('#西翼-報名')
+    await match.scrollIntoViewIfNeeded()
+    expect((await hit(anchor)).hit).toBe(true)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('outline-anchor-sdk-320.png') })
+    await match.tap()
+    await expect(node(page, 'signup-1')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(page).toHaveURL(/\/fixtures\/viewport-sdk\.html\?sections$/)
     expect(errors).toEqual([])
   })
 
@@ -716,7 +1003,7 @@ test('定位期間宿主移除先前的搜尋結果，返回後可繼續選取�
   await treeRow(page, 'card-0').click()
   await button(panel(page), '搜尋此容器').click()
   const query = panel(page).getByRole('searchbox')
-  const filter = panel(page).getByRole('combobox')
+  const filter = panel(page).getByRole('combobox', { name: '元件類型', exact: true })
   await query.fill('報名')
   await filter.selectOption('link')
   await button(panel(page), '顯示更多結果').press('Enter')

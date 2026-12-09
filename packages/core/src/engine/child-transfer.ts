@@ -1,4 +1,5 @@
 import { findComponentPath, updateAlongPath } from '../model/tree.js'
+import { wouldNestForm } from '../model/native-form.js'
 import type { ComponentNode } from '../model/types.js'
 import { siblingMoves } from './reorder.js'
 import type { Patch, SiblingMove } from './types.js'
@@ -74,6 +75,7 @@ export function planMoveChildren(
     }
   }
 
+  if (members.some((member) => wouldNestForm(targetPath, member))) return
   const beforeId = siblings[index]?.id ?? null
   const forward: ChildPatch[] = members.map(({ id }) => ({
     type: 'move',
@@ -144,6 +146,7 @@ export function planInsertChildren(
   if (!validIndex(index, siblings.length)) return
 
   if (!uniqueSubtreeIds(root, members)) return
+  if (members.some((member) => wouldNestForm(path, member))) return
   const beforeId = siblings[index]?.id ?? null
   const forward: ChildPatch[] = members.map((node) => ({
     type: 'insert',

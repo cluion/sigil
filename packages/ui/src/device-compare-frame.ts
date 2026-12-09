@@ -1,9 +1,12 @@
 import {
   getEffectiveStyle,
   isHiddenOnDevice,
+  mergeResponsiveStyles,
   mergeStyle,
   type ComponentNode,
+  type ComponentUpdate,
   type ResponsiveDevice,
+  type RichTextResolver,
   type SigilDoc,
   type Style,
 } from '@cluion/sigil-core'
@@ -13,11 +16,21 @@ import { applyPageReading } from './page-reading.js'
 import {
   measurePreviewHeading,
   previewElementText,
+  readPreviewLineLayout,
+  type PreviewLineLayout,
   previewSectionAvailable,
 } from './preview-sections.js'
 import { createDeviceCompareScroll } from './device-compare-scroll.js'
 import { createDeviceComparePicker } from './device-compare-picker.js'
 import { readHorizontalOverflow } from './device-compare-overflow.js'
+import { readTextClipping } from './device-compare-clipping.js'
+import type { LayoutCheck, LayoutReport } from './device-compare-overflow-dialog.js'
+import { readGridOverlaps } from './device-compare-grid-overlap.js'
+import {
+  compareOverlapBounds,
+  createCompareOverlapMarker,
+} from './device-compare-overlap-marker.js'
+import { readTouchTargets } from './device-compare-touch.js'
 import { createComparePosition, type DeviceComparePosition } from './device-compare-position.js'
 import { createCompareReading, type DeviceCompareReading } from './device-compare-reading.js'
 import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
@@ -29,11 +42,41 @@ import {
 } from './compare-image-sources.js'
 import { createCompareImageOverlay } from './compare-image-overlay.js'
 import { createStylePreviewMarker, type StylePreviewText } from './style-preview-marker.js'
+import { compareSpacingProperties, type CompareSpacing } from './device-compare-spacing.js'
+import { getImageObjectCrop, type ImageCrop, type ImageSize } from './image-crop-geometry.js'
+import { measureCanvasImage } from './image-framing-preview.js'
+import { supportsImageFraming } from './image-framing.js'
+import type { TextComparisonMetric, TextWrapMeasurement } from './device-compare-wrap-report.js'
+import { canEditComponentOnDevice } from './device-compare-target.js'
+import type { VisibilityStyleProperty } from './device-visibility.js'
+import { componentReportLocation } from './component-report-location.js'
+import { indexLayerSections } from './layer-section.js'
 
 export type { DeviceComparePosition } from './device-compare-position.js'
 
+export type DeviceCompareZoom = 'fit' | number
+
+export interface CompareImageCrop {
+  pixels: HTMLImageElement | HTMLCanvasElement
+  source: ImageSize
+  visible: ImageCrop
+  position: string
+}
+
 export type CompareComponentSize =
-  | { kind: 'box'; width: number; height: number }
+  | {
+      kind: 'box'
+      width: number
+      height: number
+      typography?: {
+        fontSize: number
+        lineHeight: number | 'normal'
+        letterSpacing?: number | 'normal'
+        layout?: PreviewLineLayout
+      }
+      spacing?: CompareSpacing
+      image?: { url: string; width: number; height: number }
+    }
   | { kind: 'hidden' | 'collapsed' | 'no_box' | 'unavailable' }
 
 /** @inline */
@@ -45,12 +88,25 @@ export interface DeviceCompareFrameView {
   )[]
 }
 
+export interface CompareImageSourceChange {
+  imageId: string
+  attribute: 'src' | 'srcset'
+  url: string
+  still?: { image: HTMLImageElement; decoded: DecodedCompareImage }
+}
+
 interface FrameOptions {
   canvasFrame: HTMLIFrameElement
   root: ComponentNode
+  richText?: Pick<RichTextResolver, 'supports'>
   device: ResponsiveDevice
   viewportWidth?: number
+  viewportHeight?: number
   draftStyles?: ReadonlyMap<string, Style>
+  draftStyleLayers?: ReadonlyMap<string, Pick<ComponentUpdate, 'style' | 'responsiveStyles'>>
+  draftVisibility?: ReadonlyMap<string, Pick<ComponentNode, 'hidden' | 'hiddenOn'>>
+  draftImageSources?: ReadonlyMap<string, CompareImageSourceChange>
+  initialDraftActive?: boolean
   title: string
   stylesheets?: SigilDoc['stylesheets']
   unavailableLabel?: string
@@ -87,7 +143,7 @@ const omitAttributes = new Set(
     'src srcset srcdoc href xlink:href action formaction target formtarget form ping download ' +
     'autofocus accesskey contenteditable tabindex popover popovertarget command commandfor is draggable ' +
     'data-sigil-selected data-sigil-hover data-sigil-hidden data-sigil-locked ' +
-    'data-sigil-preview-candidate data-sigil-layer-preview data-sigil-compare-excluded data-sigil-style-preview-target'
+    'data-sigil-preview-candidate data-sigil-layer-preview data-sigil-compare-excluded data-sigil-style-preview-target data-sigil-layout-issue-target data-sigil-layout-overlap-partner'
   ).split(' '),
 )
 
@@ -275,21 +331,48 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
   notice.textContent = opts.unavailableLabel ?? '無法顯示畫布。'
   mount.append(view, notice)
 
-  const model = new Map<string, { node: ComponentNode; parentId?: string }>()
-  function index(node: ComponentNode, parentId?: string): void {
-    model.set(node.id, { node, parentId })
-    node.children?.forEach((child) => index(child, node.id))
+  const model = new Map<string, { node: ComponentNode; parentId?: string; siblingIndex: number }>()
+  function index(node: ComponentNode, parentId?: string, siblingIndex = 0): void {
+    model.set(node.id, { node, parentId, siblingIndex })
+    node.children?.forEach((child, position) => index(child, node.id, position))
   }
   index(opts.root)
+  let sectionIndex: ReturnType<typeof indexLayerSections> | undefined
+  function reportLocation(id: string) {
+    sectionIndex ??= indexLayerSections(opts.root, opts.richText)
+    return componentReportLocation(id, (key) => model.get(key), sectionIndex.sections.get(id))
+  }
   const elements = new Map<string, Element>()
+  const touchTargets = new Map<string, Element>()
   let device = opts.device
   let viewportWidth = opts.viewportWidth ?? null
-  let fit = true
+  let viewportHeight = opts.viewportHeight ?? null
+  let zoom: DeviceCompareZoom = 'fit'
   let scale = 1
+  let maxStageOffset = 0
   const win = host.defaultView
   let readingAttributesObserver: MutationObserver | undefined
-  let photos = createCompareImageOverlay(stage, frame, () => scale)
-  const marker = opts.draftStyles && createStylePreviewMarker(stage, () => scale)
+  const draftImageSources = opts.draftImageSources
+  const draftImageTargets = new Set(
+    Array.from(draftImageSources?.values() ?? [], ({ imageId }) => imageId),
+  )
+  const deferImagePixels = (draftImageSources?.size ?? 0) > 1
+  let photos = createCompareImageOverlay(stage, frame, () => scale, deferImagePixels)
+  const marker =
+    opts.draftStyles || opts.draftStyleLayers || opts.draftVisibility || draftImageSources?.size
+      ? createStylePreviewMarker(stage, () => scale)
+      : undefined
+  let layoutMarker: ReturnType<typeof createStylePreviewMarker> | undefined
+  let overlapMarker: ReturnType<typeof createCompareOverlapMarker> | undefined
+  function refreshMarkers() {
+    marker?.refresh()
+    layoutMarker?.refresh()
+    overlapMarker?.refresh()
+  }
+  function clearLayoutIssue() {
+    layoutMarker?.show()
+    overlapMarker?.show()
+  }
   let linked = false
   let readingPort: Element | undefined
   let readingRequest: number | undefined
@@ -306,9 +389,11 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     })
   }
   let pendingPosition: DeviceComparePosition | undefined
+  let keepPageEnd = false
   let readingIntent = 0
   function stopRestoring() {
     pendingPosition = undefined
+    keepPageEnd = false
     readingIntent++
   }
   const scrolling = createDeviceCompareScroll(
@@ -317,13 +402,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     () => scale,
     () => {
       applyPosition()
-      marker?.refresh()
+      refreshMarkers()
     },
     readingChanged,
     () => {
-      marker?.refresh()
+      refreshMarkers()
       photos.refresh()
     },
+    () => maxStageOffset,
   )
   const position = createComparePosition(
     view,
@@ -332,6 +418,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     scrolling.moved,
     () => scale,
     marker ? visibleTarget : undefined,
+    () => maxStageOffset,
   )
   const reading = createCompareReading(
     view,
@@ -368,42 +455,106 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     element: HTMLElement
     node: ComponentNode
     base: string
-    changes?: Style
+    changes?: Pick<ComponentUpdate, 'style' | 'responsiveStyles'>
   }
-  const presentations: Presentation[] = []
+  const presentations = new Map<string, Presentation>()
   const draftPresentations: Presentation[] = []
-  let draftActive = true
+  const imagePresentations = new Map<string, Presentation>()
+  const comparedStyles = new Map<string, Pick<ComponentNode, 'style' | 'responsiveStyles'>>()
+  let draftActive = opts.initialDraftActive ?? true
   let locatedStyleId: string | undefined
+  const imageSourcePresentations = new Map<
+    CompareImageSourceChange,
+    {
+      element: Element
+      original: string | null
+      replacement: string
+    }
+  >()
 
   function size(): void {
     if (view.closest('[hidden]')) return
     const scroll = frame.contentDocument?.scrollingElement
     const atEnd =
       scroll &&
-      scroll.scrollTop > 0 &&
-      Math.abs(scroll.scrollHeight - scroll.scrollTop - frame.clientHeight) <= 1
+      (keepPageEnd ||
+        (scroll.scrollTop > 0 &&
+          Math.abs(scroll.scrollHeight - scroll.scrollTop - frame.clientHeight) <= 1))
     const width = viewportWidth ?? COMPARE_DEVICE_WIDTHS[device]
-    scale = fit ? Math.min(1, (view.clientWidth || width) / width) : 1
-    // Use the outer height for the stage first, then account for any horizontal scrollbar.
-    stage.style.width = Math.floor(width * scale) + 'px'
-    stage.style.height = Math.max(1, view.clientHeight) + 'px'
+    const room = Math.max(1, view.clientHeight)
+    const widthFit = (view.clientWidth || width) / width
+    const heightFit = viewportHeight === null || !view.clientHeight ? 1 : room / viewportHeight
+    scale = zoom === 'fit' ? Math.min(1, widthFit, heightFit) : zoom
+    const height = viewportHeight ?? Math.max(1, Math.ceil(room / scale))
+    const stageHeight = viewportHeight === null ? room : Math.max(room, Math.ceil(height * scale))
+    maxStageOffset = stageHeight - room
+    stage.style.width = Math.max(1, Math.floor(width * scale)) + 'px'
+    stage.style.height = stageHeight + 'px'
+    stage.style.top = -maxStageOffset + 'px'
+    stage.style.background = viewportHeight === null ? '#fff' : 'transparent'
     frame.style.width = width + 'px'
-    frame.style.height = Math.max(1, Math.ceil(view.clientHeight / scale)) + 'px'
+    frame.style.height = height + 'px'
     frame.style.transform = 'scale(' + scale + ')'
     if (pendingPosition) applyPosition()
     else if (atEnd) {
       scroll.scrollTop = scroll.scrollHeight
       scrolling.fromFrame()
     } else scrolling.updateExtent()
-    marker?.refresh()
+    refreshMarkers()
     photos.refresh()
   }
 
-  function present(items = presentations): void {
+  function setZoom(next: DeviceCompareZoom): void {
+    if (destroyed || next === zoom) return
+    const left = view.scrollLeft / scale
+    stopRestoring()
+    cancelReadingRequest()
+    zoom = next
+    size()
+    view.scrollLeft = next === 'fit' ? 0 : left * scale
+    scrolling.fromFrame()
+    picker?.refresh()
+  }
+
+  function rememberPresentation(
+    element: HTMLElement,
+    node: ComponentNode,
+    changes?: Presentation['changes'],
+    wasHidden = false,
+  ): Presentation {
+    // Retain shortcode-owned inline styles; remove the source canvas's breakpoint overrides.
+    const raw = element.ownerDocument.createElement('span').style
+    raw.cssText = attribute(node, 'style') ?? ''
+    const keys = new Set([
+      ...Object.keys(node.style ?? {}),
+      ...Object.keys(node.responsiveStyles?.tablet ?? {}),
+      ...Object.keys(node.responsiveStyles?.mobile ?? {}),
+    ])
+    if (wasHidden) for (const key of ['opacity', 'display', 'all']) keys.add(key)
+    for (const key of keys) {
+      const value = raw.getPropertyValue(key)
+      if (value) element.style.setProperty(key, value, raw.getPropertyPriority(key))
+      else element.style.removeProperty(key)
+    }
+    const presentation = { element, node, base: element.style.cssText, changes }
+    presentations.set(node.id, presentation)
+    return presentation
+  }
+
+  function present(items: Iterable<Presentation> = presentations.values()): void {
     for (const { element, node, base, changes } of items) {
       element.style.cssText = base
-      const original = getEffectiveStyle(node, device)
-      const style = changes && draftActive ? mergeStyle(original, changes, true) : original
+      let projected = comparedStyles.get(node.id) ?? node
+      if (changes && draftActive) {
+        projected = {
+          ...projected,
+          style: changes.style ? mergeStyle(projected.style, changes.style, true) : projected.style,
+          responsiveStyles: changes.responsiveStyles
+            ? mergeResponsiveStyles(projected.responsiveStyles, changes.responsiveStyles, true)
+            : projected.responsiveStyles,
+        }
+      }
+      const style = getEffectiveStyle(projected, device)
       for (const [key, value] of Object.entries(style)) {
         const important = /\s*!\s*important\s*$/i
         element.style.setProperty(
@@ -412,10 +563,28 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
           important.test(value) ? 'important' : '',
         )
       }
-      if (isHiddenOnDevice(node, device)) {
+      const visibility = (draftActive && opts.draftVisibility?.get(node.id)) || node
+      if (isHiddenOnDevice(visibility, device)) {
         element.style.removeProperty('display')
         element.style.setProperty('display', 'none', 'important')
       }
+    }
+  }
+
+  function presentImageSources(): void {
+    for (const [
+      { attribute, imageId, still },
+      { element, original, replacement },
+    ] of imageSourcePresentations) {
+      const value = draftActive ? replacement : original
+      if (draftActive && still && replacement === still.decoded.marker) {
+        const image = elements.get(imageId)
+        if (image?.localName === 'img')
+          photos.register(image as HTMLImageElement, still.image, still.decoded)
+      }
+      if (value === null) element.removeAttribute(attribute)
+      else if (attribute === 'src') element.setAttribute('src', value)
+      else element.setAttribute('srcset', value)
     }
   }
 
@@ -442,7 +611,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       })
       if (changed && rendered === inner) {
         photos.refresh()
-        marker?.refresh()
+        refreshMarkers()
         scrolling.updateExtent()
       }
     }
@@ -460,7 +629,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     readingPort = undefined
     if (rendered) {
       photos.destroy()
-      photos = createCompareImageOverlay(stage, frame, () => scale)
+      photos = createCompareImageOverlay(stage, frame, () => scale, deferImagePixels)
     }
     rendered = inner
     inner.documentElement.toggleAttribute('data-sigil-compare-linked', linked)
@@ -498,10 +667,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     }
 
     elements.clear()
+    touchTargets.clear()
     scrolling.moved.clear()
-    presentations.length = 0
+    presentations.clear()
     draftPresentations.length = 0
+    imagePresentations.clear()
+    imageSourcePresentations.clear()
     marker?.show()
+    clearLayoutIssue()
     function snapshot(
       original: Node,
       parent: ParentNode,
@@ -539,34 +712,54 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         )
           copy.setAttribute('data-sigil-compare-excluded', '')
         elements.set(node.id, copy)
-        const changes = opts.draftStyles?.get(node.id)
-        // Retain shortcode-owned inline styles; remove the source canvas's breakpoint overrides.
+        if (image && draftImageTargets.has(node.id)) (copy as HTMLImageElement).loading = 'eager'
+        const sourceChange = draftImageSources?.get(node.id)
+        if (sourceChange) {
+          const { attribute, url, still } = sourceChange
+          const replacement = compareImageUrl(
+            url,
+            source.baseURI,
+            host.location.origin,
+            still?.decoded,
+          )
+          if (replacement && (attribute === 'src' ? image : copy.localName === 'source')) {
+            imageSourcePresentations.set(sourceChange, {
+              element: copy,
+              original: copy.getAttribute(attribute),
+              replacement,
+            })
+          }
+        }
+        if (
+          source.matches('button, a[href]') &&
+          !source.matches(':disabled') &&
+          !source.closest('[aria-disabled="true" i]')
+        )
+          touchTargets.set(node.id, copy)
+        const style = opts.draftStyles?.get(node.id)
+        const changes =
+          opts.draftStyleLayers?.get(node.id) ??
+          (style && (device === 'desktop' ? { style } : { responsiveStyles: { [device]: style } }))
+        const visibilityChanged = opts.draftVisibility?.has(node.id)
         if (
           'style' in copy &&
-          (changes ||
+          ((image && supportsImageFraming(node)) ||
+            comparedStyles.has(node.id) ||
+            changes ||
+            visibilityChanged ||
             node.responsiveStyles ||
             node.hidden ||
             node.hiddenOn?.length ||
             source.hasAttribute('data-sigil-hidden'))
         ) {
-          const element = copy as HTMLElement
-          const raw = inner!.createElement('span').style
-          raw.cssText = attribute(node, 'style') ?? ''
-          const keys = new Set([
-            ...Object.keys(node.style ?? {}),
-            ...Object.keys(node.responsiveStyles?.tablet ?? {}),
-            ...Object.keys(node.responsiveStyles?.mobile ?? {}),
-          ])
-          if (source.hasAttribute('data-sigil-hidden'))
-            for (const key of ['opacity', 'display', 'all']) keys.add(key)
-          for (const key of keys) {
-            const value = raw.getPropertyValue(key)
-            if (value) element.style.setProperty(key, value, raw.getPropertyPriority(key))
-            else element.style.removeProperty(key)
-          }
-          const presentation = { element, node, base: element.style.cssText, changes }
-          presentations.push(presentation)
-          if (changes) draftPresentations.push(presentation)
+          const presentation = rememberPresentation(
+            copy as HTMLElement,
+            node,
+            changes,
+            source.hasAttribute('data-sigil-hidden'),
+          )
+          if (image) imagePresentations.set(node.id, presentation)
+          if (changes || visibilityChanged) draftPresentations.push(presentation)
         }
       } else if (id) copy.removeAttribute('data-sigil-id')
       parent.append(copy)
@@ -579,12 +772,16 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     const content = inner.createDocumentFragment()
     snapshot(root, content)
     present()
+    presentImageSources()
     inner.body.replaceChildren(content)
     size()
     picker?.refresh()
-    queueMicrotask(() => {
-      if (!destroyed) opts.onReady?.()
-    })
+    if (opts.onReady) {
+      // WebKit can report zero-width content until it lays out the resized frame.
+      win?.requestAnimationFrame(() => {
+        if (!destroyed && rendered === inner) opts.onReady?.()
+      })
+    }
   }
 
   function visibleTarget(id: string): Element | undefined {
@@ -604,6 +801,110 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     if (target?.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false)
       return
     return target
+  }
+
+  function componentBox(id: string) {
+    const target = elements.get(id)
+    if (destroyed || view.hidden || !target) return { kind: 'unavailable' } as const
+    if (!previewSectionAvailable(target)) return { kind: 'hidden' } as const
+    if (!closedCanvasDisclosures(target).next().done) return { kind: 'collapsed' } as const
+    if (!target.getClientRects().length) return { kind: 'no_box' } as const
+    if (target.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false)
+      return { kind: 'hidden' } as const
+    const { width, height } = target.getBoundingClientRect()
+    return { kind: 'box', target, width, height } as const
+  }
+
+  function measureImageCrop(image: HTMLImageElement): CompareImageCrop | undefined {
+    const measured = measureCanvasImage(image)
+    if (!measured) return
+    const still = photos.readPixels(image)
+    if (
+      measured.src.startsWith('data:image/svg+xml,') &&
+      measured.src.endsWith('#sigil-still') &&
+      (!still || measured.fit === 'none')
+    )
+      return
+    const visible = getImageObjectCrop(
+      measured.source,
+      measured.frame,
+      measured.fit,
+      measured.position,
+    )
+    if (visible)
+      return {
+        pixels: still ?? image,
+        source: measured.source,
+        visible,
+        position: measured.position,
+      }
+  }
+
+  function* visibleCropImages(): Generator<[string, HTMLImageElement]> {
+    if (destroyed || view.hidden || !rendered) return
+    const concealed = new Map<Element, boolean>()
+    for (const [id, { element, node }] of imagePresentations) {
+      if (
+        supportsImageFraming(node) &&
+        previewSectionAvailable(element, concealed) &&
+        closedCanvasDisclosures(element).next().done &&
+        element.checkVisibility?.({ opacityProperty: true }) !== false
+      )
+        yield [id, element as HTMLImageElement]
+    }
+  }
+
+  function mayLoadImage(image: HTMLImageElement): boolean {
+    return !!(
+      image.getAttribute('src') ||
+      image.srcset ||
+      (image.parentElement?.localName === 'picture' &&
+        image.parentElement.querySelector('source[srcset]'))
+    )
+  }
+
+  function mayHaveText(target: Element, node: ComponentNode | undefined): boolean {
+    return (
+      !!node?.content?.trim() ||
+      target.matches('h1,h2,h3,h4,h5,h6,p,button,a,label,summary,figcaption,li,dt,dd,td,th') ||
+      Array.from(target.childNodes).some(
+        (child) => child.nodeType === Node.TEXT_NODE && child.textContent?.trim(),
+      )
+    )
+  }
+
+  function readCropReport() {
+    const targets: { id: string; excess: number; cause: 'image-crop'; canTryFocus: boolean }[] = []
+    const measuredCropIds = new Set<string>()
+    const unmeasuredCropIds = new Set<string>()
+    let pendingImages = 0
+    for (const [id, image] of visibleCropImages()) {
+      const crop = measureImageCrop(image)
+      if (!crop) {
+        unmeasuredCropIds.add(id)
+        if (mayLoadImage(image) && (!image.complete || image.loading === 'lazy')) pendingImages++
+        continue
+      }
+      measuredCropIds.add(id)
+      const { width, height } = crop.visible
+      const excess = (1 - width * height) * 100
+      if (excess > 0.05)
+        targets.push({
+          id,
+          excess,
+          cause: 'image-crop',
+          canTryFocus: width < 0.9995 || height < 0.9995,
+        })
+    }
+    targets.sort((a, b) => b.excess - a.excess)
+    return {
+      excess: targets[0]?.excess ?? 0,
+      checked: measuredCropIds.size,
+      targets,
+      measuredCropIds,
+      unmeasuredCropIds,
+      pendingImages,
+    }
   }
 
   function headingTarget(id: string, concealed?: Map<Element, boolean>): Element | undefined {
@@ -633,13 +934,22 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     reportReading = false,
     target = visibleTarget(id),
     range?: Range,
-    move = true,
+    {
+      move = true,
+      fitTarget = false,
+      overlapBounds,
+    }: {
+      move?: boolean
+      fitTarget?: boolean
+      overlapBounds?: () => ReturnType<typeof compareOverlapBounds>
+    } = {},
   ): boolean {
     if (move) stopRestoring()
     const doc = frame.contentDocument
     const scroll = doc?.scrollingElement
     if (!target || !doc?.defaultView || !scroll) return false
-    const rect = (range ?? target).getBoundingClientRect()
+    const getBounds = () => overlapBounds?.() ?? (range ?? target).getBoundingClientRect()
+    const rect = getBounds()
     if (!rect.width || !rect.height) return false
     let verticalPort: Element | undefined
     for (
@@ -650,14 +960,15 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       if (parent === scroll) break
       const style = doc.defaultView.getComputedStyle(parent)
       const bounds = parent.getBoundingClientRect()
-      let box = (range ?? target).getBoundingClientRect()
+      let box = getBounds()
       if (
         move &&
         parent.scrollHeight > parent.clientHeight &&
         /^(auto|scroll)$/.test(style.overflowY)
       ) {
         const before = parent.scrollTop
-        parent.scrollTop += box.top - bounds.top - 12
+        const inset = fitTarget ? Math.min(12, Math.max(0, parent.clientHeight - box.height)) : 12
+        parent.scrollTop += box.top - bounds.top - inset
         if (parent.scrollTop !== before) verticalPort = parent
       }
       if (
@@ -667,7 +978,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       )
         parent.scrollLeft += box.left - bounds.left - 12
       if (move && (parent.scrollLeft || parent.scrollTop)) scrolling.moved.add(parent)
-      box = (range ?? target).getBoundingClientRect()
+      box = getBounds()
       if (
         (/^(clip|hidden)$/.test(style.overflowX) &&
           (box.left >= bounds.right || box.right <= bounds.left)) ||
@@ -677,16 +988,36 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         return false
     }
     if (!move) return true
-    const box = (range ?? target).getBoundingClientRect()
+    const box = getBounds()
     const before = scroll.scrollTop
-    scroll.scrollTop += box.top - Math.min(frame.clientHeight / 4, 96)
+    const inset = Math.min(frame.clientHeight / 4, 96)
+    const top = fitTarget ? Math.min(inset, Math.max(0, frame.clientHeight - box.height)) : inset
+    scroll.scrollTop += box.top - top
     scrolling.fromFrame()
     if (reportReading && (scroll.scrollTop !== before || verticalPort)) readingChanged(verticalPort)
-    if (!fit) {
+    if (zoom !== 'fit') {
       const x = Math.max(0, box.left * scale)
       if (x < view.scrollLeft || x > view.scrollLeft + view.clientWidth) view.scrollLeft = x
     }
     return true
+  }
+
+  function revealVisibilityContext(id: string, fitTarget: boolean): void {
+    for (let entry = model.get(id); entry?.parentId; entry = model.get(entry.parentId)) {
+      const { parentId, siblingIndex } = entry
+      const siblings = model.get(parentId)?.node.children
+      const nearby = [
+        siblings?.[siblingIndex + 1]?.id,
+        siblings?.[siblingIndex - 1]?.id,
+        parentId === opts.root.id ? undefined : parentId,
+      ]
+      if (
+        nearby.some(
+          (candidate) => candidate && reveal(candidate, false, undefined, undefined, { fitTarget }),
+        )
+      )
+        return
+    }
   }
 
   // A newly inserted picture can have no intrinsic box until the browser chooses and decodes a source.
@@ -730,7 +1061,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       if (destroyed || elements.get(id) !== image) return
       const mayMove =
         readingIntent === intent && view.scrollTop === scrollTop && view.scrollLeft === scrollLeft
-      settled(mayMove ? retry() : reveal(id, false, visibleTarget(id), undefined, false))
+      settled(mayMove ? retry() : reveal(id, false, visibleTarget(id), undefined, { move: false }))
     }
     function schedule() {
       if (active && request === undefined) request = win!.requestAnimationFrame(finish)
@@ -776,10 +1107,23 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
       view.scrollLeft += event.key === 'ArrowLeft' ? -40 : 40
     else if (Object.hasOwn(steps, event.key)) {
-      const before = target.scrollTop
-      target.scrollTop += steps[event.key]!
-      scrolling.fromFrame()
-      if (target.scrollTop !== before) readingChanged()
+      keepPageEnd = event.key === 'End'
+      if (maxStageOffset > 0) {
+        const step = steps[event.key]!
+        const distance =
+          event.key === 'Home' || event.key === 'End'
+            ? view.scrollHeight
+            : event.key === 'ArrowUp' || event.key === 'ArrowDown'
+              ? 40 * scale
+              : view.clientHeight * 0.9
+        const amount = Math.sign(step) * distance
+        scrolling.scrollBy(amount)
+      } else {
+        const before = target.scrollTop
+        target.scrollTop += steps[event.key]!
+        scrolling.fromFrame()
+        if (target.scrollTop !== before) readingChanged()
+      }
     } else return
     event.preventDefault()
   }
@@ -794,7 +1138,16 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       signal: interactions.signal,
     })
   win?.addEventListener('resize', size)
-  const observer = win?.ResizeObserver && new win.ResizeObserver(size)
+  let pendingResize: number | undefined
+  const observer =
+    win?.ResizeObserver &&
+    new win.ResizeObserver(() => {
+      if (pendingResize !== undefined) return
+      pendingResize = win.requestAnimationFrame(() => {
+        pendingResize = undefined
+        size()
+      })
+    })
   observer?.observe(view)
   function destroy(): void {
     if (destroyed) return
@@ -806,15 +1159,22 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     photos.destroy()
     picker?.destroy()
     marker?.destroy()
+    layoutMarker?.destroy()
+    overlapMarker?.destroy()
     scrolling.destroy()
     opts.canvasFrame.removeEventListener('load', render)
     view.removeEventListener('keydown', keys)
     win?.removeEventListener('resize', size)
     observer?.disconnect()
+    if (pendingResize !== undefined) win?.cancelAnimationFrame(pendingResize)
     readingAttributesObserver?.disconnect()
     elements.clear()
-    presentations.length = 0
+    touchTargets.clear()
+    presentations.clear()
     draftPresentations.length = 0
+    imageSourcePresentations.clear()
+    imagePresentations.clear()
+    comparedStyles.clear()
     model.clear()
     view.remove()
     notice.remove()
@@ -853,6 +1213,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       const previous = locatedStyleId ? position.capture(locatedStyleId) : undefined
       draftActive = active
       present(draftPresentations)
+      presentImageSources()
       // Follow a visible card displaced by earlier cards; keep a reader's deliberate pan elsewhere.
       if (previous?.anchor) {
         const id = previous.anchor.id
@@ -864,10 +1225,18 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     },
     locateStyleTarget(
       id: string,
-      { keepScroll = false, text }: { keepScroll?: boolean; text?: StylePreviewText } = {},
+      {
+        keepScroll = false,
+        fitTarget = false,
+        text,
+      }: { keepScroll?: boolean; fitTarget?: boolean; text?: StylePreviewText } = {},
     ): boolean {
       if (destroyed || !marker) return false
-      const changed = opts.draftStyles?.has(id)
+      const changed =
+        opts.draftStyleLayers?.has(id) ||
+        opts.draftStyles?.has(id) ||
+        opts.draftVisibility?.has(id) ||
+        draftImageTargets.has(id)
       if (!changed || !text || !elements.get(id)?.contains(text.range.commonAncestorContainer))
         text = undefined
       const range = text?.range
@@ -877,10 +1246,12 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       const visible = !!(
         box?.width &&
         box.height &&
-        (keepScroll || reveal(id, false, target, range))
+        (keepScroll || reveal(id, false, target, range, { fitTarget }))
       )
       locatedStyleId = visible ? id : undefined
       marker.show(visible ? target : undefined, visible ? text : undefined)
+      if (!visible && !keepScroll && opts.draftVisibility?.has(id))
+        revealVisibilityContext(id, fitTarget)
       return visible
     },
     setScrollLinked(active: boolean) {
@@ -936,10 +1307,11 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       label: string,
       width = viewportWidth,
       restored?: DeviceCompareFrameView,
+      height = viewportHeight,
     ): void {
       if (destroyed) return
       title(label)
-      const resized = width !== viewportWidth
+      const resized = width !== viewportWidth || height !== viewportHeight
       if (next === device && !resized && !restored) return
       const saved =
         restored?.position ??
@@ -948,6 +1320,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       cancelReadingRequest()
       readingPort = undefined
       viewportWidth = width
+      viewportHeight = height
       if (next !== device) {
         device = next
         present()
@@ -974,59 +1347,318 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       size()
       if (!saved) {
         view.scrollLeft = 0
+        view.scrollTop = 0
         const scroll = frame.contentDocument?.scrollingElement
-        if (scroll) scroll.scrollTop = 0
+        if (scroll) {
+          scroll.scrollTop = 0
+          scroll.scrollLeft = 0
+        }
       }
       scrolling.fromFrame()
       picker?.refresh()
     },
-    setFit(next: boolean): void {
-      if (destroyed || next === fit) return
-      stopRestoring()
-      cancelReadingRequest()
-      fit = next
-      size()
-      scrolling.fromFrame()
-      if (fit) view.scrollLeft = 0
-    },
+    setFit: (fit: boolean) => setZoom(fit ? 'fit' : 1),
+    setZoom,
     hasHeading: (id: string, concealed?: Map<Element, boolean>) => !!headingTarget(id, concealed),
     readSearchComponent(id: string, concealed: Map<Element, boolean>, readCopy: boolean) {
       const target = searchableTarget(id, concealed)
-      if (target) return { copy: readCopy ? previewElementText(target) : '' }
+      const entry = model.get(id)
+      if (target && entry)
+        return { node: entry.node, copy: readCopy ? previewElementText(target) : '' }
     },
-    measureComponent(id: string): CompareComponentSize {
+    hasHiddenStyle(id: string, property: VisibilityStyleProperty): boolean {
       const target = elements.get(id)
-      if (destroyed || view.hidden || !target) return { kind: 'unavailable' }
-      if (!previewSectionAvailable(target)) return { kind: 'hidden' }
-      if (!closedCanvasDisclosures(target).next().done) return { kind: 'collapsed' }
-      if (!target.getClientRects().length) return { kind: 'no_box' }
-      if (target.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false)
-        return { kind: 'hidden' }
-      const { width, height } = target.getBoundingClientRect()
-      return { kind: 'box', width, height }
+      const value = target?.ownerDocument.defaultView
+        ?.getComputedStyle(target)
+        .getPropertyValue(property)
+      if (property === 'display') return value === 'none'
+      return value === 'hidden' || (property === 'visibility' && value === 'collapse')
     },
-    readOverflow() {
+    setComparedStyles(
+      id: string,
+      style: Pick<ComponentNode, 'style' | 'responsiveStyles'> | undefined,
+    ) {
+      if (destroyed) return
+      if (style) comparedStyles.set(id, style)
+      else comparedStyles.delete(id)
+      let presentation = presentations.get(id)
+      if (!presentation && style) {
+        const target = elements.get(id)
+        const node = model.get(id)?.node
+        if (target && node && 'style' in target)
+          presentation = rememberPresentation(target as HTMLElement, node)
+      }
+      if (!presentation) return
+      present([presentation])
+      refreshMarkers()
+      scrolling.updateExtent()
+      if (imagePresentations.has(id)) photos.refresh()
+    },
+    readWrappingStyle(id: string): string | undefined {
+      const target = elements.get(id)
+      if (destroyed || !target) return
+      const style = target.ownerDocument.defaultView?.getComputedStyle(target)
+      if (
+        !style ||
+        style.getPropertyValue('text-wrap-mode') === 'nowrap' ||
+        /^(nowrap|pre)$/.test(style.whiteSpace)
+      )
+        return
+      return style.getPropertyValue('text-wrap-style') || undefined
+    },
+    readTypographyPixels(id: string, property: 'font-size' | 'line-height'): number | undefined {
+      const target = elements.get(id)
+      if (destroyed || !target) return
+      const computed = target.ownerDocument.defaultView?.getComputedStyle(target)
+      const value = computed?.getPropertyValue(property)
+      if (value?.endsWith('px')) return Number(Number.parseFloat(value).toFixed(2))
+    },
+    readImageCrop(id: string): CompareImageCrop | undefined {
+      const target = elements.get(id)
+      if (!destroyed && target?.localName === 'img')
+        return measureImageCrop(target as HTMLImageElement)
+    },
+    pendingCropImages({ loadLazy = false, onlyId }: { loadLazy?: boolean; onlyId?: string } = {}) {
+      const pending: HTMLImageElement[] = []
+      for (const [id, image] of visibleCropImages()) {
+        if (onlyId !== undefined && id !== onlyId) continue
+        if (!mayLoadImage(image) || (image.complete && image.naturalWidth)) continue
+        if (image.loading === 'lazy') {
+          if (!loadLazy) continue
+          image.loading = 'eager'
+        }
+        if (!image.complete) pending.push(image)
+      }
+      return pending
+    },
+    observeImageSource(id: string, refresh: () => void) {
+      if (!win || elements.get(id)?.localName !== 'img') return
+      function readImage() {
+        const element = elements.get(id)
+        return element?.localName === 'img' ? (element as HTMLImageElement) : undefined
+      }
+      let previous = readImage()
+      let url = previous?.currentSrc
+      let width = previous?.naturalWidth
+      let height = previous?.naturalHeight
+      let complete = previous?.complete
+      // Observe from the host while the scriptless iframe loads or replaces an image.
+      const timer = win.setInterval(() => {
+        if (destroyed) return
+        const image = readImage()
+        if (
+          previous === image &&
+          url === image?.currentSrc &&
+          width === image?.naturalWidth &&
+          height === image?.naturalHeight &&
+          complete === image?.complete
+        )
+          return
+        previous = image
+        url = image?.currentSrc
+        width = image?.naturalWidth
+        height = image?.naturalHeight
+        complete = image?.complete
+        refresh()
+      }, 100)
+      return () => win.clearInterval(timer)
+    },
+    measureComponent(id: string, withLineLayout = false): CompareComponentSize {
+      const box = componentBox(id)
+      if (box.kind !== 'box') return box
+      const { target, width, height } = box
+      const style = target.ownerDocument.defaultView!.getComputedStyle(target)
+      const spacing: CompareSpacing = {}
+      const hasGap = /(?:^|[\s-])(?:grid|flex)$/.test(style.display)
+      for (const property of compareSpacingProperties) {
+        if (!hasGap && property.endsWith('-gap')) continue
+        const value = style.getPropertyValue(property)
+        if (value) spacing[property] = value
+      }
+      if (mayHaveText(target, model.get(id)?.node)) {
+        let visibleText = false
+        previewElementText(target, () => {
+          visibleText = true
+        })
+        if (visibleText) {
+          const fontSize = Number.parseFloat(style.fontSize)
+          const lineHeight =
+            style.lineHeight === 'normal' ? 'normal' : Number.parseFloat(style.lineHeight)
+          const spacingPixels = style.letterSpacing?.endsWith('px')
+            ? Number.parseFloat(style.letterSpacing)
+            : NaN
+          const letterSpacing =
+            style.letterSpacing === 'normal'
+              ? 'normal'
+              : Number.isFinite(spacingPixels)
+                ? spacingPixels
+                : undefined
+          if (Number.isFinite(fontSize) && (lineHeight === 'normal' || Number.isFinite(lineHeight)))
+            return {
+              kind: 'box',
+              width,
+              height,
+              spacing,
+              typography: {
+                fontSize,
+                lineHeight,
+                letterSpacing,
+                layout: withLineLayout ? readPreviewLineLayout(target) : undefined,
+              },
+            }
+        }
+      }
+      const image = target.localName === 'img' ? (target as HTMLImageElement) : undefined
+      return {
+        kind: 'box',
+        width,
+        height,
+        spacing,
+        ...(image?.currentSrc &&
+          image.naturalWidth > 0 &&
+          image.naturalHeight > 0 && {
+            image: {
+              url: image.currentSrc,
+              width: image.naturalWidth,
+              height: image.naturalHeight,
+            },
+          }),
+      }
+    },
+    readComponentBox(id: string) {
+      const box = componentBox(id)
+      return box.kind === 'box' ? { width: box.width, height: box.height } : undefined
+    },
+    readComponentStyles(id: string, properties: readonly string[]) {
+      const box = componentBox(id)
+      if (box.kind !== 'box') return
+      const style = box.target.ownerDocument.defaultView?.getComputedStyle(box.target)
+      return style && properties.map((property) => style.getPropertyValue(property).trim())
+    },
+    observeComponentBox(id: string, refresh: () => void): (() => void) | undefined {
+      const target = elements.get(id)
+      if (destroyed || !target || !win?.ResizeObserver) return
+      const observer = new win.ResizeObserver(refresh)
+      observer.observe(target, { box: 'border-box' })
+      return () => observer.disconnect()
+    },
+    readTextMeasurements(metric: TextComparisonMetric): readonly TextWrapMeasurement[] | undefined {
+      if (destroyed || view.hidden || !rendered) return
+      const measurements: TextWrapMeasurement[] = []
+      const concealed = new Map<Element, boolean>()
+      for (const [id, target] of elements) {
+        const node = model.get(id)?.node
+        if (
+          !node ||
+          node.children?.length ||
+          !mayHaveText(target, node) ||
+          !previewSectionAvailable(target, concealed) ||
+          !closedCanvasDisclosures(target).next().done ||
+          target.checkVisibility?.({ visibilityProperty: true, opacityProperty: true }) === false
+        )
+          continue
+        const { text, lines } = measurePreviewHeading(target, metric === 'lines')
+        if (!text) continue
+        let value = lines
+        if (metric !== 'lines') {
+          if (!target.getClientRects().length) continue
+          const computed = target.ownerDocument.defaultView!.getComputedStyle(target)[metric]
+          if (computed.endsWith('px')) value = Number.parseFloat(computed)
+        }
+        if (value === undefined || !Number.isFinite(value) || (metric === 'lines' && !value))
+          continue
+        measurements.push({
+          id,
+          name: opts.getPickLabel?.(id, node) ?? node.name ?? node.type,
+          location: reportLocation(id),
+          text,
+          [metric]: value,
+        })
+      }
+      return measurements
+    },
+    readLayoutIssues(check: LayoutCheck): LayoutReport | undefined {
       if (destroyed || view.hidden || !rendered) return
       if (stage.clientHeight !== view.clientHeight) size()
-      const report = readHorizontalOverflow(rendered, elements)
+      const report =
+        check === 'touch'
+          ? readTouchTargets(rendered, touchTargets)
+          : check === 'clipping'
+            ? readTextClipping(rendered, elements)
+            : check === 'overlap'
+              ? readGridOverlaps(rendered, elements)
+              : check === 'crop'
+                ? readCropReport()
+                : readHorizontalOverflow(rendered, elements)
       if (!report) return
       const concealed = new Map<Element, boolean>()
       return {
-        excess: report.excess,
+        ...report,
         targets: report.targets.flatMap((target) => {
           const node = model.get(target.id)?.node
-          return node
-            ? [
-                {
-                  ...target,
-                  name: opts.getPickLabel?.(target.id, node) ?? node.name ?? node.type,
-                  editable: !!opts.onPick && !!searchableTarget(target.id, concealed),
-                },
-              ]
-            : []
+          if (!node) return []
+          const box = visibleTarget(target.id)?.getBoundingClientRect()
+          const related = 'relatedId' in target ? model.get(target.relatedId)?.node : undefined
+          return [
+            {
+              ...target,
+              name: opts.getPickLabel?.(target.id, node) ?? node.name ?? node.type,
+              location: reportLocation(target.id),
+              relatedName: related
+                ? (opts.getPickLabel?.(related.id, related) ?? related.name ?? related.type)
+                : undefined,
+              editable:
+                !!opts.onPick &&
+                !!searchableTarget(target.id, concealed) &&
+                (check !== 'crop' || canEditComponentOnDevice(opts.root, target.id, device)),
+              locatable: !!(box?.width && box.height),
+            },
+          ]
         }),
       }
     },
+    locateLayoutIssue(id: string, relatedId?: string): boolean {
+      const target = visibleTarget(id)
+      if (!target || destroyed) return false
+      if (stage.clientHeight !== view.clientHeight) size()
+      cancelReadingRequest()
+      readingPort = undefined
+      const related = relatedId ? visibleTarget(relatedId) : undefined
+      const partner = related && compareOverlapBounds(target, related) ? related : undefined
+      const overlapBounds = partner ? () => compareOverlapBounds(target, partner) : undefined
+      if (!reveal(id, false, target, undefined, { overlapBounds, fitTarget: !!partner }))
+        return false
+      const page = target.ownerDocument.scrollingElement
+      if (page) {
+        const box = overlapBounds?.() ?? target.getBoundingClientRect()
+        const width = page.clientWidth
+        if (partner && box.width <= width && box.left < 0) page.scrollLeft += box.left
+        else if (partner && box.width <= width && box.right > width)
+          page.scrollLeft += box.right - width
+        else if (box.left >= width) page.scrollLeft += box.left - 12
+        else if (box.right <= 0) page.scrollLeft += box.right - width + 12
+      }
+      const overlap = overlapBounds?.()
+      if (overlap && zoom !== 'fit' && overlap.width * scale <= view.clientWidth) {
+        const left = Math.max(0, overlap.left * scale)
+        const right = overlap.right * scale
+        if (left < view.scrollLeft) view.scrollLeft = left
+        else if (right > view.scrollLeft + view.clientWidth)
+          view.scrollLeft = right - view.clientWidth
+      }
+      layoutMarker ??= createStylePreviewMarker(
+        stage,
+        () => scale,
+        'data-sigil-layout-issue-target',
+      )
+      layoutMarker.show(target)
+      if (partner) {
+        overlapMarker ??= createCompareOverlapMarker(stage, () => scale)
+        overlapMarker.show(target, partner)
+      } else overlapMarker?.show()
+      return true
+    },
+    clearLayoutIssue,
     revealSearchComponent(id: string): boolean {
       const target = searchableTarget(id)
       if (!target) return false

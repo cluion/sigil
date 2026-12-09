@@ -105,6 +105,28 @@ describe('selected component commands', () => {
     expect(engine.getTree().children?.at(-1)).toMatchObject({ tagName: 'h2', content: '流程' })
   })
 
+  it('disables pasting a form into a form and allows the same clipboard outside', async () => {
+    const form = {
+      id: 'registration',
+      type: 'section',
+      tagName: 'form',
+      children: [{ id: 'field', type: 'text', tagName: 'input' }],
+    }
+    const engine = createEngine({
+      doc: { version: 1, root: { id: 'root', type: 'root', children: [form] } },
+    })
+    const ctx = ctxOf(engine)
+    const registry = createCommandRegistry(createDefaultEditingCommands())
+    engine.select(form.id)
+    await registry.run('copy', ctx)
+    engine.select('field')
+    expect(await registry.run('paste', ctx)).toBe(false)
+    expect(engine.canUndo()).toBe(false)
+    engine.select(form.id)
+    expect(await registry.run('paste', ctx)).toBe(true)
+    expect(engine.getTree().children?.map(({ tagName }) => tagName)).toEqual(['form', 'form'])
+  })
+
   it('keeps each duplicate and pasted section linked to itself across undo and redo', async () => {
     const source = {
       id: 'activity',
@@ -406,6 +428,17 @@ describe('matchShortcut', () => {
     expect(
       matchShortcut('mod+shift+z', new KeyboardEvent('keydown', { key: 'z', ctrlKey: true })),
     ).toBe(false)
+  })
+
+  it('matches a modified Mac letter using its physical key when Option changes the character', () => {
+    const mac = { metaKey: true, altKey: true, key: '˚', code: 'KeyK' }
+    const press = (init: KeyboardEventInit) =>
+      matchShortcut('mod+alt+k', new KeyboardEvent('keydown', init))
+    expect(press(mac)).toBe(true)
+    expect(press({ ...mac, key: 'j' })).toBe(false)
+    expect(press({ ...mac, code: 'KeyJ' })).toBe(false)
+    expect(press({ ...mac, metaKey: false, ctrlKey: true })).toBe(false)
+    expect(press({ ctrlKey: true, altKey: true, key: 'k' })).toBe(true)
   })
 
   it('Delete 不吃 mod', () => {

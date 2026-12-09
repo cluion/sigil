@@ -1,4 +1,5 @@
 import {
+  createId,
   findComponentPath,
   findNode,
   type ComponentNode,
@@ -7,6 +8,7 @@ import {
   type ReactiveI18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
+import { openComponentCssDialog } from './component-css-dialog.js'
 import {
   openDeviceDeclarationComparison,
   type DeclarationComparisonReturn,
@@ -14,10 +16,12 @@ import {
 } from './device-declaration-comparison.js'
 import {
   deviceDeclarations,
+  hasDeviceDeclarations,
   openDeviceDeclarationsDialog,
   ownDeviceStyle,
 } from './device-declarations-dialog.js'
 import { uiText } from './i18n.js'
+import { openPastedStyleDialog } from './pasted-style-dialog.js'
 import { deviceLabel, updateDeviceStyle } from './style-device.js'
 import type { StyleFieldLocation } from './style-search.js'
 
@@ -31,8 +35,10 @@ export function mountDeviceStyleDeclarations(
   options: {
     signal: AbortSignal
     i18n?: I18n
+    canvasFrame?: HTMLIFrameElement
     onReveal?: (device: ResponsiveDevice, property: string) => void
     comparison: DeclarationComparisonSession
+    acceptsStyleDeclaration?(property: string, value: string): boolean
   },
 ) {
   const { signal, i18n, onReveal, comparison } = options
@@ -60,9 +66,16 @@ export function mountDeviceStyleDeclarations(
   const batch = doc.createElement('button')
   const copy = doc.createElement('button')
   const compare = doc.createElement('button')
+  const exportCss = doc.createElement('button')
+  const paste = doc.createElement('button')
+  const clearStyles = doc.createElement('button')
   batch.type = 'button'
   copy.type = 'button'
   compare.type = 'button'
+  exportCss.type = 'button'
+  paste.type = 'button'
+  clearStyles.type = 'button'
+  clearStyles.className = 'sigil-btn'
   const locale =
     (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
   const english = /^en(?:-|$)/i.test(locale)
@@ -74,15 +87,28 @@ export function mountDeviceStyleDeclarations(
   copy.textContent = uiText(
     i18n,
     'style.declarations_copy_open',
-    english ? 'Copy to another device' : '複製到其他裝置',
+    english ? 'Copy to other devices' : '複製到其他裝置',
   )
   compare.textContent = uiText(
     i18n,
     'style.declaration_comparison_open',
     english ? 'Compare devices' : '對照裝置宣告',
   )
+  clearStyles.textContent =
+    device === 'desktop'
+      ? uiText(i18n, 'style.clear_desktop', '清除桌面樣式')
+      : `${uiText(i18n, 'style.clear', '清除')} ${deviceLabel(device, i18n)} ${uiText(i18n, 'style.override', '覆寫')}`
   compare.setAttribute('aria-haspopup', 'dialog')
   compare.hidden = true
+  exportCss.setAttribute('aria-haspopup', 'dialog')
+  exportCss.hidden = true
+  exportCss.textContent = uiText(i18n, 'style.copy_css_copy', english ? 'Copy CSS' : '複製 CSS')
+  paste.setAttribute('aria-haspopup', 'dialog')
+  paste.textContent = uiText(
+    i18n,
+    'style.paste_title',
+    english ? 'Paste CSS declarations' : '貼上 CSS 宣告',
+  )
   const resume = doc.createElement('button')
   resume.type = 'button'
   resume.className = 'sigil-btn sigil-return-declaration-comparison'
@@ -98,7 +124,7 @@ export function mountDeviceStyleDeclarations(
   const feedback = doc.createElement('p')
   feedback.className = 'sigil-device-declarations-feedback'
   feedback.setAttribute('role', 'status')
-  actions.append(compare, copy, batch)
+  actions.append(compare, copy, batch, exportCss, paste)
   details.append(summary, list, empty, actions, feedback)
   context.after(details)
 
@@ -108,14 +134,18 @@ export function mountDeviceStyleDeclarations(
   }
 
   function openComparison(trigger: HTMLButtonElement, returnState?: DeclarationComparisonReturn) {
+    if (compare.hidden) return
     openDeviceDeclarationComparison({
       engine,
       nodeId: node.id,
+      device,
       trigger,
       fallback: summary,
       signal,
       findField,
+      canvasFrame: options.canvasFrame,
       returnState,
+      acceptsStyleDeclaration: options.acceptsStyleDeclaration,
       reveal:
         onReveal &&
         ((visit) => {
@@ -143,14 +173,39 @@ export function mountDeviceStyleDeclarations(
     },
     { signal },
   )
+  exportCss.addEventListener(
+    'click',
+    () => {
+      if (!details.open || exportCss.hidden) return
+      openComponentCssDialog({ engine, nodeId: node.id, device, trigger: exportCss, signal, i18n })
+    },
+    { signal },
+  )
+  paste.addEventListener(
+    'click',
+    () => {
+      if (!details.open || paste.disabled) return
+      openPastedStyleDialog({
+        engine,
+        nodeId: node.id,
+        device,
+        trigger: paste,
+        signal,
+        canvasFrame: options.canvasFrame,
+        accepts: options.acceptsStyleDeclaration,
+        i18n,
+      })
+    },
+    { signal },
+  )
 
-  for (const trigger of [copy, batch]) {
+  for (const trigger of [copy, batch, clearStyles]) {
     trigger.setAttribute('aria-haspopup', 'dialog')
-    trigger.hidden = true
+    trigger.hidden = trigger !== clearStyles
     trigger.addEventListener(
       'click',
       () => {
-        if (trigger.disabled || trigger.hidden || !details.open) return
+        if (trigger.disabled || trigger.hidden || (trigger !== clearStyles && !details.open)) return
         feedback.textContent = ''
         openDeviceDeclarationsDialog({
           engine,
@@ -160,14 +215,26 @@ export function mountDeviceStyleDeclarations(
           trigger,
           fallback: summary,
           signal,
+          canvasFrame: options.canvasFrame,
+          selectAllInitially: trigger === clearStyles,
           ...(trigger === copy && {
             copy: {
-              onApplied(destination) {
+              onApplied(destinations, operation) {
+                const names = destinations.map((item) => deviceLabel(item, i18n))
+                const moving = operation === 'move'
+                const captions = moving
+                  ? [
+                      '已將宣告從{source}移動到{device}。',
+                      'Moved declarations from {source} to {device}.',
+                    ]
+                  : ['已將宣告複製到{device}。', 'Copied declarations to {device}.']
                 feedback.textContent = uiText(
                   i18n,
-                  'style.declarations_copy_applied',
-                  english ? 'Copied declarations to {device}.' : '已將宣告複製到{device}。',
-                ).replace('{device}', deviceLabel(destination, i18n))
+                  moving ? 'style.declarations_move_applied' : 'style.declarations_copy_applied',
+                  captions[english ? 1 : 0]!,
+                )
+                  .replace('{source}', () => deviceLabel(device, i18n))
+                  .replace('{device}', () => names.join(english ? ' and ' : '與'))
               },
             },
           }),
@@ -215,9 +282,49 @@ export function mountDeviceStyleDeclarations(
         })
         buttons.push(name)
       }
-      const storedValue = doc.createElement('code')
+      const storedValue = doc.createElement('button')
+      storedValue.type = 'button'
+      storedValue.disabled = paste.disabled
       storedValue.className = 'sigil-device-declarations-value'
-      storedValue.textContent = value
+      storedValue.dataset.declaration = property
+      storedValue.dataset.action = 'edit'
+      const rawValue = doc.createElement('code')
+      rawValue.id = 'sigil-declaration-value-' + createId()
+      rawValue.textContent = value
+      storedValue.append(rawValue)
+      storedValue.setAttribute('aria-describedby', rawValue.id)
+      storedValue.setAttribute('aria-haspopup', 'dialog')
+      storedValue.setAttribute(
+        'aria-label',
+        uiText(
+          i18n,
+          'style.declarations_edit_property',
+          english ? 'Edit {property} declaration' : '編輯 {property} 宣告',
+        ).replace('{property}', () => property),
+      )
+      storedValue.addEventListener('click', () => {
+        if (storedValue.disabled || !details.open) return
+        openPastedStyleDialog({
+          engine,
+          nodeId: node.id,
+          device,
+          property,
+          trigger: storedValue,
+          signal,
+          canvasFrame: options.canvasFrame,
+          accepts: options.acceptsStyleDeclaration,
+          fallbackFocus() {
+            if (!details.open) return summary
+            return (
+              [
+                ...list.querySelectorAll<HTMLButtonElement>('button[data-action="edit"]:enabled'),
+              ].find((item) => item.dataset.declaration === property) ?? summary
+            )
+          },
+          i18n,
+        })
+      })
+      buttons.push(storedValue)
       const remove = doc.createElement('button')
       remove.type = 'button'
       remove.disabled = !!current.locked
@@ -276,11 +383,12 @@ export function mountDeviceStyleDeclarations(
     declarations = deviceDeclarations(next, device)
     batch.hidden = declarations.length < 2
     copy.hidden = !declarations.length
-    actions.hidden = compare.hidden = !(['desktop', 'tablet', 'mobile'] as const).some(
-      (item) => deviceDeclarations(next, item).length,
-    )
-    batch.disabled = copy.disabled =
-      !copy.hidden && findComponentPath(engine.getTree(), node.id).some((layer) => layer.locked)
+    compare.hidden = exportCss.hidden = !hasDeviceDeclarations(next)
+    paste.disabled =
+      batch.disabled =
+      copy.disabled =
+        findComponentPath(engine.getTree(), node.id).some((layer) => layer.locked)
+    clearStyles.disabled = copy.hidden || copy.disabled
     count.textContent = String(declarations.length)
     if (!details.open || pending) return
     pending = true
@@ -306,5 +414,10 @@ export function mountDeviceStyleDeclarations(
     ;(row ?? summary).focus({ preventScroll })
   }
 
-  return { refresh, reveal }
+  return {
+    refresh,
+    reveal,
+    clearStyles,
+    openComparison: (trigger: HTMLButtonElement) => openComparison(trigger, savedComparison()),
+  }
 }

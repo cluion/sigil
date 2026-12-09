@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { pathToFileURL } from 'node:url'
+import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 import { readWorkshopPhoto } from './workshop-photo'
 
@@ -53,6 +54,158 @@ function expectSameLayout(
       )
     }
   }
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? 'SDK 320 px 圖片批次連結' : 'Studio 鍵盤圖片批次連結', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 800 }, hasTouch: touch })
+
+    test('從圖片前往同網址的連結，保留圖片版面與未套用的草稿', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.route('**/batch-poster.webp', (route) =>
+        route.fulfill({ path: 'examples/laravel/public/workshop-printmaking.webp' }),
+      )
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      const old = 'https://bookings.example/register'
+      const next = 'https://bookings.example/summer'
+      await page.evaluate((href) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'batch-poster',
+              type: 'image',
+              attributes: { src: '/batch-poster.webp', alt: 'Workshop poster' },
+              style: { display: 'block', width: '190px' },
+            },
+            {
+              id: 'booking',
+              type: 'text',
+              tagName: 'a',
+              content: 'Reserve a seat',
+              attributes: { href },
+            },
+            {
+              id: 'archive',
+              type: 'text',
+              tagName: 'a',
+              content: 'Archive',
+              locked: true,
+              attributes: { href },
+            },
+          ],
+        })
+        engine.select('batch-poster')
+      }, old)
+      const run = (id: string) =>
+        page.evaluate(
+          (command) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(command),
+          id,
+        )
+      if (touch) await run('open-component-properties')
+      const t = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const address = page.getByRole('textbox', { name: t('圖片連結', 'Image link'), exact: true })
+      const shortcut = button(page, t('更換相同網址', 'Replace matching addresses'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const poster = canvas.getByRole('img', { name: 'Workshop poster', exact: true })
+      const wrapper = canvas.locator('a:has(> [data-sigil-id="batch-poster"])')
+      await expect(shortcut).toBeHidden()
+      await address.fill(old)
+      await address.press('Enter')
+      await expect(wrapper).toHaveAttribute('href', old)
+      const linkId = (await wrapper.getAttribute('data-sigil-id'))!
+      const layout = (await wrapper.getAttribute('style'))!
+      expect(linkId).toBeTruthy()
+      await expect(poster).toHaveCSS('width', '190px')
+      await address.fill(next)
+      await use(shortcut)
+      const batch = page.getByRole('dialog', {
+        name: t('批次更換連結網址', 'Replace link addresses'),
+        exact: true,
+      })
+      const check = (name: string) => batch.getByRole('checkbox', { name, exact: true })
+      await expect(check('Workshop poster')).toBeChecked()
+      await expect(check('Reserve a seat')).toBeChecked()
+      await expect(check('Archive')).toBeDisabled()
+      const previewButton = batch.getByRole('button', {
+        name: t('預覽「Workshop poster」的位置', 'Preview “Workshop poster” location'),
+      })
+      await use(previewButton)
+      const sourcePreview = page.getByRole('dialog', {
+        name: t('預覽連結來源', 'Preview link source'),
+        exact: true,
+      })
+      const devices = sourcePreview.getByRole('combobox', { name: t('預覽裝置', 'Preview device') })
+      await devices.selectOption('mobile')
+      const previewFrame = sourcePreview.locator('iframe')
+      await expect(previewFrame).toHaveAttribute('sandbox', 'allow-same-origin')
+      await expect
+        .poll(() =>
+          previewFrame.evaluate((iframe: HTMLIFrameElement) => {
+            const source = iframe.contentDocument?.querySelector('[data-repair-source-location]')
+            const image = source?.querySelector('img')
+            return {
+              sourceId: source?.getAttribute('data-sigil-id'),
+              visiblePoster:
+                image?.getAttribute('alt') === 'Workshop poster' &&
+                image.getClientRects().length > 0,
+            }
+          }),
+        )
+        .toEqual({ sourceId: linkId, visiblePoster: true })
+      const include = sourcePreview.getByRole('checkbox', {
+        name: t('納入本次更新', 'Include in this update'),
+      })
+      if (touch) await include.uncheck()
+      await use(
+        sourcePreview.getByRole('button', {
+          name: t('返回連結位置', 'Back to link locations'),
+          exact: true,
+        }),
+      )
+      await expect(previewButton).toBeFocused()
+      await expect(check('Workshop poster')).toBeChecked({ checked: !touch })
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('shared-image-link-320.png'),
+          animations: 'disabled',
+        })
+      await use(
+        batch.getByRole('button', { name: t('設定新目的地', 'Set new destination'), exact: true }),
+      )
+      const change = page.getByRole('dialog', {
+        name: t('批次修改連結', 'Change link destinations'),
+      })
+      await expect(change.getByRole('textbox', { name: t('網站網址', 'Web address') })).toHaveValue(
+        next,
+      )
+      await use(
+        change.getByRole('button', { name: t('套用目的地', 'Apply destination'), exact: true }),
+      )
+      await expect(batch).toBeHidden()
+      await expect(address).toBeFocused()
+      await expect(address).toHaveValue(next)
+      await expect(wrapper).toHaveAttribute('href', touch ? old : next)
+      await expect(wrapper).toHaveAttribute('data-sigil-id', linkId)
+      await expect(wrapper).toHaveAttribute('style', layout)
+      await expect(poster).toHaveAttribute('src', '/batch-poster.webp')
+      await expect(canvas.getByRole('link', { name: 'Reserve a seat' })).toHaveAttribute(
+        'href',
+        next,
+      )
+      await expect(canvas.getByRole('link', { name: 'Archive' })).toHaveAttribute('href', old)
+      expect(await run('undo')).toBe(true)
+      await expect(wrapper).toHaveAttribute('href', old)
+      await expect(canvas.getByRole('link', { name: 'Reserve a seat' })).toHaveAttribute(
+        'href',
+        old,
+      )
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
+    })
+  })
 }
 
 for (const viewport of [
@@ -195,6 +348,26 @@ for (const viewport of [
       await expect(wrapper).not.toHaveAttribute('target', '_blank')
       await expect(wrapper).toHaveAttribute('data-sigil-id', wrapperId!)
       await expect(address).toHaveValue('#event-info')
+      const naming = settings.locator('.sigil-image-link-field .sigil-link-name-field')
+      const name = naming.getByRole('textbox', { name: '自訂連結名稱', exact: true })
+      const applyName = naming.getByRole('button', { name: '套用名稱', exact: true })
+      const linkName = '查看秋日工作坊活動資訊'
+      await activate(naming.locator('summary'))
+      await expect(naming.getByRole('status')).toContainText(alt)
+      await name.fill(linkName)
+      await activate(applyName)
+      await expect(frame(page).getByRole('link', { name: linkName, exact: true })).toHaveAttribute(
+        'href',
+        '#event-info',
+      )
+      await expect(image).toHaveAttribute('alt', alt)
+      await name.clear()
+      await activate(applyName)
+      await expect(wrapper).not.toHaveAttribute('aria-label')
+      await expect(frame(page).getByRole('link', { name: alt, exact: true })).toBeVisible()
+      await name.fill(linkName)
+      await name.press('Enter')
+      await expect(wrapper).toHaveAttribute('aria-label', linkName)
       if (info.project.name === 'chromium') {
         await address.scrollIntoViewIfNeeded()
         if (compact) {
@@ -220,6 +393,7 @@ for (const viewport of [
       await activate(undo)
       await expect(wrapper).toHaveAttribute('href', '#event-info')
       await expect(wrapper).toHaveAttribute('data-sigil-id', wrapperId!)
+      await expect(wrapper).toHaveAttribute('aria-label', linkName)
       await activate(save)
       await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
         '活動頁已儲存到此瀏覽器。',
@@ -272,7 +446,7 @@ for (const viewport of [
           await reader.route(/^https?:/, (route) => route.abort())
           const offline = await reader.newPage()
           await offline.goto(pathToFileURL(file).href)
-          const link = offline.getByRole('link', { name: alt, exact: true })
+          const link = offline.getByRole('link', { name: linkName, exact: true })
           await expect(link).toHaveAttribute('href', '#event-info')
           const decoded = await readWorkshopPhoto(link.getByRole('img', { name: alt, exact: true }))
           await offline.getByRole('link', { name: '查看活動資訊', exact: true }).focus()

@@ -6,6 +6,7 @@ import {
   type ComponentNode,
   type Engine,
   type I18n,
+  type ImageSourceDevice,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
@@ -14,21 +15,34 @@ import { attribute, attributeKey } from './link-destination.js'
 import { isOpaqueComponent } from './component-name.js'
 import { openMediaPicker } from './media-picker.js'
 import { collectPageImages, type PreparePageImageLocation } from './page-images.js'
-import { createMobileImageField } from './mobile-image-field.js'
-import { planImageSourceReplacement } from './image-source-replacement.js'
-import { measureCanvasImage } from './image-framing-preview.js'
+import { reviewDecorativeImageEdits } from './page-image-alt.js'
+import { createResponsiveImageField } from './mobile-image-field.js'
+import {
+  planImageSourceReplacement,
+  renderedImageSourceId,
+  type ImageSourceReplacementRow,
+} from './image-source-replacement.js'
+import { measureCanvasImage, sameImageFrame } from './image-framing-preview.js'
+import { hasFramedSize } from './image-source-crop-preview.js'
+import { compareImageUrl, decodedCompareImage } from './compare-image-sources.js'
+import type { CompareImageSourceChange } from './device-compare-frame.js'
+import type {
+  ImageSourceCanvasScope,
+  ImageSourceLayout,
+  ImageSourceReview,
+} from './image-source-replacement-dialog.js'
 import { previewSectionAvailable } from './preview-sections.js'
 import {
   isMobileImageUrl,
-  readMobileImageSource,
-  setMobileImageSource,
+  readResponsiveImageSourceState,
+  setResponsiveImageSource,
   type MobileImageOptions,
 } from './mobile-image-source.js'
 
 export type ReplaceImage = (
   id: string,
   trigger: HTMLElement,
-  source?: 'default' | 'mobile',
+  source?: 'default' | ImageSourceDevice,
 ) => (() => void) | undefined
 interface ImageOptions extends MobileImageOptions {
   canvasFrame?: HTMLIFrameElement
@@ -45,9 +59,10 @@ export function createImageReplacement(
 ) {
   let close: (() => void) | undefined
   let destroyed = false
-  function open(id: string, trigger: HTMLElement, mode: 'default' | 'legacy' | 'mobile') {
-    const mobile = mode === 'mobile'
-    const mobileSource = () => readMobileImageSource(engine.getTree(), id, opts)
+  function open(id: string, trigger: HTMLElement, mode: 'default' | 'legacy' | ImageSourceDevice) {
+    const deviceSource = mode === 'default' || mode === 'legacy' ? undefined : mode
+    const responsiveSource = () =>
+      deviceSource ? readResponsiveImageSourceState(engine.getTree(), id, deviceSource, opts) : null
     function target() {
       if (destroyed || engine.getSelection() !== id) return
       const tree = engine.getTree()
@@ -61,7 +76,7 @@ export function createImageReplacement(
       )
         return
       if (engine.getTree() !== tree || engine.getSelection() !== id) return
-      if (mobile) return mobileSource()?.canEdit ? node : undefined
+      if (deviceSource) return responsiveSource()?.canEdit ? node : undefined
       if (
         supportsImageFraming(node) ||
         (mode === 'legacy' && !!opts?.assets && node.type === 'image')
@@ -72,12 +87,13 @@ export function createImageReplacement(
     if (!node) return
     if (close) return close
     trigger.focus({ preventScroll: true })
-    const panel = mobile ? trigger.closest('.sigil-mobile-image')?.parentElement : null
+    const panel = deviceSource ? trigger.closest('.sigil-mobile-image')?.parentElement : null
     const sourceUrl = (image: ComponentNode) =>
-      mobile ? (mobileSource()?.url ?? undefined) : attribute(image, 'src')
+      deviceSource ? (responsiveSource()?.url ?? undefined) : attribute(image, 'src')
     const url = sourceUrl(node)
     const original = engine.getTree()
     let plan: ReturnType<typeof planImageSourceReplacement> | null | undefined
+    let blockedDecoration: 'name-required' | 'other-name' | null | undefined
     function currentTarget() {
       const image = target()
       return image && sourceUrl(image) === url ? image : undefined
@@ -89,7 +105,7 @@ export function createImageReplacement(
     function select(nextUrl: string) {
       const current = currentTarget()
       if (!current) return
-      if (mobile) setMobileImageSource(engine, id, nextUrl, opts)
+      if (deviceSource) setResponsiveImageSource(engine, id, deviceSource, nextUrl, opts)
       else if (url !== nextUrl)
         engine.update(id, { attributes: { [attributeKey(current, 'src')]: nextUrl } })
     }
@@ -99,7 +115,7 @@ export function createImageReplacement(
       preparePageImageLocation: opts?.preparePageImageLocation,
       i18n: opts?.i18n,
       currentUrl: url,
-      prepareSourceReview(item) {
+      prepareSourceReview(item, scope, preview) {
         if (
           !engine.replaceImageSources ||
           !url ||
@@ -109,63 +125,253 @@ export function createImageReplacement(
           opts?.acceptsImageAttribute?.('src', item.url) === false
         )
           return
-        plan ??= planImageSourceReplacement(original, url, opts) ?? null
-        if (!plan || plan.targetCount < 2) return
-        const { item: current, rows } = plan
+        const source = url
+        plan ??= planImageSourceReplacement(original, source, opts) ?? null
+        if (!plan || (scope !== 'current' && plan.targetCount < 2)) return
+        const { item: current } = plan
+        let rows = plan.rows
+        const canvasFrame = opts?.canvasFrame
         const device = getDevice?.()
         const acceptsFocus = ({ x, y }: { x: number; y: number }) =>
           opts?.acceptsStyleDeclaration?.('object-position', `${x}% ${y}%`) !== false
+
+        function canvasImages(doc: Document) {
+          return new Map(
+            Array.from(doc.querySelectorAll<HTMLImageElement>('img[data-sigil-id]'), (image) => [
+              image.dataset.sigilId!,
+              image,
+            ]),
+          )
+        }
+
+        function displayedSourceId(row: ImageSourceReplacementRow, image: HTMLImageElement) {
+          const id = renderedImageSourceId(image)
+          return id && row.sources.some(({ target }) => target?.[0] === id) ? id : undefined
+        }
+
+        function readCanvasSources(): ImageSourceCanvasScope | undefined {
+          const doc = canvasFrame?.contentDocument
+          const width = canvasFrame?.contentWindow?.innerWidth
+          if (engine.getTree() !== original || !canvasFrame?.isConnected || !doc || !width) return
+          const images = canvasImages(doc)
+          let resolved: string
+          try {
+            resolved = new URL(source, doc.baseURI).href
+          } catch {
+            return
+          }
+          const concealed = new Map<Element, boolean>()
+          const ids = new Set<string>()
+          for (const row of rows) {
+            const image = images.get(row.componentId)
+            if (
+              !image?.complete ||
+              !image.naturalWidth ||
+              !image.naturalHeight ||
+              image.currentSrc !== resolved ||
+              image.closest('[data-sigil-hidden="1"]') ||
+              !previewSectionAvailable(image, concealed)
+            )
+              continue
+            const id = displayedSourceId(row, image)
+            if (!id) continue
+            const bounds = image.getBoundingClientRect()
+            if (bounds.width > 0 && bounds.height > 0) ids.add(id)
+          }
+          return { width, ids }
+        }
+
+        function readFrame(
+          row: ImageSourceReplacementRow,
+          images?: ReadonlyMap<string, HTMLImageElement>,
+          concealed?: Map<Element, boolean>,
+        ) {
+          if (engine.getTree() !== original) return
+          const doc = canvasFrame?.contentDocument
+          const image = images
+            ? images.get(row.componentId)
+            : doc?.querySelector<HTMLImageElement>(
+                'img[data-sigil-id="' + CSS.escape(row.componentId) + '"]',
+              )
+          if (!image || !previewSectionAvailable(image, concealed)) return
+          const sourceId = displayedSourceId(row, image)
+          if (!sourceId) return
+          const frame = measureCanvasImage(image)
+          if (
+            !frame ||
+            !Number.isFinite(frame.frame.width) ||
+            !Number.isFinite(frame.frame.height) ||
+            frame.frame.width <= 0 ||
+            frame.frame.height <= 0
+          )
+            return { sourceId }
+          try {
+            if (frame.src === new URL(source, image.ownerDocument.baseURI).href)
+              return { sourceId, frame }
+          } catch {
+            // The canvas did not display the authored reference as a URL.
+          }
+          return { sourceId }
+        }
+        function prepareLayout(
+          ids: ReadonlySet<string>,
+          single?: { sourceId: string; frame: ReturnType<typeof measureCanvasImage> },
+        ): ImageSourceLayout | undefined {
+          const canvasDoc = canvasFrame?.contentDocument
+          const viewportWidth = canvasFrame?.contentWindow?.innerWidth
+          if (!device || !canvasFrame?.isConnected || !canvasDoc || !viewportWidth) return
+          const origin = trigger.ownerDocument.location.origin
+          const decoded = preview && decodedCompareImage(preview, origin, 'sigil-still-replacement')
+          if (!compareImageUrl(item.url, canvasDoc.baseURI, origin, decoded)) return
+          const still = preview && decoded ? { image: preview, decoded } : undefined
+          const draftImageSources = new Map<string, CompareImageSourceChange>()
+          const projected: ImageSourceReplacementRow[] = []
+          const images = single ? undefined : canvasImages(canvasDoc)
+          const concealed = new Map<Element, boolean>()
+          for (const row of rows) {
+            if (!row.sources.some(({ target }) => target && ids.has(target[0]))) continue
+            const measured = single ?? readFrame(row, images, concealed)
+            if (!measured?.frame || !ids.has(measured.sourceId)) continue
+            const slot = row.sources.find(({ target }) => target?.[0] === measured.sourceId)
+            if (!slot) continue
+            projected.push(row)
+            draftImageSources.set(measured.sourceId, {
+              imageId: row.componentId,
+              attribute: slot.variant === 'default' ? 'src' : 'srcset',
+              url: item.url,
+              still,
+            })
+          }
+          if (!draftImageSources.size) return
+          return {
+            canvasFrame,
+            device,
+            viewportWidth,
+            root: original,
+            rows: projected,
+            draftImageSources,
+            matchesCanvas: () =>
+              canvasFrame.contentDocument === canvasDoc &&
+              canvasFrame.contentWindow?.innerWidth === viewportWidth &&
+              getDevice?.() === device &&
+              engine.getTree() === original,
+            readStylesheets() {
+              return engine.toJSON().stylesheets
+            },
+          }
+        }
+        let singleFrame: ImageSourceReview['singleFrame']
+        let singleLayout: ImageSourceReview['singleLayout']
+        if (scope === 'current') {
+          const row = rows.find(({ componentId }) => componentId === id)
+          const slot = row?.sources.find(({ variant }) => variant === (deviceSource ?? 'default'))
+          if (!row || !slot?.target) return
+          const measured = readFrame(row)
+          if (!measured?.frame || measured.sourceId !== slot.target[0]) return
+          const currentRow = { ...row, variant: slot.variant, sources: [slot] }
+          rows = [currentRow]
+          const single = { row: currentRow, sourceId: measured.sourceId, frame: measured.frame }
+          if (hasFramedSize(measured.frame)) singleFrame = single
+          else {
+            const layout = prepareLayout(new Set([measured.sourceId]), measured)
+            if (!layout) return
+            singleLayout = { ...single, ...layout }
+          }
+        }
+        const single = singleFrame ?? singleLayout
+        const description: ImageSourceReview['description'] =
+          single && engine.replaceImageSourceWithAlt
+            ? {
+                current: attribute(node, 'alt'),
+                check(value) {
+                  try {
+                    if (opts?.acceptsImageAttribute?.('alt', value) === false) return 'alt_invalid'
+                  } catch {
+                    return 'alt_invalid'
+                  }
+                  if (value !== '') return
+                  if (blockedDecoration === undefined)
+                    blockedDecoration =
+                      reviewDecorativeImageEdits(original, new Map([[id, '']]), opts).get(id) ??
+                      null
+                  if (blockedDecoration === 'name-required') return 'alt_name_required'
+                  if (blockedDecoration === 'other-name') return 'alt_other_name'
+                },
+              }
+            : undefined
         return {
           current,
           rows,
+          singleFrame,
+          singleLayout,
+          prepareLayout: !single && device && canvasFrame ? prepareLayout : undefined,
+          canvasSources:
+            !single && canvasFrame ? { frame: canvasFrame, read: readCanvasSources } : undefined,
+          description,
           ...(device && { focus: { device, accepts: acceptsFocus } }),
-          readFrame(row) {
-            if (engine.getTree() !== original) return
-            const doc = opts?.canvasFrame?.contentDocument
-            const image = doc?.querySelector<HTMLImageElement>(
-              'img[data-sigil-id="' + CSS.escape(row.componentId) + '"]',
-            )
-            if (!image || !previewSectionAvailable(image)) return
-            const frame = measureCanvasImage(image)
-            if (
-              !frame ||
-              !Number.isFinite(frame.frame.width) ||
-              !Number.isFinite(frame.frame.height) ||
-              frame.frame.width <= 0 ||
-              frame.frame.height <= 0
-            )
-              return
-            try {
-              if (frame.src === new URL(url, image.ownerDocument.baseURI).href) return frame
-            } catch {
-              // The canvas did not display the authored reference as a URL.
-            }
-          },
-          apply(ids, positions) {
+          readFrame,
+          apply(ids, positions, alt) {
             if (
               !currentTarget() ||
               engine.getTree() !== original ||
               opts?.acceptsImageAttribute?.('src', item.url) === false
             )
               return false
-            const targets = new Map(
-              rows.filter((row) => ids.has(row.componentId)).flatMap((row) => row.targets),
-            )
-            const focus = device && positions?.size ? { device, positions } : undefined
             if (
-              focus &&
+              single &&
               (device !== getDevice?.() ||
-                [...focus.positions.values()].some((point) => !acceptsFocus(point)))
+                !sameImageFrame(single.frame, readFrame(single.row)?.frame) ||
+                (singleLayout && !singleLayout.matchesCanvas()))
             )
               return false
-            return engine.replaceImageSources?.(original, url, item.url, targets, focus) ?? false
+            const targets = new Map(
+              rows.flatMap((row) =>
+                row.sources.flatMap(({ target }) => (target && ids.has(target[0]) ? [target] : [])),
+              ),
+            )
+            if (targets.size !== ids.size) return false
+            let focus
+            if (device && positions?.size) {
+              if (device !== getDevice?.()) return false
+              const points = new Map<string, { x: number; y: number }>()
+              for (const row of rows) {
+                const draft = positions.get(row.componentId)
+                if (!draft) continue
+                if (
+                  !targets.has(draft.sourceId) ||
+                  readFrame(row)?.sourceId !== draft.sourceId ||
+                  !acceptsFocus(draft.point)
+                )
+                  return false
+                points.set(row.componentId, draft.point)
+              }
+              if (points.size !== positions.size) return false
+              focus = { device, positions: points }
+            }
+            if (alt !== undefined) {
+              if (!single || !description || description.check(alt)) return false
+              const sourceId = single.sourceId
+              const key = targets.get(sourceId)
+              if (!key) return false
+              return (
+                engine.replaceImageSourceWithAlt?.(
+                  original,
+                  source,
+                  item.url,
+                  [sourceId, key],
+                  { imageId: id, value: alt },
+                  focus,
+                ) ?? false
+              )
+            }
+            return engine.replaceImageSources?.(original, source, item.url, targets, focus) ?? false
           },
         }
       },
       onPick: (item) => select(item.url),
-      onSelectUrl: mobile || supportsImageFraming(node) ? select : undefined,
+      onSelectUrl: deviceSource || supportsImageFraming(node) ? select : undefined,
       acceptsImageAttribute: (name, value) =>
-        (!mobile || name !== 'src' || isMobileImageUrl(value)) &&
+        (!deviceSource || name !== 'src' || isMobileImageUrl(value)) &&
         opts?.acceptsImageAttribute?.(name, value) !== false,
       onClose() {
         unsubscribe()
@@ -179,7 +385,7 @@ export function createImageReplacement(
             )
               return
             panel
-              .querySelector<HTMLButtonElement>('[data-mobile-image-pick]')
+              .querySelector<HTMLButtonElement>(`[data-responsive-image-pick="${deviceSource}"]`)
               ?.focus({ preventScroll: true })
           })
       },
@@ -188,10 +394,16 @@ export function createImageReplacement(
     return close
   }
   return {
-    replaceImage: (id: string, trigger: HTMLElement, source: 'default' | 'mobile' = 'default') =>
-      open(id, trigger, source),
-    replaceImageAttributes: (id: string, trigger: HTMLElement, source?: 'default' | 'mobile') =>
-      open(id, trigger, source === 'mobile' ? source : 'legacy'),
+    replaceImage: (
+      id: string,
+      trigger: HTMLElement,
+      source: 'default' | ImageSourceDevice = 'default',
+    ) => open(id, trigger, source),
+    replaceImageAttributes: (
+      id: string,
+      trigger: HTMLElement,
+      source?: 'default' | ImageSourceDevice,
+    ) => open(id, trigger, source && source !== 'default' ? source : 'legacy'),
     destroy() {
       destroyed = true
       close?.()
@@ -214,16 +426,25 @@ export function createImageFields(
   wrap.className = 'sigil-field'
   const label = document.createElement('label')
   label.className = 'sigil-field-label'
-  function labelDefaultSource(hasMobileImage: boolean) {
-    const text = hasMobileImage
+  const overrides = new Set<ImageSourceDevice>()
+  function syncLabel(device: ImageSourceDevice, hasOverride: boolean) {
+    if (hasOverride) overrides.add(device)
+    else overrides.delete(device)
+    labelDefaultSource()
+  }
+  function labelDefaultSource() {
+    const text = overrides.size
       ? uiText(i18n, 'inspector.default_image', '預設圖片')
       : uiText(i18n, 'inspector.image', '圖片')
     if (label.textContent !== text) label.textContent = text
   }
-  const mobile =
+  const devices: ImageSourceDevice[] = ['tablet', 'mobile']
+  const responsiveFields =
     replaceImage && supportsImageFraming(node)
-      ? createMobileImageField(engine, node, replaceImage, labelDefaultSource, options)
-      : undefined
+      ? devices.map((device) =>
+          createResponsiveImageField(engine, node, device, replaceImage, syncLabel, options),
+        )
+      : []
   const preview = document.createElement('img')
   preview.className = 'sigil-img-preview'
   preview.alt = ''
@@ -238,6 +459,7 @@ export function createImageFields(
   row.className = 'sigil-field-row'
   const pickBtn = document.createElement('button')
   pickBtn.type = 'button'
+  pickBtn.dataset.responsiveImagePick = 'default'
   pickBtn.className = 'sigil-btn'
   pickBtn.setAttribute('aria-haspopup', 'dialog')
   row.append(input)
@@ -285,8 +507,8 @@ export function createImageFields(
     pickBtn.disabled = input.disabled = alt.disabled = !!current.locked
   }
   function refreshLocale(): void {
-    if (mobile) mobile.refreshLocale()
-    else labelDefaultSource(false)
+    labelDefaultSource()
+    responsiveFields.forEach((field) => field.refreshLocale())
     altCaption.textContent = uiText(i18n, 'inspector.image_alt', '替代文字')
     pickBtn.textContent = uiText(i18n, 'form.pick_image', '選圖')
     sync(findNode(engine.getTree(), node.id) ?? node)
@@ -316,12 +538,12 @@ export function createImageFields(
     }
   })
   return {
-    elements: [wrap, altField, ...photoControls, ...(mobile ? [mobile.el] : [])],
+    elements: [wrap, altField, ...photoControls, ...responsiveFields.map((field) => field.el)],
     refreshLocale,
     destroy() {
       events.abort()
       unsubscribe()
-      mobile?.destroy()
+      responsiveFields.forEach((field) => field.destroy())
       closePicker?.()
     },
   }

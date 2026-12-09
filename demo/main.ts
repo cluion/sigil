@@ -1,6 +1,16 @@
 import { createApp, defineCommand, type SigilApp } from '@cluion/sigil-app'
 import {
   basicBlockDefs,
+  dropdownFieldBlockDef,
+  registrationFormBlockDef,
+  navigationBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  checkboxFieldBlockDef,
+  radioGroupBlockDef,
   defineBlock,
   blockSection,
   blockText,
@@ -12,6 +22,7 @@ import {
 import { JsonProjectStore, MemoryAssetStore, MemoryTemplateStore } from '@cluion/sigil-store-json'
 import { createId, type ComponentNode, type ProjectStore, type SigilDoc } from '@cluion/sigil-core'
 import { demoRichTextAdapter, sanitizeDemoRichText } from './rich-text'
+import { createDemoLinkCatalog } from './link-pages'
 import { counterDef } from './shortcodes/counter'
 import { cardDef } from './shortcodes/card'
 import { pingDef } from './shortcodes/ping'
@@ -241,6 +252,16 @@ const blocks = [
     keywords: ['spec', 'optionsFrom', 'dependsOn'],
     create: () => blockShortcode('spec', { color: 'red', size: 'm' }),
   }),
+  dropdownFieldBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  checkboxFieldBlockDef,
+  radioGroupBlockDef,
+  registrationFormBlockDef,
+  navigationBlockDef,
 ]
 
 const shortcodes = [
@@ -270,9 +291,14 @@ function setHookLog(msg: string): void {
 
 let locale: 'zh' | 'en' = 'zh'
 function mountApp(d: SigilDoc): SigilApp {
+  const query = new URLSearchParams(location.search)
   return createApp({
+    colorPinStorageKey: 'activity-demo',
     mount: mountTarget,
     doc: d,
+    ...(query.has('link-pages') && {
+      linkPages: createDemoLinkCatalog(locale, query.has('link-catalog-retry')),
+    }),
     store: projectStore,
     assets,
     blocks,

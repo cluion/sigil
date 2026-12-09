@@ -1,14 +1,17 @@
 import {
   findComponentPath,
+  readLinkOpening,
   type ComponentNode,
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
 } from '@cluion/sigil-core'
-import { componentDisplayName } from './component-name.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { blockPlacementContext } from './block-placement.js'
 import { acceptsFlowComponents } from './flow-container.js'
+import type { ColorPins } from './color-pins.js'
 import { dragBatchName } from './drag-feedback.js'
 import { uiText } from './i18n.js'
 import {
@@ -21,19 +24,38 @@ import { openLayerPasteDialog } from './layer-paste-dialog.js'
 import { openLayerRemoveDialog } from './layer-remove-dialog.js'
 import { openLayerVisibilityDialog } from './layer-visibility-dialog.js'
 import { openLayerNamesDialog } from './layer-names-dialog.js'
+import { openLayerLockDialog } from './layer-lock-dialog.js'
 import { openLayerSelectionReview } from './layer-selection-review.js'
+import { openLayerTypographyDialog } from './layer-typography-dialog.js'
+import { readSelectedHeadingLevels } from './heading-level-review.js'
+import { openHeadingLevelsDialog } from './section-heading-dialog.js'
+import { openLayerBoxDialog, type LayerBoxMode } from './layer-box-dialog.js'
+import { alignmentContainer } from './layer-alignment.js'
+import { openLayerAlignmentDialog } from './layer-alignment-dialog.js'
+import { openLayerCropDialog } from './layer-crop-dialog.js'
+import { openLayerImageAltDialog } from './layer-image-alt-dialog.js'
+import { collectPageImageAlts, type PageImageAltOptions } from './page-image-alt.js'
+import { readPhotoCropTargets } from './photo-crop.js'
+import { canEditPlainContent } from './text-content.js'
+import type { AcceptsTypographyValue } from './typography.js'
 import { openMoveDialog } from './move-dialog.js'
+import { canReorderChildren } from './reorder-children.js'
+import { openReorderDialog } from './reorder-dialog.js'
+import { needsFrameReload } from './reorder-frames.js'
 import { openGroupDialog } from './group-dialog.js'
 import { editableLink, openLayerLinkDialog } from './layer-link-dialog.js'
+import { openLayerLinkOpeningDialog } from './layer-link-opening-dialog.js'
 import { getSelectedGroup } from './group-components.js'
 import { openContextMenu, type MenuItem } from './context-menu.js'
 import { layerKind, layerKindLabel, type LayerKind } from './layer-kind.js'
 import {
   duplicateSiblingBatch,
+  groupMatchingLayers,
   sectionSiblingBatch,
   selectedTransferMembers,
   transferCandidates,
   transferSourceLocation,
+  type LayerSearchGroup,
   type SiblingBatch,
   type SiblingTransferResult,
 } from './sibling-transfer.js'
@@ -51,6 +73,10 @@ interface CanvasLayerActions {
   trigger: HTMLButtonElement
   focusCanvas(): void
   reveal?: () => void
+  revealReordered?(anchorId: string): void
+  zoomSelection?(): boolean
+  returnZoom?(): boolean
+  adjustMeasuredGaps?(): boolean
 }
 
 interface ActionSource {
@@ -66,6 +92,8 @@ export interface LayerSelection {
   selectKind?(id: string): boolean
   canSelectSection?(headingId: string, selectedId: string): boolean
   selectSection?(headingId: string, selectedId: string): boolean
+  boxCandidates?(): readonly ComponentNode[] | undefined
+  selectBox?(ids: readonly string[]): boolean
   selectPlaced?(ids: readonly string[]): boolean
   canCopyLayer?(id: string): boolean
   copyLayer?(id: string): boolean
@@ -74,9 +102,12 @@ export interface LayerSelection {
   toggle(id: string): boolean
   clear(): boolean
   cancelRange?(): boolean
+  selectedBatch?(): SiblingBatch | false | undefined
   dragBatch(id: string): SiblingBatch | false | undefined
   remove(trigger: HTMLElement): boolean
   openActions?(options: CanvasLayerActions): (() => void) | undefined
+  canAlignLayers?(): boolean
+  alignLayers?(trigger: HTMLButtonElement): void
 }
 
 type RangeKey = 'ArrowUp' | 'ArrowDown' | 'Home' | 'End'
@@ -93,14 +124,21 @@ export function createLayerBatch(options: {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   getCanvasDocument?: () => Document | null
+  getDevice?: () => ResponsiveDevice
+  acceptsTypographyValue?: AcceptsTypographyValue
+  acceptsSpacingValue?: (value: string) => boolean
+  acceptsStyleDeclaration?(property: string, value: string): boolean
+  colorPins?: ColorPins
+  acceptsImageAttribute?: PageImageAltOptions['acceptsImageAttribute']
   clipboard?: LayerClipboard
+  saveSelectionAsTemplate?(): void
   canChoose(): boolean
   canChooseFromCanvas(): boolean
   repaint(ids: Iterable<string>): void
   cancelDrag(): void
   scrollToSelection(): void
   onMoved(id: string): void
-  onRemoved(id: string): boolean
+  focusRow(id: string): boolean
 }) {
   const { engine, tree, richText, i18n, clipboard } = options
   const doc = tree.ownerDocument
@@ -132,6 +170,14 @@ export function createLayerBatch(options: {
   let rangeBase: ReadonlySet<string> | undefined
   let choosingRange = false
   let cachedSegment: { root: ComponentNode; start: string; segment?: SiblingSegment } | undefined
+  let cachedSearch:
+    | {
+        root: ComponentNode
+        ids: readonly string[]
+        unlocking: boolean
+        groups: readonly LayerSearchGroup[]
+      }
+    | undefined
   let cachedKind: { root: ComponentNode; start: string; selection?: KindSelection } | undefined
   let cachedSection: { root: ComponentNode; headingId: string; batch?: SiblingBatch } | undefined
   let active = false
@@ -144,10 +190,17 @@ export function createLayerBatch(options: {
     | 'group-unavailable'
     | 'visibility-updated'
     | 'links-updated'
+    | 'typography-updated'
+    | 'heading-levels-updated'
+    | 'box-updated'
+    | 'alignment-updated'
+    | 'crop-updated'
+    | 'alt-updated'
     | 'stored'
     | 'clipboard-error'
     | 'pasted'
     | 'moved'
+    | 'reordered'
     | 'selected-parent'
     | 'renamed'
     | undefined
@@ -155,10 +208,18 @@ export function createLayerBatch(options: {
   let closeActions: (() => void) | undefined
   let visible = true
   let removal: { tree: ComponentNode; count: number; fromCanvas: boolean } | undefined
+  let lockUpdate: { tree: ComponentNode; count: number; fromCanvas: boolean } | undefined
+  let reorderedAt: ComponentNode | undefined
   let clipboardReady = false
   let visibilityUpdated = 0
   let renamed: { tree: ComponentNode; count: number } | undefined
-  let linksUpdated: { tree: ComponentNode; count: number } | undefined
+  let linksUpdated: { tree: ComponentNode; count: number; opening: boolean } | undefined
+  let typographyUpdated: { tree: ComponentNode; count: number } | undefined
+  let headingLevelsUpdatedAt: ComponentNode | undefined
+  let boxUpdated: { tree: ComponentNode; count: number; mode: LayerBoxMode } | undefined
+  let alignmentUpdated: { tree: ComponentNode; count: number } | undefined
+  let cropUpdated: { tree: ComponentNode; count: number } | undefined
+  let altUpdated: { tree: ComponentNode; count: number } | undefined
   let pickedFromCanvas = false
   let actionFromCanvas = false
   let published: LayerSelectionState = { ids: new Set(), invalid: false }
@@ -198,6 +259,11 @@ export function createLayerBatch(options: {
         '{count}',
         String(removal.count),
       )
+    if (lockUpdate)
+      return text('locked', '已鎖定 {count} 個圖層', 'Locked {count} layers').replace(
+        '{count}',
+        String(lockUpdate.count),
+      )
     if (notice === 'clipboard-error')
       return text(
         'clipboard_error',
@@ -225,10 +291,16 @@ export function createLayerBatch(options: {
     if (notice === 'visibility-updated')
       return text(
         'visibility_updated',
-        '已更新 {count} 個圖層的裝置顯示',
-        'Updated device visibility for {count} layers',
+        '已更新 {count} 個圖層的顯示設定',
+        'Updated visibility for {count} layers',
       ).replace('{count}', String(visibilityUpdated))
     if (notice === 'links-updated' && linksUpdated) {
+      if (linksUpdated.opening)
+        return text(
+          'link_openings_updated',
+          '已更新 {count} 處連結開啟方式',
+          'Updated link opening settings: {count}',
+        ).replace('{count}', String(linksUpdated.count))
       if (linksUpdated.count === 1)
         return text('link_updated', '已更新 1 個連結', 'Updated 1 link destination')
       return text(
@@ -242,6 +314,75 @@ export function createLayerBatch(options: {
         '{count}',
         String(renamed.count),
       )
+    if (notice === 'typography-updated' && typographyUpdated) {
+      if (typographyUpdated.count === 1)
+        return text(
+          'typography_updated_one',
+          '已更新 1 個圖層的文字排版',
+          'Updated typography for 1 layer',
+        )
+      return text(
+        'typography_updated',
+        '已更新 {count} 個圖層的文字排版',
+        'Updated typography for {count} layers',
+      ).replace('{count}', String(typographyUpdated.count))
+    }
+    if (notice === 'heading-levels-updated')
+      return text('heading_levels_updated', '已調整所選標題層級', 'Selected heading levels updated')
+    if (notice === 'box-updated' && boxUpdated) {
+      if (boxUpdated.mode === 'appearance')
+        return boxUpdated.count === 1
+          ? text(
+              'appearance_updated_one',
+              '已更新 1 個圖層的外觀',
+              'Updated appearance for 1 layer',
+            )
+          : text(
+              'appearance_updated',
+              '已更新 {count} 個圖層的外觀',
+              'Updated appearance for {count} layers',
+            ).replace('{count}', String(boxUpdated.count))
+      if (boxUpdated.mode === 'size' && boxUpdated.count === 1)
+        return text('size_updated_one', '已更新 1 個圖層的尺寸', 'Updated size for 1 layer')
+      const message =
+        boxUpdated.mode === 'size'
+          ? text('size_updated', '已更新 {count} 個圖層的尺寸', 'Updated size for {count} layers')
+          : text(
+              'spacing_updated',
+              '已更新 {count} 個圖層的間距',
+              'Updated spacing for {count} layers',
+            )
+      return message.replace('{count}', String(boxUpdated.count))
+    }
+    if (notice === 'alignment-updated' && alignmentUpdated) {
+      return text(
+        'alignment_updated',
+        '已更新 {count} 個圖層的對齊',
+        'Updated alignment for {count} layers',
+      ).replace('{count}', String(alignmentUpdated.count))
+    }
+    if (notice === 'crop-updated' && cropUpdated) {
+      if (cropUpdated.count === 1)
+        return text('crop_updated_one', '已更新 1 張圖片的裁切', 'Updated the crop of 1 image')
+      return text(
+        'crop_updated',
+        '已更新 {count} 張圖片的裁切',
+        'Updated the crop of {count} images',
+      ).replace('{count}', String(cropUpdated.count))
+    }
+    if (notice === 'alt-updated' && altUpdated) {
+      if (altUpdated.count === 1)
+        return text(
+          'alt_updated_one',
+          '已更新 1 張圖片的替代文字',
+          'Updated the description of 1 image',
+        )
+      return text(
+        'alt_updated',
+        '已更新 {count} 張圖片的替代文字',
+        'Updated the descriptions of {count} images',
+      ).replace('{count}', String(altUpdated.count))
+    }
     if (notice === 'stored')
       return text(
         'stored',
@@ -253,6 +394,7 @@ export function createLayerBatch(options: {
         '{count}',
         String(selected.size),
       )
+    if (notice === 'reordered') return text('reordered', '已調整圖層順序', 'Layer order updated')
     if (notice === 'selected-parent' && anchor) {
       const node = current(anchor)?.node
       if (node)
@@ -315,6 +457,7 @@ export function createLayerBatch(options: {
       (!active &&
         !clipboardReady &&
         !removal &&
+        !lockUpdate &&
         notice !== 'clipboard-error' &&
         notice !== 'invalid-choice')
     actions.hidden = !active
@@ -335,6 +478,7 @@ export function createLayerBatch(options: {
     const message =
       (choosingRange && listeners.size > 0) ||
       removal?.fromCanvas ||
+      lockUpdate?.fromCanvas ||
       (active && notice === 'select-parent-hint') ||
       (active &&
         actionFromCanvas &&
@@ -381,8 +525,15 @@ export function createLayerBatch(options: {
     pickedFromCanvas = false
     actionFromCanvas = false
     removal = undefined
+    lockUpdate = undefined
+    reorderedAt = undefined
     renamed = undefined
     linksUpdated = undefined
+    typographyUpdated = undefined
+    boxUpdated = undefined
+    alignmentUpdated = undefined
+    cropUpdated = undefined
+    altUpdated = undefined
     notice = undefined
     if (!active) {
       cachedSegment = undefined
@@ -512,21 +663,68 @@ export function createLayerBatch(options: {
     return choice ? selectMembers(choice.ids, choice.origin) : false
   }
 
-  function searchSelection(ids: readonly string[]) {
-    if (!options.canChooseFromCanvas() || closeDialog || choosingRange) return
+  function searchGroups(ids: readonly string[], unlocking: boolean) {
+    if (
+      !options.canChooseFromCanvas() ||
+      ids.length < 2 ||
+      (unlocking ? !engine.setChildrenLocked : closeDialog || choosingRange)
+    )
+      return
+    const root = engine.getTree()
+    if (
+      cachedSearch?.root !== root ||
+      cachedSearch.ids !== ids ||
+      cachedSearch.unlocking !== unlocking
+    ) {
+      cachedSearch = {
+        root,
+        ids,
+        unlocking,
+        groups: groupMatchingLayers(root, ids, unlocking, richText),
+      }
+    }
     const reference = engine.getSelection()
-    if (!reference) return
-    const positions = segmentFor(reference)?.positions
-    if (!positions) return
-    const matches = ids.filter((id) => positions.has(id))
-    if (matches.length >= 2) return { reference, ids: matches }
+    const preferred = reference
+      ? unlocking
+        ? findComponentPath(root, reference).at(-2)?.id
+        : segmentFor(reference)?.members[0]?.id
+      : undefined
+    return { groups: cachedSearch.groups, preferred }
   }
 
-  function selectSearchMatches(ids: readonly string[]): boolean {
-    const choice = searchSelection(ids)
+  function selectSearchMatches(ids: readonly string[], key: string): boolean {
+    const choice = searchGroups(ids, false)?.groups.find((group) => group.key === key)
     if (!choice) return false
-    const origin = choice.ids.includes(choice.reference) ? choice.reference : choice.ids[0]!
-    return selectMembers(choice.ids, origin)
+    const reference = engine.getSelection()
+    const members = choice.members.map((node) => node.id)
+    const origin = reference && members.includes(reference) ? reference : members[0]!
+    return selectMembers(members, origin)
+  }
+
+  function unlockSearchMatches(
+    ids: readonly string[],
+    key: string,
+    trigger: HTMLElement,
+    onApplied: (count: number) => void,
+  ) {
+    if (closeDialog) return
+    const selection = searchGroups(ids, true)?.groups.find((group) => group.key === key)
+    if (!selection) return
+    options.cancelDrag()
+    closeDialog = openLayerLockDialog({
+      engine,
+      parentId: selection.path.at(-1)!.id,
+      members: selection.members,
+      locked: false,
+      trigger,
+      i18n,
+      richText,
+      onClose(count) {
+        closeDialog = undefined
+        refresh()
+        if (count) onApplied(count)
+      },
+    })
   }
 
   function selectMembers(ids: readonly string[], origin: string) {
@@ -622,6 +820,12 @@ export function createLayerBatch(options: {
     return path[parentIndex + 1]?.id
   }
 
+  function boxCandidates() {
+    if (!active || !anchor || choosingRange || closeDialog || !options.canChooseFromCanvas()) return
+    const members = segmentFor(anchor)?.members
+    if (members && members.length > 1) return members
+  }
+
   const canvasSelection: LayerSelection = {
     subscribe(listener) {
       listeners.add(listener)
@@ -644,6 +848,16 @@ export function createLayerBatch(options: {
     selectSection(headingId, selectedId) {
       const section = sectionSelection(headingId, selectedId)
       return section ? selectMembers(section.ids, section.anchorId) : false
+    },
+    boxCandidates,
+    selectBox(ids) {
+      const candidates = boxCandidates()
+      if (!candidates || !ids.length) return false
+      const hitIds = new Set(ids)
+      const members = candidates.filter(({ id }) => hitIds.has(id)).map(({ id }) => id)
+      if (members.length !== hitIds.size) return false
+      pickedFromCanvas = true
+      return selectMembers(members, anchor && hitIds.has(anchor) ? anchor : members[0]!)
     },
     selectPlaced(ids) {
       if (!options.canChooseFromCanvas() || closeDialog || ids.length < 2) return false
@@ -699,6 +913,9 @@ export function createLayerBatch(options: {
       return true
     },
     cancelRange,
+    selectedBatch() {
+      if (active && anchor && selected.size >= 2) return batchFor(anchor)
+    },
     dragBatch(id) {
       if (choosingRange) return false
       if (selected.size < 2) return
@@ -710,6 +927,17 @@ export function createLayerBatch(options: {
         if (trigger.isConnected && !trigger.closest('[hidden],[inert]'))
           trigger.focus({ preventScroll: true })
       })
+    },
+    canAlignLayers() {
+      if (!engine.updateStyles || !anchor || !options.canChooseFromCanvas()) return false
+      const batch = batchFor(anchor)
+      return !!batch && !!alignmentFrame(batch.parentId)
+    },
+    alignLayers(trigger) {
+      if (trigger.closest('[hidden],[inert]')) return
+      closeActions?.()
+      actionFromCanvas = true
+      alignSelection({ trigger, canChoose: options.canChooseFromCanvas })
     },
     openActions(canvas) {
       return openActions(
@@ -728,6 +956,11 @@ export function createLayerBatch(options: {
 
   function refresh() {
     closeActions?.()
+    if (notice === 'reordered' && reorderedAt !== engine.getTree()) {
+      reorderedAt = undefined
+      notice = undefined
+      draw()
+    }
     if (notice === 'renamed' && renamed?.tree !== engine.getTree()) {
       renamed = undefined
       notice = undefined
@@ -736,6 +969,40 @@ export function createLayerBatch(options: {
     if (notice === 'links-updated' && linksUpdated?.tree !== engine.getTree()) {
       linksUpdated = undefined
       notice = undefined
+      draw()
+    }
+    if (notice === 'typography-updated' && typographyUpdated?.tree !== engine.getTree()) {
+      typographyUpdated = undefined
+      notice = undefined
+      draw()
+    }
+    if (notice === 'heading-levels-updated' && headingLevelsUpdatedAt !== engine.getTree()) {
+      headingLevelsUpdatedAt = undefined
+      notice = undefined
+      draw()
+    }
+    if (notice === 'box-updated' && boxUpdated?.tree !== engine.getTree()) {
+      boxUpdated = undefined
+      notice = undefined
+      draw()
+    }
+    if (notice === 'alignment-updated' && alignmentUpdated?.tree !== engine.getTree()) {
+      alignmentUpdated = undefined
+      notice = undefined
+      draw()
+    }
+    if (notice === 'crop-updated' && cropUpdated?.tree !== engine.getTree()) {
+      cropUpdated = undefined
+      notice = undefined
+      draw()
+    }
+    if (notice === 'alt-updated' && altUpdated?.tree !== engine.getTree()) {
+      altUpdated = undefined
+      notice = undefined
+      draw()
+    }
+    if (lockUpdate && lockUpdate.tree !== engine.getTree()) {
+      lockUpdate = undefined
       draw()
     }
     if (
@@ -818,7 +1085,7 @@ export function createLayerBatch(options: {
           return
         }
         if (!options.canChoose() || engine.getSelection() !== null) return
-        if (!options.onRemoved(neighbor?.id ?? batch.parentId)) toggle.focus()
+        if (!options.focusRow(neighbor?.id ?? batch.parentId)) toggle.focus()
       },
     })
     return true
@@ -911,6 +1178,12 @@ export function createLayerBatch(options: {
     try {
       const snapshot = clipboard.read()
       if (snapshot) {
+        let recent: readonly LayerClipboardSnapshot[] | undefined
+        try {
+          recent = clipboard.readRecent?.()
+        } catch {
+          // Keep the current copy usable if the adapter cannot read its history.
+        }
         options.cancelDrag()
         if (onCanvasPaste && (engine.getTree() !== root || engine.getSelection() !== current))
           return false
@@ -918,9 +1191,12 @@ export function createLayerBatch(options: {
           engine,
           trigger: source.trigger,
           snapshot,
+          recent,
           initialPlacement,
           i18n,
           richText,
+          getCanvasDocument: options.getCanvasDocument,
+          getDevice: options.getDevice,
           validatePaste: clipboard.validatePaste?.bind(clipboard),
           onClose(result) {
             closeDialog = undefined
@@ -994,10 +1270,17 @@ export function createLayerBatch(options: {
 
   function editVisibility(origin: ActionSource) {
     const batch = anchor && batchFor(anchor)
-    if (!batch || !engine.updateDeviceVisibility || !origin.canChoose() || closeDialog) return
+    if (
+      !batch ||
+      !(engine.updateLayerVisibility || engine.updateDeviceVisibility) ||
+      !origin.canChoose() ||
+      closeDialog
+    )
+      return
     const location = current(batch.anchorId)
     const source = location && selectedTransferMembers(location, batch.ids, richText)
     if (!source) return
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
     options.cancelDrag()
     closeDialog = openLayerVisibilityDialog({
       engine,
@@ -1005,6 +1288,10 @@ export function createLayerBatch(options: {
       trigger: origin.trigger,
       members: source.members,
       i18n,
+      preview:
+        frame instanceof HTMLIFrameElement
+          ? { canvasFrame: frame, device: options.getDevice?.() ?? 'desktop' }
+          : undefined,
       onClose(count) {
         closeDialog = undefined
         refresh()
@@ -1013,6 +1300,33 @@ export function createLayerBatch(options: {
           notice = 'visibility-updated'
           draw()
         }
+      },
+    })
+  }
+
+  function lockSelection(origin: ActionSource, focusCanvas?: () => void) {
+    const batch = anchor && batchFor(anchor)
+    if (!batch || !engine.setChildrenLocked || !origin.canChoose() || closeDialog) return
+    const location = current(batch.anchorId)
+    const selection = location && selectedTransferMembers(location, batch.ids, richText)
+    if (!selection) return
+    options.cancelDrag()
+    closeDialog = openLayerLockDialog({
+      engine,
+      parentId: batch.parentId,
+      members: selection.members,
+      locked: true,
+      trigger: origin.trigger,
+      i18n,
+      richText,
+      onClose(count) {
+        closeDialog = undefined
+        if (!count) return refresh()
+        setActive(false)
+        lockUpdate = { tree: engine.getTree(), count, fromCanvas: !!focusCanvas }
+        draw()
+        if (focusCanvas) focusCanvas()
+        else if (!options.focusRow(batch.anchorId)) toggle.focus({ preventScroll: true })
       },
     })
   }
@@ -1044,38 +1358,333 @@ export function createLayerBatch(options: {
   }
 
   function selectedLinks() {
-    if (!engine.updateLinkDestinations) return
+    if (!engine.updateLinkDestinations && !engine.updateLinkOpenings) return
     const batch = anchor && batchFor(anchor)
     if (!batch) return
     const segment = segmentFor(batch.anchorId)
     if (!segment) return
     const links = []
+    let canChangeOpening = false
     for (const id of batch.ids) {
       const node = segment.members[segment.positions.get(id)!]!
       const link = editableLink(node, richText)
       if (!link) return
       links.push(link)
+      if (!canChangeOpening && engine.updateLinkOpenings) canChangeOpening = !!readLinkOpening(node)
     }
-    return { anchor: batch.anchorId, links }
+    return { anchor: batch.anchorId, links, canChangeOpening }
   }
 
-  function editLinks(origin: ActionSource) {
+  function editLinks(origin: ActionSource, changeOpening = false) {
     if (!origin.canChoose() || closeDialog) return
     const targets = selectedLinks()
-    if (!targets) return
+    if (!targets || (changeOpening ? !targets.canChangeOpening : !engine.updateLinkDestinations))
+      return
     options.cancelDrag()
-    closeDialog = openLayerLinkDialog({
+    const config = {
       ...targets,
       engine,
       trigger: origin.trigger,
       i18n,
       richText,
+      onClose(count: number) {
+        closeDialog = undefined
+        refresh()
+        if (count && active) {
+          linksUpdated = { tree: engine.getTree(), count, opening: changeOpening }
+          notice = 'links-updated'
+          draw()
+        }
+      },
+    }
+    closeDialog = changeOpening ? openLayerLinkOpeningDialog(config) : openLayerLinkDialog(config)
+  }
+
+  function selectedTypography() {
+    if (!engine.updateStyles) return
+    const batch = anchor && batchFor(anchor)
+    if (!batch) return
+    const location = current(batch.anchorId)
+    const source = location && selectedTransferMembers(location, batch.ids, richText)
+    if (
+      !source?.members.every(
+        (node) => canEditPlainContent(node) && !isOpaqueComponent(node, { richText }),
+      )
+    )
+      return
+    return { batch, members: source.members }
+  }
+
+  function editTypography(origin: ActionSource) {
+    if (!origin.canChoose() || closeDialog) return
+    const targets = selectedTypography()
+    if (!targets) return
+    const device = options.getDevice?.() ?? 'desktop'
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+    options.cancelDrag()
+    closeDialog = openLayerTypographyDialog({
+      engine,
+      trigger: origin.trigger,
+      members: targets.members,
+      device,
+      canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+      i18n,
+      richText,
+      accepts: options.acceptsTypographyValue,
+      isCurrent: () => {
+        const batch = batchFor(targets.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          (options.getDevice?.() ?? 'desktop') === device &&
+          !!batch &&
+          batch.ids.length === targets.batch.ids.length &&
+          batch.ids.every((id, index) => id === targets.batch.ids[index])
+        )
+      },
       onClose(count) {
         closeDialog = undefined
         refresh()
         if (count && active) {
-          linksUpdated = { tree: engine.getTree(), count }
-          notice = 'links-updated'
+          typographyUpdated = { tree: engine.getTree(), count }
+          notice = 'typography-updated'
+          draw()
+        }
+      },
+    })
+  }
+
+  function selectedHeadings() {
+    const batch = engine.updateHeadingLevels && anchor && batchFor(anchor)
+    if (!batch) return
+    const scope = readSelectedHeadingLevels(engine.getTree(), batch.parentId, batch.ids, richText)
+    if (scope) return { batch, scope }
+  }
+
+  function editHeadingLevels(origin: ActionSource) {
+    if (!origin.canChoose() || closeDialog) return
+    const targets = selectedHeadings()
+    if (!targets) return
+    options.cancelDrag()
+    closeDialog = openHeadingLevelsDialog({
+      engine,
+      scope: targets.scope,
+      trigger: origin.trigger,
+      i18n,
+      richText,
+      isCurrent: () => {
+        const batch = batchFor(targets.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          !!batch &&
+          batch.ids.length === targets.batch.ids.length &&
+          batch.ids.every((id, index) => id === targets.batch.ids[index])
+        )
+      },
+      onClose(applied) {
+        closeDialog = undefined
+        refresh()
+        if (applied && active) {
+          headingLevelsUpdatedAt = engine.getTree()
+          notice = 'heading-levels-updated'
+          draw()
+        }
+      },
+    })
+  }
+
+  function selectedPhotos() {
+    const batch = anchor && batchFor(anchor)
+    if (!batch) return
+    const location = current(batch.anchorId)
+    const source = location && selectedTransferMembers(location, batch.ids, richText)
+    const targets = source && readPhotoCropTargets(source.members, { richText })
+    if (targets) return { batch, targets }
+  }
+
+  function selectedBoxTargets(mode: LayerBoxMode) {
+    const batch = engine.updateStyles && anchor && batchFor(anchor)
+    if (!batch) return
+    const location = current(batch.anchorId)
+    const source = location && selectedTransferMembers(location, batch.ids, richText)
+    if (
+      source?.members.every(
+        (node) =>
+          acceptsFlowComponents(node, richText) ||
+          (!isOpaqueComponent(node, { richText }) &&
+            ((mode !== 'spacing' && node.type === 'button') ||
+              (mode === 'appearance' && node.type === 'image'))),
+      )
+    )
+      return { batch, members: source.members }
+  }
+
+  function editBox(origin: ActionSource, mode: LayerBoxMode) {
+    if (!origin.canChoose() || closeDialog) return
+    const targets = selectedBoxTargets(mode)
+    if (!targets) return
+    const device = options.getDevice?.() ?? 'desktop'
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+    options.cancelDrag()
+    closeDialog = openLayerBoxDialog({
+      mode,
+      engine,
+      trigger: origin.trigger,
+      members: targets.members,
+      device,
+      canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+      i18n,
+      richText,
+      acceptsSpacingValue: options.acceptsSpacingValue,
+      acceptsStyleDeclaration: options.acceptsStyleDeclaration,
+      colorPins: options.colorPins,
+      isCurrent() {
+        const batch = batchFor(targets.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          (options.getDevice?.() ?? 'desktop') === device &&
+          !!batch &&
+          batch.ids.length === targets.batch.ids.length &&
+          batch.ids.every((id, index) => id === targets.batch.ids[index])
+        )
+      },
+      onClose(count) {
+        closeDialog = undefined
+        refresh()
+        if (count && active) {
+          boxUpdated = { tree: engine.getTree(), count, mode }
+          notice = 'box-updated'
+          draw()
+        }
+      },
+    })
+  }
+
+  function alignmentFrame(parentId: string) {
+    const doc = options.getCanvasDocument?.()
+    const frame = doc?.defaultView?.frameElement
+    if (doc && frame instanceof HTMLIFrameElement && alignmentContainer(doc, parentId)) return frame
+  }
+
+  function selectedAlignment() {
+    const batch = engine.updateStyles && anchor && batchFor(anchor)
+    if (!batch) return
+    const frame = alignmentFrame(batch.parentId)
+    const location = frame && current(batch.anchorId)
+    if (!location || !frame) return
+    const source = selectedTransferMembers(location, batch.ids, richText)
+    if (source) return { batch, parent: location.parent, members: source.members, frame }
+  }
+
+  function alignSelection(origin: Pick<ActionSource, 'trigger' | 'canChoose'>) {
+    if (!origin.canChoose() || closeDialog) return
+    const target = selectedAlignment()
+    if (!target) return
+    const device = options.getDevice?.() ?? 'desktop'
+    options.cancelDrag()
+    closeDialog = openLayerAlignmentDialog({
+      engine,
+      trigger: origin.trigger,
+      parent: target.parent,
+      members: target.members,
+      device,
+      canvasFrame: target.frame,
+      i18n,
+      richText,
+      accepts: options.acceptsStyleDeclaration,
+      isCurrent() {
+        const batch = batchFor(target.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          (options.getDevice?.() ?? 'desktop') === device &&
+          !!batch &&
+          batch.ids.length === target.batch.ids.length &&
+          batch.ids.every((id, index) => id === target.batch.ids[index])
+        )
+      },
+      onClose(count) {
+        closeDialog = undefined
+        refresh()
+        if (count && active) {
+          alignmentUpdated = { tree: engine.getTree(), count }
+          notice = 'alignment-updated'
+          draw()
+        }
+      },
+    })
+  }
+
+  function cropSelection(origin: ActionSource) {
+    if (!origin.canChoose() || closeDialog || !engine.updateStyleLayers) return
+    const selection = selectedPhotos()
+    if (!selection) return
+    const device = options.getDevice?.() ?? 'desktop'
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+    options.cancelDrag()
+    closeDialog = openLayerCropDialog({
+      engine,
+      trigger: origin.trigger,
+      targets: selection.targets,
+      device,
+      canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+      i18n,
+      accepts: options.acceptsStyleDeclaration,
+      isCurrent() {
+        const batch = batchFor(selection.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          (options.getDevice?.() ?? 'desktop') === device &&
+          !!batch &&
+          batch.ids.length === selection.batch.ids.length &&
+          batch.ids.every((id, index) => id === selection.batch.ids[index])
+        )
+      },
+      onClose(count) {
+        closeDialog = undefined
+        refresh()
+        if (count && active) {
+          cropUpdated = { tree: engine.getTree(), count }
+          notice = 'crop-updated'
+          draw()
+        }
+      },
+    })
+  }
+
+  function editImageDescriptions(origin: ActionSource) {
+    if (!origin.canChoose() || closeDialog || !engine.updateImageAltTexts) return
+    const selection = selectedPhotos()
+    if (!selection) return
+    const root = engine.getTree()
+    const ids = new Set(selection.targets.map(({ image }) => image.id))
+    const rows = collectPageImageAlts(root, { i18n, richText }).filter((row) => ids.has(row.id))
+    if (engine.getTree() !== root || rows.length !== ids.size || rows.some((row) => row.locked))
+      return
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+    options.cancelDrag()
+    closeDialog = openLayerImageAltDialog({
+      engine,
+      expectedRoot: root,
+      trigger: origin.trigger,
+      rows,
+      richText,
+      canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+      acceptsImageAttribute: options.acceptsImageAttribute,
+      i18n,
+      isCurrent() {
+        const current = batchFor(selection.batch.anchorId)
+        return (
+          origin.canChoose() &&
+          !!current &&
+          current.ids.length === selection.batch.ids.length &&
+          current.ids.every((id, index) => id === selection.batch.ids[index])
+        )
+      },
+      onClose(count) {
+        closeDialog = undefined
+        refresh()
+        if (count && active) {
+          altUpdated = { tree: engine.getTree(), count }
+          notice = 'alt-updated'
           draw()
         }
       },
@@ -1094,6 +1703,7 @@ export function createLayerBatch(options: {
       i18n,
       richText,
       getCanvasDocument: options.getCanvasDocument,
+      getDevice: options.getDevice,
       trigger: source.trigger,
       onCopiedBatch(result) {
         copies = result
@@ -1151,6 +1761,13 @@ export function createLayerBatch(options: {
       trigger: source.trigger,
       i18n,
       richText,
+      getPreview() {
+        const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+        return {
+          device: options.getDevice?.() ?? 'desktop',
+          canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+        }
+      },
       onClose(retained) {
         closeDialog = undefined
         if (!retained || !active || !source.canChoose()) return refresh()
@@ -1173,6 +1790,50 @@ export function createLayerBatch(options: {
     rangeBase = undefined
     notice = 'selected-parent'
     replaceSelection(new Set([parent.id]), parent.id)
+  }
+
+  function canReorderBatch(batch: SiblingBatch | false | undefined): batch is SiblingBatch {
+    return (
+      !!batch &&
+      !!engine.reorderChildren &&
+      canReorderChildren(engine.getTree(), batch.parentId, richText)
+    )
+  }
+
+  function reorderSelection(source: ActionSource, canvas?: CanvasLayerActions) {
+    const batch = canvasSelection.selectedBatch?.()
+    if (!source.canChoose() || closeDialog || !canReorderBatch(batch)) return
+    options.cancelDrag()
+    const frame = options.getCanvasDocument?.()?.defaultView?.frameElement
+    let closed = false
+    const close = openReorderDialog({
+      engine,
+      id: batch.parentId,
+      batch,
+      richText,
+      i18n,
+      trigger: source.trigger,
+      canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+      device: options.getDevice?.(),
+      mayReloadFrames(order) {
+        const parent = options
+          .getCanvasDocument?.()
+          ?.querySelector(`[data-sigil-id="${CSS.escape(batch.parentId)}"]`)
+        return !!parent && needsFrameReload(parent, order)
+      },
+      onClose(applied) {
+        closed = true
+        closeDialog = undefined
+        refresh()
+        if (!applied || !active || !source.canChoose()) return
+        reorderedAt = engine.getTree()
+        notice = 'reordered'
+        draw()
+        if (canvas) canvas.revealReordered?.(batch.anchorId)
+        else options.scrollToSelection()
+      },
+    })
+    if (!closed) closeDialog = close
   }
 
   function openActions(source: ActionSource, canvas?: CanvasLayerActions) {
@@ -1200,6 +1861,39 @@ export function createLayerBatch(options: {
         disabled,
       },
     ]
+    if (canvas?.zoomSelection)
+      items.push({
+        id: 'zoom-selection',
+        label: text('zoom_selection', '縮放至多選範圍', 'Zoom to selected layers'),
+        run: canvas.zoomSelection,
+      })
+    if (canvas?.returnZoom)
+      items.push({
+        id: 'return-zoom',
+        label: uiText(
+          i18n,
+          'canvas.return_from_selection_zoom',
+          text('return_zoom', '返回縮放前位置', 'Return to pre-zoom position'),
+        ),
+        run: canvas.returnZoom,
+      })
+    if (canvas?.adjustMeasuredGaps)
+      items.push({
+        id: 'adjust-measured-gaps',
+        label: text('adjust_measured_gaps', '調整容器間距', 'Adjust container gaps'),
+        run: canvas.adjustMeasuredGaps,
+      })
+    const templateBatch = canvasSelection.selectedBatch?.()
+    if (canReorderBatch(templateBatch))
+      items.push({
+        id: 'reorder-selection',
+        label: uiText(
+          i18n,
+          'reorder.batch_title',
+          text('reorder', '排列所選圖層', 'Reorder selected layers'),
+        ),
+        run: run((origin) => reorderSelection(origin, canvas)),
+      })
     if (engine.insertChildren)
       items.push({
         id: 'duplicate',
@@ -1214,6 +1908,20 @@ export function createLayerBatch(options: {
         run: run(groupSelection),
         disabled,
       })
+    if (
+      options.saveSelectionAsTemplate &&
+      templateBatch &&
+      getSelectedGroup(engine.getTree(), templateBatch.anchorId, templateBatch.ids, richText)
+    )
+      items.push({
+        id: 'save-selection-template',
+        label: text(
+          'save_selection_template',
+          '將所選圖層存為範本',
+          'Save selected layers as template',
+        ),
+        run: run(() => options.saveSelectionAsTemplate?.()),
+      })
     if (engine.renameChildren)
       items.push({
         id: 'rename',
@@ -1221,13 +1929,77 @@ export function createLayerBatch(options: {
         run: run(renameSelection),
         disabled,
       })
-    if (selectedLinks())
+    const linkTargets = selectedLinks()
+    if (linkTargets && engine.updateLinkDestinations)
       items.push({
         id: 'edit-links',
         label: text('link_title', '批次修改連結', 'Change link destinations'),
         run: run(editLinks),
       })
-    if (engine.updateDeviceVisibility)
+    if (linkTargets?.canChangeOpening)
+      items.push({
+        id: 'edit-link-opening',
+        label: text('link_opening', '批次設定開啟方式', 'Change link opening behavior'),
+        run: run((source) => editLinks(source, true)),
+      })
+    if (selectedTypography())
+      items.push({
+        id: 'apply-typography',
+        label: text('apply_typography', '批次套用文字排版', 'Apply typography preset'),
+        keywords: ['font size', 'font family', 'line height', '字級', '字體', '行高'],
+        run: run(editTypography),
+      })
+    if (selectedHeadings())
+      items.push({
+        id: 'heading-levels',
+        label: text('heading_levels', '批次調整標題層級', 'Set heading level for selected layers'),
+        keywords: ['H1 H2 H3 H4 H5 H6', '標題階層'],
+        opensDialog: true,
+        run: run(editHeadingLevels),
+      })
+    if (selectedBoxTargets('spacing'))
+      items.push({
+        id: 'adjust-spacing',
+        label: text('adjust_spacing', '批次調整內外距', 'Adjust spacing for selected layers'),
+        keywords: ['padding', 'margin', '內距', '外距'],
+        run: run((source) => editBox(source, 'spacing')),
+      })
+    if (selectedBoxTargets('size'))
+      items.push({
+        id: 'adjust-size',
+        label: text('adjust_size', '批次調整尺寸', 'Adjust size for selected layers'),
+        keywords: ['width', 'height', '寬度', '高度'],
+        run: run((source) => editBox(source, 'size')),
+      })
+    if (selectedBoxTargets('appearance'))
+      items.push({
+        id: 'adjust-appearance',
+        label: text('adjust_appearance', '批次調整外觀', 'Adjust appearance for selected layers'),
+        keywords: ['opacity', 'color', 'background', 'radius', '不透明度', '配色', '背景', '圓角'],
+        run: run((source) => editBox(source, 'appearance')),
+      })
+    if (selectedAlignment())
+      items.push({
+        id: 'align-selection',
+        label: text('alignment_title', '對齊所選圖層', 'Align selected layers'),
+        keywords: ['align-self', 'justify-self', 'cross axis', '交叉軸', '行內軸'],
+        opensDialog: true,
+        run: run(alignSelection),
+      })
+    const images = (engine.updateStyleLayers || engine.updateImageAltTexts) && selectedPhotos()
+    if (images && engine.updateStyleLayers)
+      items.push({
+        id: 'crop-images',
+        label: text('crop_images', '批次裁切圖片', 'Crop selected images'),
+        run: run(cropSelection),
+      })
+    if (images && engine.updateImageAltTexts)
+      items.push({
+        id: 'edit-image-descriptions',
+        label: text('edit_image_descriptions', '批次編輯替代文字', 'Edit image descriptions'),
+        run: run(editImageDescriptions),
+      })
+    if (engine.updateLayerVisibility || engine.updateDeviceVisibility)
       items.push({
         id: 'visibility',
         label: uiText(
@@ -1238,10 +2010,19 @@ export function createLayerBatch(options: {
         run: run(editVisibility),
         disabled,
       })
+    if (engine.setChildrenLocked)
+      items.push({
+        id: 'lock-selection',
+        label: text('lock_selection', '鎖定所選圖層', 'Lock selected layers'),
+        run: run((action) => lockSelection(action, canvas?.focusCanvas)),
+        disabled,
+      })
     if (!disabled)
       items.push({
         id: 'review-selection',
         label: text('review_title', '核對所選圖層', 'Review selected layers'),
+        keywords: ['canvas preview', '畫布預覽'],
+        opensDialog: true,
         run: run((action) => reviewSelection(action, canvas?.focusCanvas)),
       })
     const sameKind = anchor && kindSelection(anchor)
@@ -1324,6 +2105,14 @@ export function createLayerBatch(options: {
       items,
       anchor: trigger,
       ariaLabel: text('action_menu', '多選圖層動作', 'Selected layer actions'),
+      search: {
+        label: text('action_search', '搜尋多選操作', 'Search selection actions'),
+        empty: text(
+          'action_search_empty',
+          '找不到相符的操作。請試試較短的關鍵字。',
+          'No matching actions. Try a shorter search.',
+        ),
+      },
       theme: trigger.closest('.sigil-theme-dark') ? 'dark' : 'light',
       onClose() {
         closeActions = undefined
@@ -1346,8 +2135,9 @@ export function createLayerBatch(options: {
     toggle,
     active: () => active,
     has: (id: string) => selected.has(id),
-    searchSelection,
+    searchGroups,
     selectSearchMatches,
+    unlockSearchMatches,
     batchFor,
     toggleRow,
     extendRange,

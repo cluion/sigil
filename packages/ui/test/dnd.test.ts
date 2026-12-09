@@ -86,6 +86,64 @@ it('rechecks a layer destination after a lazy block factory changes it', () => {
   }
 })
 
+it('updates the layer-only drop when Alt changes under a stationary pointer', () => {
+  const note: ComponentNode = { id: 'note', type: 'text', content: 'Bring a notebook' }
+  const engine = createEngine({
+    doc: { version: 1, root: { id: 'page', type: 'section', children: [note] } },
+  })
+  const tree = document.body.appendChild(document.createElement('div'))
+  const row = tree.appendChild(document.createElement('div'))
+  row.className = 'sigil-layer-row'
+  row.dataset.layerId = note.id
+  row.getBoundingClientRect = () => new DOMRect(0, 80, 200, 40)
+  const label = row.appendChild(document.createElement('span'))
+  label.dataset.layerDraggable = ''
+  const hitTest = document.elementFromPoint
+  document.elementFromPoint = () => row
+  const copied = vi.fn()
+  const drag = createLayerDrag({
+    engine,
+    tree,
+    scrollBox: () => tree,
+    canStart: () => true,
+    label: (node) => node.id,
+    onStart: () => {},
+    onMoved: () => {},
+    onCopied: copied,
+  })
+  label.addEventListener('pointerdown', drag.pointerDown)
+  const pointer = (type: string, clientY: number, altKey = false) =>
+    new PointerEvent(type, { pointerId: 1, pointerType: 'mouse', isPrimary: true, clientY, altKey })
+  const alt = (pressed: boolean) =>
+    window.dispatchEvent(
+      new KeyboardEvent(pressed ? 'keydown' : 'keyup', { key: 'Alt', altKey: pressed }),
+    )
+  try {
+    label.dispatchEvent(pointer('pointerdown', 90))
+    window.dispatchEvent(pointer('pointermove', 111))
+    expect(row.dataset.layerDrop).toBeUndefined()
+    alt(true)
+    expect(row.dataset.layerDrop).toBe('after')
+    alt(false)
+    expect(row.dataset.layerDrop).toBeUndefined()
+    alt(true)
+    window.dispatchEvent(pointer('pointerup', 111, true))
+    const children = engine.getTree().children!
+    expect(children).toHaveLength(2)
+    expect(children[0]).toMatchObject(note)
+    expect(children[1]?.id).not.toBe(note.id)
+    expect(copied).toHaveBeenCalledOnce()
+    expect(row.dataset.layerDrop).toBeUndefined()
+    engine.undo()
+    expect(engine.getTree().children).toEqual([note])
+  } finally {
+    drag.cancel()
+    document.elementFromPoint = hitTest
+    tree.remove()
+    engine.destroy()
+  }
+})
+
 const tree: ComponentNode = {
   id: 'root',
   type: 'section',
@@ -148,7 +206,7 @@ describe('contains / isMoveIntoSelf', () => {
 })
 
 describe('autoScrollNearEdge', () => {
-  it('靠近底邊時 scrollBy 向下', () => {
+  it('靠近畫布邊緣時逐步加快且保留捲動方向', () => {
     const scrollBy = vi.fn()
     const iframe = {
       contentWindow: { scrollBy },
@@ -162,11 +220,17 @@ describe('autoScrollNearEdge', () => {
       }),
     } as unknown as HTMLIFrameElement
 
+    autoScrollNearEdge(iframe, 200, 255)
     autoScrollNearEdge(iframe, 200, 290)
-    expect(scrollBy).toHaveBeenCalled()
-    const [dx, dy] = scrollBy.mock.calls[0]!
-    expect(dx).toBe(0)
-    expect(dy).toBeGreaterThan(0)
+    autoScrollNearEdge(iframe, 45, 150)
+    autoScrollNearEdge(iframe, 10, 150)
+    const [slowDown, fastDown, slowLeft, fastLeft] = scrollBy.mock.calls
+    expect(slowDown![0]).toBe(0)
+    expect(slowDown![1]).toBeGreaterThan(0)
+    expect(fastDown![1]).toBeGreaterThan(slowDown![1])
+    expect(slowLeft![1]).toBe(0)
+    expect(slowLeft![0]).toBeLessThan(0)
+    expect(fastLeft![0]).toBeLessThan(slowLeft![0])
   })
 
   it('在中間不捲動', () => {

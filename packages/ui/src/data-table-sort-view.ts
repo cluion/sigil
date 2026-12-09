@@ -10,6 +10,14 @@ import { uiText } from './i18n.js'
 const words = {
   column: ['排序欄位', 'Sort by column'],
   type: ['資料類型', 'Value type'],
+  tieColumn: ['第二排序欄位', 'Then sort by'],
+  noTieColumn: ['不使用第二欄', 'No second column'],
+  tieType: ['第二欄資料類型', 'Second column value type'],
+  tieDirection: ['第二欄排序方向', 'Second column sort direction'],
+  tieHelp: [
+    '用於排列同值的資料。空白或無法辨識的值排在同組最後。',
+    'Breaks ties. Blank or unrecognized values go last in each group.',
+  ],
   text: ['文字', 'Text'],
   number: ['數字', 'Number'],
   time: ['時間', 'Time'],
@@ -22,7 +30,9 @@ const words = {
   moved: ['{count} 列會換位置', '{count} rows will move'],
   unchanged: ['目前順序與排序結果相同', 'Rows are already in this order'],
   blank: ['{count} 列空白', '{count} blank rows'],
+  oneBlank: ['1 列空白', '1 blank row'],
   invalid: ['{count} 列無法辨識', '{count} unrecognized values'],
+  oneInvalid: ['1 列無法辨識', '1 unrecognized value'],
   tail: ['{counts}，留在最後。', '{counts} will stay at the end.'],
   numberHelp: ['例如 −2.5、1,200.50。', 'For example, -2.5 or 1,200.50.'],
   timeHelp: ['使用 24 小時制，例如 9:05 或 13:10。', 'Use 24-hour times such as 9:05 or 13:10.'],
@@ -62,23 +72,25 @@ export function createDataTableSortView({
 
   const el = doc.createElement('section')
   el.className = 'sigil-dt-sort'
-  const fields = doc.createElement('div')
-  fields.className = 'sigil-dt-sort-fields'
-  function field() {
+  function field(parent: HTMLElement) {
     const label = doc.createElement('label')
     const caption = doc.createElement('span')
     const control = doc.createElement('select')
     label.append(caption, control)
-    fields.append(label)
+    parent.append(label)
     control.addEventListener('change', () => {
       page = 0
       refresh()
     })
-    return { caption, control }
+    return { label, caption, control }
   }
-  const column = field()
-  const type = field()
-  const direction = field()
+  function ruleFields() {
+    const group = doc.createElement('div')
+    group.className = 'sigil-dt-sort-fields'
+    return { group, column: field(group), type: field(group), direction: field(group) }
+  }
+  const primary = ruleFields()
+  const secondary = ruleFields()
   function setOptions(control: HTMLSelectElement, entries: [string, string][], value: string) {
     const options = doc.createDocumentFragment()
     for (const [id, label] of entries) {
@@ -93,6 +105,8 @@ export function createDataTableSortView({
 
   const help = doc.createElement('p')
   help.className = 'sigil-dt-hint'
+  const tieHelp = doc.createElement('p')
+  tieHelp.className = 'sigil-dt-hint'
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   status.setAttribute('aria-atomic', 'true')
@@ -109,48 +123,71 @@ export function createDataTableSortView({
   previous.addEventListener('click', () => flip(-1))
   next.addEventListener('click', () => flip(1))
   paging.append(previous, range, next)
-  el.append(fields, help, status, results, paging)
+  el.append(primary.group, secondary.group, tieHelp, help, status, results, paging)
 
   let page = 0
   let source: DataTableDraft | undefined
   let sortColumn = 0
+  let tieColumn: number | undefined
   let preview: ReturnType<typeof previewDataTableSort>
 
   function refresh(initialColumn?: number) {
     source = getDraft()
-    sortColumn = initialColumn ?? Number(column.control.value)
-    const mode = (initialColumn === undefined && type.control.value) || 'text'
-    const order = (initialColumn === undefined && direction.control.value) || 'ascending'
-    column.caption.textContent = t('column')
-    type.caption.textContent = t('type')
-    direction.caption.textContent = t('direction')
+    const columns = source.headers.map<[string, string]>(({ text }, n) => [
+      String(n),
+      t('header', { n: n + 1, name: text.trim() || t('unnamed') }),
+    ])
+    sortColumn = initialColumn ?? Number(primary.column.control.value)
+    const alternate = columns.filter(([id]) => id !== String(sortColumn))
+    const chosen = initialColumn === undefined ? secondary.column.control.value : ''
+    tieColumn = alternate.some(([id]) => id === chosen) ? Number(chosen) : undefined
+    primary.column.caption.textContent = t('column')
+    secondary.column.caption.textContent = t('tieColumn')
+    setOptions(primary.column.control, columns, String(sortColumn))
     setOptions(
-      column.control,
-      source.headers.map(({ text }, n) => [
-        String(n),
-        t('header', { n: n + 1, name: text.trim() || t('unnamed') }),
-      ]),
-      String(sortColumn),
+      secondary.column.control,
+      [['', t('noTieColumn')], ...alternate],
+      tieColumn === undefined ? '' : String(tieColumn),
     )
-    setOptions(
-      type.control,
-      [
-        ['text', t('text')],
-        ['number', t('number')],
-        ['time', t('time')],
-      ],
-      mode,
-    )
-    setOptions(
-      direction.control,
-      [
-        ['ascending', t('ascending')],
-        ['descending', t('descending')],
-      ],
-      order,
-    )
-    help.hidden = mode === 'text'
-    help.textContent = mode === 'number' ? t('numberHelp') : mode === 'time' ? t('timeHelp') : ''
+    secondary.group.hidden = alternate.length === 0
+    secondary.type.label.hidden = secondary.direction.label.hidden = tieColumn === undefined
+    tieHelp.hidden = tieColumn === undefined
+    tieHelp.textContent = t('tieHelp')
+
+    function readRule(fields: ReturnType<typeof ruleFields>, tie: boolean) {
+      const type = (initialColumn === undefined && fields.type.control.value) || 'text'
+      const direction =
+        (initialColumn === undefined && fields.direction.control.value) || 'ascending'
+      fields.type.caption.textContent = t(tie ? 'tieType' : 'type')
+      fields.direction.caption.textContent = t(tie ? 'tieDirection' : 'direction')
+      setOptions(
+        fields.type.control,
+        [
+          ['text', t('text')],
+          ['number', t('number')],
+          ['time', t('time')],
+        ],
+        type,
+      )
+      setOptions(
+        fields.direction.control,
+        [
+          ['ascending', t('ascending')],
+          ['descending', t('descending')],
+        ],
+        direction,
+      )
+      return { type: type as DataTableSortType, direction: direction as DataTableSortDirection }
+    }
+    const main = readRule(primary, false)
+    const tie = readRule(secondary, true)
+    const types = [main.type, tieColumn === undefined ? undefined : tie.type]
+    const examples = [
+      types.includes('number') && t('numberHelp'),
+      types.includes('time') && t('timeHelp'),
+    ]
+    help.textContent = examples.filter(Boolean).join(' ')
+    help.hidden = !help.textContent
     const sortingLocale = locale()
     let collator: Intl.Collator
     try {
@@ -164,14 +201,17 @@ export function createDataTableSortView({
     preview = previewDataTableSort(
       source,
       sortColumn,
-      mode as DataTableSortType,
-      order as DataTableSortDirection,
+      main.type,
+      main.direction,
       collator,
+      tieColumn === undefined ? undefined : { ...tie, column: tieColumn },
     )
     const moved = preview?.moved ? t('moved', { count: preview.moved }) : t('unchanged')
     const tail = []
-    if (preview?.blank) tail.push(t('blank', { count: preview.blank }))
-    if (preview?.invalid) tail.push(t('invalid', { count: preview.invalid }))
+    if (preview?.blank)
+      tail.push(t(preview.blank === 1 ? 'oneBlank' : 'blank', { count: preview.blank }))
+    if (preview?.invalid)
+      tail.push(t(preview.invalid === 1 ? 'oneInvalid' : 'invalid', { count: preview.invalid }))
     const summary = tail.length ? `${moved} · ${t('tail', { counts: tail.join(' · ') })}` : moved
     if (status.textContent !== summary) status.textContent = summary
     onReady(!!preview?.moved && canStage())
@@ -196,9 +236,10 @@ export function createDataTableSortView({
         const value = doc.createElement('strong')
         value.textContent = excerpt(row.cells[sortColumn] ?? '') || t('emptyValue')
         const context = doc.createElement('span')
-        const detail = row.cells
-          .filter((cell, column) => column !== sortColumn && cell.trim())
-          .slice(0, 2)
+        const detail =
+          tieColumn === undefined
+            ? row.cells.filter((cell, column) => column !== sortColumn && cell.trim()).slice(0, 2)
+            : [row.cells[tieColumn]?.trim() || t('emptyValue')]
         context.textContent = [t('origin', { n: index + 1 }), ...detail.map(excerpt)].join(' · ')
         item.append(value, context)
         return item
@@ -223,7 +264,7 @@ export function createDataTableSortView({
     open(index: number) {
       page = 0
       refresh(index)
-      column.control.focus()
+      primary.column.control.focus()
     },
     refresh: () => refresh(),
     stage(row: number) {

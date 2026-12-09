@@ -16,8 +16,66 @@
         <summary>本機草稿</summary>
         <div class="host-options-body">
           <nav id="local-pages" aria-label="本機草稿" hidden>
-            <ul aria-label="草稿清單"></ul>
-            <button id="copy-activity" type="button" aria-haspopup="dialog" hidden>另存副本</button>
+            <button id="return-to-draft" type="button" hidden></button>
+            <div class="local-draft-search">
+              <div class="local-draft-search-heading">
+                <label for="local-draft-query">搜尋草稿</label>
+                <select id="local-draft-search-field" aria-label="搜尋欄位">
+                  <option value="name">草稿名稱</option>
+                  <option value="content">頁面文字</option>
+                </select>
+              </div>
+              <div class="local-draft-search-field">
+                <input
+                  id="local-draft-query"
+                  type="search"
+                  autocomplete="off"
+                  aria-controls="local-draft-results"
+                />
+                <button id="clear-local-draft-query" type="button" aria-label="清除搜尋" hidden>
+                  清除
+                </button>
+              </div>
+              <div class="local-draft-views" role="group" aria-label="草稿範圍">
+                <button type="button" data-draft-view="all" aria-pressed="true">全部</button>
+                <button type="button" data-draft-view="pinned" aria-pressed="false">已釘選</button>
+                <button type="button" data-draft-view="recent" aria-pressed="false">
+                  最近開啟
+                </button>
+              </div>
+              <label id="local-draft-group-row" for="local-draft-group-filter" hidden>
+                草稿群組
+                <select id="local-draft-group-filter">
+                  <option value="">所有群組</option>
+                  <option value="ungrouped">未分組</option>
+                </select>
+              </label>
+              <div class="local-draft-search-status">
+                <p id="local-draft-count" aria-live="polite" aria-atomic="true"></p>
+                <button
+                  id="local-draft-last-result"
+                  type="button"
+                  aria-controls="local-draft-results"
+                  hidden
+                >
+                  定位上次結果
+                </button>
+                <button id="local-draft-start-review" type="button" hidden>逐筆核對</button>
+              </div>
+            </div>
+            <ul id="local-draft-results" aria-label="草稿清單" role="list"></ul>
+            <button id="more-local-drafts" type="button" aria-controls="local-draft-results" hidden>
+              顯示更多草稿
+            </button>
+            <div class="local-draft-actions">
+              <button id="copy-activity" type="button" aria-haspopup="dialog" hidden>
+                另存副本
+              </button>
+              <button id="download-draft-backup" type="button">下載草稿備份</button>
+              <button id="restore-draft-backup" type="button" aria-haspopup="dialog">
+                從備份還原
+              </button>
+            </div>
             <form>
               <label for="local-page-name">新草稿名稱</label>
               <div>
@@ -37,7 +95,25 @@
           <button id="reload-page" type="button">重新載入</button>
         </div>
       </details>
+      <div class="host-feedback local-draft-review-return" id="draft-review-return" hidden>
+        <p id="draft-review-return-status" role="status"></p>
+        <button id="draft-review-resume" type="button" aria-haspopup="dialog">返回草稿差異</button>
+        <button id="draft-review-dismiss" type="button" aria-label="關閉返回草稿差異">關閉</button>
+      </div>
     </header>
+    <section id="draft-search-review" class="draft-search-review" aria-label="核對草稿文字" hidden>
+      <div class="draft-search-review-context">
+        <strong id="draft-search-review-query"></strong>
+        <span id="draft-search-review-count" role="status"></span>
+      </div>
+      <div role="group" aria-label="切換搜尋結果" class="draft-search-review-actions">
+        <button type="button" data-review-previous aria-disabled="true">上一處</button>
+        <button type="button" data-review-next aria-disabled="true">下一處</button>
+        <button type="button" data-review-search>回到搜尋</button>
+        <button type="button" data-review-finish>結束核對</button>
+      </div>
+      <p id="draft-search-review-notice" role="status"></p>
+    </section>
     <div class="host-feedback" id="draft-feedback" hidden>
       <p id="page-status" role="status" data-error="true"></p>
       <button id="copy-conflict" type="button" aria-haspopup="dialog" hidden>另存目前修改</button>
@@ -73,6 +149,207 @@
           <a class="host-copy-primary" target="_blank" rel="noopener" hidden>開啟副本（新分頁）</a>
         </footer>
       </form>
+    </dialog>
+    <dialog
+      id="draft-label-dialog"
+      class="host-copy-dialog"
+      aria-labelledby="draft-label-heading"
+      aria-describedby="draft-label-original"
+    >
+      <form novalidate>
+        <h2 id="draft-label-heading">重新命名草稿</h2>
+        <div class="host-copy-fields">
+          <p id="draft-label-original" dir="auto"></p>
+          <label for="draft-label-name">工作區名稱</label>
+          <input
+            id="draft-label-name"
+            type="text"
+            maxlength="80"
+            autocomplete="off"
+            aria-describedby="draft-label-help draft-label-status"
+          />
+          <p id="draft-label-help">這個名稱顯示在草稿清單和編輯器頁首。留空可恢復原名。</p>
+        </div>
+        <p id="draft-label-status" role="status" aria-atomic="true"></p>
+        <footer>
+          <button id="draft-label-cancel" type="button">取消</button>
+          <button class="host-copy-primary" type="submit">儲存名稱</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog
+      id="draft-group-dialog"
+      class="host-copy-dialog"
+      aria-labelledby="draft-group-heading"
+      aria-describedby="draft-group-draft"
+    >
+      <form novalidate>
+        <h2 id="draft-group-heading">設定草稿群組</h2>
+        <div class="host-copy-fields">
+          <p id="draft-group-draft" dir="auto"></p>
+          <label for="draft-group-name">群組名稱</label>
+          <input
+            id="draft-group-name"
+            type="text"
+            maxlength="40"
+            list="draft-group-options"
+            autocomplete="off"
+            aria-describedby="draft-group-help draft-group-status"
+          />
+          <datalist id="draft-group-options"></datalist>
+          <p id="draft-group-help">可輸入新的群組名稱，或留空移出群組。</p>
+        </div>
+        <p id="draft-group-status" role="status" aria-atomic="true"></p>
+        <footer>
+          <button id="draft-group-cancel" type="button">取消</button>
+          <button class="host-copy-primary" type="submit">儲存群組</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog
+      id="draft-backup-dialog"
+      class="host-copy-dialog"
+      aria-labelledby="draft-backup-heading"
+    >
+      <form novalidate>
+        <h2 id="draft-backup-heading">從備份還原</h2>
+        <div id="draft-backup-fields" class="host-copy-fields">
+          <label for="draft-backup-file">JSON 備份檔</label>
+          <div class="host-restore-picker">
+            <span aria-hidden="true">選擇檔案</span>
+            <span id="draft-backup-filename">尚未選取檔案</span>
+            <input
+              id="draft-backup-file"
+              type="file"
+              accept=".json,application/json"
+              aria-describedby="draft-backup-help draft-backup-status"
+            />
+          </div>
+          <p id="draft-backup-help">選取最多 24 MiB 的備份，核對後建立一份新的本機草稿。</p>
+          <div id="draft-backup-details" class="host-copy-fields" hidden>
+            <section class="host-restore-preview" aria-labelledby="draft-backup-preview-heading">
+              <h3 id="draft-backup-preview-heading">備份內容</h3>
+              <strong id="draft-backup-title"></strong>
+              <p id="draft-backup-counts"></p>
+              <ul id="draft-backup-headings" aria-label="備份中的章節" hidden></ul>
+            </section>
+            <label for="draft-backup-name">還原後的草稿名稱</label>
+            <input
+              id="draft-backup-name"
+              type="text"
+              required
+              maxlength="80"
+              autocomplete="off"
+              aria-describedby="draft-backup-status"
+            />
+          </div>
+        </div>
+        <p id="draft-backup-status" role="status" aria-atomic="true"></p>
+        <footer>
+          <button id="draft-backup-close" type="button">取消</button>
+          <button class="host-copy-primary" type="submit" disabled>還原為新草稿</button>
+          <a id="draft-backup-open" class="host-copy-primary" target="_blank" rel="noopener" hidden
+            >開啟還原草稿（新分頁）</a
+          >
+        </footer>
+      </form>
+    </dialog>
+    <dialog
+      id="draft-comparison-dialog"
+      class="host-copy-dialog local-draft-comparison"
+      aria-labelledby="draft-comparison-heading"
+      aria-describedby="draft-comparison-open-note"
+    >
+      <div class="local-draft-comparison-heading local-draft-comparison-controls">
+        <h2 id="draft-comparison-heading">比對草稿</h2>
+        <button id="draft-comparison-differences" type="button" aria-haspopup="dialog" disabled>
+          查看差異
+        </button>
+      </div>
+      <div class="local-draft-comparison-toolbar">
+        <div class="local-draft-comparison-controls local-draft-comparison-actions">
+          <div class="local-draft-comparison-controls" role="group" aria-label="預覽裝置">
+            <button type="button" data-comparison-device="desktop" aria-pressed="false">
+              桌面
+            </button>
+            <button type="button" data-comparison-device="tablet" aria-pressed="false">平板</button>
+            <button type="button" data-comparison-device="mobile" aria-pressed="false">手機</button>
+          </div>
+          <button
+            id="draft-comparison-sync"
+            type="button"
+            aria-controls="draft-comparison-panes"
+            aria-pressed="false"
+            disabled
+          >
+            同步捲動
+          </button>
+        </div>
+        <label id="draft-comparison-target-field" class="local-draft-comparison-target" hidden>
+          切換比較稿
+          <select id="draft-comparison-target"></select>
+        </label>
+      </div>
+      <div
+        class="local-draft-comparison-controls local-draft-comparison-tabs"
+        role="group"
+        aria-label="顯示草稿"
+      >
+        <button type="button" data-comparison-show="current" aria-pressed="false">目前草稿</button>
+        <button type="button" data-comparison-show="other" aria-pressed="true">比較稿</button>
+      </div>
+      <div class="local-draft-comparison-match-row">
+        <div
+          class="local-draft-comparison-controls local-draft-comparison-matches"
+          role="group"
+          aria-label="目前草稿搜尋結果"
+          data-comparison-search="current"
+          hidden
+        >
+          <button type="button" data-match-previous>上一筆</button>
+          <p role="status" aria-atomic="true">
+            <strong></strong>
+            <span></span>
+          </p>
+          <button type="button" data-match-next>下一筆</button>
+        </div>
+        <div
+          class="local-draft-comparison-controls local-draft-comparison-matches"
+          role="group"
+          aria-label="比較稿搜尋結果"
+          data-comparison-search="other"
+          hidden
+        >
+          <button type="button" data-match-previous>上一筆</button>
+          <p role="status" aria-atomic="true">
+            <strong></strong>
+            <span></span>
+          </p>
+          <button type="button" data-match-next>下一筆</button>
+        </div>
+      </div>
+      <div class="local-draft-comparison-panes" id="draft-comparison-panes">
+        <section data-comparison-pane="current" aria-labelledby="draft-comparison-current">
+          <h3 id="draft-comparison-current"></h3>
+          <p class="local-draft-comparison-note" id="draft-comparison-current-note"></p>
+          <div data-comparison-stage></div>
+          <p role="status"></p>
+        </section>
+        <section data-comparison-pane="other" aria-labelledby="draft-comparison-other">
+          <h3 id="draft-comparison-other"></h3>
+          <p class="local-draft-comparison-note">比較稿</p>
+          <div data-comparison-stage></div>
+          <p role="status"></p>
+        </section>
+      </div>
+      <p id="draft-comparison-sync-status" role="status" hidden>另一份草稿沒有對應位置。</p>
+      <p id="draft-comparison-open-note">開啟比較稿時，會先儲存目前修改。</p>
+      <footer>
+        <button id="draft-comparison-close" type="button" autofocus>返回草稿清單</button>
+        <button id="draft-comparison-open" type="button" class="host-copy-primary" disabled>
+          開啟比較稿
+        </button>
+      </footer>
     </dialog>
     <script type="module" src="./main.ts"></script>
   </body>

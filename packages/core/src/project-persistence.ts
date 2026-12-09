@@ -107,6 +107,9 @@ export function createProjectPersistence(options: {
       return (
         current?.seoTitle !== savedMetadata?.seoTitle ||
         current?.description !== savedMetadata?.description ||
+        current?.canonicalUrl !== savedMetadata?.canonicalUrl ||
+        current?.shareImageUrl !== savedMetadata?.shareImageUrl ||
+        current?.shareImageAlt !== savedMetadata?.shareImageAlt ||
         current?.icon !== savedMetadata?.icon ||
         current?.language !== savedMetadata?.language ||
         current?.direction !== savedMetadata?.direction

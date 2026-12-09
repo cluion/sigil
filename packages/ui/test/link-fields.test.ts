@@ -10,7 +10,7 @@ afterEach(() => cleanups.splice(0).forEach((cleanup) => cleanup()))
 function setup(
   extra: ComponentNode[] = [],
   attributes: Record<string, string> = { href: '/tickets', title: '連結' },
-  mount: typeof createPropsPanel = createInspector,
+  mount: typeof createInspector | typeof createPropsPanel = createInspector,
   options?: InspectorOptions,
 ) {
   const engine = createEngine({
@@ -56,6 +56,90 @@ function setup(
 }
 
 describe('連結內容設定', () => {
+  it('套用前會顯示頁內目標隱藏的裝置，套用、復原與裝置設定變更後同步更新', () => {
+    const { address, box, engine, node } = setup([
+      {
+        id: 'workshop-group',
+        type: 'section',
+        responsiveStyles: { mobile: { display: 'none' } },
+        children: [{ id: 'workshop', type: 'section', attributes: { id: 'workshop' } }],
+      },
+    ])
+    const field = address()
+    const availability = () => box.querySelector<HTMLElement>('.sigil-link-availability')!
+    const before = engine.getTree()
+    field.value = '#workshop'
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+    expect(availability()?.textContent).toBe('新目的地在手機隱藏。')
+    expect(field.getAttribute('aria-describedby')?.split(' ')).toContain(availability().id)
+    expect(engine.getTree()).toBe(before)
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    expect(node('cta').attributes?.href).toBe('#workshop')
+    expect(availability().textContent).toBe('這個頁內目標在手機隱藏。')
+    engine.update('cta', { hiddenOn: ['mobile'] })
+    expect(availability().hidden).toBe(true)
+    engine.undo()
+    expect(availability().textContent).toBe('這個頁內目標在手機隱藏。')
+    engine.undo()
+    expect(node('cta').attributes?.href).toBe('/tickets')
+    expect(availability().hidden).toBe(true)
+  })
+
+  it('以連結屬性套用或清除自訂名稱，並可復原；連結文字和目的地可繼續使用', () => {
+    const { box, engine, node } = setup()
+    const details = box.querySelector<HTMLDetailsElement>('.sigil-link-name-field')!
+    details.open = true
+    details.dispatchEvent(new Event('toggle'))
+    const input = details.querySelector('input')!
+    const apply = details.querySelector('button')!
+    expect(details.querySelector('[role="status"]')?.textContent).toContain('報名')
+    const draft = (value: string) => {
+      input.value = value
+      input.dispatchEvent(new Event('input'))
+    }
+    draft('\u200b')
+    expect(apply.disabled).toBe(true)
+    expect(input.getAttribute('aria-invalid')).toBe('true')
+    draft('  報名  秋日工作坊  ')
+    apply.click()
+    expect(node('cta').attributes?.['aria-label']).toBe('報名 秋日工作坊')
+    expect(node('cta').content).toBe('報名')
+    expect(node('cta').attributes?.href).toBe('/tickets')
+    draft('')
+    apply.click()
+    expect(node('cta').attributes?.['aria-label']).toBeUndefined()
+    engine.undo()
+    const restored = box.querySelector<HTMLDetailsElement>('.sigil-link-name-field')!
+    restored.open = true
+    restored.dispatchEvent(new Event('toggle'))
+    expect(restored.querySelector('input')!.value).toBe('報名 秋日工作坊')
+    box.querySelector<HTMLButtonElement>('.sigil-text-link-remove')!.click()
+    expect(node('cta').tagName).toBe('span')
+    expect(node('cta').attributes?.['aria-label']).toBeUndefined()
+    expect(node('cta').content).toBe('報名')
+  })
+
+  it('名稱參照優先並保留既有自訂名稱，選到鎖定連結也可看到名稱來源', () => {
+    const { box, engine, node } = setup([], {
+      href: '/tickets',
+      'aria-labelledby': 'signup context',
+      'Aria-Label': '報名方式',
+    })
+    const details = box.querySelector<HTMLDetailsElement>('.sigil-link-name-field')!
+    details.open = true
+    details.dispatchEvent(new Event('toggle'))
+    const summary = details.querySelector('[role="status"]')!
+    expect(summary.textContent).toContain('signup context')
+    expect(details.querySelector('input')!.disabled).toBe(true)
+    expect(node('cta').attributes?.['Aria-Label']).toBe('報名方式')
+    engine.update('cta', { removeAttributes: ['aria-labelledby'] })
+    expect(details.querySelector('input')!.value).toBe('報名方式')
+    expect(details.querySelector('input')!.disabled).toBe(false)
+    engine.update('root', { locked: true })
+    expect(summary.textContent).toContain('此連結已鎖定')
+    expect(details.querySelector('input')!.disabled).toBe(true)
+  })
+
   it('從可到達的原生標題建立可讀且唯一的錨點，並和連結一起復原', () => {
     const { select, node, engine } = setup([
       { id: 'reserved', type: 'section', attributes: { id: '材料與工具' } },

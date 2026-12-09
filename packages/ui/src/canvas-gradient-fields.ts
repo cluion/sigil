@@ -1,6 +1,6 @@
-import { createId, type I18n } from '@cluion/sigil-core'
+import { createId } from '@cluion/sigil-core'
 import type { AppearanceValueField } from './canvas-appearance-controls.js'
-import { createCanvasColorPalette } from './canvas-color-palette.js'
+import { createCanvasColorPalette, type CanvasColorPaletteOptions } from './canvas-color-palette.js'
 import {
   formatLinearGradient,
   GRADIENT_STOP_LIMIT,
@@ -25,8 +25,9 @@ export function createGradientFields(
   doc: Document,
   onInput: () => void,
   defaultGradient: string,
-  { i18n, pageColors }: { i18n?: I18n; pageColors(): readonly string[] },
+  options: CanvasColorPaletteOptions,
 ): AppearanceValueField {
+  const { i18n } = options
   const panel = doc.createElement('div')
   panel.className = 'sigil-appearance-gradient-fields'
   const ramp = doc.createElement('div')
@@ -89,8 +90,7 @@ export function createGradientFields(
   colorRow.className = 'sigil-appearance-color-row'
   colorRow.append(picker, color)
   const palette = createCanvasColorPalette(doc, colorCaption, colorRow, {
-    i18n,
-    pageColors,
+    ...options,
     onChoose(value) {
       color.value = value
       changeColor()
@@ -211,6 +211,7 @@ export function createGradientFields(
 
   return {
     element: panel,
+    destroy: palette.destroy,
     focusTarget: angle.input,
     read,
     write(value) {

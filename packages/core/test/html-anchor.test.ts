@@ -6,6 +6,8 @@ import {
   getHtmlAnchorInfo,
   listHtmlAnchorReferences,
   listHtmlReferencesAffectedByRemoval,
+  listUnresolvedHtmlReferences,
+  removeHtmlReferencesOutsideFragment,
   renameHtmlAnchor,
   toHTML,
   type ComponentNode,
@@ -29,6 +31,78 @@ function setup(...children: ComponentNode[]) {
 }
 
 describe('authored HTML anchors', () => {
+  it('finds unresolved local fragments and ID tokens in an exported tree', () => {
+    const { root } = setup(
+      node('heading', { id: '展間' }),
+      node('legacy', { name: 'entry' }, { tagName: 'a' }),
+      node('local', { href: '#%E5%B1%95%E9%96%93', 'aria-describedby': '展間 missing' }),
+      node('goto-legacy', { href: '#entry', 'aria-controls': 'entry' }),
+      node('outside', { href: '#other', 'aria-labelledby': ' ' }),
+      node('site', { href: '/events#other' }),
+    )
+    expect(listUnresolvedHtmlReferences(root)).toEqual([
+      { nodeId: 'local', attribute: 'aria-describedby', value: '展間 missing' },
+      { nodeId: 'goto-legacy', attribute: 'aria-controls', value: 'entry' },
+      { nodeId: 'outside', attribute: 'href', value: '#other' },
+    ])
+  })
+
+  it('cleans only references to known targets outside a detached fragment', () => {
+    const heading = node('heading', { id: '內文' })
+    const card = node(
+      'card',
+      {},
+      {
+        children: [
+          heading,
+          node(
+            'outbound',
+            {
+              HREF: ' #%E5%A0%B4%E5%9C%B0 ',
+              'aria-describedby': ' 場地\t內文   unknown  ',
+              'aria-controls': '場地',
+              class: 'card-link',
+            },
+            { tagName: 'a', content: 'Venue' },
+          ),
+          node('inside', { href: '#內文' }, { tagName: 'a' }),
+          node('other-page', { href: '/events#場地' }, { tagName: 'a' }),
+          node('opaque', { href: '#unknown' }, { tagName: 'a' }),
+          node('named', { href: '#venue' }, { tagName: 'a' }),
+          node('top', { href: '#TOP' }, { tagName: 'a' }),
+          node('text-fragment', { href: '#場地:~:text=Venue' }, { tagName: 'a' }),
+          node('graphic', { 'xlink:href': '#場地' }, { tagName: 'use' }),
+        ],
+      },
+    )
+    const { root } = setup(
+      card,
+      node('outside', { id: '場地' }),
+      node('legacy', { name: 'venue' }, { tagName: 'a' }),
+      node('page-top', { id: 'TOP' }),
+    )
+    const result = removeHtmlReferencesOutsideFragment(card, root)
+    expect(findNode(result, 'outbound')).toMatchObject({
+      content: 'Venue',
+      attributes: { 'aria-describedby': '內文 unknown', class: 'card-link' },
+    })
+    expect(findNode(result, 'outbound')?.attributes).not.toHaveProperty('HREF')
+    expect(findNode(result, 'outbound')?.attributes).not.toHaveProperty('aria-controls')
+    expect(findNode(result, 'named')?.attributes).toEqual({})
+    for (const id of [
+      'heading',
+      'inside',
+      'other-page',
+      'opaque',
+      'top',
+      'text-fragment',
+      'graphic',
+    ])
+      expect(findNode(result, id)).toBe(findNode(card, id))
+    expect(findNode(root, 'outbound')?.attributes).toHaveProperty('HREF', ' #%E5%A0%B4%E5%9C%B0 ')
+    expect(removeHtmlReferencesOutsideFragment(result, root)).toBe(result)
+  })
+
   it('reports surviving links and IDREF attributes only when their original target is removed', () => {
     const { root } = setup(
       node(
@@ -39,6 +113,7 @@ describe('authored HTML anchors', () => {
             node('heading', { id: '展間' }),
             node('first-duplicate', { id: 'desk' }),
             node('id', { id: 'legacy' }),
+            node('hint', { id: 'hint' }),
             node('removed-link', { href: '#展間' }),
           ],
         },
@@ -47,17 +122,19 @@ describe('authored HTML anchors', () => {
       node('legacy-anchor', { name: 'legacy' }, { tagName: 'a' }),
       node('visitor', {
         href: '#%E5%B1%95%E9%96%93',
-        'aria-describedby': 'missing legacy',
+        'aria-describedby': 'missing legacy hint',
         'aria-controls': 'desk 展間 展間',
       }),
       node('kept-link', { href: '#legacy' }),
       node('unrelated', { href: '#missing', 'aria-labelledby': 'desk' }),
     )
-    expect(listHtmlReferencesAffectedByRemoval(root, new Set(['removed']))).toEqual([
+    const lostTargets = new Set<string>()
+    expect(listHtmlReferencesAffectedByRemoval(root, new Set(['removed']), lostTargets)).toEqual([
       { nodeId: 'visitor', attribute: 'href', value: '#%E5%B1%95%E9%96%93' },
-      { nodeId: 'visitor', attribute: 'aria-describedby', value: 'missing legacy' },
+      { nodeId: 'visitor', attribute: 'aria-describedby', value: 'missing legacy hint' },
       { nodeId: 'visitor', attribute: 'aria-controls', value: 'desk 展間 展間' },
     ])
+    expect(lostTargets).toEqual(new Set(['展間', 'legacy', 'hint']))
   })
 
   it('renames local references and ordered IDREF tokens in one undo step', () => {

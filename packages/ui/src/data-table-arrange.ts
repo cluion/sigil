@@ -12,6 +12,7 @@ const words = {
   rows: ['資料列', 'Rows'],
   columns: ['欄', 'Columns'],
   sort: ['依欄排序…', 'Sort by column…'],
+  duplicates: ['檢查重複列…', 'Find duplicate rows…'],
   searchRows: ['搜尋儲存格內容', 'Search cell contents'],
   searchColumns: ['搜尋欄標題', 'Search column headers'],
   row: ['資料列 {n}', 'Row {n}'],
@@ -27,6 +28,9 @@ const words = {
   moveTarget: ['選取要移到哪個位置', 'Choose where to move the selected item'],
   insertBefore: ['在前方插入', 'Insert before'],
   insertAfter: ['在後方插入', 'Insert after'],
+  duplicateRow: ['複製資料列', 'Duplicate row'],
+  duplicateColumn: ['複製欄', 'Duplicate column'],
+  fill: ['填入空白…', 'Fill blanks…'],
   move: ['搬移…', 'Move…'],
   moveBefore: ['移到前方', 'Move before'],
   moveAfter: ['移到後方', 'Move after'],
@@ -67,6 +71,8 @@ export function createDataTableArrange({
   onChange,
   onReturn,
   onSort,
+  onFill,
+  onDuplicates,
 }: {
   doc: Document
   i18n?: I18n
@@ -75,6 +81,8 @@ export function createDataTableArrange({
   onChange(draft: DataTableDraft): void
   onReturn(axis: DataTableAxis, index: number, editing?: boolean): void
   onSort(axis: DataTableAxis, index: number): void
+  onFill(index: number): void
+  onDuplicates(): void
 }) {
   function t(key: Key, values: Record<string, string | number> = {}) {
     const locale =
@@ -151,9 +159,15 @@ export function createDataTableArrange({
   const row = button('rows', 'rows', () => changeAxis('row'))
   const column = button('columns', 'columns', () => changeAxis('column'))
   const sort = button('sort', 'sort', () => onSort(axis, selected[axis]))
+  const duplicates = button('duplicates', 'duplicates', onDuplicates)
   const previous = button('previous', 'previous', () => showPage(-1))
   const next = button('next', 'next', () => showPage(1))
   const edit = button('edit', 'edit', () => onReturn(axis, selected[axis], true))
+  const duplicate = button('duplicate', 'duplicateRow', () => {
+    const result = apply({ kind: 'duplicate', source: selected[axis] })
+    if (result) onReturn(axis, result.index, true)
+  })
+  const fill = button('fill', 'fill', () => onFill(selected.column))
   const insertBefore = button('insert-before', 'insertBefore', () => insert('before'))
   const insertAfter = button('insert-after', 'insertAfter', () => insert('after'))
   const move = button('move', 'move', () => {
@@ -189,15 +203,19 @@ export function createDataTableArrange({
   ] as const)
     node.textContent = glyph
   axes.append(row, column)
-  toolbar.append(axes, sort)
+  const tools = styled(doc.createElement('div'), 'sigil-dt-arrange-tools')
+  tools.append(sort, duplicates)
+  toolbar.append(axes, tools)
   paging.append(previous, range, next)
   context.tabIndex = -1
   browser.append(context, searchField, results, paging)
   actions.append(
     edit,
-    move,
+    duplicate,
+    fill,
     insertBefore,
     insertAfter,
+    move,
     remove,
     moveBefore,
     moveAfter,
@@ -231,6 +249,12 @@ export function createDataTableArrange({
     target = undefined
     page = Math.floor(selected[axis] / perPage)
     render()
+    const selectedItem = results.querySelector('[aria-pressed="true"]')
+    if (!selectedItem || results.scrollHeight <= results.clientHeight) return
+    const visible = results.getBoundingClientRect()
+    const item = selectedItem.getBoundingClientRect()
+    if (item.top < visible.top) results.scrollTop += item.top - visible.top
+    else if (item.bottom > visible.bottom) results.scrollTop += item.bottom - visible.bottom
   }
 
   function position(index: number) {
@@ -272,13 +296,14 @@ export function createDataTableArrange({
     const draft = getDraft()
     const length = axis === 'row' ? draft.rows.length : draft.headers.length
     const mutable = canChange()
+    buttons.set(duplicate, axis === 'row' ? 'duplicateRow' : 'duplicateColumn')
     for (const [node, key] of buttons) {
       if (node === previous || node === next) node.setAttribute('aria-label', t(key))
       else node.textContent = t(key)
     }
     axes.setAttribute('aria-label', t('axes'))
     toolbar.hidden = panel !== 'list'
-    sort.disabled = !mutable || draft.rows.length <= 1
+    sort.disabled = duplicates.disabled = !mutable || draft.rows.length <= 1
     row.setAttribute('aria-pressed', String(axis === 'row'))
     column.setAttribute('aria-pressed', String(axis === 'column'))
     browser.hidden = panel === 'remove'
@@ -296,11 +321,13 @@ export function createDataTableArrange({
     }
     prompt.hidden = panel !== 'remove'
     prompt.textContent = t('removePrompt')
-    for (const control of [edit, move, insertBefore, insertAfter, remove])
+    for (const control of [edit, duplicate, move, insertBefore, insertAfter, remove])
       control.hidden = panel !== 'list'
+    fill.hidden = panel !== 'list' || axis !== 'column'
+    fill.disabled = fill.hidden || !mutable
     for (const control of [moveBefore, moveAfter]) control.hidden = panel !== 'move'
     keep.hidden = confirm.hidden = panel !== 'remove'
-    edit.disabled = !mutable
+    edit.disabled = duplicate.disabled = !mutable
     insertBefore.disabled = insertAfter.disabled = !mutable
     move.disabled = remove.disabled = confirm.disabled = !mutable || length <= 1
     const source = selected[axis]
@@ -413,6 +440,14 @@ export function createDataTableArrange({
     refresh: render,
     focusSort() {
       if (!sort.disabled) sort.focus()
+      else (axis === 'row' ? row : column).focus()
+    },
+    focusFill() {
+      if (!fill.disabled) fill.focus()
+      else column.focus()
+    },
+    focusDuplicates() {
+      if (!duplicates.disabled) duplicates.focus()
       else (axis === 'row' ? row : column).focus()
     },
     back,

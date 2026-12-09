@@ -40,7 +40,7 @@ function setup(
   const search = el.querySelector('input')!
   const filter = el.querySelector('select')!
   const list = el.querySelector<HTMLElement>('[role=listbox]')!
-  const status = el.querySelector('[role=status]')!
+  const status = el.querySelector('.sigil-alt-feedback')!
   const model = (id: string) => findNode(engine.getTree(), id)?.attributes?.alt
   const enter = (value: string) => {
     alt.value = value
@@ -78,6 +78,84 @@ function key(el: HTMLElement, key: string, isComposing = false) {
   )
 }
 describe('全頁圖片替代文字', () => {
+  it('圖源檢查完成時保留輸入法正在組字的描述', async () => {
+    const ui = setup([{ ...image('one'), attributes: { alt: '原描述' } }])
+    ui.get('check-sources').click()
+    ui.alt.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    ui.enter('新描述')
+
+    await vi.waitFor(() => expect(ui.panel.snapshot().sourceChecks).toBeDefined())
+    expect(ui.filter.value).toBe('all')
+    expect(ui.alt.value).toBe('新描述')
+    ui.alt.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }))
+
+    expect(ui.panel.snapshot().drafts.get('one')?.text).toBe('新描述')
+    expect(ui.get('check-sources').textContent).toBe('檢查圖源載入')
+  })
+
+  it('預覽圖源稍後載入成功時會清除失敗提示並恢復縮圖', () => {
+    const ui = setup()
+    const image = ui.el.querySelector('picture img')!
+    const status = ui.el.querySelector<HTMLElement>('.sigil-alt-preview-feedback')!
+    image.dispatchEvent(new Event('error'))
+    expect(status.hidden).toBe(false)
+    expect(status.textContent).toBe('圖片無法載入。')
+    image.dispatchEvent(new Event('load'))
+    expect(status.hidden).toBe(true)
+    expect(ui.el.querySelector<HTMLButtonElement>('.sigil-alt-thumb')?.disabled).toBe(false)
+  })
+
+  it('草稿清單翻頁保留各頁勾選，整批可一次復原', () => {
+    const ids = Array.from({ length: 14 }, (_, index) => `photo-${index}`)
+    const ui = setup(ids.map((id) => image(id)))
+    for (const id of ids) {
+      ui.select(id)
+      ui.enter(`描述 ${id}`)
+    }
+    ui.get('review-drafts').click()
+    const review = ui.el.querySelector<HTMLElement>('.sigil-alt-drafts')!
+    review.querySelector<HTMLInputElement>('[data-alt-draft-id=photo-0] input')!.click()
+    review.querySelector<HTMLButtonElement>('.sigil-alt-draft-pages button:last-child')!.click()
+    review.querySelector<HTMLInputElement>('[data-alt-draft-id=photo-13] input')!.click()
+    review.querySelector<HTMLButtonElement>('.sigil-alt-draft-pages button:first-child')!.click()
+    expect(
+      review.querySelector<HTMLInputElement>('[data-alt-draft-id=photo-0] input')!.checked,
+    ).toBe(false)
+    review.querySelector<HTMLButtonElement>('button.sigil-alt-primary')!.click()
+    expect(ids.filter((id) => ui.model(id))).toEqual(ids.slice(1, -1))
+    expect(ui.panel.snapshot().drafts.size).toBe(2)
+    ui.engine.undo()
+    expect(ids.some((id) => ui.model(id))).toBe(false)
+    expect(ui.engine.canUndo()).toBe(false)
+  })
+
+  it('批次驗證先檢查全部所選草稿，遇到宿主拒絕時保留其他內容供重新確認', () => {
+    const ui = setup([image('allowed'), image('rejected')], {
+      acceptsImageAttribute: (_name, value) => value !== '宿主無法接受的描述',
+    })
+    ui.enter('可套用描述')
+    ui.select('rejected')
+    ui.enter('宿主無法接受的描述')
+    ui.get('review-drafts').click()
+    const apply = ui.el.querySelector<HTMLButtonElement>('.sigil-alt-drafts .sigil-alt-primary')!
+    expect(apply.disabled).toBe(false)
+    const before = ui.engine.getTree()
+    apply.click()
+    expect(ui.engine.getTree()).toBe(before)
+    expect(ui.engine.canUndo()).toBe(false)
+    expect(ui.el.querySelector('[data-alt-draft-id=rejected]')?.textContent).toContain('無法儲存')
+    expect(apply.disabled).toBe(true)
+
+    ui.el.querySelector<HTMLInputElement>('[data-alt-draft-id=rejected] input')!.click()
+    expect(apply.disabled).toBe(false)
+    apply.click()
+    expect(ui.model('allowed')).toBe('可套用描述')
+    expect(ui.model('rejected')).toBeUndefined()
+    expect(ui.panel.snapshot().drafts.get('rejected')?.text).toBe('宿主無法接受的描述')
+    ui.engine.undo()
+    expect(ui.model('allowed')).toBeUndefined()
+  })
+
   it('同一來源的每一處用途各自計數、顯示與提交，鍵入不改文件，復原只需一次', async () => {
     const ui = setup([
       image('a', undefined, '活動照'),
@@ -150,7 +228,13 @@ describe('全頁圖片替代文字', () => {
         ],
       },
     ])
-    expect(ui.el.querySelector('picture source')?.getAttribute('srcset')).toBe('/wide.png')
+    const source = ui.el.querySelector('picture source')!
+    expect(source.getAttribute('srcset')).toBe('/wide.png')
+    const device = ui.el.querySelectorAll<HTMLSelectElement>('select')[1]!
+    device.value = 'mobile'
+    device.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(ui.el.querySelector('picture source')).toBe(source)
+    expect(source.getAttribute('media')).toBe('(min-width:500px)')
     ui.enter('原圖草稿')
     ui.engine.update('source', { attributes: { srcset: '/new.png' } })
     ui.get('apply').click()
@@ -170,6 +254,25 @@ describe('全頁圖片替代文字', () => {
     ui.get('reload').click()
     expect(ui.alt.value).toBe('外部新版')
   })
+  it('保留草稿後仍要另行套用，且無法覆蓋核對後才出現的外部變更', async () => {
+    const ui = setup([image('one', '原本描述')])
+    ui.enter('新版草稿')
+    ui.engine.update('one', { attributes: { src: '/replacement.png' } })
+    await Promise.resolve()
+
+    expect(ui.get('apply').disabled).toBe(true)
+    expect(ui.get('keep-draft').hidden).toBe(false)
+    ui.get('keep-draft').click()
+    expect(ui.model('one')).toBe('原本描述')
+    expect(ui.get('apply').disabled).toBe(false)
+
+    ui.engine.update('one', { attributes: { alt: '別人剛寫的描述' } })
+    ui.get('apply').click()
+    expect(ui.model('one')).toBe('別人剛寫的描述')
+    expect(ui.alt.value).toBe('新版草稿')
+    expect(ui.get('apply').disabled).toBe(true)
+  })
+
   it('組字期間來源被移除，草稿不會流到下一張；可複製或捨棄', async () => {
     const ui = setup()
     ui.alt.dispatchEvent(new Event('compositionstart'))

@@ -1,4 +1,4 @@
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import { readResponsiveImageSource, type ComponentNode, type SigilDoc } from '@cluion/sigil-core'
 import placeholder from '../../public/placeholder.svg?raw'
 
 const MiB = 1024 * 1024
@@ -137,12 +137,7 @@ export function createActivityDownload(options: {
         return
       }
       if (tag === 'source') {
-        if (
-          inPicture &&
-          node.attributes?.['data-mobile-image'] === 'v1' &&
-          node.attributes.media === '(max-width: 480px)'
-        )
-          collectImage(node, 'srcset')
+        if (inPicture && readResponsiveImageSource(node)) collectImage(node, 'srcset')
         return
       }
       if (tag === 'hr' || tag === 'br') return

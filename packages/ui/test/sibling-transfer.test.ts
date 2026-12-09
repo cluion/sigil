@@ -7,6 +7,7 @@ import {
   canPlaceSiblingTransfer,
   duplicateSiblingBatch,
   moveSiblingBatch,
+  prepareDragCopy,
   resolveSiblingBatchDrop,
   sectionSiblingBatch,
   transferCandidates,
@@ -51,6 +52,27 @@ function setup() {
 }
 
 describe('sibling transfers', () => {
+  it('drops a responsive linked image as one copy and rejects a changed drag snapshot', () => {
+    const { engine, location } = setup()
+    engine.select('note')
+    const target = { parentId: 'destination', index: 0 }
+    const stale = prepareDragCopy(engine, 'photo')!
+    expect(stale.canPlace(target)).toBe(true)
+    engine.update('destination', { name: 'Updated destination' })
+    expect(stale.apply(target)).toBeNull()
+    const reviewed = prepareDragCopy(engine, 'photo')!
+    const copy = reviewed.apply(target)!
+    const picture = findNode(engine.getTree(), copy.placedIds[0]!)!
+    expect(copy.placedIds).toHaveLength(1)
+    expect(picture).toMatchObject({ tagName: 'a', attributes: { href: '#signup' } })
+    expect(findNode(picture, copy.selectedId)).toMatchObject({
+      attributes: { src: '/poster.jpg', alt: 'Poster' },
+    })
+    expect(engine.getSelection()).toBe('note')
+    expect(findNode(engine.getTree(), location.node.id)).toBe(location.node)
+    expect(reviewed.apply(target)).toBeNull()
+  })
+
   it('keeps deeper headings in the section and stops before a sibling containing the next section', () => {
     const root = section('page', [
       { id: 'title', type: 'text', tagName: 'h2' },

@@ -34,6 +34,43 @@ function proofreadingDocument(): SigilDoc {
   }
 }
 
+function deviceProofreadingDocument(): SigilDoc {
+  return {
+    version: 1,
+    root: {
+      id: 'registration',
+      type: 'section',
+      style: { padding: '16px' },
+      children: [
+        {
+          id: 'mobile-copy',
+          type: 'text',
+          name: '手機專用',
+          content: '手機場次',
+          style: { display: 'none' },
+          responsiveStyles: { mobile: { display: 'block' } },
+        },
+        {
+          id: 'desktop-copy',
+          type: 'text',
+          name: '桌面專用',
+          content: '桌面場次',
+          hiddenOn: ['tablet', 'mobile'],
+        },
+        { id: 'shared-copy', type: 'text', name: '共用說明', content: '共用場次' },
+        {
+          id: 'tablet-copy',
+          type: 'text',
+          name: '平板保留',
+          content: '平板場次',
+          hiddenOn: ['desktop', 'mobile'],
+          locked: true,
+        },
+      ],
+    },
+  }
+}
+
 async function activeRange(owner: Locator) {
   return owner.evaluate((el) => {
     const selection = el.ownerDocument.getSelection()
@@ -87,7 +124,7 @@ for (const width of [1440, 375]) {
       await act(button('尋找與取代'))
       await query.fill('場次')
       await replacement.fill('梯次')
-      await dialog.getByRole('checkbox').check()
+      await dialog.getByRole('checkbox', { name: '區分大小寫', exact: true }).check()
       await act(button('下一批結果'))
       await act(list.locator('[aria-posinset="36"]'))
       await expect(selected).toContainText('校稿時段')
@@ -121,7 +158,7 @@ for (const width of [1440, 375]) {
       await expect(list).toBeFocused()
       await expect(query).toHaveValue('場次')
       await expect(replacement).toHaveValue('梯次')
-      await expect(dialog.getByRole('checkbox')).toBeChecked()
+      await expect(dialog.getByRole('checkbox', { name: '區分大小寫', exact: true })).toBeChecked()
       await expect(selected).toHaveAttribute('aria-posinset', '36')
       await expect(selected).toHaveAttribute('aria-setsize', '37')
       await expect(list.getByRole('option')).toHaveCount(30)
@@ -181,10 +218,152 @@ for (const width of [1440, 375]) {
         }),
       })
     })
+
+    test('跨裝置校稿會切換畫布並回到原搜尋與寬度', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.addInitScript((doc) => {
+        localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+      }, deviceProofreadingDocument())
+      await page.goto('/activity/')
+
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const dialog = page.getByRole('dialog', { name: '尋找與取代' })
+      const query = dialog.getByRole('searchbox')
+      const device = dialog.getByRole('combobox', { name: '搜尋裝置' })
+      const list = dialog.getByRole('listbox')
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const mobile = frame.locator('[data-sigil-id="mobile-copy"]')
+      const desktop = frame.locator('[data-sigil-id="desktop-copy"]')
+      const act = (control: Locator) => (touch ? control.tap() : control.click())
+      const canvasWidth = () =>
+        frame.locator('html').evaluate((el) => el.ownerDocument.defaultView!.innerWidth)
+
+      await expect(desktop).toBeVisible()
+      const originalWidth = 947
+      await act(page.locator('.sigil-viewport-width-trigger'))
+      const widthField = page.getByRole('dialog', { name: '畫布寬度' }).getByRole('spinbutton')
+      await widthField.fill(String(originalWidth))
+      await widthField.press('Enter')
+      await expect.poll(canvasWidth).toBe(originalWidth)
+      await expect(desktop).not.toHaveAttribute('data-sigil-hidden', '1')
+
+      if (touch) await button('更多工具').tap()
+      await act(button('尋找與取代'))
+      await query.fill('場次')
+      await expect(device).toHaveValue('current')
+      await expect(list.getByRole('option')).toHaveCount(2)
+      await device.selectOption('mobile')
+      await expect(list.getByRole('option')).toHaveCount(2)
+      await expect(list.getByRole('option', { name: /手機專用/ })).toHaveCount(1)
+      await device.selectOption('tablet')
+      const tabletResult = list.getByRole('option', { name: /平板保留/ })
+      await expect(tabletResult).toContainText('已鎖定')
+      await device.selectOption('all')
+      await expect(list.getByRole('option')).toHaveCount(4)
+      await expect(list.getByRole('option', { name: /共用說明/ })).toHaveCount(1)
+      await expect(
+        list.getByRole('option', { name: /手機專用/ }).getByText('手機', { exact: true }),
+      ).toBeVisible()
+      await dialog.getByRole('textbox').fill('梯次')
+
+      if (info.project.name === 'chromium') {
+        await info.attach('find-devices-' + width, {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      }
+
+      const mobileResult = list.getByRole('option', { name: /手機專用/ })
+      async function editMobile() {
+        await act(mobileResult)
+        if (touch) await act(button('在畫布編輯'))
+        else await list.press('F2')
+        await expect(dialog).toBeHidden()
+        await expect(desktop).toHaveAttribute('data-sigil-hidden', '1')
+        await expect
+          .poll(() => activeRange(mobile))
+          .toEqual({ text: '場次', start: 2, visible: true })
+      }
+
+      await editMobile()
+      await act(button('返回搜尋結果'))
+      await expect(device).toHaveValue('all')
+      await expect(query).toHaveValue('場次')
+      await expect(dialog.getByRole('textbox')).toHaveValue('梯次')
+      await expect(mobileResult).toHaveAttribute('aria-selected', 'true')
+      await expect(desktop).not.toHaveAttribute('data-sigil-hidden', '1')
+      await expect.poll(canvasWidth).toBe(originalWidth)
+
+      await editMobile()
+      await act(button('下一處'))
+      await expect
+        .poll(() => activeRange(desktop))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      const previous = button('上一處')
+      if (touch) {
+        const hit = (await previous.boundingBox())!
+        expect(hit.x).toBeGreaterThanOrEqual(0)
+        expect(hit.x + hit.width).toBeLessThanOrEqual(width)
+        expect(Math.min(hit.width, hit.height)).toBeGreaterThanOrEqual(44)
+      }
+      await act(previous)
+      await expect(desktop).toHaveAttribute('data-sigil-hidden', '1')
+      await expect
+        .poll(() => activeRange(mobile))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      await page.keyboard.insertText('梯次')
+      if (touch) await act(button('下一處'))
+      else await page.keyboard.press('Shift+F2')
+      await expect(desktop).not.toHaveAttribute('data-sigil-hidden', '1')
+      await expect
+        .poll(() => activeRange(desktop))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      await act(button('返回搜尋結果'))
+      await expect(list.getByRole('option', { selected: true })).toContainText('桌面專用')
+      await expect(list.getByRole('option')).toHaveCount(3)
+      await expect.poll(canvasWidth).toBe(originalWidth)
+
+      await act(button('全部取代'))
+      await act(button('確認取代 2 處'))
+      await expect(list.getByRole('option')).toHaveCount(1)
+      await expect(tabletResult).toContainText('已鎖定')
+      await expect(desktop).toHaveText('桌面梯次')
+
+      await act(tabletResult)
+      await act(button('跳到畫布'))
+      await expect(dialog).toBeHidden()
+      await expect(desktop).toHaveAttribute('data-sigil-hidden', '1')
+      const tablet = frame.locator('[data-sigil-id="tablet-copy"]')
+      await expect(tablet).not.toHaveAttribute('data-sigil-hidden', '1')
+      await expect(tablet).toHaveAttribute('data-sigil-selected', '1')
+      await expect(tablet).toHaveText('平板場次')
+
+      const returnToSearch = button('返回文字搜尋')
+      const hitTarget = (await returnToSearch.boundingBox())!
+      expect(hitTarget.height).toBeGreaterThanOrEqual(44)
+      expect(hitTarget.x + hitTarget.width).toBeLessThanOrEqual(width)
+      if (info.project.name === 'chromium') {
+        await info.attach('return-to-text-search-' + width, {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      }
+      await act(returnToSearch)
+      await expect(returnToSearch).toBeHidden()
+      await expect(list).toBeFocused()
+      await expect(tabletResult).toHaveAttribute('aria-selected', 'true')
+      await expect(button('在畫布編輯')).toBeDisabled()
+      await expect(query).toHaveValue('場次')
+      await expect(device).toHaveValue('all')
+      await expect(dialog.getByRole('textbox')).toHaveValue('梯次')
+      await expect(desktop).not.toHaveAttribute('data-sigil-hidden', '1')
+      await expect.poll(canvasWidth).toBe(originalWidth)
+      expect(errors).toEqual([])
+    })
   })
 }
 
-test('嵌入版以鍵盤在畫布前進或返回搜尋，修完最後一處後繼續輸入搜尋', async ({ page }) => {
+test('嵌入版以鍵盤在畫布來回校稿，到首尾時返回搜尋', async ({ page }) => {
   const errors = await prepareDemo(page)
   await page.goto('/fixtures/viewport-sdk.html?sections')
   const find = page.getByRole('button', { name: 'Find and replace', exact: true })
@@ -198,9 +377,33 @@ test('嵌入版以鍵盤在畫布前進或返回搜尋，修完最後一處後�
   const first = frame.locator('[data-sigil-id="session-0"]')
   const last = frame.locator('[data-sigil-id="session-1"]')
   await query.fill('session')
+  const wholeWords = dialog.getByRole('checkbox', { name: 'Whole words', exact: true })
+  await wholeWords.check()
   await query.press('ArrowDown')
+  await list.press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(first).toHaveAttribute('data-sigil-selected', '1')
+  await expect(first).not.toHaveAttribute('contenteditable', 'true')
+  const returnToSearch = page.getByRole('button', { name: 'Return to text search', exact: true })
+  await returnToSearch.press('Enter')
+  await expect(returnToSearch).toBeHidden()
+  await expect(list).toBeFocused()
+  await expect(wholeWords).toBeChecked()
+  await expect(selected).toHaveAttribute('aria-posinset', '1')
   await list.press('F2')
   await expect.poll(() => activeRange(first)).toEqual({ text: 'session', start: 8, visible: true })
+  await page.keyboard.press('Shift+F2')
+  await expect.poll(() => activeRange(last)).toEqual({ text: 'session', start: 8, visible: true })
+
+  const previous = page.getByRole('button', { name: 'Previous match', exact: true })
+  await expect(previous).toHaveAttribute('aria-keyshortcuts', 'Shift+F1')
+  await page.keyboard.press('Shift+F1')
+  await expect.poll(() => activeRange(first)).toEqual({ text: 'session', start: 8, visible: true })
+  await previous.press('Shift+F1')
+  await expect(list).toBeFocused()
+  await expect(dialog.getByRole('status')).toContainText('No more editable matches before this one')
+  await expect(selected).toHaveAttribute('aria-posinset', '1')
+  await list.press('F2')
   await page.keyboard.press('Shift+F2')
   await expect.poll(() => activeRange(last)).toEqual({ text: 'session', start: 8, visible: true })
 
@@ -212,6 +415,7 @@ test('嵌入版以鍵盤在畫布前進或返回搜尋，修完最後一處後�
   await expect(resume).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(list).toBeFocused()
+  await expect(wholeWords).toBeChecked()
   await expect(selected).toHaveAttribute('aria-posinset', '2')
   await page.keyboard.press('F2')
   await expect.poll(() => activeRange(last)).toEqual({ text: 'session', start: 8, visible: true })

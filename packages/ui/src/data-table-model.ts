@@ -2,6 +2,7 @@ import {
   createId,
   findComponentPath,
   findNode,
+  listHtmlReferencesAffectedByRemoval,
   updateNode,
   type ComponentNode,
   type Engine,
@@ -13,10 +14,15 @@ import {
 import { isOpaqueComponent } from './component-name.js'
 import { attribute } from './link-destination.js'
 
+export interface DataTableItemIdentity {
+  id?: string
+  styleSourceId?: string
+}
+
 export interface DataTableDraft {
   caption: string
-  headers: { id?: string; text: string }[]
-  rows: { id?: string; cells: string[] }[]
+  headers: (DataTableItemIdentity & { text: string })[]
+  rows: (DataTableItemIdentity & { cells: string[] })[]
 }
 
 export interface DataTableOptions {
@@ -213,7 +219,7 @@ export function readDataTable(
 }
 
 type Result =
-  | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' }
+  | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' | 'referenced' }
   | { status: 'rejected'; message: string }
 
 function withChildren(node: ComponentNode, children: ComponentNode[]): ComponentNode {
@@ -236,9 +242,10 @@ function fresh(tagName: 'caption' | 'tr' | 'td' | 'th', sample?: ComponentNode):
   }
 }
 
-function validIds(items: { id?: string }[], known: ReadonlyMap<string, unknown>) {
+function validIds(items: DataTableItemIdentity[], known: ReadonlyMap<string, unknown>) {
   const seen = new Set<string>()
-  for (const { id } of items) {
+  for (const { id, styleSourceId } of items) {
+    if (styleSourceId !== undefined && (id !== undefined || !known.has(styleSourceId))) return false
     if (id === undefined) continue
     if (!known.has(id) || seen.has(id)) return false
     seen.add(id)
@@ -289,24 +296,28 @@ function revise(current: TableParts, draft: DataTableDraft) {
   const positions = draft.headers.map((header) =>
     header.id === undefined ? undefined : columns.get(header.id),
   )
+  const stylePositions = draft.headers.map(({ styleSourceId }, index) =>
+    styleSourceId === undefined ? positions[index] : columns.get(styleSourceId),
+  )
   const headers = draft.headers.map((header, i) => {
     const pos = positions[i]
+    const stylePos = stylePositions[i] ?? current.headers.length - 1
     return text(
-      pos === undefined ? fresh('th', current.headers.at(-1)) : current.headers[pos]!,
+      pos === undefined ? fresh('th', current.headers[stylePos]) : current.headers[pos]!,
       header.text,
     )
   })
   const head = withChildren(current.head, [withChildren(current.headerRow, headers)])
   const rows = draft.rows.map((draftRow) => {
     const old = draftRow.id === undefined ? undefined : rowsById.get(draftRow.id)
-    const sample = old ?? current.rows.at(-1)!
+    const styleSource =
+      draftRow.styleSourceId === undefined ? undefined : rowsById.get(draftRow.styleSourceId)
+    const sample = old ?? styleSource ?? current.rows.at(-1)!
     const cells = draftRow.cells.map((value, i) => {
       const pos = positions[i]
       const existing = pos === undefined ? undefined : old?.children?.[pos]
-      return text(
-        existing ?? fresh('td', sample.children?.[pos ?? sample.children.length - 1]),
-        value,
-      )
+      const stylePos = stylePositions[i] ?? sample.children!.length - 1
+      return text(existing ?? fresh('td', sample.children![stylePos]), value)
     })
     return withChildren(old ?? fresh('tr', sample), cells)
   })
@@ -323,6 +334,42 @@ function revise(current: TableParts, draft: DataTableDraft) {
     rows.length !== current.rows.length ||
     draft.rows.some((row, i) => row.id !== current.rows[i]?.id)
   return { table: withChildren(current.table, children), structural, updates }
+}
+
+export function referencedDataTableRows(
+  root: ComponentNode,
+  state: DataTableState | null,
+  ids: ReadonlySet<string>,
+) {
+  const targets = new Set<string>()
+  const count = listHtmlReferencesAffectedByRemoval(root, ids, targets).length
+  const rows = new Set<string>()
+  if (!count) return { count, rows }
+  const body = state?.table.children?.find((node) => tag(node) === 'tbody')
+  for (const row of body?.children ?? []) {
+    if (
+      ids.has(row.id) &&
+      [row, ...(row.children ?? [])].some((node) => targets.has(attribute(node, 'id') ?? ''))
+    )
+      rows.add(row.id)
+  }
+  return { count, rows }
+}
+
+function removedTableParts(before: ComponentNode, after: ComponentNode) {
+  const retained = new Set<string>()
+  function collect(node: ComponentNode) {
+    retained.add(node.id)
+    node.children?.forEach(collect)
+  }
+  collect(after)
+  const removed = new Set<string>()
+  function findRemoved(node: ComponentNode) {
+    if (!retained.has(node.id)) removed.add(node.id)
+    else node.children?.forEach(findRemoved)
+  }
+  findRemoved(before)
+  return removed
 }
 
 /** Replace the reviewed rows and columns together, retaining component identity for surviving cells. */
@@ -344,6 +391,11 @@ export function applyDataTable(
     const next = revise(current, draft)
     if (!next) return { status: 'invalid' }
     if (next.table === current.table) return { status: 'unchanged' }
+    if (
+      next.structural &&
+      listHtmlReferencesAffectedByRemoval(root, removedTableParts(current.table, next.table)).length
+    )
+      return { status: 'referenced' }
     if (options.richText || options.validateDocument) {
       const candidate = {
         ...engine.toJSON(),

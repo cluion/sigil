@@ -1,4 +1,5 @@
-export type ReorderSelectionMove = 'earlier' | 'later' | 'first' | 'last'
+export type ReorderSelectionMove = 'earlier' | 'later' | 'first' | 'last' | 'reverse'
+type ReorderSelectionSort = { compare(a: string, b: string): number }
 
 /** min and max bound the first child's final index when gathering the selection into a block. */
 export function inspectReorderSelection(
@@ -39,10 +40,19 @@ export function moveReorderSelection(
   order: readonly string[],
   selected: ReadonlySet<string>,
   locked: ReadonlySet<string>,
-  move: ReorderSelectionMove | number,
+  move: ReorderSelectionMove | ReorderSelectionSort | number,
 ): string[] | undefined {
   const bounds = inspectReorderSelection(order, selected, locked)
   if (!bounds) return
+  if (move === 'reverse' || typeof move === 'object') {
+    if (selected.size < 2) return
+    const chosen = order.filter((id) => selected.has(id))
+    if (move === 'reverse') chosen.reverse()
+    else chosen.sort(move.compare)
+    let index = 0
+    const next = order.map((id) => (selected.has(id) ? chosen[index++]! : id))
+    return next.some((id, index) => id !== order[index]) ? next : undefined
+  }
   if (move === 'earlier' || move === 'later') {
     const earlier = move === 'earlier'
     if (earlier ? !bounds.canEarlier : !bounds.canLater) return

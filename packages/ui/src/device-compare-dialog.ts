@@ -1,26 +1,74 @@
 import {
   createId,
+  findNode,
+  getEffectiveStyle,
   type ComponentNode,
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveBreakpoint,
   type ResponsiveDevice,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { openCommandPalette, type CommandPaletteItem } from './command-palette.js'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
-import { openCompareComponentSize } from './device-compare-component-size.js'
-import { openCompareOverflow } from './device-compare-overflow-dialog.js'
-import { canEditComponentOnDevice, isCanvasPickableBranch } from './device-compare-target.js'
 import {
-  type CompareWidthPair,
-  type createCompareWidthPairs,
+  compareAppearanceProperties,
+  openCompareComponentSize,
+  type CompareBoundsProperty,
+  type CompareAppearanceProperty,
+  type CompareMeasurementMode,
+} from './device-compare-component-size.js'
+import { supportsImageFraming } from './image-framing.js'
+import { readResponsiveImageSourceState } from './mobile-image-source.js'
+import { attribute } from './link-destination.js'
+import { createComparedImageFocusDraft } from './device-compare-image-focus.js'
+import {
+  createComparedStyleTrial,
+  createComparedStyleDeclarationsTrial,
+  type CompareStyleTrialOptions,
+} from './device-compare-style-trial.js'
+import type {
+  TextComparisonMetric,
+  TextDifferenceSelection,
+  TextWrapLineSummary,
+  TextWrapReview,
+  TypographyComparisonMetric,
+  TypographyReview,
+} from './device-compare-wrap-report.js'
+import { parseImageFocus } from './image-crop-geometry.js'
+import type { CompareSpacingProperty } from './device-compare-spacing.js'
+import { isFlex } from './flex-wrap-field.js'
+import { isGrid, supportsGridColumns } from './grid-columns.js'
+import {
+  openCompareOverflow,
+  type LayoutCheck,
+  type LayoutCheckReview,
+  type LayoutIssue,
+  type LayoutIssueNavigation,
+  type LayoutIssueScope,
+  type LayoutReportRows,
+  type LayoutReportView,
+} from './device-compare-overflow-dialog.js'
+import {
+  canEditComponentOnDevice,
+  canEditVisibilityBlocker,
+  compareVisibilityBlocker,
+  isCanvasPickableBranch,
+} from './device-compare-target.js'
+import {
+  compareSizePairKey,
+  createCompareSizePair,
+  isCompareSizePair,
+  type CompareSizePair,
+  type CompareSizePairStore,
 } from './device-compare-width-pairs.js'
 import { openCompareWidthPairsDialog } from './device-compare-width-pairs-dialog.js'
 import {
   createDeviceCompareFrame,
   type DeviceCompareFrameView,
   type DeviceComparePosition,
+  type DeviceCompareZoom,
 } from './device-compare-frame.js'
 import {
   captureCanvasComparisonReading,
@@ -28,7 +76,14 @@ import {
 } from './device-compare-reading.js'
 import { createDeviceCompareSplitter } from './device-compare-splitter.js'
 import { createViewportWidthControl } from './viewport-width-control.js'
-import { COMPARE_DEVICE_WIDTHS, deviceForViewportWidth, isViewportWidth } from './viewport-width.js'
+import {
+  breakpointPair,
+  COMPARE_DEVICE_WIDTHS,
+  deviceForViewportWidth,
+  formatViewportSize,
+  isViewportWidth,
+  isViewportDimension,
+} from './viewport-width.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { layerKind } from './layer-kind.js'
 import { normalizeSearchText, searchExcerpt } from './search-excerpt.js'
@@ -47,10 +102,22 @@ import {
 } from './preview-sections.js'
 
 /** @inline */
-interface DeviceComparePaneState {
+interface DeviceComparePaneSize {
   readonly device: ResponsiveDevice
   readonly viewportWidth?: number
+  readonly viewportHeight?: number
+}
+
+/** @inline */
+interface DeviceComparePaneState extends DeviceComparePaneSize {
   readonly position?: DeviceComparePosition
+  readonly disclosures?: DeviceCompareFrameView['disclosures']
+}
+
+/** @inline */
+interface LayoutBreakpointComparison {
+  readonly breakpoint: ResponsiveBreakpoint
+  readonly previous: readonly [DeviceComparePaneSize, DeviceComparePaneSize]
 }
 
 /** @inline */
@@ -63,9 +130,20 @@ interface CompareReadingPosition {
 /** @inline */
 interface OverflowReview {
   readonly name: string
+  readonly context?: string
   readonly viewportWidth: number
+  readonly viewportHeight?: number
   readonly paneExcess: number
   readonly targetExcess: number
+  readonly check?: Exclude<LayoutCheck, 'overflow'>
+  readonly overlapPair?: LayoutCheckReview['overlapPair']
+}
+
+type ComponentSearchLocation = { readonly id: string; readonly pane: 0 | 1 }
+type ComponentSearchResume = {
+  readonly matches: readonly ComponentSearchLocation[]
+  readonly index: number
+  readonly location: ComponentSearchLocation
 }
 
 /** Reading positions captured when an editor picks a component from a comparison. */
@@ -74,10 +152,14 @@ export interface DeviceCompareReturnState {
   readonly componentId: string
   readonly editedPane: 0 | 1
   readonly fit: boolean
+  /** Display multiplier for a fixed zoom other than actual size. */
+  readonly zoomScale?: number
   readonly scrollLinked?: boolean
   /** Share of the comparison space allocated to the first pane. */
   readonly panelSplit?: number
   readonly panesScrollTop?: number
+  /** The focused preview and the outer scroll position to restore in the two-pane layout. */
+  readonly focusedPreview?: { readonly pane: 0 | 1; readonly previousScrollTop: number }
   /** The edited component was selected from the chapter list. */
   readonly fromSection?: true
   readonly sectionSearch?: {
@@ -89,8 +171,34 @@ export interface DeviceCompareReturnState {
   }
   /** Search text for finding components in the current comparison. */
   readonly componentSearchQuery?: string
-  /** Measurement from the overflow report before the component was edited. */
+  readonly componentSearchOnePreviewOnly?: true
+  /** Restore the located component after opening one preview's style editor. */
+  readonly fromLocatedComponent?: true
+  readonly locatedComponentSearch?: ComponentSearchResume
+  /** Reopen the typography measurements after editing the component's text style. */
+  readonly fromTypography?: true
+  /** Reopen the page's text differences behind the typography measurements. */
+  readonly fromWrapReport?: true
+  readonly textComparisonMetric?: Exclude<TextComparisonMetric, 'lines'>
+  readonly fromSpacing?: true
+  /** Reopen the outer bounds and focus the measurement for the CSS field that was edited. */
+  readonly boundsProperty?: CompareBoundsProperty
+  /** Reopen and focus the property edited from the appearance comparison. */
+  readonly appearanceProperty?: CompareAppearanceProperty
+  /** Reopen the image-source comparison after selecting an image. */
+  readonly fromImageSources?: true
+  readonly showImageCrop?: true
+  readonly fromDeviceVisibility?: true
+  /** Layout measurement before the component was edited. */
   readonly overflowReview?: OverflowReview
+  /** Temporary breakpoint widths and the preview sizes to restore. */
+  readonly layoutBreakpoint?: LayoutBreakpointComparison
+  readonly singlePreviewIssues?: true
+  readonly differentPreviewIssues?: true
+  /** Search terms for layout issues in the comparison. */
+  readonly layoutIssueQuery?: string
+  /** Number of results already opened in the layout report that launched editing. */
+  readonly expandedLayoutRows?: LayoutReportRows
   /** Both previews' reading positions from before the first chapter or component jump. */
   readonly beforeChapter?: CompareReadingPosition
   readonly panes: readonly [DeviceComparePaneState, DeviceComparePaneState]
@@ -101,7 +209,8 @@ export interface DeviceCompareDialogOptions {
   engine: Engine
   canvasFrame: HTMLIFrameElement
   getPinnedWidths?: () => readonly number[]
-  widthPairs?: ReturnType<typeof createCompareWidthPairs>
+  getPinnedWidthName?: (width: number) => string | undefined
+  widthPairs?: CompareSizePairStore
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   trigger?: HTMLElement
@@ -109,31 +218,72 @@ export interface DeviceCompareDialogOptions {
   onClose?: (returnState?: DeviceCompareReturnState) => void
   /** Reopen the captured views using the current draft. */
   returnState?: DeviceCompareReturnState
+  initialWidths?: readonly [number, number]
+  initialLayoutCheck?: LayoutReportView
+  focusTouchTargets?: boolean
+  onReturnToPageReview?(): void
   onEditComponent?: (
     id: string,
     device: ResponsiveDevice,
     returnState: DeviceCompareReturnState,
     styleProperty?: string,
+    intent?: 'visibility',
   ) => void
+  onTryTextWrap?: (
+    id: string,
+    device: ResponsiveDevice,
+    returnState: DeviceCompareReturnState,
+    property: 'white-space' | 'overflow-wrap',
+  ) => void
+  /** Open a device's image source field while retaining the comparison destination. */
+  onEditImageSource?: (
+    id: string,
+    device: ResponsiveDevice,
+    returnState: DeviceCompareReturnState,
+  ) => void
+  onEditImageFraming?: (
+    id: string,
+    device: ResponsiveDevice,
+    returnState: DeviceCompareReturnState,
+  ) => void
+  /** Enable staged focus edits inside the comparison. */
+  imageFocusEditing?: {
+    acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  }
+  /** Enable staged line-wrapping edits inside the typography measurements. */
+  textWrapEditing?: {
+    acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  }
+  boundsEditing?: {
+    acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  }
+  appearanceEditing?: {
+    acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  }
 }
+
+const fixedZoomScales: readonly number[] = [0.5, 0.75, 1.25, 1.5, 2]
 
 const labels = {
   title: ['比較裝置', 'Compare devices'],
   first: ['第一個預覽裝置', 'First preview device'],
   second: ['第二個預覽裝置', 'Second preview device'],
-  first_width: ['第一欄預覽寬度', 'First preview width'],
-  second_width: ['第二欄預覽寬度', 'Second preview width'],
+  first_size: ['第一欄預覽尺寸', 'First preview size'],
+  second_size: ['第二欄預覽尺寸', 'Second preview size'],
+  size: ['尺寸', 'Size'],
   zoom: ['預覽縮放', 'Preview zoom'],
+  zoom_percentage: ['縮放百分比', 'Zoom percentage'],
+  zoom_short: ['倍率', 'Zoom'],
   fit: ['符合面板', 'Fit to panel'],
-  fit_short: ['符合面板', 'Fit'],
+  fit_short: ['貼合', 'Fit'],
   actual: ['原尺寸', 'Actual size'],
-  actual_short: ['原尺寸', 'Actual'],
+  actual_short: ['原尺寸', '100%'],
   sync: ['同步捲動', 'Sync scrolling'],
   sync_short: ['同步捲動', 'Sync'],
   swap: ['交換位置', 'Swap previews'],
   swap_short: ['交換位置', 'Swap'],
   width_pairs: ['尺寸組合', 'Size pairs'],
-  width_pair_applied: ['已套用 {first} px 與 {second} px。', 'Applied {first} px and {second} px.'],
+  size_pair_applied: ['已套用 {first} 與 {second}。', 'Applied {first} and {second}.'],
   swapped: ['已交換預覽。{first}，{second}。', 'Previews swapped. {first}. {second}.'],
   resize_panes: ['調整比較欄位寬度', 'Resize comparison panels'],
   resize_panes_hint: [
@@ -154,8 +304,38 @@ const labels = {
   no_match: ['此處沒有可同步顯示的元件。', 'No matching component is visible here.'],
   sections: ['跳至章節', 'Jump to section'],
   sections_short: ['跳至章節', 'Section'],
-  overflow: ['檢查橫向溢出', 'Check horizontal overflow'],
-  overflow_short: ['溢出', 'Overflow'],
+  layout_checks: ['檢查版面', 'Check layout'],
+  layout_checks_short: ['檢查', 'Checks'],
+  located_issue: ['已定位的版面問題', 'Located layout issue'],
+  located_text_difference: ['已定位的文字差異', 'Located text difference'],
+  other_text_preview: ['前往另一欄', 'Go to other preview'],
+  other_text_preview_short: ['到另一欄', 'Other pane'],
+  text_preview_position: ['目前顯示 {preview}', 'Viewing {preview}'],
+  return_to_text_difference: ['返回文字差異', 'Back to text difference'],
+  return_to_text_difference_short: ['文字差異', 'Difference'],
+  return_to_checks: ['返回檢查結果', 'Back to check results'],
+  return_to_checks_short: ['檢查結果', 'Results'],
+  previous_issue: ['上一筆版面問題', 'Previous layout issue'],
+  next_issue: ['下一筆版面問題', 'Next layout issue'],
+  issue_position: ['問題 {current} / {total}', 'Issue {current} of {total}'],
+  edit_issue: ['修正版面問題', 'Edit layout issue'],
+  edit_issue_short: ['修正', 'Edit'],
+  edit_crop_issue: ['調整構圖', 'Adjust framing'],
+  edit_crop_issue_short: ['構圖', 'Framing'],
+  compare_issue: ['對照另一欄', 'Compare other preview'],
+  compare_issue_short: ['對照', 'Compare'],
+  back_to_issue: ['返回問題欄', 'Back to issue preview'],
+  back_to_issue_short: ['問題欄', 'Issue pane'],
+  comparison_unlisted: ['未列入這項檢查結果', 'Not flagged by this check'],
+  comparison_hidden: ['目前無法定位此元件', 'This component cannot be located here'],
+  comparison_unavailable: ['目前無法量測', 'Measurement unavailable'],
+  comparison_overflow: ['超出 {amount} px', '{amount} px overflow'],
+  comparison_overlap: ['重疊短邊 {amount} px', '{amount} px on the shorter overlap edge'],
+  overlap_with: ['與 {name} 重疊', 'Overlaps {name}'],
+  overlap_region: ['交疊範圍 {width} × {height} px', 'Overlap area: {width} × {height} px'],
+  comparison_clipping: ['裁切 {amount} px', '{amount} px clipped'],
+  comparison_touch: ['尺寸差距 {amount} px', '{amount} px size shortfall'],
+  comparison_crop: ['裁去 {amount}%', '{amount}% cropped'],
   current_section: ['已定位的標題', 'Located heading'],
   reading_position: ['閱讀位置', 'Reading position'],
   return_to_reading: ['返回閱讀位置', 'Back to reading position'],
@@ -167,6 +347,7 @@ const labels = {
   previous_section: ['上一個符合的標題', 'Previous matching heading'],
   next_section: ['下一個符合的標題', 'Next matching heading'],
   edit_section: ['編輯{device}樣式', 'Edit {device} styles'],
+  edit_located_component: ['編輯樣式 · {preview}', 'Edit styles · {preview}'],
   section_read_only: ['此標題目前無法編輯。', 'This heading cannot be edited right now.'],
   section_hidden: ['目前的裝置無法顯示此章節。', 'This heading is unavailable on this device.'],
   report_level: ['標題層級', 'Heading level'],
@@ -184,6 +365,9 @@ const labels = {
   pick: ['選取元件來編輯', 'Select component to edit'],
   pick_short: ['選取元件', 'Edit'],
   find_component: ['搜尋元件', 'Find a component'],
+  find_component_short: ['搜尋', 'Find'],
+  view_controls: ['預覽控制', 'Preview controls'],
+  view_controls_short: ['檢視', 'View'],
   component_search_occurrence: ['重複項目第 {index} 筆', 'Occurrence {index} in page order'],
   pick_hint: [
     '點選任一預覽中的元件即可編輯。也可用方向鍵選取，Enter 編輯，Esc 取消。',
@@ -197,8 +381,20 @@ const labels = {
   previous_component: ['上一個元件搜尋結果', 'Previous component result'],
   next_component: ['下一個元件搜尋結果', 'Next component result'],
   located_component_index: ['{index} / {count}', '{index} / {count}'],
+  located_component_visibility: ['{preview}：{reason}', '{preview}: {reason}'],
+  located_component_not_shown: ['此元件在這個預覽中未顯示。', 'This component is not shown here.'],
   measure_component: ['比較元件尺寸', 'Compare component size'],
   measure_component_short: ['尺寸', 'Size'],
+  compare_image: ['比較圖源', 'Compare image sources'],
+  compare_image_short: ['圖源', 'Images'],
+  bounds_applied: [
+    '已套用尺寸，可一次復原。',
+    'Size changes applied. Undo restores the previous dimensions.',
+  ],
+  appearance_applied: [
+    '已套用外觀，可一次復原。',
+    'Appearance applied. Undo restores the previous styles.',
+  ],
   pick_location_unavailable: [
     '目前無法在此預覽標出這個元件。',
     'This component cannot be highlighted in this preview.',
@@ -208,7 +404,25 @@ const labels = {
     'This component is unavailable. Choose another component or reopen the comparison.',
   ],
   close: ['關閉', 'Close'],
+  return_page_review: ['回到頁面檢查', 'Back to review'],
   hidden: ['這個尺寸無法顯示選取的元件。', 'The selected component is not visible at this size.'],
+  hidden_by_device: ['「{name}」在{device}隱藏。', '{name} is hidden on {device}.'],
+  hidden_by_layer: ['「{name}」已整體隱藏。', '{name} is hidden on all devices.'],
+  hidden_by_attribute: [
+    '「{name}」由 hidden 屬性隱藏。',
+    '{name} is hidden by its hidden attribute.',
+  ],
+  hidden_by_style: [
+    '「{name}」由 {property} 樣式隱藏。',
+    '{name} is hidden by its {property} style.',
+  ],
+  edit_visibility: ['編輯裝置顯示', 'Edit device visibility'],
+  edit_visibility_for: ['編輯「{name}」的{device}顯示', 'Edit {device} visibility for {name}'],
+  edit_visibility_style: ['編輯隱藏樣式', 'Edit hiding style'],
+  edit_visibility_style_for: [
+    '編輯「{name}」的{device} {property}',
+    'Edit {property} for {name} on {device}',
+  ],
   return_hidden: [
     '這個尺寸無法顯示剛編輯的元件。',
     'The edited component is not visible at this size.',
@@ -219,7 +433,20 @@ const labels = {
   mobile: ['手機', 'Mobile'],
 } as const
 const devices = ['desktop', 'tablet', 'mobile'] as const
-const overflowEditProperty = { box: 'max-width', nowrap: 'white-space', text: 'overflow-wrap' }
+const layoutEditProperty = {
+  box: 'max-width',
+  nowrap: 'white-space',
+  text: 'overflow-wrap',
+  width: 'width',
+  'max-width': 'max-width',
+  height: 'height',
+  'max-height': 'max-height',
+  'touch-width': 'min-width',
+  'touch-height': 'min-height',
+  'touch-display': 'display',
+  'grid-overlap': undefined,
+  'image-crop': undefined,
+}
 const componentSearchLabels = {
   title: ['搜尋要編輯的元件', 'Find a component to edit'],
   search: ['搜尋名稱、內文、位置、裝置或寬度', 'Name, text, location, device, or width'],
@@ -230,6 +457,11 @@ const componentSearchLabels = {
   range: ['第 {start}–{end} 個，共 {count} 個結果', '{start}–{end} of {count} results'],
   empty: ['沒有符合的元件', 'No matching components'],
   none: ['目前沒有可編輯的元件', 'No editable components available'],
+  one_preview_only: ['只看單欄顯示的元件', 'Only components shown in one preview'],
+  none_in_one_preview: [
+    '沒有符合搜尋的單欄元件',
+    'No matching components shown in only one preview',
+  ],
   unavailable: ['這個元件目前無法編輯。', 'This component is no longer editable.'],
   more: ['顯示更多元件', 'Show more components'],
   previous: ['上一批元件', 'Previous components'],
@@ -263,6 +495,7 @@ const css = `
   gap:6px 12px;padding:8px 14px;border-bottom:1px solid var(--dc-line);}
 .sigil-compare-head h2 {margin:0;min-width:0;font-size:1.125rem;line-height:1.25;overflow-wrap:anywhere;}
 .sigil-compare-tools {justify-content:flex-end;flex-wrap:wrap;gap:6px;}
+.sigil-compare-view-group {display:contents;}
 .sigil-compare-tool-short {display:none;}
 .sigil-compare-zoom {gap:2px;padding:2px;background:var(--dc-well);border-radius:6px;}
 .sigil-device-compare button,.sigil-device-compare select {box-sizing:border-box;min-width:44px;min-height:44px;
@@ -271,9 +504,18 @@ const css = `
 .sigil-device-compare select {padding:4px 6px;font-weight:600;}
 .sigil-compare-zoom button {border-color:transparent;background:transparent;}
 .sigil-compare-zoom button[aria-pressed=true] {background:var(--dc-bg);color:var(--dc-accent);border-color:var(--dc-line);}
-.sigil-compare-tools > button[aria-pressed=true] {border-color:var(--dc-accent);color:var(--dc-accent);box-shadow:inset 0 0 0 1px currentColor;}
-.sigil-compare-tools > button[aria-haspopup=dialog] {-webkit-tap-highlight-color:transparent;}
-.sigil-compare-tools > button[aria-haspopup=dialog]:active {background:var(--dc-well);}
+.sigil-compare-zoom-percentage {position:relative;display:grid;}
+.sigil-compare-zoom-percentage::after {content:'';position:absolute;inset-inline-end:8px;top:50%;
+  width:5px;height:5px;border:solid currentColor;border-width:0 1px 1px 0;
+  transform:translateY(-70%) rotate(45deg);pointer-events:none;}
+.sigil-compare-zoom select {appearance:none;height:44px;padding-inline:6px 19px;text-align:center;
+  font-variant-numeric:tabular-nums;}
+.sigil-compare-zoom select[data-active] {color:var(--dc-accent);}
+:is(.sigil-compare-tools,.sigil-compare-view-group) > button:is([aria-pressed=true],[aria-expanded=true]) {
+  border-color:var(--dc-accent);color:var(--dc-accent);box-shadow:inset 0 0 0 1px currentColor;
+}
+:is(.sigil-compare-tools,.sigil-compare-view-group) > button[aria-haspopup=dialog] {-webkit-tap-highlight-color:transparent;}
+:is(.sigil-compare-tools,.sigil-compare-view-group) > button[aria-haspopup=dialog]:active {background:var(--dc-well);}
 .sigil-compare-announcement {position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;}
 .sigil-compare-pick-tools {flex:none;display:flex;align-items:center;gap:8px;padding:6px 14px;border-bottom:1px solid var(--dc-line);}
 .sigil-compare-pick-hint {flex:1;min-width:0;margin:0;color:var(--dc-text);font-size:.875rem;}
@@ -282,12 +524,20 @@ const css = `
   border-bottom:1px solid var(--dc-line);background:var(--dc-well);}
 .sigil-compare-section p {flex:1 1 12rem;min-width:0;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600;}
 .sigil-compare-section small {color:var(--dc-muted);}
+.sigil-compare-section[data-layout-issue] > small {flex-basis:100%;overflow-wrap:anywhere;}
 .sigil-compare-component-results {flex:none;}
 .sigil-compare-component-results small {white-space:nowrap;font-variant-numeric:tabular-nums;}
 .sigil-compare-component-actions:not([hidden]) {display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;}
+.sigil-compare-component-edit:not([hidden]) {display:flex;flex-wrap:wrap;gap:6px;min-inline-size:0;}
+.sigil-compare-component-edit button {white-space:normal;overflow-wrap:anywhere;}
+.sigil-compare-component-visibility:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;
+  flex:1 0 100%;grid-column:1/-1;gap:4px 8px;min-inline-size:0;padding-block-start:6px;
+  border-block-start:1px solid var(--dc-line);}
+.sigil-compare-component-visibility small {flex:1 1 12rem;min-inline-size:0;white-space:normal;overflow-wrap:anywhere;}
 .sigil-compare-section button:hover:not(:disabled) {border-color:var(--dc-accent);color:var(--dc-accent);}
-.sigil-compare-section-steps {display:flex;gap:8px;}
+.sigil-compare-section-steps {display:flex;align-items:center;gap:8px;}
 .sigil-compare-section-steps button {padding:0;font-size:1rem;}
+.sigil-compare-issue-position {white-space:nowrap;font-variant-numeric:tabular-nums;}
 .sigil-compare-reading-back {white-space:nowrap;}
 .sigil-compare-section-steps button:disabled {opacity:.5;cursor:default;}
 .sigil-device-compare :is(button,select,[tabindex]):focus-visible {outline:2px solid var(--dc-accent);outline-offset:-3px;}
@@ -310,6 +560,8 @@ const css = `
 .sigil-compare-pane-head select {border-color:transparent;}
 .sigil-compare-pane-actions {display:flex;gap:6px;margin-inline-start:auto;}
 .sigil-compare-pane-head p {flex:1 1 8rem;min-width:0;margin:0;color:var(--dc-muted);font-size:.875rem;overflow-wrap:anywhere;}
+.sigil-compare-pane-notice {display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;flex:1 0 100%;grid-column:1/-1;}
+.sigil-compare-pane-notice button {flex:none;}
 .sigil-compare-viewport {position:relative;flex:1;min-width:0;min-height:0;}
 .sigil-compare-pane:focus-within {border-color:var(--dc-accent);}
 @container sigil-device-compare (max-width:1200px) {
@@ -330,9 +582,22 @@ const css = `
   .sigil-compare-tools {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));}
   .sigil-compare-tools button {width:100%;padding:4px;line-height:1.15;overflow-wrap:anywhere;}
   .sigil-compare-tools .sigil-compare-overflow-trigger {padding-inline:2px;}
-  .sigil-compare-zoom {display:grid;grid-column:span 2;grid-template-columns:repeat(2,minmax(0,1fr));padding:0;}
+  .sigil-compare-zoom {display:grid;grid-column:span 2;grid-template-columns:repeat(3,minmax(0,1fr));padding:0;}
+  .sigil-compare-zoom button {padding-inline:2px;font-size:.8125rem;}
+  .sigil-compare-zoom select {width:100%;padding-inline:2px 9px;font-size:.75rem;}
+  .sigil-compare-zoom-percentage::after {inset-inline-end:3px;width:4px;height:4px;}
   .sigil-compare-tool-long {display:none;}
   .sigil-compare-tool-short {display:inline;}
+  .sigil-device-compare[data-picking]:not([data-view-controls-open]) .sigil-compare-view-controls {display:none;}
+  .sigil-device-compare[data-picking][data-view-controls-open] .sigil-compare-view-controls {
+    display:grid;grid-column:1/-1;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding-block-start:6px;
+    border-block-start:1px solid var(--dc-line);
+  }
+  .sigil-compare-pick-tools:not([hidden],[data-feedback]) {display:contents;}
+  .sigil-compare-pick-tools:not([data-feedback]) .sigil-compare-pick-hint:not([hidden]) {
+    position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;
+  }
+  .sigil-compare-section[data-layout-issue] p {flex-basis:100%;white-space:normal;overflow-wrap:anywhere;}
   .sigil-compare-pane-head {display:grid;grid-template-columns:minmax(0,1fr) auto;}
   .sigil-compare-pane-head select {width:100%;padding-inline:4px;}
   .sigil-compare-pane-actions button {padding-inline:4px;}
@@ -341,9 +606,13 @@ const css = `
     display:grid;grid-template-columns:minmax(0,1fr) auto;
   }
   .sigil-compare-component-results :is(small,.sigil-compare-component-actions) {justify-self:end;}
+  .sigil-compare-component-edit {grid-column:1/-1;flex:1 1 100%;}
+  .sigil-compare-component-edit button {flex:1 1 0;min-inline-size:0;}
 }
 @container sigil-device-compare (max-width:220px) {
-  .sigil-compare-tools {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .sigil-compare-tools,.sigil-device-compare[data-picking][data-view-controls-open] .sigil-compare-view-controls {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
   .sigil-compare-pane-head {display:flex;}
 }
 .sigil-compare-panes[data-single] {grid-template: minmax(0,1fr) / minmax(0,1fr);}
@@ -357,6 +626,11 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   const win = doc.defaultView!
   const trigger = options.trigger ?? (doc.activeElement as HTMLElement | null)
   const snapshot = engine.toJSON()
+  let editableRoot = engine.getTree()
+  const committedComparedStyles = new Map<
+    string,
+    Pick<ComponentNode, 'style' | 'responsiveStyles'>
+  >()
   const state = options.returnState
   const returning =
     state?.rootId === snapshot.root.id &&
@@ -370,14 +644,29 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         devices.includes(pane.device) &&
         (pane.viewportWidth === undefined ||
           (isViewportWidth(pane.viewportWidth) &&
-            deviceForViewportWidth(pane.viewportWidth) === pane.device)),
+            deviceForViewportWidth(pane.viewportWidth) === pane.device)) &&
+        (pane.viewportHeight === undefined || isViewportDimension(pane.viewportHeight)),
     )
       ? state
       : undefined
-  const selected = engine.getSelection()
+  const selected = returning?.fromDeviceVisibility ? returning.componentId : engine.getSelection()
   const initialReading = returning
     ? undefined
     : captureCanvasComparisonReading(canvasFrame, snapshot.root.id)
+  const savedDefault = returning
+    ? undefined
+    : (options.initialWidths ?? options.widthPairs?.readDefault?.())
+  const defaultPair = savedDefault && isCompareSizePair(savedDefault) ? savedDefault : undefined
+  function initialSize(index: 0 | 1, fallback: ResponsiveDevice): DeviceComparePaneSize {
+    const width = defaultPair?.[index]
+    if (width === undefined) return { device: fallback }
+    const device = deviceForViewportWidth(width)
+    return {
+      device,
+      viewportWidth: width === COMPARE_DEVICE_WIDTHS[device] ? undefined : width,
+      viewportHeight: defaultPair?.[2]?.[index] ?? undefined,
+    }
+  }
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-device-compare'
   dialog.setAttribute('aria-modal', 'true')
@@ -390,6 +679,14 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   dialog.setAttribute('aria-labelledby', title.id)
   const toolbar = doc.createElement('div')
   toolbar.className = 'sigil-compare-tools'
+  const viewControls = doc.createElement('div')
+  viewControls.className = 'sigil-compare-view-controls'
+  viewControls.id = title.id + '-view-controls'
+  const leadingViewTools = doc.createElement('div')
+  leadingViewTools.className = 'sigil-compare-view-group'
+  const trailingViewTools = doc.createElement('div')
+  trailingViewTools.className = 'sigil-compare-view-group'
+  toolbar.append(leadingViewTools)
   const zoom = doc.createElement('div')
   zoom.className = 'sigil-compare-zoom'
   zoom.setAttribute('role', 'group')
@@ -400,28 +697,66 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     parent.append(el)
     return el
   }
-  toolbar.append(zoom)
-  const fit = button(zoom, () => setFit(true))
-  const actual = button(zoom, () => setFit(false))
-  const sync = button(toolbar, () => setScrollLinked(!linked))
+  leadingViewTools.append(zoom)
+  const fit = button(zoom, () => setZoom('fit'))
+  const actual = button(zoom, () => setZoom(1))
+  const zoomControl = doc.createElement('div')
+  zoomControl.className = 'sigil-compare-zoom-percentage'
+  const zoomSelect = doc.createElement('select')
+  const zoomPlaceholder = doc.createElement('option')
+  zoomPlaceholder.value = ''
+  zoomPlaceholder.disabled = true
+  zoomSelect.append(zoomPlaceholder)
+  for (const scale of fixedZoomScales) {
+    const option = doc.createElement('option')
+    option.value = String(scale)
+    option.textContent = String(scale * 100) + '%'
+    zoomSelect.append(option)
+  }
+  zoomSelect.addEventListener('change', () => {
+    const scale = Number(zoomSelect.value)
+    if (fixedZoomScales.includes(scale)) setZoom(scale)
+  })
+  zoomControl.append(zoomSelect)
+  zoom.append(zoomControl)
+  const sync = button(leadingViewTools, () => setScrollLinked(!linked))
   sync.disabled = true
   sync.setAttribute('aria-pressed', 'false')
-  const swap = button(toolbar, swapPanes)
+  const swap = button(leadingViewTools, swapPanes)
   swap.disabled = true
-  const sections = button(toolbar, openSections)
+  const sections = button(leadingViewTools, openSections)
   sections.disabled = true
   sections.setAttribute('aria-haspopup', 'dialog')
-  const overflow = button(toolbar, openOverflowCheck)
+  const overflow = button(toolbar, () => openOverflowCheck())
   overflow.className = 'sigil-compare-overflow-trigger'
   overflow.disabled = true
   overflow.setAttribute('aria-haspopup', 'dialog')
-  const widthPairsButton = options.widthPairs && button(toolbar, openWidthPairs)
+  toolbar.append(trailingViewTools)
+  const widthPairsButton = options.widthPairs && button(trailingViewTools, () => openWidthPairs())
   if (widthPairsButton) {
     widthPairsButton.disabled = true
     widthPairsButton.setAttribute('aria-haspopup', 'dialog')
   }
-  const locate = button(toolbar, () => panes.filter((pane) => !pane.shell.hidden).forEach(reveal))
+  const locate = button(trailingViewTools, () =>
+    panes.filter((pane) => !pane.shell.hidden).forEach(reveal),
+  )
   locate.hidden = selected === null
+  const selectedImage = selected === null ? undefined : findNode(snapshot.root, selected)
+  const imageShortcut = button(trailingViewTools, () => {
+    if (!selectedImage || closed || componentSizeDialog) return
+    showComponentMeasurements(
+      selectedImage.id,
+      componentDisplayName(selectedImage, { i18n, richText: options.richText }),
+      'image',
+      imageShortcut,
+    )
+  })
+  imageShortcut.hidden =
+    !selectedImage ||
+    !supportsImageFraming(selectedImage) ||
+    !!options.richText?.supports(selectedImage)
+  imageShortcut.disabled = true
+  imageShortcut.setAttribute('aria-haspopup', 'dialog')
   const pick = options.onEditComponent ? button(toolbar, () => setPicking(!picking)) : null
   const pickTools = doc.createElement('div')
   pickTools.className = 'sigil-compare-pick-tools'
@@ -432,14 +767,24 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   hint.setAttribute('aria-live', 'polite')
   hint.hidden = true
   pickTools.append(hint)
-  const findComponent = pick ? button(pickTools, openComponentSearch) : null
+  const findComponent = pick
+    ? button(pickTools, () => {
+        if (findComponent) openComponentSearch(findComponent)
+      })
+    : null
   findComponent?.setAttribute('aria-haspopup', 'dialog')
+  const viewToggle = button(toolbar, () =>
+    setViewControls(!dialog.hasAttribute('data-view-controls-open')),
+  )
+  viewToggle.hidden = true
+  viewToggle.setAttribute('aria-expanded', 'false')
+  viewToggle.setAttribute('aria-controls', viewControls.id)
   const announcement = doc.createElement('span')
   announcement.className = 'sigil-compare-announcement'
   announcement.setAttribute('aria-live', 'polite')
   announcement.setAttribute('aria-atomic', 'true')
   header.append(title, toolbar)
-  const dismiss = button(header, close)
+  const dismiss = button(header, done)
   const sectionBar = doc.createElement('div')
   sectionBar.className = 'sigil-compare-section'
   sectionBar.setAttribute('role', 'group')
@@ -450,16 +795,45 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   const sectionSteps = doc.createElement('div')
   sectionSteps.className = 'sigil-compare-section-steps'
   sectionSteps.hidden = true
-  const previousSection = button(sectionSteps, () => stepSection('previous', previousSection))
-  const nextSection = button(sectionSteps, () => stepSection('next', nextSection))
+  const previousSection = button(sectionSteps, () => {
+    if (locatedIssue) stepLayoutIssue(-1, previousSection)
+    else stepSection('previous', previousSection)
+  })
   previousSection.textContent = '←'
+  const issuePosition = doc.createElement('small')
+  issuePosition.className = 'sigil-compare-issue-position'
+  issuePosition.setAttribute('role', 'status')
+  issuePosition.hidden = true
+  sectionSteps.append(issuePosition)
+  const nextSection = button(sectionSteps, () => {
+    if (locatedIssue) stepLayoutIssue(1, nextSection)
+    else stepSection('next', nextSection)
+  })
   nextSection.textContent = '→'
   const backToReading = button(sectionBar, restoreReading)
   backToReading.className = 'sigil-compare-reading-back'
   backToReading.hidden = true
+  const backToChecks = button(sectionBar, () => openOverflowCheck(true))
+  backToChecks.setAttribute('aria-haspopup', 'dialog')
+  backToChecks.hidden = true
+  const editIssue = button(sectionBar, editLocatedIssue)
+  editIssue.hidden = true
+  const compareIssue = button(sectionBar, compareLocatedIssue)
+  compareIssue.hidden = true
+  const otherTextPreview = button(sectionBar, showOtherTextPreview)
+  otherTextPreview.hidden = true
   const sectionStatus = doc.createElement('small')
   sectionStatus.setAttribute('aria-live', 'polite')
-  sectionBar.append(sectionName, sectionSteps, backToReading, sectionStatus)
+  sectionBar.append(
+    sectionName,
+    sectionSteps,
+    editIssue,
+    compareIssue,
+    otherTextPreview,
+    backToChecks,
+    backToReading,
+    sectionStatus,
+  )
   const componentBar = doc.createElement('div')
   componentBar.className = 'sigil-compare-section sigil-compare-component-results'
   componentBar.setAttribute('role', 'group')
@@ -481,12 +855,39 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   measureComponent.setAttribute('aria-haspopup', 'dialog')
   const backFromComponents = button(componentActions, restoreReading)
   backFromComponents.className = 'sigil-compare-reading-back'
-  componentBar.append(matchName, matchIndex, matchSteps, componentActions)
+  const componentEdit = doc.createElement('div')
+  componentEdit.className = 'sigil-compare-component-edit'
+  componentEdit.hidden = true
+  const componentVisibility = doc.createElement('div')
+  componentVisibility.className = 'sigil-compare-component-visibility'
+  componentVisibility.hidden = true
+  const componentVisibilityStatus = doc.createElement('small')
+  componentVisibilityStatus.id = 'sigil-compared-visibility-' + createId()
+  componentVisibilityStatus.setAttribute('aria-live', 'polite')
+  componentVisibility.append(componentVisibilityStatus)
+  const editLocatedVisibility = button(componentVisibility, () => {
+    const hidden = locatedVisibility()
+    if (hidden?.blocker && editVisibilitySource(hidden.pane, hidden.id, hidden.blocker)) return
+    updateComponentBar()
+    if (editLocatedVisibility.hidden || componentVisibility.hidden)
+      matchName.focus({ preventScroll: true })
+  })
+  editLocatedVisibility.setAttribute('aria-describedby', componentVisibilityStatus.id)
+  componentBar.append(
+    matchName,
+    matchIndex,
+    matchSteps,
+    componentActions,
+    componentEdit,
+    componentVisibility,
+  )
   const body = doc.createElement('div')
   body.className = 'sigil-compare-panes'
   dialog.append(style, header, pickTools, sectionBar, componentBar, body, announcement)
   mount.append(dialog)
-  let fitted = returning?.fit ?? true
+  const savedZoom = returning?.zoomScale ?? 1
+  let zoomLevel: DeviceCompareZoom = 'fit'
+  if (returning?.fit === false) zoomLevel = fixedZoomScales.includes(savedZoom) ? savedZoom : 1
   let linked = returning?.scrollLinked === true
   let closed = false
   let picking = false
@@ -496,6 +897,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   let overflowDialog: ReturnType<typeof openCompareOverflow> | undefined
   let componentSearchQuery =
     typeof returning?.componentSearchQuery === 'string' ? returning.componentSearchQuery : ''
+  let componentSearchOnePreviewOnly = returning?.componentSearchOnePreviewOnly === true
   let widthPairsDialog: ReturnType<typeof openCompareWidthPairsDialog> | undefined
   const previousSearch = returning?.sectionSearch
   let sectionQuery = typeof previousSearch?.query === 'string' ? previousSearch.query : ''
@@ -529,7 +931,8 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       ? lastReading
       : undefined
   type ComponentMatch = { pane: Pane; id: string; name: string; label: string }
-  let componentNavigation: { matches: readonly ComponentMatch[]; index: number } | undefined
+  let componentNavigation:
+    { matches: readonly ComponentMatch[]; index: number; location: ComponentMatch } | undefined
   let neighboringSections: {
     previous?: PreviewSectionSearchResult
     next?: PreviewSectionSearchResult
@@ -541,29 +944,138 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         ? returning.componentId
         : undefined
   let resumedPane = returning?.editedPane
+  let resumeComponent = returning?.fromLocatedComponent === true ? returning.componentId : undefined
+  const boundsProperty = returning?.boundsProperty
+  const resumeBounds = boundsProperty === 'width' || boundsProperty === 'height'
+  const appearanceProperty = returning?.appearanceProperty
+  const resumeAppearance =
+    appearanceProperty !== undefined && compareAppearanceProperties.includes(appearanceProperty)
+  let resumeMeasurement: { id: string; mode: CompareMeasurementMode } | undefined =
+    returning &&
+    (returning.fromSpacing === true ||
+      returning.fromTypography === true ||
+      returning.fromImageSources === true ||
+      resumeAppearance ||
+      resumeBounds)
+      ? {
+          id: returning.componentId,
+          mode: returning.fromImageSources
+            ? 'image'
+            : returning.fromSpacing
+              ? 'spacing'
+              : resumeBounds
+                ? 'bounds'
+                : resumeAppearance
+                  ? 'appearance'
+                  : 'text',
+        }
+      : undefined
   const lastOverflow = returning?.overflowReview
+  const overlapPair = lastOverflow?.overlapPair
+  const validOverlapPair =
+    lastOverflow?.check === 'overlap' &&
+    overlapPair &&
+    typeof overlapPair.id === 'string' &&
+    overlapPair.id !== returning?.componentId &&
+    typeof overlapPair.name === 'string' &&
+    Number.isFinite(overlapPair.before?.width) &&
+    Number.isFinite(overlapPair.before?.height) &&
+    overlapPair.before.width > 0.5 &&
+    overlapPair.before.height > 0.5
+      ? overlapPair
+      : undefined
   const previousOverflow =
     typeof returning?.componentId === 'string' &&
     lastOverflow &&
     typeof lastOverflow.name === 'string' &&
+    (lastOverflow.check === undefined ||
+      lastOverflow.check === 'clipping' ||
+      lastOverflow.check === 'touch' ||
+      lastOverflow.check === 'overlap' ||
+      lastOverflow.check === 'crop') &&
     isViewportWidth(lastOverflow.viewportWidth) &&
+    (lastOverflow.viewportHeight === undefined ||
+      isViewportDimension(lastOverflow.viewportHeight)) &&
     Number.isFinite(lastOverflow.paneExcess) &&
     Number.isFinite(lastOverflow.targetExcess) &&
     lastOverflow.targetExcess > 0 &&
     lastOverflow.paneExcess >= lastOverflow.targetExcess
-      ? { ...lastOverflow, id: returning.componentId }
+      ? { ...lastOverflow, id: returning.componentId, overlapPair: validOverlapPair }
       : undefined
-  let overflowResumePending = !!previousOverflow
+  const resumeWrapReport = returning?.fromWrapReport === true && returning.fromTypography === true
+  let expandedLayoutRows: LayoutReportRows =
+    ((previousOverflow || resumeWrapReport) && returning?.expandedLayoutRows) || {}
+  let overflowResumePending = !!previousOverflow || resumeWrapReport || !!options.initialLayoutCheck
+  let activeLayoutCheck: LayoutReportView = resumeWrapReport
+    ? 'wrap'
+    : (previousOverflow?.check ?? options.initialLayoutCheck ?? 'overflow')
+  const savedTextMetric = returning?.textComparisonMetric
+  let textMetric: TextComparisonMetric =
+    resumeWrapReport && (savedTextMetric === 'fontSize' || savedTextMetric === 'lineHeight')
+      ? savedTextMetric
+      : 'lines'
+  let wrapReview: TextWrapReview | undefined
+  const typographyReviews = new Map<TypographyComparisonMetric, TypographyReview>()
+  let layoutIssueScope: LayoutIssueScope =
+    returning?.differentPreviewIssues === true
+      ? 'different'
+      : returning?.singlePreviewIssues === true
+        ? 'unique'
+        : 'all'
+  let layoutIssueQuery =
+    typeof returning?.layoutIssueQuery === 'string' ? returning.layoutIssueQuery : ''
+  const savedBreakpoint = returning?.layoutBreakpoint
+  let layoutBreakpoint =
+    savedBreakpoint &&
+    (savedBreakpoint.breakpoint === 'mobile' || savedBreakpoint.breakpoint === 'tablet') &&
+    Array.isArray(savedBreakpoint.previous) &&
+    savedBreakpoint.previous.length === 2 &&
+    savedBreakpoint.previous.every(
+      (size) =>
+        size &&
+        devices.includes(size.device) &&
+        (size.viewportWidth === undefined || isViewportWidth(size.viewportWidth)) &&
+        (size.viewportHeight === undefined || isViewportDimension(size.viewportHeight)),
+    ) &&
+    breakpointPair(savedBreakpoint.breakpoint).every((width, side) => {
+      const pane = returning?.panes[side]
+      return pane && (pane.viewportWidth ?? COMPARE_DEVICE_WIDTHS[pane.device]) === width
+    })
+      ? savedBreakpoint
+      : undefined
+  let locatedIssue:
+    | {
+        pane: Pane
+        issue: LayoutIssue
+        navigation?: LayoutIssueNavigation
+        counterpart?: {
+          pane: Pane
+          marked: boolean
+          measured: boolean
+          excess?: number
+          overlapSize?: LayoutIssue['overlapSize']
+        }
+      }
+    | undefined
+  let locatedTextDifference:
+    | {
+        id: string
+        name: string
+        context?: string
+        marked: readonly Pane[]
+        active: Pane
+      }
+    | undefined
   let single:
     | {
         pane: Pane
-        otherPosition?: DeviceComparePosition
         otherView?: DeviceCompareFrameView
         before?: DeviceComparePosition
         after?: DeviceComparePosition
         width: number
+        height?: number
         device: ResponsiveDevice
-        fitted: boolean
+        zoomLevel: DeviceCompareZoom
         scrollTop: number
       }
     | undefined
@@ -579,7 +1091,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
 
   function addPane(
     side: 'first' | 'second',
-    device: ResponsiveDevice,
+    { device, viewportWidth, viewportHeight }: DeviceComparePaneSize,
     saved?: DeviceComparePaneState,
   ) {
     const pane = doc.createElement('section')
@@ -597,6 +1109,14 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     const status = doc.createElement('p')
     status.setAttribute('role', 'status')
     status.hidden = true
+    const paneNotice = doc.createElement('div')
+    paneNotice.className = 'sigil-compare-pane-notice'
+    paneNotice.hidden = true
+    paneNotice.append(status)
+    const editVisibility = options.onEditComponent
+      ? button(paneNotice, () => openVisibilitySettings(view))
+      : undefined
+    if (editVisibility) editVisibility.hidden = true
     const stage = doc.createElement('div')
     stage.className = 'sigil-compare-viewport'
     pane.append(top, stage)
@@ -605,7 +1125,8 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       side,
       device,
       shell: pane,
-      viewportWidth: saved?.viewportWidth,
+      viewportWidth,
+      viewportHeight,
       select,
       status,
       stage,
@@ -613,20 +1134,26 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       ready: false,
       cancelImageWait: undefined as (() => void) | undefined,
       noMatch: false,
-      sectionHidden: false,
+      sectionHidden: undefined as string | undefined,
       frame: undefined as ReturnType<typeof createDeviceCompareFrame> | undefined,
       notice: undefined as 'hidden' | 'return_hidden' | 'unavailable' | undefined,
     }
     const widthControl: ReturnType<typeof createViewportWidthControl> = createViewportWidthControl({
       mount,
       i18n,
-      getTitle: () => t(side === 'first' ? 'first_width' : 'second_width'),
+      getTitle: () => t(side === 'first' ? 'first_size' : 'second_size'),
+      getTriggerLabel: () => t('size'),
       getReferenceWidth: () => canvasFrame.contentDocument?.defaultView?.innerWidth ?? null,
       getPinnedWidths: options.getPinnedWidths,
-      getCurrentWidth: () => paneWidth(view),
+      getPinnedWidthName: options.getPinnedWidthName,
+      getCurrentWidth: () => paneWidth(entry),
       getViewportWidth: () => entry.viewportWidth ?? null,
-      setViewportWidth: (width) => changeWidth(view, width),
-      resetViewportWidth: () => changeWidth(view, undefined),
+      setViewportWidth: (width) => changePaneSize(view, width),
+      resetViewportWidth: () => changePaneSize(view, undefined),
+      previewSize: {
+        readHeight: () => entry.viewportHeight ?? null,
+        set: (width, height) => changePaneSize(view, width ?? undefined, height),
+      },
     })
     const actions = doc.createElement('div')
     actions.className = 'sigil-compare-pane-actions'
@@ -635,11 +1162,12 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       setSinglePane(single ? undefined : panes[side === 'first' ? 0 : 1]),
     )
     singleButton.disabled = true
-    const view = Object.assign(entry, { widthControl, singleButton })
-    top.append(select, actions, status)
+    const view = Object.assign(entry, { widthControl, singleButton, paneNotice, editVisibility })
+    top.append(select, actions, paneNotice)
     select.addEventListener('change', () => {
       const next = devices.find((item) => item === select.value)
       if (!next || next === view.device || closed || !view.frame) return
+      const previous = beginWidthChange()
       chapter = undefined
       updateSectionBar()
       preserveLinkedReading(() => {
@@ -657,6 +1185,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         refreshDevice(view, hadCustomWidth)
         if (other) refreshDevice(other)
       })
+      rememberSizeChange(previous)
     })
     for (const event of ['focusin', 'keydown', 'pointerdown', 'wheel', 'touchstart'])
       stage.addEventListener(
@@ -670,10 +1199,13 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   }
   type Pane = ReturnType<typeof addPane>
   const panes = [
-    addPane('first', returning?.panes[0].device ?? 'desktop', returning?.panes[0]),
-    addPane('second', returning?.panes[1].device ?? 'mobile', returning?.panes[1]),
+    addPane('first', returning?.panes[0] ?? initialSize(0, 'desktop'), returning?.panes[0]),
+    addPane('second', returning?.panes[1] ?? initialSize(1, 'mobile'), returning?.panes[1]),
   ] as const
-  let readingPane: Pane = panes[returning?.editedPane ?? 0]
+  const focusReturn = returning?.focusedPreview
+  const focusedSide =
+    focusReturn?.pane === 0 || focusReturn?.pane === 1 ? focusReturn.pane : undefined
+  let readingPane: Pane = panes[focusedSide ?? returning?.editedPane ?? 0]
   const splitter = createDeviceCompareSplitter({
     body,
     panels: [panes[0].shell, panes[1].shell],
@@ -693,19 +1225,118 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   const editSectionButtons = options.onEditComponent
     ? panes.map((pane) => button(sectionBar, () => editSection(pane)))
     : []
+  const editComponentButtons = options.onEditComponent
+    ? panes.map((pane) => button(componentEdit, () => editLocatedComponent(pane)))
+    : []
+
+  function issueMeasurement(check: LayoutCheck, excess: number): string {
+    const amount =
+      check === 'crop'
+        ? Number(excess.toFixed(1))
+        : check === 'touch'
+          ? Math.ceil(excess * 10) / 10
+          : Math.round(excess)
+    return t(`comparison_${check}`).replace('{amount}', String(amount))
+  }
+
+  function overlapMeasurement(size: NonNullable<LayoutIssue['overlapSize']>): string {
+    return t('overlap_region')
+      .replace('{width}', String(Math.floor(size.width * 10) / 10))
+      .replace('{height}', String(Math.floor(size.height * 10) / 10))
+  }
 
   function updateSectionBar() {
+    const textLocation = locatedTextDifference
+    const location = locatedIssue?.pane.shell.hidden ? undefined : locatedIssue
+    const issue = location?.issue
+    const navigation = location?.navigation
+    const counterpart = location?.counterpart
     const located = chapter?.panes.some((pane) => !pane.shell.hidden)
     backToReading.hidden = !beforeReading
     backToReading.disabled = !canRestoreReading()
-    sectionBar.hidden = picking || (!located && !beforeReading)
-    sectionBar.setAttribute('aria-label', t(located ? 'current_section' : 'reading_position'))
+    backToChecks.hidden = !issue && !textLocation
+    if (!backToChecks.hidden) {
+      const label = textLocation ? 'return_to_text_difference' : 'return_to_checks'
+      if (backToChecks.getAttribute('aria-label') !== t(label)) translateTool(backToChecks, label)
+    }
+    otherTextPreview.hidden = !textLocation || textLocation.marked.length < 2
+    editIssue.hidden = !issue?.editable
+    if (issue) translateTool(editIssue, issue.check === 'crop' ? 'edit_crop_issue' : 'edit_issue')
+    compareIssue.hidden = !location || !region(otherIssuePane(location.pane))
+    if (!compareIssue.hidden) {
+      const label = counterpart?.marked ? 'back_to_issue' : 'compare_issue'
+      if (compareIssue.getAttribute('aria-label') !== t(label)) translateTool(compareIssue, label)
+    }
+    issuePosition.hidden = !navigation || navigation.issues.length < 2
+    previousSection.title = t(issue ? 'previous_issue' : 'previous_section')
+    previousSection.setAttribute('aria-label', previousSection.title)
+    nextSection.title = t(issue ? 'next_issue' : 'next_section')
+    nextSection.setAttribute('aria-label', nextSection.title)
+    sectionBar.toggleAttribute('data-layout-issue', !!issue || !!textLocation)
+    sectionBar.hidden = picking || (!located && !beforeReading && !issue && !textLocation)
+    sectionBar.setAttribute(
+      'aria-label',
+      t(
+        textLocation
+          ? 'located_text_difference'
+          : issue
+            ? 'located_issue'
+            : located
+              ? 'current_section'
+              : 'reading_position',
+      ),
+    )
     if (sectionBar.hidden) return
-    if (!chapter || !located) {
-      sectionName.textContent = sectionName.title = t('reading_position')
-      previousSection.hidden = nextSection.hidden = true
-      sectionSteps.hidden = true
-      sectionStatus.hidden = true
+    if (textLocation) {
+      const name = [textLocation.name, textLocation.context].filter(Boolean).join(' · ')
+      if (sectionName.textContent !== name) sectionName.textContent = sectionName.title = name
+      previousSection.hidden = nextSection.hidden = sectionSteps.hidden = true
+      for (const control of editSectionButtons) control.hidden = true
+      sectionStatus.hidden = false
+      const preview = paneViewportLabel(textLocation.active)
+      const status = t('text_preview_position').replace('{preview}', () => preview)
+      if (sectionStatus.textContent !== status) sectionStatus.textContent = status
+      return
+    }
+    if (issue || !chapter || !located) {
+      const relatedName = issue?.relatedName
+      const name = issue
+        ? [
+            issue.name,
+            issue.context,
+            paneViewportLabel(location.pane),
+            relatedName && t('overlap_with').replace('{name}', () => relatedName),
+            counterpart && !issue.overlapSize && issueMeasurement(issue.check, issue.excess),
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : t('reading_position')
+      if (sectionName.textContent !== name) sectionName.textContent = sectionName.title = name
+      previousSection.hidden = nextSection.hidden = sectionSteps.hidden = issuePosition.hidden
+      if (navigation && !issuePosition.hidden) {
+        previousSection.disabled = navigation.index === 0
+        nextSection.disabled = navigation.index === navigation.issues.length - 1
+        const current = String(navigation.index + 1)
+        const total = String(navigation.issues.length)
+        const label = t('issue_position').replace('{current}', current).replace('{total}', total)
+        issuePosition.setAttribute('aria-label', label)
+        if (issuePosition.textContent !== current + ' / ' + total)
+          issuePosition.textContent = current + ' / ' + total
+      }
+      const measurements: string[] = []
+      if (issue?.overlapSize) measurements.push(overlapMeasurement(issue.overlapSize))
+      if (issue && counterpart) {
+        let result: string
+        if (!counterpart.marked) result = t('comparison_hidden')
+        else if (!counterpart.measured) result = t('comparison_unavailable')
+        else if (counterpart.overlapSize) result = overlapMeasurement(counterpart.overlapSize)
+        else if (counterpart.excess === undefined) result = t('comparison_unlisted')
+        else result = issueMeasurement(issue.check, counterpart.excess)
+        measurements.push(paneViewportLabel(counterpart.pane) + ' · ' + result)
+      }
+      sectionStatus.hidden = !measurements.length
+      const message = measurements.join(' · ')
+      if (sectionStatus.textContent !== message) sectionStatus.textContent = message
       for (const control of editSectionButtons) control.hidden = true
       return
     }
@@ -827,11 +1458,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     if (!source) return
     const capture = (pane: Pane) => {
       if (!pane.ready) return
-      if (pane.shell.hidden && single?.otherView) return single.otherView
-      const view = pane.frame?.captureReadingView()
-      if (view && pane.shell.hidden && single?.otherPosition)
-        return { ...view, position: single.otherPosition }
-      return view
+      return pane.shell.hidden ? single?.otherView : pane.frame?.captureReadingView()
     }
     return {
       views: [capture(panes[0]), capture(panes[1])],
@@ -842,7 +1469,13 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
 
   function restoreReadingView(pane: Pane, view: DeviceCompareFrameView) {
     try {
-      pane.frame?.setDevice(pane.device, frameTitle(pane), pane.viewportWidth ?? null, view)
+      pane.frame?.setDevice(
+        pane.device,
+        frameTitle(pane),
+        pane.viewportWidth ?? null,
+        view,
+        pane.viewportHeight ?? null,
+      )
     } catch {
       unavailable(pane)
     }
@@ -863,18 +1496,16 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     const saved = beforeReading
     beforeReading = undefined
     chapter = undefined
+    clearLayoutLocation()
     if (picking) setPicking(false)
     for (const [index, pane] of panes.entries()) {
       pane.cancelImageWait?.()
       pane.cancelImageWait = undefined
-      pane.sectionHidden = false
+      pane.sectionHidden = undefined
       pane.noMatch = false
       if (pane.notice !== 'unavailable') pane.notice = undefined
       const view = saved.views[index]
-      if (view && pane.shell.hidden && single) {
-        single.otherPosition = view.position
-        single.otherView = view
-      }
+      if (view && pane.shell.hidden && single) single.otherView = view
       showNotice(pane)
     }
     updateSectionBar()
@@ -907,7 +1538,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       pane.cancelImageWait = undefined
       pane.noMatch = false
       pane.notice = undefined
-      pane.sectionHidden = !available.includes(pane)
+      pane.sectionHidden = available.includes(pane) ? undefined : entry.id
       showNotice(pane)
     }
     const terms = sectionSearchTerms(query, true)
@@ -926,6 +1557,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
 
   function showSection(jump: NonNullable<ReturnType<typeof jumpToSection>>) {
     const { destination } = jump
+    clearLayoutLocation()
     chapter = jump.chapter
     updateSectionBar()
     showPane(destination)
@@ -1029,51 +1661,431 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       },
     })
   }
-  function openOverflowCheck() {
+  function openOverflowCheck(fromIssue = false) {
     if (closed || overflow.disabled || overflowDialog) return
     overflowResumePending = false
+    wrapReview = undefined
+    typographyReviews.clear()
     const source = resumedPane === undefined ? undefined : panes[resumedPane]
-    const review =
-      previousOverflow &&
-      source &&
-      !source.shell.hidden &&
-      paneWidth(source) === previousOverflow.viewportWidth
-        ? { ...previousOverflow, side: source === panes[0] ? 0 : 1 }
-        : undefined
+    const issue = fromIssue ? locatedIssue?.issue : undefined
+    const textId = fromIssue ? locatedTextDifference?.id : undefined
+    if (issue) activeLayoutCheck = issue.check
+    if (textId) activeLayoutCheck = 'wrap'
+    let cropReview: LayoutCheckReview | undefined
+    const review = () => {
+      if (cropReview) return cropReview
+      if (
+        previousOverflow &&
+        source &&
+        !source.shell.hidden &&
+        paneWidth(source) === previousOverflow.viewportWidth &&
+        source.viewportHeight === previousOverflow.viewportHeight
+      )
+        return { ...previousOverflow, side: source === panes[0] ? 0 : 1 }
+    }
+    const edited = review()
+    if (edited?.check === 'crop') {
+      for (const pane of panes) {
+        if (!pane.shell.hidden) pane.frame?.pendingCropImages({ loadLazy: true, onlyId: edited.id })
+      }
+    }
+    function clearSizeReview() {
+      cropReview = undefined
+      wrapReview = undefined
+      typographyReviews.clear()
+    }
     overflowDialog = openCompareOverflow({
       mount: dialog,
       i18n,
       review,
-      read: () =>
+      allowTextWrapTrial: !!options.onTryTextWrap,
+      initialCheck: activeLayoutCheck,
+      focusTouchTargets: options.focusTouchTargets,
+      onReturnToPageReview: options.onReturnToPageReview ? done : undefined,
+      query: layoutIssueQuery,
+      onQueryChange(query) {
+        if (layoutIssueQuery !== query) expandedLayoutRows = {}
+        layoutIssueQuery = query
+        clearLayoutIssueNavigation()
+      },
+      expandedRows(group) {
+        const count = expandedLayoutRows[group]
+        return typeof count === 'number' && count > 0 && Number.isSafeInteger(count) ? count : 0
+      },
+      onExpandRows(group, count) {
+        expandedLayoutRows = { ...expandedLayoutRows, [group]: count }
+      },
+      issueScope: layoutIssueScope,
+      onFilterChange(scope) {
+        if (layoutIssueScope !== scope) expandedLayoutRows = {}
+        layoutIssueScope = scope
+        clearLayoutIssueNavigation()
+      },
+      breakpoints:
+        single || swap.disabled
+          ? undefined
+          : {
+              current: () => layoutBreakpoint?.breakpoint,
+              select(breakpoint) {
+                clearSizeReview()
+                selectLayoutBreakpoint(breakpoint)
+              },
+            },
+      onOpenWidthPairs:
+        !single && !swap.disabled && widthPairsButton
+          ? (trigger) =>
+              openWidthPairs(trigger, () => {
+                clearSizeReview()
+                overflowDialog?.recheck('preserve')
+              })
+          : undefined,
+      initialFocus: issue?.overlapOrigin
+        ? { ...issue.overlapOrigin, partnerId: issue.id }
+        : issue && { side: issue.side, id: issue.id },
+      onCheckChange(check) {
+        expandedLayoutRows = {}
+        activeLayoutCheck = check
+        clearLayoutIssueNavigation()
+      },
+      pendingCropImages: (loadLazy) =>
+        panes.flatMap((pane) =>
+          pane.shell.hidden ? [] : (pane.frame?.pendingCropImages({ loadLazy }) ?? []),
+        ),
+      textMetric,
+      onTextMetricChange(metric) {
+        expandedLayoutRows = {}
+        textMetric = metric
+      },
+      readWrapping: (metric) =>
+        panes.flatMap((pane) => {
+          if (pane.shell.hidden) return []
+          const measurements = pane.frame?.readTextMeasurements(metric)
+          return measurements
+            ? [
+                {
+                  label: paneViewportLabel(pane),
+                  device: t(pane.device),
+                  width: paneWidth(pane),
+                  height: pane.frame?.frame.contentWindow?.innerHeight,
+                  fixedHeight: pane.viewportHeight,
+                  measurements,
+                },
+              ]
+            : []
+        }),
+      readWrappingReview: () => wrapReview,
+      readTypographyReview: (metric) => typographyReviews.get(metric),
+      onCompareWrap(id, name, origin, selection) {
+        if (closed || componentSizeDialog || !findNode(snapshot.root, id)) return false
+        showComponentMeasurements(id, name, 'text', origin, { textSelection: selection })
+        return true
+      },
+      onTryCrop(issue, origin) {
+        const selected = panes[issue.side]
+        if (
+          closed ||
+          componentSizeDialog ||
+          !options.imageFocusEditing ||
+          engine.getTree() !== editableRoot ||
+          !selected ||
+          selected.shell.hidden ||
+          !canEditComponentOnDevice(editableRoot, issue.id, selected.device)
+        )
+          return false
+        const points = () =>
+          panes.map((pane) =>
+            pane.shell.hidden
+              ? undefined
+              : parseImageFocus(pane.frame?.readImageCrop(issue.id)?.position ?? ''),
+          )
+        const before = points()
+        if (!before[issue.side]) return false
+        for (const pane of panes) {
+          if (!pane.shell.hidden)
+            pane.frame?.pendingCropImages({ loadLazy: true, onlyId: issue.id })
+        }
+        showComponentMeasurements(issue.id, issue.name, 'image', origin, {
+          initialCrop: true,
+          cropTrial: {
+            side: selected.side,
+            onApplied() {
+              cropReview = {
+                id: issue.id,
+                name: issue.name,
+                context: issue.context,
+                side: issue.side,
+                check: 'crop',
+                paneExcess: issue.paneExcess,
+                targetExcess: issue.excess,
+                cropFocus: points().flatMap((after, side) => {
+                  const original = before[side]
+                  return original && after && (original.x !== after.x || original.y !== after.y)
+                    ? [{ side, before: original, after }]
+                    : []
+                }),
+              }
+              overflowDialog?.recheck()
+            },
+          },
+        })
+        return true
+      },
+      read: (check) =>
         panes.flatMap((pane, side) =>
           pane.shell.hidden
             ? []
-            : [{ side, label: paneViewportLabel(pane), report: pane.frame?.readOverflow() }],
+            : [
+                {
+                  side,
+                  label: paneViewportLabel(pane),
+                  device: t(pane.device),
+                  width: paneWidth(pane),
+                  height: pane.frame?.frame.contentWindow?.innerHeight,
+                  report: layoutReport(pane, check),
+                },
+              ],
         ),
       onClose(target) {
         overflowDialog = undefined
         if (closed) return
-        const pane = target && panes[target.side]
-        if (pane && target && pane.frame?.readSearchComponent(target.id, new Map(), false)) {
-          pane.frame.revealSearchComponent(target.id)
-          if (
-            edit(pane, target.id, false, {
-              styleProperty: overflowEditProperty[target.cause],
-              overflowReview: {
-                name: target.name,
-                viewportWidth: paneWidth(pane),
-                paneExcess: target.paneExcess,
-                targetExcess: target.excess,
-              },
-            })
-          )
-            return
+        if (target?.action === 'locate') {
+          if (locateFromReport(target.navigation)) return
+          announcement.textContent = t('pick_location_unavailable')
+        } else if (target?.action === 'edit' || target?.action === 'try-wrap') {
+          if (openIssueEditor(target.issue, target.action === 'try-wrap')) return
+          announcement.textContent = t('pick_unavailable')
         }
-        if (target) announcement.textContent = t('pick_unavailable')
-        const fallback = overflow.disabled ? dismiss : overflow
+        const fallback =
+          (issue || textId) && !backToChecks.hidden
+            ? backToChecks
+            : overflow.disabled
+              ? dismiss
+              : overflow
         fallback.focus({ preventScroll: true })
       },
     })
+    const selection = textId && overflowDialog.textSelection(textId)
+    if (selection)
+      showComponentMeasurements(selection.id, selection.name, 'text', selection.origin, {
+        textSelection: selection,
+      })
+  }
+  function layoutReport(pane: Pane, check: LayoutCheck) {
+    const report = pane.frame?.readLayoutIssues(check)
+    if (report && check === 'crop') {
+      const trial = !!options.imageFocusEditing && engine.getTree() === editableRoot
+      return {
+        ...report,
+        targets: report.targets.map((target) => ({
+          ...target,
+          editable: target.editable && !!options.onEditImageFraming,
+          canTryFocus: target.canTryFocus && target.editable && trial,
+        })),
+      }
+    }
+    return report
+  }
+  function openIssueEditor(issue: LayoutIssue, tryWrap = false): boolean {
+    const pane = panes[issue.side]
+    if (
+      !pane ||
+      !issue.editable ||
+      !region(pane) ||
+      !pane.frame?.readSearchComponent(issue.id, new Map(), false)
+    )
+      return false
+    pane.frame.revealSearchComponent(issue.id)
+    const wrapProperty =
+      issue.cause === 'nowrap'
+        ? 'white-space'
+        : issue.cause === 'text'
+          ? 'overflow-wrap'
+          : undefined
+    return edit(pane, issue.id, false, {
+      styleProperty: layoutEditProperty[issue.cause],
+      ...(tryWrap && issue.check === 'overflow' && { wrapProperty }),
+      ...(issue.check === 'crop' && { imageField: 'framing' as const }),
+      overflowReview: {
+        name: issue.name,
+        context: issue.context,
+        viewportWidth: paneWidth(pane),
+        viewportHeight: pane.viewportHeight,
+        paneExcess: issue.paneExcess,
+        targetExcess: issue.excess,
+        ...(issue.check !== 'overflow' && { check: issue.check }),
+        ...(issue.check === 'overlap' &&
+          issue.relatedId &&
+          issue.relatedName &&
+          issue.overlapSize && {
+            overlapPair: {
+              id: issue.relatedId,
+              name: issue.relatedName,
+              before: issue.overlapSize,
+            },
+          }),
+      },
+    })
+  }
+  function editLocatedIssue(): void {
+    if (closed || overflowDialog || !locatedIssue) return
+    if (!openIssueEditor(locatedIssue.issue)) {
+      announcement.textContent = t('pick_unavailable')
+      backToChecks.focus({ preventScroll: true })
+    }
+  }
+  function otherIssuePane(pane: Pane): Pane {
+    return pane === panes[0] ? panes[1] : panes[0]
+  }
+  function compareLocatedIssue(): void {
+    const location = locatedIssue
+    if (closed || overflowDialog || !location || compareIssue.hidden) return
+    const { pane, issue, counterpart } = location
+    if (counterpart?.marked) {
+      clearLayoutComparison()
+      updateSectionBar()
+      pane.frame?.locateLayoutIssue(issue.id, issue.relatedId)
+      showPane(pane)
+      region(pane)?.focus({ preventScroll: true })
+      return
+    }
+    const other = otherIssuePane(pane)
+    const view = region(other)
+    if (!view || !other.frame) return
+    const marked = other.frame.locateLayoutIssue(issue.id)
+    const report = marked ? layoutReport(other, issue.check) : undefined
+    const overlapSize = issue.relatedId
+      ? report?.overlapSize?.(issue.id, issue.relatedId)
+      : undefined
+    location.counterpart = {
+      pane: other,
+      marked,
+      measured:
+        !!report && (issue.check !== 'crop' || report.measuredCropIds?.has(issue.id) === true),
+      excess: issue.relatedId
+        ? undefined
+        : report?.targets.find(({ id }) => id === issue.id)?.excess,
+      overlapSize,
+    }
+    updateSectionBar()
+    if (marked) {
+      // Keep both outlines in view after the comparison changes the preview heights.
+      pane.frame?.locateLayoutIssue(issue.id, issue.relatedId)
+      other.frame.locateLayoutIssue(issue.id, overlapSize ? issue.relatedId : undefined)
+      showPane(other)
+      view.focus({ preventScroll: true })
+    }
+  }
+  function locateFromReport(navigation: LayoutIssueNavigation, focusPreview = true): boolean {
+    const issue = navigation.issues[navigation.index]
+    const pane = issue && panes[issue.side]
+    if (!pane) return false
+    const preview = region(pane)
+    if (!preview || !pane.frame) return false
+    const reading = beforeReading ?? captureReadingPosition()
+    clearLayoutComparison()
+    if (!pane.frame.locateLayoutIssue(issue.id, issue.relatedId)) {
+      updateSectionBar()
+      return false
+    }
+    if (picking) setPicking(false)
+    if (locatedIssue?.pane !== pane) clearLayoutLocation()
+    locatedIssue = { pane, issue, navigation }
+    beforeReading = reading
+    chapter = undefined
+    for (const item of panes) clearSectionNotice(item)
+    pane.notice = undefined
+    pane.noMatch = false
+    showNotice(pane)
+    updateSectionBar()
+    showPane(pane)
+    syncFrom(pane, issue.id)
+    if (focusPreview) preview.focus({ preventScroll: true })
+    return true
+  }
+  function stepLayoutIssue(direction: -1 | 1, control: HTMLButtonElement): void {
+    const navigation = locatedIssue?.navigation
+    if (closed || overflowDialog || !navigation || control.disabled) return
+    const focused = doc.activeElement === control
+    const { issues } = navigation
+    for (
+      let index = navigation.index + direction;
+      index >= 0 && index < issues.length;
+      index += direction
+    ) {
+      if (!locateFromReport({ issues, index }, false)) continue
+      if (focused && control.disabled) sectionName.focus({ preventScroll: true })
+      return
+    }
+    announcement.textContent = t('pick_location_unavailable')
+  }
+  function clearLayoutIssueNavigation(): void {
+    if (!locatedIssue && !locatedTextDifference) return
+    clearTextDifferenceLocation()
+    if (locatedIssue) {
+      clearLayoutComparison()
+      locatedIssue.navigation = undefined
+    }
+    updateSectionBar()
+  }
+  function clearLayoutComparison() {
+    const counterpart = locatedIssue?.counterpart
+    if (!locatedIssue || !counterpart) return
+    if (counterpart.marked) counterpart.pane.frame?.clearLayoutIssue()
+    locatedIssue.counterpart = undefined
+  }
+  function clearLayoutLocation() {
+    clearTextDifferenceLocation()
+    clearLayoutComparison()
+    locatedIssue?.pane.frame?.clearLayoutIssue()
+    locatedIssue = undefined
+  }
+  function clearTextDifferenceLocation() {
+    for (const pane of locatedTextDifference?.marked ?? []) pane.frame?.clearLayoutIssue()
+    locatedTextDifference = undefined
+  }
+  function showOtherTextPreview() {
+    const location = locatedTextDifference
+    const other = location?.marked.find((pane) => pane !== location.active)
+    if (!location || !other || !region(other)) return
+    location.active = other
+    updateSectionBar()
+    other.frame?.locateLayoutIssue(location.id)
+    showPane(other)
+    region(other)?.focus({ preventScroll: true })
+  }
+  function locateTextDifference(id: string, name: string, context?: string): boolean {
+    const report = overflowDialog
+    const detail = componentSizeDialog
+    if (closed || !report || !detail || activeLayoutCheck !== 'wrap') return false
+    const reading = beforeReading ?? captureReadingPosition()
+    const candidates = visibleSectionPanes().filter(
+      (pane) => pane.frame?.measureComponent(id).kind === 'box',
+    )
+    if (!candidates.length) return false
+    if (picking) setPicking(false)
+    clearLayoutLocation()
+    const marked = candidates.filter((pane) => pane.frame?.locateLayoutIssue(id))
+    const active = marked.includes(readingPane) ? readingPane : marked[0]
+    if (!active) {
+      updateSectionBar()
+      return false
+    }
+    beforeReading = reading
+    chapter = undefined
+    locatedTextDifference = { id, name, context, marked, active }
+    for (const pane of marked) {
+      pane.notice = undefined
+      pane.noMatch = false
+      clearSectionNotice(pane)
+      showNotice(pane)
+    }
+    detail.close()
+    report.close()
+    updateSectionBar()
+    for (const pane of marked) pane.frame?.locateLayoutIssue(id)
+    showPane(active)
+    region(active)?.focus({ preventScroll: true })
+    return true
   }
   function setMissingMatch(pane: Pane, missing: boolean) {
     if (pane.noMatch === missing) return
@@ -1090,9 +2102,16 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     setMissingMatch(source, false)
     follow(source === panes[0] ? panes[1] : panes[0], source.frame.readScrollAnchor(componentId))
   }
+  function canSwitchFocus() {
+    return (
+      !picking &&
+      panes.every((pane) => (pane.ready && pane.frame) || (single && pane.notice === 'unavailable'))
+    )
+  }
   function refreshSync() {
     sections.disabled = !visibleSectionPanes().length
     overflow.disabled = sections.disabled
+    imageShortcut.disabled = sections.disabled
     const pairReady = panes.every((pane) => pane.ready && pane.frame)
     sync.disabled = !!single || !pairReady
     swap.disabled = picking || sync.disabled
@@ -1105,12 +2124,14 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     }
     const enabled = linked && !sync.disabled
     sync.setAttribute('aria-pressed', String(linked && pairReady))
+    const canFocus = canSwitchFocus()
     for (const pane of panes) {
       pane.frame?.setScrollLinked(enabled)
-      pane.singleButton.disabled = picking || !pairReady
+      pane.singleButton.disabled = !canFocus
       translateSingleButton(pane)
     }
     restoreSectionBar()
+    restoreLocatedComponent()
     sectionsDialog?.refresh()
     updateSectionBar()
     updateComponentBar()
@@ -1121,6 +2142,59 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       overflowResumePending = false
       if (!sectionsDialog && !componentSearch && !componentSizeDialog && !widthPairsDialog)
         openOverflowCheck()
+    }
+    if (
+      resumeMeasurement &&
+      panes.every((pane) => pane.shell.hidden || pane.ready || pane.notice === 'unavailable')
+    ) {
+      const { id, mode } = resumeMeasurement
+      resumeMeasurement = undefined
+      const node = findNode(snapshot.root, id)
+      if (
+        node &&
+        !componentSizeDialog &&
+        (!overflowDialog || (resumeWrapReport && mode === 'text'))
+      ) {
+        const hasMeasurement = panes.some((pane) => {
+          if (pane.shell.hidden) return false
+          const size = pane.frame?.measureComponent(id)
+          if (mode === 'image')
+            return pane.ready && supportsImageFraming(node) && !options.richText?.supports(node)
+          return (
+            size?.kind === 'box' &&
+            (mode === 'bounds' ||
+              mode === 'appearance' ||
+              (mode === 'text' ? size.typography : size.spacing))
+          )
+        })
+        if (hasMeasurement) {
+          const selection = mode === 'text' ? overflowDialog?.textSelection(id) : undefined
+          showComponentMeasurements(
+            id,
+            selection?.name ?? componentDisplayName(node, { i18n, richText: options.richText }),
+            mode,
+            mode === 'image' ? imageShortcut : selection?.origin,
+            {
+              initialCrop: mode === 'image' && returning?.showImageCrop === true,
+              textSelection: selection,
+              boundsFocus:
+                mode === 'bounds' && resumeBounds
+                  ? {
+                      side: returning?.editedPane === 1 ? 'second' : 'first',
+                      property: boundsProperty,
+                    }
+                  : undefined,
+              appearanceFocus:
+                mode === 'appearance' && resumeAppearance
+                  ? {
+                      side: returning?.editedPane === 1 ? 'second' : 'first',
+                      property: appearanceProperty,
+                    }
+                  : undefined,
+            },
+          )
+        }
+      }
     }
   }
   function setScrollLinked(next: boolean) {
@@ -1155,6 +2229,35 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     hint.textContent = picking
       ? t(pickNotice === 'pick_hint' && componentNavigation ? 'pick_located' : pickNotice)
       : ''
+    pickTools.toggleAttribute('data-feedback', picking && pickNotice !== 'pick_hint')
+  }
+  function setViewControls(open: boolean) {
+    dialog.toggleAttribute('data-view-controls-open', open)
+    viewToggle.setAttribute('aria-expanded', String(open))
+  }
+  function layoutPickTools() {
+    const compact = picking && dialog.clientWidth <= 480
+    if (compact === viewControls.isConnected) return
+    const active = doc.activeElement
+    const movingFocus =
+      active instanceof HTMLElement &&
+      (active === findComponent ||
+        leadingViewTools.contains(active) ||
+        trailingViewTools.contains(active))
+    if (compact) {
+      if (findComponent) toolbar.insertBefore(findComponent, viewToggle)
+      viewControls.append(leadingViewTools, trailingViewTools)
+      toolbar.append(viewControls)
+    } else {
+      toolbar.insertBefore(leadingViewTools, overflow)
+      toolbar.insertBefore(trailingViewTools, pick ?? viewToggle)
+      if (findComponent) pickTools.append(findComponent)
+      viewControls.remove()
+    }
+    viewToggle.hidden = !compact
+    setViewControls(compact && movingFocus && active !== findComponent)
+    if (movingFocus) active.focus({ preventScroll: true })
+    else if (active === viewToggle && !compact) pick?.focus({ preventScroll: true })
   }
   function setPicking(next: boolean) {
     if (!pick || picking === next || closed) return
@@ -1163,12 +2266,15 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       componentSizeDialog?.close()
       componentNavigation = undefined
     }
+    if (next) clearLayoutLocation()
     picking = next
+    dialog.toggleAttribute('data-picking', next)
+    layoutPickTools()
     swap.disabled = picking || sync.disabled
     splitter.refresh(!swap.disabled)
     if (widthPairsButton) widthPairsButton.disabled = swap.disabled
-    for (const pane of panes)
-      pane.singleButton.disabled = picking || !panes.every((item) => item.ready && item.frame)
+    const canFocus = canSwitchFocus()
+    for (const pane of panes) pane.singleButton.disabled = !canFocus
     pickNotice = 'pick_hint'
     pick.setAttribute('aria-pressed', String(next))
     updatePickHint()
@@ -1189,9 +2295,121 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     }
   }
   function editPicked(pane: Pane, id: string) {
-    if (!picking || activePane !== pane || edit(pane, id)) return
+    if (!picking || activePane !== pane) return
+    const locatedComponentSearch =
+      componentNavigation?.location.id === id ? captureComponentSearch(pane) : undefined
+    if (edit(pane, id, false, locatedComponentSearch && { locatedComponentSearch })) return
     pickNotice = 'pick_unavailable'
     updatePickHint()
+  }
+  function locatedVisibility() {
+    const match = componentNavigation?.location
+    if (!picking || !match || match.pane.shell.hidden) return
+    const other = panes[match.pane === panes[0] ? 1 : 0]
+    if (
+      !other.ready ||
+      !other.frame ||
+      other.shell.hidden ||
+      other.notice === 'unavailable' ||
+      other.frame.readSearchComponent(match.id, new Map(), false)
+    )
+      return
+    const source = compareVisibilityBlocker(snapshot.root, match.id, other.device)
+    const blocker =
+      source?.property && !other.frame.hasHiddenStyle(source.node.id, source.property)
+        ? undefined
+        : source
+    return { pane: other, id: match.id, blocker }
+  }
+  function captureComponentSearch(pane?: Pane): ComponentSearchResume | undefined {
+    if (!componentNavigation) return
+    const { matches, index, location } = componentNavigation
+    const address = ({ pane, id }: ComponentMatch): ComponentSearchLocation => ({
+      id,
+      pane: pane === panes[0] ? 0 : 1,
+    })
+    return {
+      matches: matches.map(address),
+      index,
+      location: address({ ...location, pane: pane ?? location.pane }),
+    }
+  }
+  function canEditLocatedComponent(tree: ComponentNode, pane: Pane, id: string): boolean {
+    return (
+      tree.id === snapshot.root.id &&
+      !pane.shell.hidden &&
+      pane.ready &&
+      canEditComponentOnDevice(tree, id, pane.device) &&
+      !!pane.frame?.readSearchComponent(id, new Map(), false)
+    )
+  }
+  function editLocatedComponent(pane: Pane): void {
+    const match = componentNavigation?.location
+    if (
+      picking &&
+      match &&
+      canEditLocatedComponent(engine.getTree(), pane, match.id) &&
+      pane.frame?.revealSearchComponent(match.id) &&
+      edit(pane, match.id, false, { locatedComponentSearch: captureComponentSearch(pane) })
+    )
+      return
+    pickNotice = 'pick_unavailable'
+    updatePickHint()
+    updateComponentBar()
+    matchName.focus({ preventScroll: true })
+  }
+  function restoreLocatedComponent(): void {
+    if (
+      !resumeComponent ||
+      !pick ||
+      panes.some((pane) => !pane.shell.hidden && !pane.ready && pane.notice !== 'unavailable')
+    )
+      return
+    const id = resumeComponent
+    resumeComponent = undefined
+    const shown = visibleSectionPanes()
+    const sameWidth = shown.length === 2 && paneWidth(shown[0]!) === paneWidth(shown[1]!)
+    const concealed = [new Map<Element, boolean>(), new Map<Element, boolean>()] as const
+    function read({ id, pane: side }: ComponentSearchLocation): ComponentMatch | undefined {
+      const pane = panes[side]
+      if (!pane || !shown.includes(pane)) return
+      const match = pane.frame?.readSearchComponent(id, concealed[side], false)
+      if (!match) return
+      const name = componentDisplayName(match.node, {
+        root: id === snapshot.root.id,
+        i18n,
+        richText: options.richText,
+      })
+      return { id, name, pane, label: componentMatchLabel(pane, name, sameWidth) }
+    }
+    const saved = returning?.locatedComponentSearch
+    const original = saved?.location ?? { id, pane: resumedPane ?? 0 }
+    const edited = read(original) ?? read({ ...original, pane: original.pane === 0 ? 1 : 0 })
+    const matches: ComponentMatch[] = []
+    const originalIndex = saved?.index ?? 0
+    let remainingBefore = 0
+    for (const [index, entry] of (saved?.matches ?? []).entries()) {
+      const match = read(entry)
+      if (!match) continue
+      if (index < originalIndex) remainingBefore++
+      matches.push(match)
+    }
+    if (!saved && edited) matches.push(edited)
+    const editedIndex = matches.findIndex(
+      (match) => match.id === original.id && match.pane === edited?.pane,
+    )
+    const matchingIndex =
+      editedIndex < 0 ? matches.findIndex((match) => match.id === original.id) : editedIndex
+    const index = matchingIndex < 0 ? Math.min(remainingBefore, matches.length - 1) : matchingIndex
+    const location = matchingIndex < 0 ? matches[index] : (edited ?? matches[index])
+    setPicking(true)
+    if (!location || !locatePicked(matches, index, false, location)) {
+      pickNotice = 'pick_location_unavailable'
+      updatePickHint()
+      findComponent?.focus({ preventScroll: true })
+      return
+    }
+    editComponentButtons[location.pane === panes[0] ? 0 : 1]?.focus({ preventScroll: true })
   }
   function updateComponentBar() {
     const navigation = componentNavigation
@@ -1201,7 +2419,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       'aria-label',
       t(navigation ? 'located_component' : 'reading_position'),
     )
-    const match = navigation?.matches[navigation.index]
+    const match = navigation?.location
     const label = match?.label ?? t('reading_position')
     if (matchName.textContent !== label) matchName.textContent = matchName.title = label
     const showSteps = navigation !== undefined && navigation.matches.length > 1
@@ -1216,36 +2434,463 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     backFromComponents.hidden = !beforeReading
     backFromComponents.disabled = !canRestoreReading()
     componentActions.hidden = measureComponent.hidden && backFromComponents.hidden
+    const tree = engine.getTree()
+    const sameWidth =
+      panes[0].device === panes[1].device && paneWidth(panes[0]) === paneWidth(panes[1])
+    for (const [index, control] of editComponentButtons.entries()) {
+      const pane = panes[index]!
+      const label = sameWidth
+        ? t(pane.side === 'first' ? 'report_first' : 'report_second') +
+          ' · ' +
+          paneViewportLabel(pane)
+        : paneViewportLabel(pane)
+      control.textContent = t('edit_located_component').replace('{preview}', () => label)
+      control.hidden = !match || !canEditLocatedComponent(tree, pane, match.id)
+    }
+    componentEdit.hidden = editComponentButtons.every((control) => control.hidden)
+    const hidden = locatedVisibility()
+    componentVisibility.hidden = !hidden
+    if (hidden) {
+      const reason = hidden.blocker
+        ? visibilitySourceText(hidden.pane, hidden.blocker)
+        : t('located_component_not_shown')
+      const message = t('located_component_visibility')
+        .replace('{preview}', () => paneViewportLabel(hidden.pane))
+        .replace('{reason}', () => reason)
+      if (componentVisibilityStatus.textContent !== message)
+        componentVisibilityStatus.textContent = message
+      syncVisibilityAction(editLocatedVisibility, hidden.pane, hidden.id, hidden.blocker)
+    }
   }
   function openComponentSize() {
-    const navigation = componentNavigation
-    const match = navigation?.matches[navigation.index]
+    const match = componentNavigation?.location
     if (!picking || closed || !match || componentSizeDialog) return
+    showComponentMeasurements(match.id, match.name, undefined, measureComponent)
+  }
+  function readWrapLineSummary(pane: Pane, id: string): TextWrapLineSummary | undefined {
+    const size = pane.frame?.measureComponent(id, true)
+    const layout = size?.kind === 'box' ? size.typography?.layout : undefined
+    const last = layout?.lines.at(-1)
+    if (layout && last)
+      return {
+        lines: layout.lines.length,
+        lastLine: Math.round((100 * last.length) / layout.inlineSize),
+      }
+  }
+  function showComponentMeasurements(
+    id: string,
+    name: string,
+    initialMode?: CompareMeasurementMode,
+    origin?: HTMLButtonElement,
+    {
+      initialCrop = false,
+      cropTrial,
+      textSelection,
+      stepFocus,
+      boundsFocus,
+      appearanceFocus,
+    }: {
+      initialCrop?: boolean
+      cropTrial?: { side: Pane['side']; onApplied(): void }
+      textSelection?: TextDifferenceSelection
+      stepFocus?: -1 | 1
+      boundsFocus?: { side: Pane['side']; property: CompareBoundsProperty }
+      appearanceFocus?: { side: Pane['side']; property: CompareAppearanceProperty }
+    } = {},
+  ) {
+    const stopWatching: (() => void)[] = []
+    let focusApplied = false
+    let wrapApplied = false
+    let typographyApplied = false
+    let boundsApplied = false
+    let steppingText = false
+    const image = findNode(snapshot.root, id)
+    const nativeImage = image && supportsImageFraming(image) && !options.richText?.supports(image)
+    const trialOptions: CompareStyleTrialOptions = {
+      engine,
+      id,
+      expectedRoot: editableRoot,
+      existingPreview: committedComparedStyles.get(id),
+      preview(styles) {
+        for (const pane of panes) pane.frame?.setComparedStyles(id, styles)
+      },
+      onApplied(tree, styles) {
+        editableRoot = tree
+        committedComparedStyles.set(id, styles)
+      },
+    }
+    const focusDraft =
+      nativeImage && options.imageFocusEditing
+        ? createComparedImageFocusDraft({
+            ...trialOptions,
+            accepts: options.imageFocusEditing.acceptsStyleDeclaration,
+            onApplied(tree, styles) {
+              focusApplied = true
+              trialOptions.onApplied(tree, styles)
+            },
+          })
+        : undefined
+    const boundsDraft =
+      options.boundsEditing &&
+      createComparedStyleDeclarationsTrial({
+        ...trialOptions,
+        accepts: options.boundsEditing.acceptsStyleDeclaration,
+        supports: () => true,
+        onApplied(tree, styles) {
+          boundsApplied = true
+          trialOptions.onApplied(tree, styles)
+          announcement.textContent = t('bounds_applied')
+        },
+      })
+    const appearanceDraft =
+      options.appearanceEditing &&
+      createComparedStyleDeclarationsTrial({
+        ...trialOptions,
+        accepts: options.appearanceEditing.acceptsStyleDeclaration,
+        supports: () => true,
+        onApplied(tree, styles) {
+          trialOptions.onApplied(tree, styles)
+          announcement.textContent = t('appearance_applied')
+        },
+      })
+    const wrapDraft =
+      !nativeImage && options.textWrapEditing
+        ? createComparedStyleTrial({
+            ...trialOptions,
+            property: 'text-wrap-style',
+            accepts: options.textWrapEditing.acceptsStyleDeclaration,
+            supports: (node) => !supportsImageFraming(node),
+            onApplied(tree, styles) {
+              wrapApplied = true
+              trialOptions.onApplied(tree, styles)
+            },
+          })
+        : undefined
+    const wrapBefore =
+      wrapDraft &&
+      overflowDialog &&
+      activeLayoutCheck === 'wrap' &&
+      textMetric === 'lines' &&
+      initialMode === 'text'
+        ? panes
+            .filter((pane) => !pane.shell.hidden)
+            .map((pane) => ({ pane, before: readWrapLineSummary(pane, id) }))
+        : undefined
+    const typographyProperty =
+      overflowDialog && activeLayoutCheck === 'wrap' && textMetric === 'lineHeight'
+        ? 'line-height'
+        : 'font-size'
+    const typographyMetric =
+      initialMode === 'text' &&
+      overflowDialog &&
+      activeLayoutCheck === 'wrap' &&
+      textMetric !== 'lines' &&
+      options.textWrapEditing &&
+      !nativeImage
+        ? textMetric
+        : undefined
+    let metricDraft: ReturnType<typeof createComparedStyleTrial> | undefined
+    let metricDraftRoot: typeof editableRoot | undefined
+    function readTypographyDraft() {
+      if (!metricDraft || metricDraftRoot !== editableRoot) {
+        metricDraftRoot = editableRoot
+        const reading = (pane: Pane) => {
+          const size = pane.frame?.measureComponent(id)
+          if (size?.kind !== 'box' || !typographyMetric) return
+          const value = size.typography?.[typographyMetric]
+          return typeof value === 'number' ? Number(value.toFixed(2)) : value
+        }
+        const before = visibleSectionPanes().map((pane) => ({ pane, value: reading(pane) }))
+        metricDraft = createComparedStyleTrial({
+          ...trialOptions,
+          expectedRoot: editableRoot,
+          existingPreview: committedComparedStyles.get(id),
+          property: typographyProperty,
+          accepts: options.textWrapEditing?.acceptsStyleDeclaration,
+          supports: (node) => !supportsImageFraming(node),
+          onApplied(tree, styles) {
+            typographyApplied = true
+            trialOptions.onApplied(tree, styles)
+            if (typographyMetric)
+              typographyReviews.set(typographyMetric, {
+                id,
+                name,
+                context: textSelection?.context,
+                panes: before.map(({ pane, value }) => ({
+                  label: paneViewportLabel(pane),
+                  before: value,
+                  after: reading(pane),
+                })),
+              })
+          },
+        })
+      }
+      return metricDraft
+    }
     componentSizeDialog = openCompareComponentSize({
       mount: dialog,
       i18n,
-      name: match.name,
-      read: () =>
-        panes
+      name,
+      initialMode,
+      initialCrop,
+      boundsFocus,
+      appearanceFocus,
+      fromCropCheck: cropTrial?.side,
+      fromWrapCheck: !!wrapBefore,
+      ...(initialMode === 'text' &&
+        overflowDialog &&
+        activeLayoutCheck === 'wrap' && {
+          onLocateText: () => locateTextDifference(id, name, textSelection?.context),
+        }),
+      textNavigation: textSelection && {
+        context: textSelection.context,
+        count: textSelection.count,
+        index: textSelection.index,
+        stepFocus,
+        step(direction) {
+          const next = overflowDialog?.textSelection(id)?.step(direction)
+          if (!next || !findNode(snapshot.root, next.id)) return
+          steppingText = true
+          componentSizeDialog?.close()
+          showComponentMeasurements(next.id, next.name, 'text', next.origin, {
+            textSelection: next,
+            stepFocus: direction,
+          })
+        },
+      },
+      focusDraft,
+      boundsDraft,
+      appearanceDraft,
+      readAppearance(side) {
+        return panes
+          .find((pane) => pane.side === side)
+          ?.frame?.readComponentStyles(id, compareAppearanceProperties)
+      },
+      wrapDraft,
+      ...(typographyMetric && {
+        typographyDraft: { property: typographyProperty, read: readTypographyDraft },
+      }),
+      read(withCrop, withLineLayout, withAppearance) {
+        const tree = engine.getTree()
+        const node = findNode(tree, id)
+        const hasGapField = node && supportsGridColumns(node) && !options.richText?.supports(node)
+        const sourceOptions = { richText: options.richText }
+        const mobile = nativeImage
+          ? readResponsiveImageSourceState(snapshot.root, id, 'mobile', sourceOptions)
+          : null
+        const tablet = nativeImage
+          ? readResponsiveImageSourceState(snapshot.root, id, 'tablet', sourceOptions)
+          : null
+        return panes
           .filter((pane) => !pane.shell.hidden)
-          .map((pane) => ({
-            pane: t(pane.side === 'first' ? 'report_first' : 'report_second'),
-            viewport: paneViewportLabel(pane),
-            size: pane.frame?.measureComponent(match.id) ?? { kind: 'unavailable' },
-          })),
+          .map((pane) => {
+            const editable =
+              (options.onEditComponent ||
+                options.onEditImageSource ||
+                options.onEditImageFraming) &&
+              tree.id === snapshot.root.id &&
+              canEditComponentOnDevice(tree, id, pane.device)
+            const display = hasGapField && node ? getEffectiveStyle(node, pane.device).display : ''
+            const size = pane.frame?.measureComponent(id, withLineLayout) ?? { kind: 'unavailable' }
+            const slot =
+              pane.device === 'mobile' && mobile?.url
+                ? 'mobile'
+                : pane.device !== 'desktop' && tablet?.url
+                  ? 'tablet'
+                  : 'desktop'
+            const url =
+              slot === 'mobile'
+                ? mobile?.url
+                : slot === 'tablet'
+                  ? tablet?.url
+                  : image && attribute(image, 'src')
+            let expected: string | undefined
+            if (nativeImage && url) {
+              try {
+                expected = new URL(url, canvasFrame.contentDocument?.baseURI).href
+              } catch {
+                // The preview can skip sources that cannot be resolved as URLs.
+              }
+            }
+            const editableSource =
+              nativeImage &&
+              options.onEditImageSource &&
+              editable &&
+              (size.kind === 'box' || size.kind === 'no_box') &&
+              (pane.device === 'desktop' ||
+                (pane.device === 'mobile' ? mobile?.canEdit : tablet?.canEdit))
+            const imageCrop =
+              nativeImage && withCrop && size.kind === 'box'
+                ? pane.frame?.readImageCrop(id)
+                : undefined
+            const point = imageCrop && parseImageFocus(imageCrop.position)
+            const wrappingStyle =
+              withLineLayout && wrapDraft?.editable(pane.device)
+                ? pane.frame?.readWrappingStyle(id)
+                : undefined
+            const numericDraft =
+              withLineLayout && typographyMetric && size.kind === 'box' && size.typography
+                ? readTypographyDraft()
+                : undefined
+            return {
+              side: pane.side,
+              deviceKey: pane.device,
+              pane: t(pane.side === 'first' ? 'report_first' : 'report_second'),
+              device: t(pane.device),
+              width: paneWidth(pane),
+              size,
+              appearance:
+                withAppearance && size.kind === 'box'
+                  ? pane.frame?.readComponentStyles(id, compareAppearanceProperties)
+                  : undefined,
+              editAppearance:
+                editable && options.onEditComponent && size.kind === 'box'
+                  ? (property: CompareAppearanceProperty) =>
+                      edit(pane, id, false, {
+                        styleProperty: property,
+                        appearanceProperty: property,
+                      })
+                  : undefined,
+              editBounds:
+                editable && options.onEditComponent && size.kind === 'box'
+                  ? (property: CompareBoundsProperty) =>
+                      edit(pane, id, false, { styleProperty: property, boundsProperty: property })
+                  : undefined,
+              imageSource: nativeImage
+                ? { slot, expected, inherited: slot !== pane.device }
+                : undefined,
+              imageCrop,
+              wrapTrial:
+                wrapDraft && wrappingStyle
+                  ? {
+                      value: wrappingStyle,
+                      stage: (value) =>
+                        wrapDraft.stage(pane.device, value, () =>
+                          pane.frame?.readWrappingStyle(id),
+                        ),
+                    }
+                  : undefined,
+              typographyTrial: numericDraft?.editable(pane.device)
+                ? {
+                    value: pane.frame?.readTypographyPixels(id, typographyProperty),
+                    stage(value: string) {
+                      return numericDraft.stage(pane.device, value, () => {
+                        const pixels = pane.frame?.readTypographyPixels(id, typographyProperty)
+                        return pixels === undefined ? undefined : `${pixels}px`
+                      })
+                    },
+                  }
+                : undefined,
+              imageFocus:
+                point && imageCrop && focusDraft?.editable(pane.device)
+                  ? {
+                      point,
+                      horizontal: imageCrop.visible.width < 0.9995,
+                      vertical: imageCrop.visible.height < 0.9995,
+                      stage: (next) =>
+                        focusDraft.stage(pane.device, next, () =>
+                          parseImageFocus(pane.frame?.readImageCrop(id)?.position ?? ''),
+                        ),
+                    }
+                  : undefined,
+              editImageSource: editableSource
+                ? (showImageCrop) => edit(pane, id, false, { imageField: 'source', showImageCrop })
+                : undefined,
+              editImageFraming:
+                nativeImage && editable && options.onEditImageFraming && size.kind === 'box'
+                  ? () => edit(pane, id, false, { imageField: 'framing', showImageCrop: true })
+                  : undefined,
+              editTypography:
+                editable && options.onEditComponent
+                  ? {
+                      property: typographyProperty,
+                      run: () =>
+                        edit(pane, id, false, {
+                          styleProperty: typographyProperty,
+                          fromTypography: true,
+                        }),
+                    }
+                  : undefined,
+              editLetterSpacing:
+                editable && options.onEditComponent
+                  ? () =>
+                      edit(pane, id, false, {
+                        styleProperty: 'letter-spacing',
+                        fromTypography: true,
+                      })
+                  : undefined,
+              editSpacing:
+                editable && options.onEditComponent
+                  ? (property: CompareSpacingProperty) =>
+                      edit(pane, id, false, { styleProperty: property, fromSpacing: true })
+                  : undefined,
+              editTextWrap:
+                editable && options.onEditComponent
+                  ? () =>
+                      edit(pane, id, false, { styleProperty: 'white-space', fromTypography: true })
+                  : undefined,
+              canEditGap: isGrid(display) || isFlex(display),
+            }
+          })
+      },
       onClose() {
+        focusDraft?.reset()
+        boundsDraft?.reset()
+        appearanceDraft?.reset()
+        wrapDraft?.reset()
+        metricDraft?.reset()
+        stopWatching.forEach((stop) => stop())
         componentSizeDialog = undefined
-        if (!closed && picking && !componentBar.hidden && !measureComponent.hidden)
-          measureComponent.focus({ preventScroll: true })
+        if (closed || steppingText) return
+        if (focusApplied && cropTrial) {
+          cropTrial.onApplied()
+          return
+        }
+        if ((boundsApplied || (typographyApplied && typographyMetric)) && overflowDialog) {
+          overflowDialog.recheck()
+          return
+        }
+        if (wrapApplied && wrapBefore && overflowDialog) {
+          wrapReview = {
+            id,
+            name,
+            panes: wrapBefore.map(({ pane, before }) => ({
+              label: paneViewportLabel(pane),
+              before,
+              after: readWrapLineSummary(pane, id),
+            })),
+          }
+          overflowDialog.recheck()
+          return
+        }
+        if (cropTrial && !origin?.isConnected) {
+          overflowDialog?.recheck(false)
+          return
+        }
+        if (overflowDialog && activeLayoutCheck === 'wrap' && !origin?.isConnected) {
+          overflowDialog.recheck(false)
+          return
+        }
+        const fallback =
+          resumedPane === undefined ? dismiss : (region(panes[resumedPane]) ?? dismiss)
+        const control =
+          origin?.isConnected && !origin.disabled && !origin.closest('[hidden]') ? origin : fallback
+        control.focus({ preventScroll: !textSelection })
       },
     })
+    const opened = componentSizeDialog
+    for (const pane of panes) {
+      if (pane.shell.hidden) continue
+      const stop = pane.frame?.observeImageSource(id, () => opened.refresh())
+      if (stop) stopWatching.push(stop)
+    }
   }
   function locatePicked(
     matches: readonly ComponentMatch[],
     index: number,
     moveFocus: boolean,
+    match = matches[index],
   ): boolean {
-    const match = matches[index]
     if (!match) return false
     const { pane, id } = match
     const preview = region(pane)
@@ -1260,12 +2905,13 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       noMatch: pane.noMatch,
     }
     beforeReading ??= captureReadingPosition()
-    componentNavigation = { matches, index }
+    componentNavigation = { matches, index, location: match }
     updateComponentBar()
     pickNotice = 'pick_hint'
     updatePickHint()
     pane.notice = undefined
-    pane.sectionHidden = pane.noMatch = false
+    pane.sectionHidden = undefined
+    pane.noMatch = false
     showNotice(pane)
     if (frame.revealSearchComponent(id)) {
       activatePane(pane, 'focus')
@@ -1301,8 +2947,12 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     pickNotice = 'pick_location_unavailable'
     updatePickHint()
   }
-  function openComponentSearch() {
-    if (closed || !picking || !findComponent || componentSearch) return
+  function componentMatchLabel(pane: Pane, name: string, sameWidth: boolean): string {
+    const side = sameWidth ? t(pane.side === 'first' ? 'report_first' : 'report_second') : ''
+    return [name, paneViewportLabel(pane), side].filter(Boolean).join(' · ')
+  }
+  function openComponentSearch(trigger: HTMLButtonElement) {
+    if (closed || !picking || componentSearch) return
     const entries: CommandPaletteItem[] = []
     const destinations = new Map<string, { pane: Pane; id: string; name: string; width: number }>()
     const matchingDescriptions = new Map<string, CommandPaletteItem[]>()
@@ -1311,6 +2961,8 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       width: paneWidth(pane),
       concealed: new Map<Element, boolean>(),
     }))
+    const onePreviewEntries: CommandPaletteItem[] | undefined =
+      available.length === 2 ? [] : undefined
     const sameWidth = available.length === 2 && available[0]!.width === available[1]!.width
     const naming = { i18n, richText: options.richText }
     const path: string[] = []
@@ -1324,18 +2976,17 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       const opaque = isOpaqueComponent(node, naming)
       const kind = opaque ? undefined : layerKind(node)
       const readCopy = kind === 'text' || kind === 'link' || kind === 'button' || kind === 'heading'
+      const first = entries.length
       for (const { pane, width, concealed } of eligible) {
         const rendered = pane.frame?.readSearchComponent(node.id, concealed, readCopy)
         if (!rendered) continue
-        const viewport = paneViewportLabel(pane)
-        const side = sameWidth ? t(pane.side === 'first' ? 'report_first' : 'report_second') : ''
         const excerpt =
           normalizeSearchText(rendered.copy) === foldedName ? '' : searchExcerpt(rendered.copy, [])
         const description = [excerpt, location].filter(Boolean).join(' · ')
         const id = pane.side + ':' + node.id
         const entry = {
           id,
-          label: [name, viewport, side].filter(Boolean).join(' · '),
+          label: componentMatchLabel(pane, name, sameWidth),
           description,
           keywords: [
             node.id,
@@ -1351,6 +3002,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         if (matches) matches.push(entry)
         else matchingDescriptions.set(key, [entry])
       }
+      if (onePreviewEntries && entries.length === first + 1) onePreviewEntries.push(entries[first]!)
       if (opaque) return
       path.push(name)
       for (const child of node.children ?? []) visit(child, eligible)
@@ -1364,11 +3016,28 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         entry.description = [entry.description, occurrence].filter(Boolean).join(' · ')
       })
     }
+    function searchLabel(key: keyof typeof componentSearchLabels) {
+      const copy = componentSearchLabels[key]
+      const locale =
+        (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+      return uiText(
+        i18n,
+        'device_compare.component_search_' + key,
+        copy[/^en(?:-|$)/i.test(locale) ? 1 : 0],
+      )
+    }
     componentSearch = openCommandPalette({
       mount: dialog,
-      trigger: findComponent,
+      trigger,
       i18n,
       initialQuery: componentSearchQuery,
+      resultFilter: onePreviewEntries && {
+        checked: componentSearchOnePreviewOnly,
+        label: () => searchLabel('one_preview_only'),
+        onChange(checked) {
+          componentSearchOnePreviewOnly = checked
+        },
+      },
       refineSearch(query) {
         const terms = sectionSearchTerms(query, true)
         const widths = terms.filter((term) => typeof term === 'number')
@@ -1381,17 +3050,16 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         }
       },
       label(key) {
-        const copy = componentSearchLabels[key as keyof typeof componentSearchLabels]
-        if (!copy) return
-        const locale =
-          (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
-        return uiText(
-          i18n,
-          'device_compare.component_search_' + key,
-          copy[/^en(?:-|$)/i.test(locale) ? 1 : 0],
+        if (
+          onePreviewEntries &&
+          componentSearchOnePreviewOnly &&
+          (key === 'empty' || key === 'none')
         )
+          return searchLabel('none_in_one_preview')
+        if (key in componentSearchLabels)
+          return searchLabel(key as keyof typeof componentSearchLabels)
       },
-      getCommands: () => entries,
+      getCommands: () => (componentSearchOnePreviewOnly && onePreviewEntries) || entries,
       onClose(query) {
         componentSearchQuery = query
         componentSearch = undefined
@@ -1430,23 +3098,98 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     pane: Pane,
     id: string,
     fromSection = false,
-    correction?: { styleProperty: string; overflowReview: OverflowReview },
+    correction?: {
+      styleProperty?: string
+      wrapProperty?: 'white-space' | 'overflow-wrap'
+      overflowReview?: OverflowReview
+      fromTypography?: true
+      fromSpacing?: true
+      boundsProperty?: CompareBoundsProperty
+      appearanceProperty?: CompareAppearanceProperty
+      imageField?: 'source' | 'framing'
+      showImageCrop?: boolean
+      visibilitySubject?: string
+      locatedComponentSearch?: ComponentSearchResume
+    },
   ): boolean {
-    if (closed || !pane.frame || !options.onEditComponent) return false
+    if (closed || !pane.frame) return false
+    const editImage =
+      correction?.imageField === 'source'
+        ? options.onEditImageSource
+        : correction?.imageField === 'framing'
+          ? options.onEditImageFraming
+          : undefined
+    if (
+      correction?.imageField
+        ? !editImage
+        : correction?.wrapProperty
+          ? !options.onTryTextWrap
+          : !options.onEditComponent
+    )
+      return false
     const device = pane.device
     const tree = engine.getTree()
-    if (tree.id !== snapshot.root.id || !canEditComponentOnDevice(tree, id, device)) return false
-    const state = captureState(id, pane === panes[0] ? 0 : 1, fromSection)
-    const returnState = correction ? { ...state, overflowReview: correction.overflowReview } : state
+    const visibility =
+      correction?.visibilitySubject && !correction.styleProperty ? 'visibility' : undefined
+    function canEdit(current: ComponentNode): boolean {
+      if (correction?.visibilitySubject) {
+        const blocker = compareVisibilityBlocker(current, correction.visibilitySubject, device)
+        return (
+          blocker?.node.id === id &&
+          blocker.property === correction.styleProperty &&
+          canEditVisibilityBlocker(current, blocker, device)
+        )
+      }
+      if (!canEditComponentOnDevice(current, id, device)) return false
+      if (!correction?.imageField) return true
+      const node = findNode(current, id)
+      if (!node || !supportsImageFraming(node) || options.richText?.supports(node)) return false
+      return (
+        correction.imageField === 'framing' ||
+        device === 'desktop' ||
+        !!readResponsiveImageSourceState(current, id, device, { richText: options.richText })
+          ?.canEdit
+      )
+    }
+    if (tree.id !== snapshot.root.id || !canEdit(tree)) return false
+    const state = captureState(
+      correction?.visibilitySubject ?? id,
+      pane === panes[0] ? 0 : 1,
+      fromSection,
+      correction?.locatedComponentSearch,
+    )
+    const returnState = {
+      ...state,
+      ...(correction?.overflowReview && {
+        overflowReview: correction.overflowReview,
+        expandedLayoutRows,
+      }),
+      ...(correction?.fromTypography && { fromTypography: true as const }),
+      ...(correction?.fromTypography &&
+        overflowDialog &&
+        activeLayoutCheck === 'wrap' && {
+          fromWrapReport: true as const,
+          expandedLayoutRows,
+          ...(textMetric !== 'lines' && { textComparisonMetric: textMetric }),
+        }),
+      ...(correction?.fromSpacing && { fromSpacing: true as const }),
+      ...(correction?.boundsProperty && { boundsProperty: correction.boundsProperty }),
+      ...(correction?.appearanceProperty && { appearanceProperty: correction.appearanceProperty }),
+      ...(editImage && !correction?.overflowReview && { fromImageSources: true as const }),
+      ...(editImage && correction?.showImageCrop && { showImageCrop: true as const }),
+      ...(correction?.visibilitySubject && { fromDeviceVisibility: true as const }),
+    }
     finish(false)
     // Closing can notify a host that replaces the page before we return to editing.
     const liveTree = engine.getTree()
-    if (
-      liveTree === tree ||
-      (liveTree.id === tree.id && canEditComponentOnDevice(liveTree, id, device))
-    ) {
-      if (correction) options.onEditComponent(id, device, returnState, correction.styleProperty)
-      else options.onEditComponent(id, device, returnState)
+    if (liveTree === tree || (liveTree.id === tree.id && canEdit(liveTree))) {
+      if (editImage) editImage(id, device, returnState)
+      else if (correction?.wrapProperty)
+        options.onTryTextWrap?.(id, device, returnState, correction.wrapProperty)
+      else if (visibility) options.onEditComponent?.(id, device, returnState, undefined, visibility)
+      else if (correction)
+        options.onEditComponent?.(id, device, returnState, correction.styleProperty)
+      else options.onEditComponent?.(id, device, returnState)
     }
     return true
   }
@@ -1454,22 +3197,27 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     id: string,
     editedPane: 0 | 1,
     fromSection = false,
+    locatedComponentSearch?: ComponentSearchResume,
   ): DeviceCompareReturnState {
     const locatedHeadingId = chapter?.entry.id
     const capture = (index: 0 | 1): DeviceComparePaneState => {
       const pane = panes[index]
+      const anchor =
+        index === editedPane || (fromSection && chapter?.panes.includes(pane)) ? id : undefined
+      const view = pane.shell.hidden
+        ? single?.otherView
+        : single && pane.ready
+          ? pane.frame?.captureView(anchor)
+          : undefined
+      const disclosures = view?.disclosures.filter((disclosure) => 'id' in disclosure)
+      const position = pane.shell.hidden
+        ? view?.position
+        : (view?.position ??
+          (pane.ready ? pane.frame?.capturePosition(anchor) : pane.saved?.position))
       return {
-        device: pane.device,
-        ...(pane.viewportWidth !== undefined && { viewportWidth: pane.viewportWidth }),
-        position: pane.shell.hidden
-          ? single?.otherPosition
-          : pane.ready && pane.frame
-            ? pane.frame.capturePosition(
-                index === editedPane || (fromSection && chapter?.panes.includes(pane))
-                  ? id
-                  : undefined,
-              )
-            : pane.saved?.position,
+        ...currentSize(pane),
+        position,
+        ...(disclosures?.length && { disclosures }),
       }
     }
     const portableView = (view?: DeviceCompareFrameView) =>
@@ -1478,12 +3226,25 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       rootId: snapshot.root.id,
       componentId: id,
       editedPane,
-      fit: fitted,
+      fit: zoomLevel === 'fit',
+      ...(zoomLevel !== 'fit' && zoomLevel !== 1 && { zoomScale: zoomLevel }),
       ...(linked && { scrollLinked: true }),
       ...(splitter.ratio !== undefined && { panelSplit: splitter.ratio }),
       ...(body.scrollTop > 0 && { panesScrollTop: body.scrollTop }),
+      ...(single && {
+        focusedPreview: {
+          pane: single.pane === panes[0] ? 0 : 1,
+          previousScrollTop: single.scrollTop,
+        },
+      }),
       ...(fromSection && { fromSection: true }),
       ...(componentSearchQuery && { componentSearchQuery }),
+      ...(componentSearchOnePreviewOnly && { componentSearchOnePreviewOnly: true }),
+      ...(locatedComponentSearch && { fromLocatedComponent: true, locatedComponentSearch }),
+      ...(layoutBreakpoint && { layoutBreakpoint }),
+      ...(layoutIssueScope === 'unique' && { singlePreviewIssues: true }),
+      ...(layoutIssueScope === 'different' && { differentPreviewIssues: true }),
+      ...(layoutIssueQuery && { layoutIssueQuery }),
       ...(beforeReading && {
         beforeChapter: {
           ...beforeReading,
@@ -1503,9 +3264,12 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     }
   }
   function escape() {
-    if (picking) setPicking(false)
+    if (dialog.hasAttribute('data-view-controls-open') && viewToggle.getClientRects().length) {
+      setViewControls(false)
+      viewToggle.focus({ preventScroll: true })
+    } else if (picking) setPicking(false)
     else if (single) setSinglePane(undefined)
-    else close()
+    else done()
   }
   function translateSingleButton(pane: Pane) {
     const active = single?.pane === pane
@@ -1526,32 +3290,37 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       previous.after &&
       position &&
       previous.width === paneWidth(visible) &&
+      previous.height === visible.viewportHeight &&
       previous.device === visible.device &&
-      previous.fitted === fitted
+      previous.zoomLevel === zoomLevel
     ) {
       // An enlarged viewport can clamp a scroll axis even when the reader hasn't moved it.
       if (Math.abs(position.left - previous.after.left) < 1) position.left = previous.before.left
       if (Math.abs(position.top - previous.after.top) < 1) position.top = previous.before.top
+      if (Math.abs((position.viewportTop ?? 0) - (previous.after.viewportTop ?? 0)) < 1)
+        position.viewportTop = previous.before.viewportTop
     }
     single = pane
       ? {
           pane,
-          otherPosition: other.frame?.capturePosition(),
+          otherView: other.frame?.captureView(),
           before: position,
           width: paneWidth(pane),
+          height: pane.viewportHeight,
           device: pane.device,
-          fitted,
+          zoomLevel,
           scrollTop: body.scrollTop,
         }
       : undefined
     body.toggleAttribute('data-single', !!single)
     other.shell.hidden = !!single
+    if (single && locatedIssue?.pane === other) clearLayoutLocation()
+    else clearLayoutIssueNavigation()
     updateWidthLabels(visible)
     refreshSync()
     if (position) visible.frame?.resizeForLayout(position)
     if (single) single.after = visible.frame?.capturePosition()
     if (previous?.otherView) restoreReadingView(other, previous.otherView)
-    else if (previous?.otherPosition) other.frame?.resizeForLayout(previous.otherPosition)
     body.scrollTop = previous?.scrollTop ?? 0
     readingPane = visible.frame ? visible : other
     announcement.textContent = single
@@ -1574,29 +3343,29 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   function swapPanes() {
     const [first, second] = panes
     if (closed || swap.disabled || !first.frame || !second.frame) return
-    const firstFrame = first.frame
-    const secondFrame = second.frame
-    const firstView = firstFrame.captureView()
-    const secondView = secondFrame.captureView()
+    const previousWidths = beginWidthChange()
+    clearLayoutLocation()
+    const firstView = first.frame.captureView()
+    const secondView = second.frame.captureView()
     function paneState(pane: Pane) {
-      const { device, viewportWidth, saved, notice, noMatch, sectionHidden } = pane
-      return { device, viewportWidth, saved, notice, noMatch, sectionHidden }
+      const { device, viewportWidth, viewportHeight, saved, notice, noMatch, sectionHidden } = pane
+      return { device, viewportWidth, viewportHeight, saved, notice, noMatch, sectionHidden }
     }
     const previousFirst = paneState(first)
     Object.assign(first, paneState(second))
     Object.assign(second, previousFirst)
     splitter.swap()
     sizePanes()
-    for (const [pane, frame, view] of [
-      [first, firstFrame, secondView],
-      [second, secondFrame, firstView],
+    for (const [pane, view] of [
+      [first, secondView],
+      [second, firstView],
     ] as const) {
       pane.cancelImageWait?.()
       pane.cancelImageWait = undefined
       try {
         updateWidthLabels(pane)
         showNotice(pane)
-        frame.setDevice(pane.device, frameTitle(pane), pane.viewportWidth ?? null, view)
+        restoreReadingView(pane, view)
       } catch {
         unavailable(pane)
       }
@@ -1614,16 +3383,41 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     if (resumedPane !== undefined) resumedPane = resumedPane === 0 ? 1 : 0
     if (chapter) chapter.panes = chapter.panes.map(opposite)
     updateSectionBar()
+    rememberSizeChange(previousWidths)
     announcement.textContent = t('swapped')
       .replace('{first}', () => frameTitle(first))
       .replace('{second}', () => frameTitle(second))
     if (!swap.disabled) swap.focus({ preventScroll: true })
   }
-  function paneWidth(pane: Pane) {
+  function paneWidth(pane: DeviceComparePaneSize) {
     return pane.viewportWidth ?? COMPARE_DEVICE_WIDTHS[pane.device]
   }
+  function currentHeights(): NonNullable<CompareSizePair[2]> {
+    return [panes[0].viewportHeight ?? null, panes[1].viewportHeight ?? null]
+  }
+  function currentPair(): CompareSizePair {
+    return createCompareSizePair(paneWidth(panes[0]), paneWidth(panes[1]), currentHeights())
+  }
+  function beginWidthChange(): CompareSizePair | undefined {
+    const restore = layoutBreakpoint?.previous
+    layoutBreakpoint = undefined
+    if (panes.some((pane) => !pane.ready || !pane.frame)) return
+    if (!restore) return currentPair()
+    const [first, second] = restore
+    return createCompareSizePair(
+      first.viewportWidth ?? COMPARE_DEVICE_WIDTHS[first.device],
+      second.viewportWidth ?? COMPARE_DEVICE_WIDTHS[second.device],
+      currentHeights(),
+    )
+  }
+  function rememberSizeChange(previous?: CompareSizePair) {
+    const current = currentPair()
+    if (!previous || compareSizePairKey(previous) === compareSizePairKey(current)) return
+    options.widthPairs?.remember?.(previous)
+    if (panes.every((pane) => pane.ready && pane.frame)) options.widthPairs?.remember?.(current)
+  }
   function paneViewportLabel(pane: Pane) {
-    return t(pane.device) + ' · ' + paneWidth(pane) + ' px'
+    return `${t(pane.device)} · ${formatViewportSize(paneWidth(pane), pane.viewportHeight)}`
   }
   function paneDeviceLabel(pane: Pane) {
     const name = t(pane.device)
@@ -1644,39 +3438,104 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     })
     pane.widthControl.refresh()
   }
-  function changeWidth(pane: Pane, width: number | undefined) {
-    if (closed || !pane.frame || pane.viewportWidth === width) return
+  function changePaneSize(
+    pane: Pane,
+    width: number | undefined,
+    height = pane.viewportHeight ?? null,
+  ) {
+    if (
+      closed ||
+      !pane.frame ||
+      (pane.viewportWidth === width && (pane.viewportHeight ?? null) === height)
+    )
+      return
+    const previous = pane.viewportWidth === width ? currentPair() : beginWidthChange()
     if (picking) setPicking(false)
     chapter = undefined
     updateSectionBar()
     preserveLinkedReading(() => {
-      resizePane(pane, width)
+      resizePane(pane, {
+        device: width === undefined ? pane.device : deviceForViewportWidth(width),
+        viewportWidth: width,
+        viewportHeight: height ?? undefined,
+      })
       sizePanes()
     })
+    rememberSizeChange(previous)
   }
 
-  function resizePane(pane: Pane, width: number | undefined) {
-    pane.viewportWidth = width
-    if (width !== undefined) pane.device = deviceForViewportWidth(width)
+  function resizePane(
+    pane: Pane,
+    { device, viewportWidth, viewportHeight }: DeviceComparePaneSize,
+  ) {
+    pane.device = device
+    pane.viewportWidth = viewportWidth
+    pane.viewportHeight = viewportHeight
     refreshDevice(pane, true)
   }
 
-  function applyWidthPair([first, second]: CompareWidthPair) {
-    if (closed || single || panes.some((pane) => !pane.ready || !pane.frame)) return
-    if (first === paneWidth(panes[0]) && second === paneWidth(panes[1])) return
+  function applyComparisonSizes(sizes: readonly [DeviceComparePaneSize, DeviceComparePaneSize]) {
     chapter = undefined
     updateSectionBar()
     preserveLinkedReading(() => {
-      if (first !== paneWidth(panes[0])) resizePane(panes[0], first)
-      if (second !== paneWidth(panes[1])) resizePane(panes[1], second)
+      for (const [side, pane] of panes.entries()) {
+        const size = sizes[side]!
+        if (
+          pane.device !== size.device ||
+          pane.viewportWidth !== size.viewportWidth ||
+          pane.viewportHeight !== size.viewportHeight
+        )
+          resizePane(pane, size)
+      }
       sizePanes()
     })
-    announcement.textContent = t('width_pair_applied')
-      .replace('{first}', String(first))
-      .replace('{second}', String(second))
+    announcement.textContent = t('size_pair_applied')
+      .replace('{first}', formatViewportSize(paneWidth(panes[0]), panes[0].viewportHeight))
+      .replace('{second}', formatViewportSize(paneWidth(panes[1]), panes[1].viewportHeight))
   }
 
-  function openWidthPairs() {
+  function currentSize(pane: Pane): DeviceComparePaneSize {
+    const { device, viewportWidth, viewportHeight } = pane
+    return {
+      device,
+      ...(viewportWidth !== undefined && { viewportWidth }),
+      ...(viewportHeight !== undefined && { viewportHeight }),
+    }
+  }
+
+  function applySizePair(pair: CompareSizePair) {
+    if (closed || single || panes.some((pane) => !pane.ready || !pane.frame)) return
+    if (!isCompareSizePair(pair) || compareSizePairKey(pair) === compareSizePairKey(currentPair()))
+      return
+    function sizeAt(index: 0 | 1): DeviceComparePaneSize {
+      const pane = panes[index]
+      const width = pair[index]
+      const size =
+        width === paneWidth(pane)
+          ? currentSize(pane)
+          : { device: deviceForViewportWidth(width), viewportWidth: width }
+      return { ...size, viewportHeight: pair[2]?.[index] ?? undefined }
+    }
+    applyComparisonSizes([sizeAt(0), sizeAt(1)])
+  }
+
+  function selectLayoutBreakpoint(breakpoint?: ResponsiveBreakpoint) {
+    if (closed || single || swap.disabled || breakpoint === layoutBreakpoint?.breakpoint) return
+    if (breakpoint) {
+      const previous = layoutBreakpoint?.previous ?? [currentSize(panes[0]), currentSize(panes[1])]
+      layoutBreakpoint = { breakpoint, previous }
+      applySizePair(createCompareSizePair(...breakpointPair(breakpoint), currentHeights()))
+    } else if (layoutBreakpoint) {
+      const [first, second] = layoutBreakpoint.previous
+      layoutBreakpoint = undefined
+      applyComparisonSizes([
+        { ...first, viewportHeight: panes[0].viewportHeight },
+        { ...second, viewportHeight: panes[1].viewportHeight },
+      ])
+    }
+  }
+
+  function openWidthPairs(reportTrigger?: HTMLButtonElement, onApply?: () => void) {
     const { widthPairs } = options
     if (
       closed ||
@@ -1687,23 +3546,40 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       widthPairsDialog
     )
       return
+    const trigger = reportTrigger ?? widthPairsButton
+    const current = currentPair()
     widthPairsDialog = openCompareWidthPairsDialog({
-      trigger: widthPairsButton,
+      trigger,
       i18n,
       store: widthPairs,
-      current: [paneWidth(panes[0]), paneWidth(panes[1])],
+      current,
+      focusWidth: !!reportTrigger,
       onClose(pair) {
         widthPairsDialog = undefined
         if (closed) return
-        if (pair) applyWidthPair(pair)
-        if (!widthPairsButton.disabled && !widthPairsButton.hidden)
-          widthPairsButton.focus({ preventScroll: true })
+        if (
+          pair &&
+          isCompareSizePair(pair) &&
+          compareSizePairKey(pair) !== compareSizePairKey(current)
+        ) {
+          const previous =
+            pair[0] === current[0] && pair[1] === current[1] ? current : beginWidthChange()
+          applySizePair(pair)
+          rememberSizeChange(previous)
+          onApply?.()
+        }
+        if (trigger.isConnected && !trigger.disabled && !trigger.closest('[hidden]'))
+          trigger.focus({ preventScroll: true })
         else dismiss.focus({ preventScroll: true })
       },
     })
   }
 
   function refreshDevice(pane: Pane, resized = false) {
+    if (locatedIssue?.pane === pane) {
+      clearLayoutLocation()
+      updateSectionBar()
+    } else clearLayoutIssueNavigation()
     pane.saved = undefined
     for (const item of panes) clearSectionNotice(item)
     try {
@@ -1713,7 +3589,13 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         pane.cancelImageWait = undefined
         pane.noMatch = false
         pane.notice = undefined
-        pane.frame?.setDevice(pane.device, frameTitle(pane), pane.viewportWidth ?? null)
+        pane.frame?.setDevice(
+          pane.device,
+          frameTitle(pane),
+          pane.viewportWidth ?? null,
+          undefined,
+          pane.viewportHeight ?? null,
+        )
         showNotice(pane)
       } else {
         pane.frame?.setDevice(pane.device, frameTitle(pane))
@@ -1724,7 +3606,90 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     }
   }
   function frameTitle(pane: Pane) {
-    return t(pane.side) + ' · ' + t(pane.device) + ' · ' + paneWidth(pane) + ' px'
+    return t(pane.side) + ' · ' + paneViewportLabel(pane)
+  }
+  function visibilitySubject(pane: Pane): string | undefined {
+    if (pane.notice === 'unavailable' || pane.noMatch) return
+    return pane.sectionHidden ?? (pane.notice === 'hidden' ? (selected ?? undefined) : undefined)
+  }
+  type VisibilitySource = NonNullable<ReturnType<typeof compareVisibilityBlocker>>
+  function formatVisibilitySource(
+    pane: Pane,
+    source: VisibilitySource,
+    key:
+      | 'hidden_by_device'
+      | 'hidden_by_layer'
+      | 'hidden_by_attribute'
+      | 'hidden_by_style'
+      | 'edit_visibility_for'
+      | 'edit_visibility_style_for',
+  ) {
+    const name = componentDisplayName(source.node, {
+      root: source.node === snapshot.root,
+      i18n,
+      richText: options.richText,
+    })
+    return t(key)
+      .replace('{property}', () => source.property ?? '')
+      .replace('{device}', () => t(pane.device))
+      .replace('{name}', () => name)
+  }
+  function visibilitySourceText(pane: Pane, source: VisibilitySource) {
+    if (source.property) return formatVisibilitySource(pane, source, 'hidden_by_style')
+    const cause = source.cause
+    return formatVisibilitySource(
+      pane,
+      source,
+      cause === 'layer' || cause === 'attribute' ? `hidden_by_${cause}` : 'hidden_by_device',
+    )
+  }
+  function canEditVisibilitySource(pane: Pane, id: string, source: VisibilitySource): boolean {
+    const root = engine.getTree()
+    const live = root.id === snapshot.root.id && compareVisibilityBlocker(root, id, pane.device)
+    return (
+      !!live &&
+      live.node.id === source.node.id &&
+      live.cause === source.cause &&
+      canEditVisibilityBlocker(root, live, pane.device)
+    )
+  }
+  function syncVisibilityAction(
+    control: HTMLButtonElement,
+    pane: Pane,
+    id: string,
+    source?: VisibilitySource,
+  ) {
+    control.hidden = !source || !canEditVisibilitySource(pane, id, source)
+    if (!source || control.hidden) return
+    control.textContent = t(source.property ? 'edit_visibility_style' : 'edit_visibility')
+    control.setAttribute(
+      'aria-label',
+      formatVisibilitySource(
+        pane,
+        source,
+        source.property ? 'edit_visibility_style_for' : 'edit_visibility_for',
+      ),
+    )
+  }
+  function editVisibilitySource(pane: Pane, subject: string, source: VisibilitySource): boolean {
+    return (
+      canEditVisibilitySource(pane, subject, source) &&
+      edit(pane, source.node.id, false, {
+        visibilitySubject: subject,
+        styleProperty: source.property,
+      })
+    )
+  }
+  function openVisibilitySettings(pane: Pane) {
+    const subject = visibilitySubject(pane)
+    const blocker = subject && compareVisibilityBlocker(snapshot.root, subject, pane.device)
+    if (!subject || !blocker || pane.editVisibility?.hidden) return
+    const hadFocus = doc.activeElement === pane.editVisibility
+    if (!editVisibilitySource(pane, subject, blocker)) {
+      showNotice(pane)
+      if (hadFocus && pane.editVisibility?.hidden)
+        (region(pane) ?? dismiss).focus({ preventScroll: true })
+    }
   }
   function showNotice(pane: Pane) {
     const notice =
@@ -1735,12 +3700,26 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
           : pane.noMatch
             ? 'no_match'
             : pane.notice
-    pane.status.textContent = notice ? t(notice) : ''
+    const subject = visibilitySubject(pane)
+    const blocker = subject
+      ? compareVisibilityBlocker(snapshot.root, subject, pane.device)
+      : undefined
+    pane.status.textContent = blocker
+      ? visibilitySourceText(pane, blocker)
+      : notice
+        ? t(notice)
+        : ''
     pane.status.hidden = !notice
+    pane.paneNotice.hidden = !notice
+    const control = pane.editVisibility
+    if (control) {
+      if (subject) syncVisibilityAction(control, pane, subject, blocker)
+      else control.hidden = true
+    }
   }
   function clearSectionNotice(pane: Pane) {
     if (!pane.sectionHidden) return
-    pane.sectionHidden = false
+    pane.sectionHidden = undefined
     showNotice(pane)
   }
   function reveal(pane: Pane) {
@@ -1769,6 +3748,8 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     showNotice(pane)
   }
   function unavailable(pane: Pane) {
+    if (locatedIssue?.pane === pane) clearLayoutLocation()
+    else clearLayoutIssueNavigation()
     pane.cancelImageWait?.()
     pane.frame?.destroy()
     pane.frame = undefined
@@ -1781,18 +3762,24 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     if (panes.every((item) => item.notice === 'unavailable')) {
       if (picking) setPicking(false)
       if (pick) pick.disabled = true
-      fit.disabled = actual.disabled = locate.disabled = true
+      fit.disabled = actual.disabled = zoomSelect.disabled = locate.disabled = true
       dismiss.focus({ preventScroll: true })
     }
   }
-  function setFit(next: boolean) {
-    if (fitted === next) return
-    fitted = next
+  function setZoom(next: DeviceCompareZoom) {
+    if (zoomLevel === next) return
+    zoomLevel = next
     preserveLinkedReading(() => {
-      for (const pane of panes) pane.frame?.setFit(next)
+      for (const pane of panes) pane.frame?.setZoom(next)
     })
-    fit.setAttribute('aria-pressed', String(next))
-    actual.setAttribute('aria-pressed', String(!next))
+    updateZoomControls()
+  }
+  function updateZoomControls() {
+    const fixed = zoomLevel !== 'fit' && zoomLevel !== 1
+    fit.setAttribute('aria-pressed', String(zoomLevel === 'fit'))
+    actual.setAttribute('aria-pressed', String(zoomLevel === 1))
+    zoomSelect.value = fixed ? String(zoomLevel) : ''
+    zoomSelect.toggleAttribute('data-active', fixed)
   }
   function translateTool(
     control: HTMLButtonElement,
@@ -1802,11 +3789,21 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
       | 'sync'
       | 'swap'
       | 'sections'
-      | 'overflow'
+      | 'layout_checks'
       | 'locate'
       | 'pick'
+      | 'find_component'
+      | 'view_controls'
       | 'return_to_reading'
-      | 'measure_component',
+      | 'return_to_checks'
+      | 'return_to_text_difference'
+      | 'other_text_preview'
+      | 'edit_issue'
+      | 'edit_crop_issue'
+      | 'compare_issue'
+      | 'back_to_issue'
+      | 'measure_component'
+      | 'compare_image',
   ) {
     const label = t(key)
     const compact = t(`${key}_short`)
@@ -1825,22 +3822,28 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
   }
   function translate() {
     title.textContent = t('title')
-    dismiss.textContent = t('close')
+    dismiss.textContent = t(options.onReturnToPageReview ? 'return_page_review' : 'close')
     zoom.setAttribute('aria-label', t('zoom'))
     translateTool(fit, 'fit')
     translateTool(actual, 'actual')
+    zoomSelect.setAttribute('aria-label', t('zoom_percentage'))
+    zoomPlaceholder.textContent = t('zoom_short')
+    updateZoomControls()
     translateTool(sync, 'sync')
     translateTool(swap, 'swap')
     splitter.translate(t('resize_panes'), t('resize_panes_hint'))
     if (widthPairsButton) widthPairsButton.textContent = t('width_pairs')
     translateTool(sections, 'sections')
-    translateTool(overflow, 'overflow')
+    translateTool(overflow, 'layout_checks')
     sectionBar.setAttribute('aria-label', t('current_section'))
     previousSection.setAttribute('aria-label', t('previous_section'))
     previousSection.title = t('previous_section')
     nextSection.setAttribute('aria-label', t('next_section'))
     nextSection.title = t('next_section')
     translateTool(backToReading, 'return_to_reading')
+    translateTool(backToChecks, 'return_to_checks')
+    translateTool(otherTextPreview, 'other_text_preview')
+    translateTool(editIssue, 'edit_issue')
     previousComponent.title = t('previous_component')
     previousComponent.setAttribute('aria-label', previousComponent.title)
     nextComponent.title = t('next_component')
@@ -1848,14 +3851,14 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     translateTool(backFromComponents, 'return_to_reading')
     translateTool(measureComponent, 'measure_component')
     sync.title = t('sync_hint')
-    fit.setAttribute('aria-pressed', String(fitted))
-    actual.setAttribute('aria-pressed', String(!fitted))
     translateTool(locate, 'locate')
+    translateTool(imageShortcut, 'compare_image')
+    translateTool(viewToggle, 'view_controls')
     if (pick) {
       translateTool(pick, 'pick')
       pick.setAttribute('aria-pressed', String(picking))
     }
-    if (findComponent) findComponent.textContent = t('find_component')
+    if (findComponent) translateTool(findComponent, 'find_component')
     updatePickHint()
     for (const pane of panes) {
       pane.select.setAttribute('aria-label', t(pane.side))
@@ -1877,6 +3880,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     if (right <= left) return
     dialog.style.setProperty('--dc-center', (left + right) / 2 + 'px')
     dialog.style.setProperty('--dc-host', Math.max(1, right - left - 12) + 'px')
+    if (dialog.open) layoutPickTools()
   }
   const unsubscribe = subscribeLocale(i18n, translate)
   const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fitHost)
@@ -1888,6 +3892,11 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     hostObserver.observe(ancestor, { childList: true, attributeFilter: ['hidden', 'inert'] })
   function close() {
     finish(true)
+  }
+  function done() {
+    if (closed) return
+    close()
+    options.onReturnToPageReview?.()
   }
   function finish(reportPosition: boolean) {
     if (closed) return
@@ -1906,6 +3915,7 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
             returning.componentId,
             resumedPane,
             returning.fromSection === true && chapter?.entry.id === returning.componentId,
+            returning.fromLocatedComponent ? captureComponentSearch() : undefined,
           )
         : undefined
     events.abort()
@@ -1955,7 +3965,9 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
           ...dialog.querySelectorAll<HTMLElement>(
             'button:not(:disabled),select:not(:disabled),[tabindex="0"]',
           ),
-        ].filter((control) => !control.closest('[hidden],[inert]'))
+        ].filter(
+          (control) => !control.closest('[hidden],[inert]') && control.getClientRects().length,
+        )
         const edge = event.shiftKey ? controls[0] : controls.at(-1)
         if (doc.activeElement === edge) {
           event.preventDefault()
@@ -1981,6 +3993,25 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
     },
     { capture: true, passive: true, signal },
   )
+  if (focusedSide !== undefined && focusReturn) {
+    const pane = panes[focusedSide]
+    const other = panes[focusedSide === 0 ? 1 : 0]
+    const saved = other.saved
+    single = {
+      pane,
+      otherView: saved?.position && {
+        position: saved.position,
+        disclosures: Array.isArray(saved.disclosures) ? saved.disclosures : [],
+      },
+      width: paneWidth(pane),
+      height: pane.viewportHeight,
+      device: pane.device,
+      zoomLevel,
+      scrollTop: Number.isFinite(focusReturn.previousScrollTop) ? focusReturn.previousScrollTop : 0,
+    }
+    body.toggleAttribute('data-single', true)
+    other.shell.hidden = true
+  }
   translate()
   sizePanes()
   fitHost()
@@ -1991,9 +4022,11 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
         pane.frame = createDeviceCompareFrame(pane.stage, {
           canvasFrame,
           root: snapshot.root,
+          richText: options.richText,
           stylesheets: snapshot.stylesheets,
           device: pane.device,
           viewportWidth: pane.viewportWidth,
+          viewportHeight: pane.viewportHeight,
           title: frameTitle(pane),
           unavailableLabel: t('unavailable'),
           pickInstructionsId: hint.id,
@@ -2011,7 +4044,34 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
           onEscape: escape,
           onReady: () => {
             if (closed || !pane.frame) return
-            if (!pane.saved) {
+            if (pane.shell.hidden) {
+              pane.ready = true
+              refreshSync()
+              return
+            }
+            if (
+              pane.saved?.position &&
+              Array.isArray(pane.saved.disclosures) &&
+              pane.saved.disclosures.length
+            ) {
+              restoreReadingView(pane, {
+                position: pane.saved.position,
+                disclosures: pane.saved.disclosures,
+              })
+              if (!pane.frame) return
+            }
+            const visibilityReturn =
+              returning?.fromDeviceVisibility && pane === panes[returning.editedPane]
+            if (visibilityReturn) {
+              if (pane.saved?.position) pane.frame.restorePosition(pane.saved.position)
+              if (selected)
+                locateWhenReady(
+                  pane,
+                  selected,
+                  () => pane.frame!.reveal(selected) || pane.frame!.revealSearchComponent(selected),
+                  'hidden',
+                )
+            } else if (!pane.saved) {
               if (!initialReading || !pane.frame.followScrollAnchor(initialReading)) reveal(pane)
             } else if (pane.saved.position) {
               const position = pane.saved.position
@@ -2029,16 +4089,17 @@ export function openDeviceCompareDialog(options: DeviceCompareDialogOptions): { 
               syncFrom(readingPane, readingPane.saved?.position?.anchor?.id)
           },
         })
-        if (!fitted) pane.frame.setFit(false)
+        if (zoomLevel !== 'fit') pane.frame.setZoom(zoomLevel)
       } catch {
         unavailable(pane)
       }
     }
+    if (single) refreshSync()
     if (returning?.panesScrollTop && Number.isFinite(returning.panesScrollTop))
       body.scrollTop = returning.panesScrollTop
     const initial =
-      (returning && region(panes[returning.editedPane])) ??
-      panes.find((pane) => !pane.select.disabled)?.select ??
+      (returning && region(readingPane)) ??
+      panes.find((pane) => !pane.shell.hidden && !pane.select.disabled)?.select ??
       dismiss
     initial.focus({ preventScroll: true })
   } catch (error) {

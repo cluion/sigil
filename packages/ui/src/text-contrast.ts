@@ -1,8 +1,26 @@
-export type TextContrastReason = 'background' | 'coverage' | 'effects' | 'color' | 'overlap'
+export type TextContrastReason =
+  'background' | 'coverage' | 'effects' | 'color' | 'overlap' | 'previewControl'
 export type TextContrastMeasurement =
   | { kind: 'measured'; ratio: number; threshold: 3 | 4.5; paintKey?: string }
   | { kind: 'manual'; reason: TextContrastReason }
   | { kind: 'hidden' }
+
+export function formatTextContrastRatio(value: number): string {
+  // Keep ratios below the target even when they differ by less than .01.
+  return String(Math.floor(value * 100) / 100) + ':1'
+}
+
+export function isolatedTextContrast(
+  text: Text,
+  measurement: TextContrastMeasurement,
+): TextContrastMeasurement {
+  return measurement.kind !== 'hidden' &&
+    text.parentElement?.closest(
+      'a[role="link"][aria-disabled="true"], button[aria-disabled="true"], select:disabled, textarea:disabled',
+    )
+    ? { kind: 'manual', reason: 'previewControl' }
+    : measurement
+}
 
 type Color = readonly [number, number, number, number]
 

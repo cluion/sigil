@@ -1,20 +1,25 @@
 import { createI18n, type ComponentNode } from '@cluion/sigil-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBlockPreviewFrame } from '../src/block-preview-frame.js'
+import { createBlockPreviewFrame, type BlockPreviewPage } from '../src/block-preview-frame.js'
 import { rememberPreviewPhoto } from '../src/preview-photo-memory.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
   for (const cleanup of cleanups.splice(0)) cleanup()
 })
-function open(node: ComponentNode, canvasFrame?: HTMLIFrameElement) {
+function open(node: ComponentNode, canvasFrame?: HTMLIFrameElement, page?: BlockPreviewPage) {
   const mount = document.createElement('div'),
     sibling = document.createElement('p')
   sibling.textContent = 'keep'
   mount.append(sibling)
   document.body.append(mount)
   const i18n = createI18n({ zh: {}, en: {} }, 'en')
-  const handle = createBlockPreviewFrame(mount, node, { device: 'desktop', i18n, canvasFrame })
+  const handle = createBlockPreviewFrame(mount, node, {
+    device: 'desktop',
+    i18n,
+    canvasFrame,
+    page,
+  })
   cleanups.push(() => {
     handle.destroy()
     mount.remove()
@@ -30,6 +35,42 @@ function open(node: ComponentNode, canvasFrame?: HTMLIFrameElement) {
   }
 }
 describe('static block layout preview', () => {
+  it('marks the incoming block and keeps unloaded sample assets out of the page preview', () => {
+    const existingSrc = new URL('/existing.webp', document.baseURI).href
+    const sampleSrc = new URL('/sample.webp', document.baseURI).href
+    const incoming: ComponentNode = {
+      id: 'incoming',
+      type: 'section',
+      className: 'card',
+      children: [
+        { id: 'time', type: 'text', tagName: 'u', content: '10:30' },
+        { id: 'sample', type: 'image', attributes: { src: sampleSrc, alt: 'Sample image' } },
+      ],
+    }
+    const { body, frame, handle } = open(
+      {
+        id: 'page',
+        type: 'section',
+        tagName: 'main',
+        children: [
+          { id: 'existing', type: 'image', attributes: { src: existingSrc, alt: 'Page image' } },
+          incoming,
+        ],
+      },
+      undefined,
+      { incoming: [incoming] },
+    )
+    handle.setDevice('mobile')
+    expect(frame.title).toBe('Page layout preview')
+    expect(body.querySelector('img')?.src).toBe(existingSrc)
+    expect(body.querySelectorAll('img')).toHaveLength(1)
+    expect(body.querySelector('.card u')?.textContent).toBe('10:30')
+    expect(
+      body.querySelector('.card[data-sigil-incoming-block] [data-preview-placeholder=image]')
+        ?.textContent,
+    ).toBe('Sample image')
+  })
+
   it('preserves the CSS pixel dimensions of a reduced mobile snapshot', () => {
     const location = new URL('https://studio.test/page')
     const src = location.origin + '/large.webp'
@@ -218,7 +259,11 @@ describe('static block layout preview', () => {
       style: { display: 'grid', 'grid-template-columns': '1fr 1fr', padding: '10px' },
       responsiveStyles: {
         tablet: { padding: '8px' },
-        mobile: { 'grid-template-columns': '1fr', 'padding-left': '4px' },
+        mobile: {
+          'grid-template-columns': '1fr',
+          'grid-auto-flow': 'row dense',
+          'padding-left': '4px',
+        },
       },
       children: [
         {
@@ -246,6 +291,7 @@ describe('static block layout preview', () => {
     expect(frame.style.width).toBe('375px')
     const article = body.querySelector('article')!
     expect(article.style.gridTemplateColumns).toBe('1fr')
+    expect(article.style.gridAutoFlow).toBe('row dense')
     expect(article.style.paddingTop).toBe('8px')
     expect(article.style.paddingLeft).toBe('4px')
     expect(JSON.stringify(node)).toBe(before)

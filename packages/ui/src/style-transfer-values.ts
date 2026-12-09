@@ -114,6 +114,7 @@ shorthand(
   'text-decoration-line text-decoration-color text-decoration-style text-decoration-thickness',
 )
 shorthand('list-style', 'list-style-type list-style-position list-style-image')
+shorthand('text-wrap', 'text-wrap-mode text-wrap-style')
 shorthand('gap', 'row-gap column-gap')
 shorthand('flex', 'flex-grow flex-shrink flex-basis')
 shorthand('flex-flow', 'flex-direction flex-wrap')

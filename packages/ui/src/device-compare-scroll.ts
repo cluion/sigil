@@ -7,6 +7,7 @@ export function createDeviceCompareScroll(
   onContentResize?: () => void,
   onVerticalScroll?: (port?: Element) => void,
   onScroll?: () => void,
+  getStageOffset = () => 0,
 ) {
   const tail = view.ownerDocument.createElement('div')
   tail.setAttribute('aria-hidden', 'true')
@@ -45,7 +46,8 @@ export function createDeviceCompareScroll(
     const top = view.scrollTop
     if (top !== lastViewTop && root) {
       lastViewTop = top
-      root.scrollTop = top / getScale()
+      // Pan through the oversized viewport before scrolling its page.
+      root.scrollTop = Math.max(0, top - getStageOffset()) / getScale()
       onVerticalScroll?.()
     } else if (port) {
       onVerticalScroll?.(port)
@@ -56,7 +58,9 @@ export function createDeviceCompareScroll(
     updateExtent()
     const root = frame.contentDocument?.scrollingElement
     if (root) {
-      const top = root.scrollTop * getScale()
+      const offset = getStageOffset()
+      const top =
+        root.scrollTop > 0 ? offset + root.scrollTop * getScale() : Math.min(view.scrollTop, offset)
       if (view.scrollTop !== top) view.scrollTop = top
     }
     // A deferred native scroll event for this write must not make the follower the source.
@@ -178,11 +182,16 @@ export function createDeviceCompareScroll(
   return {
     updateExtent,
     fromFrame,
+    scrollBy(amount: number) {
+      view.scrollTop += amount
+      fromView()
+    },
     moved,
     destroy() {
       listeners.abort()
       contentObserver?.disconnect()
       moved.clear()
+      tail.remove()
     },
   }
 }

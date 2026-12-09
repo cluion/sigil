@@ -34,7 +34,7 @@ const labels: Record<LayerKind, string> = {
 
 const native = createTypeRegistry()
 const layouts = new Set(
-  'address article aside body col colgroup details dialog div fieldset figure footer form header hgroup main nav section table tbody td tfoot th thead tr'.split(
+  'address article aside body col colgroup details dialog div fieldset figure footer form header hgroup hr main nav section table tbody td tfoot th thead tr'.split(
     ' ',
   ),
 )
@@ -63,6 +63,10 @@ export function layerKind(
   if (node.shortcode || node.type === 'shortcode') return 'embed'
   if (node.type === 'rich-text' || richText?.supports(node)) return 'text'
   const tag = (node.tagName ?? native.get(node.type)?.tagName ?? '').toLowerCase()
+  return layerKindForTag(node, tag)
+}
+
+export function layerKindForTag(node: ComponentNode, tag: string): LayerKind {
   if (headingTag.test(tag)) return 'heading'
   if ((tag === 'a' || tag === 'area') && attribute(node, 'href') !== undefined) return 'link'
   if (

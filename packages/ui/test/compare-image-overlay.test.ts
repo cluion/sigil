@@ -6,7 +6,7 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function fixture() {
+function fixture(deferPixels = false) {
   const stage = document.createElement('div')
   const frame = document.createElement('iframe')
   const surface = document.createElement('div')
@@ -42,6 +42,7 @@ function fixture() {
     complete: { value: true },
     naturalWidth: { value: 600 },
     naturalHeight: { value: 300 },
+    currentSrc: { value: 'https://cdn.test/still.png' },
   })
   const drawImage = vi.fn()
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
@@ -65,7 +66,7 @@ function fixture() {
     expect(callback).toBeUndefined()
   }
   let scale = 1
-  const overlay = createCompareImageOverlay(stage, frame, () => scale)
+  const overlay = createCompareImageOverlay(stage, frame, () => scale, deferPixels)
   return {
     overlay,
     stage,
@@ -94,12 +95,14 @@ it('freezes pixels at registration and mirrors only the selected native image in
   expect(f.schedule).not.toHaveBeenCalled()
   f.overlay.register(f.image, f.original, f.decoded)
   expect(f.drawImage).toHaveBeenCalledWith(f.original, 0, 0, 1200, 600)
+  expect(f.overlay.readPixels(f.image)).toBeUndefined()
   f.flush()
   expect(f.stage.querySelector('canvas')).toBeNull()
   f.select(f.marker)
   f.overlay.refresh()
   f.flush()
   const canvas = f.stage.querySelector('canvas')!
+  expect(f.overlay.readPixels(f.image)).toBe(canvas)
   const clip = canvas.parentElement!
   const layer = clip.parentElement!
   expect(layer.previousElementSibling).toBe(f.frame)
@@ -130,6 +133,7 @@ it('freezes pixels at registration and mirrors only the selected native image in
   expect(canvas.style.top).toBe('14px')
   expect(layer.style.transform).toBe('scale(0.5)')
   f.select('other.png')
+  expect(f.overlay.readPixels(f.image)).toBeUndefined()
   f.overlay.refresh()
   f.flush()
   expect(canvas.style.display).toBe('none')
@@ -173,5 +177,56 @@ it('uses observed dimensions for an excessively large declared source', () => {
     pixelHeight: 500_000,
   })
   expect(f.drawImage).toHaveBeenCalledWith(f.original, 0, 0, 600, 300)
+  f.overlay.destroy()
+})
+
+it('switches between two snapshots of the same image and removes both when the image is detached', () => {
+  const f = fixture()
+  const next = f.marker + '-replacement'
+  f.overlay.register(f.image, f.original, f.decoded)
+  f.overlay.register(f.image, f.original, { ...f.decoded, marker: next })
+  f.select(f.marker)
+  f.flush()
+  const first = f.overlay.readPixels(f.image)!
+  expect(first.style.display).toBe('block')
+  f.select(next)
+  f.overlay.refresh()
+  f.flush()
+  const second = f.overlay.readPixels(f.image)!
+  expect(second).not.toBe(first)
+  expect(second.style.display).toBe('block')
+  expect(first.style.display).toBe('none')
+  f.select(f.marker)
+  f.overlay.refresh()
+  f.flush()
+  expect(first.style.display).toBe('block')
+  expect(second.style.display).toBe('none')
+  expect(f.drawImage).toHaveBeenCalledTimes(2)
+  f.image.remove()
+  f.overlay.refresh()
+  f.flush()
+  expect(f.stage.querySelector('canvas')).toBeNull()
+  f.overlay.destroy()
+})
+
+it('allocates batch snapshots only while they intersect the preview viewport', () => {
+  const f = fixture(true)
+  f.select(f.marker)
+  f.bounds.mockReturnValue(new DOMRect(50, 350, 80, 40))
+  f.overlay.register(f.image, f.original, f.decoded)
+  f.flush()
+  expect(f.drawImage).not.toHaveBeenCalled()
+  f.bounds.mockReturnValue(new DOMRect(50, 40, 80, 40))
+  f.overlay.refresh()
+  f.flush()
+  const canvas = f.overlay.readPixels(f.image)!
+  expect(canvas.style.display).toBe('block')
+  expect(f.drawImage).toHaveBeenCalledTimes(1)
+  f.bounds.mockReturnValue(new DOMRect(50, 350, 80, 40))
+  f.overlay.refresh()
+  f.flush()
+  expect(f.overlay.readPixels(f.image)).toBeUndefined()
+  expect(canvas.isConnected).toBe(false)
+  expect(canvas.width).toBe(0)
   f.overlay.destroy()
 })

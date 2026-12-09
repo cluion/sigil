@@ -15,6 +15,39 @@ const defaultChildren = [
   child('signup', '報名'),
 ]
 
+it('rejects a layer selection that crosses a protected sibling', () => {
+  const engine = createEngine({
+    doc: {
+      version: 1,
+      root: {
+        type: 'section',
+        id: 'page',
+        children: [
+          child('first'),
+          child('second'),
+          { ...child('locked'), locked: true },
+          child('fourth'),
+        ],
+      },
+    },
+  })
+  engine.select('second')
+  const onClose = vi.fn()
+  const close = openReorderDialog({
+    engine,
+    id: 'page',
+    batch: { parentId: 'page', anchorId: 'second', ids: ['second', 'fourth'] },
+    onClose,
+  })
+  cleanups.push(() => {
+    close()
+    engine.destroy()
+  })
+  expect(document.querySelector('.sigil-reorder-dialog')).toBeNull()
+  expect(engine.getSelection()).toBe('second')
+  expect(onClose).toHaveBeenCalledOnce()
+})
+
 it('checks frame risk against the full child order when reordering a chapter', () => {
   const root: ComponentNode = {
     id: 'page',
@@ -130,6 +163,44 @@ function setup(
   }
 }
 describe('排列子元件', () => {
+  it('依自然名稱排序目前未鎖定區段，同名項目維持位置順序', () => {
+    const ui = setup([
+      child('before', '場次 20'),
+      { ...child('left'), locked: true },
+      child('ten', '場次 10'),
+      child('second-a', '場次 2'),
+      child('second-b', '場次 2'),
+      { ...child('right'), locked: true },
+      child('after', '場次 1'),
+    ])
+    const initial = ui.rows()
+    const sorting = ui.dialog.querySelector<HTMLDetailsElement>('.sigil-reorder-sort')!
+    ui.select('before')
+    expect(sorting.hidden).toBe(true)
+    ui.select('ten')
+    expect(sorting.hidden).toBe(false)
+    sorting.open = true
+    expect(sorting.textContent).toContain('排序目前未鎖定區段的 3 項')
+    ui.button('sort_ascending').click()
+    const ascending = ['before', 'left', 'second-a', 'second-b', 'ten', 'right', 'after']
+    expect(ui.rows()).toEqual(ascending)
+    expect(ui.persisted()).toEqual(initial)
+    expect(ui.active()).toBe('ten')
+    ui.button('sort_ascending').click()
+    expect(ui.dialog.querySelector('[role=status]')?.textContent).toBe('目前順序已符合。')
+    ui.button('undo').click()
+    expect(ui.rows()).toEqual(initial)
+    expect(ui.button('undo').disabled).toBe(true)
+    ui.button('redo').click()
+    ui.button('sort_descending').click()
+    expect(ui.rows()).toEqual(initial)
+    ui.button('undo').click()
+    ui.button('apply').click()
+    expect(ui.persisted()).toEqual(ascending)
+    ui.engine.undo()
+    expect(ui.persisted()).toEqual(initial)
+  })
+
   function figure(id: string, alt: string, caption = ''): ComponentNode {
     return {
       id,
@@ -284,6 +355,31 @@ describe('排列子元件', () => {
     expect(ui.engine.canUndo()).toBe(false)
     expect(ui.onClose).toHaveBeenCalledExactlyOnceWith(undefined)
     expect(document.activeElement).toBe(ui.trigger)
+  })
+  it('逐步復原試排會更新套用狀態與內嵌頁面提醒，重新移動會捨棄重做', () => {
+    const ui = setup(defaultChildren, undefined, (ids) => ids.at(0) === 'signup')
+    const original = ui.persisted()
+    const notice = ui.dialog.querySelector<HTMLElement>('.sigil-reorder-frame-notice')!
+    const undo = ui.button('undo')
+    const redo = ui.button('redo')
+    expect(undo.disabled).toBe(true)
+    expect(redo.disabled).toBe(true)
+    ui.select('signup')
+    ui.button('first').click()
+    expect(notice.hidden).toBe(false)
+    undo.click()
+    expect(ui.rows()).toEqual(original)
+    expect(ui.button('apply').disabled).toBe(true)
+    expect(notice.hidden).toBe(true)
+    redo.click()
+    expect(ui.rows()).toEqual(['signup', 'hours', 'date', 'place'])
+    expect(notice.hidden).toBe(false)
+    undo.click()
+    ui.button('earlier').click()
+    expect(redo.disabled).toBe(true)
+    expect(ui.rows()).toEqual(['hours', 'date', 'signup', 'place'])
+    expect(ui.persisted()).toEqual(original)
+    expect(ui.engine.canUndo()).toBe(false)
   })
   it.each(['insert', 'lock', 'order'] as const)(
     '同一回合宿主變更 %s 時，舊草稿不能覆蓋更新',

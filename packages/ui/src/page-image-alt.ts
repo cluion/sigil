@@ -1,8 +1,10 @@
 import {
   createTypeRegistry,
   findNode,
+  findResponsivePictureSource,
   getEffectiveStyle,
   type ResponsiveDevice,
+  type ImageSourceDevice,
   type ComponentNode,
   type Engine,
   type I18n,
@@ -27,6 +29,7 @@ export type PageImageAltResult = 'updated' | 'unchanged' | 'stale' | 'locked' | 
 
 interface PictureSource {
   srcset: string
+  device?: ImageSourceDevice
   media?: string
   sizes?: string
   type?: string
@@ -44,6 +47,8 @@ export interface PageImageAlt {
   alt: string | undefined
   status: PageImageAltStatus
   locked: boolean
+  /** Devices where the image and its ancestors are authored to appear. */
+  visibleOn?: readonly ResponsiveDevice[]
   /** Removing this image's description would leave its native link or button without a known name. */
   nameRequired: boolean
   /** An authored ARIA name or title would still expose the image if its alt were empty. */
@@ -70,7 +75,11 @@ function managed(node: ComponentNode, options: PageImageAltOptions): boolean {
   )
 }
 
-function sourceName(src: string | undefined, responsive: boolean, i18n?: I18n): string {
+export function pageImageSourceLabel(
+  src: string | undefined,
+  responsive: boolean,
+  i18n?: I18n,
+): string {
   const value = src?.trim()
   if (!value)
     return responsive
@@ -158,47 +167,74 @@ function independentName(node: ComponentNode): boolean {
 }
 
 interface ControlName {
+  id: string
   text: Set<ResponsiveDevice>
   references: { ids: string[]; visible: readonly ResponsiveDevice[] }[]
   describedImages: Record<ResponsiveDevice, number>
   images: { row: PageImageAlt; visible: readonly ResponsiveDevice[] }[]
 }
 
+interface LabelEvidence {
+  name: NameEvidence
+  photos?: Set<string>
+}
+
+interface ReviewedName {
+  named: boolean
+  photos: ReadonlySet<string>
+}
+
+type ReviewedControls = Map<string, Map<ResponsiveDevice, ReviewedName>>
+
+interface ImageAltInspection {
+  onlyId?: string
+  values?: ReadonlyMap<string, string>
+  watch?: ReadonlySet<string>
+  controls?: ReviewedControls
+}
+
 /** Visit every exported native image in document order, including hidden authored components. */
 function inspect(
   root: ComponentNode,
   options: PageImageAltOptions,
-  onlyId?: string,
+  inspection: ImageAltInspection = {},
 ): PageImageAlt[] {
+  const { onlyId, values, watch } = inspection
   const result: PageImageAlt[] = []
   const trail: string[] = []
   const imageLabels = new Map<PageImageAlt, string[]>()
   const byId = new Map<string, PageImageAlt>()
   const controls: ControlName[] = []
   const targets = new Map<string, ComponentNode | null>()
-  const labels = new Map<ComponentNode, Map<ResponsiveDevice, NameEvidence>>()
+  const labels = new Map<ComponentNode, Map<ResponsiveDevice, LabelEvidence>>()
+  const altOf = (node: ComponentNode) => values?.get(node.id) ?? attribute(node, 'alt')
 
-  function referencedName(target: ComponentNode, device: ResponsiveDevice): NameEvidence {
+  function referencedName(target: ComponentNode, device: ResponsiveDevice): LabelEvidence {
     const cached = labels.get(target)?.get(device)
     if (cached !== undefined) return cached
     // Explicitly referenced hidden labels can still supply their text.
     const includeHidden = !visibleDevices(target, [device]).length
+    const photos = watch && new Set<string>()
     function read(node: ComponentNode): NameEvidence {
       if (managed(node, options) || (!includeHidden && !visibleDevices(node, [device]).length))
         return false
       if (independentName(node)) return true
       const tag = nativeTag(node, options)
-      if (tag === 'img') return attribute(node, 'alt')?.trim() ? node.id : false
+      if (tag === 'img') {
+        if (!altOf(node)?.trim()) return false
+        if (watch?.has(node.id)) photos?.add(node.id)
+        return node.id
+      }
       if (!hasDocumentChildren(tag)) return false
       if (node.content?.trim()) return true
       let evidence: NameEvidence = false
       for (const child of node.children ?? []) {
         evidence = combine(evidence, read(child))
-        if (evidence === true) break
+        if (evidence === true && !photos) break
       }
       return evidence
     }
-    const evidence = read(target)
+    const evidence = { name: read(target), photos }
     if (!labels.has(target)) labels.set(target, new Map())
     labels.get(target)!.set(device, evidence)
     return evidence
@@ -210,15 +246,18 @@ function inspect(
     control?: ControlName,
     visible = devices,
     picture = noSources,
+    shownOn = devices,
   ): void {
     const owned = managed(node, options)
     const htmlId = attribute(node, 'id')
     if (htmlId && !targets.has(htmlId)) targets.set(htmlId, owned ? null : node)
     if (owned) return
     const tag = nativeTag(node, options)
+    shownOn = visibleDevices(node, shownOn)
     const isControl = tag === 'button' || (tag === 'a' && attribute(node, 'href') !== undefined)
     if (isControl) {
       control = {
+        id: node.id,
         text: new Set(independentName(node) ? devices : []),
         references: [],
         describedImages: { desktop: 0, tablet: 0, mobile: 0 },
@@ -236,7 +275,7 @@ function inspect(
     locked ||= !!node.locked
     trail.push(name)
     if (tag === 'img') {
-      const alt = attribute(node, 'alt')
+      const alt = altOf(node)
       if (control) {
         for (const device of visible) {
           if (independentName(node)) control.text.add(device)
@@ -254,10 +293,15 @@ function inspect(
           srcset,
           sizes: attribute(node, 'sizes'),
           pictureSources: picture,
-          sourceLabel: sourceName(src, !!srcset?.trim() || picture.length > 0, options.i18n),
+          sourceLabel: pageImageSourceLabel(
+            src,
+            !!srcset?.trim() || picture.length > 0,
+            options.i18n,
+          ),
           alt,
           status: status(alt),
           locked,
+          visibleOn: shownOn,
           nameRequired: false,
           hasOtherName: independentName(node),
         }
@@ -269,17 +313,40 @@ function inspect(
     } else if (hasDocumentChildren(tag)) {
       if (control && node.content?.trim()) for (const device of visible) control.text.add(device)
       const sources: PictureSource[] = []
+      const mobile = tag === 'picture' ? findResponsivePictureSource(node, 'mobile') : undefined
+      const tablet = tag === 'picture' ? findResponsivePictureSource(node, 'tablet') : undefined
+      const browserSelectsFormat = [mobile, tablet].some(
+        (source) => source && attribute(source, 'type')?.trim(),
+      )
       for (const child of node.children ?? []) {
         if (tag === 'picture' && nativeTag(child, options) === 'source') {
           const srcset = attribute(child, 'srcset')
-          if (srcset?.trim() && !managed(child, options))
+          if (srcset?.trim() && !managed(child, options)) {
+            const device = browserSelectsFormat
+              ? undefined
+              : child === mobile
+                ? 'mobile'
+                : child === tablet
+                  ? 'tablet'
+                  : undefined
             sources.push({
               srcset,
+              ...(device && { device }),
               sizes: attribute(child, 'sizes'),
               type: attribute(child, 'type'),
               media: attribute(child, 'media'),
             })
-        } else visit(child, locked, control, visible, sources.length ? sources.slice() : noSources)
+          }
+        } else {
+          visit(
+            child,
+            locked,
+            control,
+            visible,
+            sources.length ? sources.slice() : noSources,
+            shownOn,
+          )
+        }
       }
     }
     trail.pop()
@@ -293,24 +360,32 @@ function inspect(
       return (
         !!target &&
         devices.some((device) => {
-          const evidence = referencedName(target, device)
+          const evidence = referencedName(target, device).name
           return evidence !== false && evidence !== row.id
         })
       )
     })
   }
-  for (const { text, describedImages, images, references } of controls) {
+  for (const { id, text, describedImages, images, references } of controls) {
     const label: Record<ResponsiveDevice, NameEvidence> = {
       desktop: false,
       tablet: false,
       mobile: false,
     }
+    const fromReferences = new Map<ResponsiveDevice, Set<string>>()
     for (const { ids, visible } of references) {
       for (const id of ids) {
         const target = targets.get(id)
         if (!target) continue
-        for (const device of visible)
-          label[device] = combine(label[device], referencedName(target, device))
+        for (const device of visible) {
+          const evidence = referencedName(target, device)
+          label[device] = combine(label[device], evidence.name)
+          if (evidence.photos?.size) {
+            const sources = fromReferences.get(device) ?? new Set<string>()
+            for (const photo of evidence.photos) sources.add(photo)
+            fromReferences.set(device, sources)
+          }
+        }
       }
     }
     for (const { row, visible } of images) {
@@ -328,6 +403,21 @@ function inspect(
         if (external) external.nameRequired = true
       }
     }
+    if (inspection.controls) {
+      const named = new Map<ResponsiveDevice, ReviewedName>()
+      for (const device of devices) {
+        const photos = fromReferences.get(device) ?? new Set<string>()
+        if (watch)
+          for (const { row, visible } of images) {
+            if (watch.has(row.id) && row.alt?.trim() && visible.includes(device)) photos.add(row.id)
+          }
+        named.set(device, {
+          named: text.has(device) || !!label[device] || describedImages[device] > 0,
+          photos,
+        })
+      }
+      inspection.controls.set(id, named)
+    }
   }
   for (const row of result) {
     if (row.status !== 'decorative') continue
@@ -337,11 +427,47 @@ function inspect(
   return result
 }
 
+/** Check an entire proposed edit, including pictures referenced by a control elsewhere. */
+export function reviewDecorativeImageEdits(
+  root: ComponentNode,
+  values: ReadonlyMap<string, string>,
+  options: PageImageAltOptions = {},
+): Map<string, 'name-required' | 'other-name'> {
+  const blocked = new Map<string, 'name-required' | 'other-name'>()
+  const clearing = new Set([...values].filter(([, value]) => value === '').map(([id]) => id))
+  if (!clearing.size) return blocked
+  // Simulate the batch with and without the photos available as names, including previously blank alt.
+  const beforeValues = new Map(values)
+  for (const id of clearing) beforeValues.set(id, 'Image')
+  const before: ReviewedControls = new Map()
+  const after: ReviewedControls = new Map()
+  inspect(root, options, { values: beforeValues, watch: clearing, controls: before })
+  for (const row of inspect(root, options, { values, controls: after })) {
+    if (!clearing.has(row.id)) continue
+    if (row.hasOtherName) blocked.set(row.id, 'other-name')
+    else if (row.nameRequired) blocked.set(row.id, 'name-required')
+  }
+  for (const [id, named] of before)
+    for (const [device, review] of named) {
+      if (review.named && !after.get(id)?.get(device)?.named)
+        for (const photo of review.photos) blocked.set(photo, 'name-required')
+    }
+  return blocked
+}
+
 export function collectPageImageAlts(
   root: ComponentNode,
   options: PageImageAltOptions = {},
 ): PageImageAlt[] {
   return inspect(root, options)
+}
+
+export function findPageImageAlt(
+  root: ComponentNode,
+  id: string,
+  options: PageImageAltOptions,
+): PageImageAlt | undefined {
+  return inspect(root, options, { onlyId: id })[0]
 }
 
 export function pageImageAltGroup(row: PageImageAlt): 'missing' | 'described' | 'decorative' {
@@ -359,6 +485,7 @@ export function samePageImageSource(a: PageImageAlt, b: PageImageAlt): boolean {
       const other = b.pictureSources[i]!
       return (
         source.srcset === other.srcset &&
+        source.device === other.device &&
         source.media === other.media &&
         source.sizes === other.sizes &&
         source.type === other.type
@@ -375,7 +502,7 @@ export function setPageImageAlt(
   options: PageImageAltOptions = {},
 ): PageImageAltResult {
   const tree = engine.getTree()
-  const [current] = inspect(tree, options, expected.id)
+  const current = findPageImageAlt(tree, expected.id, options)
   if (!current || current.alt !== expected.alt || !samePageImageSource(current, expected))
     return 'stale'
   if (current.locked) return 'locked'
@@ -394,7 +521,7 @@ export function setPageImageAlt(
   const altKeys = Object.keys(node.attributes ?? {}).filter((key) => key.toLowerCase() === 'alt')
   if (current.alt === value && altKeys.length === 1) return 'unchanged'
   engine.update(node.id, { attributes: { [attributeKey(node, 'alt')]: value } })
-  const [updated] = inspect(engine.getTree(), options, expected.id)
+  const updated = findPageImageAlt(engine.getTree(), expected.id, options)
   return updated && updated.alt === value && samePageImageSource(updated, expected)
     ? 'updated'
     : 'stale'

@@ -2,6 +2,140 @@ import { expect, test, type Locator } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 
+test('drags on-canvas row and column gaps as a single reversible preview', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1100, height: 850 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const canvas = page.frameLocator('iframe[title="Canvas"]')
+  const grid = canvas.locator('[data-sigil-id="gap-grid"]')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'gap-grid',
+          type: 'section',
+          style: {
+            display: 'grid',
+            'grid-template-columns': 'repeat(2,minmax(0,1fr))',
+            'row-gap': '16px',
+            'column-gap': '24px',
+            'max-width': '360px',
+            padding: '8px',
+          },
+          children: ['Morning', 'Noon', 'Afternoon', 'Evening'].map((name, index) => ({
+            id: 'gap-card-' + index,
+            type: 'text',
+            tagName: 'p',
+            content: name,
+            style: { 'min-height': '64px', margin: '0', padding: '8px', background: '#e0f2fe' },
+          })),
+        },
+      ],
+    })
+    engine.select('gap-grid')
+  })
+  const state = () =>
+    page.evaluate(() => {
+      const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+      return {
+        html: editor.toHTML(),
+        tree: editor.engine.toJSON(),
+        selected: editor.engine.getSelection(),
+      }
+    })
+  const before = await state()
+  await page.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  const query = page.getByRole('dialog', { name: 'Command palette' }).getByRole('combobox')
+  await query.fill('Layout guides')
+  await query.press('Enter')
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const adjust = panel.getByRole('button', { name: 'Adjust gaps', exact: true })
+  await adjust.press('Enter')
+  const form = panel.getByRole('form', { name: 'Adjust gaps', exact: true })
+  const row = page.getByRole('button', { name: 'Row gap on canvas', exact: true })
+  const column = page.getByRole('button', { name: 'Column gap on canvas', exact: true })
+  const begin = async (handle: Locator) => {
+    await expect(handle).toBeVisible()
+    const box = (await handle.boundingBox())!
+    expect(box.width).toBeGreaterThanOrEqual(43.5)
+    expect(box.height).toBeGreaterThanOrEqual(43.5)
+    const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    await page.mouse.move(point.x, point.y)
+    await page.mouse.down()
+    return point
+  }
+  const rowInput = form.getByRole('textbox', { name: 'Row gap', exact: true })
+  const columnInput = form.getByRole('textbox', { name: 'Column gap', exact: true })
+  const col = await begin(column)
+  await page.mouse.move(col.x + 20, col.y, { steps: 4 })
+  await page.mouse.up()
+  await expect(columnInput).toHaveValue('44px')
+  await expect(grid).toHaveCSS('column-gap', '44px')
+  await expect(grid).toHaveCSS('row-gap', '16px')
+  expect(await state()).toEqual(before)
+
+  const lane = await begin(row)
+  await page.mouse.move(lane.x, lane.y + 12, { steps: 3 })
+  await expect(rowInput).toHaveValue('28px')
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(rowInput).toHaveValue('16px')
+  await expect(columnInput).toHaveValue('44px')
+  await row.press('Shift+ArrowDown')
+  await expect(rowInput).toHaveValue('26px')
+  await expect(grid).toHaveCSS('row-gap', '26px')
+  if (info.project.name === 'chromium')
+    await info.attach('direct-gap-preview', {
+      contentType: 'image/png',
+      body: await page.screenshot({ animations: 'disabled' }),
+    })
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(row).toBeHidden()
+  await expect(column).toBeHidden()
+  await expect(grid).toHaveCSS('column-gap', '24px')
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(column).toBeVisible()
+  await expect(grid).toHaveCSS('column-gap', '44px')
+  await form.getByRole('button', { name: 'Apply gaps', exact: true }).press('Enter')
+  await expect(row).toBeHidden()
+  await expect(column).toBeHidden()
+  await expect(grid).toHaveCSS('row-gap', '26px')
+  await expect(grid).toHaveCSS('column-gap', '44px')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await state()).toEqual(before)
+
+  await canvas.locator('head').evaluate((head) => {
+    const style = head.ownerDocument.createElement('style')
+    style.id = 'test-gap-priority'
+    style.textContent = '[data-sigil-id="gap-grid"] { column-gap: 25px !important; }'
+    head.append(style)
+  })
+  await adjust.press('Enter')
+  await expect(columnInput).toBeDisabled()
+  await expect(column).toBeHidden()
+  await expect(row).toBeVisible()
+  await rowInput.press('Escape')
+  await canvas.locator('#test-gap-priority').evaluate((style) => style.remove())
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('gap-grid', { style: { display: 'flex', 'flex-direction': 'column' } })
+  })
+  await adjust.press('Enter')
+  await expect(column).toBeHidden()
+  const flexRow = await begin(row)
+  await page.mouse.move(flexRow.x, flexRow.y + 8, { steps: 3 })
+  await page.mouse.up()
+  await expect(grid).toHaveCSS('row-gap', '24px')
+  await page.getByRole('button', { name: 'Tablet', exact: true }).press('Enter')
+  await expect(form).toBeHidden()
+  await expect(row).toBeHidden()
+  await expect(grid).toHaveCSS('row-gap', '16px')
+  expect(errors).toEqual([])
+})
+
 test('switching layout tools preserves drafts until the user applies or discards them', async ({
   page,
 }) => {
@@ -293,6 +427,120 @@ test('the SDK edits flex layout beside protected styles and preserves flex-flow'
   expect(errors).toEqual([])
 })
 
+test('the SDK previews wrapped line distribution and clears a device override in one step', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const container = frame.locator('[data-sigil-id="agenda"]')
+  await expect(container).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      children: Array.from({ length: 4 }, (_, i) => ({
+        id: 'line-card-' + i,
+        type: 'section',
+        style: {
+          flex: '0 0 110px',
+          height: '36px',
+          background: '#dbeafe',
+        },
+      })),
+      style: {
+        display: 'flex',
+        'flex-flow': 'row nowrap',
+        'place-content': 'flex-start center',
+        'align-items': 'flex-start',
+        width: '260px',
+        height: '270px',
+        gap: '12px',
+      },
+      responsiveStyles: {
+        mobile: { 'place-content': 'space-around flex-end', 'row-gap': '16px' },
+      },
+    })
+    engine.select('agenda')
+  })
+  const readTree = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree())
+  const originalNode = await readTree()
+  const trigger = page
+    .getByRole('toolbar', { name: 'Component actions', exact: true })
+    .getByRole('button', { name: 'Adjust flex layout', exact: true })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust flex layout', exact: true })
+  const wrap = form.getByRole('combobox', { name: 'Wrapping', exact: true })
+  const lines = form.getByRole('combobox', { name: 'Line distribution', exact: true })
+  const apply = form.getByRole('button', { name: 'Apply layout', exact: true })
+  await trigger.press('Enter')
+  await expect(lines).toBeHidden()
+  await wrap.selectOption('wrap')
+  await lines.selectOption('space-between')
+  await expect(container).toHaveCSS('align-content', 'space-between')
+  await expect(container).toHaveCSS('justify-content', 'center')
+  const rowDistance = () =>
+    container.evaluate(
+      (el) =>
+        el.children[2]!.getBoundingClientRect().top - el.children[0]!.getBoundingClientRect().top,
+    )
+  await expect.poll(rowDistance).toBeGreaterThan(170)
+  expect(await readTree()).toEqual(originalNode)
+
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(container).toHaveCSS('flex-wrap', 'nowrap')
+  await expect.poll(rowDistance).toBeLessThan(1)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(lines).toHaveValue('space-between')
+  await wrap.selectOption('nowrap')
+  await expect(lines).toBeHidden()
+  await expect(apply).toBeDisabled()
+  await wrap.selectOption('wrap')
+  await expect(lines).toHaveValue('space-between')
+  await expect.poll(rowDistance).toBeGreaterThan(170)
+  await apply.press('Enter')
+  await expect(form).toBeHidden()
+  const desktop = await readTree()
+  expect(desktop.style).toMatchObject({
+    'place-content': 'flex-start center',
+    'flex-wrap': 'wrap',
+    'align-content': 'space-between',
+  })
+  const run = (id: string) =>
+    page.evaluate(
+      (id) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(id),
+      id,
+    )
+  expect(await run('undo')).toBe(true)
+  expect(await readTree()).toEqual(originalNode)
+  expect(await run('redo')).toBe(true)
+
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await trigger.press('Enter')
+  await expect(lines).toHaveValue('space-around')
+  await form.getByRole('button', { name: 'Preview inherited layout', exact: true }).press('Enter')
+  await expect(container).toHaveCSS('align-content', 'space-between')
+  await expect(container).toHaveCSS('justify-content', 'center')
+  await expect(container).toHaveCSS('row-gap', '16px')
+  expect((await readTree()).responsiveStyles?.mobile).toEqual(desktop.responsiveStyles?.mobile)
+  await apply.press('Enter')
+  expect((await readTree()).responsiveStyles?.mobile).toEqual({ 'row-gap': '16px' })
+  expect(await run('undo')).toBe(true)
+  await expect(container).toHaveCSS('align-content', 'space-around')
+  await expect(container).toHaveCSS('justify-content', 'flex-end')
+
+  await page.setViewportSize({ width: 320, height: 700 })
+  expect(await run('adjust-flex-layout')).toBe(true)
+  await expect(lines).toBeInViewport({ ratio: 1 })
+  expect((await lines.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  await lines.selectOption('center')
+  await expect(container).toHaveCSS('align-content', 'center')
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(container).toHaveCSS('align-content', 'space-around')
+  expect(errors).toEqual([])
+})
+
 test('the SDK changes one flex item and preserves its shorthand and neighbouring items', async ({
   page,
 }) => {
@@ -541,7 +789,7 @@ test('the SDK previews grid columns, respects page styles, and keeps authored gr
   const columns = panel.getByRole('button', { name: 'Adjust grid columns', exact: true })
   const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
   const choice = form.getByRole('button', { name: '2 columns', exact: true })
-  const auto = form.getByRole('button', { name: 'Auto-fit columns', exact: true })
+  const auto = form.getByRole('button', { name: 'Automatic columns', exact: true })
   const minimum = form.getByRole('spinbutton', { name: 'Minimum column width', exact: true })
   const original = panel.getByRole('button', { name: 'View original', exact: true })
   const preview = panel.getByRole('button', { name: 'Back to preview', exact: true })
@@ -557,6 +805,7 @@ test('the SDK previews grid columns, respects page styles, and keeps authored gr
   await columns.press('Enter')
   await expect(choice).toBeDisabled()
   await expect(auto).toBeDisabled()
+  await expect(form.getByRole('button', { name: 'Column ratio 2:1', exact: true })).toBeDisabled()
   await expect(form.getByRole('alert')).toHaveText('Page styles control these track sizes.')
   await expect(grid).toHaveCSS('grid-template-columns', '50px 70px')
   await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
@@ -570,7 +819,7 @@ test('the SDK previews grid columns, respects page styles, and keeps authored gr
   await expect(form.getByRole('alert')).toHaveText('Enter a column width greater than zero.')
   await choice.press('Enter')
   await expect(minimum).toBeHidden()
-  await expect(form.getByRole('spinbutton', { includeHidden: true })).toBeDisabled()
+  await expect(form.getByLabel('Minimum column width', { exact: true })).toBeDisabled()
   await expect.poll(tracks).toBe(2)
   await original.press('Enter')
   await expect(preview).toBeFocused()
@@ -649,6 +898,724 @@ test('the SDK previews grid columns, respects page styles, and keeps authored gr
   expect(errors).toEqual([])
 })
 
+test('SDK grid ratio presets preview the layout and save one mobile override', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const base = 'repeat(2, minmax(0, 1fr))'
+  await page.evaluate((base) => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: { display: 'grid', 'grid-template-columns': base, 'column-gap': '12px' },
+      responsiveStyles: { mobile: { 'row-gap': '10px' } },
+    })
+    engine.select('session-0')
+  }, base)
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const grid = frame.locator('[data-sigil-id="agenda"]')
+  const tracks = () =>
+    grid.evaluate((element) =>
+      getComputedStyle(element).gridTemplateColumns.split(/\s+/).map(parseFloat),
+    )
+  const state = () =>
+    page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      return engine.getTree()
+    })
+  const before = await state()
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await page.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  const query = page.getByRole('dialog', { name: 'Command palette' }).getByRole('combobox')
+  await query.fill('Layout guides')
+  await query.press('Enter')
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const columns = panel.getByRole('button', { name: 'Adjust grid columns', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const ratio = (value: string) =>
+    form.getByRole('button', { name: `Column ratio ${value}`, exact: true })
+  const apply = form.getByRole('button', { name: 'Apply columns', exact: true })
+
+  await columns.press('Enter')
+  await expect(ratio('2:1')).toBeInViewport({ ratio: 1 })
+  const hitArea = (await ratio('2:1').boundingBox())!
+  expect(Math.min(hitArea.width, hitArea.height)).toBeGreaterThanOrEqual(44)
+  await ratio('2:1').press('Enter')
+  await expect(ratio('2:1')).toHaveAttribute('aria-pressed', 'true')
+  await expect
+    .poll(async () => {
+      const [first, second] = await tracks()
+      return first! / second!
+    })
+    .toBeCloseTo(2, 1)
+  expect(await state()).toEqual(before)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect
+    .poll(async () => {
+      const [first, second] = await tracks()
+      return first! / second!
+    })
+    .toBeCloseTo(1, 1)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(ratio('2:1')).toHaveAttribute('aria-pressed', 'true')
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  expect(await state()).toEqual(before)
+
+  await columns.press('Enter')
+  await ratio('1:2').press('Enter')
+  await expect(ratio('1:2')).toHaveAttribute('aria-pressed', 'true')
+  await apply.press('Enter')
+  await expect(form).toBeHidden()
+  const saved = await state()
+  expect(saved.style).toEqual(before.style)
+  expect(saved.responsiveStyles?.mobile).toEqual({
+    'row-gap': '10px',
+    'grid-template-columns': 'minmax(0, 1fr) minmax(0, 2fr)',
+  })
+  await expect(grid).toHaveCSS('column-gap', '12px')
+  await expect(grid).toHaveCSS('row-gap', '10px')
+  await columns.press('Enter')
+  await expect(ratio('1:2')).toBeFocused()
+  await expect(ratio('1:2')).toHaveAttribute('aria-pressed', 'true')
+  await form.getByText('Precise column width', { exact: true }).click()
+  const preciseWidth = form.getByRole('spinbutton', { name: 'Width (px)', exact: true })
+  await expect(preciseWidth).toBeInViewport({ ratio: 1 })
+  expect((await preciseWidth.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+  await expect(ratio('1:2')).toBeHidden()
+  const previewHeight = async () =>
+    (await page.locator('iframe[title="Canvas"]').boundingBox())?.height
+  await expect.poll(previewHeight).toBeGreaterThan(220)
+  await expect(frame.locator('[data-sigil-id="session-0"]')).toBeInViewport({ ratio: 0.25 })
+  const requested = Math.round((await tracks())[0]!) + 8
+  await preciseWidth.fill(String(requested))
+  await preciseWidth.press('Enter')
+  await expect.poll(async () => (await tracks())[0]).toBeCloseTo(requested, 1)
+  expect(await state()).toEqual(saved)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect.poll(previewHeight).toBeGreaterThan(220)
+  await expect.poll(async () => (await tracks())[0]).not.toBeCloseTo(requested, 1)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect.poll(async () => (await tracks())[0]).toBeCloseTo(requested, 1)
+  await preciseWidth.press('Escape')
+  await expect(page.locator('.sigil-sdk-settings')).toBeVisible()
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await state()).toEqual(before)
+  expect(errors).toEqual([])
+})
+
+test('SDK grid dividers redistribute adjacent columns at editing zoom and undo as one step', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1180, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'track-grid',
+          type: 'section',
+          style: {
+            display: 'grid',
+            'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
+            'column-gap': '12px',
+            'row-gap': '16px',
+            padding: '8px',
+          },
+          children: ['Morning', 'Noon', 'Evening'].map((content, index) => ({
+            id: `track-card-${index}`,
+            type: 'text',
+            tagName: 'p',
+            content,
+            style: { margin: '0', 'min-height': '90px' },
+          })),
+        },
+      ],
+    })
+    engine.select('track-grid')
+  })
+  const grid = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="track-grid"]')
+  const tracks = () =>
+    grid.evaluate((element) =>
+      getComputedStyle(element).gridTemplateColumns.split(/\s+/).map(parseFloat),
+    )
+  const state = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await page.getByRole('combobox', { name: 'Editing zoom', exact: true }).selectOption('1.5')
+  await expect(page.locator('.sigil-canvas-viewport')).toHaveAttribute('data-viewport-scale', '1.5')
+  const baseline = await tracks()
+  expect(baseline).toHaveLength(3)
+  const before = await state()
+
+  const columns = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust grid columns',
+    exact: true,
+  })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const first = page.getByRole('slider', { name: 'Resize columns 1 and 2', exact: true })
+  const second = page.getByRole('slider', { name: 'Resize columns 2 and 3', exact: true })
+  async function dragFirst() {
+    await expect(first).toBeInViewport({ ratio: 1 })
+    const box = (await first.boundingBox())!
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
+    const start = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    expect(
+      await first.evaluate(
+        (element, { x, y }) => element.contains(element.ownerDocument.elementFromPoint(x, y)),
+        start,
+      ),
+    ).toBe(true)
+    await page.mouse.move(start.x, start.y)
+    await page.mouse.down()
+    await page.mouse.move(start.x + 36, start.y, { steps: 4 })
+  }
+  const firstChange = async () => (await tracks())[0]! - baseline[0]!
+  await columns.press('Enter')
+  await expect(second).toBeInViewport({ ratio: 1 })
+  await dragFirst()
+  await expect.poll(firstChange).toBeCloseTo(24, 0)
+  expect((await tracks())[1]! - baseline[1]!).toBeCloseTo(-24, 0)
+  expect((await tracks())[2]!).toBeCloseTo(baseline[2]!, 1)
+  expect(await state()).toEqual(before)
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(form).toBeVisible()
+  await expect.poll(tracks).toEqual(baseline)
+
+  await dragFirst()
+  await page.mouse.up()
+  await first.press('Shift+ArrowRight')
+  await expect.poll(firstChange).toBeCloseTo(34, 0)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(first).toBeHidden()
+  await expect.poll(tracks).toEqual(baseline)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(first).toBeVisible()
+  await expect.poll(firstChange).toBeCloseTo(34, 0)
+  await form.getByRole('button', { name: 'Apply columns', exact: true }).press('Enter')
+  await expect(first).toBeHidden()
+  await expect.poll(firstChange).toBeCloseTo(34, 0)
+  const readGrid = async () => (await state()).root.children!.find(({ id }) => id === 'track-grid')!
+  const saved = await readGrid()
+  expect(saved.responsiveStyles?.mobile?.['grid-template-columns']).toMatch(/minmax\(0, .+fr\)/)
+  expect(saved.style?.['grid-template-columns']).toBe('repeat(3, minmax(0, 1fr))')
+  await expect(grid).toHaveCSS('column-gap', '12px')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await state()).toEqual(before)
+
+  await columns.press('Enter')
+  await form.getByRole('button', { name: 'Automatic columns', exact: true }).press('Enter')
+  await expect(first).toBeHidden()
+  await expect(second).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('SDK grid dividers resize fixed and flexible columns and preview exact widths', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1180, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const setGrid = (tracks: string, alignment: string) =>
+    page.evaluate(
+      ({ tracks, alignment }) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'fixed-grid',
+              type: 'section',
+              style: {
+                display: 'grid',
+                width: '500px',
+                'column-gap': '10px',
+                'grid-template-columns': tracks,
+                'justify-content': alignment,
+              },
+              children: [1, 2, 3].map((column) => ({
+                id: `fixed-card-${column}`,
+                type: 'section',
+                style: { 'min-height': '100px' },
+              })),
+            },
+          ],
+        })
+        engine.select('fixed-grid')
+      },
+      { tracks, alignment },
+    )
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  const grid = frame.locator('[data-sigil-id="fixed-grid"]')
+  const sizes = () =>
+    grid.evaluate((element) =>
+      getComputedStyle(element).gridTemplateColumns.split(/\s+/).map(parseFloat),
+    )
+  const authoredTracks = () =>
+    page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      return engine.getTree().children?.find(({ id }) => id === 'fixed-grid')?.style?.[
+        'grid-template-columns'
+      ]
+    })
+  const edit = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust grid columns',
+    exact: true,
+  })
+  const form = page.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const apply = form.getByRole('button', { name: 'Apply columns', exact: true })
+  const first = page.getByRole('slider', { name: 'Resize columns 1 and 2', exact: true })
+  const readout = first.locator('.sigil-grid-track-readout')
+
+  const mixed = '120px minmax(0px, 1fr) minmax(0px, 1fr)'
+  await setGrid(mixed, 'normal')
+  await expect.poll(sizes).toEqual([120, 180, 180])
+  await edit.press('Enter')
+  await expect(first).toBeInViewport({ ratio: 1 })
+  const box = (await first.boundingBox())!
+  const x = box.x + box.width / 2
+  const y = box.y + box.height / 2
+  await page.mouse.move(x, y)
+  await expect(readout).toHaveText('120 px and 180 px')
+  await expect(readout).toBeVisible()
+  await page.mouse.down()
+  await page.mouse.move(x + 30, y, { steps: 4 })
+  await expect(readout).toBeVisible()
+  await expect(readout).toHaveText('150 px and 150 px')
+  await expect(first).toHaveAttribute('aria-valuetext', '150 px and 150 px')
+  expect((await sizes())[2]).toBeCloseTo(180, 1)
+  expect(await authoredTracks()).toBe(mixed)
+  await page.mouse.up()
+  await apply.press('Enter')
+  expect(await authoredTracks()).toBe('150px minmax(0, 0.833333fr) minmax(0px, 1fr)')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await authoredTracks()).toBe(mixed)
+
+  await setGrid('100px 140px 70px', 'space-between')
+  await edit.press('Enter')
+  await expect(first).toBeInViewport({ ratio: 1 })
+  const divider = (await first.boundingBox())!
+  const leading = (await frame.locator('[data-sigil-id="fixed-card-1"]').boundingBox())!
+  const following = (await frame.locator('[data-sigil-id="fixed-card-2"]').boundingBox())!
+  expect(divider.x + divider.width / 2).toBeCloseTo(
+    (leading.x + leading.width + following.x) / 2,
+    0,
+  )
+  await first.press('Shift+ArrowRight')
+  await expect(readout).toBeVisible()
+  await expect(readout).toHaveText('110 px and 130 px')
+  await apply.press('Enter')
+  expect(await authoredTracks()).toBe('110px 130px 70px')
+  await expect(grid).toHaveCSS('justify-content', 'space-between')
+  await expect(grid).toHaveCSS('column-gap', '10px')
+
+  await edit.press('Enter')
+  const precision = form.getByText('Precise column width', { exact: true })
+  const column = form.getByRole('combobox', { name: 'Column', exact: true })
+  const width = form.getByRole('spinbutton', { name: 'Width (px)', exact: true })
+  await precision.click()
+  await column.selectOption({ label: 'Column 3' })
+  await expect(width).toHaveValue('70')
+  await width.fill('999')
+  await width.press('Enter')
+  await expect(form.getByRole('alert')).toHaveText('Enter a width from 24 to 176 px.')
+  await expect(width).toHaveAttribute('aria-invalid', 'true')
+  await expect(apply).toBeDisabled()
+  expect(await sizes()).toEqual([110, 130, 70])
+
+  await width.fill('95.5')
+  await form.getByRole('button', { name: 'Preview width', exact: true }).click()
+  await expect.poll(sizes).toEqual([110, 104.5, 95.5])
+  await expect(form.getByRole('note')).toHaveText(
+    'Column 2 adjusts with it and is currently 104.5 px.',
+  )
+  expect(await authoredTracks()).toBe('110px 130px 70px')
+  await page.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect.poll(sizes).toEqual([110, 130, 70])
+  await page.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(width).toHaveValue('95.5')
+  await width.fill('100')
+  await expect(apply).toBeDisabled()
+  await precision.click()
+  await expect(apply).toBeEnabled()
+  await apply.press('Enter')
+  expect(await authoredTracks()).toBe('110px 104.5px 95.5px')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await authoredTracks()).toBe('110px 130px 70px')
+
+  await edit.press('Enter')
+  await form.getByRole('button', { name: 'Automatic columns', exact: true }).press('Enter')
+  await expect(precision).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('the SDK previews retained empty grid columns without changing the authored minimum', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1420, height: 850 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const grid = frame.locator('[data-sigil-id="agenda"]')
+  await expect(grid).toBeVisible()
+  const originalTracks = 'repeat(auto-fit, minmax(100px, 1fr))'
+  await page.evaluate((tracks) => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      children: [
+        { id: 'grid-card-a', type: 'section', style: { height: '32px' } },
+        { id: 'grid-card-b', type: 'section', style: { height: '32px' } },
+      ],
+      style: {
+        display: 'grid',
+        width: '520px',
+        'max-width': '100%',
+        padding: '0',
+        gap: '12px',
+        'grid-template-columns': tracks,
+      },
+    })
+    engine.select('agenda')
+  }, originalTracks)
+  const readTree = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree())
+  const cardWidth = () =>
+    frame
+      .locator('[data-sigil-id="grid-card-a"]')
+      .evaluate((el) => el.getBoundingClientRect().width)
+  const trigger = page
+    .getByRole('toolbar', { name: 'Component actions', exact: true })
+    .getByRole('button', { name: 'Adjust grid columns', exact: true })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const mode = form.getByRole('combobox', { name: 'Empty columns', exact: true })
+  const minimum = form.getByRole('spinbutton', { name: 'Minimum column width', exact: true })
+  const apply = form.getByRole('button', { name: 'Apply columns', exact: true })
+  const original = panel.getByRole('button', { name: 'View original', exact: true })
+  const preview = panel.getByRole('button', { name: 'Back to preview', exact: true })
+  const custom = form.getByRole('textbox', { name: 'Custom track sizes', exact: true })
+  const originalNode = await readTree()
+  await expect.poll(cardWidth).toBeGreaterThan(220)
+  const expandedWidth = await cardWidth()
+  await trigger.press('Enter')
+  await expect(mode).toHaveValue('auto-fit')
+  await expect(minimum).toHaveValue('100')
+  await expect(apply).toBeDisabled()
+  await mode.selectOption({ label: 'Keep empty columns' })
+  await expect.poll(cardWidth).toBeLessThan(expandedWidth * 0.6)
+  const retainedWidth = await cardWidth()
+  expect(await readTree()).toEqual(originalNode)
+  await original.press('Enter')
+  await expect.poll(cardWidth).toBe(expandedWidth)
+  await preview.press('Enter')
+  await expect(mode).toHaveValue('auto-fill')
+  await expect.poll(cardWidth).toBe(retainedWidth)
+
+  await form.getByRole('button', { name: 'Custom CSS', exact: true }).press('Enter')
+  const retainedTracks = 'repeat(auto-fill, minmax(100px, 1fr))'
+  await expect(custom).toHaveValue(retainedTracks)
+  await expect(mode).toBeHidden()
+  await form.getByRole('button', { name: 'Automatic columns', exact: true }).press('Enter')
+  await expect(mode).toHaveValue('auto-fill')
+  await minimum.fill('0')
+  await mode.selectOption('auto-fit')
+  await expect(apply).toBeDisabled()
+  await expect(form.getByRole('alert')).toHaveText('Enter a column width greater than zero.')
+  await minimum.fill('100')
+  await expect(mode).toHaveValue('auto-fit')
+  await expect.poll(cardWidth).toBe(expandedWidth)
+  await mode.selectOption('auto-fill')
+  await apply.press('Enter')
+  const generated = 'repeat(auto-fill, minmax(min(100%, 100px), 1fr))'
+  expect((await readTree()).style).toEqual({
+    ...originalNode.style,
+    'grid-template-columns': generated,
+  })
+  await expect.poll(cardWidth).toBe(retainedWidth)
+  const run = (id: string) =>
+    page.evaluate(
+      (id) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(id),
+      id,
+    )
+  expect(await run('undo')).toBe(true)
+  expect(await readTree()).toEqual(originalNode)
+  await expect.poll(cardWidth).toBe(expandedWidth)
+  expect(await run('redo')).toBe(true)
+  await expect.poll(cardWidth).toBe(retainedWidth)
+
+  await page.setViewportSize({ width: 320, height: 700 })
+  expect(await run('adjust-grid-columns')).toBe(true)
+  await expect(mode).toHaveValue('auto-fill')
+  await expect(mode).toBeInViewport({ ratio: 1 })
+  expect((await mode.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  expect(
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML()),
+  ).toContain(generated)
+  expect(errors).toEqual([])
+})
+
+test('the SDK builds grid rows on the canvas and keeps both track axes in one draft', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const grid = frame.locator('[data-sigil-id="agenda"]')
+  const card = frame.locator('[data-sigil-id="session-0"]')
+  await expect(grid).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: { display: 'grid', 'grid-template': '40px / repeat(2, minmax(0, 1fr))', gap: '8px' },
+      responsiveStyles: {
+        mobile: { 'grid-template-columns': 'repeat(3, minmax(0, 1fr))', 'row-gap': '12px' },
+      },
+    })
+    engine.select('agenda')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  const toolbar = page.getByRole('toolbar', { name: 'Component actions', exact: true })
+  const open = toolbar.getByRole('button', { name: 'Adjust grid columns', exact: true })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const showRows = form.getByText('Grid rows', { exact: true })
+  const count = form.getByRole('combobox', { name: 'Row count', exact: true })
+  const minimum = form.getByRole('spinbutton', { name: 'Minimum row height (px)', exact: true })
+  const custom = form.getByRole('textbox', { name: 'Custom row sizes', exact: true })
+  const applyGrid = form.getByRole('button', { name: 'Apply grid layout', exact: true })
+  const applyRows = form.getByRole('button', { name: 'Apply rows', exact: true })
+  const read = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const tracks = () =>
+    grid.evaluate((element) => {
+      const { gridTemplateColumns, gridTemplateRows } = getComputedStyle(element)
+      return {
+        columns: gridTemplateColumns.split(' ').length,
+        rows: gridTemplateRows.split(' ').map(parseFloat),
+      }
+    })
+  const before = await read()
+  const baseline = await tracks()
+  expect(baseline.columns).toBe(3)
+  expect(baseline.rows[0]).toBe(40)
+  await open.press('Enter')
+  await form.getByRole('button', { name: '2 columns', exact: true }).press('Enter')
+  await showRows.click()
+  await expect(
+    panel.getByText('Mobile · Grid layout preview · 2 columns', { exact: true }),
+  ).toBeVisible()
+  await expect(count).toHaveValue('custom')
+  await expect(custom).toHaveValue('40px')
+  await expect(count).toBeInViewport({ ratio: 1 })
+  await expect(grid).toBeInViewport({ ratio: 0.5 })
+  await count.selectOption({ label: '3 rows' })
+  const valid = await tracks()
+  await minimum.fill('-1')
+  await expect(form.getByRole('alert')).toContainText('Enter a positive height')
+  await expect(applyGrid).toBeDisabled()
+  expect(await tracks()).toEqual(valid)
+  await showRows.click()
+  await expect(applyGrid).toBeEnabled()
+  await showRows.click()
+  await expect(minimum).toHaveValue('')
+  await count.selectOption({ label: 'Custom CSS' })
+  await custom.fill('88px 104px 116px')
+  await expect.poll(async () => (await tracks()).rows).toEqual([88, 104, 116])
+  await count.selectOption({ label: '3 rows' })
+  await minimum.fill('84')
+  await expect.poll(async () => Math.min(...(await tracks()).rows)).toBeGreaterThanOrEqual(84)
+  await form.getByRole('button', { name: 'Fix current row heights', exact: true }).press('Enter')
+  const rowHandle = page.getByRole('slider', { name: 'Resize rows 1 and 2', exact: true })
+  await expect(rowHandle).toBeInViewport({ ratio: 1 })
+  expect((await rowHandle.boundingBox())?.height).toBeGreaterThanOrEqual(43.999)
+  const firstHeight = (await tracks()).rows[0]!
+  await rowHandle.press('Shift+ArrowDown')
+  await expect.poll(async () => (await tracks()).rows[0]).toBeCloseTo(firstHeight + 10, 1)
+  await count.selectOption({ label: '3 rows' })
+  await minimum.fill('84')
+  expect(await read()).toEqual(before)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect.poll(tracks).toEqual(baseline)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(minimum).toHaveValue('84')
+  await expect.poll(async () => (await tracks()).columns).toBe(2)
+  await applyGrid.press('Enter')
+  const combined = await read()
+  expect(combined.root.style).toEqual(before.root.style)
+  expect(combined.root.responsiveStyles?.mobile).toEqual({
+    'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
+    'grid-template-rows': 'repeat(3, minmax(84px, auto))',
+    'row-gap': '12px',
+  })
+
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('session-0'),
+  )
+  await toolbar.getByRole('button', { name: 'Adjust column span', exact: true }).press('Enter')
+  await panel.getByText('Row placement', { exact: true }).click()
+  await panel
+    .getByRole('combobox', { name: 'Start row', exact: true })
+    .selectOption({ label: 'Row 3' })
+  await expect(card).toHaveCSS('grid-row-start', '3')
+  await panel.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  expect(await read()).toEqual(combined)
+
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('agenda'),
+  )
+  await open.press('Enter')
+  await showRows.click()
+  await expect(count).toHaveValue('3')
+  await expect(minimum).toHaveValue('84')
+  await form.getByRole('button', { name: 'Preview inherited rows', exact: true }).press('Enter')
+  await expect.poll(async () => (await tracks()).rows[0]).toBe(40)
+  expect((await tracks()).columns).toBe(2)
+  await applyRows.press('Enter')
+  const restored = await read()
+  expect(restored.root.responsiveStyles?.mobile).toEqual({
+    'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
+    'row-gap': '12px',
+  })
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await read()).toEqual(combined)
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await read()).toEqual(before)
+  expect(errors).toEqual([])
+})
+
+test('SDK grid row dividers resize fixed and flexible tracks at editing zoom', async ({ page }) => {
+  await page.setViewportSize({ width: 1180, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const grid = frame.locator('[data-sigil-id="resize-rows"]')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'resize-rows',
+          type: 'section',
+          style: {
+            display: 'grid',
+            width: '310px',
+            height: '296px',
+            'grid-template-columns': 'repeat(2, minmax(0, 1fr))',
+            'grid-template-rows': 'repeat(3, minmax(72px, auto))',
+            'row-gap': '10px',
+            'column-gap': '8px',
+            'align-content': 'space-between',
+          },
+          children: Array.from({ length: 6 }, (_, i) => ({
+            id: `resize-row-card-${i}`,
+            type: 'section',
+          })),
+        },
+      ],
+    })
+    engine.select('resize-rows')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await page.getByRole('combobox', { name: 'Editing zoom', exact: true }).selectOption('1.5')
+  const state = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const sizes = () =>
+    grid.evaluate((element) =>
+      getComputedStyle(element).gridTemplateRows.split(/\s+/).map(parseFloat),
+    )
+  const open = page
+    .getByRole('toolbar', { name: 'Component actions' })
+    .getByRole('button', { name: 'Adjust grid columns', exact: true })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust grid columns', exact: true })
+  const showRows = form.getByText('Grid rows', { exact: true })
+  const apply = form.getByRole('button', { name: 'Apply rows', exact: true })
+  const divider = page.getByRole('slider', { name: 'Resize rows 1 and 2', exact: true })
+  const readout = divider.locator('.sigil-grid-track-readout')
+  const css = form.getByRole('textbox', { name: 'Custom row sizes', exact: true })
+  const before = await state()
+  const baseline = await sizes()
+  expect(baseline).toHaveLength(3)
+  expect(Math.min(...baseline)).toBeGreaterThan(72)
+  const [top, middle, bottom] = baseline as [number, number, number]
+  const dragged = [top + 20, middle - 20, bottom]
+  const nudged = [top + 10, middle - 10, bottom]
+  const rowCss = (values: number[]) => values.map((size) => `${size}px`).join(' ')
+  await open.press('Enter')
+  await showRows.click()
+  await expect(divider).toBeHidden()
+  await form.getByRole('button', { name: 'Fix current row heights', exact: true }).click()
+  await expect(css).toHaveValue(rowCss(baseline))
+  await expect(divider).toHaveAttribute('aria-orientation', 'vertical')
+  await expect(divider).toBeInViewport({ ratio: 1 })
+  const [handleBox, firstCard, secondCard] = await Promise.all([
+    divider.boundingBox(),
+    frame.locator('[data-sigil-id="resize-row-card-0"]').boundingBox(),
+    frame.locator('[data-sigil-id="resize-row-card-2"]').boundingBox(),
+  ])
+  expect(handleBox!.height).toBeGreaterThanOrEqual(43.5)
+  expect(handleBox!.y + handleBox!.height / 2).toBeCloseTo(
+    (firstCard!.y + firstCard!.height + secondCard!.y) / 2,
+    0,
+  )
+  const drag = async () => {
+    const box = (await divider.boundingBox())!
+    const x = box.x + box.width / 2
+    const y = box.y + box.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x, y + 30, { steps: 4 })
+    await expect(readout).toBeVisible()
+    await expect(readout).toHaveText(
+      `${Math.round(dragged[0]!)} px and ${Math.round(dragged[1]!)} px`,
+    )
+    expect(await sizes()).toEqual(dragged)
+  }
+  await drag()
+  expect(await state()).toEqual(before)
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(css).toHaveValue(rowCss(baseline))
+  await drag()
+  await page.mouse.up()
+  await divider.press('Shift+ArrowUp')
+  await expect(css).toHaveValue(rowCss(nudged))
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(divider).toBeHidden()
+  await expect.poll(sizes).toEqual(baseline)
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect.poll(sizes).toEqual(nudged)
+  await apply.press('Enter')
+  const saved = (await state()).root.children?.find(({ id }) => id === 'resize-rows')
+  expect(saved?.responsiveStyles?.mobile).toEqual({ 'grid-template-rows': rowCss(nudged) })
+  await expect(grid).toHaveCSS('row-gap', '10px')
+  await expect(grid).toHaveCSS('align-content', 'space-between')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await state()).toEqual(before)
+
+  await open.press('Enter')
+  await showRows.click()
+  await form
+    .getByRole('combobox', { name: 'Row count', exact: true })
+    .selectOption({ label: 'Custom CSS' })
+  await css.fill('repeat(3, minmax(0, 1fr))')
+  await expect.poll(sizes).toEqual([92, 92, 92])
+  await divider.press('Shift+ArrowDown')
+  await expect.poll(async () => (await sizes())[0]).toBeCloseTo(102, 1)
+  await expect(readout).toHaveText('102 px and 82 px')
+  expect((await sizes())[2]).toBeCloseTo(92, 1)
+  await apply.press('Enter')
+  const flex = (await state()).root.children?.find(({ id }) => id === 'resize-rows')
+  expect(flex?.responsiveStyles?.mobile?.['grid-template-rows']).toMatch(
+    /^minmax\(0, .+fr\) minmax\(0, .+fr\) minmax\(0(?:px)?, 1fr\)$/,
+  )
+  expect(errors).toEqual([])
+})
+
 test('the SDK previews item spans and preserves grid areas and protected boundaries', async ({
   page,
 }) => {
@@ -688,6 +1655,7 @@ test('the SDK previews item spans and preserves grid areas and protected boundar
   const apply = form.getByRole('button', { name: 'Apply span', exact: true })
   const cancel = form.getByRole('button', { name: 'Cancel', exact: true })
   await expect(span).toBeDisabled()
+  await expect(form.getByRole('combobox', { name: 'Start column', exact: true })).toBeDisabled()
   await expect(cancel).toBeFocused()
   await expect(form.getByRole('alert')).toHaveText('Page styles control this column span.')
   await cancel.press('Enter')
@@ -730,6 +1698,429 @@ test('the SDK previews item spans and preserves grid areas and protected boundar
     engine.update('session-0', { locked: true })
   })
   await expect(open).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('the SDK previews a grid item start column and preserves its span and row on Mobile', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const card = frame.locator('[data-sigil-id="session-0"]')
+  await expect(card).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: { display: 'grid', 'grid-template-columns': 'repeat(4, minmax(0, 1fr))', gap: '12px' },
+    })
+    engine.update('session-0', { style: { 'grid-area': '2 / 1 / auto / 3' } })
+    engine.select('session-0')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  const open = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust column span',
+    exact: true,
+  })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust column span', exact: true })
+  const start = form.getByRole('combobox', { name: 'Start column', exact: true })
+  const apply = form.getByRole('button', { name: 'Apply span', exact: true })
+  const document = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const bounds = () =>
+    card.evaluate((element) => {
+      const { left, width } = element.getBoundingClientRect()
+      return { left, width }
+    })
+  const before = await document()
+  const originalBounds = await bounds()
+  await open.press('Enter')
+  await expect(start).toBeFocused()
+  await expect(start).toHaveValue('1')
+  expect((await start.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+  await expect(start.locator('option')).toHaveText([
+    'Automatic',
+    'Column 1',
+    'Column 2',
+    'Column 3',
+  ])
+  await expect(apply).toBeDisabled()
+  await start.selectOption({ label: 'Column 3' })
+  await expect(card).toHaveCSS('grid-column-start', '3')
+  await expect(card).toHaveCSS('grid-column-end', 'span 2')
+  await expect(card).toHaveCSS('grid-row-start', '2')
+  await expect(card).toBeInViewport({ ratio: 0.9 })
+  const [panelBox, cardBox] = await Promise.all([panel.boundingBox(), card.boundingBox()])
+  expect(cardBox!.y).toBeGreaterThanOrEqual(panelBox!.y + panelBox!.height)
+  const previewBounds = await bounds()
+  expect(previewBounds.left).toBeGreaterThan(originalBounds.left + 80)
+  expect(previewBounds.width).toBeCloseTo(originalBounds.width, 1)
+  expect(await document()).toEqual(before)
+
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(card).toHaveCSS('grid-column-start', '1')
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(start).toHaveValue('3')
+  await expect(card).toHaveCSS('grid-column-start', '3')
+  await start.selectOption({ label: 'Automatic' })
+  await expect(card).toHaveCSS('grid-column-start', 'span 2')
+  await expect(card).toHaveCSS('grid-row-start', '2')
+  await start.selectOption({ label: 'Column 1' })
+  await expect(apply).toBeDisabled()
+  await expect(card).toHaveCSS('grid-column-end', '3')
+  await start.selectOption({ label: 'Column 3' })
+  await start.press('Escape')
+  await expect(page.locator('.sigil-sdk-settings')).toBeVisible()
+  await expect(card).toHaveCSS('grid-column-start', '1')
+  expect(await document()).toEqual(before)
+
+  await open.press('Enter')
+  await start.selectOption({ label: 'Column 3' })
+  await apply.press('Enter')
+  const saved = await document()
+  const savedItem = saved.root.children?.find(({ id }) => id === 'session-0')
+  expect(savedItem?.style).toEqual(
+    before.root.children?.find(({ id }) => id === 'session-0')?.style,
+  )
+  expect(savedItem?.responsiveStyles?.mobile).toEqual({ 'grid-column': '3 / span 2' })
+  expect(saved.root.children?.map(({ id }) => id)).toEqual(
+    before.root.children?.map(({ id }) => id),
+  )
+  await expect(card).toHaveCSS('grid-column-start', '3')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await document()).toEqual(before)
+  expect(errors).toEqual([])
+})
+
+test('the SDK previews grid row and column placement together with scoped inheritance', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const item = frame.locator('[data-sigil-id="session-0"]')
+  await expect(item).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: {
+        display: 'grid',
+        'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
+        'grid-template-rows': 'repeat(4, 68px)',
+        gap: '8px',
+      },
+    })
+    engine.update('session-0', { style: { 'grid-area': '1 / 1 / 2 / 2' } })
+    engine.select('session-0')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  const open = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust column span',
+    exact: true,
+  })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust column span', exact: true })
+  const showRows = form.getByText('Row placement', { exact: true })
+  const column = form.getByRole('combobox', { name: 'Start column', exact: true })
+  const row = form.getByRole('combobox', { name: 'Start row', exact: true })
+  const rowSpan = form.getByRole('button', { name: 'Span 2 rows', exact: true })
+  const apply = form.getByRole('button', { name: 'Apply placement', exact: true })
+  const inheritRows = form.getByRole('button', { name: 'Preview inherited rows', exact: true })
+  const document = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const savedItem = async () =>
+    (await document()).root.children?.find(({ id }) => id === 'session-0')
+  const undo = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+
+  const before = await document()
+  await open.press('Enter')
+  await expect(row).toBeHidden()
+  await column.selectOption({ label: 'Column 3' })
+  await showRows.click()
+  await expect(row).toHaveValue('1')
+  await rowSpan.press('Enter')
+  await expect(row.locator('option')).toHaveText(['Automatic', 'Row 1', 'Row 2', 'Row 3'])
+  await row.selectOption({ label: 'Row 3' })
+  await expect(item).toHaveCSS('grid-row-start', '3')
+  await expect(item).toHaveCSS('grid-row-end', 'span 2')
+  await expect(item).toHaveCSS('grid-column-start', '3')
+  await expect(item).toBeInViewport({ ratio: 0.75 })
+  expect(await document()).toEqual(before)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await expect(item).toHaveCSS('grid-column-start', '1')
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(row).toHaveValue('3')
+  await expect(column).toHaveValue('3')
+  await apply.press('Enter')
+  const both = await document()
+  expect((await savedItem())?.responsiveStyles?.mobile).toEqual({
+    'grid-column': '3 / span 1',
+    'grid-row': '3 / span 2',
+  })
+  expect((await savedItem())?.style?.['grid-area']).toBe('1 / 1 / 2 / 2')
+  await undo()
+  expect(await document()).toEqual(before)
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.redo())
+
+  await open.press('Enter')
+  await showRows.click()
+  await inheritRows.press('Enter')
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await expect(item).toHaveCSS('grid-column-start', '3')
+  await column.selectOption({ label: 'Column 2' })
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await expect(item).toHaveCSS('grid-column-start', '2')
+  expect(await document()).toEqual(both)
+  await apply.press('Enter')
+  expect((await savedItem())?.responsiveStyles?.mobile).toEqual({ 'grid-column': '2 / span 1' })
+  await undo()
+  expect(await document()).toEqual(both)
+
+  await open.press('Enter')
+  await showRows.click()
+  await form
+    .getByRole('button', { name: 'Preview inherited placement', exact: true })
+    .press('Enter')
+  await inheritRows.press('Enter')
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await expect(item).toHaveCSS('grid-column-start', '1')
+  await apply.press('Enter')
+  expect((await savedItem())?.responsiveStyles?.mobile).toBeUndefined()
+
+  await frame.locator('head').evaluate((head) => {
+    const style = head.ownerDocument.createElement('style')
+    style.textContent = '[data-sigil-id="session-0"] { grid-row-end: 2 !important; }'
+    head.append(style)
+  })
+  await open.press('Enter')
+  await showRows.click()
+  await expect(rowSpan).toBeDisabled()
+  await expect(row).toBeDisabled()
+  await expect(form.getByRole('note')).toHaveText('Page styles control this row placement.')
+  await column.selectOption({ label: 'Column 3' })
+  await expect(item).toHaveCSS('grid-column-start', '3')
+  await expect(item).toHaveCSS('grid-row-end', '2')
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(item).toHaveCSS('grid-column-start', '1')
+  expect(errors).toEqual([])
+})
+
+test('the SDK previews a two-axis grid move from the position map with pointer and keyboard', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const item = frame.locator('[data-sigil-id="session-0"]')
+  await expect(item).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: {
+        display: 'grid',
+        'grid-template-columns': 'repeat(4, minmax(0, 1fr))',
+        'grid-template-rows': 'repeat(4, 64px)',
+        gap: '8px',
+      },
+    })
+    engine.update('session-0', { style: { 'grid-area': '1 / 1 / 3 / 3' } })
+    engine.select('session-0')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  const open = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust column span',
+    exact: true,
+  })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust column span', exact: true })
+  const summary = form.locator('summary').filter({ hasText: 'Grid position map' })
+  const map = form.getByRole('group', { name: 'Grid position map', exact: true })
+  const cell = (row: number, column: number) =>
+    map.getByRole('button', {
+      name: `Row ${row}, column ${column}`,
+      exact: true,
+    })
+  const document = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const before = await document()
+  await open.press('Enter')
+  await summary.click()
+  await expect(map).toBeVisible()
+  await expect(
+    panel.getByText('Mobile · Grid placement preview · 4 columns', { exact: true }),
+  ).toBeVisible()
+  await expect(cell(1, 1)).toHaveAttribute('aria-pressed', 'true')
+  await expect(cell(4, 1)).toBeDisabled()
+  await expect(cell(1, 4)).toBeDisabled()
+  expect((await cell(1, 1).boundingBox())?.height).toBeGreaterThanOrEqual(44)
+  await summary.press('Tab')
+  await expect(cell(1, 1)).toBeFocused()
+  await cell(1, 1).press('ArrowRight')
+  await expect(cell(1, 2)).toBeFocused()
+  await cell(1, 2).press('ArrowDown')
+  await expect(cell(2, 2)).toBeFocused()
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await cell(2, 2).press('Enter')
+  await expect(cell(2, 2)).toHaveAttribute('aria-pressed', 'true')
+  await expect(map.locator('[data-covered]')).toHaveCount(4)
+  await expect(item).toHaveCSS('grid-column-start', '2')
+  await expect(item).toHaveCSS('grid-row-start', '2')
+  await expect(item).toHaveCSS('grid-column-end', 'span 2')
+  await expect(item).toHaveCSS('grid-row-end', 'span 2')
+  await expect(item).toBeInViewport({ ratio: 0.75 })
+  expect(await document()).toEqual(before)
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(item).toHaveCSS('grid-row-start', '1')
+  await expect(item).toHaveCSS('grid-column-start', '1')
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(cell(2, 2)).toHaveAttribute('aria-pressed', 'true')
+  await cell(3, 2).click()
+  await expect(item).toHaveCSS('grid-row-start', '3')
+  await cell(3, 2).press('Escape')
+  await expect(form).toBeHidden()
+  expect(await document()).toEqual(before)
+  await expect(item).toHaveCSS('grid-row-start', '1')
+
+  await open.press('Enter')
+  await summary.click()
+  await cell(3, 2).click()
+  await form.getByRole('button', { name: 'Apply placement', exact: true }).press('Enter')
+  const saved = (await document()).root.children?.find(({ id }) => id === 'session-0')
+  expect(saved?.responsiveStyles?.mobile).toEqual({
+    'grid-column': '2 / span 2',
+    'grid-row': '3 / span 2',
+  })
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await document()).toEqual(before)
+
+  await open.press('Enter')
+  await form.getByRole('button', { name: 'Full row', exact: true }).press('Enter')
+  await summary.click()
+  await expect(cell(2, 2)).toBeDisabled()
+  await cell(3, 1).click()
+  await expect(item).toHaveCSS('grid-column-end', '-1')
+  await expect(item).toHaveCSS('grid-row-start', '3')
+  await form.getByRole('button', { name: 'Apply placement', exact: true }).press('Enter')
+  const fullRow = (await document()).root.children?.find(({ id }) => id === 'session-0')
+  expect(fullRow?.responsiveStyles?.mobile).toEqual({
+    'grid-column': '1 / -1',
+    'grid-row': '3 / span 2',
+  })
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await document()).toEqual(before)
+  expect(errors).toEqual([])
+})
+
+test('the SDK maps occupied RTL grid cells and keeps intentional overlap possible', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 390, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const selected = frame.locator('[data-sigil-id="session-0"]')
+  const pinned = frame.locator('[data-sigil-id="session-1"]')
+  const marked = frame.locator('[data-sigil-grid-placement-overlap="preview"]')
+  await expect(selected).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('agenda', {
+      style: {
+        display: 'grid',
+        direction: 'rtl',
+        'grid-template-columns': '38px 52px 48px 44px',
+        'grid-template-rows': 'repeat(4, 72px)',
+        'min-height': '360px',
+        'justify-content': 'space-between',
+        'align-content': 'space-between',
+        padding: '8px 12px',
+        gap: '8px',
+      },
+    })
+    engine.update('session-0', { style: { 'grid-area': '1 / 1 / 2 / 2' } })
+    engine.update('session-1', { name: 'Pinned session', style: { 'grid-area': '3 / 3 / 4 / 4' } })
+    engine.update('reserve-0', { style: { 'grid-area': '3 / 3 / 4 / 4', visibility: 'hidden' } })
+    engine.select('session-0')
+  })
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  const open = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+    name: 'Adjust column span',
+    exact: true,
+  })
+  const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+  const form = panel.getByRole('form', { name: 'Adjust column span', exact: true })
+  const label = form.getByText('Grid position map', { exact: true })
+  const map = form.getByRole('group', { name: 'Grid position map', exact: true })
+  const cell = (row: number, column: number) =>
+    map.getByRole('button', { name: `Row ${row}, column ${column}`, exact: true })
+  const overlapCell = cell(3, 3)
+  const freeCell = cell(2, 2)
+  const status = form.getByRole('status')
+  const apply = form.getByRole('button', { name: 'Apply placement', exact: true })
+  const read = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const before = await read()
+  await open.press('Enter')
+  await label.click()
+  await expect(status).toBeEmpty()
+  await expect(map).toHaveAttribute('dir', 'rtl')
+  await expect(cell(1, 2)).toHaveAccessibleDescription('Contains Workshop agenda')
+  await expect(overlapCell).toHaveAttribute('data-occupied', '')
+  await expect(overlapCell).toHaveAccessibleDescription('Contains Pinned session')
+  await expect(freeCell).not.toHaveAttribute('data-occupied')
+  await cell(3, 2).press('ArrowLeft')
+  await expect(overlapCell).toBeFocused()
+  await expect(form.getByText('Contains Pinned session', { exact: true })).toBeVisible()
+  if (info.project.name === 'chromium')
+    await info.attach('occupied-grid-cells-390', {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+  await overlapCell.press('Enter')
+  await expect(status).toHaveText('Overlaps Pinned session.')
+  await expect(cell(1, 1)).toHaveAccessibleDescription('Contains Workshop agenda')
+  await expect(marked).toHaveCount(1)
+  await expect(pinned).toHaveCSS('outline-color', 'rgb(180, 83, 9)')
+  await expect(apply).toBeEnabled()
+  await expect(pinned).toBeInViewport({ ratio: 0.75 })
+  expect(await read()).toEqual(before)
+  expect(
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML()),
+  ).not.toContain('data-sigil-grid-placement-overlap')
+
+  await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+  await expect(marked).toHaveCount(0)
+  await expect(selected).toHaveCSS('grid-row-start', '1')
+  await panel.getByRole('button', { name: 'Back to preview', exact: true }).press('Enter')
+  await expect(status).toHaveText('Overlaps Pinned session.')
+  await freeCell.click()
+  await expect(status).toBeEmpty()
+  await expect(marked).toHaveCount(0)
+  await overlapCell.click()
+  await expect(marked).toHaveCount(1)
+  await form.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
+  await expect(marked).toHaveCount(0)
+  expect(await read()).toEqual(before)
+
+  await open.press('Enter')
+  await label.click()
+  await overlapCell.click()
+  await expect(status).toHaveText('Overlaps Pinned session.')
+  await apply.press('Enter')
+  await expect(marked).toHaveCount(0)
+  const saved = (await read()).root.children?.find(({ id }) => id === 'session-0')
+  expect(saved?.responsiveStyles?.mobile).toEqual({
+    'grid-column': '3 / span 1',
+    'grid-row': '3 / span 1',
+  })
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await read()).toEqual(before)
   expect(errors).toEqual([])
 })
 
@@ -851,6 +2242,7 @@ test('the SDK previews margins from the command palette and preserves protected 
   const group = page.getByRole('group', { name: 'Adjust margin', exact: true })
   const side = group.getByRole('combobox', { name: 'Side' })
   const value = group.getByRole('spinbutton', { name: 'Margin (px)' })
+  await expect(page.locator('[data-padding-handle="right"]')).toBeHidden()
   await side.selectOption('horizontal')
   await expect(value).not.toBeEditable()
   await expect(
@@ -872,6 +2264,82 @@ test('the SDK previews margins from the command palette and preserves protected 
   expect(
     await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML()),
   ).toBe(before)
+  expect(errors).toEqual([])
+})
+
+test('drags on-canvas margins through zero and commits one responsive edit', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1440, height: 840 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const session = page.frameLocator('iframe[title="Canvas"]').locator('[data-sigil-id="session-0"]')
+  await expect(session).toBeVisible()
+  const state = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('session-0', {
+      style: { margin: '12px 14px 10px', 'min-height': '84px', background: '#e0f2fe' },
+      responsiveStyles: { mobile: { 'margin-bottom': '8px' } },
+    })
+    engine.select('session-0')
+  })
+  const before = await state()
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await expect(session).toHaveCSS('margin-bottom', '8px')
+  await session.scrollIntoViewIfNeeded()
+  await page.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  const query = page.getByRole('dialog', { name: 'Command palette' }).getByRole('combobox')
+  await query.fill('Adjust margin')
+  await query.press('Enter')
+  const group = page.getByRole('group', { name: 'Adjust margin', exact: true })
+  const value = group.getByRole('spinbutton', { name: 'Margin (px)' })
+  const overlay = page.locator('[data-spacing-property="margin"]')
+  const negative = overlay.locator('.sigil-padding-band[data-side="top"]')
+  async function drag(side: 'top' | 'bottom', delta: number) {
+    const handle = overlay.locator(`[data-padding-handle="${side}"]`)
+    await expect(handle).toBeVisible()
+    const bounds = (await handle.boundingBox())!
+    const x = bounds.x + bounds.width / 2
+    const y = bounds.y + bounds.height / 2
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x, y + delta, { steps: 5 })
+  }
+
+  await drag('bottom', 18)
+  await page.mouse.up()
+  await expect(value).toHaveValue('26')
+  await expect(session).toHaveCSS('margin-bottom', '26px')
+  await drag('top', 22)
+  await expect(value).toHaveValue('-10')
+  await expect(negative).toHaveAttribute('data-negative', '')
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(value).toHaveValue('12')
+  await expect(session).toHaveCSS('margin-bottom', '26px')
+  await drag('top', 16)
+  await page.mouse.up()
+  await expect(session).toHaveCSS('margin-top', '-4px')
+  expect((await state()).root).toEqual(before.root)
+  if (info.project.name === 'chromium')
+    await page.screenshot({
+      path: info.outputPath('live-margin-preview.png'),
+      animations: 'disabled',
+    })
+
+  await group.getByRole('button', { name: 'Apply margin', exact: true }).press('Enter')
+  await expect(group).toBeHidden()
+  await expect(session).toHaveCSS('margin-bottom', '26px')
+  await page.getByRole('button', { name: 'Desktop', exact: true }).press('Enter')
+  await expect(session).toHaveCSS('margin-top', '12px')
+  await expect(session).toHaveCSS('margin-bottom', '10px')
+  await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
+  await expect(session).toHaveCSS('margin-top', '-4px')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  await expect(session).toHaveCSS('margin-bottom', '8px')
+  expect((await state()).root).toEqual(before.root)
   expect(errors).toEqual([])
 })
 
@@ -965,11 +2433,13 @@ test('the SDK shows grid guides, follows live layout changes and exports clean H
   const form = panel.getByRole('form', { name: 'Adjust gaps', exact: true })
   const row = form.getByRole('textbox', { name: 'Row gap', exact: true })
   const column = form.getByRole('textbox', { name: 'Column gap', exact: true })
-  const presets = form.getByRole('group', { name: 'Equal gap presets (px)', exact: true })
+  const presets = form.getByRole('group', { name: 'Gap presets (px)', exact: true })
+  const scope = presets.getByRole('combobox', { name: 'Apply presets to', exact: true })
   const zero = presets.getByRole('button', { name: '0 px', exact: true })
   const even = presets.getByRole('button', { name: '24 px', exact: true })
   await adjust.press('Enter')
   await expect(row).toBeFocused()
+  await expect(scope).toHaveValue('both')
   await zero.press('Enter')
   await expect(zero).toHaveAttribute('aria-pressed', 'true')
   await expect(guides).toHaveCSS('row-gap', '0px')
@@ -978,6 +2448,16 @@ test('the SDK shows grid guides, follows live layout changes and exports clean H
   await expect(even).toHaveAttribute('aria-pressed', 'true')
   await expect(row).toHaveValue('24px')
   await expect(column).toHaveValue('24px')
+  await scope.selectOption('column')
+  await expect(row).toHaveValue('24px')
+  await expect(column).toHaveValue('24px')
+  const small = presets.getByRole('button', { name: '8 px', exact: true })
+  await small.press('Enter')
+  await expect(row).toHaveValue('24px')
+  await expect(column).toHaveValue('8px')
+  await expect(small).toHaveAttribute('aria-pressed', 'true')
+  await scope.selectOption('both')
+  await expect(small).toHaveAttribute('aria-pressed', 'false')
   await row.fill('14px')
   await expect(even).toHaveAttribute('aria-pressed', 'false')
   await column.fill('23px')
@@ -1011,9 +2491,12 @@ test('the SDK shows grid guides, follows live layout changes and exports clean H
   })
   await adjust.press('Enter')
   await expect(column).toBeDisabled()
-  await expect(presets).toBeHidden()
+  await expect(presets.getByText('Row gap presets', { exact: true })).toBeVisible()
+  await expect(scope).toHaveCount(0)
   await expect(form.getByText('A higher-priority CSS declaration controls this gap.')).toBeVisible()
-  await row.fill('16px')
+  await presets.getByRole('button', { name: '16 px', exact: true }).press('Enter')
+  await expect(row).toHaveValue('16px')
+  await expect(column).toHaveValue('27px')
   await form.getByRole('button', { name: 'Apply gaps', exact: true }).press('Enter')
   await expect(form).toBeHidden()
   await expect(guides).toHaveCSS('row-gap', '16px')

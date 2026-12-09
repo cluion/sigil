@@ -1,5 +1,7 @@
 import {
   createId,
+  findNode,
+  type ComponentNode,
   type Engine,
   type I18n,
   type ReactiveI18n,
@@ -11,16 +13,22 @@ import {
   createStyleChangesPreviewPanel,
   previewCaptions,
   styleChangesPreviewStyles,
+  type StylePreviewView,
 } from './style-transfer-preview-panel.js'
 import {
   applyStyleTransferTargets,
+  collectStyleTransferLayers,
   collectStyleTransferTargets,
   collectStyleTransferUpdates,
   filterStyleTransferTargets,
+  previewSelectedStyle,
+  styleTransferDeviceOrder,
+  writeStyleTransferChanges,
   type StyleTransferSnapshot,
   type StyleTransferTarget,
 } from './style-transfer-targets.js'
-import { styleTransferGroups } from './style-transfer-values.js'
+import { styleTransferChanges, styleTransferGroups } from './style-transfer-values.js'
+import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
 
 interface StyleTransferDialogOptions {
   mount: HTMLElement
@@ -29,6 +37,7 @@ interface StyleTransferDialogOptions {
   snapshot: StyleTransferSnapshot
   trigger: HTMLElement
   canvasFrame?: HTMLIFrameElement
+  previewTargetId?: string
   getTrigger?: () => HTMLElement | undefined
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
@@ -40,10 +49,19 @@ interface StyleTransferDialogOptions {
 const captions = {
   ...previewCaptions,
   title: ['批次套用樣式', 'Apply styles to multiple components'],
+  singleTitle: ['預覽套用樣式', 'Preview style application'],
   origin: ['複製自「{name}」的{device}樣式', 'Copied from {name} on {device}'],
   preset: ['樣式預設「{name}」 · {device}', 'Style preset “{name}” · {device}'],
   scope: ['套用至{device} · {groups}', 'Apply on {device} · {groups}'],
+  targets: ['套用裝置', 'Apply on devices'],
+  deviceImpact: ['各裝置變更', 'Changes by device'],
+  writeOne: ['寫入 1 個元件', 'Writes to 1 component'],
+  writeMany: ['寫入 {count} 個元件', 'Writes to {count} components'],
+  inheritOne: ['1 個元件沿用寬版變更', '1 component inherits updates'],
+  inheritMany: ['{count} 個元件沿用寬版變更', '{count} components inherit updates'],
+  noDeviceChanges: ['無變更', 'No changes'],
   search: ['搜尋元件', 'Search components'],
+  searchSelected: ['搜尋已選元件', 'Search selected components'],
   hint: ['名稱、類型或路徑', 'Name, type or path'],
   review: ['查看已選（{count}）', 'Review selected ({count})'],
   match: ['勾選相符元件（{count}）', 'Select matches ({count})'],
@@ -59,6 +77,7 @@ const captions = {
     '部分元件已無法套用，已更新選取範圍。',
     'Some components are no longer eligible. Your selection has been updated.',
   ],
+  singleStale: ['目前沒有可預覽的樣式變更。', 'There are no available style changes to preview.'],
   failed: [
     '暫時無法套用樣式，請確認目前選取的元件。',
     'Could not apply styles. Check the selected components.',
@@ -73,6 +92,7 @@ const captions = {
   cancel: ['取消', 'Cancel'],
   apply: ['套用至 {count} 個元件', 'Apply to {count} components'],
   applyOne: ['套用至 1 個元件', 'Apply to 1 component'],
+  applySelected: ['套用樣式', 'Apply styles'],
 } as const
 
 const deviceNames = {
@@ -113,6 +133,15 @@ const styles = `
 .sigil-style-target-dialog p {margin:0;overflow-wrap:anywhere;}
 .sigil-style-target-origin,.sigil-style-target-path,.sigil-style-target-results {color:var(--st-muted);}
 .sigil-style-target-tools {display:grid;gap:8px;}
+.sigil-style-target-devices {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;}
+.sigil-style-target-dialog :is(.sigil-style-target-devices,.sigil-style-preview-device > label) {position:relative;}
+.sigil-style-target-dialog :is(.sigil-style-target-devices,.sigil-style-preview-device > label)::after {
+  content:'';pointer-events:none;position:absolute;inset-inline-end:12px;inset-block-end:19px;
+  inline-size:6px;block-size:6px;border-right:2px solid var(--st-muted);
+  border-bottom:2px solid var(--st-muted);transform:rotate(45deg);}
+.sigil-style-target-dialog :is(.sigil-style-target-devices,.sigil-style-preview-device) select {
+  appearance:none;box-sizing:border-box;min-block-size:44px;min-inline-size:0;max-inline-size:100%;padding-inline:8px 26px;
+  border:1px solid var(--st-line);border-radius:6px;background:var(--st-bg);color:inherit;font:inherit;}
 .sigil-style-target-dialog button,.sigil-style-target-dialog input[type=search] {
   box-sizing:border-box;min-height:44px;min-width:0;padding:5px 10px;border:1px solid var(--st-line);
   border-radius:6px;background:var(--st-bg);color:inherit;font:inherit;
@@ -120,7 +149,7 @@ const styles = `
 .sigil-style-target-dialog input[type=search] {width:100%;}
 .sigil-style-target-dialog button {cursor:pointer;}
 .sigil-style-target-dialog button:disabled {opacity:.55;cursor:default;}
-.sigil-style-target-dialog :is(input,button):focus-visible,.sigil-style-target-row:has(input:focus-visible) {
+.sigil-style-target-dialog :is(input,button,select):focus-visible,.sigil-style-target-row:has(input:focus-visible) {
   outline:2px solid var(--st-accent);outline-offset:-2px;
 }
 .sigil-style-target-options,.sigil-style-target-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px;}
@@ -143,14 +172,22 @@ const styles = `
 .sigil-style-target-more {margin:6px 16px;}
 .sigil-style-target-empty {padding:16px;}
 .sigil-style-target-foot {display:grid;gap:6px;}
+.sigil-style-target-device-impact {min-inline-size:0;border:1px solid var(--st-line);border-radius:6px;}
+.sigil-style-target-device-impact summary {min-block-size:44px;align-content:center;cursor:pointer;padding:0 8px;}
+.sigil-style-target-device-impact summary:focus-visible {outline:2px solid var(--st-accent);outline-offset:-2px;}
+.sigil-style-target-device-impact dl {margin:0;padding:0 8px;max-block-size:min(8rem,25dvh);overflow:auto;}
+.sigil-style-target-device-impact dl > div:not([hidden]) {
+  display:grid;grid-template-columns:minmax(5ch,auto) minmax(0,1fr);gap:8px;border-block-start:1px solid var(--st-line);padding:5px 0;}
+.sigil-style-target-device-impact dd {margin:0;overflow-wrap:anywhere;color:var(--st-muted);}
 .sigil-style-target-actions {justify-content:flex-end;}
 .sigil-style-target-dialog .sigil-style-target-apply {background:var(--st-accent);border-color:var(--st-accent);color:var(--st-on-accent);font-weight:600;}
 .sigil-style-target-dialog.sigil-style-preview-open {inline-size:min(71rem,calc(100% - 20px));block-size:min(52rem,calc(100dvh - 20px));}
 ${styleChangesPreviewStyles}
 .sigil-style-target-actions .sigil-style-target-back {margin-inline-end:auto;}
+.sigil-style-target-dialog[data-preview-selection] .sigil-style-preview-location strong {display:none;}
 @media (max-width:520px) {
   .sigil-style-target-dialog.sigil-style-preview-open {inline-size:calc(100% - 8px);block-size:calc(100dvh - 8px);max-block-size:calc(100dvh - 8px);}
-  .sigil-style-target-dialog input[type=search] {font-size:16px;}
+  .sigil-style-target-dialog :is(input[type=search],select) {font-size:16px;}
   .sigil-style-target-head,.sigil-style-target-tools,.sigil-style-target-foot {padding:8px 10px;}
   .sigil-style-target-row {padding-inline:10px;}
 }
@@ -164,7 +201,7 @@ ${styleChangesPreviewStyles}
 `
 
 export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { close(): void } {
-  const { mount, engine, device, snapshot, trigger, i18n } = opts
+  const { mount, engine, device, snapshot, trigger, i18n, previewTargetId } = opts
   const doc = mount.ownerDocument
   const sessionRoot = engine.getTree().id
   const events = new AbortController()
@@ -181,6 +218,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     return el
   }
   const dialog = withClass(doc.createElement('dialog'), 'dialog')
+  dialog.toggleAttribute('data-preview-selection', previewTargetId !== undefined)
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   dialog.setAttribute('aria-modal', 'true')
   const style = doc.createElement('style')
@@ -195,13 +233,34 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   const tools = withClass(doc.createElement('div'), 'tools')
   const search = doc.createElement('input')
   search.type = 'search'
+  search.setAttribute('aria-keyshortcuts', 'ArrowDown')
+  const deviceField = withClass(doc.createElement('label'), 'devices')
+  const deviceCaption = doc.createElement('span')
+  const deviceSelect = doc.createElement('select')
+  const scopes = styleTransferDeviceOrder.map((target) => [target])
+  if (engine.updateStyleLayers) {
+    scopes.push(
+      styleTransferDeviceOrder.filter((target) => target !== 'desktop'),
+      styleTransferDeviceOrder.filter((target) => target !== 'tablet'),
+      styleTransferDeviceOrder.filter((target) => target !== 'mobile'),
+      [...styleTransferDeviceOrder],
+    )
+  }
+  const scopeOptions = scopes.map((targets) => {
+    const option = doc.createElement('option')
+    option.value = targets.join('+')
+    deviceSelect.append(option)
+    return { option, targets }
+  })
+  deviceField.append(deviceCaption, deviceSelect)
+  deviceSelect.value = device
   const options = withClass(doc.createElement('div'), 'options')
   const count = withClass(doc.createElement('span'), 'results')
   count.setAttribute('role', 'status')
   const selectMatches = button()
   const review = button()
   options.append(count, selectMatches, review)
-  tools.append(search, options)
+  tools.append(search, deviceField, options)
   const scroll = withClass(doc.createElement('div'), 'scroll')
   const list = withClass(doc.createElement('ul'), 'list')
   list.id = id + '-list'
@@ -215,6 +274,19 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   previewMount.hidden = true
   const message = doc.createElement('p')
   message.setAttribute('role', 'status')
+  const deviceImpact = withClass(doc.createElement('details'), 'device-impact')
+  const impactSummary = doc.createElement('summary')
+  const impactList = doc.createElement('dl')
+  const impactRows = styleTransferDeviceOrder.map((device) => {
+    const row = doc.createElement('div')
+    const name = doc.createElement('dt')
+    const description = doc.createElement('dd')
+    row.append(name, description)
+    impactList.append(row)
+    return { device, row, name, description }
+  })
+  deviceImpact.append(impactSummary, impactList)
+  deviceImpact.hidden = true
   const actions = withClass(doc.createElement('div'), 'actions')
   const cancel = button()
   const apply = button('apply')
@@ -223,25 +295,35 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   const back = button('back')
   back.hidden = true
   actions.append(back, cancel, showPreview, apply)
-  foot.append(message, actions)
+  foot.append(message, deviceImpact, actions)
   dialog.append(style, head, tools, scroll, previewMount, foot)
   const chosen = new Set<string>()
+  let destinations: readonly ResponsiveDevice[] = [device]
+  let cachedMultiDevicePlan: ReturnType<typeof createMultiDevicePlan> | undefined
   let candidates: StyleTransferTarget[] = []
   let matches: readonly StyleTransferTarget[] = []
   let eligibleMatches: StyleTransferTarget[] = []
-  let limit = pageSize
+  const allView = { query: '', limit: pageSize, scrollTop: 0 }
+  const selectedView = { query: '', limit: pageSize, scrollTop: 0 }
   let reviewing = false
+  const currentView = () => (reviewing ? selectedView : allView)
   let closed = false
   let submitting = false
   let pending = false
   let composing = false
   let failure: 'stale' | 'failed' | 'changed' | 'previewFailed' | undefined
   let preview: ReturnType<typeof createStyleChangesPreviewPanel> | undefined
+  let savedPreview: StylePreviewView | undefined
   let previewRoot: ReturnType<Engine['getTree']> | undefined
+  let selectedPlan: ReturnType<typeof previewSelectedStyle>
   let pageRevision = 0
   let previewRevision = 0
   let savedListScroll = 0
   let lang: 0 | 1 = 0
+  const labelDevice = (key: ResponsiveDevice) =>
+    uiText(i18n, 'device.' + key, deviceNames[key][lang])
+  const labelsFor = (devices: readonly ResponsiveDevice[]) =>
+    devices.map(labelDevice).join(lang ? ' / ' : '、')
   const controls = new Map<string, HTMLInputElement>()
   const currentTrigger = () => (opts.getTrigger ? opts.getTrigger() : trigger)
   const watched = new Set<Node>()
@@ -292,21 +374,78 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     const label = uiText(i18n, 'style.bulk_' + key, captions[key][lang])
     return n === undefined ? label : label.replaceAll('{count}', String(n))
   }
+
+  function createMultiDevicePlan(root: ComponentNode) {
+    const ids = new Set(chosen)
+    const effects = new Map(
+      styleTransferDeviceOrder.map((device) => [device, { write: 0, inherit: 0 }]),
+    )
+    const layers = collectStyleTransferLayers(root, snapshot, destinations, ids, {
+      richText: opts.richText,
+      onDeviceEffect(device, effect) {
+        effects.get(device)![effect]++
+      },
+    })
+    return { root, destinations, ids, layers, effects }
+  }
+
+  function multiDevicePlan(root: ComponentNode) {
+    const cached = cachedMultiDevicePlan
+    if (
+      cached?.root === root &&
+      cached.destinations === destinations &&
+      cached.ids.size === chosen.size &&
+      [...chosen].every((id) => cached.ids.has(id))
+    )
+      return cached
+    cachedMultiDevicePlan = createMultiDevicePlan(root)
+    return cachedMultiDevicePlan
+  }
+
+  function refreshDeviceImpact() {
+    const hadFocus = deviceImpact.contains(doc.activeElement)
+    deviceImpact.hidden = !!previewTargetId || destinations.length < 2 || !chosen.size
+    if (deviceImpact.hidden) {
+      if (hadFocus && !tools.hidden) deviceSelect.focus({ preventScroll: true })
+      return
+    }
+    if (!deviceImpact.open) return
+    const { effects } = multiDevicePlan(engine.getTree())
+    for (const { device, row, name, description } of impactRows) {
+      row.hidden = !destinations.includes(device)
+      if (row.hidden) continue
+      const { write, inherit } = effects.get(device)!
+      const details = []
+      if (write) details.push(t(write === 1 ? 'writeOne' : 'writeMany', write))
+      if (inherit) details.push(t(inherit === 1 ? 'inheritOne' : 'inheritMany', inherit))
+      name.textContent = labelDevice(device)
+      description.textContent = details.length ? details.join(' · ') : t('noDeviceChanges')
+    }
+  }
+
   function refreshActions() {
     review.textContent = t('review', chosen.size)
     review.disabled = !chosen.size && !reviewing
     review.setAttribute('aria-pressed', String(reviewing))
-    selectMatches.hidden = reviewing || !search.value.trim() || !eligibleMatches.length
+    selectMatches.hidden = !search.value.trim() || !eligibleMatches.length
     const all =
       eligibleMatches.length > 0 && eligibleMatches.every((target) => chosen.has(target.id))
     selectMatches.textContent = t(all ? 'unmatch' : 'match', eligibleMatches.length)
-    apply.textContent = chosen.size === 1 ? t('applyOne') : t('apply', chosen.size)
-    apply.disabled = !chosen.size || submitting
-    showPreview.disabled = !chosen.size || submitting
+    apply.textContent = previewTargetId
+      ? t('applySelected')
+      : chosen.size === 1
+        ? t('applyOne')
+        : t('apply', chosen.size)
+    apply.disabled = submitting || (previewTargetId ? !preview || !selectedPlan : !chosen.size)
+    showPreview.disabled = submitting || (previewTargetId ? !selectedPlan : !chosen.size)
     message.hidden = !failure
-    message.textContent = failure ? t(failure) : ''
+    message.textContent = failure
+      ? t(previewTargetId && failure === 'stale' ? 'singleStale' : failure)
+      : ''
+    refreshDeviceImpact()
   }
   function renderRows() {
+    const { limit } = currentView()
     const focused = doc.activeElement as HTMLInputElement | null
     const focusedRow = focused && list.contains(focused) ? focused.closest('li') : null
     const focusCandidates = focusedRow
@@ -351,7 +490,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     list.replaceChildren(rows)
     more.hidden = matches.length <= limit
     empty.hidden = matches.length > 0
-    empty.textContent = t(reviewing ? 'none' : 'empty')
+    empty.textContent = t(reviewing && !chosen.size ? 'none' : 'empty')
     count.textContent = t('results', matches.length)
     refreshActions()
     if (focusCandidates.length) {
@@ -364,28 +503,36 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     }
   }
   function filter() {
-    matches = reviewing
-      ? candidates.filter((target) => chosen.has(target.id))
-      : filterStyleTransferTargets(candidates, search.value)
+    const scope = reviewing ? candidates.filter((target) => chosen.has(target.id)) : candidates
+    matches = filterStyleTransferTargets(scope, search.value)
     eligibleMatches = matches.filter((target) => target.status === 'ready')
-    search.disabled = reviewing
-    search.hidden = reviewing
+    search.setAttribute('aria-label', t(reviewing ? 'searchSelected' : 'search'))
+    search.placeholder = t(reviewing ? 'searchSelected' : 'hint')
     renderRows()
   }
   const selectedTargets = () => candidates.filter((target) => chosen.has(target.id))
   function setPreviewLayout(open: boolean) {
     dialog.classList.toggle('sigil-style-preview-open', open)
     previewMount.hidden = !open
-    back.hidden = !open
+    back.hidden = !open || !!previewTargetId
     showPreview.hidden = open || !opts.canvasFrame
-    tools.hidden = open
-    scroll.hidden = open
+    tools.hidden = open || !!previewTargetId
+    scroll.hidden = open || !!previewTargetId
   }
   function focusSelection() {
-    const control = chosen.size ? showPreview : reviewing ? review : search
+    const control = previewTargetId
+      ? showPreview.disabled
+        ? cancel
+        : showPreview
+      : chosen.size
+        ? showPreview
+        : reviewing
+          ? review
+          : search
     control.focus({ preventScroll: true })
   }
   function leavePreview(focus = true) {
+    if (preview) savedPreview = preview.captureView()
     preview?.destroy()
     preview = undefined
     previewRoot = undefined
@@ -394,30 +541,45 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     if (focus) focusSelection()
   }
   function openPreview() {
-    if (preview || !opts.canvasFrame || !chosen.size) return
+    if (preview || !opts.canvasFrame) return
     if (engine.getTree().id !== sessionRoot || !hostPath()) return close()
     refresh()
-    if (closed || !chosen.size) return
+    if (closed || showPreview.disabled) return
     const draft = engine.toJSON()
     previewRevision = pageRevision
     savedListScroll = scroll.scrollTop
     failure = undefined
     refreshActions()
     setPreviewLayout(true)
+    const multiple = destinations.length > 1
+    const target = destinations.includes(device) ? device : destinations[0]!
     try {
       preview = createStyleChangesPreviewPanel(previewMount, {
         canvasFrame: opts.canvasFrame,
         root: draft.root,
         stylesheets: draft.stylesheets,
-        device,
-        changes: collectStyleTransferUpdates(draft.root, snapshot, device, chosen, {
-          richText: opts.richText,
+        device: multiple ? device : target,
+        viewportWidth: multiple || target === device ? undefined : COMPARE_DEVICE_WIDTHS[target],
+        changes: selectedPlan
+          ? new Map([[selectedPlan.target.id, selectedPlan.changes]])
+          : !multiple
+            ? collectStyleTransferUpdates(draft.root, snapshot, target, chosen, {
+                richText: opts.richText,
+              })
+            : undefined,
+        ...(multiple && {
+          styleLayers: multiDevicePlan(draft.root).layers,
+          initialPreviewDevice: target,
+          previewDeviceLabel: labelDevice,
+          applyingDevices: destinations,
         }),
-        targets: selectedTargets(),
+        targets: selectedPlan ? [selectedPlan.target] : selectedTargets(),
+        initialView: savedPreview,
         text: t,
-        onEscape: () => leavePreview(),
+        onEscape: () => (previewTargetId ? close() : leavePreview()),
       })
       previewRoot = draft.root
+      refreshActions()
       preview.focus()
     } catch {
       previewMount.replaceChildren()
@@ -434,10 +596,24 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     }
     let invalidated = !!preview && (previewRevision !== pageRevision || previewRoot !== root)
     if (invalidated) failure = 'changed'
-    candidates = collectStyleTransferTargets(root, snapshot, device, {
-      i18n,
-      richText: opts.richText,
-    })
+    if (previewTargetId) {
+      selectedPlan = previewSelectedStyle(root, previewTargetId, snapshot, device, {
+        i18n,
+        richText: opts.richText,
+      })
+      if (!selectedPlan) failure = 'stale'
+      if (invalidated) leavePreview(false)
+      refreshActions()
+      if (invalidated) focusSelection()
+      else if (selectedPlan) preview?.translate([selectedPlan.target])
+      return
+    }
+    candidates = collectStyleTransferTargets(
+      root,
+      snapshot,
+      destinations.length === 1 ? destinations[0]! : destinations,
+      { i18n, richText: opts.richText },
+    )
     const ready = new Set(
       candidates.filter((target) => target.status === 'ready').map((target) => target.id),
     )
@@ -456,9 +632,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     lang = /^en(?:-|$)/i.test(locale) ? 1 : 0
-    const labelDevice = (key: ResponsiveDevice) =>
-      uiText(i18n, 'device.' + key, deviceNames[key][lang])
-    title.textContent = t('title')
+    title.textContent = t(previewTargetId ? 'singleTitle' : 'title')
     origin.textContent = t(snapshot.id === undefined ? 'preset' : 'origin').replace(
       /\{(name|device)\}/g,
       (_, key) => (key === 'name' ? snapshot.name : labelDevice(snapshot.device)),
@@ -467,11 +641,12 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
       .filter((group) => snapshot.selected.has(group))
       .map((group) => uiText(i18n, 'style.transfer_group.' + group, groupNames[group][lang]))
     scope.textContent = t('scope')
-      .replace('{device}', labelDevice(device))
+      .replace('{device}', labelsFor(destinations))
       .replace('{groups}', groups.join(lang ? ', ' : '、'))
-    search.setAttribute('aria-label', t('search'))
-    search.placeholder = t('hint')
+    deviceCaption.textContent = t('targets')
+    for (const { option, targets: devices } of scopeOptions) option.textContent = labelsFor(devices)
     more.textContent = t('more')
+    impactSummary.textContent = t('deviceImpact')
     cancel.textContent = t('cancel')
     showPreview.textContent = t('preview')
     back.textContent = t('back')
@@ -500,7 +675,12 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     opts.onClose?.()
   }
   const stopEngine = engine.subscribe((event) => {
-    if (closed || submitting || (event.type !== 'patch' && event.type !== 'tree')) return
+    if (
+      closed ||
+      submitting ||
+      (event.type !== 'patch' && event.type !== 'tree' && event.type !== 'metadata')
+    )
+      return
     pageRevision++
     if (pending) return
     pending = true
@@ -512,7 +692,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   const stopLocale = subscribeLocale(i18n, translate)
   function searchResults() {
     if (composing) return
-    limit = pageSize
+    currentView().limit = pageSize
     filter()
     scroll.scrollTop = 0
   }
@@ -534,22 +714,27 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   )
   review.addEventListener(
     'click',
-    () => {
+    (event) => {
+      const previous = currentView()
+      previous.query = search.value
+      previous.scrollTop = scroll.scrollTop
       reviewing = !reviewing
-      limit = pageSize
+      const next = currentView()
+      search.value = next.query
       filter()
-      scroll.scrollTop = 0
-      if (!reviewing) search.focus({ preventScroll: true })
+      scroll.scrollTop = next.scrollTop
+      if (!reviewing || event.detail === 0) search.focus({ preventScroll: true })
     },
     { signal },
   )
   more.addEventListener(
     'click',
     () => {
-      const firstNew = limit
-      limit += pageSize
+      const view = currentView()
+      const firstNew = view.limit
+      view.limit += pageSize
       renderRows()
-      const next = matches.slice(firstNew, limit).find((target) => target.status === 'ready')
+      const next = matches.slice(firstNew, view.limit).find((target) => target.status === 'ready')
       if (next) controls.get(next.id)?.focus()
       else if (more.hidden) (reviewing ? review : search).focus()
     },
@@ -566,7 +751,11 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
         if (check) check.checked = !remove
       }
       failure = undefined
-      refreshActions()
+      if (reviewing) {
+        const restoreFocus = doc.activeElement === selectMatches
+        filter()
+        if (selectMatches.hidden && restoreFocus) search.focus({ preventScroll: true })
+      } else refreshActions()
     },
     { signal },
   )
@@ -584,12 +773,24 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     { signal },
   )
   cancel.addEventListener('click', close, { signal })
+  deviceSelect.addEventListener(
+    'change',
+    () => {
+      const next = scopeOptions.find(({ option }) => option.value === deviceSelect.value)?.targets
+      if (closed || preview || submitting || !next) return
+      destinations = next
+      failure = undefined
+      translate()
+    },
+    { signal },
+  )
   showPreview.addEventListener('click', openPreview, { signal })
   back.addEventListener('click', () => leavePreview(), { signal })
+  deviceImpact.addEventListener('toggle', refreshDeviceImpact, { signal })
   apply.addEventListener(
     'click',
     () => {
-      if (closed || submitting || !chosen.size) return
+      if (closed || submitting || apply.disabled) return
       if (engine.getTree().id !== sessionRoot || !hostPath()) return close()
       if (preview && (previewRevision !== pageRevision || previewRoot !== engine.getTree()))
         return refresh()
@@ -597,10 +798,25 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
       submitting = true
       apply.disabled = true
       try {
-        changed = applyStyleTransferTargets(engine, snapshot, device, chosen, {
-          i18n,
-          richText: opts.richText,
-        })
+        if (previewTargetId && selectedPlan) {
+          writeStyleTransferChanges(engine, previewTargetId, device, selectedPlan.changes)
+          const node = findNode(engine.getTree(), previewTargetId)
+          changed =
+            node &&
+            !Object.keys(styleTransferChanges(snapshot.values, node, device, snapshot.selected))
+              .length
+              ? 1
+              : 0
+        } else if (destinations.length === 1) {
+          changed = applyStyleTransferTargets(engine, snapshot, destinations[0]!, chosen, {
+            i18n,
+            richText: opts.richText,
+          })
+        } else {
+          const root = engine.getTree()
+          const { layers } = multiDevicePlan(root)
+          changed = layers.size && engine.updateStyleLayers?.(root, layers) ? layers.size : 0
+        }
       } catch {
         failure = 'failed'
         refresh()
@@ -625,7 +841,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     (event) => {
       event.preventDefault()
       if (!composing) {
-        if (preview) leavePreview()
+        if (preview && !previewTargetId) leavePreview()
         else close()
       }
     },
@@ -639,11 +855,16 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        if (preview) leavePreview()
+        if (preview && !previewTargetId) leavePreview()
         else close()
       } else if (event.key === 'Tab') {
-        const first = preview?.firstControl ?? (reviewing ? review : search)
-        const last = apply.disabled ? cancel : apply
+        const first = preview?.firstControl ?? (previewTargetId ? cancel : search)
+        const last =
+          previewTargetId && !preview && !showPreview.disabled
+            ? showPreview
+            : apply.disabled
+              ? cancel
+              : apply
         if (
           (doc.activeElement === first && event.shiftKey) ||
           (doc.activeElement === last && !event.shiftKey)
@@ -663,11 +884,15 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   )
   try {
     mount.append(dialog)
+    setPreviewLayout(false)
     translate()
     if (!closed) watchHost()
     if (!closed) {
       dialog.showModal()
-      search.focus({ preventScroll: true })
+      if (previewTargetId) {
+        openPreview()
+        if (!preview) focusSelection()
+      } else search.focus({ preventScroll: true })
     }
   } catch (error) {
     close()

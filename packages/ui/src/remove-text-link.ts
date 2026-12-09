@@ -21,7 +21,7 @@ export interface TextLinkRemovalOptions {
 
 const nativeTypes = createTypeRegistry()
 const linkAttributes = new Set(
-  'href target rel download ping referrerpolicy hreflang type attributionsrc charset coords rev shape methods urn'.split(
+  'href target rel download ping referrerpolicy hreflang type attributionsrc charset coords rev shape methods urn aria-label'.split(
     ' ',
   ),
 )

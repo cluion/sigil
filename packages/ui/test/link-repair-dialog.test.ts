@@ -152,6 +152,28 @@ describe('修復頁內連結視窗', () => {
     expect(findNode(engine.getTree(), 'footer')?.attributes?.href).toBe('#press')
     expect(findNode(engine.getTree(), 'nav')?.attributes?.href).toBe('#elsewhere')
   })
+  it('重新檢查時保留已選來源，新加入的來源不自動納入修復', () => {
+    const { engine, item, button, dialog } = setup()
+    item('fragment', 'old').click()
+    const checkbox = (id: string) =>
+      dialog.querySelector<HTMLInputElement>('[data-repair-source="' + id + '"]')!
+    checkbox('footer').click()
+    item('target', 'press').click()
+    engine.update('footer', { attributes: { href: '#elsewhere' } })
+    button('apply').click()
+    button('refresh').click()
+
+    item('target', 'press').click()
+    engine.insert('page', link('new', '#old'))
+    button('apply').click()
+    button('refresh').click()
+    expect(checkbox('nav').checked).toBe(true)
+    expect(checkbox('new').checked).toBe(false)
+    item('target', 'press').click()
+    button('apply').click()
+    expect(findNode(engine.getTree(), 'nav')?.attributes?.href).toBe('#press')
+    expect(findNode(engine.getTree(), 'new')?.attributes?.href).toBe('#old')
+  })
   it('較新的宿主操作保有自己的復原步驟', () => {
     const { engine, button, prepare } = setup()
     prepare('screen')

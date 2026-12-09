@@ -726,7 +726,13 @@ describe('createInspector — responsive style', () => {
     })
     engine.select('n')
     const box = document.createElement('div')
+    document.body.append(box)
     const inspector = createInspector(engine, box)
+    cleanups.push(() => {
+      inspector.destroy()
+      engine.destroy()
+      box.remove()
+    })
     const styleTab = [...box.querySelectorAll<HTMLButtonElement>('.sigil-tab')].find(
       (button) => button.textContent === '樣式',
     )!
@@ -741,6 +747,12 @@ describe('createInspector — responsive style', () => {
       button.textContent?.includes('清除 平板 覆寫'),
     )!
     clear.click()
+    expect(engine.getTree().responsiveStyles?.tablet).toEqual({ margin: '8px', color: '#ff0000' })
+    const review = document.querySelector<HTMLDialogElement>(
+      '.sigil-device-declarations-dialog[open]',
+    )!
+    expect(review.querySelector<HTMLInputElement>('input[type="checkbox"]')?.checked).toBe(true)
+    review.querySelector<HTMLButtonElement>('button[type="submit"]')!.click()
     expect(engine.getTree().style?.margin).toBe('16px')
     expect(engine.getTree().responsiveStyles?.tablet).toBeUndefined()
 
@@ -748,7 +760,6 @@ describe('createInspector — responsive style', () => {
     const margin = marginReset.parentElement?.querySelector('input') as HTMLInputElement
     expect(margin.value).toBe('')
     expect(margin.placeholder).toBe('繼承：16px')
-    inspector.destroy()
   })
 
   it('resolver 支援既有文字型別時改為富文字唯讀摘要', () => {

@@ -1,11 +1,11 @@
-import { createId, type Engine, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
+import { createId, type Engine, type ResponsiveDevice } from '@cluion/sigil-core'
 import {
   createCanvasAppearanceControls,
   type AppearanceControlsOptions,
   type AppearanceResult,
   type AppearanceValueField,
 } from './canvas-appearance-controls.js'
-import { createCanvasColorPalette } from './canvas-color-palette.js'
+import { createCanvasColorPalette, type CanvasColorPaletteOptions } from './canvas-color-palette.js'
 import { createLayoutStylePreview } from './canvas-layout-preview.js'
 import { nativeColorHex } from './page-colors.js'
 import { uiText } from './i18n.js'
@@ -213,10 +213,10 @@ const labels = {
 } as const
 
 export function createCanvasBorderControls(
-  options: AppearanceControlsOptions<BorderScope> & {
-    mixed: boolean
-    pageColors(): readonly string[]
-  },
+  options: AppearanceControlsOptions<BorderScope> &
+    CanvasColorPaletteOptions & {
+      mixed: boolean
+    },
 ) {
   return createCanvasAppearanceControls({
     ...options,
@@ -239,8 +239,9 @@ export function createCanvasBorderControls(
 function createBorderFields(
   doc: Document,
   onInput: () => void,
-  { i18n, pageColors }: { i18n?: I18n; pageColors(): readonly string[] },
+  options: CanvasColorPaletteOptions,
 ): AppearanceValueField {
+  const { i18n } = options
   const fields = doc.createElement('div')
   fields.className = 'sigil-appearance-value-fields'
   function field(control: HTMLElement) {
@@ -289,8 +290,7 @@ function createBorderFields(
     onInput()
   }
   const palette = createCanvasColorPalette(doc, colorCaption, colorRow, {
-    i18n,
-    pageColors,
+    ...options,
     onChoose(value) {
       color.value = value
       changeColor()
@@ -317,6 +317,7 @@ function createBorderFields(
 
   return {
     element: fields,
+    destroy: palette.destroy,
     focusTarget: width,
     read() {
       scratch.color = ''

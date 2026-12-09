@@ -1,3 +1,5 @@
+import { canvasFrameViewport, canvasViewportScale } from './canvas-visibility.js'
+
 type Axis = 'x' | 'y'
 type Flow = { axis: Axis; reverse: boolean }
 export type InsertPosition = 'before' | 'after' | 'last'
@@ -59,19 +61,12 @@ function flowOf(el: Element, win: Window, box: DOMRect, owner: Element): Flow | 
 
 function visiblePort(container: HTMLElement, frame: HTMLIFrameElement, el: Element, win: Window) {
   const doc = el.ownerDocument
-  const left = container.scrollLeft - frame.offsetLeft - frame.clientLeft
-  const top = container.scrollTop - frame.offsetTop - frame.clientTop
+  const { left, top, right, bottom } = canvasFrameViewport(container, frame, doc)
   const clip: Box = {
     left: Math.max(0, left),
     top: Math.max(0, top),
-    right: Math.min(
-      doc.documentElement.clientWidth || frame.clientWidth,
-      left + container.clientWidth,
-    ),
-    bottom: Math.min(
-      doc.documentElement.clientHeight || frame.clientHeight,
-      top + container.clientHeight,
-    ),
+    right,
+    bottom,
   }
   for (let p = el.parentElement; p && p !== doc.body; p = p.parentElement) {
     const st = win.getComputedStyle(p)
@@ -100,11 +95,12 @@ export function measureInsert(
   el: Element,
   empty: boolean,
   siblings: boolean,
-  size: number,
+  buttonSize: number,
   point?: FramePoint,
   entry?: FramePoint,
   pinned?: InsertPosition,
   owner = el,
+  fileDrop = false,
 ) {
   const win = frame.contentWindow
   const rect = el.getBoundingClientRect()
@@ -142,7 +138,7 @@ export function measureInsert(
     if (pinned === 'last' ? !empty : !flow) return
     position = pinned
   } else if (empty && (!near || !flow)) position = 'last'
-  else if (flow && (!point || near)) {
+  else if (flow && (!point || near || fileDrop)) {
     const atStart = cursor !== undefined && Math.abs(cursor - start) <= Math.abs(cursor - end)
     position = cursor !== undefined && atStart !== flow.reverse ? 'before' : 'after'
   } else return
@@ -152,6 +148,8 @@ export function measureInsert(
   const crossEnd = vertical ? bottom : right
   const min = vertical ? box.left : box.top,
     max = vertical ? box.right : box.bottom
+  const scale = canvasViewportScale(container)
+  const size = buttonSize / scale
   const radius = size / 2
   if (crossEnd - crossStart < size || max - min < size) return
   let edge: number
@@ -182,16 +180,16 @@ export function measureInsert(
     }
   }
   edge = Math.min(edge, max - 2)
-  const dx = frame.offsetLeft + frame.clientLeft
-  const dy = frame.offsetTop + frame.clientTop
+  const dx = frame.offsetLeft + frame.clientLeft * scale
+  const dy = frame.offsetTop + frame.clientTop * scale
   return {
     position,
     vertical,
-    size,
-    left: dx + (vertical ? edge : crossStart),
-    top: dy + (vertical ? crossStart : edge),
-    length: crossEnd - crossStart,
-    buttonLeft: dx + (vertical ? buttonEdge : cross) - radius,
-    buttonTop: dy + (vertical ? cross : buttonEdge) - radius,
+    size: buttonSize,
+    left: dx + (vertical ? edge : crossStart) * scale,
+    top: dy + (vertical ? crossStart : edge) * scale,
+    length: (crossEnd - crossStart) * scale,
+    buttonLeft: dx + (vertical ? buttonEdge : cross) * scale - buttonSize / 2,
+    buttonTop: dy + (vertical ? cross : buttonEdge) * scale - buttonSize / 2,
   }
 }

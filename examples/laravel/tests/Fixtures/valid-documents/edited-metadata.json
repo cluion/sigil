@@ -49,7 +49,14 @@
       }
     ]
   },
-  "meta": { "title": "活動頁", "device": "mobile", "updatedAt": "2026-10-23T10:30:00.000Z" },
+  "meta": {
+    "title": "活動頁",
+    "device": "mobile",
+    "updatedAt": "2026-10-23T10:30:00.000Z",
+    "canonicalUrl": "https://events.example.com/workshop?session=spring",
+    "shareImageUrl": "https://images.example.com/workshop.png",
+    "shareImageAlt": "活動海報"
+  },
   "stylesheets": [
     {
       "id": "event-styles",

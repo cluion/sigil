@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import type { SigilApp } from '@cluion/sigil-app'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import type { SigilEditor } from '@cluion/sigil'
+import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 // Trace snapshots would inject JavaScript into the scriptless preview.
@@ -15,6 +16,65 @@ const activityKey = 'sigil-demo-activity-v1'
 const pigment = { 'background-color': '#254d63', color: '#ffffff', 'border-radius': '18px' }
 const beforeColors = ['rgb(250, 238, 214)', 'rgb(231, 240, 237)']
 const brushed = 'rgb(37, 77, 99)'
+
+test('SDK previews copied styles on the same component and refreshes after a live edit', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const panel = page.locator('.sigil-sdk-settings')
+  const heading = canvas(page).getByRole('heading', { name: 'Workshop agenda', exact: true })
+  await panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }).press('Enter')
+  await page.locator('.sigil-viewport-width-trigger').press('Enter')
+  const width = page.getByRole('dialog', { name: 'Canvas width', exact: true })
+  await width.getByRole('spinbutton').fill('420')
+  await width.getByRole('spinbutton').press('Enter')
+  await expect(width).toBeHidden()
+  const transfer = panel.locator('.sigil-style-transfer')
+  await button(transfer, 'Copy styles').press('Enter')
+  const update = (size: string) =>
+    page.evaluate((size) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+      engine.update('heading', { responsiveStyles: { mobile: { 'font-size': size } } })
+    }, size)
+  await update('28px')
+  await expect(heading).toHaveCSS('font-size', '28px')
+  const inspect = button(transfer, 'Preview styles')
+  await inspect.press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'Preview style application', exact: true })
+  const iframe = dialog.locator('iframe[title="Style preview"]')
+  const projectedSize = () =>
+    expect.poll(() =>
+      iframe.evaluate((node: HTMLIFrameElement) => {
+        const title = node.contentDocument?.querySelector('[data-sigil-id="heading"]')
+        return title && node.contentWindow!.getComputedStyle(title).fontSize
+      }),
+    )
+  await projectedSize().toBe('16px')
+  await expect(iframe).toHaveCSS('width', '420px')
+  await expect(heading).toHaveCSS('font-size', '28px')
+  await update('26px')
+  await expect(dialog.getByRole('status')).toHaveText(
+    'The page changed. Preview again to see the latest styles.',
+  )
+  await expect(iframe).toHaveCount(0)
+  const apply = button(dialog, 'Apply styles')
+  await expect(apply).toBeDisabled()
+  const preview = button(dialog, 'Preview changes')
+  await expect(preview).toBeFocused()
+  await preview.press('Enter')
+  await button(dialog, 'Before').press('Enter')
+  await projectedSize().toBe('26px')
+  await button(dialog, 'After').press('Enter')
+  await projectedSize().toBe('16px')
+  await apply.press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(heading).toHaveCSS('font-size', '16px')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  await expect(heading).toHaveCSS('font-size', '26px')
+  expect(errors).toEqual([])
+})
 
 function studioDoc(): SigilDoc {
   function card(id: string, content: string, color: string): ComponentNode {
@@ -231,8 +291,8 @@ test('Studio 依路徑挑選兩張同名卡，以手機外觀一次套用、復�
   await search.fill('晚間場')
   await row('晚間場').press('Space')
   await expect(row('晚間場')).toBeChecked()
-  await button(dialog, '查看已選（2）').click()
-  await expect(search).toBeHidden()
+  await button(dialog, '查看已選（2）').press('Enter')
+  await expect(dialog.getByRole('searchbox', { name: '搜尋已選元件' })).toBeFocused()
   await expect(dialog.getByRole('checkbox', { name: '報名卡', exact: true })).toHaveCount(2)
   await expect(row('上午場')).toBeChecked()
   await expect(row('晚間場')).toBeChecked()
@@ -575,6 +635,15 @@ test('英文 SDK 可鍵盤預覽並批次套用字級，取消保留原稿與焦
   })
   const search = dialog.getByRole('searchbox', { name: 'Search components' })
   const reserve = canvas(page).getByText('Reserve a place', { exact: true })
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+    engine.update('reserve-0', {
+      responsiveStyles: { mobile: { 'font-size': '18px', color: '#b91c1c' } },
+    })
+  })
+  const root = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON().root)
+  const baseline = await root()
   const original = await reserve.evaluateAll((items) =>
     items.map((el) => getComputedStyle(el).fontSize),
   )
@@ -609,11 +678,86 @@ test('英文 SDK 可鍵盤預覽並批次套用字級，取消保留原稿與焦
   await expect(button(dialog, 'Apply to 0 components')).toBeDisabled()
   await search.fill('Reserve a place')
   await button(dialog, 'Select matches (2)').press('Enter')
+  await dialog
+    .getByRole('combobox', { name: 'Apply on devices' })
+    .selectOption('desktop+tablet+mobile')
+  const impact = dialog.locator('.sigil-style-target-device-impact')
+  const impactToggle = impact.locator('summary')
+  await expect(impactToggle).toHaveText('Changes by device')
+  await impactToggle.press('Enter')
+  async function expectImpact(expected: string[]) {
+    await expect(impact.getByRole('definition')).toHaveText(expected)
+  }
+  await expectImpact([
+    'Writes to 2 components',
+    '2 components inherit updates',
+    'Writes to 1 component · 1 component inherits updates',
+  ])
+  expect(await root()).toEqual(baseline)
+  await expect(button(dialog, 'Apply to 2 components')).toBeEnabled()
+  await preview.press('Enter')
+  await expect(impactToggle).toBeVisible()
+  await expect(impact).toHaveJSProperty('open', true)
+  const device = dialog.getByRole('combobox', { name: 'Preview device' })
+  await expect(device).toHaveValue('tablet')
+  expect(Math.round((await device.boundingBox())!.height)).toBeGreaterThanOrEqual(44)
+  await expect
+    .poll(() => readPreview(frame, firstReserve))
+    .toMatchObject({ width: 612, size: '24px' })
+  await device.selectOption('mobile')
+  await expect
+    .poll(() => readPreview(frame, firstReserve))
+    .toMatchObject({ width: 375, size: '24px' })
+  await button(dialog, 'Before').press('Enter')
+  await expect.poll(() => readPreview(frame, firstReserve)).toMatchObject({ size: '18px' })
+  await button(dialog, 'Next component').press('Enter')
+  await button(dialog, 'Actual size').press('Enter')
+  await expect.poll(() => readPreview(frame)).toMatchObject({ id: 'reserve-1' })
+  const firstCheck = dialog.locator('[data-style-target="reserve-0"] input')
+  const secondCheck = dialog.locator('[data-style-target="reserve-1"] input')
+  const back = button(dialog, 'Back to selection')
+  await back.press('Enter')
+  await firstCheck.uncheck()
+  await expectImpact([
+    'Writes to 1 component',
+    '1 component inherits updates',
+    '1 component inherits updates',
+  ])
+  await preview.press('Enter')
+  await expect(device).toHaveValue('mobile')
+  await expect(button(dialog, 'Before')).toBeFocused()
+  await expect(button(dialog, 'Actual size')).toHaveAttribute('aria-pressed', 'true')
+  await expect.poll(() => readPreview(frame)).toMatchObject({ id: 'reserve-1', width: 375 })
+  await back.press('Enter')
+  await firstCheck.check()
+  await secondCheck.uncheck()
+  await preview.press('Enter')
+  await expect.poll(() => readPreview(frame)).toMatchObject({ id: 'reserve-0', size: '18px' })
+  await back.press('Enter')
+  await secondCheck.check()
+  await preview.press('Enter')
+  await device.selectOption('desktop')
+  await button(dialog, 'After').press('Enter')
+  await expect
+    .poll(() => readPreview(frame, firstReserve))
+    .toMatchObject({ width: 1024, size: '24px' })
+  await capture(page, info, 'preview-sdk-device-scope')
+  expect(await root()).toEqual(baseline)
   await button(dialog, 'Apply to 2 components').press('Enter')
   await expect(dialog).toBeHidden()
   expect(
     await reserve.evaluateAll((items) => items.map((el) => getComputedStyle(el).fontSize)),
   ).toEqual([expectedSize, expectedSize])
+  const written = (await root()).children!.filter(({ id }) => id.startsWith('reserve-'))
+  expect(written.map(({ style }) => style?.['font-size'])).toEqual(['24px', '24px'])
+  expect(written.map(({ responsiveStyles }) => responsiveStyles?.tablet)).toEqual([
+    undefined,
+    undefined,
+  ])
+  expect(written[0]!.responsiveStyles?.mobile).toEqual({ 'font-size': '24px', color: '#b91c1c' })
+  expect(written[1]!.responsiveStyles?.mobile).toBeUndefined()
+  await page.keyboard.press('ControlOrMeta+z')
+  expect(await root()).toEqual(baseline)
   expect(errors).toEqual([])
 })
 
@@ -628,7 +772,15 @@ test('搜尋超過一頁的卡片時，顯示更多與勾選全部相符元件�
     content: '留意第 ' + (index + 1) + ' 場的報到時間',
     style: { 'background-color': '#edf3f4' },
   }))
-  doc.root.children!.push({ id: 'schedule', name: '完整議程', type: 'section', children: cards })
+  doc.root.children!.push({
+    id: 'schedule',
+    name: '完整議程',
+    type: 'section',
+    children: [
+      ...cards.slice(0, 80),
+      { id: 'hold', name: '待更新', type: 'section', children: cards.slice(80) },
+    ],
+  })
   await page.addInitScript(({ key, doc }) => localStorage.setItem(key, JSON.stringify(doc)), {
     key: activityKey,
     doc,
@@ -646,15 +798,37 @@ test('搜尋超過一頁的卡片時，顯示更多與勾選全部相符元件�
   await button(dialog, '顯示更多元件').press('Enter')
   await expect.poll(() => shown.count()).toBeGreaterThan(initial)
   await button(dialog, '勾選相符元件（87）').press('Enter')
+  const list = dialog.locator('.sigil-style-target-scroll')
+  const shownBefore = await shown.count()
+  await list.evaluate((el) => (el.scrollTop = 180))
+  const lastCard = dialog.getByRole('checkbox', { name: '行前通知 87', exact: true })
+  await button(dialog, '查看已選（87）').press('Enter')
+  const reviewSearch = dialog.getByRole('searchbox', { name: '搜尋已選元件', exact: true })
+  await expect(reviewSearch).toBeFocused()
+  await expect(reviewSearch).toHaveValue('')
+  await reviewSearch.fill('待更新')
+  await expect(shown).toHaveCount(7)
+  await reviewSearch.press('ArrowDown')
+  await expect(dialog.getByRole('checkbox', { name: '行前通知 81', exact: true })).toBeFocused()
+  await button(dialog, '取消勾選相符元件（7）').press('Enter')
+  await expect(shown).toHaveCount(0)
+  await expect(reviewSearch).toBeFocused()
+  const review = button(dialog, '查看已選（80）')
+  await review.press('Enter')
+  await expect(search).toHaveValue('行前通知')
+  await expect(shown).toHaveCount(shownBefore)
+  await expect.poll(() => list.evaluate((el) => el.scrollTop)).toBe(180)
   await search.fill('行前通知 87')
-  await expect(dialog.getByRole('checkbox', { name: '行前通知 87', exact: true })).toBeChecked()
+  await expect(lastCard).not.toBeChecked()
+  await review.press('Enter')
+  await expect(reviewSearch).toHaveValue('待更新')
   const bg = () =>
     canvas(page)
       .locator('[data-sigil-id^="notice-"]')
       .evaluateAll((nodes) => nodes.map((el) => getComputedStyle(el).backgroundColor))
-  await button(dialog, '套用至 87 個元件').press('Enter')
+  await button(dialog, '套用至 80 個元件').press('Enter')
   await expect(dialog).toBeHidden()
-  expect(await bg()).toEqual(Array.from({ length: 87 }, () => brushed))
+  expect(await bg()).toEqual(cards.map((_, index) => (index < 80 ? brushed : 'rgb(237, 243, 244)')))
   await button(page, '復原').click()
   expect(await bg()).toEqual(Array.from({ length: 87 }, () => 'rgb(237, 243, 244)'))
   await expect(button(page, '復原')).toBeDisabled()
@@ -673,6 +847,17 @@ test.describe('320px 手機', () => {
       search = dialog.getByRole('searchbox')
     await search.fill('報名卡')
     await button(dialog, '勾選相符元件（2）').tap()
+    const review = button(dialog, '查看已選（2）')
+    await review.tap()
+    const reviewSearch = dialog.getByRole('searchbox', { name: '搜尋已選元件', exact: true })
+    await reviewSearch.tap()
+    await reviewSearch.fill('上午場')
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    await expect(dialog.getByRole('checkbox')).toBeChecked()
+    await expect(reviewSearch).toBeInViewport({ ratio: 1 })
+    await capture(page, info, 'compact-review')
+    await review.tap()
+    await expect(search).toHaveValue('報名卡')
     const submit = button(dialog, '套用至 2 個元件')
     for (const control of [search, submit, button(dialog, '取消')]) {
       await expect(control).toBeInViewport({ ratio: 1 })
@@ -733,6 +918,16 @@ test.describe('320px 手機', () => {
     await batch(page).tap()
     await search.fill('報名卡')
     await button(dialog, '勾選相符元件（2）').tap()
+    const devices = dialog.getByRole('combobox', { name: '套用裝置', exact: true })
+    await devices.selectOption('desktop+tablet+mobile')
+    const impact = dialog.locator('.sigil-style-target-device-impact')
+    const impactToggle = impact.locator('summary')
+    await impactToggle.tap()
+    await expect(impact.getByRole('term')).toHaveText(['桌面', '平板', '手機'])
+    await expect(submit).toBeInViewport({ ratio: 1 })
+    await capture(page, info, 'compact-device-impact')
+    await devices.selectOption('tablet')
+    await expect(impact).toBeHidden()
     await submit.tap()
     expect(await colors(page)).toEqual([brushed, brushed])
     await expect(page.locator('[data-compact-panel="settings"]')).toBeVisible()

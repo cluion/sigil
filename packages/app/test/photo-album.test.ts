@@ -56,6 +56,28 @@ describe('insertPhotoAlbum', () => {
     expect(grid.responsiveStyles?.tablet).toBeUndefined()
   })
 
+  it('exports a shared crop using the original sources and retains native editable photos', () => {
+    const engine = makeEngine()
+    expect(insertPhotoAlbum(engine, photos, { ...defaults, layout: { photoRatio: '4 / 3' } })).toBe(
+      true,
+    )
+    const album = engine.getTree().children![0]!
+    expect(album.children?.map((figure) => figure.children?.[0]?.style?.['aspect-ratio'])).toEqual([
+      '4 / 3',
+      '4 / 3',
+      '4 / 3',
+    ])
+    const html = new DOMParser().parseFromString(toHTML(engine.toJSON()), 'text/html')
+    expect(
+      [...html.querySelectorAll('figure > img')].map((img) => [
+        img.getAttribute('src'),
+        img.getAttribute('alt'),
+        (img as HTMLImageElement).style.getPropertyValue('aspect-ratio'),
+        (img as HTMLImageElement).style.objectFit,
+      ]),
+    ).toEqual(photos.map((photo) => [photo.item.url, photo.alt, '4 / 3', 'cover']))
+  })
+
   it('keeps the existing selection and history when admission fails on the last photo', () => {
     const engine = makeEngine()
     engine.select('page')

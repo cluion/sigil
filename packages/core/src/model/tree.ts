@@ -2,6 +2,7 @@ import type { Attrs, ComponentNode, ComponentUpdate } from './types.js'
 import { createId } from './id.js'
 import { DEVICES } from './device-visibility.js'
 import { assertContentsSource } from './contents-source.js'
+import { containsNativeForm, wouldNestForm } from './native-form.js'
 import { mergeResponsiveStyles, mergeStyle } from './responsive-style.js'
 
 /**
@@ -91,6 +92,8 @@ export function insertNode(
   node: ComponentNode,
   index?: number,
 ): ComponentNode {
+  if (containsNativeForm(node) && wouldNestForm(findComponentPath(root, parentId), node))
+    return root
   return updateAlongPath(root, parentId, (n) => {
     const children = n.children ? [...n.children] : []
     children.splice(index ?? children.length, 0, node)
@@ -225,7 +228,9 @@ export function moveNode(
 
   const destination = findNode(root, newParentId)
   if (!destination || destination.locked || findNode(node, newParentId)) return root
-  return insertNode(removeNode(root, id), newParentId, node, index)
+  const detached = removeNode(root, id)
+  const moved = insertNode(detached, newParentId, node, index)
+  return moved === detached ? root : moved
 }
 
 /**
@@ -243,6 +248,25 @@ export function cloneWithNewIds(
     if (source.hiddenOn) copy.hiddenOn = [...source.hiddenOn]
     if (source.contentsSource) links.push(copy)
     if (source.children) copy.children = source.children.map(clone)
+    // A generated name belongs to the original fieldset. Give its duplicate a separate selection.
+    if (
+      source.tagName === 'fieldset' &&
+      source.attributes?.['data-sigil-radio-group'] === 'v1' &&
+      source.attributes.name === source.id
+    ) {
+      copy.attributes = { ...source.attributes, name: copy.id }
+      for (const row of copy.children ?? []) {
+        if (row.tagName !== 'label') continue
+        for (const input of row.children ?? []) {
+          if (
+            input.tagName === 'input' &&
+            input.attributes?.type === 'radio' &&
+            input.attributes.name === source.id
+          )
+            input.attributes = { ...input.attributes, name: copy.id }
+        }
+      }
+    }
     return copy
   }
   const cloned = clone(node)

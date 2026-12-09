@@ -1,5 +1,10 @@
 import { createApp } from '@cluion/sigil-app'
-import { basicBlockDefs, blockImage, marketingBlockDefs } from '@cluion/sigil-blocks'
+import {
+  basicBlockDefs,
+  blockImage,
+  marketingBlockDefs,
+  navigationBlockDef,
+} from '@cluion/sigil-blocks'
 import { findNode, type ProjectStore, type SigilDoc } from '@cluion/sigil-core'
 import {
   activityTemplateTitle,
@@ -8,12 +13,14 @@ import {
 import { addPhoto, listPhotos, localPhotoSize, PhotoError } from './local-photos'
 import { createLocalTemplates } from './local-templates'
 import { decodeDraft, encodeDraft } from './photo-draft'
-import { currentDraftName, draftKey, mountDraftNavigation } from './local-pages'
+import { currentDraftName, draftKey, listDraftLinkPages, mountDraftNavigation } from './local-pages'
 import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
 import {
   acceptsColorValue,
   acceptsImageAttribute,
   acceptsSpacingValue,
+  acceptsStyleDeclaration,
+  acceptsTypographyValue,
 } from '../../examples/laravel/resources/js/document-validation'
 import { createActivityDownload } from '../../examples/laravel/resources/js/activity-download'
 import { observeWorkspaceTheme } from '../../examples/laravel/resources/js/workspace-theme'
@@ -106,6 +113,8 @@ async function openActivity(): Promise<void> {
     return
   }
   const doc = stored ?? createActivityDocument(pageName ?? activityTemplateTitle, coverUrl)
+  let savedTitle = pageName ?? activityTitle(doc)
+  let workspaceLabel = ''
   if (storageWarning) {
     reportError(storageWarning)
     document.getElementById('storage-guide')!.hidden = true
@@ -114,7 +123,11 @@ async function openActivity(): Promise<void> {
   const app = createApp({
     mount: '#sigil-root',
     doc,
+    selectionPinStorageKey: draftKey(pageName),
+    colorPinStorageKey: 'activity-demo',
+    workspaceSessionStorageKey: draftKey(pageName),
     store,
+    linkPages: { list: (signal) => listDraftLinkPages(pageName, signal) },
     templates: createLocalTemplates((missing) => {
       const [first] = missing
       const affected =
@@ -134,9 +147,17 @@ async function openActivity(): Promise<void> {
       )
     },
     acceptsSpacingValue,
+    acceptsStyleDeclaration,
+    acceptsTypographyValue,
     assets: {
       async list() {
-        const cover = { id: 'workshop-cover', url: coverUrl, name: '工作坊版畫照片' }
+        const cover = {
+          id: 'workshop-cover',
+          url: coverUrl,
+          name: '工作坊版畫照片',
+          width: 1200,
+          height: 800,
+        }
         try {
           return [cover, ...(await listPhotos())]
         } catch {
@@ -157,6 +178,7 @@ async function openActivity(): Promise<void> {
         block.id === 'image' ? { ...block, create: coverBlock, preview: coverBlock } : block,
       ),
       ...marketingBlockDefs,
+      navigationBlockDef,
     ],
     messages: {
       zh: {
@@ -186,7 +208,8 @@ async function openActivity(): Promise<void> {
       afterSave(saved) {
         feedback.hidden = true
         conflictAction.hidden = true
-        showTitle(saved)
+        savedTitle = pageName ?? activityTitle(saved)
+        showTitle()
       },
       onSaveError(error) {
         reportError(
@@ -201,17 +224,35 @@ async function openActivity(): Promise<void> {
     },
   })
 
-  function showTitle(documentSnapshot: SigilDoc): void {
-    const title = pageName ?? activityTitle(documentSnapshot)
+  function showTitle(): void {
+    const title = workspaceLabel || savedTitle
     workspaceTitle.textContent = title
     workspaceTitle.title = title
     document.title = `${title} — Sigil`
     app.setDocumentTitle(title)
   }
 
-  showTitle(doc)
-  mountDraftNavigation(app, pageName, (name) =>
-    JSON.stringify(createActivityDocument(name, coverUrl)),
+  showTitle()
+  const initialUrl = new URL(location.href)
+  const component = initialUrl.searchParams.get('component')
+  const device = initialUrl.searchParams.get('component-device')
+  if (component !== null) {
+    initialUrl.searchParams.delete('component')
+    initialUrl.searchParams.delete('component-device')
+    history.replaceState(history.state, '', initialUrl)
+    app.revealComponent(
+      component,
+      device === 'desktop' || device === 'tablet' || device === 'mobile' ? device : undefined,
+    )
+  }
+  mountDraftNavigation(
+    app,
+    pageName,
+    (name) => JSON.stringify(createActivityDocument(name ?? activityTemplateTitle, coverUrl)),
+    (label) => {
+      workspaceLabel = label
+      showTitle()
+    },
   )
 }
 

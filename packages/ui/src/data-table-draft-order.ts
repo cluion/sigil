@@ -3,10 +3,41 @@ import type { DataTableDraft } from './data-table-model.js'
 export type DataTableAxis = 'row' | 'column'
 export type DataTableSortType = 'text' | 'number' | 'time'
 export type DataTableSortDirection = 'ascending' | 'descending'
+interface DataTableSortRule {
+  column: number
+  type: DataTableSortType
+  direction: DataTableSortDirection
+}
 export type DataTableOrderEdit =
   | { kind: 'insert'; anchor: number; side: 'before' | 'after' }
+  | { kind: 'duplicate'; source: number }
   | { kind: 'move'; source: number; anchor: number; side: 'before' | 'after' }
   | { kind: 'remove'; source: number }
+
+function duplicateDataTableItem(draft: DataTableDraft, axis: DataTableAxis, sourceIndex: number) {
+  const index = sourceIndex + 1
+  if (axis === 'row') {
+    const source = draft.rows[sourceIndex]!
+    const rows = draft.rows.slice()
+    rows.splice(index, 0, {
+      styleSourceId: source.id ?? source.styleSourceId,
+      cells: source.cells.slice(),
+    })
+    return { draft: { ...draft, rows }, index }
+  }
+  const source = draft.headers[sourceIndex]!
+  const headers = draft.headers.slice()
+  headers.splice(index, 0, {
+    styleSourceId: source.id ?? source.styleSourceId,
+    text: source.text,
+  })
+  const rows = draft.rows.map((row) => {
+    const cells = row.cells.slice()
+    cells.splice(index, 0, cells[sourceIndex]!)
+    return { ...row, cells }
+  })
+  return { draft: { ...draft, headers, rows }, index }
+}
 
 /** Reorder the draft using the same column positions for every row and its headers. */
 export function editDataTableOrder(
@@ -18,6 +49,7 @@ export function editDataTableOrder(
   const inBounds = (index: number) => Number.isInteger(index) && index >= 0 && index < length
   if ('source' in edit && !inBounds(edit.source)) return
   if ('anchor' in edit && !inBounds(edit.anchor)) return
+  if (edit.kind === 'duplicate') return duplicateDataTableItem(draft, axis, edit.source)
 
   // An empty slot denotes a new item without a persisted component ID.
   const order: (number | undefined)[] = Array.from({ length }, (_, index) => index)
@@ -86,46 +118,72 @@ function sortTime(value: string): number | undefined {
     return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3] ?? 0)
 }
 
-/** Preview the order without editing any data. Empty, invalid and tied values keep their relative order. */
+function readSortColumn(
+  draft: DataTableDraft,
+  { column, type, direction }: DataTableSortRule,
+  collator: Intl.Collator,
+) {
+  function read<Key>(
+    parse: (value: string) => Key | undefined,
+    compare: (a: Key, b: Key) => number,
+  ) {
+    let blank = 0
+    let invalid = 0
+    const keys = draft.rows.map((row) => {
+      const value = (row.cells[column] ?? '').normalize('NFKC').trim()
+      if (!value) {
+        blank++
+        return undefined
+      }
+      const key = parse(value)
+      if (key === undefined) invalid++
+      return key
+    })
+    const sign = direction === 'ascending' ? 1 : -1
+    return {
+      blank,
+      invalid,
+      hasValue: (index: number) => keys[index] !== undefined,
+      compare(left: number, right: number) {
+        const a = keys[left]
+        const b = keys[right]
+        if (a === undefined || b === undefined)
+          return Number(a === undefined) - Number(b === undefined)
+        return sign * compare(a, b)
+      },
+    }
+  }
+  if (type === 'number') return read(sortNumber, compareDecimal)
+  if (type === 'time') return read(sortTime, (a, b) => a - b)
+  return read((value) => value, collator.compare)
+}
+
+/** Preview the order, using the second column to break ties between valid first-column values. */
 export function previewDataTableSort(
   draft: DataTableDraft,
   column: number,
   type: DataTableSortType,
   direction: DataTableSortDirection,
   collator: Intl.Collator,
+  tieBreaker?: DataTableSortRule,
 ) {
-  if (!Number.isInteger(column) || column < 0 || column >= draft.headers.length) return
-  function sort<Key>(
-    parse: (value: string) => Key | undefined,
-    compare: (a: Key, b: Key) => number,
-  ) {
-    let blank = 0
-    let invalid = 0
-    const sorted = draft.rows.map((row, index) => {
-      const value = (row.cells[column] ?? '').normalize('NFKC').trim()
-      if (!value) {
-        blank++
-        return { index, key: undefined }
-      }
-      const key = parse(value)
-      if (key === undefined) invalid++
-      return { index, key }
-    })
-    const sign = direction === 'ascending' ? 1 : -1
-    sorted.sort((a, b) => {
-      if (a.key === undefined || b.key === undefined)
-        return Number(a.key === undefined) - Number(b.key === undefined) || a.index - b.index
-      return sign * compare(a.key, b.key) || a.index - b.index
-    })
-    const order = sorted.map(({ index }) => index)
-    return {
-      order,
-      moved: order.filter((index, position) => index !== position).length,
-      blank,
-      invalid,
-    }
+  const validColumn = (index: number) =>
+    Number.isInteger(index) && index >= 0 && index < draft.headers.length
+  if (!validColumn(column)) return
+  if (tieBreaker && (!validColumn(tieBreaker.column) || tieBreaker.column === column)) return
+  const primary = readSortColumn(draft, { column, type, direction }, collator)
+  const secondary = tieBreaker && readSortColumn(draft, tieBreaker, collator)
+  const order = draft.rows.map((_, index) => index)
+  order.sort((left, right) => {
+    const first = primary.compare(left, right)
+    if (first) return first
+    if (secondary && primary.hasValue(left)) return secondary.compare(left, right) || left - right
+    return left - right
+  })
+  return {
+    order,
+    moved: order.filter((index, position) => index !== position).length,
+    blank: primary.blank,
+    invalid: primary.invalid,
   }
-  if (type === 'number') return sort(sortNumber, compareDecimal)
-  if (type === 'time') return sort(sortTime, (a, b) => a - b)
-  return sort((value) => value, collator.compare)
 }

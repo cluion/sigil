@@ -186,6 +186,61 @@ it('一般換圖視窗與單張插入保留原操作；相簿僅在宿主提供�
   expect(onPick).toHaveBeenCalledExactlyOnceWith(old)
 })
 
+it('依排序全選跨批次的相符照片，取消此範圍後可取回圖說草稿', async () => {
+  const photos = Array.from({ length: 42 }, (_, index) => ({
+    id: 'catalog-' + (42 - index),
+    name: 'Catalog ' + (42 - index),
+    url: '/catalog-' + (42 - index) + '.jpg',
+  }))
+  const duplicate = { ...photos[0]!, id: 'duplicate', name: 'Catalog duplicate' }
+  const { dialog, button, field, rows, onPick, onInsertGallery } = open({
+    assets: { list: () => [old, ...photos, duplicate] },
+  })
+  await vi.waitFor(() => expect(button('[data-media-index="0"]')).toBeTruthy())
+  const select = button('[data-media-album-select-results]')
+  const clear = button('[data-media-album-clear-results]')
+  const review = button('[data-media-album-open]')
+  const search = field('input[type=search]')
+  const order = dialog.querySelector<HTMLSelectElement>('.sigil-media-order select')!
+  const input = (control: HTMLInputElement, value: string) => {
+    control.value = value
+    control.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  expect(select.parentElement?.hidden).toBe(true)
+  button('[data-media-album-start]').click()
+  button('[data-media-index="0"]').click()
+  order.value = 'name'
+  order.dispatchEvent(new Event('change'))
+  input(search, 'Catalog')
+  expect(dialog.querySelectorAll('[data-media-index]')).toHaveLength(36)
+  expect(select.textContent).toBe('全選目前結果（42）')
+  select.click()
+  expect(review.textContent).toBe('編排相簿（43）')
+  review.click()
+  expect(rows().map((row) => row.querySelector('strong')!.textContent)).toEqual([
+    '1. Cover',
+    ...Array.from({ length: 42 }, (_, index) => `${index + 2}. Catalog ${index + 1}`),
+  ])
+  const last = () => rows().at(-1)!
+  input(last().querySelector('[data-album-field=alt]')!, 'Blue print')
+  input(last().querySelector('[data-album-field=caption]')!, 'Ink study')
+  button('[data-album-action=back]').click()
+  input(search, 'Catalog 42')
+  expect(clear.textContent).toBe('取消選取目前結果（1）')
+  clear.click()
+  expect(review.textContent).toBe('編排相簿（42）')
+  expect(button('[data-media-index="0"]').getAttribute('aria-pressed')).toBe('false')
+  select.click()
+  review.click()
+  expect(rows()).toHaveLength(43)
+  expect(last().querySelector<HTMLInputElement>('[data-album-field=alt]')?.value).toBe('Blue print')
+  expect(last().querySelector<HTMLInputElement>('[data-album-field=caption]')?.value).toBe(
+    'Ink study',
+  )
+  expect(onPick).not.toHaveBeenCalled()
+  expect(onInsertGallery).not.toHaveBeenCalled()
+})
+
 it('從網址加入相簿會保留替代文字，同樣圖源只加入一次，送出文字錯誤後仍可修稿', async () => {
   const { button, field, onInsertUrl, onInsertGallery, rows, dialog } = open()
   await vi.waitFor(() => expect(button('[data-media-index="0"]')).toBeTruthy())
@@ -287,7 +342,7 @@ it('單檔上傳在選相簿照片時不會換圖，同 ID 換網址時保留舊
   })
   await vi.waitFor(() => expect(button('[data-media-index="0"]')).toBeTruthy())
   button('[data-media-album-start]').click()
-  button('[data-media-index="0"]').click()
+  button('[data-media-album-select-results]').click()
   choose('replacement.jpg')
   await vi.waitFor(() => expect(button('[data-batch-action=preview]')).toBeTruthy())
   expect(onPick).not.toHaveBeenCalled()

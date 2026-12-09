@@ -1,6 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
+import type { SigilApp } from '@cluion/sigil-app'
+import { pathToFileURL } from 'node:url'
 import { prepareDemo } from './demo-fixture'
 
 // The comparison frames disable scripts, including Playwright's DOM snapshots.
@@ -74,6 +76,37 @@ async function applyWidth(page: Page, width: number) {
   await expectViewport(page, width)
 }
 
+test('SDK reopens its scoped workspace in the same tab and ignores a different document', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&workspace-session=agenda-test')
+  await applyWidth(page, 485)
+  const heading = canvas(page).getByRole('heading', { name: 'Workshop agenda' })
+  const zoom = page.getByRole('combobox', { name: 'Editing zoom' })
+  await zoom.selectOption('1.5')
+  await page.getByRole('treeitem', { name: 'Workshop agenda', exact: true }).press('Enter')
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+
+  await page.reload()
+  await expectViewport(page, 485)
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+  await expect(zoom).toHaveValue('1.5')
+
+  await page.addInitScript(() => {
+    const key = 'sigil:workspace-session:agenda-test'
+    const saved = JSON.parse(sessionStorage.getItem(key) ?? '{}')
+    sessionStorage.setItem(key, JSON.stringify({ ...saved, rootId: 'different-document' }))
+  })
+  await page.reload()
+  await expect(heading).toBeVisible()
+  await expect(heading).not.toHaveAttribute('data-sigil-selected')
+  await expect(trigger(page)).not.toHaveText('485 px')
+  await expect(zoom).toHaveValue('1')
+  expect(errors).toEqual([])
+})
+
 async function expectViewport(page: Page, width: number) {
   await expect
     .poll(() =>
@@ -91,6 +124,187 @@ async function center(target: Locator) {
   const box = (await target.boundingBox())!
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
 }
+
+async function fittedPoint(page: Page, selector: string) {
+  return page.locator('.sigil-canvas-iframe').evaluate(async (element, selector) => {
+    const frame = element as HTMLIFrameElement
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+    )
+    const bounds = frame.getBoundingClientRect()
+    const item = frame.contentDocument!.querySelector(selector)!.getBoundingClientRect()
+    return {
+      x:
+        bounds.left +
+        ((item.left + item.width / 2 + frame.clientLeft) * bounds.width) / frame.offsetWidth,
+      y:
+        bounds.top +
+        ((item.top + item.height / 2 + frame.clientTop) * bounds.height) / frame.offsetHeight,
+    }
+  }, selector)
+}
+
+for (const surface of ['Studio', 'SDK'] as const) {
+  test(`${surface} keyboard zoom preserves CSS width, selection and inline typing`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1160, height: 820 })
+    const studio = surface === 'Studio'
+    const errors = studio ? await openStudio(page) : await prepareDemo(page)
+    if (!studio) await page.goto('/fixtures/viewport-sdk.html?sections')
+    await applyWidth(page, 1280)
+    const viewport = page.locator('.sigil-canvas-viewport')
+    const overlay = page.locator('.sigil-canvas-overlay')
+    const zoom = page.getByRole('combobox', { name: studio ? '編輯倍率' : 'Editing zoom' })
+    const heading = canvas(page).locator('[data-sigil-id="heading"]')
+    await expect(viewport).toHaveAttribute('aria-keyshortcuts', '= - 0')
+    await viewport.press('Equal')
+    await expect(zoom).toHaveValue('1.25')
+    await expect(viewport).toBeFocused()
+    await page.keyboard.press('Shift+Equal')
+    await expect(zoom).toHaveValue('1.5')
+    await page.keyboard.press('Equal')
+    await page.keyboard.press('Equal')
+    await expect(zoom).toHaveValue('2')
+    await expectViewport(page, 1280)
+    await page.keyboard.press('0')
+    await expect(zoom).toHaveValue('1')
+    await page.keyboard.press('Minus')
+    await expect(zoom).toHaveValue('fit')
+    await expect(viewport).toHaveAttribute('data-viewport-fitted', '')
+    await page.keyboard.press('Equal')
+    await expect(zoom).toHaveValue('1')
+    await expectViewport(page, 1280)
+
+    const box = (await heading.boundingBox())!
+    await page.mouse.click(box.x + 45, box.y + box.height / 2)
+    await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    await expect(overlay).toBeFocused()
+    await page.keyboard.press('Equal')
+    await expect(zoom).toHaveValue('1.25')
+    await expect(overlay).toBeFocused()
+    await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    if (studio) {
+      await expect(button(page, '復原')).toBeDisabled()
+      await expect(button(page, '存檔')).toBeDisabled()
+    }
+    const scaled = (await heading.boundingBox())!
+    const original = await heading.textContent()
+    await page.mouse.dblclick(scaled.x + 45, scaled.y + scaled.height / 2)
+    await expect(heading).toHaveAttribute('contenteditable', 'true')
+    await heading.fill('')
+    await page.keyboard.press('Equal')
+    await page.keyboard.press('Minus')
+    await page.keyboard.press('0')
+    await expect(heading).toHaveText('=-0')
+    await expect(zoom).toHaveValue('1.25')
+    await heading.press('Escape')
+    await expect(heading).toHaveText(original ?? '')
+
+    await button(page, studio ? '預覽' : 'Preview').press('Enter')
+    await expect(zoom).toBeHidden()
+    await expect(viewport).not.toHaveAttribute('aria-keyshortcuts')
+    await viewport.press('Equal')
+    await expect(viewport).not.toHaveAttribute('data-viewport-scale')
+    expect(errors).toEqual([])
+  })
+}
+
+test('鍵盤與滑鼠可平移編輯畫布，並保留選取與草稿', async ({ page }) => {
+  await page.setViewportSize({ width: 1160, height: 760 })
+  const draft = structuredClone(studioDocument)
+  draft.root.children!.push(
+    {
+      id: 'workshop-content',
+      type: 'text',
+      tagName: 'h2',
+      content: '活動內容',
+      style: { 'min-height': '1600px' },
+    },
+    { id: 'end', type: 'text', tagName: 'p', content: '活動頁尾' },
+  )
+  const errors = await openStudio(page, draft)
+  await applyWidth(page, 1280)
+  const frame = canvas(page)
+  const viewport = page.getByRole('region', { name: '編輯畫布', exact: true })
+  const overlay = page.locator('.sigil-canvas-overlay')
+  const heading = frame.getByRole('heading', { name: '工作坊場次' })
+  const content = frame.getByRole('heading', { name: '活動內容' })
+  const position = () =>
+    frame.locator('html').evaluate((el) => ({
+      y: el.ownerDocument.defaultView!.scrollY,
+      end: el.scrollHeight - el.clientHeight,
+    }))
+  const scrollX = () => viewport.evaluate((el) => el.scrollLeft)
+
+  await expect(viewport).toHaveAttribute('tabindex', '0')
+  await viewport.focus()
+  await page.keyboard.press('End')
+  await expect
+    .poll(async () => {
+      const { y, end } = await position()
+      return Math.abs(y - end)
+    })
+    .toBeLessThan(2)
+  await page.keyboard.press('Home')
+  await expect.poll(async () => (await position()).y).toBe(0)
+  await page.keyboard.press('PageDown')
+  await expect.poll(async () => (await position()).y).toBeGreaterThan(200)
+  await page.keyboard.press('PageUp')
+  await expect.poll(async () => (await position()).y).toBe(0)
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(scrollX).toBeGreaterThan(15)
+  await page.keyboard.press('ArrowLeft')
+  await expect.poll(scrollX).toBe(0)
+
+  const title = (await heading.boundingBox())!
+  await page.mouse.click(title.x + 80, title.y + title.height / 2)
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+  await expect(overlay).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect.poll(async () => (await position()).y).toBeGreaterThan(15)
+  await page.keyboard.press('Home')
+  const area = (await content.boundingBox())!
+  const start = { x: area.x + 160, y: area.y + 90 }
+  await page.mouse.move(start.x, start.y)
+  await page.keyboard.down('Space')
+  await expect(overlay).toHaveCSS('cursor', 'grab')
+  await page.mouse.down()
+  await expect(overlay).toHaveCSS('cursor', 'grabbing')
+  await page.mouse.move(start.x - 70, start.y - 75, { steps: 4 })
+  await page.keyboard.up('Space')
+  await page.mouse.up()
+  await expect.poll(scrollX).toBeGreaterThan(55)
+  await expect.poll(async () => (await position()).y).toBeGreaterThan(60)
+
+  const point = await center(viewport)
+  await page.mouse.move(point.x, point.y)
+  await page.mouse.down({ button: 'middle' })
+  await page.mouse.move(point.x - 60, point.y - 70, { steps: 4 })
+  await page.mouse.up({ button: 'middle' })
+  await expect.poll(scrollX).toBeGreaterThan(115)
+  await expect.poll(async () => (await position()).y).toBeGreaterThan(130)
+
+  await page.mouse.move(point.x, point.y)
+  await page.keyboard.down('Space')
+  await page.mouse.down()
+  await page.mouse.move(point.x - 20, point.y - 20)
+  const scrolled = await position()
+  await page.keyboard.press('Escape')
+  await page.mouse.move(point.x - 80, point.y - 80)
+  await page.mouse.up()
+  await page.keyboard.up('Space')
+  expect(await position()).toEqual(scrolled)
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+  await page.mouse.click(point.x, point.y)
+  await expect(content).toHaveAttribute('data-sigil-selected', '1')
+  await expect(button(page, '復原')).toBeDisabled()
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expectViewport(page, 1280)
+  expect(errors).toEqual([])
+})
 
 test('Studio 即時拖曳預覽寬度，Escape 還原裝置預設，放開保留尺寸', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -172,6 +386,705 @@ test('SDK 預覽寬度可用鍵盤微調，並在窄工作區保留數值設定�
   const field = await openWidth(page)
   await expect(field).toHaveValue('590')
   await field.press('Escape')
+  expect(errors).toEqual([])
+})
+
+test('SDK 以鍵盤切換符合工作區，宿主改變大小後仍保留指定寬度及橫向位置', async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections=1')
+  await button(page, 'Preview').press('Enter')
+  await applyWidth(page, 1280)
+  const fit = button(page, 'Fit to workspace')
+  const viewport = page.locator('.sigil-canvas-viewport')
+  await viewport.evaluate((el) => (el.scrollLeft = 280))
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBe(280)
+  await fit.press('Enter')
+  await expect(fit).toHaveAttribute('aria-pressed', 'true')
+  await expect(fit).toBeFocused()
+  await expect(viewport).toHaveAttribute('data-viewport-fitted', '')
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBe(0)
+  await expectViewport(page, 1280)
+  await page.setViewportSize({ width: 740, height: 820 })
+  await expect
+    .poll(async () => {
+      const frame = (await page.locator('.sigil-canvas-iframe').boundingBox())!
+      const workspace = (await viewport.boundingBox())!
+      return Math.abs(frame.width - workspace.width)
+    })
+    .toBeLessThan(2)
+  await expectViewport(page, 1280)
+  await fit.press('Space')
+  await expect(fit).toHaveAttribute('aria-pressed', 'false')
+  await expect(viewport).not.toHaveAttribute('data-viewport-fitted')
+  await expect.poll(() => viewport.evaluate((el) => el.scrollLeft)).toBe(280)
+  await expectViewport(page, 1280)
+  expect(errors).toEqual([])
+})
+
+test('SDK preview at 200% keeps the mobile CSS width and reveals a linked control on the right', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 420, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'faq-link',
+          type: 'text',
+          tagName: 'a',
+          content: 'Go to FAQs',
+          attributes: { href: '#faq' },
+        },
+        { id: 'spacer', type: 'section', style: { 'min-height': '900px' } },
+        {
+          id: 'end-row',
+          type: 'section',
+          style: { display: 'flex', 'justify-content': 'flex-end' },
+          children: [
+            {
+              id: 'faq',
+              type: 'section',
+              tagName: 'details',
+              attributes: { id: 'faq' },
+              style: { width: '120px' },
+              children: [
+                { id: 'summary', type: 'text', tagName: 'summary', content: 'Read FAQs' },
+                { id: 'notes', type: 'text', tagName: 'p', content: 'Entry details' },
+              ],
+            },
+          ],
+        },
+        { id: 'later', type: 'section', style: { 'min-height': '400px' } },
+      ],
+    })
+  })
+  await button(page, 'Mobile').press('Enter')
+  await button(page, 'Preview').press('Enter')
+  await openWidth(page)
+  const zoom = dialog(page).getByRole('combobox', { name: 'Preview zoom' })
+  await expect(zoom).toHaveValue('1')
+  await zoom.selectOption({ label: '200%' })
+  await button(page, 'Apply').press('Enter')
+  const workspace = page.locator('.sigil-canvas-viewport')
+  const iframe = page.locator('.sigil-canvas-iframe')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+  await expectViewport(page, 375)
+  await expect.poll(async () => (await iframe.boundingBox())!.width).toBe(754)
+  const frame = canvas(page)
+  const summary = frame.locator('summary')
+  await frame.getByRole('link', { name: 'Go to FAQs' }).press('Enter')
+  await expect.poll(() => workspace.evaluate((el) => el.scrollLeft)).toBeGreaterThan(60)
+  await expect(summary).toBeInViewport()
+  const point = await center(summary)
+  expect(point.x).toBeLessThan(420)
+  await page.mouse.click(point.x, point.y)
+  await expect(frame.getByText('Entry details')).toBeVisible()
+
+  await openWidth(page)
+  await expect(zoom).toHaveValue('2')
+  await expect(button(page, 'Use device preset')).toBeHidden()
+  await page.keyboard.press('Escape')
+  await button(page, 'Pick a component to edit').press('Enter')
+  const pickedPoint = await center(summary)
+  await page.mouse.click(pickedPoint.x, pickedPoint.y)
+  await expect(summary).toHaveAttribute('data-sigil-selected', '1')
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await expectViewport(page, 375)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(420)
+  expect(errors).toEqual([])
+})
+
+test('窄版 Studio 可取消倍率草稿，再獨立放大並還原預覽', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const errors = await openStudio(page)
+  await applyWidth(page, 390)
+  const editZoom = page.getByRole('combobox', { name: '編輯倍率' })
+  await expect(editZoom).toHaveValue('1')
+  await expect(editZoom).toBeInViewport({ ratio: 1 })
+  const hitArea = (await editZoom.boundingBox())!
+  expect(Math.min(hitArea.width, hitArea.height)).toBeGreaterThanOrEqual(44)
+  await button(page, '預覽').press('Enter')
+  await expect(editZoom).toBeHidden()
+  await openWidth(page)
+  const zoom = dialog(page).getByRole('combobox', { name: '預覽倍率' })
+  const workspace = page.locator('.sigil-canvas-viewport')
+  await zoom.selectOption({ label: '150%' })
+  await page.keyboard.press('Escape')
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await openWidth(page)
+  await expect(zoom).toHaveValue('1')
+  await zoom.selectOption({ label: '150%' })
+  await button(page, '套用').press('Enter')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.5')
+  await expectViewport(page, 390)
+  const reset = button(page, '還原預覽倍率')
+  await expect(reset).toBeInViewport({ ratio: 1 })
+  await expect(reset).toHaveText('150%')
+  await reset.press('Enter')
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await expectViewport(page, 390)
+  await button(page, '編輯').press('Enter')
+  await openWidth(page)
+  await dialog(page).getByRole('combobox', { name: '編輯倍率' }).selectOption({ label: '125%' })
+  await button(page, '套用').press('Enter')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.25')
+  await expect(editZoom).toHaveValue('1.25')
+  await editZoom.selectOption('fit')
+  await expect(workspace).toHaveAttribute('data-viewport-fitted', '')
+  await openWidth(page)
+  await expect(dialog(page).getByRole('combobox', { name: '編輯倍率' })).toHaveValue('fit')
+  await page.keyboard.press('Escape')
+  await trigger(page).focus()
+  await page.keyboard.press('Tab')
+  await expect(editZoom).toBeFocused()
+  await page.setViewportSize({ width: 1240, height: 840 })
+  await expect(page.locator('.sigil-desktop-canvas-tools').locator(editZoom)).toBeFocused()
+  await editZoom.selectOption({ label: '100%' })
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await expectViewport(page, 390)
+  expect(errors).toEqual([])
+})
+
+test('SDK editing zoom retains CSS width and supports text editing and drag placement', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1240, height: 840 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const initial = await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'edit-title', type: 'text', tagName: 'h2', content: 'Workshop headline' },
+        { id: 'move-note', type: 'text', tagName: 'p', content: 'Move this note' },
+        {
+          id: 'destination',
+          type: 'section',
+          style: { 'min-height': '100px' },
+          children: [{ id: 'destination-title', type: 'text', content: 'Evening session' }],
+        },
+      ],
+    })
+    return engine.toJSON()
+  })
+  await applyWidth(page, 375)
+  const editZoom = page
+    .locator('.sigil-canvas-chrome')
+    .getByRole('combobox', { name: 'Editing zoom' })
+  await editZoom.selectOption({ label: '200%' })
+  const workspace = page.locator('.sigil-canvas-viewport')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+  await expectViewport(page, 375)
+  await openWidth(page)
+  await expect(dialog(page).getByRole('combobox', { name: 'Editing zoom' })).toHaveValue('2')
+  await page.keyboard.press('Escape')
+  expect(
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+    ),
+  ).toEqual(initial)
+
+  const frame = canvas(page)
+  const title = frame.locator('[data-sigil-id="edit-title"]')
+  const titlePoint = await center(title)
+  await page.mouse.dblclick(titlePoint.x, titlePoint.y)
+  await expect(title).toHaveAttribute('contenteditable', 'true')
+  await title.fill('Updated workshop headline')
+  await title.press('Enter')
+  await expect(title).toHaveText('Updated workshop headline')
+  await expect(title).not.toHaveAttribute('contenteditable', 'true')
+
+  const note = frame.locator('[data-sigil-id="move-note"]')
+  const destination = frame.locator('[data-sigil-id="destination"]')
+  const from = await center(note)
+  const to = await center(destination)
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x, to.y, { steps: 10 })
+  await page.mouse.up()
+  await expect(destination.locator(':scope > [data-sigil-id="move-note"]')).toHaveText(
+    'Move this note',
+  )
+  await button(page, 'Preview').press('Enter')
+  await expect(editZoom).toBeHidden()
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await button(page, 'Back to editing').press('Enter')
+  await expect(editZoom).toHaveValue('2')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+  await expectViewport(page, 375)
+  expect(errors).toEqual([])
+})
+
+test('SDK editing fit keeps the wide CSS viewport and can edit a component at the right edge', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 320, height: 740 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const initial = await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'featured-row',
+          type: 'section',
+          style: {
+            display: 'flex',
+            'justify-content': 'flex-end',
+            'align-items': 'flex-start',
+            'min-height': '170px',
+          },
+          children: [
+            {
+              id: 'featured-title',
+              type: 'text',
+              tagName: 'h2',
+              content: 'Featured session',
+              style: { width: '260px' },
+            },
+          ],
+        },
+        { id: 'featured-note', type: 'text', tagName: 'p', content: 'Move this note' },
+        { id: 'body-spacer', type: 'section', style: { 'min-height': '3300px' } },
+      ],
+    })
+    return engine.toJSON()
+  })
+  await applyWidth(page, 1024)
+  const workspace = page.locator('.sigil-canvas-viewport')
+  const iframe = page.locator('.sigil-canvas-iframe')
+  const zoom = page.locator('.sigil-canvas-chrome').getByRole('combobox', { name: 'Editing zoom' })
+  const scrollLeft = () => workspace.evaluate((el) => el.scrollLeft)
+  const fittedWidthError = () =>
+    iframe.evaluate((el) =>
+      Math.abs(el.getBoundingClientRect().width - el.parentElement!.clientWidth),
+    )
+  await workspace.evaluate((el) => (el.scrollLeft = 420))
+  await expect.poll(scrollLeft).toBe(420)
+  await zoom.selectOption('fit')
+  await expect(workspace).toHaveAttribute('data-viewport-fitted', '')
+  await expect.poll(fittedWidthError).toBeLessThan(1)
+  await expect.poll(scrollLeft).toBe(0)
+  await expectViewport(page, 1024)
+  expect(
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+    ),
+  ).toEqual(initial)
+  await zoom.selectOption('1')
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await expect.poll(scrollLeft).toBe(420)
+
+  await zoom.selectOption('fit')
+  await button(page, 'Preview').press('Enter')
+  await expect(workspace).not.toHaveAttribute('data-viewport-fitted')
+  await button(page, 'Back to editing').press('Enter')
+  await expect(zoom).toHaveValue('fit')
+  await page.setViewportSize({ width: 420, height: 740 })
+  await expect(workspace).toHaveAttribute('data-viewport-fitted', '')
+  await expect.poll(fittedWidthError).toBeLessThan(1)
+  const scale = Number(await workspace.getAttribute('data-viewport-scale'))
+  expect(scale).toBeGreaterThan(0)
+  expect(scale).toBeLessThan(1)
+  const frame = canvas(page)
+  const title = frame.locator('[data-sigil-id="featured-title"]')
+  const readY = () => title.evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+  await workspace.press('Home')
+  await expect.poll(readY).toBe(0)
+  await workspace.press('ArrowDown')
+  await expect.poll(async () => Math.abs((await readY()) * scale - 40)).toBeLessThan(1)
+  await workspace.press('Home')
+  await expect.poll(readY).toBe(0)
+
+  const point = await fittedPoint(page, '[data-sigil-id="featured-title"]')
+  expect(point.x).toBeGreaterThan(320)
+  expect(point.x).toBeLessThan(420)
+  await page.mouse.dblclick(point.x, point.y)
+  await expect(title).toHaveAttribute('data-sigil-selected', '1')
+  await expect(title).toHaveAttribute('contenteditable', 'true')
+  await title.fill('Updated featured session')
+  await title.press('Enter')
+  await expect(title).toHaveText('Updated featured session')
+  await expect(title).not.toHaveAttribute('contenteditable', 'true')
+
+  const row = frame.locator('[data-sigil-id="featured-row"]')
+  const note = frame.locator('[data-sigil-id="featured-note"]')
+  const from = await center(note)
+  const to = await center(row)
+  await page.mouse.move(from.x, from.y)
+  await page.mouse.down()
+  await page.mouse.move(to.x, to.y, { steps: 10 })
+  await page.mouse.up()
+  await expect(row.locator(':scope > [data-sigil-id="featured-note"]')).toHaveText('Move this note')
+  await expectViewport(page, 1024)
+  expect(errors).toEqual([])
+})
+
+for (const surface of ['Studio', 'SDK'] as const) {
+  test(`${surface} zoom to selection reveals a small component at 200% and fits a wide section`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 390, height: 790 })
+    const studio = surface === 'Studio'
+    const errors = await prepareDemo(page)
+    await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+    await page.waitForFunction(() => !!(window as unknown as { __sigil?: SigilEditor }).__sigil)
+    const initial = await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor | SigilApp }).__sigil
+      engine.update(engine.getTree().id, {
+        children: [
+          { id: 'intro', type: 'section', style: { 'min-height': '950px' } },
+          {
+            id: 'featured-row',
+            type: 'section',
+            style: { display: 'flex', 'justify-content': 'flex-end', 'min-height': '150px' },
+            children: [
+              {
+                id: 'featured-details',
+                type: 'section',
+                tagName: 'details',
+                style: { width: '222px' },
+                children: [
+                  { id: 'heading', type: 'text', tagName: 'summary', content: 'Featured' },
+                  {
+                    id: 'featured-button',
+                    type: 'text',
+                    tagName: 'button',
+                    content: 'Register',
+                    style: { width: '108px' },
+                  },
+                ],
+              },
+            ],
+          },
+          { id: 'after', type: 'section', style: { 'min-height': '500px' } },
+        ],
+      })
+      engine.select(null)
+      return engine.toJSON()
+    })
+    await applyWidth(page, 1024)
+    const workspace = page.locator('.sigil-canvas-viewport')
+    const searchName = studio ? '搜尋指令' : 'Search commands'
+    const searchButton = button(page, searchName)
+    const palette = page.getByRole('dialog', { name: studio ? '指令面板' : 'Command palette' })
+    const search = palette.getByRole('combobox', { name: searchName })
+    const label = studio ? '縮放至選取元件' : 'Zoom to selection'
+    const result = palette.getByRole('option', { name: label, exact: true })
+    const actions = page.getByRole('toolbar', { name: studio ? '元件操作' : 'Component actions' })
+    const layersToggle = button(page, '圖層／設定')
+
+    async function findCommand() {
+      await searchButton.press('Enter')
+      await search.fill(label)
+    }
+    const select = (id: string) =>
+      page.evaluate((id) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor | SigilApp }).__sigil
+        engine.select(id)
+      }, id)
+
+    await findCommand()
+    await expect(result).toHaveCount(0)
+    await search.press('Escape')
+
+    const frame = canvas(page)
+    const details = frame.locator('[data-sigil-id="featured-details"]')
+    const target = frame.getByRole('button', { name: 'Register' })
+    await select('featured-button')
+    await expect(details).not.toHaveAttribute('open')
+    if (studio) {
+      await layersToggle.press('Enter')
+      await expect(layersToggle).toHaveAttribute('aria-expanded', 'true')
+    }
+    await findCommand()
+    await expect(result).toBeVisible()
+    await search.press('Enter')
+    await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+    await expect(details).toHaveAttribute('open', '')
+    await expect(target).toBeInViewport({ ratio: 0.98 })
+    await expect(target).toHaveAttribute('data-sigil-selected', '1')
+    await expect(actions).toBeFocused()
+    if (studio) await expect(layersToggle).toHaveAttribute('aria-expanded', 'false')
+
+    await select('featured-details')
+    await findCommand()
+    await expect(result).toBeVisible()
+    const room = await workspace.evaluate((element) => ({
+      width: element.clientWidth,
+      height: element.clientHeight,
+    }))
+    const size = await details.evaluate((element) => {
+      const { width, height } = element.getBoundingClientRect()
+      return { width, height }
+    })
+    const fits150 = size.width * 1.5 + 24 <= room.width && size.height * 1.5 + 24 <= room.height
+    await info.attach('selection-zoom-capacity', {
+      body: JSON.stringify({ room, size, fits150 }),
+      contentType: 'application/json',
+    })
+    await search.press('Enter')
+    await expect(workspace).toHaveAttribute('data-viewport-scale', fits150 ? '1.5' : '1.25')
+    await expect(details).toBeInViewport({ ratio: 0.98 })
+
+    await select('featured-row')
+    await findCommand()
+    await expect(result).toBeVisible()
+    await search.press('Enter')
+    await expect(workspace).toHaveAttribute('data-viewport-fitted', '')
+    await expect(frame.locator('[data-sigil-id="featured-row"]')).toBeInViewport({ ratio: 0.98 })
+    await expectViewport(page, 1024)
+    expect(
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor | SigilApp }).__sigil
+        return engine.toJSON()
+      }),
+    ).toEqual(initial)
+    expect(errors).toEqual([])
+  })
+
+  test(`${surface} returns from selection zoom with the edit and nested scroll position preserved`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 790 })
+    const studio = surface === 'Studio'
+    const errors = await prepareDemo(page)
+    await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+    await page.waitForFunction(() => !!(window as unknown as { __sigil?: SigilEditor }).__sigil)
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor | SigilApp }).__sigil
+      engine.update(engine.getTree().id, {
+        children: [
+          { id: 'intro', type: 'section', style: { 'min-height': '940px' } },
+          {
+            id: 'reading-panel',
+            type: 'section',
+            style: {
+              width: '210px',
+              'margin-inline-start': 'auto',
+              height: '120px',
+              'overflow-y': 'auto',
+            },
+            children: [
+              {
+                id: 'default-details',
+                type: 'section',
+                tagName: 'details',
+                attributes: { name: 'workshop-details', open: '' },
+                children: [
+                  { id: 'default-summary', type: 'text', tagName: 'summary', content: 'Overview' },
+                  { id: 'overview', type: 'text', tagName: 'p', content: 'Read first' },
+                ],
+              },
+              { id: 'panel-spacer', type: 'section', style: { 'min-height': '270px' } },
+              {
+                id: 'zoom-details',
+                type: 'section',
+                tagName: 'details',
+                attributes: { name: 'workshop-details' },
+                children: [
+                  { id: 'zoom-summary', type: 'text', tagName: 'summary', content: 'Registration' },
+                  {
+                    id: 'zoom-text',
+                    type: 'text',
+                    tagName: 'p',
+                    content: 'Register',
+                    style: { width: '108px' },
+                  },
+                ],
+              },
+            ],
+          },
+          { id: 'after', type: 'section', style: { 'min-height': '620px' } },
+        ],
+      })
+      engine.select('zoom-text')
+    })
+
+    await applyWidth(page, 1024)
+    const workspace = page.locator('.sigil-canvas-viewport')
+    const zoom = page.getByRole('combobox', { name: studio ? '編輯倍率' : 'Editing zoom' })
+    await zoom.selectOption('1.25')
+    const frame = canvas(page)
+    const panel = frame.locator('[data-sigil-id="reading-panel"]')
+    const overview = frame.locator('[data-sigil-id="default-details"]')
+    const details = frame.locator('[data-sigil-id="zoom-details"]')
+    const target = frame.locator('[data-sigil-id="zoom-text"]')
+    const readPosition = () =>
+      panel.evaluate((element) => ({
+        x: element.ownerDocument.defaultView!.frameElement!.parentElement!.scrollLeft,
+        y: element.ownerDocument.defaultView!.scrollY,
+        panel: element.scrollTop,
+      }))
+    await workspace.evaluate((element) => (element.scrollLeft = 260))
+    await panel.evaluate((element) => {
+      element.ownerDocument.defaultView!.scrollTo({ top: 188, behavior: 'instant' })
+      element.scrollTop = 41
+    })
+    const origin = await readPosition()
+    expect(origin.x).toBeCloseTo(260, 0)
+    expect(origin.y).toBeCloseTo(188, 0)
+    expect(origin.panel).toBeCloseTo(41, 0)
+
+    const searchName = studio ? '搜尋指令' : 'Search commands'
+    const palette = page.getByRole('dialog', { name: studio ? '指令面板' : 'Command palette' })
+    const search = palette.getByRole('combobox', { name: searchName })
+    const go = studio ? '縮放至選取元件' : 'Zoom to selection'
+    const back = studio ? '返回縮放前位置' : 'Return to pre-zoom position'
+    async function findAction(label: string) {
+      await button(page, searchName).press('Enter')
+      await search.fill(label)
+      return palette.getByRole('option', { name: label, exact: true })
+    }
+    async function runAction(label: string) {
+      await expect(await findAction(label)).toBeVisible()
+      await search.press('Enter')
+    }
+
+    await runAction(go)
+    await expect(zoom).toHaveValue('2')
+    await expect(details).toHaveAttribute('open', '')
+    await expect(overview).not.toHaveAttribute('open')
+    await expect.poll(async () => (await readPosition()).panel).toBeGreaterThan(200)
+    await expect(target).toBeInViewport({ ratio: 0.98 })
+    await runAction(go)
+
+    const point = await center(target)
+    await page.mouse.dblclick(point.x, point.y)
+    await expect(target).toHaveAttribute('contenteditable', 'true')
+    await target.fill('Register now')
+    await target.press('Enter')
+
+    await runAction(back)
+    await expect(zoom).toHaveValue('1.25')
+    await expect
+      .poll(async () => {
+        const restored = await readPosition()
+        return Math.max(Math.abs(restored.x - origin.x), Math.abs(restored.y - origin.y))
+      })
+      .toBeLessThan(1)
+    await expect
+      .poll(async () => Math.abs((await readPosition()).panel - origin.panel))
+      .toBeLessThan(0.5)
+    await expect(details).not.toHaveAttribute('open')
+    await expect(overview).toHaveAttribute('open', '')
+    await expect(target).toHaveText('Register now')
+    await expect(target).toHaveAttribute('data-sigil-selected', '1')
+    await expect(page.locator('.sigil-canvas-overlay')).toBeFocused()
+    await expect(await findAction(back)).toHaveCount(0)
+    await search.press('Escape')
+
+    await runAction(go)
+    await applyWidth(page, 1100)
+    await expect(await findAction(back)).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+}
+
+test.describe('320 px 元件縮放入口', () => {
+  test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+
+  test('窄版 Studio 可從更多元件操作縮放並返回原位', async ({ page }) => {
+    const draft = structuredClone(studioDocument)
+    const heading = draft.root.children![0]!
+    heading.style = { ...heading.style, width: '112px' }
+    const errors = await openStudio(page, draft)
+    await applyWidth(page, 375)
+    const workspace = page.locator('.sigil-canvas-viewport')
+    await workspace.evaluate((element) => (element.scrollLeft = 28))
+    const title = canvas(page).getByRole('heading', { name: '工作坊場次' })
+    const point = await center(title)
+    await page.touchscreen.tap(point.x, point.y)
+    await expect(title).toHaveAttribute('data-sigil-selected', '1')
+    const origin = await workspace.evaluate((element) => element.scrollLeft)
+
+    const bar = page.getByRole('toolbar', { name: '元件操作', exact: true })
+    const more = bar.getByRole('button', { name: '更多元件操作', exact: true })
+    const search = bar.getByRole('searchbox', { name: '搜尋元件操作', exact: true })
+    const zoom = bar.getByRole('button', { name: '縮放至選取元件', exact: true })
+    const returnPosition = bar.getByRole('button', { name: '返回縮放前位置', exact: true })
+
+    await expect(zoom).toBeHidden()
+    await more.tap()
+    await search.fill('縮放至')
+    await expect(zoom).toBeInViewport({ ratio: 1 })
+    const hitArea = (await zoom.boundingBox())!
+    expect(Math.min(hitArea.width, hitArea.height)).toBeGreaterThanOrEqual(44)
+    await zoom.tap()
+    await expect(search).toBeHidden()
+    await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+    await expect(title).toBeInViewport({ ratio: 0.98 })
+    await expect(bar).toBeFocused()
+
+    await more.press('Enter')
+    await expect(search).toBeFocused()
+    await search.fill('返回縮放')
+    await search.press('ArrowDown')
+    await expect(returnPosition).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+    await expect.poll(() => workspace.evaluate((element) => element.scrollLeft)).toBe(origin)
+    await expect(page.locator('.sigil-canvas-overlay')).toBeFocused()
+    await expect(title).toHaveAttribute('data-sigil-selected', '1')
+    await more.tap()
+    await search.fill('返回縮放')
+    await expect(returnPosition).toBeHidden()
+    await expect(bar.getByText('沒有符合的元件操作。')).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+})
+
+test('SDK canvas context menu can zoom and return to the previous view', async ({ page }) => {
+  await page.setViewportSize({ width: 1240, height: 840 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'zoom-note',
+          type: 'text',
+          tagName: 'p',
+          content: 'Workshop note',
+          style: { width: '136px' },
+        },
+      ],
+    })
+  })
+  await applyWidth(page, 375)
+  const note = canvas(page).getByText('Workshop note', { exact: true })
+  const workspace = page.locator('.sigil-canvas-viewport')
+  const menu = page.getByRole('menu', { name: 'Node actions', exact: true })
+  const zoom = menu.getByRole('menuitem', { name: 'Zoom to selection', exact: true })
+  const returnPosition = menu.getByRole('menuitem', {
+    name: 'Return to pre-zoom position',
+    exact: true,
+  })
+
+  async function rightClickNote() {
+    const point = await center(note)
+    await page.mouse.click(point.x, point.y, { button: 'right' })
+    await expect(menu).toBeVisible()
+  }
+  await rightClickNote()
+  await expect(returnPosition).toHaveCount(0)
+  await zoom.press('Enter')
+  await expect(menu).toBeHidden()
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '2')
+  await expect(note).toHaveAttribute('data-sigil-selected', '1')
+  await rightClickNote()
+  await expect(returnPosition).toBeVisible()
+  await returnPosition.click()
+  await expect(menu).toBeHidden()
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await expect(page.locator('.sigil-canvas-overlay')).toBeFocused()
+  await expectViewport(page, 375)
   expect(errors).toEqual([])
 })
 
@@ -350,6 +1263,194 @@ test('選取區段中的標題後切換斷點，保留畫布與內層捲動中�
   expect(errors).toEqual([])
 })
 
+test('device preview continues at nearby content when the entire reading section is hidden', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1360, height: 760 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'before', type: 'section', style: { 'min-height': '360px' } },
+        {
+          id: 'desktop-notes',
+          type: 'section',
+          hiddenOn: ['mobile'],
+          style: { 'min-height': '2000px' },
+          children: [
+            { id: 'desktop-heading', type: 'text', tagName: 'h2', content: 'Extended agenda' },
+          ],
+        },
+        {
+          id: 'related-agenda',
+          type: 'section',
+          children: [
+            { id: 'next-heading', type: 'text', tagName: 'h2', content: 'Workshop schedule' },
+          ],
+        },
+        { id: 'later', type: 'section', style: { 'min-height': '2100px' } },
+      ],
+    })
+    engine.select('desktop-heading')
+  })
+  await button(page, 'Preview').press('Enter')
+  const frame = canvas(page)
+  const extended = frame.getByRole('heading', { name: 'Extended agenda' })
+  const nearby = frame.getByRole('heading', { name: 'Workshop schedule' })
+  const scrollY = () =>
+    frame.locator('html').evaluate((element) => element.ownerDocument.defaultView!.scrollY)
+  await frame.locator('html').evaluate((element) => {
+    element.ownerDocument.defaultView!.scrollTo({ top: 1320, behavior: 'instant' })
+  })
+  await expect.poll(scrollY).toBe(1320)
+  await button(page, 'Mobile').press('Enter')
+  await expect(extended).toBeHidden()
+  await expect(nearby).toBeInViewport({ ratio: 1 })
+  await expect.poll(scrollY).toBeLessThan(500)
+  const selection = await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getSelection(),
+  )
+  expect(selection).toBe('desktop-heading')
+  expect(errors).toEqual([])
+})
+
+test('device preview keeps the page progress when a whitespace gap has no component to anchor', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1360, height: 760 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'first', type: 'text', tagName: 'h1', content: 'Agenda' },
+        {
+          id: 'last',
+          type: 'text',
+          tagName: 'h2',
+          content: 'Closing notes',
+          style: { 'margin-top': '3600px' },
+          responsiveStyles: { mobile: { 'margin-top': '2700px' } },
+        },
+      ],
+    })
+  })
+  await button(page, 'Preview').press('Enter')
+  const root = canvas(page).locator('html')
+  await root.evaluate((element) => {
+    const doc = element.ownerDocument
+    const scrolling = doc.scrollingElement!
+    const distance = scrolling.scrollHeight - scrolling.clientHeight
+    doc.defaultView!.scrollTo({ top: distance * 0.6, behavior: 'instant' })
+  })
+  const progress = () =>
+    root.evaluate((element) => {
+      const scroll = element.ownerDocument.scrollingElement!
+      return Math.round((100 * scroll.scrollTop) / (scroll.scrollHeight - scroll.clientHeight))
+    })
+  await expect.poll(progress).toBe(60)
+  await button(page, 'Mobile').press('Enter')
+  await expect.poll(progress).toBe(60)
+  expect(errors).toEqual([])
+})
+
+for (const nested of [false, true]) {
+  test(`device preview keeps the text being read in a long ${nested ? 'scrollable' : 'page'} paragraph`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1360, height: 760 })
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const original = await page.evaluate((nested) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      const content = Array.from(
+        { length: 140 },
+        (_, i) =>
+          'Keep the page open and read down to the workshop note ' +
+          String(i).padStart(3, '0') +
+          ' before choosing the next session.',
+      ).join('\n')
+      const paragraph = {
+        id: 'long-reading',
+        type: 'text',
+        tagName: 'p',
+        content,
+        style: {
+          margin: '0',
+          'font-family': 'monospace',
+          'font-size': '16px',
+          'line-height': '28px',
+          'white-space': 'pre-wrap',
+        },
+      }
+      engine.update(engine.getTree().id, {
+        children: nested
+          ? [
+              {
+                id: 'reading-port',
+                type: 'section',
+                style: { height: '450px', overflow: 'auto' },
+                children: [paragraph],
+              },
+            ]
+          : [paragraph],
+      })
+      return engine.getTree()
+    }, nested)
+    await button(page, 'Preview').press('Enter')
+    const paragraph = canvas(page).locator('[data-sigil-id=long-reading]')
+    const readingLine = (scroll = false) =>
+      paragraph.evaluate(
+        (element, { nested, scroll }) => {
+          const doc = element.ownerDocument
+          const view = doc.defaultView!
+          const text = element.firstChild as Text
+          const start = text.data.indexOf('note 080') + 5
+          const range = doc.createRange()
+          range.setStart(text, start)
+          range.setEnd(text, start + 1)
+          const scrollport = nested ? element.parentElement! : doc.scrollingElement!
+          if (scroll) {
+            scrollport.scrollTop +=
+              range.getBoundingClientRect().top - Math.round(view.innerHeight * 0.35)
+          }
+          const box = range.getBoundingClientRect()
+          return {
+            top: box.top,
+            bottom: box.bottom,
+            limit: nested ? scrollport.getBoundingClientRect().bottom : view.innerHeight,
+            scroll: scrollport.scrollTop,
+          }
+        },
+        { nested, scroll },
+      )
+    const before = await readingLine(true)
+    expect(before.scroll).toBeGreaterThan(1500)
+    expect(before.top).toBeGreaterThan(0)
+    await button(page, 'Mobile').press('Enter')
+    await expectViewport(page, 375)
+    await expect.poll(async () => Math.abs((await readingLine()).top - before.top)).toBeLessThan(60)
+    const mobile = await readingLine()
+    expect(mobile.bottom).toBeLessThan(mobile.limit)
+    expect(mobile.scroll - before.scroll).toBeGreaterThan(1500)
+    await button(page, 'Tablet').press('Enter')
+    await expectViewport(page, 768)
+    await expect.poll(async () => Math.abs((await readingLine()).top - mobile.top)).toBeLessThan(60)
+    const tablet = await readingLine()
+    await applyWidth(page, 420)
+    await expect.poll(async () => Math.abs((await readingLine()).top - tablet.top)).toBeLessThan(60)
+    expect(
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+      ),
+    ).toEqual(original)
+    expect(errors).toEqual([])
+  })
+}
+
 test('320 px 觸控預覽切換寬度會接著閱讀原來的長頁內容', async ({ browser }, info) => {
   const session = await browser.newContext({
     viewport: { width: 320, height: 740 },
@@ -427,6 +1528,52 @@ async function expectSamePanelReadingPosition(
       return Math.max(Math.abs(after.top - before.top), Math.abs(after.innerTop - before.innerTop))
     })
     .toBeLessThanOrEqual(3)
+}
+
+for (const studio of [true, false]) {
+  test(`${studio ? 'Studio' : 'SDK'} 切到預覽後保留內外捲動區的閱讀位置`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1440, height: 840 })
+    const frame = canvas(page)
+    let errors: string[]
+    if (studio) errors = await openStudio(page, scrollingDocument)
+    else {
+      errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks')
+      await expect(frame.getByRole('heading', { name: 'Workshop agenda' })).toBeVisible()
+      await page.evaluate((children) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children })
+      }, scrollingDocument.root.children!)
+    }
+
+    const first = frame.locator('[data-sigil-id="heading"]')
+    const selected = await center(first)
+    await page.mouse.click(selected.x, selected.y)
+    await expect(first).toHaveAttribute('data-sigil-selected', '1')
+    const heading = await addPanelReflowExample(page, 1250)
+    await expect(first).not.toBeInViewport()
+    await expect(heading).not.toHaveAttribute('data-sigil-selected')
+    const before = await panelReadingPosition(heading)
+    const intro = frame.locator('[data-sigil-id="introduction"]')
+    await expect(intro).toHaveCSS('height', '340px')
+
+    await button(page, studio ? '預覽' : 'Preview').press('Enter')
+    await expect(intro).toHaveCSS('height', '1400px')
+    await expectSamePanelReadingPosition(heading, before)
+    await expect(first).not.toBeInViewport()
+    await expect(first).toHaveAttribute('data-sigil-selected', '1')
+    const after = await panelReadingPosition(heading)
+    expect(after.outerScroll - before.outerScroll).toBeGreaterThan(1000)
+    expect(after.innerScroll - before.innerScroll).toBeGreaterThan(550)
+    if (info.project.name === 'chromium')
+      await info.attach(studio ? 'studio-mode-reading-position' : 'sdk-mode-reading-position', {
+        contentType: 'image/png',
+        body: await page.screenshot({ animations: 'disabled' }),
+      })
+    expect(errors).toEqual([])
+  })
 }
 
 test('Studio 切換專注畫布時保留所選標題在內外捲動區的位置', async ({ page }, info) => {
@@ -515,6 +1662,103 @@ test('SDK 拖曳設定面板時保留未選取的閱讀位置，取消拖曳後�
   await button(page, 'Show editing panels').press('Enter')
   await expect(intro).toHaveCSS('height', '340px')
   await expectSamePanelReadingPosition(heading, before)
+  expect(errors).toEqual([])
+})
+
+test('流體字級可試看中間值，套用後隨手機畫布及離線頁面寬度變化', async ({
+  page,
+  browser,
+}, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openStudio(page)
+  await applyWidth(page, 375)
+  const title = canvas(page).getByRole('heading', { name: '工作坊場次' })
+  const pos = await center(title)
+  await page.mouse.click(pos.x, pos.y)
+  await expect(title).toHaveAttribute('data-sigil-selected', '1')
+  await button(page, '調整文字排版').press('Enter')
+  const fluid = button(page, '流體字級')
+  const form = page.getByRole('dialog', { name: '流體字級', exact: true })
+  const narrow = form.getByRole('spinbutton', { name: '窄版寬度 (px)', exact: true })
+  const wide = form.getByRole('spinbutton', { name: '寬版寬度 (px)', exact: true })
+  const small = form.getByRole('spinbutton', { name: '窄版字級 (px)', exact: true })
+  const large = form.getByRole('spinbutton', { name: '寬版字級 (px)', exact: true })
+  const preview = form.getByRole('slider', { name: '預覽寬度', exact: true })
+  const size = form.getByLabel('預覽字級', { exact: true })
+  const apply = form.getByRole('button', { name: '套用字級', exact: true })
+  async function configure() {
+    await narrow.fill('320')
+    await wide.fill('480')
+    await small.fill('20')
+    await large.fill('36')
+  }
+
+  await fluid.press('Enter')
+  await expect(narrow).toBeFocused()
+  await wide.fill('300')
+  await expect(wide).toHaveAttribute('aria-invalid', 'true')
+  await expect(apply).toBeDisabled()
+  await configure()
+  await preview.fill('400')
+  await expect(size).toHaveText('28 px')
+  await expect(title).toHaveCSS('font-size', '16px')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await preview.press('Escape')
+  await expect(form).toBeHidden()
+  await expect(fluid).toBeFocused()
+
+  await fluid.press('Enter')
+  await configure()
+  await preview.fill('400')
+  await expect(apply).toHaveCSS('color', 'rgb(15, 23, 42)')
+  if (info.project.name === 'chromium')
+    await info.attach('fluid-font-preview', {
+      contentType: 'image/png',
+      body: await page.screenshot(),
+    })
+  await apply.press('Enter')
+  await expect(form).toBeHidden()
+  await expect(title).toHaveCSS('font-size', '25.5px')
+  await expect(fluid).toBeFocused()
+  await fluid.press('Enter')
+  await expect(narrow).toHaveValue('320')
+  await expect(wide).toHaveValue('480')
+  await expect(small).toHaveValue('20')
+  await expect(large).toHaveValue('36')
+  await narrow.press('Escape')
+  await button(page, '復原').press('Enter')
+  await expect(title).toHaveCSS('font-size', '16px')
+  await expect(button(page, '復原')).toBeDisabled()
+  await button(page, '重做').press('Enter')
+  for (const [width, expected] of [
+    [300, '20px'],
+    [400, '28px'],
+    [480, '36px'],
+    [481, '24px'],
+  ] as const) {
+    await applyWidth(page, width)
+    await expect(title).toHaveCSS('font-size', expected)
+  }
+
+  await button(page, '匯出').press('Enter')
+  const download = page.waitForEvent('download')
+  await page.getByRole('dialog').getByRole('button', { name: '下載 .html' }).press('Enter')
+  const file = info.outputPath('fluid-font.html')
+  await (await download).saveAs(file)
+  const reader = await browser.newContext({
+    javaScriptEnabled: false,
+    viewport: { width: 400, height: 740 },
+  })
+  try {
+    const exported = await reader.newPage()
+    await exported.goto(pathToFileURL(file).href)
+    const heading = exported.getByRole('heading', { name: '工作坊場次' })
+    await expect(heading).toHaveCSS('font-size', '28px')
+    await exported.setViewportSize({ width: 481, height: 740 })
+    await expect(heading).toHaveCSS('font-size', '24px')
+  } finally {
+    await reader.close()
+  }
   expect(errors).toEqual([])
 })
 
@@ -633,7 +1877,8 @@ test('481px 編輯會寫入平板樣式，存檔重開後手機繼承、桌面�
   expect(saved.responsiveStyles?.tablet?.padding).toBe('19px')
   expect(saved.responsiveStyles?.mobile?.padding).toBeUndefined()
   await page.reload()
-  await expect(title).toHaveCSS('padding-top', '0px')
+  await expectViewport(page, 481)
+  await expect(title).toHaveCSS('padding-top', '19px')
   await applyWidth(page, 480)
   await expect(title).toHaveCSS('padding-top', '19px')
   await applyWidth(page, 769)
@@ -777,11 +2022,11 @@ test.describe('320px 常用尺寸', () => {
     await button(sdk, 'Preview').tap()
     await button(sdk, 'Compare devices').tap()
     const comparison = sdk.getByRole('dialog', { name: 'Compare devices', exact: true })
-    await comparison.getByRole('button', { name: 'Second preview width', exact: true }).tap()
-    const second = sdk.getByRole('dialog', { name: 'Second preview width', exact: true })
+    await comparison.getByRole('button', { name: 'Second preview size', exact: true }).tap()
+    const second = sdk.getByRole('dialog', { name: 'Second preview size', exact: true })
     await second.getByRole('button', { name: '600 px · Tablet', exact: true }).tap()
     await expect(
-      comparison.getByRole('button', { name: 'Second preview width (600 px)' }),
+      comparison.getByRole('button', { name: 'Second preview size (600 px)' }),
     ).toBeVisible()
     await expect
       .poll(() =>
@@ -798,6 +2043,99 @@ test.describe('320px 常用尺寸', () => {
     expect(errors).toEqual([])
     expect(sdkErrors).toEqual([])
   })
+
+  test('常用寬度可命名、移除，並在比較欄依名稱套用', async ({ page, context }, info) => {
+    await page.addInitScript(() => {
+      if (localStorage.getItem('width-name-test-ready')) return
+      for (const width of [390, 600])
+        localStorage.setItem(`sigil:viewport-pin:"default":${width}`, '1')
+      localStorage.setItem('width-name-test-ready', '1')
+    })
+    const errors = await openStudio(page)
+    const initial = (await trigger(page).textContent())!
+    const field = await openWidth(page)
+    await field.fill('540')
+    const manageButton = dialog(page).getByRole('button', { name: '管理常用寬度', exact: true })
+    await manageButton.tap()
+    const manager = page.getByRole('dialog', { name: '管理常用寬度', exact: true })
+    const select = manager.getByRole('combobox', { name: '選擇常用寬度' })
+    const name = manager.getByRole('textbox', { name: '寬度名稱', exact: true })
+    const status = manager.getByRole('status')
+    await expect(select).toHaveValue('390')
+    await expect(name).toBeFocused()
+    await name.fill('小螢幕驗收')
+    await name.press('Enter')
+    await expect(status).toContainText('已更新 390 px 的名稱')
+    await select.selectOption('600')
+    await name.fill('平板審稿')
+    await manager.getByRole('button', { name: '儲存名稱', exact: true }).tap()
+    await expect(status).toContainText('已更新 600 px 的名稱')
+    expect(await manager.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('viewport-width-names-320.png'),
+        animations: 'disabled',
+      })
+    await name.fill('尚未儲存的名稱')
+    await name.press('Escape')
+    await expect(manageButton).toBeFocused()
+    await expect(field).toHaveValue('540')
+    await expect(
+      dialog(page).getByRole('button', { name: '平板審稿 · 600 px · 平板' }),
+    ).toBeVisible()
+    await field.press('Escape')
+    await expect(trigger(page)).toHaveText(initial)
+    await expect(button(page, '存檔')).toBeDisabled()
+
+    await button(page, '預覽').tap()
+    await button(page, '比較裝置').tap()
+    const studioComparison = page.getByRole('dialog', { name: '比較裝置', exact: true })
+    await studioComparison.getByRole('button', { name: '第一欄預覽尺寸', exact: true }).tap()
+    await page
+      .getByRole('dialog', { name: '第一欄預覽尺寸' })
+      .getByRole('button', { name: '小螢幕驗收 · 390 px · 手機' })
+      .tap()
+    await studioComparison.getByRole('button', { name: '第一欄預覽尺寸 (390 px)' }).press('Escape')
+    await button(page, '編輯').tap()
+
+    const sdk = await context.newPage()
+    const sdkErrors = await prepareDemo(sdk)
+    await sdk.goto('/fixtures/viewport-sdk.html')
+    await openWidth(sdk)
+    await dialog(sdk).getByRole('button', { name: '小螢幕驗收 · 390 px · Mobile' }).press('Enter')
+    await expectViewport(sdk, 390)
+    await button(sdk, 'Preview').tap()
+    await button(sdk, 'Compare devices').tap()
+    const compare = sdk.getByRole('dialog', { name: 'Compare devices', exact: true })
+    await compare.getByRole('button', { name: 'Second preview size', exact: true }).tap()
+    const second = sdk.getByRole('dialog', { name: 'Second preview size', exact: true })
+    await second.getByRole('button', { name: '平板審稿 · 600 px · Tablet' }).tap()
+    await expect(
+      compare.getByRole('button', { name: 'Second preview size (600 px)' }),
+    ).toBeVisible()
+    await compare.getByRole('button', { name: 'Close', exact: true }).tap()
+    await expectViewport(sdk, 390)
+
+    await page.reload()
+    await openWidth(page)
+    await manageButton.tap()
+    await select.selectOption('390')
+    await expect(name).toHaveValue('小螢幕驗收')
+    await manager.getByRole('button', { name: '取消固定 390 px', exact: true }).tap()
+    await expect(select).toHaveValue('600')
+    await expect(select).toBeFocused()
+    await expect(status).toContainText('已取消固定 390 px')
+    await expect(name).toHaveValue('平板審稿')
+    await name.fill('')
+    await name.press('Enter')
+    await manager.getByRole('button', { name: '返回寬度設定' }).tap()
+    const pinned = dialog(page).getByRole('region', { name: '常用寬度', exact: true })
+    await expect(pinned.getByRole('button')).toHaveCount(1)
+    await expect(pinned.getByRole('button', { name: '600 px · 平板' })).toBeVisible()
+    await field.press('Escape')
+    await expect(button(page, '存檔')).toBeDisabled()
+    expect([...errors, ...sdkErrors]).toEqual([])
+  })
 })
 
 test.describe('320px 工作區', () => {
@@ -811,8 +2149,9 @@ test.describe('320px 工作區', () => {
     const title = canvas(page).getByRole('heading', { name: 'Workshop agenda', level: 1 })
     const tablet = toolbar.getByRole('button', { name: 'Tablet', exact: true })
     const mode = toolbar.locator('.sigil-canvas-mode-btn')
+    const zoom = toolbar.getByRole('combobox', { name: 'Editing zoom' })
 
-    async function expectDocked() {
+    async function expectDocked(editing: boolean) {
       await expect(toolbar).toBeInViewport({ ratio: 1 })
       const bar = (await toolbar.boundingBox())!
       const view = (await viewport.boundingBox())!
@@ -820,7 +2159,8 @@ test.describe('320px 工作區', () => {
       expect(bar.height).toBeLessThanOrEqual(54)
       const controls = toolbar.getByRole('button')
       await expect(controls).toHaveCount(5)
-      for (const control of await controls.all()) {
+      if (!editing) await expect(zoom).toBeHidden()
+      for (const control of [...(await controls.all()), ...(editing ? [zoom] : [])]) {
         await expect(control).toBeInViewport({ ratio: 1 })
         const box = (await control.boundingBox())!
         expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
@@ -838,7 +2178,9 @@ test.describe('320px 工作區', () => {
     }
 
     await expect(mode).toHaveAccessibleName('Preview')
-    await expectDocked()
+    await expectDocked(true)
+    await applyWidth(page, 1440)
+    await expectDocked(true)
     await tablet.tap()
     await expect(tablet).toHaveAttribute('aria-pressed', 'true')
     await expectViewport(page, 768)
@@ -866,7 +2208,9 @@ test.describe('320px 工作區', () => {
     await capture('sdk-320px-docked-edge')
     await mode.tap()
     await expect(mode).toHaveAccessibleName('Back to editing')
-    await expectDocked()
+    await expectDocked(false)
+    const fit = page.locator('.sigil-sdk-footer').getByRole('button', { name: 'Fit to workspace' })
+    await expect(fit).toBeInViewport({ ratio: 1 })
     await expectViewport(page, 768)
     await viewport.evaluate((el) => (el.scrollLeft = 0))
     await capture('sdk-320px-docked-preview')
@@ -972,6 +2316,83 @@ test.describe('320px 工作區', () => {
         contentType: 'image/png',
         body: await page.screenshot({ animations: 'disabled' }),
       })
+    expect(errors).toEqual([])
+  })
+
+  test('窄版 Studio 從符合工作區預覽跳轉、展開內容並選取原尺寸元件', async ({ page }, info) => {
+    const [heading, row] = studioDocument.root.children!
+    const errors = await openStudio(page, {
+      ...studioDocument,
+      root: {
+        ...studioDocument.root,
+        children: [
+          heading!,
+          {
+            id: 'jump',
+            type: 'text',
+            tagName: 'a',
+            attributes: { href: '#schedule' },
+            content: '跳到場次',
+          },
+          { id: 'introduction', type: 'section', style: { 'min-height': '2800px' } },
+          { ...row!, attributes: { id: 'schedule' } },
+          { id: 'after-schedule', type: 'section', style: { 'min-height': '1800px' } },
+        ],
+      },
+    })
+    // Firefox touch emulation sends the next outer mouse events back into a tapped iframe link.
+    const touch = info.project.name !== 'firefox'
+    const activate = (control: Locator) => (touch ? control.tap() : control.click())
+    const hit = ({ x, y }: { x: number; y: number }) =>
+      touch ? page.touchscreen.tap(x, y) : page.mouse.click(x, y)
+    await applyWidth(page, 1280)
+    await activate(button(page, '預覽'))
+    const fit = button(page, '符合工作區')
+    await activate(fit)
+    await expect(fit).toHaveAttribute('aria-pressed', 'true')
+    await expectViewport(page, 1280)
+    const summary = canvas(page).locator('summary')
+    await expect(summary).not.toBeInViewport()
+    await activate(canvas(page).getByRole('link', { name: '跳到場次', exact: true }))
+    await expect(summary).toBeInViewport()
+    const visible = await center(summary)
+    expect(visible.x).toBeGreaterThan(0)
+    expect(visible.x).toBeLessThan(320)
+    await hit(visible)
+    await expect(canvas(page).locator('details')).toHaveJSProperty('open', true)
+    if (info.project.name === 'chromium')
+      await info.attach('studio-fit-to-workspace', {
+        contentType: 'image/png',
+        body: await page.screenshot({ animations: 'disabled' }),
+      })
+    await activate(button(page, '選取元件來編輯'))
+    await expect(button(page, '取消選取元件')).toHaveAttribute('aria-pressed', 'true')
+    await hit(await fittedPoint(page, 'summary'))
+    await expect(summary).toHaveAttribute('data-sigil-selected', '1')
+    await expect(page.locator('.sigil-canvas-viewport')).not.toHaveAttribute('data-viewport-fitted')
+    await expectViewport(page, 1280)
+    await expect(button(page, '存檔')).toBeDisabled()
+    expect(errors).toEqual([])
+  })
+
+  test('窄版 Studio 可在符合工作區的預覽選取右側元件，再以原尺寸編輯', async ({ page }) => {
+    const errors = await openStudio(page)
+    await applyWidth(page, 1280)
+    await button(page, '預覽').tap()
+    await button(page, '符合工作區').tap()
+    await expect(page.locator('.sigil-canvas-viewport')).toHaveAttribute('data-viewport-fitted', '')
+    const topbar = page.locator('.sigil-topbar')
+    const topbarHeight = (await topbar.boundingBox())!.height
+    await button(page, '選取元件來編輯').tap()
+    await expect(button(page, '取消選取元件')).toHaveAttribute('aria-pressed', 'true')
+    expect((await topbar.boundingBox())!.height).toBe(topbarHeight)
+    const pickPoint = await fittedPoint(page, 'summary')
+    await page.touchscreen.tap(pickPoint.x, pickPoint.y)
+    const summary = canvas(page).locator('summary')
+    await expect(summary).toHaveAttribute('data-sigil-selected', '1')
+    await expect(page.locator('.sigil-canvas-viewport')).not.toHaveAttribute('data-viewport-fitted')
+    await expectViewport(page, 1280)
+    await expect(button(page, '存檔')).toBeDisabled()
     expect(errors).toEqual([])
   })
 

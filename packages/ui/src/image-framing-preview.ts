@@ -42,6 +42,16 @@ function contentBox(style: CSSStyleDeclaration): ImageSize {
   return { width, height }
 }
 
+export function previewImageRatio(measured: CanvasImageFrame, ratio: number, fit: string) {
+  const style = measured.element.ownerDocument.defaultView?.getComputedStyle(measured.element)
+  if (!style || !Number.isFinite(measured.frame.width) || measured.frame.width <= 0) return
+  // CSS width and height use box-sizing. Keep the draft frame in image content-box dimensions.
+  const height =
+    measured.frame.height + Number.parseFloat(style.width) / ratio - Number.parseFloat(style.height)
+  if (!Number.isFinite(height) || height <= 0) return
+  return { ...measured, frame: { width: measured.frame.width, height }, fit }
+}
+
 export function measureCanvasImage(image: HTMLImageElement): CanvasImageFrame | undefined {
   if (
     !image.complete ||
@@ -184,6 +194,8 @@ export function createCropView(
   surface.insertBefore(shade, marker)
   let current: CanvasImageFrame | undefined
   let point: FocusPoint | undefined
+  let previewingRatio = false
+  let previousResult = false
   function paint(next: FocusPoint | undefined) {
     point = next
     const crop = current && getImageCrop(current.source, current.frame, current.fit, point)
@@ -194,15 +206,24 @@ export function createCropView(
       guide.style.width = crop.width * 100 + '%'
       guide.style.height = crop.height * 100 + '%'
     }
-    if (result && point) image.style.objectPosition = point.x + '% ' + point.y + '%'
-    if (result) marker.hidden = true
+    if (result) {
+      image.style.objectPosition = point
+        ? point.x + '% ' + point.y + '%'
+        : (current?.position ?? '')
+      marker.hidden = true
+    }
   }
   return {
     group,
     isResult: () => result,
     crop: () => current && getImageCrop(current.source, current.frame, current.fit, point),
     paint,
-    sync(measured: CanvasImageFrame | undefined, focus: FocusPoint | undefined, t: Translate) {
+    sync(
+      measured: CanvasImageFrame | undefined,
+      focus: FocusPoint | undefined,
+      t: Translate,
+      ratioPreview = false,
+    ) {
       const crop = measured && getImageCrop(measured.source, measured.frame, measured.fit, focus)
       // The Inspector copy must have decoded the same candidate, including srcset density variants.
       const matching =
@@ -215,13 +236,19 @@ export function createCropView(
             )
           : 0
       // Layout rounds auto-sized boxes to fractional CSS pixels.
-      const enabled = matching && overflow > 1 / 32
+      const displayingRatio = matching && ratioPreview
+      const enabled = matching && (displayingRatio || overflow > 1 / 32)
+      if (displayingRatio !== previewingRatio) {
+        if (displayingRatio) previousResult = result
+        result = displayingRatio || previousResult
+        previewingRatio = displayingRatio
+      }
       current = enabled ? measured : undefined
       if (!enabled) result = false
       group.hidden = !enabled
       group.style.display = enabled ? 'flex' : 'none'
       original.textContent = t('source', '原圖')
-      cropped.textContent = t('result', '裁切結果')
+      cropped.textContent = ratioPreview ? t('ratio_preview', '比例預覽') : t('result', '裁切結果')
       for (const [button, pressed] of [
         [original, !result],
         [cropped, result],
@@ -247,7 +274,7 @@ export function createCropView(
       image.style.position = result ? 'absolute' : ''
       image.style.inset = result ? '0' : ''
       image.style.height = result ? '100%' : 'auto'
-      image.style.objectFit = result ? 'cover' : ''
+      image.style.objectFit = result ? (measured?.fit ?? 'cover') : ''
       if (!result) image.style.objectPosition = ''
     },
   }

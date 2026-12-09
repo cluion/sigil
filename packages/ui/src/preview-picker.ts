@@ -1,5 +1,10 @@
 import { createId, findNode, type Engine } from '@cluion/sigil-core'
-import { getCanvasTargetVisibility, revealCanvasTarget } from './canvas-visibility.js'
+import {
+  canvasViewportScale,
+  getCanvasTargetVisibility,
+  revealCanvasTarget,
+} from './canvas-visibility.js'
+import { iframeClientPoint } from './canvas-overlay-geometry.js'
 import { uiText } from './i18n.js'
 import { componentDisplayName, type ComponentDisplayNameOptions } from './component-name.js'
 
@@ -43,6 +48,9 @@ export function createPreviewPicker(
   let pickingDocument: Document | null = null
   let frameTabIndex: string | null = null
   let frameAriaHidden: string | null = null
+  let usingKeyboard = false
+  let pointerX: number | undefined
+  let pointerY: number | undefined
   const badge = overlay.ownerDocument.createElement('div')
   badge.className = 'sigil-preview-pick-hint'
   badge.style.cssText =
@@ -79,16 +87,8 @@ export function createPreviewPicker(
   }
 
   function atPoint(x: number, y: number): Element | null {
-    const box = iframe.getBoundingClientRect()
-    const doc = iframe.contentDocument
-    const scaleX = (iframe.offsetWidth && box.width / iframe.offsetWidth) || 1
-    const scaleY = (iframe.offsetHeight && box.height / iframe.offsetHeight) || 1
-    return (
-      doc?.elementFromPoint?.(
-        (x - box.left) / scaleX - iframe.clientLeft,
-        (y - box.top) / scaleY - iframe.clientTop,
-      ) ?? null
-    )
+    const point = iframeClientPoint(iframe, x, y)
+    return iframe.contentDocument?.elementFromPoint?.(point.x, point.y) ?? null
   }
 
   function walker(doc: Document) {
@@ -169,6 +169,7 @@ export function createPreviewPicker(
   function set(activeNext: boolean): void {
     if (activeNext === active) return
     active = activeNext
+    usingKeyboard = false
     if (active) {
       frameTabIndex = iframe.getAttribute('tabindex')
       frameAriaHidden = iframe.getAttribute('aria-hidden')
@@ -227,6 +228,9 @@ export function createPreviewPicker(
     const win = iframe.contentWindow
     if (!doc || !win) return false
     const root = doc.scrollingElement ?? doc.documentElement
+    const scale = canvasViewportScale(container)
+    dx /= scale
+    dy /= scale
     const initialX = dx
     const initialY = dy
     // The picker shields embedded documents and controls. Scroll their enclosing ports from inside out.
@@ -251,8 +255,8 @@ export function createPreviewPicker(
     }
     if (dx && container.scrollWidth > container.clientWidth) {
       const left = container.scrollLeft
-      container.scrollLeft += dx
-      dx -= container.scrollLeft - left
+      container.scrollLeft += dx * scale
+      dx -= (container.scrollLeft - left) / scale
     }
     return dx !== initialX || dy !== initialY
   }
@@ -285,9 +289,28 @@ export function createPreviewPicker(
     if (candidate?.isConnected && candidate.ownerDocument === doc) walk.currentNode = candidate
     const next = walk[step]() as Element | null
     if (next && next !== doc.body) {
+      usingKeyboard = true
       mark(next)
       if (candidate) revealCanvasTarget(container, iframe, candidate, 'reveal-offscreen')
     }
+  }
+
+  function point(x: number, y: number, pick = false) {
+    usingKeyboard = false
+    mark(atPoint(x, y)?.closest(component) ?? null)
+    if (pick) confirm()
+  }
+
+  function pointerMove(event: PointerEvent): void {
+    if (event.pointerType === 'touch') return
+    const moved =
+      !!(event.movementX || event.movementY) ||
+      (pointerX !== undefined && (event.screenX !== pointerX || event.screenY !== pointerY))
+    pointerX = event.screenX
+    pointerY = event.screenY
+    // A layout change can send pointermove to the overlay while the cursor stays still.
+    if (active && event.currentTarget === overlay && (!usingKeyboard || moved))
+      point(event.clientX, event.clientY)
   }
 
   return {
@@ -297,10 +320,8 @@ export function createPreviewPicker(
     atPoint,
     scroll,
     active: () => active,
-    point(x: number, y: number, pick = false) {
-      mark(atPoint(x, y)?.closest(component) ?? null)
-      if (pick) confirm()
-    },
+    point,
+    pointerMove,
     locate(element: Element): boolean {
       if (!active || element.ownerDocument !== iframe.contentDocument || !element.isConnected)
         return false

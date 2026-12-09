@@ -1,7 +1,6 @@
 import {
   createId,
   getEffectiveStyle,
-  isHiddenOnDevice,
   type ComponentNode,
   type Engine,
   type I18n,
@@ -25,14 +24,19 @@ const captions = {
 } as const
 
 let styleProbe: CSSStyleDeclaration | undefined
+function parseInlineStyle(raw?: string) {
+  const style = (styleProbe ??= document.createElement('span').style)
+  style.cssText = raw ?? ''
+  return style
+}
+
 /** Resolve the authored declarations that affect visibility on one device. */
 export function componentVisibilityStyle(
   node: ComponentNode,
   device: ResponsiveDevice,
   raw: string | undefined,
 ) {
-  const style = (styleProbe ??= document.createElement('span').style)
-  style.cssText = raw ?? ''
+  const style = parseInlineStyle(raw)
   for (const [key, value] of Object.entries(getEffectiveStyle(node, device))) {
     const name = key.toLowerCase()
     if (name === 'display' || name === 'visibility' || name === 'content-visibility') {
@@ -53,26 +57,76 @@ export function componentVisibilityStyle(
   return style
 }
 
+export const visibilityStyleProperties = ['display', 'visibility', 'content-visibility'] as const
+export type VisibilityStyleProperty = (typeof visibilityStyleProperties)[number]
+type VisibilityEffect =
+  VisibilityStyleProperty | 'layer' | 'device' | 'attribute' | 'show' | undefined
+export type AncestorVisibility = { blocked?: ComponentNode; hidden?: ComponentNode }
+
+export function hasInlineVisibilityStyle(node: ComponentNode, property: VisibilityStyleProperty) {
+  const raw = attribute(node, 'style')
+  return !!raw && !!parseInlineStyle(raw).getPropertyValue(property)
+}
+
+export function visibilityEffect(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  ignoreDeviceFlag = false,
+): VisibilityEffect {
+  if (node.hidden) return 'layer'
+  if (attribute(node, 'hidden') !== undefined) return 'attribute'
+  if (!ignoreDeviceFlag && Array.isArray(node.hiddenOn) && node.hiddenOn.includes(device))
+    return 'device'
+  const raw = attribute(node, 'style')
+  if (!raw && !node.style && !node.responsiveStyles) return
+  const style = componentVisibilityStyle(node, device, raw)
+  if (style.display === 'none') return 'display'
+  if (style.getPropertyValue('content-visibility') === 'hidden') return 'content-visibility'
+  if (style.visibility === 'hidden' || style.visibility === 'collapse') return 'visibility'
+  if (style.visibility === 'visible' || style.visibility === 'initial') return 'show'
+}
+
+export function visibilityForChildren(
+  ancestors: AncestorVisibility,
+  node: ComponentNode,
+  effect: VisibilityEffect,
+): AncestorVisibility {
+  if (ancestors.blocked) return ancestors
+  if (effect === 'show') return {}
+  if (!effect) return ancestors
+  return effect === 'visibility' ? { hidden: node } : { blocked: node }
+}
+
+export function inheritedVisibilitySource(ancestors: AncestorVisibility, effect: VisibilityEffect) {
+  return ancestors.blocked ?? (effect === 'show' ? undefined : ancestors.hidden)
+}
+
+export function visibilityAlong(
+  path: readonly ComponentNode[],
+  device: ResponsiveDevice,
+  ignoreTargetDeviceFlag = false,
+): AncestorVisibility {
+  let visibility: AncestorVisibility = {}
+  const target = path.at(-1)
+  for (const node of path) {
+    const effect = visibilityEffect(node, device, ignoreTargetDeviceFlag && node === target)
+    visibility = visibilityForChildren(visibility, node, effect)
+    if (visibility.blocked) break
+  }
+  return visibility
+}
+
+/** Find the setting that keeps a component hidden even with its device flag enabled. */
+export function deviceVisibilityBlocker(path: readonly ComponentNode[], device: ResponsiveDevice) {
+  const { blocked, hidden } = visibilityAlong(path, device, true)
+  return blocked ?? hidden
+}
+
 export function blockedBySettings(
   path: readonly ComponentNode[],
   device: ResponsiveDevice,
 ): boolean {
-  let visible = true
-  for (const node of path) {
-    if (
-      (node === path.at(-1) ? node.hidden : isHiddenOnDevice(node, device)) ||
-      attribute(node, 'hidden') !== undefined
-    )
-      return true
-    const raw = attribute(node, 'style')
-    if (!raw && !node.style && !node.responsiveStyles) continue
-    const style = componentVisibilityStyle(node, device, raw)
-    if (style.display === 'none' || style.getPropertyValue('content-visibility') === 'hidden')
-      return true
-    if (style.visibility === 'hidden' || style.visibility === 'collapse') visible = false
-    else if (style.visibility === 'visible' || style.visibility === 'initial') visible = true
-  }
-  return !visible
+  return !!deviceVisibilityBlocker(path, device)
 }
 
 export function preserveDeviceVisibilityFocus(container: HTMLElement, id: string | null) {
@@ -81,11 +135,18 @@ export function preserveDeviceVisibilityFocus(container: HTMLElement, id: string
   if (active.closest<HTMLElement>('[data-visibility-node]')?.dataset.visibilityNode !== id) return
   const device = devices.find((key) => key === active.dataset.visibilityDevice)
   if (!device) return
-  return () => {
-    const next = container.querySelector<HTMLInputElement>(`[data-visibility-device="${device}"]`)
-    if (next && !next.disabled && !next.closest('[hidden],[inert]'))
-      next.focus({ preventScroll: true })
-  }
+  return () => focusDeviceVisibility(container, device, { preventScroll: true })
+}
+
+export function focusDeviceVisibility(
+  container: HTMLElement,
+  device: ResponsiveDevice,
+  options?: FocusOptions,
+): boolean {
+  const field = container.querySelector<HTMLInputElement>(`[data-visibility-device="${device}"]`)
+  if (!field || field.disabled || field.closest('[hidden],[inert]')) return false
+  field.focus(options)
+  return true
 }
 
 export function createDeviceVisibilityField(engine: Engine, node: ComponentNode, i18n?: I18n) {

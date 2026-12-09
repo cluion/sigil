@@ -83,7 +83,10 @@ it('宿主拒絕圖說、替代文字或已更新的圖片時保留草稿並定�
   album.toggle(files[0]!, 'invalid')
   album.show()
   type(0, 'caption', 'invalid')
+  action('preview').click()
+  expect(action('preview').getAttribute('aria-expanded')).toBe('true')
   action('submit').click()
+  expect(action('preview').getAttribute('aria-expanded')).toBe('false')
   expect(document.activeElement).toBe(field(0, 'alt'))
   expect(field(0, 'alt').getAttribute('aria-invalid')).toBe('true')
   type(0, 'alt', 'correct')
@@ -102,6 +105,38 @@ it('宿主拒絕圖說、替代文字或已更新的圖片時保留草稿並定�
   action('remove', rows()[0]).click()
   expect(action('submit').disabled).toBe(true)
   expect(document.activeElement).toBe(action('back'))
+})
+
+it('預覽編輯的圖說會更新編排草稿，宿主拒絕時保留並定位', () => {
+  const { album, action, field, onSubmit } = setup({ acceptsCaption: (text) => text !== 'invalid' })
+  album.add(files)
+  album.show()
+  action('preview').click()
+  action('edit-captions').click()
+  const select = album.el.querySelector<HTMLSelectElement>('.sigil-album-caption-fields select')!
+  const caption = album.el.querySelector<HTMLInputElement>('.sigil-album-caption-fields input')!
+  select.value = '1'
+  select.dispatchEvent(new Event('change'))
+  caption.value = 'invalid'
+  caption.dispatchEvent(new Event('input'))
+  expect(album.el.querySelectorAll('figure')[1]?.querySelector('figcaption')?.textContent).toBe(
+    'invalid',
+  )
+  expect(onSubmit).not.toHaveBeenCalled()
+  action('submit').click()
+  expect(onSubmit).not.toHaveBeenCalled()
+  expect(document.activeElement).toBe(field(1, 'caption'))
+  expect(field(1, 'caption').value).toBe('invalid')
+  expect(field(1, 'caption').getAttribute('aria-invalid')).toBe('true')
+
+  action('preview').click()
+  expect(select.value).toBe('1')
+  expect(caption.value).toBe('invalid')
+  caption.value = 'Corrected proof'
+  caption.dispatchEvent(new Event('input'))
+  expect(field(1, 'caption').hasAttribute('aria-invalid')).toBe(false)
+  action('submit').click()
+  expect(onSubmit.mock.lastCall?.[0][1]?.caption).toBe('Corrected proof')
 })
 
 it('宿主驗圖時同步改選或關閉，舊確認不能送出過期照片', () => {

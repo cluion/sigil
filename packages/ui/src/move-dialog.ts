@@ -7,9 +7,17 @@ import {
   type Engine,
   type I18n,
   type RichTextResolver,
+  type ResponsiveDevice,
   type TypeRegistry,
 } from '@cluion/sigil-core'
+import { projectBlockCopy } from './block-copy-editor.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { createMoveCopyEditor, moveCopyEditorStyles } from './move-copy-editor.js'
+import {
+  createTransferDestinationHistory,
+  rememberTransferDestination,
+  transferDestinationHistoryStyles,
+} from './transfer-destination-history.js'
 import { transferMayReloadFrames } from './reorder-frames.js'
 import {
   describeDestinations,
@@ -21,6 +29,12 @@ import {
   type Destination,
 } from './move-destinations.js'
 import { createMovePlacementPreview, movePlacementPreviewStyles } from './move-placement-preview.js'
+import {
+  createMovePagePreview,
+  movePagePreviewStyles,
+  movePagePreviewText,
+  projectMovePage,
+} from './move-page-preview.js'
 import { createTransferDestinationContext } from './transfer-destination-context.js'
 import {
   applySiblingTransfer,
@@ -31,6 +45,13 @@ import {
 } from './sibling-transfer.js'
 import { createMoveSourcePicker, siblingText } from './move-source-picker.js'
 import { createTransferSourceContext } from './transfer-source-context.js'
+import {
+  addTransferSearchHint,
+  createTransferSearch,
+  transferSearchHintText,
+  transferSearchStyles,
+} from './transfer-search.js'
+import { deviceForViewportWidth } from './viewport-width.js'
 
 type RichText = Pick<RichTextResolver, 'supports'>
 
@@ -45,6 +66,7 @@ export interface MoveDialogOptions {
   richText?: RichText
   registry?: Pick<TypeRegistry, 'get'>
   getCanvasDocument?: () => Document | null
+  getDevice?: () => ResponsiveDevice
   onCopiedBatch?: (result: SiblingTransferResult) => void
   onClose?: (changed: boolean, copyId?: string) => void
 }
@@ -125,6 +147,8 @@ const styles = `
   position:absolute; inline-size:1px; block-size:1px; overflow:hidden; clip-path:inset(50%); padding:0; border:0;
 }
 ${movePlacementPreviewStyles}
+${movePagePreviewStyles}
+${moveCopyEditorStyles}
 .sigil-move-actions {
   display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px;
   position: sticky; inset-block-end: 0; z-index: 1; padding-block: 8px;
@@ -149,6 +173,8 @@ ${movePlacementPreviewStyles}
   .sigil-move-field { grid-template-columns: minmax(0, 3fr) minmax(0, 5fr); align-items: center; gap: 8px; }
   .sigil-move-field .sigil-input, .sigil-move-field:has(select)::after { grid-area: 1 / 2; }
 }
+${transferSearchStyles}
+${transferDestinationHistoryStyles}
 `
 
 const pageSize = 40
@@ -222,6 +248,10 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   }
   const moveChoice = modeChoice('move')
   const copyChoice = modeChoice('copy')
+  const copyEditor = createMoveCopyEditor(doc, title.id + '-copy-text', i18n, {
+    richText,
+    registry: opts.registry,
+  })
   const picker = createMoveSourcePicker(
     doc,
     title.id,
@@ -268,6 +298,8 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   const positionField = field(position)
   const anchorField = field(anchorSelect)
   const anchorSearchField = field(anchorSearch)
+  const searchHint = addTransferSearchHint(search, searchField.caption)
+  const anchorSearchHint = addTransferSearchHint(anchorSearch, anchorSearchField.caption)
   function button(className: string, run: () => void) {
     const el = doc.createElement('button')
     el.type = 'button'
@@ -275,6 +307,13 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     el.addEventListener('click', run)
     return el
   }
+  const destinationHistory = createTransferDestinationHistory(
+    doc,
+    engine,
+    i18n,
+    destinationField.caption,
+    reuseDestination,
+  )
   const more = button('sigil-btn--ghost sigil-move-more', () => {
     targetLimit += pageSize
     renderDestinations()
@@ -289,7 +328,14 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   preview.className = 'sigil-move-preview'
   preview.setAttribute('role', 'status')
   preview.setAttribute('aria-atomic', 'true')
-  const placementPreview = createMovePlacementPreview(doc, i18n)
+  const openLayout = button('sigil-btn--ghost', showLayout)
+  const placementPreview = createMovePlacementPreview(doc, i18n, openLayout)
+  const layout = doc.createElement('div')
+  layout.className = 'sigil-move-layout-preview'
+  layout.hidden = true
+  const layoutFeedback = doc.createElement('p')
+  layoutFeedback.className = 'sigil-move-layout-feedback'
+  layoutFeedback.setAttribute('role', 'status')
   const overview = doc.createElement('div')
   overview.className = 'sigil-move-overview'
   overview.append(preview, placementPreview.element)
@@ -321,14 +367,21 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   actions.className = 'sigil-dialog-actions sigil-move-actions'
   const cancel = button('sigil-btn--ghost', () => finish(false))
   const confirm = button('sigil-btn--primary sigil-move-confirm', submit)
+  const searchKeys = createTransferSearch(
+    confirm,
+    () => picker.isComposing() || copyEditor.isComposing(),
+  )
   actions.append(cancel, confirm)
-  panel.append(
-    title,
+  const settings = doc.createElement('div')
+  settings.className = 'sigil-move-settings'
+  settings.append(
     source,
     modeGroup,
+    copyEditor.element,
     picker.element,
     searchField.el,
     destinationField.el,
+    destinationHistory.element,
     more,
     positionField.el,
     anchorSearchField.el,
@@ -336,9 +389,9 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     moreAnchors,
     overview,
     prune,
-    frameNotice,
-    actions,
+    layoutFeedback,
   )
+  panel.append(title, settings, layout, frameNotice, actions)
   dialog.append(style, panel)
   doc.body.append(dialog)
 
@@ -357,10 +410,19 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   let siblingLimit = pageSize
   let closed = false
   let selectingCopy: string | undefined
-  let composing: HTMLInputElement | null = null
+  let pagePreview: ReturnType<typeof createMovePagePreview> | undefined
+  let settingsScroll = 0
   const unsubscribe = engine.subscribe((event) => {
     if (event.type === 'selection' && event.id !== id && event.id !== selectingCopy) finish(false)
-    if (!applyingBatch && (event.type === 'patch' || event.type === 'tree')) refreshTree()
+    if (closed || applyingBatch) return
+    const structural = event.type === 'patch' || event.type === 'tree'
+    const stalePreview = !!pagePreview && (structural || event.type === 'metadata')
+    if (stalePreview) leaveLayout(false)
+    if (structural) refreshTree()
+    if (stalePreview && !closed) {
+      layoutFeedback.textContent = layoutText('changed')
+      focusLayoutEntry()
+    }
   })
   const stopLocale = subscribeLocale(i18n, render)
   function option(value: string, name: string) {
@@ -408,6 +470,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     selectedIds = selectedSources.map((child) => child.id)
     staleSources =
       multiple && (selectedIds.length !== selected.size || location.parent.id !== sourceParentId)
+    copyEditor.update(mode === 'copy' && !staleSources ? selectedSources : undefined)
     const description = describeDestinations(tree, selected, destinationContext, richText, i18n)
     targets = description.targets
     labels = description.labels
@@ -430,6 +493,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
       () => path + ' › ' + labels.get(ownerId),
     )
     searchField.caption.textContent = text('search', '搜尋目的地')
+    searchHint.textContent = anchorSearchHint.textContent = transferSearchHintText(doc, i18n)
     search.placeholder = anchorSearch.placeholder = siblingText(doc, i18n, 'search_hint')
     destinationField.caption.textContent = text('destination', '目的地')
     positionField.caption.textContent = text('position', '插入位置')
@@ -437,6 +501,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     more.textContent = text('more', '顯示更多目的地')
     moreAnchors.textContent = text('more_before', '顯示更多元件')
     cancel.textContent = text('cancel', '取消')
+    openLayout.textContent = layoutText('open')
     position.replaceChildren(
       option('first', text('first', '開頭')),
       option('last', text('last', '結尾')),
@@ -459,7 +524,20 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     return true
   }
 
-  function renderDestinations(searchChanged = false) {
+  function reuseDestination(id: string) {
+    if (closed || searchKeys.isComposing()) return
+    refreshTree()
+    if (closed || id === targetId || !targets.some(({ node }) => node.id === id)) return
+    search.value = ''
+    targetTerms = []
+    targetLimit = pageSize
+    changeTarget(id, true)
+    destinationHistory.close()
+    renderDestinations({ destinationChanged: true })
+    position.focus()
+  }
+
+  function renderDestinations({ searchChanged = false, destinationChanged = false } = {}) {
     const matches = destinationMatches(targets, targetTerms)
     const currentAvailable = matches.some(({ node }) => node.id === targetId)
     let targetChanged = false
@@ -481,7 +559,9 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     destination.value = targetId
     destination.disabled = !matches.length
     more.hidden = visible.length >= matches.length
-    renderPosition(searchChanged && targetChanged)
+    if (destinationHistory.update(tree, targets, targetId) && !destinationChanged)
+      search.focus({ preventScroll: true })
+    renderPosition(destinationChanged || (searchChanged && targetChanged))
   }
 
   function renderAnchors(target: Destination, siblings: readonly ComponentNode[], typed: boolean) {
@@ -592,6 +672,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
       index >= 0 &&
       !canPlaceSiblingTransfer(location, selectedIds, targetId, index, mode, richText)
     confirm.disabled = !target || index < 0 || unchanged || staleSources || !!restricted
+    openLayout.hidden = confirm.disabled || !canvasFrame()
     const recoverFocus = doc.activeElement === prune && !staleSources
     prune.hidden = !staleSources
     if (recoverFocus) {
@@ -669,14 +750,74 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     return { target, index }
   }
 
+  function layoutText(key: Parameters<typeof movePagePreviewText>[2]) {
+    return movePagePreviewText(doc, i18n, key)
+  }
+
+  function canvasFrame() {
+    const frame = opts.getCanvasDocument?.()?.defaultView?.frameElement
+    return frame?.localName === 'iframe' ? (frame as HTMLIFrameElement) : undefined
+  }
+
+  function focusLayoutEntry() {
+    ;(openLayout.hidden ? search : openLayout).focus()
+  }
+
+  function leaveLayout(restoreFocus = true) {
+    pagePreview?.destroy()
+    pagePreview = undefined
+    layout.hidden = true
+    settings.hidden = false
+    dialog.removeAttribute('data-layout-preview')
+    dialog.scrollTop = settingsScroll
+    if (restoreFocus) focusLayoutEntry()
+  }
+
+  function showLayout() {
+    if (closed || pagePreview || searchKeys.ignoreKey()) return
+    refreshTree(true)
+    if (closed || !location) return
+    const { target, index } = renderPosition()
+    const frame = canvasFrame()
+    const width = frame?.contentWindow?.innerWidth || frame?.clientWidth || 0
+    if (!target || confirm.disabled || !frame || !width) return
+    const edits = mode === 'copy' ? copyEditor.readEdits() : undefined
+    const members = edits?.size
+      ? selectedSources.map((node) => projectBlockCopy(node, edits))
+      : selectedSources
+    const pages = projectMovePage(tree, location.parent, target.node, members, index, mode)
+    if (!pages) {
+      layoutFeedback.textContent = layoutText('unavailable')
+      return
+    }
+    const { meta, stylesheets } = engine.toJSON()
+    layoutFeedback.textContent = ''
+    settingsScroll = dialog.scrollTop
+    settings.hidden = true
+    layout.hidden = false
+    dialog.setAttribute('data-layout-preview', '')
+    pagePreview = createMovePagePreview(layout, {
+      pages,
+      device: opts.getDevice?.() ?? deviceForViewportWidth(width),
+      width,
+      canvasFrame: frame,
+      document: { meta, stylesheets },
+      i18n,
+      onBack: () => leaveLayout(),
+    })
+    dialog.scrollTop = 0
+    pagePreview.focus()
+  }
+
   function submit() {
-    if (closed || composing || picker.isComposing()) return
+    if (closed || searchKeys.isComposing()) return
     if (trigger?.closest('[inert]')) return finish(false)
     const warned = !frameNotice.hidden
     refreshTree(true)
     if (closed) return
     const { target, index } = renderPosition()
     if (!target || !location || confirm.disabled || (!frameNotice.hidden && !warned)) return
+    const copyTextEdits = mode === 'copy' ? copyEditor.readEdits() : undefined
     if (selected.size > 1) {
       applyingBatch = true
       let result: ReturnType<typeof applySiblingTransfer>
@@ -690,6 +831,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
           index,
           mode,
           richText,
+          copyTextEdits,
         })
       } finally {
         applyingBatch = false
@@ -709,18 +851,21 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
           findNode(engine.getTree(), copyId)
         ) {
           opts.onCopiedBatch?.(result)
-          finish(true, copyId)
+          finishPlacement(target.node.id, index, result.placedIds[0]!, copyId)
         } else finish(false)
-      } else finish(true)
+      } else finishPlacement(target.node.id, index, result.placedIds[0]!)
       return
     }
     const previous = tree
     if (mode === 'move') {
       engine.move(ownerId, target.node.id, index)
-      if (engine.getTree() !== previous) finish(true)
+      if (engine.getTree() !== previous) finishPlacement(target.node.id, index, ownerId)
       return
     }
-    const copy = resolveHtmlIdConflicts(cloneWithNewIds(location.node), previous)
+    const source = copyTextEdits?.size
+      ? projectBlockCopy(location.node, copyTextEdits)
+      : location.node
+    const copy = resolveHtmlIdConflicts(cloneWithNewIds(source), previous)
     const selectedId = location.selectionIn(copy).id
     const copyId = engine.insert(target.node.id, copy, index)
     const present = () => {
@@ -733,15 +878,31 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     if (closed || !present()) return finish(false)
     selectingCopy = selectedId
     engine.select(selectedId)
-    if (engine.getSelection() === selectedId && present()) finish(true, selectedId)
+    if (engine.getSelection() === selectedId && present())
+      finishPlacement(target.node.id, index, copyId, selectedId)
     else finish(false)
+  }
+
+  function finishPlacement(
+    destinationId: string,
+    index: number,
+    placedId: string,
+    copyId?: string,
+  ) {
+    if (closed) return
+    const root = engine.getTree()
+    if (findNode(root, destinationId)?.children?.[index]?.id === placedId)
+      rememberTransferDestination(engine, destinationId)
+    finish(true, copyId)
   }
 
   function finish(changed: boolean, copyId?: string) {
     if (closed) return
     closed = true
+    searchKeys.dispose()
     unsubscribe()
     stopLocale()
+    pagePreview?.destroy()
     dialog.close()
     dialog.remove()
     if (trigger?.isConnected && !trigger.closest('[hidden], [inert]'))
@@ -749,24 +910,12 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     if (copyId !== undefined) opts.onClose?.(changed, copyId)
     else opts.onClose?.(changed)
   }
-  function bindSearch(input: HTMLInputElement, apply: () => void) {
-    input.addEventListener('input', () => {
-      if (composing !== input) apply()
-    })
-    input.addEventListener('compositionstart', () => {
-      composing = input
-    })
-    input.addEventListener('compositionend', () => {
-      composing = null
-      apply()
-    })
-  }
-  bindSearch(search, () => {
+  searchKeys.bind(search, destination, position, () => {
     targetLimit = pageSize
     targetTerms = searchTerms(search.value)
-    renderDestinations(true)
+    renderDestinations({ searchChanged: true })
   })
-  bindSearch(anchorSearch, () => {
+  searchKeys.bind(anchorSearch, anchorSelect, confirm, () => {
     siblingLimit = pageSize
     const previousQuery = anchorTerms.join(' ')
     anchorTerms = searchTerms(anchorSearch.value)
@@ -774,7 +923,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   })
   destination.addEventListener('change', () => {
     const changed = changeTarget(destination.value, true)
-    renderPosition(changed)
+    renderDestinations({ destinationChanged: changed })
   })
   position.addEventListener('change', () => {
     positionValue = position.value
@@ -788,17 +937,21 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   })
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (!composing && !picker.isComposing()) finish(false)
+    if (searchKeys.ignoreKey()) return
+    if (pagePreview) leaveLayout()
+    else if (!copyEditor.collapse()) finish(false)
   })
   dialog.addEventListener('keydown', (event) => {
-    if (composing || picker.isComposing() || event.isComposing || event.keyCode === 229) return
+    if (event.defaultPrevented || searchKeys.ignoreKey(event)) return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      finish(false)
+      if (pagePreview) leaveLayout()
+      else if (!copyEditor.collapse()) finish(false)
     } else if (event.key === 'Tab') {
       const last = confirm.disabled ? cancel : confirm
-      const first = mode === 'copy' ? copyChoice.radio : moveChoice.radio
+      const first =
+        pagePreview?.firstControl ?? (mode === 'copy' ? copyChoice.radio : moveChoice.radio)
       if (event.shiftKey && doc.activeElement === first) {
         event.preventDefault()
         last.focus()

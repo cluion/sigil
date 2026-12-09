@@ -66,6 +66,29 @@ describe('arranging a data table draft', () => {
     ])
   })
 
+  it('orders ties by a second rule and preserves the order of unusable primary values', () => {
+    const draft = schedule()
+    draft.rows = [
+      { cells: ['2', '09:00', ''] },
+      { cells: ['', '12:00', ''] },
+      { cells: ['2', '', ''] },
+      { cells: ['1', '15:00', ''] },
+      { cells: ['2', '13:00', ''] },
+      { cells: ['2', '13:00', ''] },
+      { cells: ['unknown', '23:00', ''] },
+      { cells: ['2', 'unknown', ''] },
+    ]
+    const collator = new Intl.Collator('en')
+    const tie = { column: 1, type: 'time', direction: 'descending' } as const
+    const rows = draft.rows.slice()
+    const result = previewDataTableSort(draft, 0, 'number', 'ascending', collator, tie)
+    expect(result).toEqual({ order: [3, 4, 5, 0, 2, 7, 1, 6], moved: 8, blank: 1, invalid: 1 })
+    expect(draft.rows).toEqual(rows)
+    expect(
+      previewDataTableSort(draft, 0, 'number', 'ascending', collator, { ...tie, column: 0 }),
+    ).toBeUndefined()
+  })
+
   it('moves in either direction relative to the original anchor without changing the starting draft', () => {
     const draft = schedule()
     const unchanged = structuredClone(draft)
@@ -132,6 +155,7 @@ describe('arranging a data table draft', () => {
         editDataTableOrder(draft, axis, { kind: 'move', source: 1, anchor: 1, side: 'after' }),
       ).toBeUndefined()
       for (const bad of [-1, NaN, 0.5, 3]) {
+        expect(editDataTableOrder(draft, axis, { kind: 'duplicate', source: bad })).toBeUndefined()
         expect(editDataTableOrder(draft, axis, { kind: 'remove', source: bad })).toBeUndefined()
         expect(
           editDataTableOrder(draft, axis, { kind: 'move', source: bad, anchor: 0, side: 'before' }),
@@ -208,6 +232,69 @@ describe('arranging a data table draft', () => {
     ])
     expect(findNode(engine.getTree(), 'link')?.attributes?.href).toBe('#afternoon-room')
     expect(engine.getSelection()).toBe(review.id)
+    const after = engine.toJSON()
+    engine.undo()
+    expect(engine.toJSON()).toEqual(before)
+    expect(engine.canUndo()).toBe(false)
+    engine.redo()
+    expect(engine.toJSON()).toEqual(after)
+    engine.destroy()
+  })
+
+  it('copies row and column styles from the source with fresh identities, even when copying a staged duplicate', () => {
+    const draft = schedule()
+    const wrapper = blockDataTable({
+      caption: draft.caption,
+      headers: draft.headers.map((header) => header.text),
+      rows: draft.rows.map((row) => row.cells),
+    })
+    const table = wrapper.children![0]!
+    const header = table.children![1]!.children![0]!.children![1]!
+    const row = table.children![2]!.children![0]!
+    const cell = row.children![1]!
+    header.responsiveStyles = { mobile: { color: 'navy' } }
+    row.className = 'morning'
+    cell.style = { color: 'maroon' }
+    cell.attributes = { id: 'morning-course', 'aria-describedby': 'arrival-details' }
+    const engine = createEngine({ doc: { version: 1, root: wrapper } })
+    engine.select(cell.id)
+    const before = engine.toJSON()
+    const state = readDataTable(engine.getTree(), cell.id)!
+
+    const copied = editDataTableOrder(state.draft, 'row', { kind: 'duplicate', source: 0 })!
+    copied.draft.rows[1]!.cells[0] = '10:15'
+    const copiedAgain = editDataTableOrder(copied.draft, 'row', { kind: 'duplicate', source: 1 })!
+    const duplicated = editDataTableOrder(copiedAgain.draft, 'column', {
+      kind: 'duplicate',
+      source: 1,
+    })!
+    expect(duplicated.draft.rows.slice(0, 3).map(({ cells }) => cells)).toEqual([
+      ['09:00', 'Sculpture', 'Sculpture', ''],
+      ['10:15', 'Sculpture', 'Sculpture', ''],
+      ['10:15', 'Sculpture', 'Sculpture', ''],
+    ])
+    expect(applyDataTable(engine, state, duplicated.draft)).toEqual({ status: 'applied' })
+    const updated = findNode(engine.getTree(), table.id)!
+    const headerCopy = updated.children![1]!.children![0]!.children![2]!
+    const rows = updated.children![2]!.children!
+    expect(headerCopy.id).not.toBe(header.id)
+    expect(headerCopy.responsiveStyles).toEqual(header.responsiveStyles)
+    expect(headerCopy.attributes).toEqual({ scope: 'col' })
+    expect(rows[0]!.children![1]).toBe(cell)
+    expect(rows[2]!.id).not.toBe(row.id)
+    expect(rows[2]!.className).toBe(row.className)
+    expect(
+      new Set(rows.slice(0, 3).flatMap((entry) => entry.children!.slice(1, 3).map((n) => n.id)))
+        .size,
+    ).toBe(6)
+    for (const copy of [
+      rows[0]!.children![2],
+      ...rows.slice(1, 3).flatMap((entry) => entry.children!.slice(1, 3)),
+    ]) {
+      expect(copy?.style).toEqual(cell.style)
+      expect(copy?.attributes).toBeUndefined()
+    }
+    expect(engine.getSelection()).toBe(cell.id)
     const after = engine.toJSON()
     engine.undo()
     expect(engine.toJSON()).toEqual(before)

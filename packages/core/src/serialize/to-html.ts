@@ -9,7 +9,7 @@ import type { TypeRegistry } from '../model/registry.js'
 import { createTypeRegistry } from '../model/registry.js'
 import { getEffectiveStyle, RESPONSIVE_BREAKPOINT_WIDTHS } from '../model/responsive-style.js'
 import { DEVICES } from '../model/device-visibility.js'
-import { isManagedMobileSource } from '../model/mobile-image.js'
+import { isManagedResponsiveImageSource } from '../model/mobile-image.js'
 import { VISIBILITY_DISPLAY, scopeInlineDisplay } from '../model/visibility-style.js'
 import { escapeHtml } from '../policy/index.js'
 import type { SanitizeFn } from '../policy/index.js'
@@ -17,6 +17,17 @@ import type { ShortcodeResolver } from '../renderer/shortcode-resolver.js'
 import type { RichTextResolver } from '../renderer/rich-text-resolver.js'
 import { documentStyleMarkup } from './document-styles.js'
 import { DATA_TABLE_READER_CSS } from './data-table-style.js'
+import {
+  INTERACTION_FEEDBACK_ATTRIBUTE,
+  INTERACTION_FEEDBACK_CSS,
+  INTERACTION_FEEDBACK_PREVIEW_ATTRIBUTE,
+  isInteractionFeedback,
+} from './interaction-feedback.js'
+import {
+  KEYBOARD_FOCUS_RING_ATTRIBUTE,
+  KEYBOARD_FOCUS_RING_CSS,
+  isKeyboardFocusRing,
+} from './keyboard-focus-ring.js'
 
 export type HtmlMode = 'static' | 'hydrated'
 
@@ -51,6 +62,7 @@ const SKIP_ATTR = new Set([
   'data-sigil-hide',
   'data-shortcode',
   'data-props',
+  INTERACTION_FEEDBACK_PREVIEW_ATTRIBUTE,
 ])
 
 const BREAKPOINTS: ResponsiveBreakpoint[] = ['tablet', 'mobile']
@@ -66,6 +78,8 @@ interface ResponsiveOutput {
   keys: Map<ComponentNode, string>
   css: string
   hasDataTable: boolean
+  hasKeyboardFocusRing: boolean
+  hasInteractionFeedback: boolean
 }
 
 /**
@@ -102,10 +116,16 @@ export function toHTMLParts(
     (responsive.hasDataTable
       ? `<style data-sigil-data-table>${DATA_TABLE_READER_CSS}</style>`
       : '') +
+    (responsive.hasInteractionFeedback
+      ? `<style data-sigil-interaction-feedback>${INTERACTION_FEEDBACK_CSS}</style>`
+      : '') +
     generated +
     (sheets
       ?.map((sheet, index) => documentStyleMarkup(sheet, index, responsive.keys.size > 0))
-      .join('') ?? '')
+      .join('') ?? '') +
+    (responsive.hasKeyboardFocusRing
+      ? `<style data-sigil-keyboard-focus-ring>${KEYBOARD_FOCUS_RING_CSS}</style>`
+      : '')
   return { styles, html }
 }
 
@@ -160,7 +180,7 @@ function renderNode(
   const tag = node.tagName ?? registry.get(node.type)?.tagName ?? 'div'
   const parts: string[] = ['<', tag]
   appendPresentationAttributes(parts, node, responsiveKeys.get(node))
-  if (isManagedMobileSource(node)) parts.push(' hidden')
+  if (isManagedResponsiveImageSource(node)) parts.push(' hidden')
 
   if (VOID.has(tag)) {
     parts.push('>')
@@ -243,12 +263,22 @@ function needsStaticShortcodeHost(node: ComponentNode, responsiveKey: string | u
 function createResponsiveOutput(root: ComponentNode, hasDocumentStyles: boolean): ResponsiveOutput {
   const keys = new Map<ComponentNode, string>()
   let hasDataTable = false
+  let hasKeyboardFocusRing = false
+  let hasInteractionFeedback = false
   const selectors = new Map<string, string>()
   const cssRules: string[] = []
   const mediaRules: Record<ResponsiveBreakpoint, string[]> = { tablet: [], mobile: [] }
   const hiddenDevices = new Set<ResponsiveDevice>()
   const componentRules = new Map<string, string[]>()
   walk(root, (node) => {
+    if (node.attributes && !(hasKeyboardFocusRing && hasInteractionFeedback)) {
+      for (const [name, value] of Object.entries(node.attributes)) {
+        const key = name.toLowerCase()
+        hasKeyboardFocusRing ||= key === KEYBOARD_FOCUS_RING_ATTRIBUTE && isKeyboardFocusRing(value)
+        hasInteractionFeedback ||=
+          key === INTERACTION_FEEDBACK_ATTRIBUTE && isInteractionFeedback(value)
+      }
+    }
     if (
       !hasDataTable &&
       node.attributes?.['data-table-block'] === 'v1' &&
@@ -311,7 +341,13 @@ function createResponsiveOutput(root: ComponentNode, hasDocumentStyles: boolean)
     cssRules.push(componentCSS)
   }
 
-  return { keys, css: cssRules.join(''), hasDataTable }
+  return {
+    keys,
+    css: cssRules.join(''),
+    hasDataTable,
+    hasKeyboardFocusRing,
+    hasInteractionFeedback,
+  }
 }
 
 // 用樣式內容產生穩定的 64 位識別碼，供多份匯出片段共用同一頁。

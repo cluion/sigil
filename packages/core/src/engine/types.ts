@@ -11,6 +11,18 @@ import type {
   ResponsiveDevice,
 } from '../model/types.js'
 import type { IdFactory } from '../model/id.js'
+import type { LayerVisibilityEdit } from '../model/device-visibility.js'
+import type { LinkOpeningMode } from '../model/link-opening.js'
+
+export interface StyleLayerRestore {
+  reference: Readonly<Style> | undefined
+  properties: readonly string[]
+  restoreOrder?: boolean
+}
+
+export type RestoreComponentChanges = Pick<ComponentUpdate, 'content' | 'name'> & {
+  styleLayers?: Partial<Record<ResponsiveDevice, StyleLayerRestore>>
+}
 
 /**
  * Patch — engine command 降階成的 DOM 操作，供 renderer 快速路徑
@@ -94,6 +106,11 @@ export type EngineEvent =
         from: ComponentNode
         patches: readonly { type: 'update'; id: string; name: string }[]
       }
+      /** Lock changes on mounted siblings. */
+      layerLockChanges?: {
+        from: ComponentNode
+        patches: readonly { type: 'update'; id: string; locked: boolean }[]
+      }
       /** Existing children now belong to this wrapper, in document order. */
       wrappedChildren?: {
         from: ComponentNode
@@ -174,6 +191,8 @@ export interface HistoryState {
 export interface HistoryEngine extends Engine {
   updateTextContents(updates: ReadonlyMap<string, string>): void
   getHistory(): HistoryState
+  /** Read a retained step without changing the document or history cursor. */
+  getHistoryDocument?(id: number): SigilDoc | undefined
   goToHistory(id: number): boolean
   /** End a typing group at the captured document. An unfinished batch has no committed entry. */
   checkpointHistory(): number | undefined
@@ -182,6 +201,11 @@ export interface HistoryEngine extends Engine {
 export interface ImageSourceFocusEdits {
   device: ResponsiveDevice
   positions: ReadonlyMap<string, { x: number; y: number }>
+}
+
+export interface PageFieldEdits {
+  components: ReadonlyMap<string, RestoreComponentChanges>
+  metadata?: PageMetadataPatch
 }
 
 export interface Engine {
@@ -202,6 +226,19 @@ export interface Engine {
     id: string,
     fields: Pick<ComponentUpdate, 'content' | 'name'>,
   ): boolean
+  /** Restore reviewed text, declarations and declaration order in a single history step. */
+  restoreComponentChanges?(
+    expectedRoot: ComponentNode,
+    id: string,
+    changes: RestoreComponentChanges,
+  ): boolean
+  /** Apply every reviewed edit in one history step while the reviewed tree and metadata are current. */
+  restorePageFields?(expected: Pick<SigilDoc, 'root' | 'meta'>, changes: PageFieldEdits): boolean
+  /** Project the same reviewed edits without changing the document or its history. */
+  previewPageFields?(
+    expected: Pick<SigilDoc, 'root' | 'meta'>,
+    changes: PageFieldEdits,
+  ): SigilDoc | undefined
   /** Apply native text changes to unlocked subtrees in a single history step. */
   updateTextContents?(updates: ReadonlyMap<string, string>): void
   /** Retag reviewed native headings together while the captured tree is current. */
@@ -211,10 +248,23 @@ export interface Engine {
     expectedRoot: ComponentNode,
     updates: ReadonlyMap<string, { name: string; value: string }>,
   ): boolean
+  /** Write reviewed alt descriptions for native images together. An explicit empty string marks a decorative image. */
+  updateImageAltTexts?(expectedRoot: ComponentNode, updates: ReadonlyMap<string, string>): boolean
   /** Update existing native link destinations together while the reviewed tree is current. */
   updateLinkDestinations?(
     expectedRoot: ComponentNode,
     updates: ReadonlyMap<string, { name: string; value: string }>,
+  ): boolean
+  /** Change how reviewed native links open while their captured tree is current. */
+  updateLinkOpenings?(
+    expectedRoot: ComponentNode,
+    ids: ReadonlySet<string>,
+    mode: LinkOpeningMode,
+  ): boolean
+  /** Apply the reviewed submission names and required states as one native form edit. */
+  updateFormFieldSettings?(
+    expectedRoot: ComponentNode,
+    updates: ReadonlyMap<string, { name?: string; required?: boolean }>,
   ): boolean
   /** Replace reviewed native image sources atomically while the captured tree is current. */
   replaceImageSources?(
@@ -222,6 +272,15 @@ export interface Engine {
     source: string,
     replacement: string,
     targets: ReadonlyMap<string, string>,
+    focus?: ImageSourceFocusEdits,
+  ): boolean
+  /** Replace one source and update its image's reviewed alternative text in the same history step. */
+  replaceImageSourceWithAlt?(
+    expectedRoot: ComponentNode,
+    source: string,
+    replacement: string,
+    target: readonly [id: string, attribute: string],
+    alt: { imageId: string; value: string },
     focus?: ImageSourceFocusEdits,
   ): boolean
   /** Insert a navigation subtree and assign IDs to its targets in one undoable edit. */
@@ -240,6 +299,11 @@ export interface Engine {
   ): boolean
   /** Append declarations to one device layer of unlocked components in a single edit. */
   updateStyles?(updates: ReadonlyMap<string, Style>, device: ResponsiveDevice): number
+  /** Apply base and responsive declarations together while the reviewed tree is current. Empty values remove declarations. */
+  updateStyleLayers?(
+    expectedRoot: ComponentNode,
+    updates: ReadonlyMap<string, Pick<ComponentUpdate, 'style' | 'responsiveStyles'>>,
+  ): boolean
   /** Apply only the supplied device choices to reviewed siblings in a single history step. */
   updateDeviceVisibility?(
     expectedRoot: ComponentNode,
@@ -247,12 +311,36 @@ export interface Engine {
     ids: readonly string[],
     visible: Partial<Record<ResponsiveDevice, boolean>>,
   ): number
+  /** Edit the overall override and optional device choices for reviewed siblings in one step. */
+  updateLayerVisibility?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    ids: readonly string[],
+    edit: LayerVisibilityEdit,
+  ): number
+  /** Update reviewed layers across containers in one history step. Returns the count that changed. */
+  updateLayersVisibility?(
+    expectedRoot: ComponentNode,
+    ids: readonly string[],
+    edit: LayerVisibilityEdit,
+  ): number
   /** Rename reviewed direct children in a single history step. Returns the count that changed. */
   renameChildren?(
     expectedRoot: ComponentNode,
     parentId: string,
     names: ReadonlyMap<string, string>,
   ): number
+  /** Rename reviewed layers across containers in a single history step. Returns the count that changed. */
+  renameLayers?(expectedRoot: ComponentNode, names: ReadonlyMap<string, string>): number
+  /** Change the lock state of reviewed direct children in a single history step. */
+  setChildrenLocked?(
+    expectedRoot: ComponentNode,
+    parentId: string,
+    ids: readonly string[],
+    locked: boolean,
+  ): number
+  /** Change reviewed layers across containers in one history step. */
+  setLayersLocked?(expectedRoot: ComponentNode, ids: readonly string[], locked: boolean): number
   /** 以來源移除後的目的子項索引搬移，省略 index 時排在最後。 */
   move(id: string, newParentId: string, index?: number): void
   /** Move direct children together, in document order. The index excludes the moved children. */

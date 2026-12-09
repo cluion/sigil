@@ -58,6 +58,30 @@ function setup(children: ComponentNode[] = [photo], i18n?: I18n) {
 }
 
 describe('圖片連結欄位', () => {
+  it('從共享圖片連結的可見裝置判斷警示，單獨隱藏圖片不會隱藏整個連結', () => {
+    const h = setup([
+      {
+        id: 'shared-link',
+        type: 'section',
+        tagName: 'a',
+        attributes: { href: '/workshops' },
+        children: [
+          { ...photo, hiddenOn: ['mobile'] },
+          { id: 'label', type: 'text', tagName: 'span', content: '工作坊資訊' },
+        ],
+      },
+      { id: 'venue', type: 'section', attributes: { id: 'venue' }, hiddenOn: ['mobile'] },
+    ])
+    const original = h.engine.getTree()
+    h.draft('#venue')
+    const status = h.field.el.querySelector<HTMLElement>('.sigil-link-availability')
+    expect(status?.textContent).toBe('新目的地在手機隱藏。')
+    expect(h.engine.getTree()).toBe(original)
+    h.apply.click()
+    expect(h.node('shared-link').attributes?.href).toBe('#venue')
+    expect(status?.textContent).toBe('這個頁內目標在手機隱藏。')
+  })
+
   it('圖片只列出與其顯示裝置相容的可寫入標題，並可一次復原包裝和錨點', () => {
     const mobilePhoto: ComponentNode = { ...photo, hiddenOn: ['desktop', 'tablet'] }
     const h = setup([

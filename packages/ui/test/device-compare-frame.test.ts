@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, createRenderer, type ComponentNode } from '@cluion/sigil-core'
 import { createDeviceCompareFrame } from '../src/device-compare-frame.js'
-import { createLinkRepairDestinationPreview } from '../src/link-repair-destination-preview.js'
+import { createLinkRepairPreview } from '../src/link-repair-preview.js'
 
 const disposers: Array<() => void> = []
 afterEach(() => {
@@ -56,7 +56,7 @@ describe('device comparison snapshot', () => {
     }
     const source = createSource(root)
     const engine = createEngine({ doc: { version: 1, root } })
-    const repair = createLinkRepairDestinationPreview(source, engine)
+    const repair = createLinkRepairPreview(source, engine)
     document.body.append(repair.el)
     disposers.push(() => {
       repair.destroy()
@@ -332,13 +332,13 @@ describe('device comparison snapshot', () => {
     const renderer = createRenderer()
     renderer.mount(root, source.contentDocument!.body)
     source.dispatchEvent(new Event('load'))
-    await Promise.resolve()
+    await new Promise<void>((done) => requestAnimationFrame(() => done()))
     expect(ready).toHaveBeenCalledTimes(1)
     expect(preview.frame.contentDocument!.body.textContent).toBe('New page')
     const closed = vi.fn()
     const second = compare(root, source, { onReady: closed })
     second.destroy()
-    await Promise.resolve()
+    await new Promise<void>((done) => requestAnimationFrame(() => done()))
     expect(closed).not.toHaveBeenCalled()
     renderer.destroy()
   })

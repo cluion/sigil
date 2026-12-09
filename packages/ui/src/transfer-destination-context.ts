@@ -21,7 +21,7 @@ export function createTransferDestinationContext(
       registry,
       (child, parent) => {
         if (child.locked || excluded.has(child.id)) return false
-        return parent !== node || !acceptsFlowComponents(child, richText)
+        return parent !== node || !acceptsFlowComponents(child, richText, registry)
       },
       visibility,
     )

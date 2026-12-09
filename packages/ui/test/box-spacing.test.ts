@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { createEngine, type ComponentNode } from '@cluion/sigil-core'
 import {
+  batchBoxSpacingChanges,
+  batchBoxSpacingInheritance,
   boxSides,
   isBoxShorthandValue,
   isBoxSideValue,
@@ -15,6 +17,41 @@ function engineWith(props: Partial<ComponentNode>) {
 }
 
 describe('box spacing', () => {
+  it('批次間距只重排有改動的單邊，繼承可移除邏輯邊並保留全域重設', () => {
+    const node: ComponentNode = {
+      ...base,
+      style: { padding: '8px' },
+      responsiveStyles: { mobile: { 'Padding-Top': '6px', padding: '10px 16px', color: 'navy' } },
+    }
+    expect(batchBoxSpacingChanges(node, 'mobile', 'padding', { top: '6px', left: '16px' })).toEqual(
+      {
+        'Padding-Top': '',
+        'padding-top': '6px',
+      },
+    )
+    const logical = {
+      ...node,
+      responsiveStyles: {
+        mobile: { ...node.responsiveStyles?.mobile, 'padding-inline-end': '14px' },
+      },
+    }
+    expect(batchBoxSpacingInheritance(logical, 'mobile', 'padding')).toEqual({
+      'Padding-Top': '',
+      padding: '',
+      'padding-inline-end': '',
+    })
+    expect(
+      batchBoxSpacingInheritance(
+        {
+          ...node,
+          responsiveStyles: { mobile: { all: 'unset', padding: '12px' } },
+        },
+        'mobile',
+        'padding',
+      ),
+    ).toBeUndefined()
+  })
+
   it('依裝置與同層宣告順序讀取簡寫與單邊，保留 CSS 百分比、自動外距與計算式', () => {
     const node = {
       ...base,

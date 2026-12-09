@@ -59,7 +59,9 @@ function setup(...extra: ComponentNode[]) {
   const [mode, targets] = dialog.querySelectorAll('select') as NodeListOf<HTMLSelectElement>
   const address = dialog.querySelector('input')!
   const apply = dialog.querySelector<HTMLButtonElement>('button[type=submit]')!
-  const cancel = dialog.querySelector<HTMLButtonElement>('button[type=button]')!
+  const cancel = [...dialog.querySelectorAll('button')].find(
+    (button) => button.textContent === 'Cancel',
+  )!
   const status = dialog.querySelector('[role=status]')!
   function set(control: HTMLSelectElement | HTMLInputElement, value: string) {
     control.value = value

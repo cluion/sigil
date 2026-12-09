@@ -5,22 +5,26 @@ import {
   type I18n,
   type RichTextResolver,
 } from '@cluion/sigil-core'
-import { wouldNestLink } from './block-placement.js'
+import { nestedBlockPlacementIssue } from './block-placement.js'
 import { findComponentPath } from './component-path.js'
+import { dragEdgeStep } from './drag-edge-scroll.js'
 import { createDragFeedback, dragBatchName } from './drag-feedback.js'
 import { acceptsFlowComponents } from './flow-container.js'
 import { watchDrag } from './pointer-drag.js'
 import {
   moveSiblingBatch,
+  prepareDragCopy,
   resolveSiblingBatchDrop,
   transferSourceLocation,
   type SiblingBatch,
+  type SiblingTransferResult,
 } from './sibling-transfer.js'
 
 type RichText = Pick<RichTextResolver, 'supports'>
 type SourceLocation = ReturnType<typeof transferSourceLocation>
 type Placement = 'before' | 'after' | 'inside'
 type Destination = { parentId: string; index: number; placement: Placement }
+type CopyPlacement = NonNullable<ReturnType<typeof prepareDragCopy>>['canPlace']
 
 function destinationAt(
   source: SourceLocation,
@@ -28,9 +32,10 @@ function destinationAt(
   fraction: number,
   richText?: RichText,
   batch?: SiblingBatch,
+  copy?: CopyPlacement,
 ): Destination | undefined {
   const target = path.at(-1)
-  if (!target || path.some((node) => node.id === source?.node.id || node.locked)) return
+  if (!target || path.some((node) => node.locked || (!copy && node.id === source?.node.id))) return
   const container = acceptsFlowComponents(target, richText)
   const inside = container && (path.length === 1 || (fraction >= 0.28 && fraction <= 0.72))
   const parents = inside ? path : path.slice(0, -1)
@@ -38,12 +43,16 @@ function destinationAt(
   if (!parent || parents.some((node) => !acceptsFlowComponents(node, richText))) return
   if (
     source &&
-    (!canPlaceListChild(parent, source.node) || wouldNestLink(parents, source.node.tagName))
+    (!canPlaceListChild(parent, source.node) || nestedBlockPlacementIssue(parents, source.node))
   )
     return
   const children = parent.children ?? []
   const placement = inside ? 'inside' : fraction < 0.5 ? 'before' : 'after'
   const at = inside ? children.length : children.indexOf(target) + (placement === 'after' ? 1 : 0)
+  if (copy) {
+    const place: Destination = { parentId: parent.id, index: at, placement }
+    return copy(place) ? place : undefined
+  }
   if (batch) {
     const index = resolveSiblingBatchDrop(
       source,
@@ -77,6 +86,11 @@ export interface LayerDropTarget {
     initialRoot?: ComponentNode,
     batch?: SiblingBatch,
   ): LayerDropSession
+  openCopy?(
+    id: string,
+    paint: (event: PointerEvent) => void,
+    canPlace: CopyPlacement,
+  ): LayerDropSession
   openInsert(paint: (event: PointerEvent) => void): LayerDropSession
   focus(id: string): void
 }
@@ -99,6 +113,7 @@ export function createLayerDrag(opts: {
   batchFor?: (rowId: string) => SiblingBatch | false | undefined
   onStart: () => void
   onMoved: (id: string) => void
+  onCopied?: (result: SiblingTransferResult) => void
 }) {
   const { engine, tree, richText } = opts
   const doc = tree.ownerDocument
@@ -108,6 +123,7 @@ export function createLayerDrag(opts: {
   const dropTarget: LayerDropTarget = {
     available: () => tree.isConnected && opts.canStart(),
     open: (id, repaint, initialRoot, batch) => open(repaint, id, initialRoot, batch),
+    openCopy: (id, repaint, canPlace) => open(repaint, id, undefined, undefined, canPlace),
     openInsert: (repaint) => open(repaint),
     focus(id) {
       if (dropTarget.available()) opts.onMoved(id)
@@ -119,6 +135,7 @@ export function createLayerDrag(opts: {
     id?: string,
     initialRoot = engine.getTree(),
     batch?: SiblingBatch,
+    copy?: CopyPlacement,
   ): LayerDropSession {
     const initial = id === undefined ? undefined : transferSourceLocation(initialRoot, id, richText)
     let root = initialRoot
@@ -159,7 +176,7 @@ export function createLayerDrag(opts: {
         row,
         place:
           id === undefined || source
-            ? destinationAt(source, path, fraction, richText, batch)
+            ? destinationAt(source, path, fraction, richText, batch, copy)
             : undefined,
       }
     }
@@ -173,22 +190,12 @@ export function createLayerDrag(opts: {
     }
 
     function scrollStep(box: HTMLElement, event: PointerEvent) {
-      const { left, right, top, bottom, height } = box.getBoundingClientRect()
-      if (
-        event.clientX < left ||
-        event.clientX > right ||
-        event.clientY < top ||
-        event.clientY > bottom
-      )
-        return 0
-      const threshold = Math.min(20, height / 3)
-      if (event.clientY < top + threshold && box.scrollTop > 0) return -14
-      if (
-        event.clientY > bottom - threshold &&
-        Math.ceil(box.scrollTop + box.clientHeight) < box.scrollHeight
-      )
-        return 14
-      return 0
+      const { left, right, top, bottom } = box.getBoundingClientRect()
+      if (event.clientX < left || event.clientX >= right) return 0
+      const step = dragEdgeStep(event.clientY, top, bottom, 20)
+      if (step < 0 && box.scrollTop <= 0) return 0
+      if (step > 0 && Math.ceil(box.scrollTop + box.clientHeight) >= box.scrollHeight) return 0
+      return step
     }
 
     function scroll(time: number) {
@@ -221,12 +228,14 @@ export function createLayerDrag(opts: {
       follow(event) {
         if (!event) return pause()
         point = event
-        const step = dropTarget.available() ? scrollStep(opts.scrollBox(), event) : 0
-        if (step !== scrollDirection) {
-          scrollDirection = step
+        const direction = dropTarget.available()
+          ? Math.sign(scrollStep(opts.scrollBox(), event))
+          : 0
+        if (direction !== scrollDirection) {
+          scrollDirection = direction
           scrollAt = win.performance.now() + 220
         }
-        if (frame === undefined && step) frame = win.requestAnimationFrame(scroll)
+        if (frame === undefined && direction) frame = win.requestAnimationFrame(scroll)
       },
       clear() {
         pause()
@@ -282,16 +291,43 @@ export function createLayerDrag(opts: {
     ownerId: string,
     lifecycle: Parameters<StartLayerMove>[2],
   ) {
-    const layer = dropTarget.open(id, paint, undefined, lifecycle.batch)
-    const feedback = createDragFeedback(tree, opts.i18n, 'layers')
+    const initialRoot = engine.getTree()
+    const initialSelection = engine.getSelection()
+    let copying = start.altKey
+    let copy: ReturnType<typeof prepareDragCopy>
+    let layer: LayerDropSession | undefined
+    let lastPoint: PointerEvent | undefined
+    const feedback = createDragFeedback(tree, opts.i18n, 'layers', copying)
     let started = false
 
+    function openLayer() {
+      layer?.clear()
+      if (
+        copying &&
+        !copy &&
+        engine.getTree() === initialRoot &&
+        engine.getSelection() === initialSelection
+      )
+        copy = prepareDragCopy(engine, id, lifecycle.batch, richText)
+      layer = copying
+        ? open(paint, id, initialRoot, undefined, copy?.canPlace ?? (() => false))
+        : dropTarget.open(id, paint, initialRoot, lifecycle.batch)
+    }
+
+    function setCopying(value: boolean) {
+      if (copying === value) return false
+      copying = value
+      feedback.setCopying(value)
+      if (started) openLayer()
+      return true
+    }
+
     function paint(event: PointerEvent) {
-      const hit = layer.hit(event)
-      layer.mark(hit)
+      const hit = layer?.hit(event)
+      layer?.mark(hit)
       const placement = hit?.place?.placement ?? (hit ? 'invalid' : 'outside')
       feedback.show(event, name, placement, hit?.row.getAttribute('aria-label') ?? '')
-      feedback.cursor(hit?.place ? 'grabbing' : 'not-allowed')
+      feedback.cursor(hit?.place ? (copying ? 'copy' : 'grabbing') : 'not-allowed')
     }
 
     function move(event: PointerEvent) {
@@ -299,28 +335,55 @@ export function createLayerDrag(opts: {
       if (!lifecycle.available()) return finish()
       if (!started) {
         if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) return
+        setCopying(event.altKey)
         started = true
+        openLayer()
         lifecycle.onStart()
-      }
+      } else setCopying(event.altKey)
+      lastPoint = event
+      refreshPoint(event)
+    }
+
+    function refreshPoint(event: PointerEvent) {
       paint(event)
-      layer.follow(event)
+      layer?.follow(event)
     }
 
     function up(event: PointerEvent) {
       if (event.pointerId !== start.pointerId) return
-      const place = started && lifecycle.available() && layer.hit(event)?.place
+      if (started) setCopying(event.altKey)
+      const place = started && lifecycle.available() && layer?.hit(event)?.place
       finish()
       if (!place) return
+      if (copying) {
+        const result = copy?.apply(place)
+        if (result) {
+          if (opts.onCopied) opts.onCopied(result)
+          else dropTarget.focus(result.selectedId)
+        }
+        return
+      }
       const treeBefore = engine.getTree()
       if (lifecycle.batch) moveSiblingBatch(engine, lifecycle.batch, place, richText)
       else engine.move(ownerId, place.parentId, place.index)
       if (engine.getTree() !== treeBefore) dropTarget.focus(id)
     }
 
-    const unwatch = watchDrag(tree, move, up, finish, start.pointerId, () => started)
+    const unwatch = watchDrag(
+      tree,
+      move,
+      up,
+      finish,
+      start.pointerId,
+      () => started,
+      (pressed) => {
+        if (!lifecycle.available()) return finish()
+        if (lastPoint && setCopying(pressed)) refreshPoint(lastPoint)
+      },
+    )
     function finish() {
       unwatch()
-      layer.clear()
+      layer?.clear()
       feedback.clear()
       lifecycle.onEnd()
     }

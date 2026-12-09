@@ -1,10 +1,17 @@
 <!doctype html>
-<html lang="{{language}}" dir="{{direction}}">
+<html lang="{{language}}" dir="{{direction}}" prefix="{{sharePrefix}}">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{{title}}</title>
     <meta name="description" content="{{description}}" />
+    <link rel="canonical" href="{{canonicalUrl}}" />
+    <meta property="og:title" content="{{shareTitle}}" />
+    <meta property="og:type" content="{{shareType}}" />
+    <meta property="og:url" content="{{shareUrl}}" />
+    <meta property="og:description" content="{{shareDescription}}" />
+    <meta property="og:image" content="{{shareImage}}" />
+    <meta property="og:image:alt" content="{{shareImageAlt}}" />
     <link rel="icon" type="image/png" sizes="32x32" href="{{icon}}" />
     <!--sigil-styles-->
   </head>

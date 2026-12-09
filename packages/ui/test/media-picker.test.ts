@@ -34,6 +34,19 @@ function pickFile(dialog: HTMLElement, file: File): HTMLInputElement {
   return input
 }
 
+function pasteFiles(target: HTMLElement, files: File[], text?: string): ClipboardEvent {
+  const clipboard = new DataTransfer()
+  files.forEach((file) => clipboard.items.add(file))
+  if (text) clipboard.setData('text/plain', text)
+  const event = new ClipboardEvent('paste', {
+    clipboardData: clipboard,
+    bubbles: true,
+    cancelable: true,
+  })
+  target.dispatchEvent(event)
+  return event
+}
+
 const item: AssetItem = { id: 'image', name: 'Image', url: 'https://example.com/image.png' }
 
 describe('媒體來源', () => {
@@ -96,6 +109,54 @@ describe('媒體來源', () => {
   function pressKey(element: HTMLElement, key: string) {
     element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
   }
+
+  it('貼上圖片時回到素材庫，依順序上傳，確認預覽後才選用', async () => {
+    const first = new File(['a'], 'first.png', { type: 'image/png' })
+    const second = new File(['b'], 'second.webp', { type: 'image/webp' })
+    const text = new File(['c'], 'notes.txt', { type: 'text/plain' })
+    const upload = vi.fn((file: File) => ({ id: file.name, url: '/' + file.name, name: file.name }))
+    const onPick = vi.fn()
+    mountPicker({
+      assets: {
+        list: () => [item, { id: 'other', name: 'Other image', url: '/other.png' }],
+        upload,
+      },
+      pageImages: () => [pageImage],
+      onSelectUrl: vi.fn(),
+      onPick,
+      onClose: vi.fn(),
+    })
+    const dialog = currentDialog()
+    expect(pasteFiles(dialog, [text], '關鍵字').defaultPrevented).toBe(false)
+    expect(pasteFiles(search('關鍵字'), [first], '關鍵字').defaultPrevented).toBe(false)
+    tab('url').click()
+    const url = dialog.querySelector<HTMLInputElement>('[data-image-url]')!
+    expect(pasteFiles(url, [first], '/new.png').defaultPrevented).toBe(false)
+    expect(upload).not.toHaveBeenCalled()
+
+    tab('page').click()
+    expect(pasteFiles(tab('page'), [first, text, second]).defaultPrevented).toBe(true)
+    expect(tab('library').getAttribute('aria-selected')).toBe('true')
+    await vi.waitFor(() =>
+      expect(dialog.querySelectorAll('[data-upload-state="done"]')).toHaveLength(2),
+    )
+    expect(upload.mock.calls.map(([file]) => file.name)).toEqual(['first.png', 'second.webp'])
+    expect(onPick).not.toHaveBeenCalled()
+    dialog.querySelector<HTMLButtonElement>('[data-batch-action="preview"]')!.click()
+    const preview = dialog.querySelector<HTMLElement>('.sigil-media-preview')!
+    expect(pasteFiles(preview.querySelector('button')!, [second]).defaultPrevented).toBe(false)
+    expect(upload).toHaveBeenCalledTimes(2)
+    const photo = preview.querySelector('img')!
+    Object.defineProperty(photo, 'naturalWidth', { value: 100 })
+    Object.defineProperty(photo, 'naturalHeight', { value: 100 })
+    photo.dispatchEvent(new Event('load'))
+    preview.querySelector<HTMLButtonElement>('[data-media-preview-action="pick"]')!.click()
+    expect(onPick).toHaveBeenCalledExactlyOnceWith({
+      id: first.name,
+      name: first.name,
+      url: '/' + first.name,
+    })
+  })
 
   it('在三個來源間使用鍵盤巡覽，獨立保留網址草稿、搜尋及上傳結果', async () => {
     const uploaded = deferred<AssetItem>()
@@ -413,6 +474,30 @@ describe('媒體來源', () => {
     retry.click()
     await vi.waitFor(() => expect(dialog.querySelector('.sigil-media-card')).toBeTruthy())
     expect(list).toHaveBeenCalledTimes(2)
+  })
+
+  it('本頁用量讀取失敗時仍可選素材，重試成功會補上用量篩選', async () => {
+    const pageImages = vi
+      .fn<NonNullable<MediaPickerOptions['pageImages']>>()
+      .mockImplementationOnce(() => {
+        throw new Error('page unavailable')
+      })
+      .mockReturnValue([{ ...item, uses: 1, searchTerms: ['頁尾'] }])
+    const list = vi.fn(() => [item])
+    mountPicker({ assets: { list }, pageImages, onPick: vi.fn(), onClose: vi.fn() })
+    const dialog = currentDialog()
+    const filter = dialog.querySelector<HTMLLabelElement>('.sigil-media-page-usage')!
+    await vi.waitFor(() => expect(dialog.querySelector('.sigil-media-card')).toBeTruthy())
+    expect(filter.hidden).toBe(true)
+    expect(dialog.querySelector('.sigil-media-uses')).toBeNull()
+    tab('page').click()
+    expect(dialog.querySelector('.sigil-media-status')?.textContent).toBe('媒體載入失敗')
+    dialog.querySelector<HTMLButtonElement>('.sigil-media-retry')!.click()
+    tab('library').click()
+    expect(filter.hidden).toBe(false)
+    expect(dialog.querySelector('.sigil-media-uses')?.textContent).toBe('本頁使用 1 次')
+    expect(list).toHaveBeenCalledOnce()
+    expect(pageImages).toHaveBeenCalledTimes(2)
   })
 
   it('離開素材庫後，上傳成功留在本頁且稍後收到的清單保留上傳項目', async () => {

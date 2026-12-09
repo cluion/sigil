@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import type { ComponentNode } from '@cluion/sigil-core'
+import {
+  createEngine,
+  findNode,
+  responsiveImageSourceMedia,
+  type ComponentNode,
+} from '@cluion/sigil-core'
 import { collectPageImages, pageImageLocationDevice } from '../src/page-images.js'
+import { planImageSourceReplacement } from '../src/image-source-replacement.js'
+import { setResponsiveImageSource } from '../src/mobile-image-source.js'
 
 function image(id: string, src: string): ComponentNode {
   return { id, type: 'image', attributes: { src } }
@@ -11,6 +18,52 @@ function page(children: ComponentNode[]): ComponentNode {
 }
 
 describe('本頁圖片', () => {
+  it('把同一元件的平板與手機圖源合併成一個使用位置，可一起定位與替換', () => {
+    const url = '/shared.png'
+    const engine = createEngine({ doc: { version: 1, root: page([image('hero', '/cover.png')]) } })
+    expect(setResponsiveImageSource(engine, 'hero', 'tablet', url)).toBe(true)
+    const inherited = engine.getTree()
+    const tablet = collectPageImages(inherited).find((asset) => asset.url === url)!.locations![0]!
+    expect(tablet.variant).toBe('tablet')
+    expect(pageImageLocationDevice(inherited, tablet, url, 'mobile')).toBe('mobile')
+    expect(setResponsiveImageSource(engine, 'hero', 'mobile', url)).toBe(true)
+    const current = engine.getTree()
+    const plan = planImageSourceReplacement(current, url)!
+    expect(plan.item.uses).toBe(1)
+    expect(plan.targetCount).toBe(2)
+    expect(plan.rows[0]).toMatchObject({ variant: 'multiple', variants: ['mobile', 'tablet'] })
+    expect(pageImageLocationDevice(current, plan.rows[0]!, url, 'desktop')).toBe('tablet')
+    const targets = new Map(plan.rows[0]!.sources.flatMap(({ target }) => (target ? [target] : [])))
+    expect(engine.replaceImageSources!(current, url, '/revised.png', targets)).toBe(true)
+    expect(collectPageImages(engine.getTree()).map((asset) => asset.url)).toEqual([
+      '/cover.png',
+      '/revised.png',
+    ])
+    expect(findNode(engine.getTree(), [...targets.keys()][1]!)?.attributes?.media).toBe(
+      responsiveImageSourceMedia.tablet,
+    )
+  })
+
+  it('將鎖定的手機圖標為不可替換，保留同一元件的預設圖供核對與替換', () => {
+    const url = '/shared.png'
+    const engine = createEngine({ doc: { version: 1, root: page([image('hero', url)]) } })
+    expect(setResponsiveImageSource(engine, 'hero', 'mobile', url)).toBe(true)
+    const picture = engine.getTree().children![0]!
+    const mobileId = picture.children![0]!.id
+    engine.update(mobileId, { locked: true })
+    const current = engine.getTree()
+    const plan = planImageSourceReplacement(current, url)!
+    expect(plan.targetCount).toBe(1)
+    expect(plan.rows[0]?.sources).toEqual([
+      { variant: 'default', target: ['hero', 'src'] },
+      { variant: 'mobile', unavailable: 'locked' },
+    ])
+    expect(
+      engine.replaceImageSources!(current, url, '/revised.png', new Map([['hero', 'src']])),
+    ).toBe(true)
+    expect(findNode(engine.getTree(), 'hero')?.attributes?.src).toBe('/revised.png')
+    expect(findNode(engine.getTree(), mobileId)?.attributes?.srcset).toBe(url)
+  })
   it('同一來源只列一次，保留各處的圖層名稱、替代文字、大小寫屬性及檔名', () => {
     const url = '/album/%E7%B4%99%E8%97%9D.webp?variant=large#crop'
     const root = page([

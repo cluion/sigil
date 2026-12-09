@@ -13,6 +13,7 @@ import { createActivityDownload } from '../resources/js/activity-download'
 import { createActivityLayerClipboard } from '../resources/js/activity-layer-clipboard'
 import {
   acceptsImageAttribute,
+  acceptsStyleDeclaration,
   assertDocument,
   validateGalleryDocument,
   validateDataTableDocument,
@@ -108,6 +109,62 @@ it('validates the table header scope and keyboard scroll wrapper consistently', 
     assertDocument(candidate('div', { 'data-table-block': 'v1', tabindex: '2' })),
   ).toThrow()
   expect(() => assertDocument(candidate('div', { tabindex: '0' }))).toThrow()
+})
+
+it('keeps native list numbering attributes when opening a saved document', () => {
+  const draft = structuredClone(doc)
+  draft.root.children = [
+    {
+      id: 'agenda',
+      type: 'section',
+      tagName: 'ol',
+      attributes: { start: '+2147483647', reversed: '' },
+      children: [
+        { id: 'check-in', type: 'text', tagName: 'li', attributes: { value: '-2147483648' } },
+      ],
+    },
+  ]
+  const before = structuredClone(draft)
+  assertDocument(draft)
+  expect(draft).toEqual(before)
+})
+
+it.each([
+  ['ul', 'start', '4'],
+  ['ol', 'value', '4'],
+  ['li', 'reversed', ''],
+  ['ol', 'reversed', 'false'],
+  ['ol', 'start', '2147483648'],
+  ['li', 'value', '-2147483649'],
+  ['ol', 'start', '1.5'],
+  ['li', 'value', '4\n'],
+  ['li', 'value', 4],
+])('rejects unsupported list numbering on <%s> for %s=%s', (tagName, name, value) => {
+  const draft = {
+    version: 1,
+    root: { id: 'agenda', type: 'section', tagName, attributes: { [name]: value } },
+  }
+  expect(() => assertDocument(draft)).toThrow('node.attributes')
+})
+
+it.each(['mark', 'u'])('accepts <%s> inline text in a document draft', (tagName) => {
+  const draft = structuredClone(doc)
+  draft.root.children![0]!.children = [
+    { id: 'checkin', type: 'text', tagName, content: '請於 09:30 報到' },
+  ]
+  expect(() => assertDocument(draft)).not.toThrow()
+})
+
+it('allows CSS Grid fill modes in saved styles and rejects conflicting placement directions', () => {
+  const draft = structuredClone(doc)
+  for (const value of ['row', 'column', 'row dense', 'column dense']) {
+    draft.root.responsiveStyles = { mobile: { 'grid-auto-flow': value } }
+    expect(acceptsStyleDeclaration('grid-auto-flow', value)).toBe(true)
+    expect(() => assertDocument(draft)).not.toThrow()
+  }
+  draft.root.responsiveStyles = { mobile: { 'grid-auto-flow': 'row column' } }
+  expect(acceptsStyleDeclaration('grid-auto-flow', 'row column')).toBe(false)
+  expect(() => assertDocument(draft)).toThrow()
 })
 
 it('gives the photo editor a caption-specific correction when the new text exceeds storage', () => {
@@ -206,6 +263,15 @@ function mobilePicture(srcset: string, fallback: string): ComponentNode {
 }
 
 describe('managed mobile pictures in activity documents', () => {
+  it('admits mobile and tablet artwork in the same picture', () => {
+    const picture = mobilePicture('/mobile.png', '/desktop.png')
+    picture.children!.splice(1, 0, {
+      ...picture.children![0]!,
+      id: 'tablet',
+      attributes: { 'data-mobile-image': 'v1', media: '(max-width: 768px)', srcset: '/tablet.png' },
+    })
+    expect(() => assertDocument({ version: 1, root: picture })).not.toThrow()
+  })
   it('admits a persistent single mobile URL and requires its picture context', () => {
     const picture = mobilePicture('/mobile,red.png', '/desktop.webp')
     expect(() => assertDocument({ version: 1, root: picture })).not.toThrow()
@@ -274,6 +340,24 @@ describe('activity HTML download images', () => {
     expect(request.mock.calls.map(([url]) => url)).toEqual([origin + path])
     expect(result.root).toEqual(mobilePicture(pngData, pngData))
     expect(input.root).toEqual(mobilePicture(path, origin + path))
+  })
+
+  it('embeds a tablet candidate and preserves its media condition', async () => {
+    const request = vi.fn<typeof fetch>().mockResolvedValue(imageResponse(png, 'image/png'))
+    const picture = mobilePicture('/mobile.png', '/desktop.png')
+    const tablet = {
+      ...picture.children![0]!,
+      id: 'tablet',
+      attributes: {
+        'data-mobile-image': 'v1',
+        media: '(max-width: 768px)',
+        srcset: path,
+      },
+    }
+    picture.children!.splice(1, 0, tablet)
+    const result = await prepare(request)({ version: 1, root: picture }, signal())
+    expect(result.root.children?.[1]?.attributes).toEqual({ ...tablet.attributes, srcset: pngData })
+    expect(tablet.attributes.srcset).toBe(path)
   })
 
   it('leaves other mobile URLs untouched and never fetches unrelated picture candidates', async () => {
@@ -676,6 +760,22 @@ describe('Laravel HTTP ProjectStore', () => {
       await expect(store.load()).resolves.toEqual(fixture)
     },
   )
+
+  it('loads a device-specific heading wrapping style without changing the document', async () => {
+    const { request, store } = setupProject()
+    const heading = {
+      version: 1,
+      root: {
+        id: 'heading',
+        type: 'text',
+        tagName: 'h2',
+        content: 'Design with care today',
+        responsiveStyles: { mobile: { 'text-wrap-style': 'balance' } },
+      },
+    }
+    request.mockResolvedValueOnce(json({ revision: 1, doc: heading }))
+    await expect(store.load()).resolves.toEqual(heading)
+  })
 
   it('validates and preserves loaded documents while encoding keys and disabling GET caching', async () => {
     const { request, store } = setupProject()

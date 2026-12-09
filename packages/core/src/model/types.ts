@@ -66,6 +66,11 @@ export interface SigilDocMeta {
   seoTitle?: string
   /** Plain-text summary for the standalone page head. */
   description?: string
+  /** Preferred public URL of the page. */
+  canonicalUrl?: string
+  /** Public image URL and its optional description for the page's share card. */
+  shareImageUrl?: string
+  shareImageAlt?: string
   /** Embedded PNG favicon for standalone export. */
   icon?: string
   /** Primary language tag for the document content. */
@@ -78,7 +83,14 @@ export interface SigilDocMeta {
 
 export type PageMetadataPatch = Pick<
   SigilDocMeta,
-  'seoTitle' | 'description' | 'icon' | 'language' | 'direction'
+  | 'seoTitle'
+  | 'description'
+  | 'icon'
+  | 'language'
+  | 'direction'
+  | 'canonicalUrl'
+  | 'shareImageUrl'
+  | 'shareImageAlt'
 >
 
 export type Attrs = Record<string, string>

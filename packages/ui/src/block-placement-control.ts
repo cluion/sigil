@@ -6,18 +6,24 @@ const labels = {
   position: ['插入位置', 'Insertion position'],
   position_before: ['同層之前', 'Before selection'],
   position_after: ['同層之後', 'After selection'],
+  target_before: ['此圖層之前', 'Before this layer'],
+  target_after: ['此圖層之後', 'After this layer'],
   position_first: ['容器內開頭', 'First in container'],
   position_last: ['容器內結尾', 'Last in container'],
+  position_section_end: ['章節結尾', 'End of section'],
+  position_before_submit: ['送出按鈕之前', 'Before submit button'],
 } as const
 
 export function createBlockPlacementControl({
   document: doc,
   i18n,
   onChange,
+  relativeToTarget = false,
 }: {
   document: Document
   i18n?: I18n
   onChange: (position: BlockPlacementPosition) => void
+  relativeToTarget?: boolean
 }) {
   const el = doc.createElement('label')
   el.className = 'sigil-block-placement-control'
@@ -71,7 +77,15 @@ export function createBlockPlacementControl({
     }
     available.forEach((value, index) => {
       const option = select.options[index]!
-      const text = t(`position_${value}`)
+      const text = t(
+        value === 'section-end'
+          ? 'position_section_end'
+          : value === 'before-submit'
+            ? 'position_before_submit'
+            : relativeToTarget && (value === 'before' || value === 'after')
+              ? `target_${value}`
+              : `position_${value}`,
+      )
       if (option.textContent !== text) option.textContent = text
     })
     current = available.includes(selected) ? selected : undefined

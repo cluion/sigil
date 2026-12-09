@@ -29,3 +29,11 @@ export const flexCrossAxisChoices = [
   ...alignment,
   ['baseline', '文字基線', 'Text baseline'],
 ] as const
+
+export const flexLineAlignmentChoices = [
+  ...alignment,
+  ['stretch', '拉伸各行', 'Stretch lines'],
+  ['space-between', '首末行靠齊兩端', 'Space between'],
+  ['space-around', '每行兩側均分', 'Space around'],
+  ['space-evenly', '各行與邊緣等距', 'Space evenly'],
+] as const

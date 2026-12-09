@@ -4,13 +4,19 @@ import {
   isPageLanguageTag,
   isPageMetadataText,
   PAGE_METADATA_LIMITS,
+  readPageMetadataUrl,
+  type AssetItem,
+  type AssetStore,
   type Engine,
   type I18n,
   type ReactiveI18n,
   type PageMetadataPatch,
+  type RichTextResolver,
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
+import { openMediaPicker } from './media-picker.js'
 import { createPageIconField } from './page-icon-field.js'
+import { collectPageImages } from './page-images.js'
 import { applyPageReading } from './page-reading.js'
 
 export interface PageMetadataDialogOptions {
@@ -19,6 +25,8 @@ export interface PageMetadataDialogOptions {
   i18n?: I18n
   trigger?: HTMLElement
   fallbackTitle?: string
+  assets?: Pick<AssetStore, 'list'>
+  richText?: Pick<RichTextResolver, 'supports'>
   section?: 'reading'
   onClose?(reason: 'done' | 'dismiss', applied: boolean): void
 }
@@ -66,6 +74,25 @@ const copy = {
   fallback: ['預設分頁標題', 'Default page title'],
   preview: ['標題與摘要預覽', 'Title and description preview'],
   empty: ['未設定頁面摘要', 'No page description'],
+  sharing: ['網址與分享卡片', 'URL and share card'],
+  canonicalUrl: ['正式頁面網址', 'Canonical URL'],
+  shareImageUrl: ['分享圖片網址', 'Share image URL'],
+  shareImageAlt: ['分享圖片描述', 'Share image description'],
+  canonicalHint: ['使用發布後的完整網址。', 'Use the full URL of the published page.'],
+  imageHint: ['使用可公開讀取的圖片網址。', 'Use a publicly accessible image URL.'],
+  chooseShareImage: ['挑選分享圖片', 'Choose share image'],
+  shareFieldsNeeded: [
+    '填入正式頁面網址及分享圖片網址後，匯出會加入分享卡片標記。',
+    'Add both the canonical URL and an image URL to include share card metadata.',
+  ],
+  sharePreview: ['分享卡片預覽', 'Share card preview'],
+  loadShareImage: ['查看分享圖片', 'Preview share image'],
+  loadingShareImage: ['正在載入分享圖片…', 'Loading share image…'],
+  shareImageError: ['未能載入圖片，請核對圖片網址。', 'Could not load the image. Check its URL.'],
+  urlInvalid: [
+    '請輸入不含錨點的完整 HTTP 或 HTTPS 網址。',
+    'Enter a complete HTTP or HTTPS URL without a fragment.',
+  ],
   count: ['{count} / {limit} 字元', '{count} of {limit} characters'],
   invalid: [
     '請縮短文字或移除不支援的控制字元。',
@@ -135,6 +162,16 @@ const styles = `
   padding-inline-start:10px; padding-block:6px; font-size:1.05em; font-weight:650;
 }
 .sigil-page-metadata-preview [data-empty] { color:var(--sigil-color-muted,#475569); }
+.sigil-page-sharing { border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px; }
+.sigil-page-sharing > summary { padding:10px; cursor:pointer; font-weight:600; }
+.sigil-page-sharing > summary:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:-2px; }
+.sigil-page-sharing-fields { display:grid; gap:10px; padding:2px 10px 10px; }
+.sigil-page-sharing-fields small { justify-self:start; }
+.sigil-page-sharing img { display:block; width:100%; max-block-size:14rem; aspect-ratio:1.91; object-fit:cover; border-radius:4px; }
+.sigil-page-sharing img[hidden] { display:none; }
+.sigil-page-sharing [data-share-url] { direction:ltr; display:block; overflow-wrap:anywhere; }
+.sigil-page-sharing .sigil-page-metadata-preview button { margin-block-start:6px; }
+.sigil-page-share-picker { justify-self:start; }
 .sigil-page-metadata-dialog footer {
   display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px;
   border-top:1px solid var(--sigil-color-border,#cbd5e1);
@@ -143,7 +180,7 @@ const styles = `
   background:var(--sigil-color-accent,#4338ca); border-color:transparent; color:var(--sigil-color-on-accent,#fff);
 }
 .sigil-theme-dark .sigil-page-metadata-dialog button[type=submit]:not(:disabled) {
-  color:var(--sigil-color-on-accent,#111827);
+  background:var(--sigil-color-accent,#a5b4fc); color:var(--sigil-color-on-accent,#111827);
 }
 .sigil-page-metadata-dialog button:disabled { opacity:.55; }
 @media (pointer:coarse),(max-width:480px) {
@@ -178,7 +215,7 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
   function field<
     K extends keyof PageMetadataPatch,
     T extends HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
-  >(key: K, input: T) {
+  >(key: K, input: T, container = body) {
     input.id = id + '-' + key
     input.value = expected?.[key] ?? ''
     const wrap = doc.createElement('div')
@@ -189,8 +226,8 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
     detail.id = input.id + '-detail'
     input.setAttribute('aria-describedby', detail.id)
     wrap.append(label, input, detail)
-    body.append(wrap)
-    return { key, input, label, detail }
+    container.append(wrap)
+    return { key, input, label, detail, wrap }
   }
   const preview = doc.createElement('section')
   preview.className = 'sigil-page-metadata-preview'
@@ -198,6 +235,187 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
   previewTitle.id = id + '-preview'
   preview.setAttribute('aria-labelledby', previewTitle.id)
   preview.append(previewTitle)
+
+  function sharingFields() {
+    const details = doc.createElement('details')
+    details.className = 'sigil-page-sharing'
+    details.open = !!(expected?.canonicalUrl || expected?.shareImageUrl || expected?.shareImageAlt)
+    const caption = doc.createElement('summary')
+    const wrap = doc.createElement('div')
+    wrap.className = 'sigil-page-sharing-fields'
+    const canonical = field('canonicalUrl', doc.createElement('input'), wrap)
+    const image = field('shareImageUrl', doc.createElement('input'), wrap)
+    const alt = field('shareImageAlt', doc.createElement('input'), wrap)
+    const urls = [canonical, image]
+    const fields = [...urls, alt]
+    for (const { input } of urls) {
+      input.inputMode = 'url'
+      input.dir = 'ltr'
+      input.spellcheck = false
+      input.autocomplete = 'off'
+      input.autocapitalize = 'none'
+    }
+    canonical.input.placeholder = 'https://example.com/workshop'
+    image.input.placeholder = 'https://example.com/cover.jpg'
+    const browse = doc.createElement('button')
+    browse.type = 'button'
+    browse.className = 'sigil-page-share-picker'
+    browse.setAttribute('aria-haspopup', 'dialog')
+    image.wrap.append(browse)
+    const assets = options.assets
+    let closePicker: (() => void) | undefined
+
+    function shareableImages<T extends AssetItem>(items: readonly T[]): T[] {
+      const base = /^https?:\/\//i.test(doc.baseURI) ? doc.baseURI : undefined
+      return items.flatMap((item) => {
+        const src = item.url.trim()
+        const resolved = base && /^\/(?!\/)[^\s\\<>"']*$/u.test(src) ? new URL(src, base).href : src
+        const url = readPageMetadataUrl(resolved)
+        return url ? [{ ...item, url }] : []
+      })
+    }
+    const pageImages = shareableImages(collectPageImages(snapshot.root, options.richText))
+    browse.hidden = !assets && pageImages.length === 0
+    const note = doc.createElement('p')
+    const sample = doc.createElement('section')
+    sample.className = 'sigil-page-metadata-preview'
+    const sampleTitle = doc.createElement('h3')
+    sampleTitle.id = id + '-share-preview'
+    sample.setAttribute('aria-labelledby', sampleTitle.id)
+    const photo = doc.createElement('img')
+    photo.referrerPolicy = 'no-referrer'
+    photo.hidden = true
+    const cardTitle = doc.createElement('strong')
+    const cardDescription = doc.createElement('p')
+    const cardUrl = doc.createElement('bdi')
+    cardUrl.dataset.shareUrl = ''
+    const load = doc.createElement('button')
+    load.type = 'button'
+    const imageStatus = doc.createElement('p')
+    imageStatus.setAttribute('aria-live', 'polite')
+    sample.append(sampleTitle, photo, cardTitle, cardDescription, cardUrl, load, imageStatus)
+    wrap.append(note, sample)
+    details.append(caption, wrap)
+    body.append(details)
+    let requested: string | undefined
+    let imageIssue: 'loadingShareImage' | 'shareImageError' | undefined
+    const paintImageStatus = () => {
+      imageStatus.textContent = imageIssue ? text(imageIssue) : ''
+      imageStatus.hidden = !imageIssue
+    }
+    function requestImage() {
+      const url = readPageMetadataUrl(image.input.value.trim())
+      if (!url || (requested === url && imageIssue !== 'shareImageError')) return
+      requested = url
+      imageIssue = 'loadingShareImage'
+      paintImageStatus()
+      photo.src = url
+    }
+    load.addEventListener('click', requestImage)
+    browse.addEventListener('click', () => {
+      if (closePicker || browse.hidden) return
+      browse.focus({ preventScroll: true })
+      closePicker = openMediaPicker({
+        modalMount: mount,
+        title: () => text('chooseShareImage'),
+        i18n,
+        assets: assets && { list: async () => shareableImages(await assets.list()) },
+        pageImages: pageImages.length ? () => pageImages : undefined,
+        currentUrl: readPageMetadataUrl(image.input.value.trim()),
+        onPick(item) {
+          image.input.value = item.url
+          if (!alt.input.value.trim()) {
+            const descriptions = new Set(
+              pageImages.flatMap((entry) =>
+                entry.url === item.url
+                  ? (entry.locations ?? []).map((location) => location.alt).filter(Boolean)
+                  : [],
+              ),
+            )
+            const [description] = descriptions
+            if (descriptions.size === 1 && isPageMetadataText('shareImageAlt', description))
+              alt.input.value = description
+          }
+          paint()
+          requestImage()
+        },
+        onClose() {
+          closePicker = undefined
+        },
+      })
+    })
+    photo.addEventListener('load', () => {
+      if (!requested || photo.src !== requested || !photo.naturalWidth) return
+      photo.hidden = false
+      imageIssue = undefined
+      paintImageStatus()
+    })
+    photo.addEventListener('error', () => {
+      if (!requested || photo.src !== requested) return
+      photo.hidden = true
+      imageIssue = 'shareImageError'
+      photo.removeAttribute('src')
+      paintImageStatus()
+    })
+    return {
+      controls: fields.map(({ input }) => input),
+      destroy() {
+        closePicker?.()
+        requested = undefined
+        photo.removeAttribute('src')
+      },
+      translate() {
+        caption.textContent = text('sharing')
+        canonical.detail.textContent = text('canonicalHint')
+        image.detail.textContent = text('imageHint')
+        for (const field of fields) field.label.textContent = text(field.key)
+        note.textContent = text('shareFieldsNeeded')
+        sampleTitle.textContent = text('sharePreview')
+        load.textContent = text('loadShareImage')
+        browse.textContent = text('chooseShareImage')
+      },
+      draft(): PageMetadataPatch {
+        const patch: PageMetadataPatch = {}
+        for (const { key, input } of fields) {
+          if (input.value.trim() !== (expected?.[key] ?? '')) patch[key] = input.value
+        }
+        return patch
+      },
+      paint(title: string, description: string): keyof typeof copy | undefined {
+        let valid = true
+        for (const { input } of urls) {
+          const url = input.value.trim()
+          const supported = !url || !!readPageMetadataUrl(url)
+          input.setAttribute('aria-invalid', String(!supported))
+          valid &&= supported
+        }
+        const publicUrl = readPageMetadataUrl(canonical.input.value.trim())
+        const imageUrl = readPageMetadataUrl(image.input.value.trim())
+        const altValid = isPageMetadataText('shareImageAlt', alt.input.value)
+        alt.input.setAttribute('aria-invalid', String(!altValid))
+        alt.detail.textContent = text('count')
+          .replace('{count}', String([...alt.input.value].length))
+          .replace('{limit}', String(PAGE_METADATA_LIMITS.shareImageAlt))
+        note.hidden = !!publicUrl && !!imageUrl
+        cardTitle.textContent = title
+        cardDescription.textContent = description
+        cardDescription.hidden = !description
+        cardUrl.textContent = publicUrl ?? ''
+        cardUrl.hidden = !publicUrl
+        load.hidden = !imageUrl
+        if (requested !== imageUrl) {
+          requested = undefined
+          imageIssue = undefined
+          photo.hidden = true
+          photo.removeAttribute('src')
+        }
+        photo.alt = alt.input.value.trim()
+        paintImageStatus()
+        if (!valid) return 'urlInvalid'
+        if (!altValid) return 'invalid'
+      },
+    }
+  }
 
   function titleFields() {
     const name = field('seoTitle', doc.createElement('input'))
@@ -216,20 +434,25 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
     tab.className = 'sigil-page-tab-preview'
     tab.append(icon.preview, tabTitle)
     preview.append(tab, summary)
+    const share = sharingFields()
     return {
       first: name.input,
-      destroy: icon.destroy,
-      controls: fields.map(({ input }) => input),
+      destroy() {
+        icon.destroy()
+        share.destroy()
+      },
+      controls: [...fields.map(({ input }) => input), ...share.controls],
       translate() {
         name.input.placeholder = fallback || text('fallback')
         for (const control of fields) control.label.textContent = text(control.key)
+        share.translate()
       },
       draft(): PageMetadataPatch {
         const patch: PageMetadataPatch = {}
         for (const { key, input } of fields)
           if (input.value.trim() !== (expected?.[key]?.trim() ?? '')) patch[key] = input.value
         if (icon.value !== expected?.icon) patch.icon = icon.value
-        return patch
+        return { ...patch, ...share.draft() }
       },
       paint(): keyof typeof copy | undefined {
         let valid = true
@@ -245,7 +468,8 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
         summary.textContent = description.input.value.trim() || text('empty')
         summary.toggleAttribute('data-empty', !description.input.value.trim())
         icon.translate(text)
-        return icon.issue ?? (valid ? undefined : 'invalid')
+        const sharingIssue = share.paint(tabTitle.textContent, description.input.value.trim())
+        return icon.issue ?? sharingIssue ?? (valid ? undefined : 'invalid')
       },
     }
   }

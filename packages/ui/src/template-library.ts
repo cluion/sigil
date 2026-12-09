@@ -1,12 +1,30 @@
 import {
+  createId,
   sameTemplateSnapshot,
   type ComponentNode,
   type I18n,
+  type ReactiveI18n,
   type TemplateDef,
   type TemplateStore,
 } from '@cluion/sigil-core'
-import type { BlockDef, BlockItemActions, BlocksInput, BlocksPanelHandle } from './blocks-panel.js'
+import type {
+  BlockDef,
+  BlockItemActions,
+  BlocksInput,
+  BlocksPanelHandle,
+  BlocksPanelOptions,
+} from './blocks-panel.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { openTemplateDetailsDialog } from './template-details-dialog.js'
+import { openTemplateExportDialog } from './template-export-dialog.js'
+import { openTemplateImportDialog, type TemplateImportFile } from './template-import-dialog.js'
+import { downloadFile, downloadFilename } from './download-file.js'
+import {
+  readTemplateUpload,
+  TEMPLATE_COLLECTION_COUNT,
+  TEMPLATE_COLLECTION_LIMIT,
+  writeTemplateFile,
+} from './template-file.js'
 
 export interface TemplateLibraryOptions {
   store: TemplateStore
@@ -31,6 +49,15 @@ export interface TemplateLibraryController {
   /** Refresh the library and confirm the saved ID is among its displayed templates. */
   reloadSaved?: (templateId: string) => Promise<boolean>
   itemActions: (block: BlockDef) => BlockItemActions | undefined
+  importFile?: (
+    file: File,
+    context: Parameters<NonNullable<BlockItemActions['editDetails']>>[0],
+  ) => Promise<void>
+  importFiles?: (
+    files: readonly File[],
+    context: Parameters<NonNullable<BlockItemActions['editDetails']>>[0],
+  ) => Promise<void>
+  exportTemplates?: BlocksPanelOptions['exportTemplates']
   destroy: () => void
 }
 
@@ -38,6 +65,66 @@ export type TemplateSaveResult = 'saved' | 'saved-needs-reload' | 'failed'
 
 type TemplateOperation = 'list' | 'save' | 'remove'
 type TemplateUpdate = { previous: TemplateDef; next: TemplateDef }
+type TemplateActionContext = Parameters<NonNullable<BlockItemActions['editDetails']>>[0]
+
+const importErrors = {
+  size: {
+    key: 'too_large',
+    zh: '範本檔案須在 4 MB 以內。',
+    en: 'Choose a template file up to 4 MB.',
+  },
+  version: {
+    key: 'version',
+    zh: '此版本的範本檔案無法開啟。',
+    en: 'This template file version is unsupported.',
+  },
+  invalid: {
+    key: 'invalid',
+    zh: '無法匯入這個檔案。請選擇 Sigil 範本檔案。',
+    en: 'Could not import this file. Choose a Sigil template file.',
+  },
+  read: {
+    key: 'read_failed',
+    zh: '無法讀取範本檔案。',
+    en: 'Could not read the template file.',
+  },
+  collection_size: {
+    key: 'collection_size',
+    zh: '檔案須在 24 MiB 以內。',
+    en: 'Choose a file up to 24 MiB.',
+  },
+  collection_count: {
+    key: 'collection_count',
+    zh: `每個範本套件最多可包含 ${TEMPLATE_COLLECTION_COUNT} 份範本。`,
+    en: `A collection can contain up to ${TEMPLATE_COLLECTION_COUNT} templates.`,
+  },
+}
+
+async function readImportFile(
+  file: File,
+): Promise<{ files: TemplateImportFile[]; collection: boolean }> {
+  const filename = file.name
+  function failed(reason: keyof typeof importErrors) {
+    return { files: [{ filename, error: importErrors[reason] }], collection: false }
+  }
+  if (file.size > TEMPLATE_COLLECTION_LIMIT) return failed('collection_size')
+  try {
+    const result = readTemplateUpload(await file.text())
+    if (result.kind === 'collection-error') return failed(result.reason)
+    const collection = result.kind === 'collection'
+    return {
+      files: (collection ? result.templates : [result.file]).map((entry, index) => {
+        const source = collection ? filename + ' · ' + (index + 1) : filename
+        return entry.ok
+          ? { filename: source, template: { ...entry.template, id: createId() } }
+          : { filename: source, error: importErrors[entry.reason] }
+      }),
+      collection,
+    }
+  } catch {
+    return failed('read')
+  }
+}
 
 function isOlderCopy(
   stored: TemplateDef,
@@ -96,6 +183,8 @@ export function createTemplateLibraryController(
   let templatesByBlockId = new Map<string, TemplateDef>()
   const writing = new Set<string>()
   const awaitingUpdate = new Map<string, TemplateUpdate>()
+  let detailsDialog: { close(): void } | undefined
+  let fileRead = 0
   let refreshStatus: (() => void) | null = null
   let pendingSavedReload:
     { templateId: string; request: number; result: Promise<boolean> } | undefined
@@ -270,9 +359,9 @@ export function createTemplateLibraryController(
     )
   }
 
-  async function updateWithResult(
+  async function replaceWithResult(
     expected: TemplateDef,
-    node: ComponentNode,
+    update: (stored: TemplateDef) => TemplateDef,
     canWrite?: () => boolean,
   ): Promise<TemplateSaveResult | 'stale'> {
     const current = () => !destroyed && (canWrite?.() ?? true)
@@ -280,7 +369,7 @@ export function createTemplateLibraryController(
     const pending = awaitingUpdate.get(expected.id)
     if (isOlderCopy(expected, pending)) return 'stale'
     const original = structuredClone(expected)
-    const next = { ...original, node: structuredClone(node) }
+    const next = update(original)
     return mutate(
       expected.id,
       'save',
@@ -290,11 +379,179 @@ export function createTemplateLibraryController(
         const templates = await options.store.list()
         const stored = templates.find((item) => item.id === original.id)
         if (!stored || !sameTemplateSnapshot(stored, original) || !current()) return false
-        await options.store.save({ ...stored, node: next.node })
+        await options.store.save(update(stored))
         return true
       },
       { confirm: { previous: original, next } },
     )
+  }
+
+  function updateWithResult(expected: TemplateDef, node: ComponentNode, canWrite?: () => boolean) {
+    const replacement = structuredClone(node)
+    return replaceWithResult(expected, (stored) => ({ ...stored, node: replacement }), canWrite)
+  }
+
+  function closeTemplateDialog(context: TemplateActionContext, reveal?: string) {
+    detailsDialog = undefined
+    if (destroyed) return
+    if (reveal) {
+      const item = [...templatesByBlockId].find(([, candidate]) => candidate.id === reveal)
+      if (item && options.panel.revealBlock?.(item[0])) return
+    }
+    context.restoreFocus()
+  }
+
+  function openDetails(
+    template: TemplateDef,
+    copy: boolean,
+    context: Parameters<NonNullable<BlockItemActions['editDetails']>>[0],
+    imported = false,
+  ) {
+    if (
+      destroyed ||
+      detailsDialog ||
+      !context.trigger.isConnected ||
+      context.surface.closest('[hidden],[inert]')
+    )
+      return
+    let open = true
+    const dialog = openTemplateDetailsDialog({
+      ...context,
+      template,
+      copy,
+      imported,
+      i18n: options.i18n,
+      save(expected, next, canWrite) {
+        if (!canWrite() || destroyed) return Promise.resolve('stale')
+        if (copy) return saveWithResult(next)
+        return replaceWithResult(
+          expected,
+          (stored) => {
+            const changed = { ...stored, label: next.label }
+            if (next.category) changed.category = next.category
+            else delete changed.category
+            return changed
+          },
+          canWrite,
+        )
+      },
+      async read(id) {
+        return (await listForUpdate()).find((item) => item.id === id)
+      },
+      reload: reloadSaved,
+      onClose(reveal) {
+        open = false
+        closeTemplateDialog(context, reveal)
+      },
+    })
+    if (open) detailsDialog = dialog
+  }
+
+  function fileError(
+    key: string,
+    context: Parameters<NonNullable<BlockItemActions['editDetails']>>[0],
+    zh: string,
+    en: string,
+  ) {
+    refreshStatus = () => {
+      const locale =
+        (options.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
+        context.mount.ownerDocument.documentElement.lang
+      options.panel.setStatus({
+        kind: 'error',
+        message: uiText(
+          options.i18n,
+          'blocks.template_file_' + key,
+          /^en(?:-|$)/i.test(locale) ? en : zh,
+        ),
+      })
+    }
+    refreshStatus()
+  }
+
+  function startFileRead(context: TemplateActionContext) {
+    const request = ++fileRead
+    return () =>
+      !destroyed &&
+      request === fileRead &&
+      !detailsDialog &&
+      context.trigger.isConnected &&
+      !context.surface.closest('[hidden],[inert]')
+  }
+
+  function importFile(file: File, context: TemplateActionContext) {
+    return importFiles([file], context)
+  }
+
+  async function importFiles(files: readonly File[], context: TemplateActionContext) {
+    if (destroyed || detailsDialog || !files.length) return
+    const live = startFileRead(context)
+    const results: TemplateImportFile[] = []
+    let review = files.length > 1
+    for (const file of files) {
+      if (!live()) return
+      const loaded = await readImportFile(file)
+      results.push(...loaded.files)
+      review ||= loaded.collection
+    }
+    if (!live()) return
+    if (!review && results[0]?.error) {
+      const { key, zh, en } = results[0].error
+      fileError(key, context, zh, en)
+      return
+    }
+    refreshStatus = null
+    options.panel.setStatus(null)
+    if (!review && results[0]?.template) {
+      openDetails(results[0].template, true, context, true)
+      return
+    }
+    let open = true
+    const dialog = openTemplateImportDialog({
+      ...context,
+      files: results,
+      i18n: options.i18n,
+      save: (template) => options.store.save(template),
+      async refresh(ids) {
+        if (!(await reload())) return false
+        const shown = new Set([...templatesByBlockId.values()].map((template) => template.id))
+        return ids.every((id) => shown.has(id))
+      },
+      onClose(reveal) {
+        open = false
+        closeTemplateDialog(context, reveal)
+      },
+    })
+    if (open) detailsDialog = dialog
+  }
+
+  const exportTemplates: NonNullable<BlocksPanelOptions['exportTemplates']> = (
+    entries,
+    context,
+  ) => {
+    if (
+      destroyed ||
+      detailsDialog ||
+      !context.trigger.isConnected ||
+      context.surface.closest('[hidden],[inert]')
+    )
+      return
+    const templates = entries.flatMap(({ id, description }) => {
+      const template = templatesByBlockId.get(id)
+      return template ? [{ template, description }] : []
+    })
+    if (!templates.length) return
+    let open = true
+    const dialog = openTemplateExportDialog({
+      ...context,
+      i18n: options.i18n,
+      templates,
+      onClose() {
+        open = false
+        closeTemplateDialog(context)
+      },
+    })
+    if (open) detailsDialog = dialog
   }
 
   async function rename(id: string, label: string): Promise<boolean> {
@@ -335,11 +592,46 @@ export function createTemplateLibraryController(
     listForUpdate,
     updateWithResult,
     reloadSaved,
+    importFile,
+    importFiles,
+    exportTemplates,
     itemActions(block) {
       if (destroyed) return undefined
       const template = templatesByBlockId.get(block.id)
       if (!template) return undefined
       return {
+        editDetails: (context) => openDetails(template, false, context),
+        duplicate: (context) => openDetails(template, true, context),
+        exportFile(context) {
+          let text: string | undefined
+          try {
+            text = writeTemplateFile(template)
+          } catch {
+            // A store may contain template data that cannot be serialized as JSON.
+          }
+          if (!text) {
+            fileError(
+              'unsupported',
+              context,
+              '此範本包含檔案格式不支援的內容。',
+              'This template contains content that the file format does not support.',
+            )
+            return
+          }
+          if (
+            !downloadFile(
+              context.mount,
+              new Blob([text], { type: 'application/json' }),
+              downloadFilename(template.label, 'template', 'sigil-template.json'),
+            )
+          )
+            fileError(
+              'download_failed',
+              context,
+              '無法下載範本檔案。',
+              'Could not download the template file.',
+            )
+        },
         rename: async (label) => {
           await rename(template.id, label)
         },
@@ -354,6 +646,7 @@ export function createTemplateLibraryController(
     },
     destroy() {
       destroyed = true
+      detailsDialog?.close()
       requestId += 1
       templatesByBlockId.clear()
       awaitingUpdate.clear()

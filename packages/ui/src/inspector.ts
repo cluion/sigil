@@ -2,6 +2,7 @@ import type {
   AssetStore,
   Engine,
   I18n,
+  PageLinkCatalog,
   PropSchema,
   ReactiveI18n,
   ResponsiveDevice,
@@ -9,18 +10,31 @@ import type {
 } from '@cluion/sigil-core'
 import { createId, findNode, type ComponentNode } from '@cluion/sigil-core'
 import { createComponentHeading } from './component-heading.js'
-import { createDeviceVisibilityField, preserveDeviceVisibilityFocus } from './device-visibility.js'
+import type { CanvasHandle } from './canvas.js'
+import {
+  createDeviceVisibilityField,
+  focusDeviceVisibility,
+  preserveDeviceVisibilityFocus,
+} from './device-visibility.js'
 import type { DeclarationComparisonSession } from './device-declaration-comparison.js'
 import { mountDeviceStyleDeclarations } from './device-style-declarations.js'
 import { createListFields } from './list-fields.js'
+import { createSelectOptionsButton } from './select-option-editor.js'
+import { createFormSubmissionButton } from './form-submission-settings.js'
+import { createNativeInputSettingsButton } from './native-input-settings.js'
+import { formFieldSettingsButton } from './form-field-settings-action.js'
+import { createRadioGroupSettingsButton } from './radio-group-settings.js'
+import { createNavigationSettingsButton } from './navigation-settings.js'
 import type { CreateEventAgendaItem } from './event-agenda-fields.js'
 import type { CreateContactDetail } from './contact-fields.js'
 import type { CreateQuotation } from './quotation-fields.js'
 import { createFAQFields, createFAQTools, type FAQEditingOptions } from './faq-fields.js'
 import { createColorField, type PageColorFieldAction } from './color-field.js'
+import type { ColorPins } from './color-pins.js'
 import { createTypographyFields, preserveTypographyFocus } from './typography-fields.js'
 import { createSizeFields, preserveSizeFocus } from './size-fields.js'
-import type { AcceptsTypographyValue } from './typography.js'
+import { createAuthoredVisibilityFields, displayStyleChoices } from './display-style-field.js'
+import { textAlignmentChoices, type AcceptsTypographyValue } from './typography.js'
 import {
   bindBoxShorthand,
   createBoxSpacingField,
@@ -40,7 +54,11 @@ import {
 } from './layout-gap-field.js'
 import { setUniformGap } from './layout-gap.js'
 import { bindStyleDraft } from './style-draft.js'
-import { mountStyleSearch, type StyleSearchField } from './style-search.js'
+import {
+  mountStyleSearch,
+  type StyleSearchField,
+  type StyleSearchPreferences,
+} from './style-search.js'
 import { createLayerRenameForm } from './layer-rename.js'
 import { createImageFraming, supportsImageFraming } from './image-framing.js'
 import { createPropForm } from './form.js'
@@ -56,6 +74,14 @@ import { richTextSummary } from './rich-text.js'
 import { mountTextFormat } from './text-format.js'
 import { canEditPlainContent, createTextContent } from './text-content.js'
 import { createLinkFields, isNativeLink, supportsLinkSettings } from './link-fields.js'
+import {
+  createKeyboardFocusRingField,
+  preserveKeyboardFocusRingField,
+} from './keyboard-focus-ring-field.js'
+import {
+  createInteractionFeedbackField,
+  preserveInteractionFeedbackFocus,
+} from './interaction-feedback-field.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import type { LinkTargetViewport } from './link-target-reveal.js'
 import {
@@ -64,7 +90,6 @@ import {
   type StylePresetCommands,
 } from './style-transfer.js'
 import {
-  clearDeviceStyles,
   decorateStyleControl,
   deviceLabel,
   getDeviceStyleValue,
@@ -87,6 +112,8 @@ export interface InspectorOptions {
   preparePageImageLocation?: PreparePageImageLocation
   /** 同一引擎的編輯畫布，供預覽批次變更或直接刷樣式。 */
   canvasFrame?: HTMLIFrameElement
+  previewForm?: CanvasHandle['previewForm']
+  previewInteractionFeedback?: CanvasHandle['previewInteractionFeedback']
   acceptsStyleDeclaration?(property: string, value: string): boolean
   /** 開始刷樣式前暫時收起面板，可回傳在確認或取消後還原面板的函式。 */
   prepareStyleBrush?: PrepareStyleBrush
@@ -100,10 +127,12 @@ export interface InspectorOptions {
   /** 檢查色值是否可在宿主儲存。 */
   acceptsColorValue?: (value: string) => boolean
   pageColorAction?: PageColorFieldAction
+  colorPins?: ColorPins
   /** 檢查通過瀏覽器語法驗證的自訂欄寬是否可在宿主儲存。 */
   acceptsCustomGridTracks?: (value: string) => boolean
   onRevealLinkTarget?: (visit: LinkTargetVisit) => void
   linkTargetViewport?: LinkTargetViewport
+  linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
   mayReloadListFrames?: (listId: string) => boolean
@@ -133,14 +162,21 @@ export interface InspectorHandle {
   setDevice(device: ResponsiveDevice): void
   stylePresetCommands?: StylePresetCommands
   /** Show responsive styles and optionally focus the search or a CSS property. */
-  openStyles?: (id: string, focus?: 'search' | { property: string }) => void
+  openStyles?: (id: string, focus?: 'search' | 'visibility' | { property: string }) => void
+  openDeclarationComparison?: (id: string, trigger: HTMLButtonElement) => void
   /** Open the asset picker for the selected image and return its close callback. */
   replaceImage?: ReplaceImage
   canAddAlbumPhotos?: () => boolean
   addAlbumPhotos?: (trigger?: HTMLElement) => void
   openImageFraming?: (id: string) => void
+  /** Open the content tab and focus the image picker for the specified device. */
+  openImageSource?: (id: string, device: ResponsiveDevice) => void
   openImageLink?: (id: string) => void
   openLeadingText?: (id: string) => void
+  openFormFieldSettings?: (
+    id: string,
+    settings?: 'field' | 'submission' | 'submit-button',
+  ) => boolean
   openLinkSettings?: (id: string, focus?: 'kind' | 'address') => void
   openTypography?: (id: string) => void
   destroy(): void
@@ -173,7 +209,7 @@ export function createInspector(
   let tab: InspectorTab = 'content'
   let device: ResponsiveDevice = opts?.device ?? 'desktop'
   const declarationComparison: DeclarationComparisonSession = {}
-  let revealDeclaration: ((property: string) => void) | undefined
+  let declarations: ReturnType<typeof renderStyle> | undefined
   let destroyed = false
   const imageReplacement = createImageReplacement(engine, opts, () => device)
   const figureCaption = createFigureCaptionField(engine, opts)
@@ -239,7 +275,11 @@ export function createInspector(
   }
 
   const openStyleSections = new Set(['layout'])
-  const recentStyleFields: string[] = []
+  const styleSearchPreferences: StyleSearchPreferences = {
+    recent: [],
+    pinned: new Set(),
+    pinnedExpanded: true,
+  }
   const styleTransfer = createStyleTransfer(engine, opts)
   const list = createListFields(engine, opts)
   const faqTools = createFAQTools(engine, container, opts)
@@ -296,7 +336,7 @@ export function createInspector(
 
   function disposeContent(): void {
     list.detach()
-    revealDeclaration = undefined
+    declarations = undefined
     for (const dispose of contentDisposers.splice(0)) dispose()
     contentLocaleRefreshers.length = 0
   }
@@ -338,6 +378,8 @@ export function createInspector(
     const id = engine.getSelection()
     const node = id ? findNode(engine.getTree(), id) : null
     const refocusCaption = figureCaption.preserveFocus()
+    const refocusInteraction =
+      preserveInteractionFeedbackFocus(body, id) ?? preserveKeyboardFocusRingField(body, id)
     figureCaption.bind(tab === 'content' ? node : null)
     albumActions.bind(tab === 'content' ? node : null)
     if (tab !== 'advanced' || rename?.id !== id) stopRenaming()
@@ -407,6 +449,7 @@ export function createInspector(
         )
       refocusCaption?.()
       refocusFAQ?.()
+      refocusInteraction?.()
       if (restoreFormat)
         body.querySelector<HTMLSelectElement>('[data-text-format]')?.focus({ preventScroll: true })
       if (supportsImageFraming(node)) {
@@ -425,13 +468,13 @@ export function createInspector(
         })
       }
     } else if (tab === 'style') {
-      revealDeclaration = renderStyle(
+      declarations = renderStyle(
         body,
         engine,
         node,
         device,
         openStyleSections,
-        recentStyleFields,
+        styleSearchPreferences,
         styleTransfer,
         (fn) => contentDisposers.push(fn),
         declarationComparison,
@@ -440,7 +483,7 @@ export function createInspector(
           ((target, property) => {
             if (device !== target) opts.onStyleDeviceRequest?.(target)
             if (device === target && tab === 'style' && engine.getSelection() === node.id)
-              revealDeclaration?.(property)
+              declarations?.reveal(property)
           }),
       )
       refocusStyle?.()
@@ -492,7 +535,21 @@ export function createInspector(
         ev.patch.type === 'update' &&
         ev.patch.id === selection &&
         ev.patch.tagName &&
-        (ev.patch.tagName.toLowerCase() === 'a' || body.querySelector('[data-link-kind]'))
+        ([
+          'a',
+          'button',
+          'fieldset',
+          'form',
+          'input',
+          'label',
+          'legend',
+          'select',
+          'span',
+          'textarea',
+        ].includes(ev.patch.tagName.toLowerCase()) ||
+          body.querySelector(
+            '[data-link-kind],[data-interaction-for],[data-select-options-for],[data-form-submission-for],[data-native-input-settings-for],[data-radio-group-settings-for]',
+          ))
       )
         render()
       else heading.refresh(ev.patch)
@@ -518,8 +575,9 @@ export function createInspector(
     openStyles(id, focus) {
       if (destroyed || engine.getSelection() !== id) return
       tabBtns.style.click()
-      if (typeof focus === 'object' && revealDeclaration) {
-        revealDeclaration(focus.property)
+      if (focus === 'visibility' && focusDeviceVisibility(body, device)) return
+      if (typeof focus === 'object' && declarations) {
+        declarations.reveal(focus.property)
         return
       }
       const search =
@@ -527,9 +585,32 @@ export function createInspector(
       if (search) search.focus()
       else tabBtns.style.focus({ preventScroll: true })
     },
+    openDeclarationComparison(id, trigger) {
+      if (destroyed || engine.getSelection() !== id) return
+      if (tab !== 'style') tabBtns.style.click()
+      declarations?.openComparison(trigger)
+    },
     openImageFraming,
+    openImageSource(id, device) {
+      if (destroyed || engine.getSelection() !== id) return
+      tabBtns.content.click()
+      const source = device === 'desktop' ? 'default' : device
+      const field = body.querySelector<HTMLElement>(
+        `[data-responsive-image-pick="${source}"]:enabled`,
+      )
+      ;(field ?? tabBtns.content).focus()
+    },
     openImageLink,
     openLeadingText,
+    openFormFieldSettings(id, settings) {
+      if (destroyed || engine.getSelection() !== id) return false
+      tabBtns.content.click()
+      const control = formFieldSettingsButton(body, settings)
+      if (!control) return false
+      control.focus({ preventScroll: true })
+      control.click()
+      return true
+    },
     openLinkSettings,
     openTypography,
     setDevice(next) {
@@ -567,6 +648,24 @@ function renderContent(
 ): void {
   const isRichText = opts?.richText?.supports(node) ?? false
   if (!isRichText) {
+    const control =
+      createFormSubmissionButton(
+        engine,
+        node,
+        container,
+        opts?.i18n,
+        opts?.canvasFrame,
+        opts?.richText,
+        opts?.previewForm,
+      ) ??
+      createSelectOptionsButton(engine, node, container, opts?.i18n) ??
+      createRadioGroupSettingsButton(engine, node, container, opts?.i18n) ??
+      createNavigationSettingsButton(engine, node, container, opts) ??
+      createNativeInputSettingsButton(engine, node, container, opts?.i18n)
+    if (control) {
+      registerDestroy?.(control.destroy)
+      registerLocaleRefresh?.(control.refreshLocale)
+    }
     const faq = createFAQFields(container, engine, node, faqTools, opts?.faq, opts?.i18n)
     if (faq) {
       registerDestroy?.(faq.destroy)
@@ -599,8 +698,13 @@ function renderContent(
       hint.textContent = uiText(opts.i18n, 'rich_text.canvas_hint', '請在畫布編輯富文字')
     })
   } else if (canEditPlainContent(node)) {
-    const content = createTextContent(engine, node, opts?.i18n, () =>
-      uiText(opts?.i18n, 'inspector.tab_content', '內容'),
+    const content = createTextContent(
+      engine,
+      node,
+      opts?.i18n,
+      () => uiText(opts?.i18n, 'inspector.tab_content', '內容'),
+      undefined,
+      opts?.canvasFrame,
     )
     content.input.classList.add('sigil-input')
     registerDestroy?.(content.destroy)
@@ -617,6 +721,24 @@ function renderContent(
     container.append(link.el)
     registerDestroy?.(link.destroy)
     registerLocaleRefresh?.(link.refreshLocale)
+  }
+  const focusRing = createKeyboardFocusRingField(engine, node, container.ownerDocument, opts?.i18n)
+  if (focusRing) {
+    container.append(focusRing.el)
+    registerDestroy?.(focusRing.destroy)
+    registerLocaleRefresh?.(focusRing.refreshLocale)
+  }
+  const interaction = createInteractionFeedbackField(
+    engine,
+    node,
+    container.ownerDocument,
+    opts?.i18n,
+    opts?.previewInteractionFeedback,
+  )
+  if (interaction) {
+    container.append(interaction.el)
+    registerDestroy?.(interaction.destroy)
+    registerLocaleRefresh?.(interaction.refreshLocale)
   }
   if (node.type === 'image' && !isRichText) {
     const pick = supportsImageFraming(node) || opts?.assets ? replaceImage : undefined
@@ -722,15 +844,7 @@ const styleLabels: Record<string, StyleCaption> = {
 }
 
 const styleChoices: Record<string, readonly StyleChoice[]> = {
-  display: [
-    ['block', '區塊', 'Block'],
-    ['inline', '行內', 'Inline'],
-    ['inline-block', '行內區塊', 'Inline block'],
-    ['flex', '彈性排列', 'Flex'],
-    ['inline-flex', '行內彈性排列', 'Inline flex'],
-    ['grid', '格線', 'Grid'],
-    ['none', '隱藏', 'Hidden'],
-  ],
+  display: displayStyleChoices,
   'flex-direction': flexDirectionChoices,
   'justify-content': flexMainAxisChoices,
   'align-items': flexCrossAxisChoices,
@@ -740,12 +854,7 @@ const styleChoices: Record<string, readonly StyleChoice[]> = {
     ['1rem', '標準', 'Standard'],
     ['2rem', '寬鬆', 'Spacious'],
   ],
-  'text-align': [
-    ['left', '靠左', 'Left'],
-    ['center', '置中', 'Center'],
-    ['right', '靠右', 'Right'],
-    ['justify', '左右對齊', 'Justify'],
-  ],
+  'text-align': textAlignmentChoices,
 }
 
 function styleCaption(i18n: I18n | undefined, key: string, [zh, en]: StyleCaption): string {
@@ -758,13 +867,13 @@ function renderStyle(
   node: ComponentNode,
   device: ResponsiveDevice,
   expanded: Set<string>,
-  recentStyleFields: string[],
+  styleSearchPreferences: StyleSearchPreferences,
   styleTransfer: ReturnType<typeof createStyleTransfer>,
   registerDestroy: (dispose: () => void) => void,
   declarationComparison: DeclarationComparisonSession,
   options?: InspectorOptions,
   onRevealDeclaration?: (device: ResponsiveDevice, property: string) => void,
-): (property: string) => void {
+): ReturnType<typeof mountDeviceStyleDeclarations> {
   const i18n = options?.i18n
   const listeners = new AbortController()
   const { signal } = listeners
@@ -1074,6 +1183,17 @@ function renderStyle(
     registerDestroy(item.destroy)
   }
   choiceField(layout, 'display')
+  for (const field of createAuthoredVisibilityFields(
+    engine,
+    node,
+    device,
+    signal,
+    i18n,
+    options?.acceptsStyleDeclaration,
+  )) {
+    layout.append(field.el)
+    refreshers.push(field.refresh)
+  }
   const layoutContainer = supportsGridColumns(node) && !options?.richText?.supports(node)
   if (layoutContainer) {
     const columns = createGridColumns(engine, node, device, i18n, options?.acceptsCustomGridTracks)
@@ -1192,6 +1312,7 @@ function renderStyle(
       i18n,
       options?.acceptsColorValue,
       options?.pageColorAction,
+      options?.colorPins,
     )
     parent.append(control.el)
     registerDestroy(control.destroy)
@@ -1218,7 +1339,7 @@ function renderStyle(
     context,
     sections,
     nestedSearchFields,
-    recentStyleFields,
+    styleSearchPreferences,
     signal,
     i18n,
   )
@@ -1230,24 +1351,19 @@ function renderStyle(
     device,
     expanded,
     styleSearch.findField,
-    { signal, i18n, onReveal: onRevealDeclaration, comparison: declarationComparison },
+    {
+      signal,
+      i18n,
+      canvasFrame: options?.canvasFrame,
+      onReveal: onRevealDeclaration,
+      comparison: declarationComparison,
+      acceptsStyleDeclaration: options?.acceptsStyleDeclaration,
+    },
   )
   watch(declarations.refresh)
 
-  const reset = document.createElement('button')
-  reset.type = 'button'
-  reset.className = 'sigil-btn'
-  reset.textContent =
-    device === 'desktop'
-      ? uiText(i18n, 'style.clear_desktop', '清除桌面樣式')
-      : `${uiText(i18n, 'style.clear', '清除')} ${deviceLabel(device, i18n)} ${uiText(i18n, 'style.override', '覆寫')}`
-  reset.addEventListener('click', () => clearDeviceStyles(engine, node.id, device), { signal })
-  watch((current) => {
-    const styles = device === 'desktop' ? current.style : current.responsiveStyles?.[device]
-    reset.disabled = !!current.locked || !styles || !Object.keys(styles).length
-  })
-  container.appendChild(reset)
-  return declarations.reveal
+  container.appendChild(declarations.clearStyles)
+  return declarations
 }
 
 function renderAdvanced(
@@ -1309,7 +1425,9 @@ function field(
   caption.className = 'sigil-field-label'
   caption.append(label)
   const content = control()
-  const input = content.matches('input,select') ? content : content.querySelector('input,select')
+  const input = content.matches('input,select,textarea')
+    ? content
+    : content.querySelector('input,select,textarea')
   if (input) {
     input.id = `sigil-field-${createId()}`
     caption.htmlFor = input.id

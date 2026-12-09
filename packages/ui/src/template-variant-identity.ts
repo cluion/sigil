@@ -38,6 +38,7 @@ export function distinguishTemplateVariants(templates: readonly TemplateVariant[
         image?.alt,
         variant.category,
         galleryImageFilename(image?.desktop),
+        galleryImageFilename(image?.tablet),
         galleryImageFilename(image?.mobile),
       ].map((text) => {
         const value = text?.trim() ?? ''

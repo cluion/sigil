@@ -17,7 +17,12 @@ import { openStyleTransferDialog } from './style-transfer-dialog.js'
 import { openStyleBrush } from './style-brush.js'
 import { createStylePresetLibrary } from './style-preset-library.js'
 import { createStylePresets, type StylePreset } from './style-presets.js'
-import { copyComponentStyles, styleSnapshot, type StyleSnapshot } from './style-transfer-targets.js'
+import {
+  copyComponentStyles,
+  styleSnapshot,
+  writeStyleTransferChanges,
+  type StyleSnapshot,
+} from './style-transfer-targets.js'
 import {
   styleTransferChanges,
   styleTransferGroup,
@@ -40,6 +45,8 @@ const presetCommandPrefix = 'style-preset:'
 const scopeStyles = `
 .sigil-style-transfer-scope[hidden],.sigil-style-transfer-groups[hidden] {display:none;}
 .sigil-style-transfer-actions button[hidden] {display:none;}
+.sigil-style-transfer-scope [data-style-transfer=preview] {inline-size:100%;min-block-size:44px;margin-block-start:4px;}
+.sigil-style-transfer-scope [data-style-transfer=preview][hidden] {display:none;}
 .sigil-style-transfer-actions :is([data-style-transfer=batch],[data-style-transfer=brush]) {min-block-size:44px;}
 .sigil-style-transfer-actions:not(:has([data-style-transfer=brush]:not([hidden]))) [data-style-transfer=batch] {grid-column:1/-1;}
 .sigil-style-transfer-toggle {display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center;inline-size:100%;min-block-size:32px;
@@ -49,6 +56,15 @@ const scopeStyles = `
 .sigil-style-transfer-option {box-sizing:border-box;display:flex;align-items:center;gap:8px;min-block-size:32px;padding:2px 4px;
   border-radius:4px;overflow-wrap:anywhere;cursor:pointer;}
 .sigil-style-transfer-option input {flex:none;inline-size:16px;block-size:16px;margin:0;}
+.sigil-style-transfer-declarations {margin-block-start:6px;min-inline-size:0;}
+.sigil-style-transfer-declarations > summary {display:list-item;min-block-size:44px;align-content:center;padding:3px 4px;cursor:pointer;font-size:.875rem;}
+.sigil-style-transfer-declaration {display:grid;grid-template-columns:16px minmax(0,1fr);align-items:start;gap:2px 8px;
+  min-block-size:44px;padding:6px 4px;border-block-start:1px solid var(--sigil-color-border,#cbd5e1);cursor:pointer;overflow-wrap:anywhere;}
+.sigil-style-transfer-declaration input {inline-size:16px;block-size:16px;margin:2px 0 0;}
+.sigil-style-transfer-declaration-values {grid-column:2;display:grid;gap:2px;font-size:.8125rem;color:var(--sigil-color-muted,#475569);}
+.sigil-style-transfer-declaration-values code {white-space:pre-wrap;}
+.sigil-style-transfer-declaration:has(input:focus-visible),.sigil-style-transfer-declarations > summary:focus-visible {
+  outline:2px solid var(--sigil-color-accent,currentColor);outline-offset:-2px;}
 .sigil-style-transfer-toggle:focus-visible,.sigil-style-transfer-option:has(input:focus-visible) {
   outline:2px solid var(--sigil-color-accent,currentColor);outline-offset:-2px;}
 @media (max-width:640px),(pointer:coarse) {
@@ -71,7 +87,9 @@ export function createStyleTransfer(
   const { i18n, richText, canvasFrame } = options
   let destroyed = false
   let snapshot: StyleSnapshot | null = null
+  const included = new Set<string>()
   let expanded = false
+  let declarationsExpanded = false
   let disposeView: (() => void) | undefined
   let restoreFocus: string | undefined
   let announce: ((target: string, device: ResponsiveDevice, text: string) => void) | undefined
@@ -80,6 +98,8 @@ export function createStyleTransfer(
         id: string
         device: ResponsiveDevice
         button: HTMLButtonElement
+        previewButton: HTMLButtonElement
+        applyButton: HTMLButtonElement
         brushButton: HTMLButtonElement
         refreshActions(): void
         load(preset: StylePreset): void
@@ -89,17 +109,36 @@ export function createStyleTransfer(
   let brush: { id: string; device: ResponsiveDevice; close(): void } | undefined
   let store: ReturnType<typeof createStylePresets> | undefined
   let storeOwner: Window | null | undefined
+
+  function setSnapshot(next: StyleSnapshot) {
+    snapshot = next
+    included.clear()
+    for (const key of Object.keys(next.values)) included.add(key)
+  }
+
+  function selectedStyle(adjustableGroups = false): StyleSnapshot | undefined {
+    if (!snapshot || !included.size) return
+    const { id, name, device, values } = snapshot
+    const entries = Object.entries(values)
+    const selected = entries.filter(([key]) => included.has(key))
+    const style = styleSnapshot(name, device, Object.fromEntries(selected), id)
+    if (!adjustableGroups) return style
+    return {
+      ...style,
+      groups: snapshot.groups,
+      values: Object.fromEntries(
+        entries.filter(
+          ([key]) => included.has(key) || !style.selected.has(styleTransferGroup(key)),
+        ),
+      ),
+    }
+  }
+
   const library = createStylePresetLibrary({
     i18n,
     getDraft() {
-      if (!snapshot?.selected.size) return
-      const { device, values, selected } = snapshot
-      return {
-        device,
-        values: Object.fromEntries(
-          Object.entries(values).filter(([key]) => selected.has(styleTransferGroup(key))),
-        ),
-      }
+      const selection = selectedStyle()
+      if (selection) return { device: selection.device, values: selection.values }
     },
     onUse: (preset) => live?.load(preset),
     onLoadStateChange: () => live?.refreshActions(),
@@ -195,6 +234,11 @@ export function createStyleTransfer(
     if (destroyed) return
     if (disposeView) detach()
     const doc = container.ownerDocument
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    const english = /^en(?:-|$)/i.test(locale)
+    const text = (key: string, zh: string, en: string) =>
+      uiText(i18n, 'style.' + key, english ? en : zh)
     const listeners = new AbortController()
     const { signal } = listeners
     const view = doc.createElement('div')
@@ -212,6 +256,8 @@ export function createStyleTransfer(
     }
     const copy = action('copy', uiText(i18n, 'style.copy', '複製樣式'))
     const apply = action('apply', uiText(i18n, 'style.apply', '套用樣式'))
+    const inspect = action('preview', uiText(i18n, 'style.preview_one_open', '預覽套用效果'))
+    inspect.setAttribute('aria-haspopup', 'dialog')
     const batch = action('batch', uiText(i18n, 'style.apply_multiple', '套用至多個元件'))
     batch.setAttribute('aria-haspopup', 'dialog')
     const paint = action('brush', uiText(i18n, 'style.brush', '在畫布刷樣式'))
@@ -219,12 +265,14 @@ export function createStyleTransfer(
       id: node.id,
       device,
       button: batch,
+      previewButton: inspect,
+      applyButton: apply,
       brushButton: paint,
       refreshActions: () => refreshActions(selected()),
       load(preset) {
         const current = selected()
         if (!current) return
-        snapshot = styleSnapshot(preset.name, preset.device, preset.values)
+        setSnapshot(styleSnapshot(preset.name, preset.device, preset.values))
         status.textContent = ''
         refresh(current)
         ;(apply.disabled ? batch : apply).focus()
@@ -266,25 +314,85 @@ export function createStyleTransfer(
     toggle.setAttribute('aria-labelledby', caption.id)
     toggle.setAttribute('aria-describedby', count.id)
     toggle.append(marker, caption, count)
-    scope.append(toggle, groups)
+    const declarations = doc.createElement('details')
+    declarations.className = 'sigil-style-transfer-declarations'
+    declarations.open = declarationsExpanded
+    const declarationSummary = doc.createElement('summary')
+    declarationSummary.dataset.styleTransfer = 'declarations'
+    const declarationRows = doc.createElement('div')
+    declarations.append(declarationSummary, declarationRows)
+    scope.append(toggle, groups, declarations, inspect)
     view.append(style, actions, feedback, scope)
     container.appendChild(view)
     library.mount(view, presetStore(doc))
     let displayed: StyleSnapshot | null = null
+    let declarationsSource: StyleSnapshot | null = null
     const checkboxes = new Map<StyleTransferGroup, HTMLInputElement>()
-    function renderScope() {
+    const groupKeys = new Map<StyleTransferGroup, string[]>()
+    const properties = new Map<string, { input: HTMLInputElement; current: HTMLElement }>()
+
+    function renderDeclarations(current: ComponentNode | null) {
+      if (!snapshot || !expanded || !declarations.open) return
+      if (declarationsSource !== snapshot) {
+        const fragment = doc.createDocumentFragment()
+        properties.clear()
+        for (const [index, [key, value]] of Object.entries(snapshot.values).entries()) {
+          const label = doc.createElement('label')
+          label.className = 'sigil-style-transfer-declaration'
+          const input = doc.createElement('input')
+          input.type = 'checkbox'
+          input.dataset.styleDeclaration = key
+          const name = doc.createElement('code')
+          name.id = `${source.id}-css-${index}`
+          name.textContent = key
+          const values = doc.createElement('span')
+          values.className = 'sigil-style-transfer-declaration-values'
+          values.id = name.id + '-values'
+          const before = doc.createElement('span')
+          const after = doc.createElement('span')
+          const currentValue = doc.createElement('code')
+          const incoming = doc.createElement('code')
+          incoming.textContent = value
+          before.append(text('declaration_current', '目前 ', 'Current '), currentValue)
+          after.append(text('declaration_source', '來源 ', 'Source '), incoming)
+          values.append(before, after)
+          input.setAttribute('aria-labelledby', name.id)
+          input.setAttribute('aria-describedby', values.id)
+          label.append(input, name, values)
+          properties.set(key, { input, current: currentValue })
+          fragment.append(label)
+        }
+        declarationRows.replaceChildren(fragment)
+        declarationsSource = snapshot
+      }
+      const values = current ? getEffectiveStyle(current, device) : {}
+      const unset = text('declaration_unset', '未設定', 'Unset')
+      for (const [key, property] of properties) {
+        property.input.checked = included.has(key)
+        const current = Object.hasOwn(values, key) ? values[key]! : unset
+        if (property.current.textContent !== current) property.current.textContent = current
+      }
+    }
+
+    function renderScope(current: ComponentNode | null) {
       scope.hidden = !snapshot
       if (!snapshot) return
       if (displayed !== snapshot) {
         groups.replaceChildren()
         checkboxes.clear()
+        groupKeys.clear()
+        for (const key of Object.keys(snapshot.values)) {
+          const group = styleTransferGroup(key)
+          const keys = groupKeys.get(group)
+          if (keys) keys.push(key)
+          else groupKeys.set(group, [key])
+        }
         for (const group of snapshot.groups) {
           const label = doc.createElement('label')
           label.className = 'sigil-style-transfer-option'
           const input = doc.createElement('input')
           input.type = 'checkbox'
           input.dataset.styleGroup = group
-          input.checked = snapshot.selected.has(group)
           label.append(
             input,
             uiText(i18n, 'style.transfer_group.' + group, styleTransferGroupLabels[group][0]),
@@ -297,17 +405,32 @@ export function createStyleTransfer(
       toggle.setAttribute('aria-expanded', String(expanded))
       marker.textContent = expanded ? '▾' : '▸'
       groups.hidden = !expanded
-      const text = uiText(i18n, 'style.transfer_selected', '已選 {selected}/{total} 類')
-        .replaceAll('{selected}', String(snapshot.selected.size))
+      declarations.hidden = !expanded
+      let selectedGroups = 0
+      for (const [group, input] of checkboxes) {
+        const keys = groupKeys.get(group)!
+        const count = keys.filter((key) => included.has(key)).length
+        input.checked = count === keys.length
+        input.indeterminate = count > 0 && !input.checked
+        if (count) selectedGroups++
+      }
+      const groupCount = uiText(i18n, 'style.transfer_selected', '已選 {selected}/{total} 類')
+        .replaceAll('{selected}', String(selectedGroups))
         .replaceAll('{total}', String(snapshot.groups.length))
-      if (count.textContent !== text) count.textContent = text
+      if (count.textContent !== groupCount) count.textContent = groupCount
+      declarationSummary.textContent = text(
+        'transfer_declarations',
+        '逐項勾選 CSS 宣告（{count}）',
+        'Choose CSS declarations ({count})',
+      ).replace('{count}', String(included.size))
+      renderDeclarations(current)
     }
     toggle.addEventListener(
       'click',
       () => {
         if (!snapshot || toggle.disabled) return
         expanded = !expanded
-        renderScope()
+        renderScope(selected())
       },
       { signal },
     )
@@ -318,8 +441,38 @@ export function createStyleTransfer(
         const group = input?.dataset?.styleGroup as StyleTransferGroup | undefined
         if (!snapshot || !input || input.disabled || !group || checkboxes.get(group) !== input)
           return
-        if (input.checked) snapshot.selected.add(group)
-        else snapshot.selected.delete(group)
+        for (const key of groupKeys.get(group)!) {
+          if (input.checked) included.add(key)
+          else included.delete(key)
+        }
+        status.textContent = ''
+        refresh(selected())
+      },
+      { signal },
+    )
+    declarations.addEventListener(
+      'toggle',
+      () => {
+        declarationsExpanded = declarations.open
+        renderDeclarations(selected())
+        for (const { input } of properties.values()) input.disabled = library.loading
+      },
+      { signal },
+    )
+    declarationRows.addEventListener(
+      'change',
+      (event) => {
+        const input = event.target as HTMLInputElement
+        const key = input.dataset.styleDeclaration
+        if (
+          !key ||
+          input.disabled ||
+          properties.get(key)?.input !== input ||
+          declarationsSource !== snapshot
+        )
+          return
+        if (input.checked) included.add(key)
+        else included.delete(key)
         status.textContent = ''
         refresh(selected())
       },
@@ -333,21 +486,31 @@ export function createStyleTransfer(
     }
     function refreshActions(current: ComponentNode | null): void {
       const loading = library.loading
+      const selection = selectedStyle()
       const hasStyle = current && Object.keys(getEffectiveStyle(current, device)).length
       copy.disabled = loading || !hasStyle
       copy.title = hasStyle ? '' : uiText(i18n, 'style.no_styles', '目前裝置沒有可複製的樣式')
-      apply.disabled = loading || !current || !snapshot?.selected.size || lockedBranch()
+      apply.disabled = loading || !current || !selection || lockedBranch()
+      inspect.hidden = !snapshot || !canvasFrame
+      inspect.disabled =
+        apply.disabled ||
+        !current ||
+        !selection ||
+        !Object.keys(styleTransferChanges(selection.values, current, device, selection.selected))
+          .length
       batch.hidden = !snapshot
-      batch.disabled = loading || !current || !snapshot?.selected.size
+      batch.disabled = loading || !current || !selection
       paint.hidden = !snapshot || !canvasFrame?.closest('.sigil-canvas-host')
       paint.disabled = batch.disabled
       toggle.disabled = loading
       for (const checkbox of checkboxes.values()) checkbox.disabled = loading
+      for (const { input } of properties.values()) input.disabled = loading
     }
     function refresh(current: ComponentNode | null): void {
-      renderScope()
+      renderScope(current)
       refreshActions(current)
       apply.setAttribute('aria-describedby', snapshot ? source.id + ' ' + count.id : source.id)
+      inspect.setAttribute('aria-describedby', source.id + ' ' + count.id)
       batch.setAttribute('aria-describedby', source.id + ' ' + count.id)
       paint.setAttribute('aria-describedby', source.id + ' ' + count.id)
       const text = snapshot
@@ -377,7 +540,7 @@ export function createStyleTransfer(
           root: current === engine.getTree(),
         })
         if (!copied) return
-        snapshot = copied
+        setSnapshot(copied)
         status.textContent = ''
         refresh(current)
       },
@@ -390,11 +553,12 @@ export function createStyleTransfer(
     paint.addEventListener(
       'click',
       () => {
+        const selection = selectedStyle(true)
         if (
           brush ||
           dialog ||
           !canvasFrame ||
-          !snapshot?.selected.size ||
+          !selection ||
           !canApply(node.id, device) ||
           paint.hidden
         )
@@ -421,7 +585,7 @@ export function createStyleTransfer(
             device,
             i18n,
             richText,
-            snapshot: { ...snapshot, selected: new Set(snapshot.selected) },
+            snapshot: selection,
             canApply: () => brushContext(node.id, device),
             onClose: finish,
           })
@@ -441,63 +605,61 @@ export function createStyleTransfer(
       },
       { signal },
     )
-    batch.addEventListener(
-      'click',
-      () => {
-        if (dialog || !snapshot || !canApply(node.id, device)) return
-        const mount =
-          container.closest<HTMLElement>('.sigil-inspector-wrap,.sigil-sdk-settings') ??
-          container.closest<HTMLElement>('.sigil-inspector') ??
-          doc.body
-        try {
-          let closed = false
-          const handle = openStyleTransferDialog({
-            engine,
-            mount,
-            device,
-            canvasFrame,
-            trigger: batch,
-            getTrigger: () => live?.button,
-            i18n,
-            richText,
-            snapshot: { ...snapshot, selected: new Set(snapshot.selected) },
-            canApply: () => canApply(node.id, device),
-            onClose() {
-              closed = true
-              dialog = undefined
-            },
-            onApplied(count) {
-              if (!canApply(node.id, device)) return
-              appliedToTargets(count)
-            },
-          })
-          if (!closed) dialog = { id: node.id, device, close: handle.close }
-        } catch {
-          status.textContent = uiText(
-            i18n,
-            'style.open_multiple_failed',
-            '無法開啟批次套用樣式，請再試一次。',
-          )
-        }
-      },
-      { signal },
-    )
+    function openTransfer(trigger: HTMLButtonElement, previewSelection = false) {
+      const selection = selectedStyle()
+      if (dialog || brush || !selection || trigger.disabled || !canApply(node.id, device)) return
+      const mount =
+        container.closest<HTMLElement>('.sigil-inspector-wrap,.sigil-sdk-settings') ??
+        container.closest<HTMLElement>('.sigil-inspector') ??
+        doc.body
+      try {
+        let closed = false
+        const handle = openStyleTransferDialog({
+          engine,
+          mount,
+          device,
+          canvasFrame,
+          trigger,
+          getTrigger: () => {
+            if (!previewSelection || !live) return live?.button
+            if (!live.previewButton.disabled) return live.previewButton
+            return live.applyButton.disabled ? live.button : live.applyButton
+          },
+          ...(previewSelection && { previewTargetId: node.id }),
+          i18n,
+          richText,
+          snapshot: selection,
+          canApply: () => canApply(node.id, device),
+          onClose() {
+            closed = true
+            dialog = undefined
+          },
+          onApplied(count) {
+            if (!canApply(node.id, device)) return
+            appliedToTargets(count)
+          },
+        })
+        if (!closed) dialog = { id: node.id, device, close: handle.close }
+      } catch {
+        status.textContent = previewSelection
+          ? uiText(i18n, 'style.open_preview_failed', '無法開啟樣式預覽。')
+          : uiText(i18n, 'style.open_multiple_failed', '無法開啟批次套用樣式，請再試一次。')
+      }
+    }
+    batch.addEventListener('click', () => openTransfer(batch), { signal })
+    inspect.addEventListener('click', () => openTransfer(inspect, true), { signal })
     apply.addEventListener(
       'click',
       () => {
         const current = selected()
-        if (apply.disabled || !snapshot?.selected.size || !current || lockedBranch()) return
-        const changes = styleTransferChanges(snapshot.values, current, device, snapshot.selected)
+        const selection = selectedStyle()
+        if (apply.disabled || !selection || !current || lockedBranch()) return
+        const changes = styleTransferChanges(selection.values, current, device, selection.selected)
         if (!Object.keys(changes).length) {
           status.textContent = uiText(i18n, 'style.already_matches', '樣式已相同')
           return
         }
-        engine.update(current.id, {
-          ...(device === 'desktop'
-            ? { style: changes }
-            : { responsiveStyles: { [device]: changes } }),
-          appendStyleDeclarations: true,
-        })
+        writeStyleTransferChanges(engine, current.id, device, changes)
         if (destroyed) return
         onApplied?.()
         announce?.(
@@ -522,17 +684,21 @@ export function createStyleTransfer(
       }
     })
     refresh(node)
-    const controls = new Map<string, HTMLButtonElement | HTMLInputElement>([
+    const controls = new Map<string, HTMLElement>([
       ['copy', copy],
       ['apply', apply],
+      ['preview', inspect],
       ['batch', batch],
       ['brush', paint],
     ])
     if (snapshot) controls.set('scope', toggle)
     if (expanded) for (const [group, input] of checkboxes) controls.set(group, input)
+    if (expanded) controls.set('declarations', declarationSummary)
+    if (expanded && declarations.open)
+      for (const [key, { input }] of properties) controls.set('css:' + key, input)
     const focused = restoreFocus && controls.get(restoreFocus)
     if (focused) {
-      const next = focused.disabled
+      const next = focused.matches(':disabled')
         ? [copy, apply, toggle].find((button) => !button.disabled && !button.closest('[hidden]'))
         : focused
       if (!next) view.tabIndex = -1
@@ -542,7 +708,10 @@ export function createStyleTransfer(
     disposeView = () => {
       const active = doc.activeElement as HTMLElement | null
       if (active && view.contains(active))
-        restoreFocus = active.dataset.styleTransfer ?? active.dataset.styleGroup
+        restoreFocus =
+          active.dataset.styleTransfer ??
+          active.dataset.styleGroup ??
+          (active.dataset.styleDeclaration ? 'css:' + active.dataset.styleDeclaration : undefined)
       listeners.abort()
       unsubscribe()
       view.remove()

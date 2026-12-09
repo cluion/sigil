@@ -504,6 +504,29 @@ describe('元件路徑', () => {
     expect(engine.canUndo()).toBe(false)
   })
 
+  it('固定動作只影響開啟選單時的元件，重複執行也不會反轉狀態', () => {
+    const { engine, handle, nav } = setup()
+    const shortcut = nav.querySelector<HTMLButtonElement>('.sigil-path-pinned')!
+    const before = engine.getTree()
+    engine.select('cta')
+    const pin = handle.pinAction()!
+    expect(pin.label).toBe('固定目前元件')
+    engine.select('info')
+    pin.run()
+    expect(shortcut.hidden).toBe(true)
+    expect(engine.getSelection()).toBe('info')
+
+    engine.select('cta')
+    pin.run()
+    pin.run()
+    expect(shortcut.hidden).toBe(false)
+    expect(handle.pinAction()?.label).toBe('取消固定目前元件')
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
+    handle.setVisible(false)
+    expect(handle.pinAction()).toBeUndefined()
+  })
+
   it('保留查詢、焦點與語系，動態改名搬移或刪除時不讓 Enter 誤選下一筆', () => {
     const i18n = createI18n({
       zh: {},
@@ -562,6 +585,65 @@ describe('元件路徑', () => {
     expect(dialog.open).toBe(false)
     expect(modal()).toBeNull()
     expect(document.activeElement).toBe(trigger)
+  })
+
+  it('子元件移入或移出目前容器時同步更新入口與搜尋結果', () => {
+    const { engine, nav, trail } = setup()
+    engine.select('info')
+    const opener = nav.querySelector<HTMLButtonElement>('.sigil-path-children-trigger')!
+    expect(opener.hidden).toBe(true)
+    engine.move('intro', 'info')
+    expect(opener.hidden).toBe(false)
+    opener.click()
+    const picker = nav.querySelector<HTMLDialogElement>('.sigil-children-dialog')!
+    const oldRow = picker.querySelector<HTMLButtonElement>('[data-child-id="intro"]')!
+    oldRow.focus()
+    engine.move('intro', 'hero')
+    expect(opener.hidden).toBe(true)
+    expect(picker.querySelectorAll('[data-child-id]')).toHaveLength(0)
+    expect(document.activeElement).toBe(picker.querySelector('input'))
+    oldRow.click()
+    expect(engine.getSelection()).toBe('info')
+    engine.insert('info', { id: 'place', type: 'text', content: '活動地點' })
+    expect(opener.hidden).toBe(false)
+    const tree = engine.getTree()
+    picker.querySelector<HTMLButtonElement>('[data-child-id="place"]')!.click()
+    expect(engine.getSelection()).toBe('place')
+    expect(engine.getTree()).toBe(tree)
+    expect(document.activeElement).toBe(trail.querySelector('[aria-current]'))
+  })
+
+  it('重新確認巢狀結果的容器仍可瀏覽，並保留搜尋詞', () => {
+    const beforeNavigate = vi.fn(() => true)
+    const { engine, nav } = setup(false, undefined, { beforeNavigate })
+    engine.insert('hero', {
+      id: 'other',
+      type: 'section',
+      name: '其他活動',
+      children: [{ id: 'other-cta', type: 'button', name: '主要行動' }],
+    })
+    engine.select('hero')
+    nav.querySelector<HTMLButtonElement>('.sigil-path-children-trigger')!.click()
+    const dialog = nav.querySelector<HTMLDialogElement>('.sigil-children-dialog')!
+    const search = dialog.querySelector<HTMLInputElement>('input[type=search]')!
+    const row = () => dialog.querySelector<HTMLButtonElement>('[data-child-id="cta"]')
+    dialog.querySelector<HTMLInputElement>('input[type=checkbox]')!.click()
+    search.value = '主要行動'
+    search.dispatchEvent(new Event('input'))
+    expect(row()?.textContent).toContain('活動簡介')
+    beforeNavigate.mockImplementationOnce(() => {
+      engine.update('intro', { tagName: 'template' })
+      return true
+    })
+    row()!.click()
+    expect(engine.getSelection()).toBe('hero')
+    expect(dialog.open).toBe(true)
+    expect(row()).toBeNull()
+    expect(search.value).toBe('主要行動')
+    expect(document.activeElement).toBe(search)
+    dialog.querySelector<HTMLButtonElement>('[data-child-id="other-cta"]')!.click()
+    expect(engine.getSelection()).toBe('other-cta')
+    expect(dialog.open).toBe(false)
   })
 
   it('拒絕開啟時保留原焦點，拒絕選取時保留查詢，預覽與卸載清除對話框', () => {

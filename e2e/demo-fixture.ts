@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 
 const placeholderSvg = `
   <svg xmlns="http://www.w3.org/2000/svg" width="200" height="120">
@@ -20,4 +20,24 @@ export async function prepareDemo(page: Page): Promise<string[]> {
     }),
   )
   return errors
+}
+
+export function layerSearchActions(
+  page: Page,
+  panel: Locator,
+  use: (control: Locator) => Promise<void>,
+  name = 'Batch actions',
+) {
+  const trigger = panel.getByRole('button', { name, exact: true })
+  const menu = page.getByRole('menu', { name, exact: true })
+  const item = (label: string) => menu.getByRole('menuitem', { name: label, exact: true })
+  return {
+    trigger,
+    menu,
+    item,
+    async choose(label: string) {
+      await use(trigger)
+      await use(item(label))
+    },
+  }
 }

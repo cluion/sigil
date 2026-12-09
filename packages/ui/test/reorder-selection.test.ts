@@ -83,6 +83,38 @@ describe('多項子元件排列', () => {
     ])
   })
 
+  it('反轉所選項目時只交換它們所在的位置', () => {
+    expect(moveReorderSelection(order, ids('f', 'b'), locks, 'reverse')).toEqual([
+      'intro',
+      'left',
+      'a',
+      'f',
+      'c',
+      'd',
+      'e',
+      'b',
+      'g',
+      'right',
+      'outro',
+    ])
+    const chosen = ids('f', 'a', 'g', 'c', 'b', 'e', 'd')
+    expect(moveReorderSelection(order, chosen, locks, 'reverse')).toEqual([
+      'intro',
+      'left',
+      'g',
+      'f',
+      'e',
+      'd',
+      'c',
+      'b',
+      'a',
+      'right',
+      'outro',
+    ])
+    expect(moveReorderSelection(order, ids('a'), locks, 'reverse')).toBeUndefined()
+    expect(moveReorderSelection(order, ids('a', 'outro'), locks, 'reverse')).toBeUndefined()
+  })
+
   it('分辨原位、鎖定、失效選取與超出邊界的目的位置', () => {
     const chosen = ids('a', 'b', 'c')
     const bounds = inspectReorderSelection(order, chosen, locks)

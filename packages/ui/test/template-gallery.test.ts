@@ -65,6 +65,41 @@ it('uses only image filenames as displayable and searchable URL hints', () => {
   }
 })
 
+it('shows pinned templates in the order set in the block catalog', () => {
+  const first = makeBlock(1)
+  const second = makeBlock(2)
+  const base = { id: 'note', label: 'Note', create: vi.fn() }
+  const ui = panelWith([first, base, second])
+  const ids = () => ui.cards().map(({ dataset }) => dataset.blockId)
+  const pins = ui.box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-filter')!
+  try {
+    for (const pin of ui.box.querySelectorAll<HTMLButtonElement>('[data-block-pin]')) pin.click()
+    pins.click()
+    ui.box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-order-open')!.click()
+    const dialog = ui.box.querySelector<HTMLDialogElement>('.sigil-block-pin-order')!
+    const earlier = dialog.querySelector<HTMLButtonElement>(
+      `[data-pin-order-id="${second.id}"][data-direction="-1"]`,
+    )!
+    earlier.click()
+    dialog.querySelector<HTMLButtonElement>('header button')!.click()
+    expect(ids()).toEqual([first.id, second.id, base.id])
+    ui.gallery.click()
+    pins.click()
+    expect(ids()).toEqual([first.id, second.id])
+    ui.gallery.click()
+    ui.box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-order-open')!.click()
+    ui.box
+      .querySelector<HTMLButtonElement>(`[data-pin-order-id="${second.id}"][data-direction="-1"]`)!
+      .click()
+    ui.box.querySelector<HTMLButtonElement>('.sigil-block-pin-order header button')!.click()
+    ui.gallery.click()
+    expect(ids()).toEqual([second.id, first.id])
+    expect(ui.engine.canUndo()).toBe(false)
+  } finally {
+    ui.destroy()
+  }
+})
+
 it('searches static content, describes same-name controls, and restores both search fields and the pinned scope', () => {
   const first = makeBlock(1)
   const second = makeBlock(2)
@@ -102,6 +137,50 @@ it('searches static content, describes same-name controls, and restores both sea
     }
     ui.cards()[0]!.click()
     expect(ui.engine.getSelection()).toBe('inserted-2')
+  } finally {
+    ui.destroy()
+  }
+})
+
+it('filters gallery pins in place and keeps template history after ordinary block inserts', () => {
+  const first = makeBlock(1)
+  const second = makeBlock(2)
+  const builtIns = Array.from({ length: 9 }, (_, index) => ({
+    id: 'note-' + index,
+    label: 'Note ' + index,
+    create: () => ({ id: 'note-copy-' + index, type: 'text' }),
+  }))
+  const ui = panelWith([first, second, ...builtIns])
+  const ids = () => ui.cards().map(({ dataset }) => dataset.blockId)
+  const pins = ui.box.querySelector<HTMLButtonElement>('.sigil-blocks-pin-filter')!
+  const recents = ui.box.querySelector<HTMLButtonElement>('.sigil-blocks-recent-filter')!
+  try {
+    ui.gallery.click()
+    ui.box.querySelector<HTMLButtonElement>('[data-block-pin="cover-2"]')!.click()
+    pins.click()
+    expect(ids()).toEqual([second.id])
+    expect(ui.gallery.getAttribute('aria-pressed')).toBe('true')
+    ui.gallery.click()
+    expect(pins.getAttribute('aria-pressed')).toBe('false')
+    ui.gallery.click()
+    expect(pins.getAttribute('aria-pressed')).toBe('true')
+    expect(ids()).toEqual([second.id])
+    expect(ui.panel.revealBlock?.(first.id)).toBe(true)
+    expect(ids()).toEqual([first.id, second.id])
+    expect(ui.gallery.getAttribute('aria-pressed')).toBe('true')
+    ui.cards()[0]!.click()
+    ui.cards()[1]!.click()
+    ui.gallery.click()
+    for (const { id } of builtIns)
+      ui.cards()
+        .find((button) => button.dataset.blockId === id)!
+        .click()
+    ui.gallery.click()
+    recents.click()
+    expect(ids()).toEqual([second.id, first.id])
+    ui.type('Edition 1')
+    expect(ids()).toEqual([first.id])
+    expect(recents.getAttribute('aria-pressed')).toBe('true')
   } finally {
     ui.destroy()
   }
@@ -146,6 +225,48 @@ it('updates excerpts on reload and leaves an accessible exit after the last temp
     ui.gallery.click()
     expect(ui.gallery.hidden).toBe(true)
     expect(document.activeElement).toBe(ui.search)
+  } finally {
+    ui.destroy()
+  }
+})
+
+it('retains a category across searches and catalog visits, and reveals templates in their new category', () => {
+  const first = makeBlock(1)
+  const second = { ...makeBlock(2), category: 'Workshops' }
+  const third = { ...makeBlock(3), category: '   ' }
+  const ui = panelWith([first, second, third])
+  try {
+    const category = ui.box.querySelector<HTMLSelectElement>(
+      '.sigil-template-category-filter select',
+    )!
+    const ids = () => ui.cards().map((card) => card.dataset.blockId)
+    ui.type('Cover')
+    ui.gallery.click()
+    category.value = 'category:Exhibitions'
+    category.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(ids()).toEqual([first.id])
+    ui.type('Edition 2')
+    expect(ids()).toEqual([])
+    ui.box.querySelector<HTMLButtonElement>('.sigil-gallery-reset')!.click()
+    expect(ui.search.value).toBe('Edition 2')
+    expect(document.activeElement).toBe(ui.search)
+    expect(ids()).toEqual([second.id])
+
+    category.value = 'category:Workshops'
+    category.dispatchEvent(new Event('change', { bubbles: true }))
+    ui.gallery.click()
+    expect(ui.search.value).toBe('Cover')
+    ui.gallery.click()
+    expect(ui.search.value).toBe('Edition 2')
+    expect(ids()).toEqual([second.id])
+    expect(ui.panel.revealBlock?.(third.id)).toBe(true)
+    expect(category.selectedOptions[0]?.textContent).toBe('未分類')
+    expect(ids()).toEqual([third.id])
+    expect(document.activeElement).toBe(ui.cards()[0])
+
+    ui.panel.reload([first, second, { ...third, category: 'Workshops' }])
+    expect(category.selectedIndex).toBe(0)
+    expect(ids()).toEqual([first.id, second.id, third.id])
   } finally {
     ui.destroy()
   }

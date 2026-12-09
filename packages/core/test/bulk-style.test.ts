@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { createEngine, findNode, type EngineEvent, type Style } from '../src/index.js'
+import {
+  createEngine,
+  findNode,
+  type ComponentUpdate,
+  type EngineEvent,
+  type Style,
+} from '../src/index.js'
 
 function setup() {
   return createEngine({
@@ -105,6 +111,65 @@ describe('atomic style updates', () => {
       { type: 'tree', tree, styleChanges: { patches: [{ id: 'card', style: { color: 'blue' } }] } },
     ])
     expect(engine.getTree()).toBe(tree)
+  })
+
+  it('updates multiple breakpoints atomically and restores each changed layer with incremental patches', () => {
+    const engine = setup()
+    const previous = engine.getTree()
+    const events: EngineEvent[] = []
+    engine.select('title')
+    engine.subscribe((event) => events.push(event))
+    const edits = new Map<string, Pick<ComponentUpdate, 'style' | 'responsiveStyles'>>([
+      ['card', { style: { gap: '12px' }, responsiveStyles: { tablet: { color: '' }, mobile: {} } }],
+      ['title', { style: { color: 'red' }, responsiveStyles: { mobile: { color: 'yellow' } } }],
+    ])
+    for (const id of ['locked', 'child', 'absent']) {
+      expect(
+        engine.updateStyleLayers!(previous, new Map([...edits, [id, { style: { color: 'red' } }]])),
+      ).toBe(false)
+      expect(engine.getTree()).toBe(previous)
+      expect(events).toHaveLength(0)
+    }
+    expect(engine.updateStyleLayers!(previous, edits)).toBe(true)
+    const next = engine.getTree()
+    expect(events.map((event) => event.type)).toEqual(['history', 'tree'])
+    expect(events[1]).toMatchObject({
+      type: 'tree',
+      tree: next,
+      styleChanges: {
+        from: previous,
+        patches: [
+          { id: 'card', style: { gap: '12px' }, responsiveStyles: { tablet: { color: '' } } },
+          {
+            id: 'title',
+            style: { color: 'red' },
+            responsiveStyles: { mobile: { color: 'yellow' } },
+          },
+        ],
+      },
+    })
+    expect(findNode(next, 'card')?.responsiveStyles?.tablet).toBeUndefined()
+    expect(findNode(next, 'card')?.type).toBe('section')
+    expect(findNode(next, 'title')?.type).toBe('text')
+    expect(findNode(next, 'card')?.responsiveStyles?.mobile).toBe(
+      previous.children![0]!.responsiveStyles?.mobile,
+    )
+    expect(engine.updateStyleLayers!(previous, edits)).toBe(false)
+    events.length = 0
+    engine.undo()
+    expect(engine.getTree()).toBe(previous)
+    expect(events.find((event) => event.type === 'tree')?.styleChanges?.patches).toMatchObject([
+      {
+        id: 'card',
+        style: { gap: '', color: 'blue' },
+        responsiveStyles: { tablet: { color: 'green' } },
+      },
+      { id: 'title', style: { color: '' }, responsiveStyles: { mobile: { color: '' } } },
+    ])
+    engine.redo()
+    expect(engine.getTree()).toBe(next)
+    expect(engine.getSelection()).toBe('title')
+    expect(engine.getHistory().entries).toHaveLength(2)
   })
 
   it('cooperates with an enclosing history batch and leaves history unchanged for an invalid device', () => {

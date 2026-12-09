@@ -1,4 +1,5 @@
 export { createEngine } from './engine.js'
+export { planMoveChildren, planRemoveChildren, uniqueSubtreeIds } from './child-transfer.js'
 export {
   comparePageDocuments,
   type PageChange,
@@ -15,6 +16,8 @@ export type {
   HistoryKind,
   HistoryState,
   ImageSourceFocusEdits,
+  PageFieldEdits,
   Patch,
+  RestoreComponentChanges,
   SiblingMove,
 } from './types.js'

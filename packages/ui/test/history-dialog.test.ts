@@ -31,6 +31,13 @@ function open(engine: HistoryEngine, i18n?: I18n, savedId?: number) {
   })
   const dialog = mount.querySelector<HTMLDialogElement>('[role="dialog"]')!
   const list = dialog.querySelector<HTMLElement>('[role="listbox"]')!
+  const query = dialog.querySelector<HTMLInputElement>('input[type="search"]')!
+  const status = dialog.querySelector<HTMLElement>('[role="status"]')!
+  const search = (value: string) => {
+    query.focus()
+    query.value = value
+    query.dispatchEvent(new Event('input', { bubbles: true }))
+  }
   const row = (id: number) => list.querySelector<HTMLElement>(`[data-history-id="${id}"]`)
   const button = (key: string) => dialog.querySelector<HTMLButtonElement>('.sigil-history-' + key)!
   const key = (target: HTMLElement, key: string, shiftKey = false) => {
@@ -38,10 +45,123 @@ function open(engine: HistoryEngine, i18n?: I18n, savedId?: number) {
     target.dispatchEvent(event)
     return event.defaultPrevented
   }
-  return { parent: mount, trigger, handle, onClose, dialog, list, row, button, key }
+  return {
+    parent: mount,
+    trigger,
+    handle,
+    onClose,
+    dialog,
+    list,
+    query,
+    status,
+    search,
+    row,
+    button,
+    key,
+  }
 }
 
 describe('編輯歷程對話框', () => {
+  it('保留步驟名稱供同一編輯器搜尋，並結束連續輸入群組', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Invitation draft' })
+    const original = engine.getHistory()
+    const ui = open(engine)
+    ui.button('name_step').click()
+    const form = ui.dialog.querySelector<HTMLFormElement>('.sigil-history-naming')!
+    const input = form.querySelector('input')!
+    input.value = 'Before art direction'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    form.requestSubmit()
+    expect(engine.getHistory()).toEqual(original)
+    expect(ui.row(original.currentId)?.textContent).toContain('Before art direction')
+
+    engine.update('title', { content: 'New working title' })
+    expect(engine.getHistory().currentId).not.toBe(original.currentId)
+    expect(engine.getHistoryDocument?.(original.currentId)?.root.content).toBe('Invitation draft')
+    ui.handle.close()
+    const reopened = open(engine)
+    const filter = reopened.dialog.querySelector<HTMLInputElement>(
+      '.sigil-history-named-only input',
+    )!
+    filter.click()
+    expect(reopened.list.querySelectorAll('[role=option]')).toHaveLength(1)
+    expect(reopened.row(original.currentId)?.textContent).toContain('Before art direction')
+    reopened.row(original.currentId)!.click()
+    reopened.button('name_step').click()
+    reopened.button('remove_step_name').click()
+    expect(filter.checked).toBe(false)
+    expect(filter.closest('[hidden]')).toBeTruthy()
+    expect(engine.getTree().content).toBe('New working title')
+  })
+
+  it('輸入合併到同一個歷程 ID 時，不沿用已變更的比較基準', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Saved for comparison' })
+    const id = engine.getHistory().currentId
+    const ui = open(engine)
+    ui.button('set_reference').click()
+    expect(ui.row(id)?.hasAttribute('data-history-reference')).toBe(true)
+
+    engine.update('title', { content: 'Changed by continuing to type' })
+    expect(engine.getHistory().currentId).toBe(id)
+    expect(ui.row(id)?.hasAttribute('data-history-reference')).toBe(false)
+    expect(ui.button('compare').textContent).toBe('與上一步比較')
+    expect(ui.dialog.querySelector('.sigil-history-reference-strip')?.textContent).toContain(
+      '比較基準已變更或離開歷程',
+    )
+  })
+
+  it('重做分支被取代時，清除其比較基準並保留搜尋焦點', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Future booking' })
+    const id = engine.getHistory().currentId
+    engine.undo()
+    const ui = open(engine)
+    ui.search('Future booking')
+    ui.row(id)!.click()
+    ui.button('set_reference').click()
+    expect(ui.button('clear_reference').hidden).toBe(false)
+    ui.button('clear_reference').focus()
+
+    engine.update('title', { content: 'A new branch' })
+    expect(ui.button('clear_reference').hidden).toBe(true)
+    expect(ui.button('compare').disabled).toBe(true)
+    expect(ui.query.value).toBe('Future booking')
+    expect(document.activeElement).toBe(ui.query)
+  })
+
+  it('關閉已失效的歷程還原時返回原查詢，舊來源無法修改新分支', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Future booking' })
+    const id = engine.getHistory().currentId
+    engine.undo()
+    const ui = open(engine)
+    ui.search('Future booking')
+    ui.row(id)!.click()
+    ui.button('restore_fields').click()
+    const review = ui.parent.querySelector<HTMLDialogElement>('.sigil-page-change-review')!
+    const button = (label: string) =>
+      [...review.querySelectorAll('button')].find((item) => item.textContent === label)!
+    review.querySelector<HTMLButtonElement>('.sigil-page-change-list button')!.click()
+    review.querySelector<HTMLInputElement>('input[type=checkbox]')!.click()
+    expect(button('還原所選欄位（1）').disabled).toBe(false)
+
+    engine.update('title', { content: 'The new branch' })
+    expect(review.querySelector('[role=status]')?.textContent).toContain('來源步驟已變更或離開歷程')
+    expect(button('還原所選欄位（1）').disabled).toBe(true)
+    expect(button('重新整理').hidden).toBe(true)
+    button('還原所選欄位（1）').click()
+    expect(engine.getTree().content).toBe('The new branch')
+
+    const close = button('返回歷程')
+    expect(document.activeElement).toBe(close)
+    close.click()
+    expect(review.isConnected).toBe(false)
+    expect(ui.query.value).toBe('Future booking')
+    expect(document.activeElement).toBe(ui.query)
+  })
+
   it('先選擇歷程才確認跳轉，取消或只開啟視窗都不改文件', () => {
     const engine = editor()
     engine.update('title', { content: '第二段' })
@@ -80,13 +200,16 @@ describe('編輯歷程對話框', () => {
     engine.update('title', { content: '第二段' })
     const before = engine.getTree()
     const ui = open(engine)
-    expect(ui.key(ui.list, 'Tab', true)).toBe(true)
+    ui.query.focus()
+    expect(ui.key(ui.query, 'Tab', true)).toBe(true)
     expect(document.activeElement).toBe(ui.button('close'))
     expect(ui.key(ui.button('close'), 'Tab')).toBe(true)
-    expect(document.activeElement).toBe(ui.list)
+    expect(document.activeElement).toBe(ui.query)
+    ui.list.focus()
     expect(ui.key(ui.list, 'Home')).toBe(true)
     expect(ui.button('restore').disabled).toBe(false)
-    ui.key(ui.list, 'Tab', true)
+    ui.query.focus()
+    ui.key(ui.query, 'Tab', true)
     expect(document.activeElement).toBe(ui.button('restore'))
     ui.key(ui.button('restore'), 'Escape')
     expect(engine.getTree()).toBe(before)
@@ -112,6 +235,92 @@ describe('編輯歷程對話框', () => {
     expect(ui.list.getAttribute('aria-activedescendant')).toBe(current.id)
     ui.button('restore').click()
     expect(engine.getTree().content).toBe('保留新分支')
+  })
+
+  it('搜尋全部歷程的名稱、動作與文字，鍵盤按篩選順序選取，再以原步驟 ID 套用', () => {
+    const engine = editor()
+    for (let i = 1; i <= 96; i++) {
+      const content = i === 7 || i === 42 ? 'Early registration ' + i : 'Draft ' + i
+      engine.batch(() => engine.update('title', { content }))
+    }
+    const before = engine.getHistory()
+    const early = before.entries[7]!.id
+    const next = before.entries[42]!.id
+    const ui = open(engine, undefined, early)
+    expect(ui.row(early)).toBeNull()
+    ui.search('edited text')
+    expect(ui.status.textContent).toBe('96 個相符步驟')
+    ui.button('earlier').click()
+    expect(ui.list.querySelector('[role="option"]')?.getAttribute('aria-posinset')).toBe('17')
+    ui.search('edited text workshop Early registration')
+    expect(ui.status.textContent).toBe('2 個相符步驟')
+    expect(ui.row(early)?.getAttribute('aria-posinset')).toBe('1')
+    expect(ui.row(early)?.getAttribute('aria-setsize')).toBe('2')
+    expect(ui.row(early)?.dataset.historySaved).toBe('true')
+    expect(ui.row(early)?.querySelector('mark')?.textContent).toBe('Workshop')
+    expect(ui.button('restore').disabled).toBe(true)
+
+    ui.key(ui.query, 'ArrowDown')
+    expect(document.activeElement).toBe(ui.list)
+    expect(ui.row(early)?.getAttribute('aria-selected')).toBe('true')
+    ui.key(ui.list, 'ArrowDown')
+    expect(ui.row(next)?.getAttribute('aria-selected')).toBe('true')
+    expect(engine.getHistory().currentId).toBe(before.currentId)
+    ui.button('restore').click()
+    expect(engine.getHistory().currentId).toBe(next)
+    expect(engine.getTree().content).toBe('Early registration 42')
+    expect(engine.canRedo()).toBe(true)
+  })
+
+  it('查詢期間被取代的重做步驟會離開結果，停用還原並將焦點帶回搜尋', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Temporary wording' })
+    const old = engine.getHistory().currentId
+    engine.undo()
+    const ui = open(engine)
+    ui.search('temporary')
+    ui.row(old)!.click()
+    ui.button('restore').focus()
+    engine.update('title', { content: 'New branch' })
+    expect(ui.list.hidden).toBe(true)
+    expect(ui.status.textContent).toContain('找不到相符的步驟')
+    expect(ui.button('restore').disabled).toBe(true)
+    expect(document.activeElement).toBe(ui.query)
+    ui.button('clear_search').click()
+    expect(ui.query.value).toBe('')
+    expect(ui.list.hidden).toBe(false)
+    expect(ui.row(engine.getHistory().currentId)?.getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('舊分支在預覽期間被取代時，停用該快照的還原與下載', () => {
+    const engine = editor()
+    engine.update('title', { content: 'Temporary wording' })
+    const previewId = engine.getHistory().currentId
+    engine.undo()
+    const before = engine.getTree()
+    const ui = open(engine)
+    ui.search('temporary')
+    ui.row(previewId)!.click()
+    ui.button('preview').click()
+    expect(ui.dialog.hasAttribute('data-previewing')).toBe(true)
+    expect(ui.list.closest('[hidden]')).toBeTruthy()
+    expect(engine.getTree()).toBe(before)
+    expect(ui.button('restore').disabled).toBe(false)
+    expect(ui.button('download_step').disabled).toBe(false)
+
+    engine.update('title', { content: 'New branch' })
+    expect(ui.button('restore').disabled).toBe(true)
+    expect(ui.button('download_step').disabled).toBe(true)
+    expect(ui.dialog.querySelector('.sigil-history-preview-status')?.textContent).toContain(
+      '歷程步驟已變更',
+    )
+    ui.button('restore').click()
+    expect(engine.getTree().content).toBe('New branch')
+    ui.button('back_to_steps').click()
+    expect(ui.dialog.hasAttribute('data-previewing')).toBe(false)
+    expect(ui.list.hidden).toBe(true)
+    expect(ui.query.value).toBe('temporary')
+    expect(document.activeElement).toBe(ui.query)
   })
 
   it('已儲存位置可非同步更新且不干擾目前位置、焦點或所選步驟，丟棄的分支不再標記', () => {

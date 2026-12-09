@@ -1,5 +1,339 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
+import type { HistoryEngine } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
+
+test('plain text undo and redo keep canvas elements and other disclosures open', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const canvas = page.frameLocator('.sigil-canvas-iframe')
+  const heading = canvas.locator('[data-sigil-id="heading"]')
+  await expect(heading).toHaveText('Workshop agenda')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.insert('agenda', {
+      id: 'history-disclosure',
+      type: 'section',
+      tagName: 'details',
+      children: [{ id: 'history-summary', type: 'text', tagName: 'summary', content: 'Read more' }],
+    })
+    engine.select('heading')
+  })
+  const disclosure = canvas.locator('details[data-sigil-id="history-disclosure"]')
+  await disclosure.evaluate((element: HTMLDetailsElement) => (element.open = true))
+  const originalHeading = await heading.elementHandle()
+  const originalDisclosure = await disclosure.elementHandle()
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.update('heading', {
+      content: 'Latest agenda',
+    }),
+  )
+  await expect(heading).toHaveText('Latest agenda')
+  for (const [command, content] of [
+    ['undo', 'Workshop agenda'],
+    ['redo', 'Latest agenda'],
+  ] as const) {
+    expect(
+      await page.evaluate(
+        (id) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(id),
+        command,
+      ),
+    ).toBe(true)
+    await expect(heading).toHaveText(content)
+    await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    await expect(disclosure).toHaveJSProperty('open', true)
+    expect(await originalHeading!.evaluate((element) => element.isConnected)).toBe(true)
+    expect(await originalDisclosure!.evaluate((element) => element.isConnected)).toBe(true)
+  }
+  await originalHeading?.dispose()
+  await originalDisclosure?.dispose()
+  await page.evaluate(() => {
+    const sdk = (window as unknown as { __sigil: SigilEditor }).__sigil
+    sdk.engine.update('heading', { content: 'Combined change', attributes: { title: 'Tooltip' } })
+    return sdk.runCommand('undo')
+  })
+  await expect(heading).toHaveText('Latest agenda')
+  await expect(heading).not.toHaveAttribute('title', 'Tooltip')
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 歷程比較' : '桌面鍵盤歷程比較', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
+
+    test('從舊步驟還原標題與手機字級，保留後續編輯並一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const references = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', {
+          name: 'Workshop title',
+          responsiveStyles: { mobile: { 'font-size': '19px' } },
+        })
+        engine.update('heading', { content: 'Workshop invitation' })
+        const source = engine.checkpointHistory()
+        engine.update('heading', {
+          name: 'Current event title',
+          content: 'Published schedule',
+          responsiveStyles: { mobile: { 'font-size': '29px', color: '#284f67' } },
+        })
+        engine.insert(engine.getTree().id, {
+          id: 'late-note',
+          type: 'text',
+          tagName: 'p',
+          content: 'Late registration is available',
+        })
+        return { source, current: engine.getHistory().currentId }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const check = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      const button = (scope: Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(page.getByRole('button', { name: 'Mobile', exact: true }))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const heading = canvas.locator('[data-sigil-id="heading"]')
+      await expect(heading).toHaveCSS('font-size', '29px')
+      await use(page.getByRole('button', { name: 'Edit history', exact: true }))
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const search = history.getByRole('searchbox', { name: 'Search history', exact: true })
+      const launch = button(history, 'Restore individual fields')
+      await expect(launch).toBeHidden()
+      await search.fill('Workshop invitation')
+      const option = history.locator('[data-history-id="' + references.source + '"]')
+      if (touch) await option.tap()
+      else await search.press('ArrowDown')
+      await expect(option).toHaveAttribute('aria-selected', 'true')
+      if (touch) {
+        await use(button(history, 'Preview this step'))
+        await expect(history.locator('.sigil-history-preview-stage iframe')).toBeVisible()
+      }
+      await use(launch)
+      const review = page.getByRole('dialog', { name: 'Restore fields from history', exact: true })
+      await expect(review.getByText(/^Source step · .*Workshop invitation/)).toBeVisible()
+      const filter = review.getByRole('combobox', { name: 'Change type', exact: true })
+      await expect(filter).toHaveValue('restorable')
+      await expect(review.getByRole('listitem')).toHaveCount(1)
+      await filter.selectOption('all')
+      await expect(button(review, 'Late registration is available · Added')).toBeVisible()
+      await filter.selectOption('restorable')
+      await use(button(review, 'Current event title · Edited'))
+      const choose = (label: string) =>
+        review.getByRole('checkbox', { name: 'Restore “' + label + '”', exact: true })
+      const apply = review.getByRole('button', { name: /^Restore selected fields/ })
+      await expect(apply).toBeDisabled()
+      await check(choose('Content'))
+      await check(choose('Mobile style · font-size'))
+      await expect(choose('Layer name')).not.toBeChecked()
+      await expect(choose('Mobile style · color')).not.toBeChecked()
+      await expect(apply).toHaveText('Restore selected fields (2)')
+      if (touch) {
+        const bounds = (await apply.boundingBox())!
+        const closeBounds = (await button(review, 'Back to history').boundingBox())!
+        expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(44)
+        expect(bounds.y).toBe(closeBounds.y)
+        await expect(apply).toBeInViewport({ ratio: 0.99 })
+      }
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'restore-history-fields-320' : 'restore-history-fields-desktop', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      await expect(heading).toHaveText('Published schedule')
+      await use(apply)
+      await expect(review.getByRole('status')).toContainText('2 fields restored')
+      await expect(heading).toHaveText('Workshop invitation')
+      await expect(heading).toHaveCSS('font-size', '19px')
+      await expect(heading).toHaveCSS('color', 'rgb(40, 79, 103)')
+      await expect(canvas.locator('[data-sigil-id="late-note"]')).toHaveText(
+        'Late registration is available',
+      )
+      const resulting = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        const history = engine.getHistory()
+        return { current: history.currentId, previous: history.entries.at(-2)?.id }
+      })
+      expect(resulting.previous).toBe(references.current)
+      expect(resulting.current).not.toBe(references.source)
+      await use(button(review, 'Back to history'))
+      await expect(launch).toBeFocused()
+      if (touch) await use(button(history, 'Back to history'))
+      await expect(search).toHaveValue('Workshop invitation')
+      await expect(option).toHaveAttribute('aria-selected', 'true')
+      await use(button(history, 'Close'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(heading).toHaveText('Published schedule')
+      await expect(heading).toHaveCSS('font-size', '29px')
+      await expect(canvas.locator('p', { hasText: 'Late registration is available' })).toHaveCount(
+        1,
+      )
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
+    })
+
+    test('跨搜尋比較兩個任選步驟，保留基準到選取的方向', async ({ page }, info) => {
+      await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const snapshot = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { name: 'Agenda title' })
+        for (let index = 1; index <= 60; index++) {
+          const content =
+            index === 4
+              ? 'Early reservation'
+              : index === 54
+                ? 'Later reservation'
+                : 'Draft ' + index
+          engine.batch(() => engine.update('heading', { content }))
+          if (index === 30)
+            engine.insert('agenda', {
+              id: 'follow-up-note',
+              name: 'Follow-up note',
+              type: 'text',
+              content: 'Arrive early',
+            })
+        }
+        return { document: engine.toJSON(), history: engine.getHistory() }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Edit history', exact: true }))
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const list = history.getByRole('listbox')
+      const search = history.getByRole('searchbox', { name: 'Search history' })
+      const pin = history.getByRole('button', { name: 'Set as comparison reference' })
+      const compare = history.getByRole('button', { name: 'Compare with reference step' })
+      async function choose(phrase: string) {
+        await search.fill(phrase)
+        const row = list.getByRole('option', { name: new RegExp(phrase) })
+        await expect(list.getByRole('option')).toHaveCount(1)
+        if (touch) await row.tap()
+        else await search.press('ArrowDown')
+        await expect(row).toHaveAttribute('aria-selected', 'true')
+        return row
+      }
+      const baseline = await choose('Later reservation')
+      await use(pin)
+      await expect(baseline).toHaveText(/Comparison reference/)
+      await expect(compare).toBeDisabled()
+      await expect(search).toBeFocused()
+      const target = await choose('Early reservation')
+      await expect(compare).toHaveAccessibleDescription(/Later reservation/)
+      await use(compare)
+      const review = page.getByRole('dialog', { name: 'Compare history steps' })
+      await expect(review.getByText(/^Reference step · .*Later reservation/)).toBeVisible()
+      await expect(review.getByText(/^Selected step · .*Early reservation/)).toBeVisible()
+      await expect(review.getByRole('button', { name: 'Follow-up note · Removed' })).toBeVisible()
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'history-reference-320' : 'history-reference-desktop', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
+      await expect(review.locator('dd')).toHaveText(['Later reservation', 'Early reservation'])
+      await use(review.getByRole('button', { name: 'Back to history', exact: true }))
+      await expect(compare).toBeFocused()
+      await expect(search).toHaveValue('Early reservation')
+      await expect(target).toHaveAttribute('aria-selected', 'true')
+      await use(history.getByRole('button', { name: 'Clear reference', exact: true }))
+      await expect(
+        history.getByRole('button', { name: 'Compare with previous step' }),
+      ).toBeFocused()
+      await use(history.getByRole('button', { name: 'Close', exact: true }))
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { document: engine.toJSON(), history: engine.getHistory() }
+        }),
+      ).toEqual(snapshot)
+    })
+
+    test('比較搜尋結果與完整歷程中的上一步，畫布和歷程位置保持原樣', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&responsive-source')
+      const snapshot = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { name: 'Agenda title' })
+        for (const content of ['Morning agenda', 'Afternoon agenda', 'Current agenda']) {
+          engine.update('heading', { content })
+          engine.checkpointHistory()
+        }
+        return { document: engine.toJSON(), history: engine.getHistory() }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const trigger = page.getByRole('button', { name: 'Edit history', exact: true })
+      await use(trigger)
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const search = history.getByRole('searchbox', { name: 'Search history' })
+      const compare = history.getByRole('button', { name: 'Compare with previous step' })
+      await history.getByRole('option', { name: /Opened document/ }).click()
+      await expect(compare).toBeDisabled()
+      await search.fill('Afternoon agenda')
+      await expect(history.getByRole('option')).toHaveCount(1)
+      const row = history.getByRole('option', { name: /Afternoon agenda/ })
+      if (touch) await row.tap()
+      else await search.press('ArrowDown')
+      await use(compare)
+
+      const review = page.getByRole('dialog', { name: 'Compare history steps' })
+      await expect(review.getByRole('list').getByRole('button')).toHaveCount(1)
+      await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
+      await expect(review.getByText('Previous step', { exact: true })).toBeVisible()
+      await expect(review.getByText('Selected step', { exact: true })).toBeVisible()
+      await expect(review.getByText('Morning agenda', { exact: true })).toBeVisible()
+      await expect(review.getByText('Afternoon agenda', { exact: true })).toBeVisible()
+      await expect(review.getByText('Current agenda', { exact: true })).toHaveCount(0)
+      await expect(review.getByRole('checkbox')).toHaveCount(0)
+      await expect(review.getByRole('button', { name: 'Locate on canvas' })).toHaveCount(0)
+      await expect(review.getByRole('button', { name: /Restore/ })).toHaveCount(0)
+
+      const preview = review.getByRole('button', { name: 'Preview before and after' })
+      await use(preview)
+      await use(review.getByRole('button', { name: 'Mobile', exact: true }))
+      for (const [label, heading] of [
+        ['Previous step', 'Morning agenda'],
+        ['Selected step', 'Afternoon agenda'],
+      ]) {
+        const version = review.getByRole('region', { name: label, exact: true })
+        const title = version.frameLocator('iframe').getByRole('heading', { name: heading })
+        await expect(title).toBeVisible()
+        await expect(title).toHaveCSS('font-size', '16px')
+      }
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'history-comparison-320' : 'history-comparison-desktop', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      if (touch) {
+        await use(review.getByRole('button', { name: 'Back to history', exact: true }))
+      } else {
+        await page.keyboard.press('Escape')
+        await expect(preview).toBeFocused()
+        await page.keyboard.press('Escape')
+        await expect(review.getByRole('button', { name: 'Agenda title · Edited' })).toBeFocused()
+        await page.keyboard.press('Escape')
+      }
+      await expect(review).toBeHidden()
+      await expect(compare).toBeFocused()
+      await expect(search).toHaveValue('Afternoon agenda')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      await use(history.getByRole('button', { name: 'Close', exact: true }))
+      await expect(trigger).toBeFocused()
+      const current = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        return { document: engine.toJSON(), history: engine.getHistory() }
+      })
+      expect(current).toEqual(snapshot)
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}
 
 for (const viewport of [
   { width: 1440, height: 900 },
@@ -66,7 +400,10 @@ for (const viewport of [
       await rewriteTitle(first)
       await select(link)
       const originalId = await link.getAttribute('data-sigil-id')
-      await activate(action.getByRole('button', { name: '複製元件', exact: true }))
+      const duplicate = action.getByRole('button', { name: '複製元件', exact: true })
+      if (touch && !(await duplicate.isVisible()))
+        await action.getByRole('button', { name: '更多元件操作', exact: true }).tap()
+      await activate(duplicate)
       await expect(link).toHaveCount(2)
       const selectedLink = canvas.locator('a[href="#event-info"][data-sigil-selected="1"]')
       const duplicateId = await selectedLink.getAttribute('data-sigil-id')
@@ -185,3 +522,363 @@ test('工程示例切換英文後可從 Edit history 查閱文件起點', async 
   await expect(history).toBeFocused()
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 歷程搜尋' : '桌面鍵盤歷程搜尋', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
+
+    test('跨頁搜尋較早的文字，確認後才回到該步驟', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', { name: 'Agenda heading' })
+        for (let i = 1; i <= 70; i++) {
+          const content =
+            i === 7
+              ? 'Early registration for morning'
+              : i === 12
+                ? 'Early registration for evening'
+                : 'Draft heading ' + i
+          engine.batch(() => engine.update('heading', { content }))
+        }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const heading = page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { level: 1 })
+      const trigger = page.getByRole('button', { name: 'Edit history', exact: true })
+      await use(trigger)
+      const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const list = dialog.getByRole('listbox')
+      const options = list.getByRole('option')
+      const search = dialog.getByRole('searchbox', { name: 'Search history', exact: true })
+      const restore = dialog.getByRole('button', { name: 'Restore this step', exact: true })
+      const earlier = list.getByRole('option', { name: /Early registration for evening/ })
+      await expect(list).toBeFocused()
+      await expect(options).toHaveCount(40)
+      await expect(earlier).toHaveCount(0)
+      await search.fill('no matching text')
+      await expect(dialog.getByRole('status')).toContainText('No matching steps')
+      await expect(list).toBeHidden()
+      await expect(restore).toBeDisabled()
+      await search.fill('edited text agenda heading early registration')
+      await expect(dialog.getByRole('status')).toHaveText('2 matching steps')
+      await expect(options).toHaveCount(2)
+      await expect(earlier).toHaveAttribute('aria-posinset', '2')
+      await expect(earlier.locator('mark').filter({ hasText: 'registration' })).toBeVisible()
+      if (touch) await earlier.tap()
+      else {
+        await search.press('ArrowDown')
+        await expect(list).toBeFocused()
+        await list.press('ArrowDown')
+      }
+      await expect(earlier).toHaveAttribute('aria-selected', 'true')
+      await expect(heading).toHaveText('Draft heading 70')
+      if (touch) {
+        await search.fill('early registration')
+        await expect(earlier).toHaveAttribute('aria-selected', 'true')
+        await expect(search).toHaveCSS('min-height', '44px')
+        const clear = dialog.getByRole('button', { name: 'Clear search', exact: true })
+        await expect(clear).toHaveCSS('min-height', '44px')
+        expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(200)
+        await expect(restore).toBeInViewport({ ratio: 1 })
+      }
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'history-search-320' : 'history-search-desktop', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      await use(restore)
+      await expect(dialog).toBeHidden()
+      await expect(trigger).toBeFocused()
+      await expect(heading).toHaveText('Early registration for evening')
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 歷程預覽' : '桌面歷程預覽', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
+
+    test('可在歷程預覽切換相符步驟，保留裝置與目前草稿', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const live = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { content: 'Trial copy alpha' })
+        engine.insert('agenda', { id: 'event-note', type: 'text', content: 'Event note' })
+        engine.update('heading', { content: 'Trial copy beta' })
+        engine.checkpointHistory()
+        engine.update('heading', { content: 'Current workshop agenda' })
+        return { doc: engine.toJSON(), history: engine.getHistory() }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Edit history', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const search = dialog.getByRole('searchbox', { name: 'Search history' })
+      await search.fill('Trial copy')
+      await expect(dialog.getByRole('option')).toHaveCount(2)
+      const earlier = dialog.getByRole('option', { name: /Trial copy alpha/ })
+      const later = dialog.getByRole('option', { name: /Trial copy beta/ })
+      if (touch) await earlier.tap()
+      else await search.press('ArrowDown')
+      const openPreview = dialog.getByRole('button', { name: 'Preview this step', exact: true })
+      await use(openPreview)
+      const preview = dialog.frameLocator('iframe[title="Page layout preview"]')
+      const marker = preview.locator('[data-sigil-preview-current]')
+      const previousStep = dialog.getByRole('button', {
+        name: 'Preview previous step',
+        exact: true,
+      })
+      const nextStep = dialog.getByRole('button', { name: 'Preview next step', exact: true })
+      const devices = dialog.getByRole('combobox', { name: 'Preview device' })
+      await devices.selectOption('mobile')
+      await expect(marker).toHaveText('Trial copy alpha')
+      await expect(dialog.getByText('Result 1 of 2', { exact: true })).toBeVisible()
+      await expect(previousStep).toBeDisabled()
+      await expect(nextStep).toBeInViewport({ ratio: 1 })
+      await use(nextStep)
+      await expect(marker).toHaveText('Trial copy beta')
+      await expect(marker).toHaveCSS('font-size', '16px')
+      await expect(devices).toHaveValue('mobile')
+      await expect(dialog.getByText('Result 2 of 2', { exact: true })).toBeVisible()
+      await expect(nextStep).toBeDisabled()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('history-preview-steps-320.png'),
+          animations: 'disabled',
+        })
+      await use(previousStep)
+      await expect(marker).toHaveText('Trial copy alpha')
+      await use(nextStep)
+      await expect(marker).toHaveText('Trial copy beta')
+      await expect(
+        page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { level: 1 }),
+      ).toHaveText('Current workshop agenda')
+      if (touch) await dialog.getByRole('button', { name: 'Back to history', exact: true }).tap()
+      else await page.keyboard.press('Escape')
+      await expect(search).toHaveValue('Trial copy')
+      await expect(later).toHaveAttribute('aria-selected', 'true')
+      await expect(openPreview).toBeFocused()
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { doc: engine.toJSON(), history: engine.getHistory() }
+        }),
+      ).toEqual(live)
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('在歷程預覽定位同一步的變更元件和已移除元件的原容器', async ({ page }) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const state = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { doc: engine.toJSON(), history: engine.getHistory() }
+        })
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.insert('agenda', {
+          id: 'history-spacer',
+          type: 'section',
+          style: { 'min-height': '1500px' },
+        })
+        engine.insert('agenda', {
+          id: 'closing-details',
+          name: 'Closing details',
+          type: 'section',
+          tagName: 'details',
+          children: [
+            { id: 'closing-summary', type: 'text', tagName: 'summary', content: 'Closing notes' },
+            {
+              id: 'closing-note',
+              type: 'text',
+              tagName: 'p',
+              content: 'Workshop closes at 6',
+              hiddenOn: ['mobile'],
+            },
+          ],
+        })
+        engine.insert('agenda', {
+          id: 'arrival-section',
+          name: 'Arrival details',
+          type: 'section',
+          style: { 'min-height': '48px' },
+          children: [{ id: 'old-arrival', type: 'text', content: 'Old arrival instructions' }],
+        })
+        engine.batch(() => {
+          engine.update('heading', { content: 'Earlier workshop agenda' })
+          engine.update('closing-note', { content: 'Workshop closes at 7' })
+          engine.remove('old-arrival')
+        })
+        engine.update('heading', { content: 'Current workshop agenda' })
+      })
+      const live = await state()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Edit history', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const row = dialog.getByRole('option', { name: /Multiple changes/ })
+      await (touch ? row.tap() : row.click())
+      await use(dialog.getByRole('button', { name: 'Preview this step' }))
+      const preview = dialog.frameLocator('iframe[title="Page layout preview"]')
+      const marker = preview.locator('[data-sigil-preview-current]')
+      await expect(marker).toHaveText('Earlier workshop agenda')
+      await expect(marker).toBeInViewport()
+
+      const jump = dialog.getByRole('button', { name: 'Jump to changed component' })
+      const search = dialog.getByRole('searchbox', { name: 'Search changed components' })
+      async function find(query: string, result: RegExp) {
+        await use(jump)
+        await expect(search).toBeFocused()
+        await search.fill(query)
+        const match = dialog.getByRole('search').getByRole('button', { name: result })
+        await expect(match).toBeVisible()
+        if (touch) await match.tap()
+        else await search.press('Enter')
+        await expect(search).toBeHidden()
+        await expect(jump).toBeFocused()
+      }
+      await find('closing-note', /Closing details.*Workshop closes at 7/)
+      await expect(preview.locator('details')).toHaveJSProperty('open', true)
+      await expect(marker).toHaveText('Workshop closes at 7')
+      await expect(marker).toBeInViewport()
+      await expect
+        .poll(() => marker.evaluate((el) => el.ownerDocument.scrollingElement?.scrollTop))
+        .toBeGreaterThan(300)
+
+      const devices = dialog.getByRole('combobox', { name: 'Preview device' })
+      const hidden = dialog.getByText(
+        'This location is unavailable in the preview for this device.',
+      )
+      await devices.selectOption('mobile')
+      await expect(marker).toHaveCount(0)
+      await expect(hidden).toBeVisible()
+      await devices.selectOption('tablet')
+      await expect(marker).toHaveText('Workshop closes at 7')
+      await expect(marker).toBeInViewport()
+      await expect(hidden).toBeHidden()
+
+      await find('old arrival', /Arrival details.*Old arrival instructions.*removed/)
+      await expect(marker).toHaveAttribute('data-sigil-id', 'arrival-section')
+      await expect(marker).toBeInViewport()
+      await expect(preview.getByText('Old arrival instructions')).toHaveCount(0)
+      if (touch) await dialog.getByRole('button', { name: 'Back to history' }).tap()
+      else await page.keyboard.press('Escape')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      expect(await state()).toEqual(live)
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('先看歷史版面和裝置樣式，再還原該步驟', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&responsive-source')
+      const snapshots = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.updatePageMetadata!(engine.toJSON().meta, { language: 'ja' })
+        engine.insert('agenda', { id: 'archive-note', type: 'text', content: 'Archived note' })
+        engine.update('heading', { content: 'Earlier agenda' })
+        const earlier = engine.toJSON()
+        engine.remove('archive-note')
+        engine.update('heading', { content: 'Current agenda' })
+        engine.updatePageMetadata!(engine.toJSON().meta, { language: 'en' })
+        return { earlier, current: engine.toJSON(), history: engine.getHistory() }
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const heading = canvas.getByRole('heading', { level: 1 })
+      const trigger = page.getByRole('button', { name: 'Edit history', exact: true })
+      await use(trigger)
+      const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const search = dialog.getByRole('searchbox', { name: 'Search history' })
+      const row = dialog.getByRole('option', { name: /Earlier agenda/ })
+      const openPreview = dialog.getByRole('button', { name: 'Preview this step' })
+      await search.fill('Earlier agenda')
+      if (touch) await row.tap()
+      else await search.press('ArrowDown')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      await use(dialog.getByRole('button', { name: 'Name this step', exact: true }))
+      const marker = dialog.getByRole('textbox', { name: 'Step name', exact: true })
+      await expect(marker).toBeFocused()
+      await marker.fill('Before spring redesign')
+      await use(dialog.getByRole('button', { name: 'Save name', exact: true }))
+      await expect(row).toContainText('Before spring redesign')
+      await search.fill('Before spring redesign')
+      await expect(dialog.getByRole('option')).toHaveCount(1)
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      const download = dialog.getByRole('button', { name: 'Download JSON', exact: true })
+      async function expectDownload() {
+        const pending = page.waitForEvent('download')
+        await use(download)
+        const result = await pending
+        expect(result.suggestedFilename()).toMatch(
+          /^sigil-history-\d+-Before spring redesign\.json$/,
+        )
+        const saved = JSON.parse(await readFile(await result.path(), 'utf-8'))
+        expect(saved).toEqual(snapshots.earlier)
+        expect(
+          await page.evaluate(() => {
+            const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> })
+              .__sigil
+            return { doc: engine.toJSON(), history: engine.getHistory() }
+          }),
+        ).toEqual({ doc: snapshots.current, history: snapshots.history })
+        await expect(dialog).toBeVisible()
+      }
+      await expectDownload()
+      await use(openPreview)
+      const frame = dialog.locator('iframe[title="Page layout preview"]')
+      const preview = frame.contentFrame()
+      const previewHeading = preview.getByRole('heading', { name: 'Earlier agenda' })
+      await expect(frame).toHaveAttribute('sandbox', 'allow-same-origin')
+      await expect(previewHeading).toBeVisible()
+      await expect(preview.getByText('Archived note')).toBeVisible()
+      await expect(preview.locator('html')).toHaveAttribute('lang', 'ja')
+      await expect(heading).toHaveText('Current agenda')
+      await expect(canvas.getByText('Archived note')).toHaveCount(0)
+      const devices = dialog.getByRole('combobox', { name: 'Preview device' })
+      await devices.selectOption('mobile')
+      await expect(previewHeading).toHaveCSS('font-size', '16px')
+      await expect(previewHeading).toHaveCSS('letter-spacing', '2px')
+      const cover = preview.getByRole('img', { name: 'Workshop artwork', exact: true })
+      await expect
+        .poll(() =>
+          cover.evaluate(
+            (image: HTMLImageElement) =>
+              image.complete &&
+              image.naturalWidth > 0 &&
+              new URL(image.currentSrc).pathname.endsWith('/placeholder.svg'),
+          ),
+        )
+        .toBe(true)
+      await expect(heading).toHaveCSS('font-size', '32px')
+      await expectDownload()
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'history-preview-320' : 'history-preview-desktop', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+
+      if (touch) await dialog.getByRole('button', { name: 'Back to history' }).tap()
+      else await page.keyboard.press('Escape')
+      await expect(frame).toHaveCount(0)
+      await expect(search).toHaveValue('Before spring redesign')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      await expect(openPreview).toBeFocused()
+      await use(openPreview)
+      await expect(previewHeading).toBeVisible()
+      await use(dialog.getByRole('button', { name: 'Restore this step' }))
+      await expect(dialog).toBeHidden()
+      await expect(heading).toHaveText('Earlier agenda')
+      await expect(canvas.getByText('Archived note')).toBeVisible()
+      await expect(canvas.locator('html')).toHaveAttribute('lang', 'ja')
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}

@@ -1,11 +1,99 @@
 import { createEditor } from '@cluion/sigil'
-import { blockDataTable, blockText } from '@cluion/sigil-blocks'
+import {
+  blockDataTable,
+  blockDropdownField,
+  blockRegistrationForm,
+  blockTextField,
+  blockNumberField,
+  blockDateField,
+  blockFileField,
+  blockCheckboxField,
+  blockRadioGroup,
+  blockNavigation,
+  blockText,
+  dropdownFieldBlockDef,
+  registrationFormBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  checkboxFieldBlockDef,
+  radioGroupBlockDef,
+  navigationBlockDef,
+} from '@cluion/sigil-blocks'
 import { createId } from '@cluion/sigil-core'
 import type { ComponentNode, TemplateDef } from '@cluion/sigil-core'
 import { MemoryTemplateStore } from '@cluion/sigil-store-json'
+import type { LayerClipboardSnapshot } from '@cluion/sigil-ui'
+import { createDemoLinkCatalog } from '../link-pages'
 
 const query = new URLSearchParams(location.search)
+let copiedLayers: LayerClipboardSnapshot | null = null
 const insertBlocks = query.has('insert-blocks')
+const assetUsage = query.has('asset-usage')
+const retryCanvasUploads = query.get('canvas-upload') === 'retry'
+const failedUploadFiles = new WeakSet<File>()
+const unsupportedImage = new Error('Choose a supported image file.')
+function createWorkshopDropdown() {
+  return blockDropdownField({
+    label: 'Workshop session',
+    placeholder: 'Choose a session',
+    choices: [
+      { label: 'Morning', value: 'morning' },
+      { label: 'Afternoon', value: 'afternoon' },
+    ],
+  })
+}
+function createWorkshopRegistration() {
+  return blockRegistrationForm({
+    title: 'Workshop registration',
+    nameLabel: 'Full name (required)',
+    emailLabel: 'Email (required)',
+    session: {
+      label: 'Session (required)',
+      placeholder: 'Choose a session',
+      choices: [
+        { label: 'Morning', value: 'morning' },
+        { label: 'Afternoon', value: 'afternoon' },
+      ],
+    },
+    submitLabel: 'Register',
+  })
+}
+function createTextField() {
+  return blockTextField({ label: 'Text field' })
+}
+function createNotesField() {
+  return blockTextField({ kind: 'textarea', label: 'Notes' })
+}
+function createQuantityField() {
+  return blockNumberField({ label: 'Number of guests' })
+}
+function createDateField() {
+  return blockDateField({ label: 'Date' })
+}
+function createAttachmentField() {
+  return blockFileField({ label: 'Attachment' })
+}
+function createNotificationCheckbox() {
+  return blockCheckboxField({ label: 'Receive event updates' })
+}
+function createSessionRadioGroup() {
+  return blockRadioGroup({
+    label: 'Choose a session',
+    choices: [
+      { label: 'Morning', value: 'morning' },
+      { label: 'Afternoon', value: 'afternoon' },
+    ],
+  })
+}
+function createNavigationBlock() {
+  return blockNavigation({
+    label: 'Site navigation',
+    items: [{ label: 'Back to top', href: '#top' }],
+  })
+}
 function anchoredNote(text: string): ComponentNode {
   return {
     id: createId(),
@@ -168,6 +256,47 @@ const archivedPicture: ComponentNode = {
 }
 
 function workshopTemplates(): TemplateDef[] {
+  if (query.has('reading-templates')) {
+    function guide(id: string, label: string, chapters: [string, number, string?][]): TemplateDef {
+      return {
+        id,
+        label,
+        category: 'Workshop guides',
+        node: {
+          id: id + '-guide',
+          type: 'section',
+          children: chapters.map(([content, height, anchor], index) => ({
+            id: id + '-chapter-' + index,
+            type: 'text',
+            tagName: 'h2',
+            content,
+            attributes: anchor ? { id: anchor } : undefined,
+            style: {
+              height: height + 'px',
+              margin: '0',
+              padding: '18px',
+              'box-sizing': 'border-box',
+              background: index % 2 ? '#eef3f9' : '#f7f2e8',
+            },
+          })),
+        },
+      }
+    }
+    return [
+      guide('studio', 'Studio guide', [
+        ['Preparing the workshop', 900],
+        ['Workshop schedule', 1600],
+        ['Booking information', 1300, 'booking-step'],
+        ['Packing the studio', 900],
+      ]),
+      guide('visitor', 'Visitor guide', [
+        ['Welcome to the workshop', 1300],
+        ['Reserve a place', 1600, 'booking-step'],
+        ['Workshop schedule', 1900],
+        ['Getting home', 900],
+      ]),
+    ]
+  }
   if (query.has('gallery-cards')) {
     const sharedHeading = query.has('shared-heading') ? 'Exhibition details' : undefined
     const card = (id: string, heading: string, text: string, photo: boolean): TemplateDef => ({
@@ -178,6 +307,7 @@ function workshopTemplates(): TemplateDef[] {
         id: id + '-card',
         type: 'section',
         tagName: 'article',
+        ...(id === 'carving' && query.has('hide-carving-on-mobile') && { hiddenOn: ['mobile'] }),
         children: [
           { ...blockText(heading), tagName: 'h2' },
           blockText(text),
@@ -219,12 +349,115 @@ function workshopTemplates(): TemplateDef[] {
 
 const editor = createEditor({
   mount: 'main',
+  ...(query.has('link-pages') && {
+    linkPages: createDemoLinkCatalog('en', query.has('link-catalog-retry')),
+  }),
   commandPaletteStorageKey: query.get('command-palette-scope') ?? undefined,
+  selectionPinStorageKey: query.get('selection-pin-scope') ?? undefined,
+  workspaceSessionStorageKey: query.get('workspace-session') ?? undefined,
+  workspacePanelStorageKey: query.has('temporary-panel-widths')
+    ? false
+    : (query.get('panel-width-scope') ?? undefined),
   locale: 'en',
+  ...(query.has('custom-shortcut') && {
+    commands: [
+      {
+        id: 'redo',
+        label: 'Replay from host',
+        shortcut: ['alt+f8', 'mod+alt+8'],
+        run() {
+          document.documentElement.dataset.customShortcut = 'ran'
+        },
+      },
+    ],
+  }),
   theme: query.get('theme') === 'light' ? 'light' : 'dark',
-  ...(query.has('mobile-image') && {
+  acceptsColorValue: query.has('plain-colors') ? (value) => !/^var\(/i.test(value) : undefined,
+  acceptsTypographyValue: query.has('plain-font-sizes')
+    ? (property, value) => property !== 'font-size' || /px$/i.test(value)
+    : query.has('limited-text-spacing')
+      ? (property, value) => property !== 'letter-spacing' || value !== '4px'
+      : undefined,
+  acceptsStyleDeclaration: query.has('no-justified-text')
+    ? (property, value) => property !== 'text-align' || value !== 'justify'
+    : query.has('limited-text-wrap')
+      ? (property, value) => property !== 'white-space' || value !== 'pre-wrap'
+      : undefined,
+  ...(query.has('layer-clipboard') && {
+    layerClipboard: {
+      read: () => copiedLayers,
+      write: (snapshot) => {
+        copiedLayers = snapshot
+      },
+    },
+  }),
+  ...((query.has('mobile-image') || assetUsage) && {
     assets: {
-      list: () => [{ id: 'illustration', name: 'Mountain illustration', url: illustration }],
+      list: () => [
+        {
+          id: 'illustration',
+          name: 'Mountain illustration',
+          url: query.has('remote-replacement')
+            ? 'https://placehold.co/sigil-replacement-candidate.svg'
+            : illustration,
+        },
+        ...(assetUsage ? [{ id: 'catalog-cover', name: 'Printmaking photo', url: artwork }] : []),
+        ...(query.has('media-sorting')
+          ? [
+              {
+                id: 'proof-10',
+                name: 'Catalog photo 10',
+                url: illustration + '#proof-10',
+                width: 2048,
+                height: 300,
+              },
+              {
+                id: 'proof-2',
+                name: 'Catalog photo 2',
+                url: illustration + '#proof-2',
+                width: 1200,
+                height: 1600,
+              },
+              {
+                id: 'proof-archive',
+                name: 'Catalog photo archive',
+                url: illustration + '#proof-archive',
+              },
+            ]
+          : []),
+        ...(query.has('media-keyboard')
+          ? Array.from({ length: 42 }, (_, index) => {
+              const number = String(index + 1).padStart(2, '0')
+              return {
+                id: 'catalog-' + number,
+                name: 'Catalog photo ' + number,
+                url: illustration + '#catalog-' + number,
+              }
+            })
+          : []),
+      ],
+    },
+  }),
+  ...(query.has('canvas-upload') && {
+    assets: {
+      list: () => [],
+      upload(file: File) {
+        const counts = document.documentElement.dataset
+        const count = Number(counts.canvasUploads ?? 0) + 1
+        counts.canvasUploads = String(count)
+        if (retryCanvasUploads) {
+          if (file.name === 'unsupported.png') throw unsupportedImage
+          if (file.name.startsWith('retry-') && !failedUploadFiles.has(file)) {
+            failedUploadFiles.add(file)
+            throw new Error('Connection interrupted')
+          }
+        }
+        return { id: 'upload-' + count, name: file.name, url: illustration + '#upload-' + count }
+      },
+      describeUploadError(error: unknown) {
+        if (error === unsupportedImage)
+          return { message: unsupportedImage.message, retryable: false }
+      },
     },
   }),
   ...(query.has('data-table') && {
@@ -246,6 +479,88 @@ const editor = createEditor({
     ],
   }),
   ...(insertBlocks && { blocks: { Note: () => blockText('Bring a notebook') } }),
+  ...(query.has('navigation-block') && {
+    blocks: [
+      {
+        ...navigationBlockDef,
+        label: 'Site navigation',
+        category: 'Layout',
+        create: createNavigationBlock,
+        preview: createNavigationBlock,
+      },
+    ],
+  }),
+  ...((query.has('dropdown-block') || query.has('registration-block')) && {
+    blocks: [
+      {
+        ...dropdownFieldBlockDef,
+        label: 'Dropdown field',
+        category: 'Form fields',
+        create: createWorkshopDropdown,
+        preview: createWorkshopDropdown,
+      },
+      ...(query.has('registration-block')
+        ? [
+            {
+              ...textFieldBlockDef,
+              label: 'Text field',
+              category: 'Form fields',
+              create: createTextField,
+              preview: createTextField,
+            },
+            {
+              ...multilineFieldBlockDef,
+              label: 'Multiline text field',
+              category: 'Form fields',
+              create: createNotesField,
+              preview: createNotesField,
+            },
+            {
+              ...numberFieldBlockDef,
+              label: 'Number field',
+              category: 'Form fields',
+              create: createQuantityField,
+              preview: createQuantityField,
+            },
+            {
+              ...dateFieldBlockDef,
+              label: 'Date field',
+              category: 'Form fields',
+              create: createDateField,
+              preview: createDateField,
+            },
+            {
+              ...fileFieldBlockDef,
+              label: 'File field',
+              category: 'Form fields',
+              create: createAttachmentField,
+              preview: createAttachmentField,
+            },
+            {
+              ...checkboxFieldBlockDef,
+              label: 'Checkbox field',
+              category: 'Form fields',
+              create: createNotificationCheckbox,
+              preview: createNotificationCheckbox,
+            },
+            {
+              ...radioGroupBlockDef,
+              label: 'Radio group',
+              category: 'Form fields',
+              create: createSessionRadioGroup,
+              preview: createSessionRadioGroup,
+            },
+            {
+              ...registrationFormBlockDef,
+              label: 'Registration form',
+              category: 'Form fields',
+              create: createWorkshopRegistration,
+              preview: createWorkshopRegistration,
+            },
+          ]
+        : []),
+    ],
+  }),
   ...(query.has('batch-blocks') && {
     blocks: [
       {
@@ -412,5 +727,12 @@ const editor = createEditor({
   },
 })
 
-if (artDirected || query.has('mobile-image') || query.has('sections') || query.has('data-table'))
+if (
+  artDirected ||
+  assetUsage ||
+  retryCanvasUploads ||
+  query.has('mobile-image') ||
+  query.has('sections') ||
+  query.has('data-table')
+)
   Object.assign(window, { __sigil: editor })

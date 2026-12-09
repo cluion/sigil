@@ -9,8 +9,14 @@ import {
 } from '@cluion/sigil-core'
 import { subscribeLocale } from './i18n.js'
 import { attribute } from './link-destination.js'
+import { isTransferableSibling } from './sibling-transfer.js'
 import { styleCaptions, ungroupStyleLabels } from './ungroup-style-impact.js'
 import { presentationSnapshot, readUngroupScope, ungroupComponents } from './ungroup-components.js'
+
+export interface UngroupedChildrenSelection {
+  root: ComponentNode
+  ids: readonly string[]
+}
 
 interface UngroupDialogOptions {
   engine: Engine
@@ -19,7 +25,8 @@ interface UngroupDialogOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   registry?: TypeRegistry
-  onClose?: (firstChildId?: string) => void
+  canSelectChildren?: () => boolean
+  onClose?: (firstChildId?: string, selection?: UngroupedChildrenSelection) => void
 }
 
 const captions = {
@@ -38,6 +45,7 @@ const captions = {
     '子元件將依原順序移到父層。',
     'The children will move to the parent in their current order.',
   ],
+  select_children: ['解除後選取全部子元件', 'Select all children after ungrouping'],
   style_impact: ['外層容器的樣式會一併移除。', 'The container’s styles will be removed.'],
   stale: [
     '容器或子元件已變更。請關閉視窗，重新確認範圍。',
@@ -75,6 +83,10 @@ const styles = `
 .sigil-ungroup-impact li { max-inline-size:100%; box-sizing:border-box; padding:2px 6px; border:1px solid var(--ug-border);
   border-radius:4px; color:var(--ug-text); font-size:.8rem; }
 .sigil-ungroup-preview { display:grid; gap:2px; padding:8px 10px; border-inline-start:3px solid var(--ug-accent); background:var(--ug-soft); border-radius:5px; }
+.sigil-ungroup-selection:not([hidden]) { display:flex; align-items:center; gap:8px; min-block-size:44px; cursor:pointer; -webkit-tap-highlight-color:var(--ug-soft); }
+.sigil-ungroup-selection input { flex:none; inline-size:16px; block-size:16px; margin:0; accent-color:var(--ug-accent); }
+.sigil-ungroup-selection:has(input:disabled) { color:var(--ug-muted); cursor:default; }
+.sigil-ungroup-selection input:focus-visible { outline:2px solid var(--sigil-color-focus,var(--ug-accent)); outline-offset:2px; }
 .sigil-ungroup-actions { position:sticky; inset-block-end:0; display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px;
   padding:10px 16px; background:var(--ug-bg); border-block-start:1px solid var(--ug-border); }
 .sigil-ungroup-actions button { box-sizing:border-box; min-block-size:44px; padding:5px 12px; border:1px solid var(--ug-border);
@@ -163,9 +175,15 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
   const impactList = doc.createElement('ul')
   impactList.setAttribute('role', 'list')
   impact.append(impactCaption, impactList)
+  const selectChildrenLabel = doc.createElement('label')
+  selectChildrenLabel.className = 'sigil-ungroup-selection'
+  const selectChildren = doc.createElement('input')
+  selectChildren.type = 'checkbox'
+  const selectChildrenCaption = doc.createElement('span')
+  selectChildrenLabel.append(selectChildren, selectChildrenCaption)
   const alert = doc.createElement('p')
   alert.setAttribute('role', 'alert')
-  body.append(title, scopeInfo, preview, promote, impact, alert)
+  body.append(title, scopeInfo, preview, promote, impact, selectChildrenLabel, alert)
   const actions = doc.createElement('div')
   actions.className = 'sigil-ungroup-actions'
   const cancel = doc.createElement('button')
@@ -186,14 +204,16 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
     return captions[key][/^en(?:-|$)/i.test(locale) ? 1 : 0]
   }
   function render() {
+    const current = scope
     title.textContent = t('title')
     cancel.textContent = t('cancel')
     confirm.textContent = t('confirm')
     containerCaption.textContent = t('container')
     parentCaption.textContent = t('parent')
     promote.textContent = t('promote')
+    selectChildrenCaption.textContent = t('select_children')
     impactCaption.textContent = t('style_impact')
-    const styles = scope?.hasStyles ? ungroupStyleLabels(scope.wrapper, doc, t) : []
+    const styles = current?.hasStyles ? ungroupStyleLabels(current.wrapper, doc, t) : []
     impactList.replaceChildren(
       ...styles.map((caption) => {
         const item = doc.createElement('li')
@@ -201,16 +221,26 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
         return item
       }),
     )
-    scopeInfo.hidden = preview.hidden = promote.hidden = !scope
-    impact.hidden = !scope?.hasStyles
+    scopeInfo.hidden = preview.hidden = promote.hidden = !current
+    impact.hidden = !current?.hasStyles
     alert.hidden = !error
     alert.textContent = error ? t(error) : ''
     confirm.disabled = error === 'changed' || error === 'stale'
-    if (confirm.disabled && doc.activeElement === confirm) cancel.focus({ preventScroll: true })
-    if (!scope) return
-    const children = scope.children
-    containerName.textContent = label(scope.wrapper)
-    parentName.textContent = label(scope.parent)
+    selectChildrenLabel.hidden =
+      !current ||
+      current.children.length < 2 ||
+      opts.canSelectChildren?.() !== true ||
+      !current.children.every((child) => isTransferableSibling(current.parent, child))
+    selectChildren.disabled = selectChildrenLabel.hidden || confirm.disabled
+    if (
+      (confirm.disabled && doc.activeElement === confirm) ||
+      (selectChildren.disabled && doc.activeElement === selectChildren)
+    )
+      cancel.focus({ preventScroll: true })
+    if (!current) return
+    const children = current.children
+    containerName.textContent = label(current.wrapper)
+    parentName.textContent = label(current.parent)
     count.textContent = t('count').replace('{count}', String(children.length))
     names.textContent = (
       children.length <= 4
@@ -257,7 +287,7 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
     render()
     return hadPreview
   }
-  function finish(firstChildId?: string) {
+  function finish(firstChildId?: string, selection?: UngroupedChildrenSelection) {
     if (closed) return
     closed = true
     events.abort()
@@ -276,7 +306,8 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
       const next = row ?? restore
       next.focus({ preventScroll: true })
     }
-    opts.onClose?.(firstChildId)
+    if (selection) opts.onClose?.(firstChildId, selection)
+    else opts.onClose?.(firstChildId)
   }
   const stopEngine = engine.subscribe((event) => {
     if (closed) return
@@ -300,13 +331,16 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
     'click',
     () => {
       if (submitting || !refresh(true) || !expected) return
+      const selectAll = selectChildren.checked && !selectChildren.disabled
       submitting = true
       changedDuringSubmit = false
       let before: ComponentNode | undefined
       let first: string | null
+      let selection: UngroupedChildrenSelection | undefined
       try {
         before = engine.getTree()
         first = ungroupComponents(engine, id, expected, richText, registry)
+        if (first && selectAll) selection = { root: engine.getTree(), ids: expected.ids }
       } catch {
         let unchanged = false
         try {
@@ -321,7 +355,7 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
       } finally {
         submitting = false
       }
-      if (first) finish(first)
+      if (first) finish(first, selection)
       else {
         error = changedDuringSubmit ? 'changed' : 'stale'
         render()
@@ -348,13 +382,14 @@ export function openUngroupDialog(opts: UngroupDialogOptions): () => void {
         event.stopPropagation()
         finish()
       } else if (event.key === 'Tab') {
+        const first = selectChildren.disabled ? cancel : selectChildren
         const last = confirm.disabled ? cancel : confirm
-        if (event.shiftKey && doc.activeElement === cancel) {
+        if (event.shiftKey && doc.activeElement === first) {
           event.preventDefault()
           last.focus()
         } else if (!event.shiftKey && doc.activeElement === last) {
           event.preventDefault()
-          cancel.focus()
+          first.focus()
         }
       }
     },

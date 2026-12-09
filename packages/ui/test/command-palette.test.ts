@@ -68,6 +68,194 @@ function fixture(options: Partial<CommandPaletteOptions> = {}) {
 }
 
 describe('command palette', () => {
+  it('filters pinned block commands in their saved order and rejects an unpinned result', () => {
+    const first = { id: 'preview-note', label: '預覽筆記', searchOnly: true, pinnable: false }
+    const second = { ...first, id: 'preview-list', label: '預覽清單' }
+    const unavailable = { ...first, id: 'preview-hidden', disabled: true }
+    let pinned = [unavailable.id, second.id, first.id]
+    const { handle, button, input, rows, query, press, run } = fixture({
+      getCommands: () => [first, second, unavailable, ...catalog],
+      getPinnedBlockIds: () => pinned,
+    })
+    expect(rows().map((row) => row.dataset.commandId)).not.toContain(first.id)
+    button('釘選區塊').click()
+    expect(input.getAttribute('aria-label')).toBe('搜尋釘選區塊')
+    expect(rows().map((row) => row.dataset.commandId)).toEqual([second.id, first.id])
+    query('筆記')
+    expect(handle.readSearch()).toEqual({
+      query: '筆記',
+      resultIds: [first.id],
+      scope: 'pinned-blocks',
+    })
+    pinned = [second.id]
+    press('Enter')
+    expect(run).not.toHaveBeenCalled()
+    expect(rows()).toHaveLength(0)
+    expect(document.activeElement).toBe(input)
+    query('')
+    press('Enter')
+    expect(run).toHaveBeenCalledExactlyOnceWith(second.id)
+  })
+
+  it('opens layer search with @ and drops a result removed before activation', () => {
+    const select = vi.fn()
+    let layers: CommandPaletteItem[] = [
+      { id: 'save-page', label: '活動資訊', description: '主視覺 · #event-info' },
+    ]
+    const items = vi.fn(() => layers)
+    const h = fixture({ layerSearch: { items, select } })
+    expect(items).not.toHaveBeenCalled()
+    h.query('@')
+    expect(h.button('圖層').getAttribute('aria-pressed')).toBe('true')
+    expect(h.status.textContent).toBe('輸入圖層名稱、文字或 #錨點')
+    expect(items).not.toHaveBeenCalled()
+    h.query('#event-info')
+    expect(h.selected()).toBe('save-page')
+    layers = []
+    h.press('Enter')
+    expect(h.status.textContent).toBe('這個圖層目前無法定位。')
+    expect(h.run).not.toHaveBeenCalled()
+    expect(select).not.toHaveBeenCalled()
+    h.button('所有指令').click()
+    expect(h.input.value).toBe('#event-info')
+    h.query('儲存')
+    h.press('Enter')
+    expect(h.run).toHaveBeenCalledExactlyOnceWith('save-page')
+  })
+
+  it('previews the touched result, restores search on Escape and releases stale previews', () => {
+    const select = vi.fn()
+    const preview = vi.fn((id: string | null) => id !== null)
+    let layers = [
+      { id: 'morning', label: '報名資訊' },
+      { id: 'afternoon', label: '報名資訊' },
+    ]
+    const h = fixture({ layerSearch: { items: () => layers, select, preview } })
+    h.query('@報名資訊')
+    h.button('預覽位置').click()
+    h.rows()[1]!.click()
+    expect(preview).toHaveBeenLastCalledWith('afternoon')
+    expect(select).not.toHaveBeenCalled()
+    expect(document.activeElement).toBe(h.button('返回結果'))
+    h.press('Escape')
+    expect(preview).toHaveBeenLastCalledWith(null, { keepScroll: false })
+    expect(h.input.value).toBe('報名資訊')
+    expect(h.selected()).toBe('afternoon')
+    expect(document.activeElement).toBe(h.input)
+    h.press('Enter', { altKey: true })
+    layers = layers.slice(0, 1)
+    h.handle.refresh()
+    expect(preview).toHaveBeenLastCalledWith(null, { keepScroll: false })
+    expect(h.status.textContent).toBe('目前無法在畫布預覽這個圖層。')
+    expect(h.dialog.open).toBe(true)
+    expect(document.activeElement).toBe(h.input)
+    expect(select).not.toHaveBeenCalled()
+  })
+
+  it('browses across pages and keeps the next result available when a layer cannot be previewed', () => {
+    const select = vi.fn()
+    const preview = vi.fn((id: string | null) => id !== null && id !== 'layer-40')
+    const layers = Array.from({ length: 42 }, (_, index) => ({
+      id: 'layer-' + index,
+      label: '報名資訊',
+      description: '場次 ' + (index + 1),
+    }))
+    const h = fixture({ layerSearch: { items: () => layers, select, preview } })
+    h.query('@報名資訊')
+    h.button('預覽位置').click()
+    h.rows().at(-1)!.click()
+    expect(preview).toHaveBeenLastCalledWith('layer-39')
+    h.button('下一個').click()
+    const panel = h.dialog.querySelector('.sigil-command-palette-layer-preview')!
+    expect(panel.textContent).toContain('第 41／42 個')
+    expect(panel.textContent).toContain('目前無法在畫布預覽這個圖層。')
+    expect(preview).toHaveBeenLastCalledWith(null)
+    h.press('ArrowDown')
+    expect(preview).toHaveBeenLastCalledWith('layer-41')
+    expect(panel.textContent).toContain('第 42／42 個')
+    expect(panel.textContent).not.toContain('目前無法在畫布預覽這個圖層。')
+    expect(h.button('下一個').getAttribute('aria-disabled')).toBe('true')
+    h.press('Escape')
+    expect(h.selected()).toBe('layer-41')
+    expect(h.rows()).toHaveLength(2)
+    expect(h.input.value).toBe('報名資訊')
+    expect(preview).toHaveBeenLastCalledWith(null, { keepScroll: false })
+    expect(select).not.toHaveBeenCalled()
+  })
+
+  it('toggles the active pin without running it and skips stale or non-pinnable commands', () => {
+    const pins = createCommandPins(window, false, () => {})
+    cleanups.push(pins.destroy)
+    let enabled = true
+    const h = fixture({
+      commandPins: pins,
+      getCommands: () => [
+        ...catalog.map((item) =>
+          item.id === 'save-page' ? { ...item, disabled: !enabled } : item,
+        ),
+        { id: 'context-only', label: '臨時指令', pinnable: false },
+      ],
+    })
+    const quick = h.button('固定所選指令')
+    h.query('Save page')
+    expect(h.press('Enter', { altKey: true }).defaultPrevented).toBe(true)
+    expect(quick.textContent).toBe('取消固定所選指令')
+    expect(h.selected()).toBe('save-page')
+    expect(h.input.value).toBe('Save page')
+    h.press('Enter', { altKey: true, repeat: true })
+    expect(pins.has('save-page')).toBe(true)
+    enabled = false
+    h.press('Enter', { altKey: true })
+    expect(pins.has('save-page')).toBe(true)
+    expect(h.status.textContent).toBe('這個指令目前無法使用。')
+    h.query('臨時指令')
+    expect(quick.disabled).toBe(true)
+    expect(h.press('Enter', { altKey: true }).defaultPrevented).toBe(false)
+    expect(pins.has('context-only')).toBe(false)
+    expect(h.run).not.toHaveBeenCalled()
+  })
+
+  it('selects the neighboring pinned command when the current one is unpinned', () => {
+    const pins = createCommandPins(window, false, () => {})
+    cleanups.push(pins.destroy)
+    for (const id of ['rename-layer', 'find-replace', 'save-page']) pins.toggle(id)
+    const h = fixture({ commandPins: pins, initialScope: 'pinned' })
+    const order = h.rows().map((row) => row.dataset.commandId!)
+    h.press('ArrowDown')
+    expect(h.selected()).toBe(order[1])
+    h.press('Enter', { altKey: true })
+    expect(h.selected()).toBe(order[2])
+    expect(pins.has(order[1]!)).toBe(false)
+    expect(h.status.textContent).toMatch(/^已取消固定/)
+    expect(h.run).not.toHaveBeenCalled()
+  })
+
+  it('refreshes a filtered catalog without clearing the query or activating a stale result', () => {
+    let filtered = false
+    const h = fixture({
+      getCommands: () => (filtered ? catalog.slice(0, 1) : catalog),
+      resultFilter: {
+        checked: false,
+        label: () => '篩選指令',
+        onChange: (checked) => (filtered = checked),
+      },
+    })
+    const filter = h.dialog.querySelector<HTMLInputElement>('input[type=checkbox]')!
+    h.query('save page')
+    expect(h.selected()).toBe('save-page')
+    filter.click()
+    expect(h.input.value).toBe('save page')
+    expect(h.rows()).toHaveLength(0)
+    expect(h.input.hasAttribute('aria-activedescendant')).toBe(false)
+    h.input.focus()
+    h.press('Enter')
+    expect(h.run).not.toHaveBeenCalled()
+    filter.click()
+    expect(h.selected()).toBe('save-page')
+    h.press('Enter')
+    expect(h.run).toHaveBeenCalledWith('save-page')
+  })
+
   it('changes pins without running commands and uses pinned commands first when there is no query', () => {
     const pins = createCommandPins(window, false, () => {})
     cleanups.push(pins.destroy)
@@ -118,15 +306,141 @@ describe('command palette', () => {
     expect(reopened.has('edit-history')).toBe(true)
   })
 
-  it('opens in all commands and filters the recent list against current availability', () => {
+  it('allows unpinning unavailable commands through the Pinned scope without running them', () => {
+    const pins = createCommandPins(window, false, () => {})
+    cleanups.push(pins.destroy)
+    pins.toggle('remove')
+    pins.toggle('open-properties')
+    pins.toggle('old-plugin-command')
+    const h = fixture({
+      commandPins: pins,
+      getPinnedCommandLabel: (id) => (id === 'open-properties' ? '開啟元件屬性' : undefined),
+    })
+    expect(h.button('已固定').hidden).toBe(false)
+    h.button('已固定').click()
+    expect(h.rows()).toHaveLength(0)
+    h.button('管理固定指令').click()
+    expect(h.rows()).toHaveLength(3)
+    expect(h.rows().map((row) => row.getAttribute('aria-label'))).toEqual(
+      expect.arrayContaining(['移除', '開啟元件屬性', 'old-plugin-command']),
+    )
+    for (const row of h.rows())
+      expect(row.getAttribute('aria-description')).toContain('目前無法執行')
+    h.query('開啟元件屬性')
+    h.press('Enter')
+    expect(h.status.textContent).toBe('已取消固定「開啟元件屬性」。')
+    expect(pins.has('open-properties')).toBe(false)
+    h.query('old-plugin-command')
+    h.rows()[0]?.click()
+    expect(pins.has('old-plugin-command')).toBe(false)
+    expect(pins.has('remove')).toBe(true)
+    expect(h.dialog.open).toBe(true)
+    expect(h.run).not.toHaveBeenCalled()
+  })
+
+  it('persists a custom order and keeps unavailable pins in their existing positions', () => {
+    const peerChange = vi.fn()
+    const own = createCommandPins(window, 'ordered-palette', () => {})
+    const peer = createCommandPins(window, 'ordered-palette', peerChange)
+    cleanups.push(own.destroy, peer.destroy, () => localStorage.clear())
+    for (const id of ['save', 'selected-component', 'find']) own.toggle(id)
+    expect(own.move('find', -1, ['save', 'selected-component', 'find'])).toEqual({
+      position: 2,
+      persisted: true,
+    })
+    expect(own.order()).toEqual(['save', 'find', 'selected-component'])
+    const notifications = peerChange.mock.calls.length
+    expect(own.move('selected-component', -1, ['save', 'selected-component'])).toEqual({
+      position: 1,
+      persisted: true,
+    })
+    expect(peer.order()).toEqual(['selected-component', 'find', 'save'])
+    expect(peerChange).toHaveBeenCalledTimes(notifications + 1)
+    own.destroy()
+    peer.destroy()
+    const reopened = createCommandPins(window, 'ordered-palette', () => {})
+    cleanups.push(reopened.destroy)
+    expect(reopened.order()).toEqual(['selected-component', 'find', 'save'])
+    expect(reopened.has('find')).toBe(true)
+    expect(reopened.move('selected-component', -1, ['save', 'selected-component'])).toBeUndefined()
+  })
+
+  it('can open directly in the pinned scope using existing saved pins', () => {
+    const key = 'sigil:command-pin:"quick-palette":find-replace'
+    localStorage.setItem(key, '1')
+    const pins = createCommandPins(window, 'quick-palette', () => {})
+    cleanups.push(pins.destroy, () => localStorage.removeItem(key))
+    expect(pins.hasPins()).toBe(true)
+    const h = fixture({ commandPins: pins, initialScope: 'pinned' })
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['find-replace'])
+    expect(h.button('已固定').getAttribute('aria-pressed')).toBe('true')
+    h.press('Enter')
+    expect(h.run).toHaveBeenCalledWith('find-replace')
+    pins.toggle('find-replace')
+    expect(pins.hasPins()).toBe(false)
+  })
+
+  it('runs pinned number shortcuts without substituting an unavailable command', () => {
+    const pins = createCommandPins(window, false, () => {})
+    cleanups.push(pins.destroy)
+    for (const id of ['find-replace', 'rename-layer', 'save-page']) pins.toggle(id)
+    const h = fixture({
+      commandPins: pins,
+      initialScope: 'pinned',
+      getCommands: () => catalog.filter((command) => command.id !== 'rename-layer'),
+    })
+    const shortcuts = () => h.rows().map((row) => row.getAttribute('aria-keyshortcuts'))
+    expect(shortcuts()).toEqual(['Alt+1', 'Alt+3'])
+    h.press('™', { code: 'Digit2', altKey: true })
+    expect(h.run).not.toHaveBeenCalled()
+    expect(h.dialog.open).toBe(true)
+    expect(h.status.textContent).toBe('這個指令目前無法使用。')
+
+    h.query('Save page')
+    expect(shortcuts()).toEqual([null])
+    h.press('£', { code: 'Digit3', altKey: true })
+    expect(h.run).not.toHaveBeenCalled()
+    h.query('')
+    h.button('管理固定指令').click()
+    h.press('£', { code: 'Digit3', altKey: true })
+    expect(h.run).not.toHaveBeenCalled()
+    h.press('Escape')
+    expect(shortcuts()).toEqual(['Alt+1', 'Alt+3'])
+    h.button('管理固定指令').focus()
+    h.press('£', { code: 'Digit3', altKey: true })
+    expect(h.run).toHaveBeenCalledExactlyOnceWith('save-page')
+  })
+
+  it('notifies a workspace of the first pin and the last unpin from another tab', () => {
+    const onChange = vi.fn()
+    const pins = createCommandPins(window, 'external-palette', onChange)
+    const key = 'sigil:command-pin:"external-palette":find-replace'
+    cleanups.push(pins.destroy, () => localStorage.removeItem(key))
+    expect(pins.hasPins()).toBe(false)
+    localStorage.setItem(key, '1')
+    window.dispatchEvent(
+      new StorageEvent('storage', { key, storageArea: localStorage, newValue: '1' }),
+    )
+    expect(pins.hasPins()).toBe(true)
+    expect(onChange).toHaveBeenCalledOnce()
+    localStorage.removeItem(key)
+    window.dispatchEvent(
+      new StorageEvent('storage', { key, storageArea: localStorage, newValue: null }),
+    )
+    expect(pins.hasPins()).toBe(false)
+    expect(onChange).toHaveBeenCalledTimes(2)
+  })
+
+  it('prioritizes recent commands and filters them against current availability', () => {
     let commands = [...catalog]
     const h = fixture({
       getCommands: () => commands,
       getRecentCommands: () => ['save-page', 'missing', 'remove', 'find-replace', 'save-page'],
     })
     const ids = () => h.rows().map((row) => row.dataset.commandId)
-    expect(ids()).toEqual(catalog.map(({ id }) => id))
-    expect(h.selected()).toBe('rename-layer')
+    expect(ids()).toEqual(['save-page', 'find-replace', 'rename-layer', 'remove'])
+    expect(h.selected()).toBe('save-page')
+    expect(h.rows()[0]?.getAttribute('aria-description')).toContain('最近使用')
     h.button('最近使用').click()
     expect(document.activeElement).toBe(h.input)
     expect(h.button('最近使用').getAttribute('aria-pressed')).toBe('true')
@@ -143,6 +457,36 @@ describe('command palette', () => {
     h.button('所有指令').click()
     expect(h.input.value).toBe('rename')
     expect(ids()).toEqual(['rename-layer'])
+  })
+
+  it('keeps pins ahead of recents and preserves search and pin management ordering', () => {
+    const pins = createCommandPins(window, false, () => {})
+    cleanups.push(pins.destroy)
+    pins.toggle('fixed')
+    const commands = [
+      { id: 'ordinary', label: 'Alpha task' },
+      { id: 'recent', label: 'Beta task' },
+      { id: 'fixed', label: 'Gamma task' },
+      { id: 'dynamic', label: 'Delta task', searchOnly: true },
+    ]
+    const h = fixture({
+      commandPins: pins,
+      getCommands: () => commands,
+      getRecentCommands: () => ['dynamic', 'recent', 'fixed', 'recent'],
+    })
+    const ids = () => h.rows().map((row) => row.dataset.commandId)
+    expect(ids()).toEqual(['fixed', 'recent', 'ordinary'])
+    expect(h.rows()[0]?.getAttribute('aria-description')).toBe('已固定')
+    expect(h.rows()[1]?.getAttribute('aria-description')).toBe('最近使用')
+    h.query('task')
+    expect(ids()).toEqual(['ordinary', 'recent', 'fixed', 'dynamic'])
+    expect(h.rows()[1]?.hasAttribute('aria-description')).toBe(false)
+    h.query('')
+    h.button('管理固定指令').click()
+    expect(ids()).toEqual(['ordinary', 'recent', 'fixed'])
+    h.press('Escape')
+    h.button('最近使用').click()
+    expect(ids()).toEqual(['dynamic', 'recent', 'fixed'])
   })
 
   it('keeps command recents across remounts within a scope, separate from blocks and other scopes', () => {
@@ -196,6 +540,41 @@ describe('command palette', () => {
     expect(document.activeElement).toBe(h.input)
     expect(h.rows()).toHaveLength(4)
   })
+
+  it('marks initials and single-letter differences while preferring literal results', () => {
+    const h = fixture({
+      approximateSearch: true,
+      getCommands: () => [...catalog, { id: 'literal', label: 'Find replcae' }],
+    })
+    for (const query of ['far', 'fr', 'ＦＡＲ']) {
+      h.query(query)
+      const row = h.rows().find((item) => item.dataset.commandId === 'find-replace')
+      expect(row?.getAttribute('aria-description')).toContain('縮寫')
+    }
+    for (const query of ['renmae layer', 'renme layer', 'renamme layer', 'renane layer']) {
+      h.query(query)
+      expect(h.selected()).toBe('rename-layer')
+      expect(h.rows()[0]?.getAttribute('aria-description')).toContain('相近拼字')
+    }
+    h.query('find replcae')
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['literal', 'find-replace'])
+    expect(h.selected()).toBe('literal')
+    expect(h.rows()[0]?.hasAttribute('aria-description')).toBe(false)
+    expect(h.rows()[1]?.getAttribute('aria-description')).toContain('相近拼字')
+    h.query('renmae layre')
+    expect(h.rows()).toHaveLength(0)
+  })
+
+  it('keeps literal matching when search suggestions are disabled', () => {
+    const h = fixture()
+    h.query('far')
+    expect(h.rows()).toHaveLength(0)
+    h.query('find replcae')
+    expect(h.rows()).toHaveLength(0)
+    h.query('find and replace')
+    expect(h.selected()).toBe('find-replace')
+  })
+
   it('skips disabled entries, preserves focus while navigating, and restores it before dispatch', () => {
     const calls: string[] = []
     const h = fixture({

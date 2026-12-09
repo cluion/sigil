@@ -7,20 +7,25 @@ import {
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { componentDisplayName } from './component-name.js'
+import { openFluidFontSize } from './fluid-font-size.js'
 import { bindStyleDraft } from './style-draft.js'
 import {
   decorateStyleControl,
+  deviceLabel,
   getDeviceStyleValue,
   updateDeviceStyle,
   type DeviceStyleValue,
 } from './style-device.js'
 import {
   presets,
+  presetLabels,
   sameTypography,
   typographyValues,
   validTypography,
   writeTypography,
   type AcceptsTypographyValue,
+  type TypographyFieldProperty,
   type TypographyProperty,
 } from './typography.js'
 
@@ -30,9 +35,21 @@ const labels = {
   'font-weight': '字重',
   'line-height': '行高',
   'letter-spacing': '字距',
+  'font-family': '字型',
 }
-const presetLabels = { display: '展示標題', heading: '章節標題', body: '內文', caption: '註解' }
-const customWeight = '__sigil_custom__'
+const customValue = '__sigil_custom__'
+const typeChoices = {
+  'font-weight': [
+    ['normal', 'normal', '一般', 'Regular'],
+    ['600', '600', '半粗體', 'Semibold'],
+    ['bold', 'bold', '粗體', 'Bold'],
+  ],
+  'font-family': [
+    ['system', 'system-ui, sans-serif', '系統無襯線', 'System sans serif'],
+    ['serif', 'Georgia, "Times New Roman", serif', '襯線', 'Serif'],
+    ['monospace', 'ui-monospace, monospace', '等寬', 'Monospace'],
+  ],
+} as const
 const wrapChoices = {
   'white-space': [
     ['normal', '一般換行', 'Normal wrapping'],
@@ -47,10 +64,16 @@ const wrapChoices = {
     ['anywhere', '允許長字在任意處換行', 'Break long words anywhere'],
     ['break-word', '允許長字換行', 'Break long words'],
   ],
+  'text-wrap-style': [
+    ['auto', '自動分行', 'Automatic'],
+    ['balance', '平衡各行長度', 'Balance line lengths'],
+    ['pretty', '改善段落斷行', 'Improve paragraph wrapping'],
+  ],
 } as const
 const wrapLabels = {
   'white-space': ['空白與換行', 'Whitespace and wrapping'],
   'overflow-wrap': ['長字換行', 'Long-word wrapping'],
+  'text-wrap-style': ['換行分布', 'Line wrapping style'],
 } as const
 
 function option(value: string, label: string) {
@@ -65,18 +88,21 @@ export function preserveTypographyFocus(container: HTMLElement, id: string | nul
   if (!(active instanceof HTMLElement) || !container.contains(active)) return
   const group = active.closest<HTMLElement>('.sigil-typography-fields')
   if (!group || group.dataset.typographyNode !== id) return
+  const customProperty = active.dataset.typographyCustom
   const property = active.dataset.styleProperty ?? active.dataset.styleReset
-  const selector = property
-    ? `[data-style-property="${property}"]`
-    : active.matches('.sigil-style-custom')
-      ? '.sigil-style-custom'
-      : '[data-typography-preset]'
+  const selector = customProperty
+    ? `[data-typography-custom="${customProperty}"]`
+    : property
+      ? `[data-style-property="${property}"]`
+      : active.hasAttribute('data-typography-fluid')
+        ? '[data-typography-fluid]'
+        : '[data-typography-preset]'
   return () => {
     const next = container.querySelector<HTMLElement>('.sigil-typography-fields ' + selector)
     if (next && !next.hidden && !next.matches(':disabled')) next.focus({ preventScroll: true })
-    else
+    else if (customProperty)
       container
-        .querySelector<HTMLElement>('[data-style-property="font-weight"]:enabled')
+        .querySelector<HTMLElement>(`[data-style-property="${customProperty}"]:enabled`)
         ?.focus({ preventScroll: true })
   }
 }
@@ -122,7 +148,7 @@ export function createTypographyFields(
   preset.append(custom)
   const names = Object.keys(presets) as Preset[]
   for (const name of names) {
-    const item = option(name, t('typography.' + name, presetLabels[name]))
+    const item = option(name, t('typography.' + name, presetLabels[name][en ? 1 : 0]))
     item.disabled = !Object.entries(presets[name]).every(
       ([prop, value]) => accepts?.(prop as TypographyProperty, value) !== false,
     )
@@ -130,50 +156,52 @@ export function createTypographyFields(
   }
   field(t('typography.preset', '文字排版預設'), preset, preset)
   const syncFields: ((values: ReturnType<typeof typographyValues>, locked: boolean) => void)[] = []
-  const syncWrap: ((current: ComponentNode) => void)[] = []
+  const syncWrap: ((
+    current: ComponentNode,
+    values: ReturnType<typeof typographyValues>,
+  ) => void)[] = []
   const drafts: ReturnType<typeof bindStyleDraft>[] = []
   const initial = typographyValues(node, device)
 
-  function addField(prop: TypographyProperty) {
-    const isWeight = prop === 'font-weight'
+  function addField(prop: Exclude<TypographyFieldProperty, 'text-wrap-style'>) {
+    const choices = prop === 'font-weight' || prop === 'font-family' ? typeChoices[prop] : undefined
+    const hostAccepts = (value: string) =>
+      (prop === 'font-family' ? acceptsDeclaration?.(prop, value) : accepts?.(prop, value)) !==
+      false
     const input = document.createElement('input')
     input.type = 'text'
     input.className = 'sigil-input'
     input.spellcheck = false
-    const select = isWeight ? document.createElement('select') : undefined
+    const select = choices && document.createElement('select')
     const control = select ?? input
     control.dataset.styleProperty = prop
     const label = t('style.property.' + prop, labels[prop])
     const unset = option('', '')
-    if (select) {
+    if (select && choices) {
       select.append(unset)
-      for (const [value, fallback] of [
-        ['normal', '一般'],
-        ['600', '半粗體'],
-        ['bold', '粗體'],
-      ] as const) {
-        const item = option(value, t('style.option.font-weight.' + value, fallback))
-        item.disabled = accepts?.(prop, value) === false
+      for (const [key, value, zh, english] of choices) {
+        const item = option(value, t('style.option.' + prop + '.' + key, en ? english : zh))
+        item.disabled = !hostAccepts(value)
         select.append(item)
       }
-      select.append(option(customWeight, t('style.custom_value', '自訂 CSS 值')))
+      select.append(option(customValue, t('style.custom_value', '自訂 CSS 值')))
       input.classList.add('sigil-style-custom')
+      input.dataset.typographyCustom = prop
       input.setAttribute('aria-label', t('style.custom_value', '自訂 CSS 值') + ' · ' + label)
     }
     let editing = false
     let previous: string | undefined
+    function validate(value: string) {
+      if (!validTypography(prop, value)) return t('typography.invalid', '請輸入有效的 CSS 值')
+      return hostAccepts(value) ? '' : t('typography.unsupported', '此編輯器無法儲存這個值')
+    }
     const draft = bindStyleDraft(input, signal, {
-      live: prop === 'font-size' || isWeight,
+      live: prop === 'font-size' || prop === 'font-weight',
       errorClass: 'sigil-typography-error',
       editable: () => engine.getSelection() === node.id,
-      validate(value) {
-        if (!validTypography(prop, value)) return t('typography.invalid', '請輸入有效的 CSS 值')
-        return accepts?.(prop, value) === false
-          ? t('typography.unsupported', '此編輯器無法儲存這個值')
-          : ''
-      },
+      validate,
       write(value) {
-        if (isWeight) previous = value || undefined
+        if (select) previous = value || undefined
         writeTypography(engine, node.id, device, { [prop]: value }, false)
       },
     })
@@ -199,10 +227,55 @@ export function createTypographyFields(
     const wrap = field(label, control, row)
     if (select) wrap.append(input)
     draft.appendError(wrap)
+    let effective = initial[prop].effective
+    const fluid = prop === 'font-size' ? document.createElement('button') : undefined
+    if (fluid) {
+      fluid.type = 'button'
+      fluid.className = 'sigil-btn sigil-btn--ghost'
+      fluid.dataset.typographyFluid = ''
+      fluid.style.cssText = 'min-block-size:44px;white-space:normal'
+      fluid.setAttribute('aria-haspopup', 'dialog')
+      fluid.textContent = t('typography.fluid_title', en ? 'Fluid font size' : '流體字級')
+      fluid.addEventListener(
+        'click',
+        () => {
+          if (fluid.disabled || engine.getSelection() !== node.id) return
+          const current = effective
+          openFluidFontSize({
+            trigger: fluid,
+            signal,
+            i18n,
+            english: en,
+            target: deviceLabel(device, i18n),
+            sample: componentDisplayName(node, { i18n }),
+            current,
+            validate(value) {
+              if (fluid.disabled || engine.getSelection() !== node.id || effective !== current)
+                return t(
+                  'typography.fluid_stale',
+                  en
+                    ? 'The selected font size changed. Reopen to edit it.'
+                    : '選取元件的字級已變更，請重新開啟。',
+                )
+              return validate(value)
+            },
+            write(value) {
+              draft.restore()
+              writeTypography(engine, node.id, device, { 'font-size': value }, false)
+            },
+          })
+        },
+        { signal },
+      )
+      wrap.append(fluid)
+    }
     function sync(value: DeviceStyleValue, locked: boolean) {
       control.disabled = input.disabled = locked
+      effective = value.effective
+      if (fluid) fluid.disabled = locked
       describe(value)
-      if (!value.override && !value.inherited && value.effective)
+      if (select) input.placeholder = !value.override ? (value.effective ?? '') : ''
+      else if (!value.override && !value.inherited && value.effective)
         input.placeholder = value.effective
       if (select) {
         if (value.override !== previous) editing = false
@@ -212,9 +285,9 @@ export function createTypographyFields(
             ? value.effective
             : t('style.unset_short', '未設')
         const raw = value.override ?? ''
-        const match = Array.from(select.options).find((opt) => sameTypography(prop, raw, opt.value))
+        const match = choices?.find(([, value]) => sameTypography(prop, raw, value))
         const showCustom = editing || (!!raw && !match)
-        select.value = showCustom ? customWeight : (match?.value ?? '')
+        select.value = showCustom ? customValue : (match?.[1] ?? '')
         input.hidden = !showCustom
       }
       draft.sync(value.override ?? '', locked)
@@ -224,7 +297,7 @@ export function createTypographyFields(
       'change',
       () => {
         if (select.disabled || select.selectedOptions[0]?.disabled) return
-        editing = select.value === customWeight
+        editing = select.value === customValue
         input.hidden = !editing
         if (editing) input.focus()
         else {
@@ -235,6 +308,7 @@ export function createTypographyFields(
       { signal },
     )
   }
+  addField('font-family')
   addField('font-size')
   addField('font-weight')
   addField('line-height')
@@ -248,12 +322,22 @@ export function createTypographyFields(
     select.append(unset)
     for (const [value, zh, english] of wrapChoices[property]) {
       const item = option(value, t('style.option.' + property + '.' + value, en ? english : zh))
-      item.disabled = acceptsDeclaration?.(property, value) === false
+      item.disabled =
+        acceptsDeclaration?.(property, value) === false ||
+        (property === 'text-wrap-style' && globalThis.CSS?.supports(property, value) === false)
       select.append(item)
     }
     select.append(custom)
 
-    const write = (value: string) => updateDeviceStyle(engine, node.id, device, property, value)
+    const read = (current: ComponentNode, values: ReturnType<typeof typographyValues>) =>
+      property === 'text-wrap-style'
+        ? values[property]
+        : getDeviceStyleValue(current, device, property)
+    const write = (value: string) => {
+      if (property === 'text-wrap-style')
+        writeTypography(engine, node.id, device, { [property]: value }, false)
+      else updateDeviceStyle(engine, node.id, device, property, value)
+    }
     let describe!: (value: DeviceStyleValue) => void
     const row = decorateStyleControl(
       select,
@@ -261,7 +345,7 @@ export function createTypographyFields(
       node,
       device,
       property,
-      getDeviceStyleValue(node, device, property),
+      read(node, initial),
       i18n,
       (refresh) => {
         describe = refresh
@@ -283,8 +367,8 @@ export function createTypographyFields(
       },
       { signal },
     )
-    syncWrap.push((current) => {
-      const value = getDeviceStyleValue(current, device, property)
+    syncWrap.push((current, values) => {
+      const value = read(current, values)
       const override = value.override ?? ''
       custom.hidden = !override || wrapChoices[property].some(([known]) => known === override)
       custom.value = custom.hidden ? '' : override
@@ -301,6 +385,7 @@ export function createTypographyFields(
   }
   addWrapField('white-space')
   addWrapField('overflow-wrap')
+  addWrapField('text-wrap-style')
   preset.addEventListener(
     'change',
     () => {
@@ -326,7 +411,7 @@ export function createTypographyFields(
         ),
       ) ?? ''
     for (const sync of syncFields) sync(values, preset.disabled)
-    for (const sync of syncWrap) sync(current)
+    for (const sync of syncWrap) sync(current, values)
   }
   refresh(node)
   return { el, refresh }

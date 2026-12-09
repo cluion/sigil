@@ -4,11 +4,14 @@ import {
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import { subscribeLocale } from './i18n.js'
-import { createPageImageAltPanel } from './page-image-alt-panel.js'
+import { createPageImageAltPanel, type PageImageAltReviewResume } from './page-image-alt-panel.js'
+
+export type { PageImageAltReviewResume } from './page-image-alt-panel.js'
 
 export interface PageImageAltDialogOptions {
   mount: HTMLElement
@@ -18,13 +21,19 @@ export interface PageImageAltDialogOptions {
   registry?: TypeRegistry
   acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
   initialFilter?: 'all' | 'missing'
+  initialDevice?: ResponsiveDevice
+  imageId?: string
+  resume?: PageImageAltReviewResume
   trigger?: HTMLElement
   onReveal?: (id: string) => void
+  onVisit?: (id: string, resume: PageImageAltReviewResume) => void
+  onEditSource?: (id: string, source: ResponsiveDevice, resume: PageImageAltReviewResume) => void
   onClose?: (reason: 'done' | 'reveal' | 'dismiss') => void
 }
 
 const captions = {
   title: ['圖片替代文字', 'Image alternative text'],
+  edit_description: ['編輯圖片描述', 'Edit image description'],
   done: ['完成', 'Done'],
   draft: ['還有未套用的圖片描述。要放棄草稿嗎？', 'Discard your unapplied image descriptions?'],
   keep: ['繼續編輯', 'Keep editing'],
@@ -37,6 +46,7 @@ const styles = `
   border:1px solid var(--sigil-color-border-strong,#94a3b8); border-radius:12px; background:var(--sigil-color-surface,#fff);
   color:var(--sigil-color-text,#172033); box-shadow:0 14px 48px #0f172a40; font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif); }
 .sigil-alt-dialog.sigil-theme-dark { color-scheme:dark; color:var(--sigil-color-text,#f1f5f9); background:var(--sigil-color-surface,#1e293b); }
+.sigil-alt-dialog[data-single-image] {inline-size:min(30rem,calc(100% - 24px));}
 .sigil-alt-dialog::backdrop { background:#0f172a70; }
 .sigil-alt-dialog [hidden] { display:none; }
 .sigil-alt-head { position:sticky; inset-block-start:0; z-index:1; display:flex; align-items:center; justify-content:space-between;
@@ -59,6 +69,7 @@ export function openPageImageAltDialog(options: PageImageAltDialogOptions): { cl
   const trigger = options.trigger ?? (doc.activeElement as HTMLElement | null)
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-alt-dialog'
+  dialog.toggleAttribute('data-single-image', !!options.imageId)
   dialog.classList.toggle('sigil-theme-dark', !!mount.closest('.sigil-theme-dark'))
   dialog.setAttribute('aria-modal', 'true')
   dialog.setAttribute('role', 'dialog')
@@ -92,7 +103,18 @@ export function openPageImageAltDialog(options: PageImageAltDialogOptions): { cl
     registry: options.registry,
     acceptsImageAttribute: options.acceptsImageAttribute,
     initialFilter: options.initialFilter,
-    onReveal: options.onReveal ? (id) => requestExit(id) : undefined,
+    initialDevice: options.initialDevice,
+    imageId: options.imageId,
+    resume: options.resume,
+    onReveal: options.onReveal || options.onVisit ? (id) => requestExit(id) : undefined,
+    onEditSource: options.onEditSource
+      ? (id, source) => {
+          if (!canVisit(id)) return
+          const review = panel.snapshot()
+          finish('reveal')
+          options.onEditSource?.(id, source, review)
+        }
+      : undefined,
   })
   dialog.append(style, head, panel.el, confirm)
   mount.append(dialog)
@@ -108,7 +130,7 @@ export function openPageImageAltDialog(options: PageImageAltDialogOptions): { cl
         (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
       return value && value !== name ? value : captions[key][/^en(?:-|$)/i.test(locale) ? 1 : 0]
     }
-    title.textContent = t('title')
+    title.textContent = t(options.imageId ? 'edit_description' : 'title')
     done.textContent = t('done')
     message.textContent = t('draft')
     keep.textContent = t('keep')
@@ -121,7 +143,22 @@ export function openPageImageAltDialog(options: PageImageAltDialogOptions): { cl
     if (previous?.isConnected && !previous.closest('[hidden],[inert]')) previous.focus()
     else panel.focus()
   }
+  function canVisit(id: string) {
+    return (
+      !closed &&
+      !composing &&
+      !mount.closest('[hidden],[inert]') &&
+      !!findNode(engine.getTree(), id)
+    )
+  }
   function requestExit(id?: string) {
+    if (id && options.onVisit) {
+      if (!canVisit(id)) return
+      const review = panel.snapshot()
+      finish('reveal')
+      options.onVisit(id, review)
+      return
+    }
     if (!panel.hasDraft()) {
       finish(id ? 'reveal' : 'done', id)
       return
@@ -186,6 +223,6 @@ export function openPageImageAltDialog(options: PageImageAltDialogOptions): { cl
   const unsubscribe = subscribeLocale(i18n, translate)
   translate()
   dialog.showModal()
-  panel.focus()
+  panel.focus(!!options.resume)
   return { close: () => finish('dismiss') }
 }

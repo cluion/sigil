@@ -54,7 +54,7 @@ describe('editor — toHTML', () => {
       const pasteHere = 'paste-layer-from-clipboard'
       const pasteDialog = () => document.querySelector<HTMLDialogElement>('.sigil-layer-paste')!
       const confirmPaste = () =>
-        pasteDialog().querySelector<HTMLButtonElement>('button[type="submit"]')!
+        pasteDialog().querySelector<HTMLButtonElement>('.sigil-layer-paste-confirm')!
       expect(await source.runCommand(pasteHere)).toBe(false)
       for (const id of ['page', 'locked']) {
         source.engine.select(id)
@@ -1117,9 +1117,9 @@ describe('editor — toHTML', () => {
     expect(editor.engine.getSelection()).toBe('t')
     expect(layout?.classList.contains('sigil-theme-dark')).toBe(true)
     expect(tablet.getAttribute('aria-pressed')).toBe('true')
-    expect((el.querySelector('.sigil-blocks-panel input') as HTMLInputElement).placeholder).toBe(
-      'Host search',
-    )
+    expect(
+      el.querySelector<HTMLInputElement>('.sigil-blocks-panel input[type="search"]')?.placeholder,
+    ).toBe('Host search')
     expect(
       [...el.querySelectorAll('h4')].slice(0, 2).map((heading) => heading.textContent),
     ).toEqual(['Layers', ''])
@@ -1138,9 +1138,9 @@ describe('editor — toHTML', () => {
 
     editor.setLocale('zh')
     expect(editor.getLocale()).toBe('zh')
-    expect((el.querySelector('.sigil-blocks-panel input') as HTMLInputElement).placeholder).toBe(
-      '搜尋區塊…',
-    )
+    expect(
+      el.querySelector<HTMLInputElement>('.sigil-blocks-panel input[type="search"]')?.placeholder,
+    ).toBe('搜尋區塊…')
     expect(
       [...el.querySelectorAll('h4')].slice(0, 2).map((heading) => heading.textContent),
     ).toEqual(['圖層', '屬性'])
@@ -1620,7 +1620,9 @@ describe('editor — commands / hooks', () => {
       expect(modal()?.open).toBe(true)
       modal()!.querySelector<HTMLButtonElement>('footer button')!.click()
       expect(save).not.toHaveBeenCalled()
-      const search = mount.querySelector<HTMLInputElement>('.sigil-blocks-panel input')!
+      const search = mount.querySelector<HTMLInputElement>(
+        '.sigil-blocks-panel input[type="search"]',
+      )!
       search.value = '不存在的區塊'
       search.dispatchEvent(new Event('input'))
       mount.querySelector<HTMLButtonElement>('.sigil-blocks-pin-filter')!.click()
@@ -1853,8 +1855,9 @@ describe('editor — 右鍵選單', () => {
     }
   })
 
-  it('圖層右鍵選單執行下移', () => {
+  it('圖層右鍵選單執行下移', async () => {
     const mount = document.createElement('div')
+    document.body.append(mount)
     const editor = createEditor({
       mount,
       doc: {
@@ -1869,6 +1872,11 @@ describe('editor — 右鍵選單', () => {
         },
       },
     })
+    await vi.waitFor(() =>
+      expect(
+        mount.querySelector('iframe')?.contentDocument?.querySelector('[data-sigil-id="a"]'),
+      ).toBeTruthy(),
+    )
     const row = mount.querySelector('.sigil-layer-row[data-layer-id="a"]') as HTMLElement
 
     row.dispatchEvent(
@@ -1887,6 +1895,7 @@ describe('editor — 右鍵選單', () => {
     expect(editor.engine.getTree().children?.map((node) => node.id)).toEqual(['b', 'a'])
     expect(document.querySelector('.sigil-context-menu')).toBeNull()
     editor.destroy()
+    mount.remove()
   })
 
   it('destroy 關閉已開啟選單', () => {

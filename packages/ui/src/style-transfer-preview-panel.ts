@@ -1,21 +1,38 @@
+import { createId, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import {
   createStylePreviewJump,
   jumpCaptions,
   type StylePreviewTarget,
 } from './style-preview-jump.js'
 import { createStyleChangesPreviewFrame } from './style-transfer-preview-frame.js'
+import {
+  createStylePreviewDifferences,
+  styleDifferenceCaptions,
+  styleDifferenceStyles,
+} from './style-preview-differences.js'
 import type { StylePreviewText } from './style-preview-marker.js'
+import { createViewportWidthControl } from './viewport-width-control.js'
+import { COMPARE_DEVICE_WIDTHS, deviceForViewportWidth } from './viewport-width.js'
 
 export const previewCaptions = {
   ...jumpCaptions,
+  ...styleDifferenceCaptions,
   before: ['套用前', 'Before'],
   after: ['套用後', 'After'],
+  compare: ['同時對照', 'Compare both'],
+  sync_scroll: ['同步捲動', 'Sync scrolling'],
+  size_unavailable: ['無可量測尺寸', 'Size unavailable'],
+  width_change: ['寬 {value} px', 'Width {value} px'],
+  height_change: ['高 {value} px', 'Height {value} px'],
   actual: ['原尺寸', 'Actual size'],
   previous: ['上一個元件', 'Previous component'],
   next: ['下一個元件', 'Next component'],
   frame: ['樣式預覽', 'Style preview'],
   unavailable: ['無法載入此預覽。', 'Could not load this preview.'],
   hidden: ['這個元件目前無法在此尺寸顯示。', 'This component is not visible at this size.'],
+  preview_device: ['預覽裝置', 'Preview device'],
+  preview_width: ['預覽寬度', 'Preview width'],
+  editing_device: ['套用後會儲存{device}樣式。', 'Applying saves {device} styles.'],
 } as const
 
 export const styleChangesPreviewStyles = `
@@ -26,12 +43,27 @@ export const styleChangesPreviewStyles = `
 .sigil-style-preview-switch {padding:2px;background:var(--st-soft);border-radius:7px;}
 .sigil-style-preview-switch button {background:transparent;border-color:transparent;}
 .sigil-style-preview-switch button[aria-pressed=true] {background:var(--st-bg);border-color:var(--st-accent);color:var(--st-accent);font-weight:600;}
-.sigil-style-preview-size[aria-pressed=true] {background:var(--st-soft);border-color:var(--st-accent);color:var(--st-accent);}
+:is(.sigil-style-preview-size,.sigil-style-preview-sync)[aria-pressed=true] {background:var(--st-soft);border-color:var(--st-accent);color:var(--st-accent);}
+.sigil-style-preview-device {min-inline-size:0;display:grid;gap:2px;}
+.sigil-style-preview-device > label {display:flex;align-items:center;gap:6px;}
+.sigil-style-preview-device select {min-inline-size:0;max-inline-size:100%;flex:1;}
+.sigil-style-preview-device small {color:var(--st-muted);}
+.sigil-style-preview-device[data-width-control] {grid-template-columns:minmax(0,1fr) auto;align-items:end;column-gap:8px;}
+.sigil-style-preview-device[data-width-control] small {grid-column:1/-1;}
 .sigil-style-preview-nav button[aria-disabled=true] {opacity:.55;cursor:default;}
 .sigil-style-preview-location,.sigil-style-preview-notice {padding:4px 16px;color:var(--st-muted);}
 .sigil-style-preview-location {display:flex;align-items:baseline;gap:8px;max-block-size:5.6em;overflow:auto;}
 .sigil-style-preview-location strong {flex:none;color:var(--st-text);font-variant-numeric:tabular-nums;}
+.sigil-style-preview-size-change {margin-inline-start:auto;color:var(--st-text);font-variant-numeric:tabular-nums;}
 .sigil-style-preview-viewport {flex:1;min-height:0;position:relative;overflow:hidden;background:var(--sigil-color-bg,#f1f5f9);}
+.sigil-style-preview-panes {display:grid;grid-template-columns:minmax(0,1fr);block-size:100%;}
+.sigil-style-preview-panes[data-comparing] {grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;}
+.sigil-style-preview-pane {display:flex;flex-direction:column;min-inline-size:0;min-block-size:0;overflow:hidden;}
+.sigil-style-preview-pane > p {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px;margin:0;padding:4px 8px;background:var(--st-soft);color:var(--st-text);}
+.sigil-style-preview-pane > p[hidden] {display:none;}
+.sigil-style-preview-pane-label {font-weight:600;}
+.sigil-style-preview-pane-size {font-variant-numeric:tabular-nums;}
+.sigil-style-preview-pane-view {flex:1;min-inline-size:0;min-block-size:0;}
 .sigil-style-preview-jump:not([hidden]) {position:absolute;inset:4px 4px auto auto;z-index:4;display:flex;flex-direction:column;gap:6px;box-sizing:border-box;inline-size:min(30rem,calc(100% - 8px));max-block-size:calc(100% - 8px);padding:8px;background:var(--st-bg);color:var(--st-text);border:1px solid var(--st-line);border-radius:8px;box-shadow:0 4px 16px #0f172a38;}
 .sigil-style-preview-jump > div:first-child {display:flex;gap:4px;}
 .sigil-style-preview-jump input {flex:1;min-inline-size:0;}
@@ -42,6 +74,13 @@ export const styleChangesPreviewStyles = `
 @media (max-width:520px) {
   .sigil-style-preview-toolbar,.sigil-style-preview-location,.sigil-style-preview-notice {padding-inline:8px;}
   .sigil-style-preview-jump input {font-size:16px;}
+  .sigil-style-preview-device {flex:1 0 100%;}
+  .sigil-style-preview-device > label {display:grid;grid-template-columns:minmax(0,1fr);}
+  .sigil-style-preview-device select {font-size:16px;}
+}
+@media (max-width:620px) {
+  .sigil-style-preview-panes[data-comparing] {grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr));}
+  dialog[data-preview] > form:has(> .sigil-style-target-preview .sigil-style-preview-panes[data-comparing]) {min-block-size:44rem;}
 }
 @media (orientation:landscape) and (max-height:440px) {
   .sigil-style-target-preview {display:grid;grid-template-columns:auto minmax(5rem,1fr);grid-template-rows:auto auto minmax(0,1fr);}
@@ -50,12 +89,38 @@ export const styleChangesPreviewStyles = `
   .sigil-style-preview-notice,.sigil-style-preview-viewport {grid-column:1/-1;}
   .sigil-style-preview-viewport {grid-row:3;}
 }
+${styleDifferenceStyles}
 `
 
 type FrameOptions = Parameters<typeof createStyleChangesPreviewFrame>[1]
+type StylePreviewFrame = ReturnType<typeof createStyleChangesPreviewFrame>
+type PreviewSide = 'before' | 'after'
+export interface StylePreviewView {
+  targetId?: string
+  index: number
+  device: FrameOptions['device']
+  after: boolean
+  actualSize: boolean
+  comparing?: boolean
+  scrollLinked?: boolean
+  widths?: ReadonlyMap<ResponsiveDevice, number>
+}
+
 interface PanelOptions extends Omit<FrameOptions, 'title' | 'unavailableLabel' | 'onReady'> {
   targets: readonly StylePreviewTarget[]
   extraAction?: HTMLButtonElement
+  previewDeviceLabel?: (device: FrameOptions['device']) => string
+  previewDevices?: readonly FrameOptions['device'][]
+  applyingDevices?: readonly FrameOptions['device'][]
+  initialPreviewDevice?: FrameOptions['device']
+  initialView?: StylePreviewView
+  comparisonProperties?: readonly string[]
+  widthControl?: {
+    mount: HTMLElement
+    i18n?: I18n
+    initialWidths?: ReadonlyMap<ResponsiveDevice, number>
+    getReferenceWidth?(): number | null
+  }
   text(key: keyof typeof previewCaptions): string
 }
 
@@ -76,20 +141,66 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   }
   const before = button(compare)
   const after = button(compare)
+  const comparisonProperties = opts.comparisonProperties
+  const compareBoth =
+    comparisonProperties || opts.draftVisibility || opts.draftImageSources?.size
+      ? button(compare)
+      : undefined
   const size = button(toolbar)
   size.className = 'sigil-style-preview-size'
+  const syncScroll = compareBoth && button(toolbar)
+  if (syncScroll) {
+    syncScroll.className = 'sigil-style-preview-sync'
+    syncScroll.hidden = true
+  }
+  const differenceTrigger = comparisonProperties?.length ? button(toolbar) : undefined
+  if (differenceTrigger) differenceTrigger.hidden = true
   const jumpTrigger = button(toolbar)
   const previous = button(navigation)
   const next = button(navigation)
   toolbar.prepend(compare)
   if (opts.extraAction) toolbar.append(opts.extraAction)
+  const deviceControls = doc.createElement('div')
+  deviceControls.className = 'sigil-style-preview-device'
+  const deviceField = doc.createElement('label')
+  const deviceCaption = doc.createElement('span')
+  const deviceSelect = doc.createElement('select')
+  const deviceHint = doc.createElement('small')
+  deviceHint.id = 'sigil-style-preview-scope-' + createId()
+  const sourceWidth =
+    opts.viewportWidth ??
+    (opts.canvasFrame.contentWindow?.innerWidth || opts.canvasFrame.clientWidth)
+  const availableDevices =
+    opts.previewDevices ?? (Object.keys(COMPARE_DEVICE_WIDTHS) as FrameOptions['device'][])
+  const preferredDevice = opts.initialView?.device ?? opts.initialPreviewDevice
+  let displayDevice =
+    opts.previewDeviceLabel && preferredDevice && availableDevices.includes(preferredDevice)
+      ? preferredDevice
+      : opts.device
+  const customWidths = new Map(
+    opts.widthControl && (opts.initialView?.widths ?? opts.widthControl.initialWidths),
+  )
+  const devices = availableDevices.map((device) => {
+    const option = doc.createElement('option')
+    option.value = device
+    return { device, option }
+  })
+  if (opts.previewDeviceLabel) {
+    deviceSelect.append(...devices.map(({ option }) => option))
+    deviceField.append(deviceCaption, deviceSelect)
+    deviceControls.append(deviceField, deviceHint)
+    toolbar.append(deviceControls)
+  }
   toolbar.append(navigation)
   const location = doc.createElement('p')
   location.className = 'sigil-style-preview-location'
   location.setAttribute('role', 'status')
   const position = doc.createElement('strong')
   const path = doc.createElement('span')
-  location.append(position, ' ', path)
+  const sizeChange = doc.createElement('small')
+  sizeChange.className = 'sigil-style-preview-size-change'
+  sizeChange.hidden = true
+  location.append(position, ' ', path, sizeChange)
   const notice = doc.createElement('p')
   notice.className = 'sigil-style-preview-notice'
   notice.setAttribute('role', 'status')
@@ -97,51 +208,344 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   const viewport = doc.createElement('div')
   viewport.className = 'sigil-style-preview-viewport'
   mount.replaceChildren(toolbar, location, notice, viewport)
+  const differences =
+    differenceTrigger && comparisonProperties
+      ? createStylePreviewDifferences(viewport, differenceTrigger, comparisonProperties, opts.text)
+      : undefined
+  function pane() {
+    const el = doc.createElement('div')
+    el.className = 'sigil-style-preview-pane'
+    const heading = doc.createElement('p')
+    heading.hidden = true
+    const label = doc.createElement('span')
+    label.className = 'sigil-style-preview-pane-label'
+    const size = doc.createElement('span')
+    size.className = 'sigil-style-preview-pane-size'
+    heading.append(label, size)
+    const view = doc.createElement('div')
+    view.className = 'sigil-style-preview-pane-view'
+    el.append(heading, view)
+    return { el, heading, label, size, view }
+  }
+  const currentPane = compareBoth && pane()
+  const panes = currentPane && doc.createElement('div')
+  if (panes && currentPane) {
+    panes.className = 'sigil-style-preview-panes'
+    panes.append(currentPane.el)
+    viewport.append(panes)
+  }
   let targets = opts.targets
-  let index = 0
-  let showingAfter = true
-  let actualSize = false
+  let index = targetIndex(opts.initialView?.targetId, opts.initialView?.index ?? 0)
+  let showingAfter = opts.initialView?.after ?? true
+  let actualSize = opts.initialView?.actualSize ?? false
+  let scrollLinked = opts.initialView?.scrollLinked ?? false
+  let readingSide: PreviewSide = 'after'
   let ready = false
+  let comparison:
+    { original: ReturnType<typeof pane>; frame: StylePreviewFrame; ready: boolean } | undefined
+  let measuring: { id: string; stopBefore?: () => void; stopAfter?: () => void } | undefined
   let reading: { text: StylePreviewText; path: string } | undefined
-  const preview = createStyleChangesPreviewFrame(viewport, {
-    ...opts,
-    title: opts.text('frame'),
-    unavailableLabel: opts.text('unavailable'),
-    onReady() {
-      ready = true
-      locate()
-    },
-  })
-
-  const jump = createStylePreviewJump(viewport, jumpTrigger, opts.text, (targetIndex) => {
-    reading = undefined
-    index = targetIndex
+  // Keep the draft on its authored device layer when the preview changes.
+  const styleLayers =
+    opts.styleLayers ??
+    (opts.previewDeviceLabel && opts.changes
+      ? new Map(
+          [...opts.changes].map(([id, style]) => [
+            id,
+            opts.device === 'desktop' ? { style } : { responsiveStyles: { [opts.device]: style } },
+          ]),
+        )
+      : undefined)
+  function makePreview(host: HTMLElement, side: PreviewSide, onReady: () => void) {
+    const frame = createStyleChangesPreviewFrame(host, {
+      ...opts,
+      device: displayDevice,
+      viewportWidth: viewportWidth(displayDevice),
+      styleLayers,
+      // Build the baseline without requesting the replacement in its frame.
+      initialDraftActive: opts.draftImageSources?.size
+        ? side === 'after' && showingAfter
+        : undefined,
+      title: opts.text('frame'),
+      unavailableLabel: opts.text('unavailable'),
+      onReady,
+      onReadingScroll: syncScroll ? () => syncFrom(side) : undefined,
+      onEscape() {
+        if (!differences?.close(true)) opts.onEscape?.()
+      },
+    })
+    if (syncScroll) {
+      for (const event of ['focusin', 'keydown', 'pointerdown', 'wheel', 'touchstart']) {
+        host.addEventListener(
+          event,
+          () => {
+            readingSide = side
+          },
+          { capture: true, passive: true },
+        )
+      }
+    }
+    return frame
+  }
+  const preview = makePreview(currentPane ? currentPane.view : viewport, 'after', () => {
+    ready = true
+    stopMeasuring()
+    refreshComparisonControls()
     locate()
   })
 
+  const jump = createStylePreviewJump(viewport, jumpTrigger, opts.text, (nextIndex) => {
+    reading = undefined
+    index = nextIndex
+    locate()
+  })
+  differenceTrigger?.addEventListener('click', () => {
+    if (differences?.close(true)) return
+    jump.close()
+    differences?.open()
+    refreshDifferences()
+  })
+  jumpTrigger.addEventListener('click', () => differences?.close())
+  function dismissDifferences(event: KeyboardEvent) {
+    if (
+      event.key !== 'Escape' ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229
+    )
+      return
+    if (!differences?.close(true)) return
+    event.preventDefault()
+    event.stopPropagation()
+  }
+  if (differences) mount.addEventListener('keydown', dismissDifferences)
+  const widthControl =
+    opts.widthControl &&
+    createViewportWidthControl({
+      mount: opts.widthControl.mount,
+      i18n: opts.widthControl.i18n,
+      getTitle: () => opts.text('preview_width'),
+      getViewportWidth: () => viewportWidth(displayDevice),
+      getCurrentWidth: () => viewportWidth(displayDevice),
+      getReferenceWidth: opts.widthControl.getReferenceWidth,
+      setViewportWidth(width) {
+        const device = deviceForViewportWidth(width)
+        customWidths.set(device, width)
+        setDevice(device)
+      },
+      resetViewportWidth() {
+        customWidths.set(displayDevice, COMPARE_DEVICE_WIDTHS[displayDevice])
+        setDevice(displayDevice)
+      },
+    })
+  if (widthControl) {
+    deviceControls.dataset.widthControl = ''
+    deviceControls.insertBefore(widthControl.button, deviceHint)
+  }
+
+  function targetIndex(id: string | undefined, fallback: number) {
+    const match = id === undefined ? -1 : targets.findIndex((target) => target.id === id)
+    return match >= 0 ? match : Math.max(0, Math.min(fallback, targets.length - 1))
+  }
+
   function locate(keepScroll = false) {
-    const target = targets[index]!
+    const target = targets[index]
+    if (!target) {
+      stopMeasuring()
+      return
+    }
     position.textContent = index + 1 + ' / ' + targets.length
     path.textContent = reading?.path ?? target.path
     previous.setAttribute('aria-disabled', String(index === 0))
     next.setAttribute('aria-disabled', String(index === targets.length - 1))
-    if (ready) notice.hidden = preview.locate(target.id, { keepScroll, text: reading?.text })
+    const visible =
+      ready &&
+      preview.locate(target.id, { keepScroll, text: reading?.text, fitTarget: !!comparison })
+    const beforeVisible =
+      comparison?.ready && comparison.frame.locate(target.id, { keepScroll, fitTarget: true })
+    const caption = opts.text('hidden')
+    if (notice.textContent !== caption) notice.textContent = caption
+    notice.hidden = !ready || (!!comparison && !comparison.ready) || visible || !!beforeVisible
+    if (ready && comparison?.ready && measuring?.id !== target.id) {
+      stopMeasuring()
+      measuring = {
+        id: target.id,
+        stopBefore: comparison.frame.observeComponentBox(target.id, refreshSizes),
+        stopAfter: preview.observeComponentBox(target.id, refreshSizes),
+      }
+    }
+    refreshSizes()
+  }
+  const roundSize = (value: number) => Math.round(value * 10) / 10
+  function refreshSizes() {
+    if (!comparison || !currentPane) return
+    const id = measuring?.id
+    const before = id ? comparison.frame.readComponentBox(id) : undefined
+    const after = id ? preview.readComponentBox(id) : undefined
+    const sizeText = (box?: { width: number; height: number }) =>
+      box ? `${roundSize(box.width)} × ${roundSize(box.height)} px` : opts.text('size_unavailable')
+    const beforeText = sizeText(before)
+    const afterText = sizeText(after)
+    if (comparison.original.size.textContent !== beforeText)
+      comparison.original.size.textContent = beforeText
+    if (currentPane.size.textContent !== afterText) currentPane.size.textContent = afterText
+    const changes: string[] = []
+    if (before && after) {
+      const width = roundSize(roundSize(after.width) - roundSize(before.width))
+      const height = roundSize(roundSize(after.height) - roundSize(before.height))
+      if (width)
+        changes.push(
+          opts.text('width_change').replace('{value}', width > 0 ? `+${width}` : String(width)),
+        )
+      if (height)
+        changes.push(
+          opts.text('height_change').replace('{value}', height > 0 ? `+${height}` : String(height)),
+        )
+    }
+    const text = changes.join(' · ')
+    if (sizeChange.textContent !== text) sizeChange.textContent = text
+    sizeChange.hidden = !text
+    refreshDifferences()
+  }
+  function refreshDifferences() {
+    if (!comparison?.ready || !differences?.isOpen() || !comparisonProperties) return
+    const id = targets[index]?.id
+    differences.update(
+      id ? comparison.frame.readComponentStyles(id, comparisonProperties) : undefined,
+      id ? preview.readComponentStyles(id, comparisonProperties) : undefined,
+    )
+  }
+  function stopMeasuring() {
+    measuring?.stopBefore?.()
+    measuring?.stopAfter?.()
+    measuring = undefined
+    sizeChange.hidden = true
+  }
+  function identifyFrame(frame: StylePreviewFrame, label: string) {
+    frame.frame.title = label
+    frame.frame.closest('[role=region]')?.setAttribute('aria-label', label)
+  }
+  function refreshComparisonControls() {
+    const enabled = ready && !!comparison?.ready
+    if (differenceTrigger) {
+      differenceTrigger.hidden = !comparison
+      differenceTrigger.disabled = !enabled
+    }
+    if (!syncScroll) return
+    syncScroll.hidden = !comparison
+    syncScroll.disabled = !enabled
+    syncScroll.setAttribute('aria-pressed', String(scrollLinked && enabled))
+    preview.setScrollLinked(scrollLinked && enabled)
+    comparison?.frame.setScrollLinked(scrollLinked && enabled)
+  }
+  function scrollFrames(side: PreviewSide) {
+    if (!scrollLinked || !ready || !comparison?.ready) return
+    return side === 'before'
+      ? ([comparison.frame, preview] as const)
+      : ([preview, comparison.frame] as const)
+  }
+  function syncFrom(side: PreviewSide) {
+    const pair = scrollFrames(side)
+    if (!pair || side !== readingSide) return
+    const [source, target] = pair
+    const anchor = source.readScrollAnchor()
+    if (anchor) target.followScrollAnchor(anchor)
+  }
+  function keepLinkedReading(update: () => void) {
+    const pair = scrollFrames(readingSide)
+    const anchor = pair?.[0].readScrollAnchor()
+    update()
+    const restored = !!(pair && anchor && pair.every((frame) => frame.followScrollAnchor(anchor)))
+    locate(restored)
+  }
+  function refreshMode() {
+    before.setAttribute('aria-pressed', String(!comparison && !showingAfter))
+    after.setAttribute('aria-pressed', String(!comparison && showingAfter))
+    compareBoth?.setAttribute('aria-pressed', String(!!comparison))
+    if (comparison && currentPane) {
+      currentPane.label.textContent = opts.text('after')
+      comparison.original.label.textContent = opts.text('before')
+      identifyFrame(preview, opts.text('after'))
+      identifyFrame(comparison.frame, opts.text('before'))
+    } else identifyFrame(preview, opts.text('frame'))
+    refreshComparisonControls()
+  }
+  function stopComparison() {
+    if (!comparison || !panes || !currentPane) return
+    stopMeasuring()
+    differences?.close()
+    comparison.frame.destroy()
+    comparison.original.el.remove()
+    comparison = undefined
+    readingSide = 'after'
+    panes.removeAttribute('data-comparing')
+    currentPane.heading.hidden = true
+  }
+  function startComparison() {
+    if (comparison || !panes || !currentPane) return
+    const original = pane()
+    original.heading.hidden = currentPane.heading.hidden = false
+    panes.prepend(original.el)
+    panes.setAttribute('data-comparing', '')
+    let frame: StylePreviewFrame
+    try {
+      frame = makePreview(original.view, 'before', () => {
+        if (comparison?.original !== original) return
+        comparison.ready = true
+        stopMeasuring()
+        refreshComparisonControls()
+        locate()
+      })
+    } catch {
+      original.el.remove()
+      panes.removeAttribute('data-comparing')
+      currentPane.heading.hidden = true
+      notice.textContent = opts.text('unavailable')
+      notice.hidden = false
+      return
+    }
+    comparison = { original, frame, ready: false }
+    frame.setAfter(false)
+    if (actualSize) frame.setFit(false)
+    preview.setAfter(true)
+    refreshMode()
+    preview.resizeForLayout()
+    frame.resizeForLayout()
+    locate()
   }
   function switchView(nextAfter: boolean) {
-    if (showingAfter === nextAfter) return
+    const comparing = !!comparison
+    if (!comparing && showingAfter === nextAfter) return
+    const target = targets[index]
+    const targetVisibilityChanges = target && opts.draftVisibility?.has(target.id)
+    const wasVisible = targetVisibilityChanges && !!preview.readComponentBox(target.id)
+    stopComparison()
     showingAfter = nextAfter
     preview.setAfter(nextAfter)
-    before.setAttribute('aria-pressed', String(!showingAfter))
-    after.setAttribute('aria-pressed', String(showingAfter))
-    locate(true)
+    refreshMode()
+    if (comparing) preview.resizeForLayout()
+    const reveal = targetVisibilityChanges && (!wasVisible || !preview.readComponentBox(target.id))
+    locate(!comparing && !reveal)
   }
   before.addEventListener('click', () => switchView(false))
   after.addEventListener('click', () => switchView(true))
+  compareBoth?.addEventListener('click', () => {
+    if (comparison) switchView(showingAfter)
+    else startComparison()
+  })
+  syncScroll?.addEventListener('click', () => {
+    if (syncScroll.disabled) return
+    scrollLinked = !scrollLinked
+    refreshComparisonControls()
+    if (scrollLinked) syncFrom(readingSide)
+  })
   size.addEventListener('click', () => {
     actualSize = !actualSize
     size.setAttribute('aria-pressed', String(actualSize))
-    preview.setFit(!actualSize)
-    locate()
+    keepLinkedReading(() => {
+      preview.setFit(!actualSize)
+      comparison?.frame.setFit(!actualSize)
+    })
   })
   previous.addEventListener('click', () => {
     if (index > 0) {
@@ -157,41 +561,104 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
       locate()
     }
   })
+  function viewportWidth(device: FrameOptions['device']) {
+    const initial =
+      device === opts.device && sourceWidth > 0 ? sourceWidth : COMPARE_DEVICE_WIDTHS[device]
+    return customWidths.get(device) ?? initial
+  }
+  function refreshDevicePicker() {
+    const label = opts.previewDeviceLabel
+    if (!label) return
+    deviceCaption.textContent = opts.text('preview_device')
+    for (const { device, option } of devices)
+      option.textContent = widthControl
+        ? label(device)
+        : `${label(device)} · ${viewportWidth(device)} px`
+    deviceSelect.value = displayDevice
+    const applying = opts.applyingDevices ?? [opts.device]
+    const hint = opts
+      .text('editing_device')
+      .replace('{device}', () => applying.map(label).join(' / '))
+    deviceHint.hidden = !hint || (!widthControl && applying.includes(displayDevice))
+    deviceHint.textContent = hint
+    if (deviceHint.hidden) deviceSelect.removeAttribute('aria-describedby')
+    else deviceSelect.setAttribute('aria-describedby', deviceHint.id)
+    widthControl?.refresh()
+  }
+  function setDevice(device: FrameOptions['device']) {
+    displayDevice = device
+    keepLinkedReading(() => {
+      preview.setDevice(device, viewportWidth(device))
+      comparison?.frame.setDevice(device, viewportWidth(device))
+    })
+    refreshMode()
+    refreshDevicePicker()
+  }
+  deviceSelect.addEventListener('change', () => {
+    const next = devices.find(({ device }) => device === deviceSelect.value)?.device
+    if (next && next !== displayDevice) setDevice(next)
+  })
   function translate(updated: readonly StylePreviewTarget[]) {
+    const previousTarget = targets[index]?.id
     targets = updated
+    index = targetIndex(previousTarget, index)
+    if (targets[index]?.id !== previousTarget) reading = undefined
     jump.update(updated)
     before.textContent = opts.text('before')
     after.textContent = opts.text('after')
-    before.setAttribute('aria-pressed', String(!showingAfter))
-    after.setAttribute('aria-pressed', String(showingAfter))
+    if (compareBoth) compareBoth.textContent = opts.text('compare')
+    if (syncScroll) syncScroll.textContent = opts.text('sync_scroll')
     size.textContent = opts.text('actual')
     size.setAttribute('aria-pressed', String(actualSize))
     previous.textContent = opts.text('previous')
     next.textContent = opts.text('next')
-    notice.textContent = opts.text('hidden')
-    preview.frame.title = opts.text('frame')
-    viewport.querySelector('[role=region]')?.setAttribute('aria-label', preview.frame.title)
+    differences?.translate()
+    refreshMode()
     navigation.hidden = targets.length === 1
+    refreshDevicePicker()
     locate()
   }
+  if (!showingAfter) preview.setAfter(false)
+  if (actualSize) preview.setFit(false)
   translate(targets)
+  if (opts.initialView?.comparing) startComparison()
   return {
     translate,
     frame: preview.frame,
+    getCustomWidths: () => new Map(customWidths),
+    getDevice: () => displayDevice,
     getAfter: () => showingAfter,
+    captureView(): StylePreviewView {
+      return {
+        targetId: targets[index]?.id,
+        index,
+        device: displayDevice,
+        after: showingAfter,
+        actualSize,
+        comparing: !!comparison,
+        scrollLinked,
+        widths: widthControl ? new Map(customWidths) : undefined,
+      }
+    },
     setDraft: preview.setAfter,
-    showText(id: string, path: string, text: StylePreviewText) {
+    showText(id: string, path: string, text: StylePreviewText, keepComparison = false) {
       const next = targets.findIndex((target) => target.id === id)
       if (next < 0) return
       index = next
       reading = { text, path }
-      switchView(true)
+      if (!keepComparison || !comparison) switchView(true)
       locate()
     },
-    focus: () => after.focus({ preventScroll: true }),
+    focus: () =>
+      ((comparison && compareBoth) || (showingAfter ? after : before)).focus({
+        preventScroll: true,
+      }),
     firstControl: before,
     destroy() {
+      widthControl?.destroy()
+      mount.removeEventListener('keydown', dismissDifferences)
       jump.destroy()
+      stopComparison()
       preview.destroy()
       mount.replaceChildren()
     },

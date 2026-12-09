@@ -43,6 +43,54 @@ final class SigilDocumentValidatorTest extends TestCase
         }
     }
 
+    public function test_native_text_formats_are_accepted_inside_existing_emphasis(): void
+    {
+        $doc = $this->document();
+        $text = $doc->root->children[0];
+        $text->tagName = 'strong';
+        $text->children = [
+            (object) ['id' => 'outdated-price', 'type' => 'text', 'tagName' => 's', 'content' => 'NT$900'],
+            (object) ['id' => 'current-price', 'type' => 'text', 'tagName' => 'mark', 'content' => 'NT$800'],
+            (object) ['id' => 'deadline', 'type' => 'text', 'tagName' => 'u', 'content' => '10:30'],
+        ];
+        $before = serialize($doc);
+
+        $this->validator()->validate($doc);
+
+        self::assertSame($before, serialize($doc));
+    }
+
+    public function test_list_numbering_attributes_are_accepted_without_mutating_the_document(): void
+    {
+        $doc = $this->document();
+        $doc->root->children = [(object) [
+            'id' => 'agenda', 'type' => 'section', 'tagName' => 'ol',
+            'attributes' => (object) ['start' => '+2147483647', 'reversed' => 'Reversed'],
+            'children' => [(object) [
+                'id' => 'check-in', 'type' => 'text', 'tagName' => 'li',
+                'attributes' => (object) ['value' => '-2147483648'],
+            ]],
+        ]];
+        $before = serialize($doc);
+
+        $this->validator()->validate($doc);
+
+        self::assertSame($before, serialize($doc));
+    }
+
+    public function test_section_alignment_is_accepted_in_base_and_responsive_styles(): void
+    {
+        $doc = $this->document();
+        $doc->root->style->{'margin-inline'} = 'auto';
+        $doc->root->responsiveStyles->tablet = (object) ['margin-inline' => '0px auto'];
+        $doc->root->responsiveStyles->mobile->{'margin-inline'} = 'auto 0px';
+        $before = serialize($doc);
+
+        $this->validator()->validate($doc);
+
+        self::assertSame($before, serialize($doc));
+    }
+
     #[DataProvider('invalidFields')]
     public function test_invalid_fields_are_rejected_without_mutating_the_document(array $path, mixed $value): void
     {
@@ -82,6 +130,15 @@ final class SigilDocumentValidatorTest extends TestCase
         yield 'positive focus order on a table' => [['root', 'children'], [(object) [
             'id' => 'scroll', 'type' => 'section', 'tagName' => 'div', 'attributes' => (object) ['data-table-block' => 'v1', 'tabindex' => '2'],
         ]]];
+        foreach ([
+            ['ul', 'start', '4'], ['ol', 'value', '4'], ['li', 'reversed', ''],
+            ['ol', 'reversed', 'false'], ['ol', 'start', '2147483648'], ['li', 'value', '-2147483649'],
+            ['ol', 'start', '1.5'], ['li', 'value', "4\n"], ['li', 'value', 4],
+        ] as $index => [$tag, $name, $value]) {
+            yield "invalid list numbering $index" => [['root', 'children'], [(object) [
+                'id' => 'agenda', 'type' => 'section', 'tagName' => $tag, 'attributes' => (object) [$name => $value],
+            ]]];
+        }
         yield 'attributes list' => [['root', 'attributes'], []];
         yield 'style list' => [['root', 'style'], []];
         yield 'responsive list' => [['root', 'responsiveStyles'], []];
@@ -133,6 +190,7 @@ final class SigilDocumentValidatorTest extends TestCase
         }
         yield 'numeric CSS value' => [['root', 'style'], (object) ['width' => 100]];
         yield 'border side unsafe tokens' => [['root', 'style'], (object) ['border-left' => '1px solid url(sample.png)']];
+        yield 'conflicting grid fill directions' => [['root', 'style'], (object) ['grid-auto-flow' => 'row column']];
         yield 'background image URL' => [['root', 'style'], (object) ['background-image' => 'url(sample.png)']];
         yield 'URL mixed into a gradient' => [['root', 'style'], (object) ['background-image' => 'linear-gradient(red, blue), url(sample.png)']];
         yield 'non-image CSS value' => [['root', 'style'], (object) ['background-image' => 'red']];
@@ -167,6 +225,17 @@ final class SigilDocumentValidatorTest extends TestCase
     {
         $doc = $this->document();
         $doc->root = $this->mobilePicture();
+        $before = serialize($doc);
+        $this->validator()->validate($doc);
+        self::assertSame($before, serialize($doc));
+    }
+
+    public function test_managed_picture_accepts_a_tablet_source_alongside_mobile(): void
+    {
+        $doc = $this->document();
+        $doc->root = $this->mobilePicture();
+        $tablet = (object) ['id' => 'tablet', 'type' => 'section', 'tagName' => 'source', 'attributes' => (object) ['data-mobile-image' => 'v1', 'media' => '(max-width: 768px)', 'srcset' => '/tablet.webp']];
+        array_splice($doc->root->children, 1, 0, [$tablet]);
         $before = serialize($doc);
         $this->validator()->validate($doc);
         self::assertSame($before, serialize($doc));
@@ -215,8 +284,10 @@ final class SigilDocumentValidatorTest extends TestCase
         $doc = $this->document();
         $doc->root->style = (object) [
             'font-family' => '"Open Sans", ui-sans-serif, system-ui, sans-serif',
+            'text-wrap-style' => 'balance',
             'background' => 'linear-gradient(135deg, #f8fafc 0%, #eef2ff 52%, #f5f3ff 100%)',
             'grid-template-columns' => 'repeat(3, minmax(0, 1fr))',
+            'grid-auto-flow' => 'row dense',
             'padding' => 'clamp(1rem, 4vw, 3rem) 2rem',
             'width' => 'calc(100% - 2rem)',
             'transform' => 'translateY(-0.75rem)',

@@ -1,6 +1,7 @@
 import {
   createTypeRegistry,
   findComponentPath,
+  getEffectiveStyle,
   type ComponentNode,
   type RichTextResolver,
   type TypeRegistry,
@@ -10,6 +11,8 @@ import { acceptsFlowComponents } from './flow-container.js'
 import { photoSourceIdentity } from './figure-caption.js'
 import { attribute } from './link-destination.js'
 import { hasEditableReorderPath } from './native-list.js'
+import { isGrid } from './grid-columns.js'
+import { albumDevices } from './photo-album-layout.js'
 
 type PhotoOptions = { richText?: Pick<RichTextResolver, 'supports'>; registry?: TypeRegistry }
 const nativeTypes = createTypeRegistry()
@@ -37,7 +40,19 @@ export function readReorderPhoto(
     return null
   const caption = figure.children.find((child) => tag(child, options) === 'figcaption')
   if (figure.children.length !== (caption ? 2 : 1)) return null
-  let image = figure.children.find((child) => child !== caption)
+  const image = readPhotoImage(
+    figure.children.find((child) => child !== caption),
+    options,
+  )
+  if (!image) return null
+  return { image, caption: caption && !isOpaqueComponent(caption, options) ? caption : undefined }
+}
+
+export function readPhotoImage(
+  source: ComponentNode | undefined,
+  options: PhotoOptions = {},
+): ComponentNode | null {
+  let image = source
   if (!image) return null
   if (tag(image, options) === 'a') {
     if (isOpaqueComponent(image, options) || image.content?.trim() || image.children?.length !== 1)
@@ -70,7 +85,7 @@ export function readReorderPhoto(
     isOpaqueComponent(image, options)
   )
     return null
-  return { image, caption: caption && !isOpaqueComponent(caption, options) ? caption : undefined }
+  return image
 }
 
 function locateAlbumPhoto(
@@ -152,4 +167,15 @@ export function readAlbumPhoto(
 export function readAlbumOrder(root: ComponentNode, imageId: string, options: PhotoOptions = {}) {
   const photo = locateAlbumPhoto(root, imageId, options, true)
   return photo && { albumId: photo.album.id, figureId: photo.figure.id, imageId }
+}
+
+export function readAlbumLayoutTarget(
+  root: ComponentNode,
+  imageId: string,
+  options: PhotoOptions = {},
+) {
+  const album = locateAlbumPhoto(root, imageId, options, false)?.album
+  return album && albumDevices.every((device) => isGrid(getEffectiveStyle(album, device).display))
+    ? album
+    : null
 }

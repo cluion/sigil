@@ -9,6 +9,7 @@ import {
 import { canMoveComponent, openMoveDialog, type MoveDialogOptions } from '../src/move-dialog.js'
 import { setImageLink } from '../src/image-link.js'
 import { setMobileImageSource } from '../src/mobile-image-source.js'
+import { rememberTransferDestination } from '../src/transfer-destination-history.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -44,7 +45,7 @@ function setup(
   const position = dialog.querySelector<HTMLSelectElement>('.sigil-move-position')!
   const before = dialog.querySelector<HTMLSelectElement>('.sigil-move-before')!
   const confirm = dialog.querySelector<HTMLButtonElement>('.sigil-move-confirm')!
-  const preview = dialog.querySelector<HTMLElement>('[role=status]')!
+  const preview = dialog.querySelector<HTMLElement>('.sigil-move-preview')!
   return {
     engine,
     dialog,
@@ -71,6 +72,179 @@ function query(el: HTMLInputElement, value: string) {
   el.value = value
   el.dispatchEvent(new Event('input'))
 }
+
+describe('上次目的地', () => {
+  const recent = (dialog: HTMLDialogElement) =>
+    dialog.querySelector<HTMLButtonElement>('.sigil-transfer-last-destination')!
+
+  function reopen({ engine, trigger }: ReturnType<typeof setup>, id: string, mode?: 'copy') {
+    engine.select(id)
+    const close = openMoveDialog({ engine, id, trigger, mode })
+    cleanups.push(close)
+    const dialog = document.querySelector<HTMLDialogElement>('.sigil-move-dialog')!
+    return {
+      close,
+      recent: recent(dialog),
+      search: dialog.querySelector<HTMLInputElement>('.sigil-move-search')!,
+      destination: dialog.querySelector<HTMLSelectElement>('.sigil-move-destination')!,
+      position: dialog.querySelector<HTMLSelectElement>('.sigil-move-position')!,
+      confirm: dialog.querySelector<HTMLButtonElement>('.sigil-move-confirm')!,
+    }
+  }
+
+  it('重用最近成功的容器，清除搜尋並把焦點交給插入位置', () => {
+    const session = setup([container('source'), container('next'), container('活動資訊')])
+    expect(recent(session.dialog).hidden).toBe(true)
+    change(session.destination, '活動資訊')
+    session.confirm.click()
+    const beforeCopy = session.engine.getTree()
+    const second = reopen(session, 'next', 'copy')
+    expect(second.recent.hidden).toBe(false)
+    expect(second.recent.textContent).toBe('上次目的地 · 頁面 › 活動資訊')
+    query(second.search, '找不到的容器')
+    expect(second.destination.disabled).toBe(true)
+    second.recent.click()
+    expect(second.search.value).toBe('')
+    expect(second.destination.value).toBe('活動資訊')
+    expect(document.activeElement).toBe(second.position)
+    expect(session.engine.getTree()).toBe(beforeCopy)
+    change(second.position, 'first')
+    second.confirm.click()
+    const copied = findNode(session.engine.getTree(), '活動資訊')!.children!
+    expect(copied.map((node) => node.id)).toEqual([session.engine.getSelection(), 'source'])
+    session.engine.undo()
+    expect(session.engine.getTree()).toBe(beforeCopy)
+  })
+
+  it('取消的選擇不會覆蓋紀錄，鎖定後立即收起無效目的地', () => {
+    const session = setup([
+      container('source'),
+      container('next'),
+      container('活動資訊'),
+      container('其他內容'),
+    ])
+    change(session.destination, '活動資訊')
+    session.confirm.click()
+    const canceled = reopen(session, 'next')
+    change(canceled.destination, '其他內容')
+    canceled.close()
+
+    const opened = reopen(session, 'next')
+    expect(opened.recent.textContent).toContain('活動資訊')
+    opened.recent.focus()
+    session.engine.update('活動資訊', { locked: true })
+    expect(opened.recent.hidden).toBe(true)
+    expect(document.activeElement).toBe(opened.search)
+    const locked = session.engine.getTree()
+    opened.recent.click()
+    expect(session.engine.getTree()).toBe(locked)
+    expect(opened.destination.value).toBe('頁面')
+    opened.close()
+
+    const independent = setup([container('source'), container('活動資訊')])
+    expect(recent(independent.dialog).hidden).toBe(true)
+  })
+
+  it('保留五個不重複的目的地，改名或鎖定時更新清單與焦點', () => {
+    const ids = ['場地一', '場地二', '場地三', '場地四', '場地五', '場地六']
+    const session = setup([container('source'), ...ids.map((id) => container(id))])
+    session.close()
+    for (const id of ids) rememberTransferDestination(session.engine, id)
+    rememberTransferDestination(session.engine, '場地二')
+    const reopened = reopen(session, 'source', 'copy')
+    const details = document.querySelector<HTMLDetailsElement>(
+      '.sigil-move-dialog .sigil-transfer-recent-destinations',
+    )!
+    const chooser = () => Array.from(details.querySelectorAll('button'))
+    expect(reopened.recent.textContent).toBe('上次目的地 · 頁面 › 場地二')
+    expect(chooser().map((button) => button.textContent)).toEqual([
+      '頁面 › 場地六',
+      '頁面 › 場地五',
+      '頁面 › 場地四',
+      '頁面 › 場地三',
+    ])
+    details.open = true
+    chooser()[1]!.focus()
+    session.engine.update('場地五', { name: '晚場會場' })
+    expect(document.activeElement).toBe(chooser()[1])
+    expect(document.activeElement?.textContent).toBe('頁面 › 晚場會場')
+    session.engine.update('場地五', { locked: true })
+    expect(chooser().some((button) => button.textContent?.includes('晚場會場'))).toBe(false)
+    expect(document.activeElement).toBe(details.querySelector('summary'))
+  })
+})
+
+describe('目的地搜尋的鍵盤操作', () => {
+  const key = (target: HTMLElement, value: string, options: KeyboardEventInit = {}) => {
+    const event = new KeyboardEvent('keydown', {
+      key: value,
+      bubbles: true,
+      cancelable: true,
+      ...options,
+    })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+
+  it('從搜尋跳到結果或下一個欄位，保留多個參照供選擇', () => {
+    const { engine, search, destination, position, dialog, before, confirm } = setup([
+      container('source'),
+      container(
+        '展區',
+        Array.from({ length: 8 }, (_, index) => container('展桌 ' + (index + 1))),
+      ),
+    ])
+    const original = engine.getTree()
+    expect(search.getAttribute('aria-keyshortcuts')).toBe('ArrowDown Enter')
+    query(search, '沒有結果')
+    expect(key(search, 'Enter')).toBe(true)
+    expect(document.activeElement).toBe(search)
+    query(search, '展區')
+    expect(key(search, 'ArrowDown')).toBe(true)
+    expect(document.activeElement).toBe(destination)
+    search.focus()
+    expect(key(search, 'Enter')).toBe(true)
+    expect(document.activeElement).toBe(position)
+    change(position, 'before')
+
+    const anchorSearch = dialog.querySelector<HTMLInputElement>('.sigil-move-before-search')!
+    anchorSearch.focus()
+    query(anchorSearch, '展桌')
+    expect(key(anchorSearch, 'Enter')).toBe(true)
+    expect(document.activeElement).toBe(before)
+    expect(before.value).toBe('')
+    anchorSearch.focus()
+    query(anchorSearch, '展桌 3')
+    expect(key(anchorSearch, 'Enter')).toBe(true)
+    expect(document.activeElement).toBe(confirm)
+    expect(key(confirm, 'Enter', { repeat: true })).toBe(true)
+    expect(engine.getTree()).toBe(original)
+    confirm.click()
+    expect(
+      findNode(engine.getTree(), '展區')
+        ?.children?.slice(0, 4)
+        .map((child) => child.id),
+    ).toEqual(['展桌 1', '展桌 2', 'source', '展桌 3'])
+  })
+
+  it('等輸入法確認完畢才接管搜尋快捷鍵', async () => {
+    const { dialog, search, position } = setup([container('source'), container('展區')])
+    search.dispatchEvent(new CompositionEvent('compositionstart'))
+    query(search, '展區')
+    expect(key(search, 'Enter')).toBe(false)
+    expect(document.activeElement).toBe(search)
+
+    search.dispatchEvent(new CompositionEvent('compositionend'))
+    expect(key(search, 'Enter')).toBe(false)
+    expect(document.activeElement).toBe(search)
+    dialog.dispatchEvent(new Event('cancel', { cancelable: true }))
+    expect(dialog.isConnected).toBe(true)
+
+    await new Promise<void>((resolve) => setTimeout(resolve, 0))
+    expect(key(search, 'Enter')).toBe(true)
+    expect(document.activeElement).toBe(position)
+  })
+})
 
 describe('辨認目的地與放置位置', () => {
   function heading(id: string, content: string): ComponentNode {

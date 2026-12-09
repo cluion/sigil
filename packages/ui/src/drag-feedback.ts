@@ -13,6 +13,7 @@ const words = {
   outside_layers: ['拖到圖層樹選擇位置', 'Drag over the Layers panel to place it'],
   outside_both: ['拖到畫布或圖層樹放置', 'Drop on the canvas or in Layers'],
   block: ['區塊', 'Block'],
+  copy: ['複製「{name}」', 'Copy {name}'],
 } as const
 
 const styles = `
@@ -42,6 +43,7 @@ export function createDragFeedback(
   anchor: HTMLElement,
   i18n?: I18n,
   surface: DragSurface = 'canvas',
+  copying = false,
 ) {
   const doc = anchor.ownerDocument
   const win = doc.defaultView!
@@ -97,6 +99,9 @@ export function createDragFeedback(
   }
 
   return {
+    setCopying(value: boolean) {
+      copying = value
+    },
     cursor(next: string) {
       const body = doc.body
       inlineCursor ??= body.style.cursor
@@ -111,7 +116,8 @@ export function createDragFeedback(
       outsideSurface = surface,
     ) {
       if (!root) create()
-      const title = label || t('block', '')
+      const block = label || t('block', '')
+      const title = copying ? t('copy', block) : block
       const message = t(
         placement === 'outside' && outsideSurface !== 'canvas'
           ? `outside_${outsideSurface}`

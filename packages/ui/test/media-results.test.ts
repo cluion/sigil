@@ -52,6 +52,58 @@ it('同名照片可依安全檔名搜尋並識別，查看大圖保留原選取�
   expect(card.getAttribute('aria-labelledby')).toBe(r.grid.querySelector('.sigil-media-name')?.id)
 })
 
+it('可用原圖尺寸區分同名照片，缺少完整尺寸的縮圖維持未知方向', () => {
+  const r = mount()
+  const gallery = [
+    {
+      id: 'west',
+      name: '版畫',
+      url: '/photos/west.png',
+      thumbUrl: '/thumb/west.png',
+      width: 1200,
+      height: 800,
+    },
+    {
+      id: 'east',
+      name: '版畫',
+      url: '/photos/east.png',
+      thumbUrl: '/thumb/east.png',
+      width: 800,
+      height: 1200,
+    },
+    {
+      id: 'legacy',
+      name: '版畫',
+      url: '/photos/legacy.png',
+      thumbUrl: '/thumb/legacy.png',
+      width: 800,
+    },
+  ].map((item) => indexAsset(item))
+  expect(gallery.map(({ shape }) => shape)).toEqual(['landscape', 'portrait', 'unknown'])
+  expect(r.render(gallery, '版畫 1200x800')).toBe(1)
+  expect(r.grid.querySelector('img')?.getAttribute('src')).toBe('/thumb/west.png')
+  expect(r.grid.querySelector('.sigil-media-dimensions')?.textContent).toBe('1200 × 800 px')
+  expect(r.previewAt(0)?.item.url).toBe('/photos/west.png')
+  expect(r.render(gallery, '800×1200')).toBe(1)
+  expect(r.previewAt(0)?.item.url).toBe('/photos/east.png')
+})
+
+it('切換排序時保留原始順序，並只掛載新順序的第一批照片', () => {
+  const r = mount()
+  const items = Array.from({ length: 80 }, (_, index) =>
+    indexAsset({ id: String(index), url: `/photo-${index}.png`, width: index + 1, height: 100 }),
+  )
+  r.render(items, '')
+  expect(r.previewAt(0)?.item.id).toBe('0')
+  r.render(items, '', undefined, 'resolution')
+  expect(r.previewAt(0)?.item.id).toBe('79')
+  expect(r.grid.childElementCount).toBe(36)
+  expect(r.grid.querySelector('button[tabindex="0"]')?.getAttribute('data-media-index')).toBe('0')
+  r.render(items, '')
+  expect(r.previewAt(0)?.item.id).toBe('0')
+  expect(r.grid.childElementCount).toBe(36)
+})
+
 it('大圖可跨過尚未掛載的縮圖，返回同張只補所需批次並接回鍵盤焦點', () => {
   const r = mount()
   const gallery = Array.from({ length: 200 }, (_, index) => ({

@@ -53,7 +53,7 @@ async function picture(page: Page, info: TestInfo, name: string) {
 test.describe('原生畫布選取文字格式', () => {
   test.use({ viewport: { width: 1440, height: 900 } })
 
-  test('反白字詞可用粗體與斜體，保留草稿與選取，儲存及離線匯出包含原生標記', async ({
+  test('反白字詞可疊加原生文字格式和重點標示，儲存及離線匯出保留標記', async ({
     page,
     browser,
   }, info) => {
@@ -83,6 +83,42 @@ test.describe('原生畫布選取文字格式', () => {
     await expectMarks(notes, words, true, true)
     await expect(italic).toHaveAttribute('aria-pressed', 'true')
     await expectSelection(notes, words)
+    const strike = dock.getByRole('button', { name: '刪除線', exact: true })
+    await strike.press('Space')
+    await expect(notes.locator('s')).toHaveText([words])
+    await expect(notes.locator('s')).toHaveCSS('text-decoration-line', 'line-through')
+    await expect(strike).toHaveAttribute('aria-pressed', 'true')
+    await expectSelection(notes, words)
+    await strike.click()
+    await expect(notes.locator('s')).toHaveCount(0)
+    await expectMarks(notes, words, true, true)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(notes.locator('s')).toHaveText([words])
+    await expectSelection(notes, words)
+    const highlight = dock.getByRole('button', { name: '標示重點', exact: true })
+    await expect(highlight).toHaveAttribute('aria-pressed', 'false')
+    await highlight.press('Space')
+    await expect(notes.locator('mark')).toHaveText([words])
+    await expect(highlight).toHaveAttribute('aria-pressed', 'true')
+    await expectSelection(notes, words)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(notes.locator('mark')).toHaveCount(0)
+    await expect(notes.locator('s')).toHaveText([words])
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    await expect(notes.locator('mark')).toHaveText([words])
+    await expectSelection(notes, words)
+    const underline = dock.getByRole('button', { name: '底線', exact: true })
+    await expect(underline).toHaveAttribute('aria-pressed', 'false')
+    await underline.press('Space')
+    await expect(underline).toHaveAttribute('aria-pressed', 'true')
+    await expect(notes.locator('u')).toHaveText([words])
+    await expect(notes.locator('u')).toHaveCSS('text-decoration-line', 'underline')
+    await underline.click()
+    await expect(notes.locator('u')).toHaveCount(0)
+    await expect(notes.locator('mark')).toHaveText([words])
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(notes.locator('u')).toHaveText([words])
+    await expectSelection(notes, words)
     expect(await otherRow!.evaluate((el) => el.isConnected)).toBe(true)
     await picture(page, info, 'desktop-inline-format')
     await button(page, '完成編輯').click()
@@ -93,8 +129,13 @@ test.describe('原生畫布選取文字格式', () => {
     await page.reload()
     await expect(notes).toHaveText(fullText)
     await expectMarks(notes, words, true, true)
+    await expect(notes.locator('s')).toHaveText([words])
+    await expect(notes.locator('mark')).toHaveText([words])
+    await expect(notes.locator('u')).toHaveText([words])
     await button(page, '預覽').click()
     await expectMarks(notes, words, true, true)
+    await expect(notes.locator('mark')).toHaveText([words])
+    await expect(notes.locator('u')).toHaveCSS('text-decoration-line', 'underline')
     await button(page, '編輯').click()
     await button(page, '匯出').click()
     const download = page.waitForEvent('download')
@@ -109,6 +150,10 @@ test.describe('原生畫布選取文字格式', () => {
       const paragraph = exported.locator('p').filter({ hasText: fullText })
       await expect(paragraph).toHaveText(fullText)
       await expectMarks(paragraph, words, true, true)
+      await expect(paragraph.locator('s')).toHaveText([words])
+      await expect(paragraph.locator('mark')).toHaveText([words])
+      await expect(paragraph.locator('u')).toHaveText([words])
+      await expect(paragraph.locator('u')).toHaveCSS('text-decoration-line', 'underline')
       await expect(exported.getByRole('listitem')).toHaveText(['領取工具', '核對作品'])
     } finally {
       await reader.close()
@@ -127,6 +172,8 @@ test.describe('原生畫布選取文字格式', () => {
     for (let i = 0; i < 'agenda'.length; i++) await page.keyboard.press('Shift+ArrowLeft')
     const bold = controls(page, true).getByRole('button', { name: 'Bold', exact: true })
     const italic = controls(page, true).getByRole('button', { name: 'Italic', exact: true })
+    const strike = controls(page, true).getByRole('button', { name: 'Strikethrough', exact: true })
+    await expect(strike).toHaveAttribute('aria-pressed', 'false')
     await expect(bold).toHaveAttribute('aria-keyshortcuts', 'Control+b Meta+b')
     await expect(italic).toHaveAttribute('aria-keyshortcuts', 'Control+i Meta+i')
     await page.keyboard.press('ControlOrMeta+b')
@@ -148,7 +195,33 @@ test.describe('原生畫布選取文字格式', () => {
     await expect(italic).toHaveAttribute('aria-pressed', 'true')
     await italic.click()
     await expectMarks(title, 'agenda', false, false)
+    const highlight = controls(page, true).getByRole('button', {
+      name: 'Highlight text',
+      exact: true,
+    })
+    await highlight.click()
+    await expect(title.locator('mark')).toHaveText('agenda')
+    await expectSelection(title, 'agenda')
+    await highlight.click()
+    await expect(title.locator('mark')).toHaveCount(0)
     await expect(title).toHaveText('Workshop agenda')
+    const underline = controls(page, true).getByRole('button', { name: 'Underline', exact: true })
+    for (const mark of [bold, italic, underline, strike, highlight]) await mark.click()
+    const clear = controls(page, true).getByRole('button', {
+      name: 'Clear formatting',
+      exact: true,
+    })
+    await clear.press('Space')
+    await expect(title.locator('strong,em,u,s,mark')).toHaveCount(0)
+    await expectSelection(title, 'agenda')
+    await expect(clear).toBeHidden()
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(title.locator('strong,em,u,s,mark')).toHaveCount(5)
+    await expectSelection(title, 'agenda')
+    await expect(clear).toBeVisible()
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    await expect(title.locator('strong,em,u,s,mark')).toHaveCount(0)
+    await expectSelection(title, 'agenda')
     expect(errors).toEqual([])
   })
 
@@ -209,7 +282,7 @@ test.describe('原生畫布選取文字格式', () => {
     expect(errors).toEqual([])
   })
 
-  test('可對既有文字連結套用格式，保留原網址與既有回跳錨點', async ({ page }) => {
+  test('既有文字連結可套用及清除格式，並保留網址和錨點', async ({ page }) => {
     const errors = await prepareDemo(page)
     await page.goto('/fixtures/viewport-sdk.html?named-link')
     const link = page.frameLocator('iframe[title="Canvas"]').locator('a[data-sigil-id="outbound"]')
@@ -217,6 +290,13 @@ test.describe('原生畫布選取文字格式', () => {
     await selectText(page, 8, 15)
     await page.keyboard.press('ControlOrMeta+i')
     await expectMarks(link, 'details', false, true)
+    await expectSelection(link, 'details')
+    await controls(page, true).getByRole('button', { name: 'Bold', exact: true }).click()
+    await expectMarks(link, 'details', true, true)
+    await controls(page, true)
+      .getByRole('button', { name: 'Clear formatting', exact: true })
+      .click()
+    await expectMarks(link, 'details', false, false)
     await expectSelection(link, 'details')
     await controls(page, true).getByRole('button', { name: 'Done editing', exact: true }).click()
     await expect(link).toHaveAttribute('href', '#fees')
@@ -229,7 +309,7 @@ test.describe('原生畫布選取文字格式', () => {
 
 test.describe('320px 觸控文字格式', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
-  test('清單反白後可點按粗體與斜體，保留原清單及可見的編輯畫布', async ({ page }, info) => {
+  test('清單反白後可觸控套用文字格式和重點標示，並保留可見的編輯畫布', async ({ page }, info) => {
     const { rows, errors } = await openListStudio(page, ['請先核對時間', '準時報到'])
     await startEditing(page, rows.first(), true)
     await selectText(page, 2, 4)
@@ -239,6 +319,9 @@ test.describe('320px 觸控文字格式', () => {
       '完成編輯',
       '粗體',
       '斜體',
+      '底線',
+      '刪除線',
+      '標示重點',
       '新增下一項',
       '加入連結',
       '取消編輯',
@@ -253,6 +336,35 @@ test.describe('320px 觸控文字格式', () => {
     await expectSelection(rows.first(), '核對')
     await dock.getByRole('button', { name: '斜體' }).tap()
     await expectMarks(rows.first(), '核對', true, true)
+    await dock.getByRole('button', { name: '底線', exact: true }).tap()
+    await expect(rows.first().locator('u')).toHaveText(['核對'])
+    await dock.getByRole('button', { name: '刪除線' }).tap()
+    await expect(rows.first().locator('s')).toHaveText(['核對'])
+    await dock.getByRole('button', { name: '標示重點' }).tap()
+    await expect(rows.first().locator('mark')).toHaveText(['核對'])
+    await expectSelection(rows.first(), '核對')
+    const actions = await expectTouchActions(page, dock, [
+      '完成編輯',
+      '粗體',
+      '斜體',
+      '底線',
+      '刪除線',
+      '標示重點',
+      '清除格式',
+      '加入連結',
+      '取消編輯',
+    ])
+    expect(actions.find(({ name }) => name === '清除格式')!.rect.y).toBe(
+      actions.find(({ name }) => name === '底線')!.rect.y,
+    )
+    expect((await frame.boundingBox())!.height).toBeGreaterThan(100)
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('underline-inline-format-320.png') })
+    const clear = dock.getByRole('button', { name: '清除格式', exact: true })
+    await clear.tap()
+    await expect(rows.first().locator('strong,em,u,s,mark')).toHaveCount(0)
+    await expect(clear).toBeHidden()
+    await expectSelection(rows.first(), '核對')
     await expect(rows).toHaveText(['請先核對時間', '準時報到'])
     expect(errors).toEqual([])
   })

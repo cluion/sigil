@@ -1,18 +1,41 @@
-import type { ComponentNode, ResponsiveDevice, SigilDocMeta, Style } from '../model/types.js'
+import type {
+  ComponentNode,
+  PageMetadataPatch,
+  ResponsiveDevice,
+  SigilDoc,
+  SigilDocMeta,
+  Style,
+} from '../model/types.js'
 import { insertNode, removeNode, updateNode, moveNode, findNode, createId } from '../model/index.js'
 import { acceptsUnwrapIn, canUnwrapContainer } from '../model/unwrap-container.js'
 import { nativeListTag } from '../model/native-list.js'
-import { findComponentPath, updateAlongPath } from '../model/tree.js'
-import { DEVICES, isHiddenOnDevice } from '../model/device-visibility.js'
+import {
+  findComponentPath,
+  htmlAttributeName,
+  updateAlongPath,
+  updateAttributes,
+} from '../model/tree.js'
+import {
+  DEVICES,
+  planLayerVisibility,
+  type LayerVisibilityEdit,
+} from '../model/device-visibility.js'
 import { isValidComponentName } from '../model/component-name.js'
 import { isLinkDestination } from '../model/link-destination.js'
+import { planLinkOpening, type LinkOpeningMode } from '../model/link-opening.js'
 import {
   isPageDirection,
   isPageLanguageTag,
   isPageMetadataText,
+  readPageMetadataUrl,
   readPageIcon,
 } from '../model/page-metadata.js'
-import { isEditableMobileSource, isMobileImageUrl } from '../model/mobile-image.js'
+import {
+  findResponsivePictureSource,
+  isEditableResponsiveImageSource,
+  isMobileImageUrl,
+  readResponsiveImageSource,
+} from '../model/mobile-image.js'
 import { createStylePatch } from '../model/responsive-style.js'
 import type {
   EngineEvent,
@@ -20,7 +43,10 @@ import type {
   HistoryEngine,
   HistoryEntry,
   HistoryKind,
+  ImageSourceFocusEdits,
+  PageFieldEdits,
   Patch,
+  RestoreComponentChanges,
 } from './types.js'
 import { describeChange, sameSnapshot, sameValue, updateKind } from './history.js'
 import { reorderSiblings, siblingMoves } from './reorder.js'
@@ -38,6 +64,7 @@ import {
   appendDeclarations,
   deviceLayer,
   historyStylePatches,
+  restoreStyleLayer,
   type StylePatch,
 } from './style-patches.js'
 
@@ -68,6 +95,9 @@ type VisibilityPatch = NonNullable<
 >['patches'][number]
 type LayerNamePatch = NonNullable<
   Extract<EngineEvent, { type: 'tree' }>['layerNameChanges']
+>['patches'][number]
+type LayerLockPatch = NonNullable<
+  Extract<EngineEvent, { type: 'tree' }>['layerLockChanges']
 >['patches'][number]
 
 function historyTextPatches(from: ComponentNode, to: ComponentNode): TextPatch[] {
@@ -106,6 +136,7 @@ function planAttributeEdits(
     previous: string | undefined,
     parent?: ComponentNode,
   ) => boolean,
+  options: { preserveAttributeCase?: boolean; allowEmptyValue?: boolean } = {},
 ) {
   const forward: AttributePatch[] = []
   const backward: AttributePatch[] = []
@@ -116,17 +147,22 @@ function planAttributeEdits(
     const edit = updates.get(node.id)
     let next = node
     if (edit) {
-      const { name, value } = edit
-      if (typeof name !== 'string') return node
-      const key = name.toLowerCase()
+      const { name: requested, value } = edit
+      if (typeof requested !== 'string') return node
+      const key = requested.toLowerCase()
       const existing = Object.keys(node.attributes ?? {}).filter(
         (attr) => attr.toLowerCase() === key,
       )
-      if (existing.length > 1 || (existing[0] !== undefined && existing[0] !== name)) return node
+      if (
+        existing.length > 1 ||
+        (!options.preserveAttributeCase && existing[0] !== undefined && existing[0] !== requested)
+      )
+        return node
+      const name = existing[0] ?? requested
       const previous = node.attributes?.[name]
       if (
         typeof value !== 'string' ||
-        !value ||
+        (!value && !options.allowEmptyValue) ||
         previous === value ||
         !accepts(node, key, value, previous, parent)
       )
@@ -160,6 +196,196 @@ function planLinkAttributes(
       key === 'id' ||
       (key === 'href' && node.tagName?.toLowerCase() === 'a' && value.startsWith('#')),
   )
+}
+
+function planImageAltAttributes(root: ComponentNode, updates: ReadonlyMap<string, string>) {
+  const attributes = new Map(Array.from(updates, ([id, value]) => [id, { name: 'alt', value }]))
+  return planAttributeEdits(
+    root,
+    attributes,
+    blocksNavigationUpdate,
+    (node, key, value) =>
+      key === 'alt' &&
+      (node.tagName?.toLowerCase() ?? (node.type === 'image' ? 'img' : undefined)) === 'img' &&
+      !node.children?.length &&
+      (value === '' || !!value.trim()),
+    { preserveAttributeCase: true, allowEmptyValue: true },
+  )
+}
+
+const nonEntryInputTypes = new Set(['hidden', 'button', 'reset', 'submit', 'image'])
+
+function planFormFieldSettings(
+  expectedRoot: ComponentNode,
+  updates: ReadonlyMap<string, { name?: string; required?: boolean }>,
+): ReturnType<typeof planAttributeEdits> {
+  const forward: AttributePatch[] = []
+  const backward: AttributePatch[] = []
+  let found = 0
+  function visit(node: ComponentNode): ComponentNode {
+    if (blocksNavigationUpdate(node)) return node
+    const edit = updates.get(node.id)
+    if (!edit) return editChildren(node, visit)
+    const tag = node.tagName?.toLowerCase()
+    const keys = Object.keys(node.attributes ?? {})
+    const typeKey = keys.find((key) => htmlAttributeName(key) === 'type')
+    const type = typeKey ? (node.attributes?.[typeKey]?.toLowerCase() ?? '') : ''
+    if (
+      (tag !== 'input' && tag !== 'select' && tag !== 'textarea') ||
+      (tag === 'input' && nonEntryInputTypes.has(type)) ||
+      (edit.name !== undefined &&
+        (typeof edit.name !== 'string' || /[\p{Cc}\p{Cs}]/u.test(edit.name))) ||
+      (edit.required !== undefined &&
+        (typeof edit.required !== 'boolean' ||
+          (tag === 'input' && (type === 'range' || type === 'color'))))
+    )
+      return node
+
+    const patch: AttributePatch = { type: 'update', id: node.id }
+    const undo: AttributePatch = { type: 'update', id: node.id }
+    const values = [
+      ...(edit.name !== undefined ? [['name', edit.name || undefined] as const] : []),
+      ...(edit.required !== undefined
+        ? [['required', edit.required ? '' : undefined] as const]
+        : []),
+    ]
+    for (const [name, value] of values) {
+      const spellings = keys.filter((key) => htmlAttributeName(key) === name)
+      if (spellings.length > 1) return node
+      const key = spellings[0] ?? name
+      const previous = node.attributes?.[key]
+      if (previous === value || (name === 'required' && value === '' && previous !== undefined))
+        continue
+      if (value === undefined) patch.removeAttributes = [...(patch.removeAttributes ?? []), key]
+      else (patch.attrs ??= {})[key] = value
+      if (previous === undefined) undo.removeAttributes = [...(undo.removeAttributes ?? []), key]
+      else (undo.attrs ??= {})[key] = previous
+    }
+    found++
+    if (!patch.attrs && !patch.removeAttributes?.length) return node
+    forward.push(patch)
+    backward.push(undo)
+    const next = { ...node }
+    updateAttributes(next, patch.attrs, patch.removeAttributes)
+    return next
+  }
+  const tree = visit(expectedRoot)
+  if (found !== updates.size || !forward.length) return
+  return { tree, forward, backward }
+}
+
+function planImageSourceEdits(
+  expectedRoot: ComponentNode,
+  source: string,
+  replacement: string,
+  targets: ReadonlyMap<string, string>,
+  focus?: ImageSourceFocusEdits,
+  alt?: { imageId: string; value: string },
+) {
+  if (!source || source === replacement || !targets.size || !isMobileImageUrl(replacement)) return
+  const updates = new Map(Array.from(targets, ([id, name]) => [id, { name, value: replacement }]))
+  const editableImages = new Set<string>()
+  const edit = planAttributeEdits(
+    expectedRoot,
+    updates,
+    blocksNavigationUpdate,
+    (node, key, _value, previous, parent) => {
+      if (previous !== source) return false
+      const fallback = parent?.children?.at(-1)
+      const image = key === 'src' ? node : fallback
+      const variant = key === 'srcset' ? readResponsiveImageSource(node)?.device : undefined
+      const accepted =
+        key === 'src'
+          ? node.type === 'image' &&
+            (node.tagName ?? 'img').toLowerCase() === 'img' &&
+            !Object.entries(node.attributes ?? {}).some(
+              ([name, value]) => name.toLowerCase() === 'srcset' && !!value,
+            )
+          : key === 'srcset' &&
+            !!variant &&
+            isEditableResponsiveImageSource(node) &&
+            parent?.tagName?.toLowerCase() === 'picture' &&
+            findResponsivePictureSource(parent, variant) === node &&
+            fallback?.type === 'image' &&
+            !parent.children?.some(blocksNavigationUpdate)
+      if (accepted && (focus || alt) && image && (image.tagName ?? 'img').toLowerCase() === 'img')
+        editableImages.add(image.id)
+      return accepted
+    },
+  )
+  if (!edit) return
+  if (alt) {
+    if (!editableImages.has(alt.imageId)) return
+    const description = planImageAltAttributes(edit.tree, new Map([[alt.imageId, alt.value]]))
+    if (!description) return
+    edit.tree = description.tree
+    edit.forward.push(...description.forward)
+    edit.backward.unshift(...description.backward)
+  }
+  if (focus?.positions.size) {
+    const { device, positions } = focus
+    if (!DEVICES.includes(device)) return
+    for (const [id, point] of positions) {
+      if (
+        !editableImages.has(id) ||
+        !point ||
+        ![point.x, point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 100)
+      )
+        return
+    }
+    function withFocus(node: ComponentNode): ComponentNode {
+      const point = positions.get(node.id)
+      const next = point
+        ? updateNode(
+            node,
+            node.id,
+            createStylePatch(device, 'object-position', `${point.x}% ${point.y}%`),
+          )
+        : node
+      return editChildren(next, withFocus)
+    }
+    edit.tree = withFocus(edit.tree)
+    edit.forward.push(...historyStylePatches(expectedRoot, edit.tree, device))
+    edit.backward.push(...historyStylePatches(edit.tree, expectedRoot, device))
+  }
+  return edit
+}
+
+function planLinkOpenings(root: ComponentNode, ids: ReadonlySet<string>, mode: LinkOpeningMode) {
+  const pending = new Set(ids)
+  const forward: AttributePatch[] = []
+  const backward: AttributePatch[] = []
+  function visit(node: ComponentNode): ComponentNode {
+    if (!pending.size || blocksNavigationUpdate(node)) return node
+    let next = node
+    if (pending.has(node.id)) {
+      const attrs = planLinkOpening(node, mode)
+      if (!attrs) return node
+      pending.delete(node.id)
+      const names = Object.keys(attrs)
+      if (names.length) {
+        const previous: Record<string, string> = {}
+        const removeAttributes: string[] = []
+        for (const name of names) {
+          const value = node.attributes?.[name]
+          if (value === undefined) removeAttributes.push(name)
+          else previous[name] = value
+        }
+        forward.push({ type: 'update', id: node.id, attrs })
+        backward.push({
+          type: 'update',
+          id: node.id,
+          ...(Object.keys(previous).length && { attrs: previous }),
+          ...(removeAttributes.length && { removeAttributes }),
+        })
+        next = { ...node, attributes: { ...node.attributes, ...attrs } }
+      }
+    }
+    return editChildren(next, visit)
+  }
+  const tree = visit(root)
+  if (pending.size || !forward.length) return
+  return { tree, forward, backward }
 }
 
 function editContainerChildren(
@@ -223,9 +449,10 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     reorder?: Reorder
     childPatches?: ChildPatches
     listId?: string
-    styleDevice?: ResponsiveDevice
+    styleDevice?: ResponsiveDevice | 'all'
     visibilityPatches?: { forward: VisibilityPatch[]; backward: VisibilityPatch[] }
     layerNamePatches?: { forward: LayerNamePatch[]; backward: LayerNamePatch[] }
+    layerLockPatches?: { forward: LayerLockPatch[]; backward: LayerLockPatch[] }
   }
   type HistoryFrame = HistoryHints & {
     entry: HistoryEntry
@@ -285,6 +512,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     if (hints?.styleDevice) frame.styleDevice = hints.styleDevice
     if (hints?.visibilityPatches) frame.visibilityPatches = hints.visibilityPatches
     if (hints?.layerNamePatches) frame.layerNamePatches = hints.layerNamePatches
+    if (hints?.layerLockPatches) frame.layerLockPatches = hints.layerLockPatches
     frames.push(frame)
     cursor++
     cachedEntries = undefined
@@ -319,6 +547,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
         if (effects?.styleDevice) batch.styleDevice = effects.styleDevice
         if (effects?.visibilityPatches) batch.visibilityPatches = effects.visibilityPatches
         if (effects?.layerNamePatches) batch.layerNamePatches = effects.layerNamePatches
+        if (effects?.layerLockPatches) batch.layerLockPatches = effects.layerLockPatches
         batch.change = change
         batch.targetId = node?.id ?? null
       } else {
@@ -331,6 +560,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
         delete batch.styleDevice
         delete batch.visibilityPatches
         delete batch.layerNamePatches
+        delete batch.layerLockPatches
         batch.multiple = true
         if (batch.targetId !== node?.id) batch.targetId = null
         batch.change =
@@ -383,6 +613,106 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       )
     }
     return updated === root
+  }
+
+  function applyLayerNames(
+    expectedRoot: ComponentNode,
+    names: ReadonlyMap<string, string>,
+    parentId?: string,
+  ): number {
+    if (root !== expectedRoot || !names?.size) return 0
+    const path = parentId === undefined ? [expectedRoot] : findComponentPath(expectedRoot, parentId)
+    const parent = path.at(-1)
+    if (!parent?.children || path.some((node) => node.locked)) return 0
+
+    const pending = new Map(names)
+    const forward: LayerNamePatch[] = []
+    const backward: LayerNamePatch[] = []
+    let target: ComponentNode | null = null
+    function rename(node: ComponentNode): ComponentNode {
+      const name = pending.get(node.id)
+      if (node.locked || name === undefined || !isValidComponentName(name)) return node
+      pending.delete(node.id)
+      if (name === (node.name ?? '')) return node
+      forward.push({ type: 'update', id: node.id, name })
+      backward.push({ type: 'update', id: node.id, name: node.name ?? '' })
+      target = { ...node, name }
+      return target
+    }
+    function visit(node: ComponentNode): ComponentNode {
+      return node.locked || !pending.size ? node : editChildren(rename(node), visit)
+    }
+    const updated = editChildren(parent, parentId === undefined ? visit : rename)
+    if (pending.size || !forward.length || root !== expectedRoot) return 0
+    const tree =
+      parentId === undefined ? updated : updateAlongPath(expectedRoot, parentId, () => updated)
+    root = tree
+    navigation++
+    if (
+      record('rename', forward.length === 1 ? target : null, undefined, undefined, {
+        layerNamePatches: { forward, backward },
+      })
+    ) {
+      emit(
+        root === tree
+          ? { type: 'tree', tree, layerNameChanges: { from: expectedRoot, patches: forward } }
+          : { type: 'tree', tree: root },
+      )
+    }
+    return root === tree ? forward.length : 0
+  }
+
+  function applyLayerLocks(
+    expectedRoot: ComponentNode,
+    ids: readonly string[],
+    locked: boolean,
+    parentId?: string,
+  ): number {
+    if (root !== expectedRoot || !Array.isArray(ids) || !ids.length || typeof locked !== 'boolean')
+      return 0
+    const pending = new Set(ids)
+    if (pending.size !== ids.length) return 0
+    const path = parentId === undefined ? [expectedRoot] : findComponentPath(expectedRoot, parentId)
+    const parent = path.at(-1)
+    if (!parent?.children || path.some((node) => node.locked)) return 0
+
+    const patches: LayerLockPatch[] = []
+    let target: ComponentNode | null = null
+    function change(node: ComponentNode): ComponentNode {
+      if (!pending.delete(node.id) || !!node.locked === locked) return node
+      patches.push({ type: 'update', id: node.id, locked })
+      target = updateNode(node, node.id, { locked })
+      return target
+    }
+    function visit(node: ComponentNode): ComponentNode {
+      if (!pending.size) return node
+      const updated = change(node)
+      return node.locked ? updated : editChildren(updated, visit)
+    }
+    const next = editChildren(parent, parentId === undefined ? visit : change)
+    if (pending.size || !patches.length || root !== expectedRoot) return 0
+
+    const tree = parentId === undefined ? next : updateAlongPath(expectedRoot, parentId, () => next)
+    root = tree
+    navigation++
+    const backward = patches.map((patch) => ({ ...patch, locked: !locked }))
+    if (
+      record(
+        locked ? 'lock' : 'unlock',
+        patches.length === 1 ? target : null,
+        undefined,
+        undefined,
+        {
+          layerLockPatches: { forward: patches, backward },
+        },
+      )
+    )
+      emit(
+        root === tree
+          ? { type: 'tree', tree, layerLockChanges: { from: expectedRoot, patches } }
+          : { type: 'tree', tree: root },
+      )
+    return root === tree ? patches.length : 0
   }
 
   function navigationEvent(
@@ -493,6 +823,12 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       event.visibilityChanges = {
         from: previous,
         patches: forward ? visibilityPatches.forward : visibilityPatches.backward,
+      }
+    } else if (adjacent?.layerLockPatches) {
+      const { layerLockPatches } = adjacent
+      event.layerLockChanges = {
+        from: previous,
+        patches: forward ? layerLockPatches.forward : layerLockPatches.backward,
       }
     } else if (adjacent?.listId) {
       const patches = listPatches(
@@ -617,6 +953,226 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     )
   }
 
+  function applyLayerVisibility(
+    expectedRoot: ComponentNode,
+    ids: readonly string[],
+    edit: LayerVisibilityEdit,
+    parentId?: string,
+  ): number {
+    if (root !== expectedRoot || !Array.isArray(ids) || !ids.length || !edit) return 0
+    const { hidden, devices } = edit
+    if (
+      (hidden !== undefined && typeof hidden !== 'boolean') ||
+      (devices !== undefined &&
+        (!devices ||
+          typeof devices !== 'object' ||
+          Object.entries(devices).some(
+            ([device, value]) =>
+              !DEVICES.some((key) => key === device) || typeof value !== 'boolean',
+          )))
+    )
+      return 0
+    if (hidden === undefined && (!devices || !Object.keys(devices).length)) return 0
+    const visibility = { hidden, devices }
+    const pending = new Set(ids)
+    if (pending.size !== ids.length) return 0
+    const path = parentId === undefined ? [expectedRoot] : findComponentPath(expectedRoot, parentId)
+    const parent = path.at(-1)
+    if (!parent?.children || path.some((node) => node.locked)) return 0
+
+    const forward: VisibilityPatch[] = []
+    const backward: VisibilityPatch[] = []
+    let target: ComponentNode | null = null
+    function presentation(node: ComponentNode): VisibilityPatch {
+      return { type: 'update', id: node.id, hidden: !!node.hidden, hiddenOn: node.hiddenOn ?? [] }
+    }
+    function change(node: ComponentNode): ComponentNode {
+      if (node.locked || !pending.delete(node.id)) return node
+      const planned = planLayerVisibility(node, visibility)
+      if (!planned) return node
+      const changed = { ...node }
+      if (planned.hidden) changed.hidden = true
+      else delete changed.hidden
+      if (planned.hiddenOn.length) changed.hiddenOn = planned.hiddenOn
+      else delete changed.hiddenOn
+      backward.push(presentation(node))
+      forward.push(presentation(changed))
+      target = changed
+      return changed
+    }
+    function visit(node: ComponentNode): ComponentNode {
+      return node.locked || !pending.size ? node : editChildren(change(node), visit)
+    }
+    const updated = editChildren(parent, parentId === undefined ? visit : change)
+    if (pending.size || !forward.length || root !== expectedRoot) return 0
+
+    const tree =
+      parentId === undefined ? updated : updateAlongPath(expectedRoot, parentId, () => updated)
+    root = tree
+    navigation++
+    if (
+      record('visibility', forward.length === 1 ? target : null, undefined, undefined, {
+        visibilityPatches: { forward, backward },
+      })
+    ) {
+      emit(
+        root === tree
+          ? { type: 'tree', tree, visibilityChanges: { from: expectedRoot, patches: forward } }
+          : { type: 'tree', tree: root },
+      )
+    }
+    return root === tree ? forward.length : 0
+  }
+
+  function historyIndex(id: number): number {
+    if (!Number.isSafeInteger(id)) return -1
+    let low = 0,
+      high = frames.length - 1
+    while (low <= high) {
+      const mid = Math.floor((low + high) / 2),
+        entryId = frames[mid]!.entry.id
+      if (entryId === id) return mid
+      if (entryId < id) low = mid + 1
+      else high = mid - 1
+    }
+    return -1
+  }
+
+  function planRestoredComponent(target: ComponentNode, fields: RestoreComponentChanges) {
+    if (!fields || typeof fields !== 'object') return
+    const updated = { ...target }
+    const patch: Extract<Patch, { type: 'update' }> = { type: 'update', id: target.id }
+    for (const field of ['content', 'name'] as const) {
+      if (!Object.hasOwn(fields, field)) continue
+      const value = fields[field]
+      if (value !== undefined && typeof value !== 'string') return
+      if (field === 'content' && (target.shortcode || target.contentsSource)) return
+      if (target[field] === value) continue
+      if (value === undefined) delete updated[field]
+      else updated[field] = value
+      patch[field] = value ?? ''
+    }
+    for (const device of DEVICES) {
+      const edit = fields.styleLayers?.[device]
+      if (!edit) continue
+      const previous = deviceLayer(target, device)
+      const restored = restoreStyleLayer(previous, edit)
+      if (sameValue(previous ?? {}, restored, true)) continue
+      const hasStyle = Object.keys(restored).length > 0
+      if (device === 'desktop') {
+        if (hasStyle) updated.style = restored
+        else delete updated.style
+      } else {
+        const responsiveStyles = { ...updated.responsiveStyles }
+        if (hasStyle) responsiveStyles[device] = restored
+        else delete responsiveStyles[device]
+        if (Object.keys(responsiveStyles).length) updated.responsiveStyles = responsiveStyles
+        else delete updated.responsiveStyles
+      }
+    }
+    const [stylePatch] = historyStylePatches(target, updated, 'all')
+    const textChanged = Object.keys(patch).length > 2
+    if (!stylePatch && !textChanged) return
+    if (stylePatch) Object.assign(patch, stylePatch)
+    const styleOnly = !!stylePatch && !textChanged
+    const kind = styleOnly ? 'style' : stylePatch ? 'update' : updateKind(fields)
+    return { updated, patch, kind, styleOnly }
+  }
+
+  function restoreComponentChanges(
+    expectedRoot: ComponentNode,
+    id: string,
+    fields: RestoreComponentChanges,
+  ) {
+    if (root !== expectedRoot) return false
+    const path = findComponentPath(root, id)
+    const target = path.at(-1)
+    if (!target || path.some((node) => node.locked)) return false
+    const planned = planRestoredComponent(target, fields)
+    if (!planned || root !== expectedRoot) return false
+    const { updated, patch, kind, styleOnly } = planned
+    const next = updateAlongPath(root, id, () => updated)
+    root = next
+    navigation++
+    return (
+      record(kind, updated, undefined, undefined, styleOnly ? { styleDevice: 'all' } : undefined) &&
+      root === next &&
+      emit({ type: 'patch', patch }) &&
+      root === next
+    )
+  }
+
+  function planPageMetadata(previous: SigilDocMeta | undefined, patch: PageMetadataPatch) {
+    if (!patch || typeof patch !== 'object') return
+    const next = { ...previous }
+    for (const field of ['seoTitle', 'description', 'shareImageAlt'] as const) {
+      if (!Object.hasOwn(patch, field)) continue
+      const value = patch[field]
+      if (value !== undefined && !isPageMetadataText(field, value)) return
+      if (value?.trim()) next[field] = value.trim()
+      else delete next[field]
+    }
+    for (const field of ['canonicalUrl', 'shareImageUrl'] as const) {
+      if (!Object.hasOwn(patch, field)) continue
+      const value = patch[field]
+      if (value !== undefined && typeof value !== 'string') return
+      const input = value?.trim()
+      if (!input) {
+        delete next[field]
+        continue
+      }
+      const url = readPageMetadataUrl(input)
+      if (!url) return
+      next[field] = url
+    }
+    if (Object.hasOwn(patch, 'icon')) {
+      if (patch.icon === undefined) delete next.icon
+      else if (readPageIcon(patch.icon)) next.icon = patch.icon
+      else return
+    }
+    if (Object.hasOwn(patch, 'language')) {
+      if (patch.language !== undefined && typeof patch.language !== 'string') return
+      const language = patch.language?.trim()
+      if (language && !isPageLanguageTag(language)) return
+      if (language) next.language = language
+      else delete next.language
+    }
+    if (Object.hasOwn(patch, 'direction')) {
+      if (patch.direction === undefined) delete next.direction
+      else if (isPageDirection(patch.direction)) next.direction = patch.direction
+      else return
+    }
+    if (sameValue(previous ?? {}, next)) return
+    return { updated: Object.keys(next).length ? next : undefined }
+  }
+
+  function planPageFieldRestore(
+    expected: Pick<SigilDoc, 'root' | 'meta'>,
+    changes: PageFieldEdits,
+  ) {
+    const { root: previous, meta: previousMeta } = expected
+    if (root !== previous || meta !== previousMeta) return
+    const pending = new Map(changes.components)
+    const metadata = changes.metadata && planPageMetadata(previousMeta, changes.metadata)
+    if (changes.metadata && !metadata) return
+    function visit(node: ComponentNode): ComponentNode {
+      if (!pending.size || node.locked) return node
+      const fields = pending.get(node.id)
+      const planned = fields && planRestoredComponent(node, fields)
+      if (planned) pending.delete(node.id)
+      return editChildren(planned?.updated ?? node, visit)
+    }
+    const tree = visit(previous)
+    if (
+      pending.size ||
+      (!metadata && tree === previous) ||
+      root !== previous ||
+      meta !== previousMeta
+    )
+      return
+    return { tree, nextMeta: metadata ? metadata.updated : previousMeta }
+  }
+
   return {
     getTree() {
       return root
@@ -625,37 +1181,33 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return { ...documentFields, ...(meta && { meta }), root }
     },
     updatePageMetadata(expected, patch) {
-      if (meta !== expected || !patch || typeof patch !== 'object') return false
-      const next = { ...meta }
-      for (const field of ['seoTitle', 'description'] as const) {
-        if (!Object.hasOwn(patch, field)) continue
-        const value = patch[field]
-        if (value !== undefined && !isPageMetadataText(field, value)) return false
-        if (value?.trim()) next[field] = value.trim()
-        else delete next[field]
-      }
-      if (Object.hasOwn(patch, 'icon')) {
-        if (patch.icon === undefined) delete next.icon
-        else if (readPageIcon(patch.icon)) next.icon = patch.icon
-        else return false
-      }
-      if (Object.hasOwn(patch, 'language')) {
-        if (patch.language !== undefined && typeof patch.language !== 'string') return false
-        const language = patch.language?.trim()
-        if (language && !isPageLanguageTag(language)) return false
-        if (language) next.language = language
-        else delete next.language
-      }
-      if (Object.hasOwn(patch, 'direction')) {
-        if (patch.direction === undefined) delete next.direction
-        else if (isPageDirection(patch.direction)) next.direction = patch.direction
-        else return false
-      }
-      const updated = Object.keys(next).length ? next : undefined
-      if (sameValue(meta ?? {}, next)) return false
+      if (meta !== expected) return false
+      const planned = planPageMetadata(meta, patch)
+      if (!planned || meta !== expected) return false
+      const { updated } = planned
       meta = updated
       navigation++
       return record('page-metadata', null) && emit({ type: 'metadata' }) && meta === updated
+    },
+    previewPageFields(expected, changes) {
+      const planned = planPageFieldRestore(expected, changes)
+      if (!planned) return
+      const { tree, nextMeta } = planned
+      return { ...documentFields, ...(nextMeta && { meta: nextMeta }), root: tree }
+    },
+    restorePageFields(expected, changes) {
+      const planned = planPageFieldRestore(expected, changes)
+      if (!planned) return false
+      const { tree, nextMeta } = planned
+      const previous = root
+      const previousMeta = meta
+      root = tree
+      meta = nextMeta
+      navigation++
+      if (!record('group', null) || root !== tree || meta !== nextMeta) return false
+      if (tree !== previous && !emit({ type: 'tree', tree })) return false
+      if (nextMeta !== previousMeta && !emit({ type: 'metadata' })) return false
+      return root === tree && meta === nextMeta
     },
     getSelection() {
       return selection
@@ -761,34 +1313,8 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       emit({ type: 'patch', patch: p })
     },
 
-    restoreComponentFields(expectedRoot, id, fields) {
-      if (root !== expectedRoot || !fields || typeof fields !== 'object') return false
-      const path = findComponentPath(root, id)
-      const target = path.at(-1)
-      if (!target || path.some((node) => node.locked)) return false
-      const updated = { ...target }
-      const patch: Extract<Patch, { type: 'update' }> = { type: 'update', id }
-      for (const field of ['content', 'name'] as const) {
-        if (!Object.hasOwn(fields, field)) continue
-        const value = fields[field]
-        if (value !== undefined && typeof value !== 'string') return false
-        if (field === 'content' && (target.shortcode || target.contentsSource)) return false
-        if (target[field] === value) continue
-        if (value === undefined) delete updated[field]
-        else updated[field] = value
-        patch[field] = value ?? ''
-      }
-      if (Object.keys(patch).length === 2) return false
-      const next = updateAlongPath(root, id, () => updated)
-      root = next
-      navigation++
-      return (
-        record(updateKind(fields), updated) &&
-        root === next &&
-        emit({ type: 'patch', patch }) &&
-        root === next
-      )
-    },
+    restoreComponentFields: restoreComponentChanges,
+    restoreComponentChanges,
 
     updateTextContents(updates) {
       if (!updates.size) return
@@ -860,6 +1386,16 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return commitAttributeEdits(expectedRoot, planLinkAttributes(expectedRoot, updates))
     },
 
+    updateImageAltTexts(expectedRoot, updates) {
+      if (root !== expectedRoot || !updates.size) return false
+      return commitAttributeEdits(expectedRoot, planImageAltAttributes(expectedRoot, updates))
+    },
+
+    updateFormFieldSettings(expectedRoot, updates) {
+      if (root !== expectedRoot || !updates.size) return false
+      return commitAttributeEdits(expectedRoot, planFormFieldSettings(expectedRoot, updates))
+    },
+
     updateLinkDestinations(expectedRoot, updates) {
       if (root !== expectedRoot || !updates.size) return false
       const edit = planAttributeEdits(
@@ -875,74 +1411,26 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return commitAttributeEdits(expectedRoot, edit)
     },
 
-    replaceImageSources(expectedRoot, source, replacement, targets, focus) {
-      if (
-        root !== expectedRoot ||
-        !source ||
-        source === replacement ||
-        !targets.size ||
-        !isMobileImageUrl(replacement)
-      )
+    updateLinkOpenings(expectedRoot, ids, mode) {
+      if (root !== expectedRoot || !ids.size || (mode !== 'new-tab' && mode !== 'same-tab'))
         return false
-      const updates = new Map(
-        Array.from(targets, ([id, name]) => [id, { name, value: replacement }]),
-      )
-      const editableImages = new Set<string>()
-      const edit = planAttributeEdits(
+      return commitAttributeEdits(expectedRoot, planLinkOpenings(expectedRoot, ids, mode))
+    },
+
+    replaceImageSources(expectedRoot, source, replacement, targets, focus) {
+      if (root !== expectedRoot) return false
+      return commitAttributeEdits(
         expectedRoot,
-        updates,
-        blocksNavigationUpdate,
-        (node, key, _value, previous, parent) => {
-          if (previous !== source) return false
-          const fallback = parent?.children?.at(-1)
-          const image = key === 'src' ? node : fallback
-          const accepted =
-            key === 'src'
-              ? node.type === 'image' &&
-                (node.tagName ?? 'img').toLowerCase() === 'img' &&
-                !Object.entries(node.attributes ?? {}).some(
-                  ([name, value]) => name.toLowerCase() === 'srcset' && !!value,
-                )
-              : key === 'srcset' &&
-                isEditableMobileSource(node) &&
-                parent?.tagName?.toLowerCase() === 'picture' &&
-                parent.children?.[0] === node &&
-                fallback?.type === 'image' &&
-                !parent.children.some(blocksNavigationUpdate)
-          if (accepted && focus && image && (image.tagName ?? 'img').toLowerCase() === 'img')
-            editableImages.add(image.id)
-          return accepted
-        },
+        planImageSourceEdits(expectedRoot, source, replacement, targets, focus),
       )
-      if (edit && focus?.positions.size) {
-        const { device, positions } = focus
-        if (!DEVICES.includes(device)) return false
-        for (const [id, point] of positions) {
-          if (
-            !editableImages.has(id) ||
-            !point ||
-            ![point.x, point.y].every(
-              (value) => Number.isFinite(value) && value >= 0 && value <= 100,
-            )
-          )
-            return false
-        }
-        function withFocus(node: ComponentNode): ComponentNode {
-          const point = positions.get(node.id)
-          const next = point
-            ? updateNode(
-                node,
-                node.id,
-                createStylePatch(device, 'object-position', `${point.x}% ${point.y}%`),
-              )
-            : node
-          return editChildren(next, withFocus)
-        }
-        edit.tree = withFocus(edit.tree)
-        edit.forward.push(...historyStylePatches(expectedRoot, edit.tree, device))
-        edit.backward.push(...historyStylePatches(edit.tree, expectedRoot, device))
-      }
-      return commitAttributeEdits(expectedRoot, edit)
+    },
+
+    replaceImageSourceWithAlt(expectedRoot, source, replacement, target, alt, focus) {
+      if (root !== expectedRoot || !alt || typeof alt.value !== 'string') return false
+      return commitAttributeEdits(
+        expectedRoot,
+        planImageSourceEdits(expectedRoot, source, replacement, new Map([target]), focus, alt),
+      )
     },
 
     insertLinkedNavigation(expectedRoot, parentId, index, nav, anchors) {
@@ -1088,116 +1576,72 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return retained
     },
 
-    updateDeviceVisibility(expectedRoot, parentId, ids, visible) {
-      if (root !== expectedRoot || !Array.isArray(ids) || !ids.length || !visible) return 0
-      const pending = new Set(ids)
-      if (pending.size !== ids.length) return 0
-      const choices = Object.entries(visible)
-      if (
-        !choices.length ||
-        choices.some(
-          ([device, value]) => !DEVICES.some((key) => key === device) || typeof value !== 'boolean',
-        )
-      )
-        return 0
-      const path = findComponentPath(root, parentId)
-      const current = path.at(-1)?.children
-      if (!current || path.some((node) => node.locked)) return 0
-
-      const forward: VisibilityPatch[] = []
-      const backward: VisibilityPatch[] = []
-      const next: ComponentNode[] = []
-      let target: ComponentNode | null = null
-      function presentation(node: ComponentNode): VisibilityPatch {
-        return { type: 'update', id: node.id, hidden: !!node.hidden, hiddenOn: node.hiddenOn ?? [] }
-      }
-      for (const child of current) {
-        if (!pending.delete(child.id)) {
-          next.push(child)
-          continue
+    updateStyleLayers(expectedRoot, updates) {
+      if (root !== expectedRoot || !updates.size) return false
+      let matched = 0
+      const patches: StylePatch[] = []
+      function visit(node: ComponentNode): ComponentNode {
+        if (node.locked) return node
+        const edit = updates.get(node.id)
+        let next = node
+        if (edit) {
+          matched++
+          const patch: Omit<StylePatch, 'type' | 'id'> = { appendStyleDeclarations: true }
+          if (edit.style && Object.keys(edit.style).length) patch.style = { ...edit.style }
+          for (const breakpoint of ['tablet', 'mobile'] as const) {
+            const style = edit.responsiveStyles?.[breakpoint]
+            if (style && Object.keys(style).length)
+              (patch.responsiveStyles ??= {})[breakpoint] = { ...style }
+          }
+          const updated = updateNode(node, node.id, patch)
+          if (!sameSnapshot(node, updated)) {
+            next = updated
+            patches.push({ type: 'update', id: node.id, ...patch })
+          }
         }
-        if (child.locked) return 0
-        const hiddenOn = DEVICES.filter((device) =>
-          Object.hasOwn(visible, device) ? !visible[device] : isHiddenOnDevice(child, device),
-        )
-        if (
-          DEVICES.every((device) => hiddenOn.includes(device) === isHiddenOnDevice(child, device))
-        ) {
-          next.push(child)
-          continue
-        }
-        const changed = { ...child }
-        // A globally hidden layer can be shown on specific devices by retaining the other flags.
-        if (changed.hidden) delete changed.hidden
-        if (hiddenOn.length) changed.hiddenOn = hiddenOn
-        else delete changed.hiddenOn
-        backward.push(presentation(child))
-        forward.push(presentation(changed))
-        next.push(changed)
-        target = changed
+        return editChildren(next, visit)
       }
-      if (pending.size || !forward.length || root !== expectedRoot) return 0
-
-      const tree = updateAlongPath(root, parentId, (node) => ({ ...node, children: next }))
-      root = tree
+      const next = visit(expectedRoot)
+      if (root !== expectedRoot || matched !== updates.size || next === expectedRoot) return false
+      root = next
       navigation++
-      if (
-        record('visibility', forward.length === 1 ? target : null, undefined, undefined, {
-          visibilityPatches: { forward, backward },
-        })
-      ) {
+      if (record('style', null, undefined, undefined, { styleDevice: 'all' })) {
         emit(
-          root === tree
-            ? { type: 'tree', tree, visibilityChanges: { from: expectedRoot, patches: forward } }
+          root === next
+            ? { type: 'tree', tree: next, styleChanges: { from: expectedRoot, patches } }
             : { type: 'tree', tree: root },
         )
       }
-      return root === tree ? forward.length : 0
+      return root === next
+    },
+
+    updateDeviceVisibility(expectedRoot, parentId, ids, visible) {
+      return typeof parentId === 'string'
+        ? applyLayerVisibility(expectedRoot, ids, { devices: visible }, parentId)
+        : 0
+    },
+    updateLayerVisibility(expectedRoot, parentId, ids, edit) {
+      return typeof parentId === 'string'
+        ? applyLayerVisibility(expectedRoot, ids, edit, parentId)
+        : 0
+    },
+    updateLayersVisibility(expectedRoot, ids, edit) {
+      return applyLayerVisibility(expectedRoot, ids, edit)
+    },
+
+    setChildrenLocked(expectedRoot, parentId, ids, locked) {
+      return typeof parentId === 'string' ? applyLayerLocks(expectedRoot, ids, locked, parentId) : 0
+    },
+    setLayersLocked(expectedRoot, ids, locked) {
+      return applyLayerLocks(expectedRoot, ids, locked)
     },
 
     renameChildren(expectedRoot, parentId, names) {
-      if (root !== expectedRoot || !names?.size) return 0
-      const pending = new Map(names)
-      const path = findComponentPath(expectedRoot, parentId)
-      const parent = path.at(-1)
-      if (!parent?.children || path.some((node) => node.locked)) return 0
+      return typeof parentId === 'string' ? applyLayerNames(expectedRoot, names, parentId) : 0
+    },
 
-      const forward: LayerNamePatch[] = []
-      const backward: LayerNamePatch[] = []
-      const changes = new Map<string, ComponentNode>()
-      for (const node of parent.children) {
-        if (!pending.has(node.id)) continue
-        const name = pending.get(node.id)!
-        pending.delete(node.id)
-        if (node.locked || !isValidComponentName(name)) return 0
-        if (name === (node.name ?? '')) continue
-        forward.push({ type: 'update', id: node.id, name })
-        backward.push({ type: 'update', id: node.id, name: node.name ?? '' })
-        changes.set(node.id, { ...node, name })
-      }
-      if (pending.size || !forward.length || root !== expectedRoot) return 0
-
-      const tree = updateAlongPath(expectedRoot, parentId, (node) =>
-        editChildren(node, (child) => changes.get(child.id) ?? child),
-      )
-      root = tree
-      navigation++
-      if (
-        record(
-          'rename',
-          forward.length === 1 ? changes.get(forward[0]!.id)! : null,
-          undefined,
-          undefined,
-          { layerNamePatches: { forward, backward } },
-        )
-      ) {
-        emit(
-          root === tree
-            ? { type: 'tree', tree, layerNameChanges: { from: expectedRoot, patches: forward } }
-            : { type: 'tree', tree: root },
-        )
-      }
-      return root === tree ? forward.length : 0
+    renameLayers(expectedRoot, names) {
+      return applyLayerNames(expectedRoot, names)
     },
 
     move(id, newParentId, index) {
@@ -1277,6 +1721,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       const traversable = (node: ComponentNode, parent?: ComponentNode) => {
         if (node.locked || node.shortcode || node.type === 'rich-text' || node.type === 'shortcode')
           return false
+        if (node.tagName?.toLowerCase() === 'form') return !blocksNavigationUpdate(node)
         if (node.tagName?.toLowerCase() === 'li') {
           const ownerTag = parent?.tagName?.toLowerCase()
           return node.id !== parentId && (ownerTag === 'ul' || ownerTag === 'ol')
@@ -1453,6 +1898,12 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return { entries: cachedEntries, currentId: frames[cursor]!.entry.id }
     },
 
+    getHistoryDocument(id) {
+      const frame = frames[historyIndex(id)]
+      if (frame)
+        return { ...documentFields, ...(frame.meta && { meta: frame.meta }), root: frame.tree }
+    },
+
     checkpointHistory() {
       if (batch) return
       lastMerge = undefined
@@ -1460,17 +1911,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     },
 
     goToHistory(id) {
-      if (!Number.isSafeInteger(id) || batch) return false
-      let low = 0,
-        high = frames.length - 1
-      while (low <= high) {
-        const mid = Math.floor((low + high) / 2),
-          entryId = frames[mid]!.entry.id
-        if (entryId === id) return navigate(mid)
-        if (entryId < id) low = mid + 1
-        else high = mid - 1
-      }
-      return false
+      return !batch && navigate(historyIndex(id))
     },
 
     subscribe(listener) {

@@ -262,7 +262,7 @@ test('活動頁從單欄照片對到桌面雙欄，切換縮放與平板仍保�
   await expect
     .poll(async () => Math.abs((await photoProgress(desktop)) - original))
     .toBeLessThan(0.04)
-  await dialog.getByRole('combobox').first().selectOption('tablet')
+  await dialog.getByRole('combobox', { name: '第一個預覽裝置' }).selectOption('tablet')
   await expect
     .poll(async () => Math.abs((await photoProgress(mobile)) - original))
     .toBeLessThan(0.04)

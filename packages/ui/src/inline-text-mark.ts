@@ -18,7 +18,8 @@ import {
   sameDraftPath,
 } from './inline-text-link.js'
 
-export type InlineTextMark = 'strong' | 'em'
+export type InlineTextMark = 'strong' | 'em' | 'u' | 's' | 'mark'
+export type InlineTextFormatAction = InlineTextMark | 'clear'
 type MarkState = 'on' | 'off' | undefined
 interface Options {
   registry?: TypeRegistry
@@ -39,6 +40,7 @@ function tag(node: ComponentNode, options: Options) {
 function markFor(tag: string): InlineTextMark | undefined {
   if (tag === 'strong' || tag === 'b') return 'strong'
   if (tag === 'em' || tag === 'i') return 'em'
+  if (tag === 'u' || tag === 's' || tag === 'mark') return tag
 }
 
 const phrasing = new Set(
@@ -74,13 +76,16 @@ export function inlineTextMarkStates(
   return {
     strong: path ? stateFor(path, 'strong', options) : undefined,
     em: path ? stateFor(path, 'em', options) : undefined,
+    u: path ? stateFor(path, 'u', options) : undefined,
+    s: path ? stateFor(path, 's', options) : undefined,
+    mark: path ? stateFor(path, 'mark', options) : undefined,
   }
 }
 
 function plan(
   path: ComponentNode[],
   selection: InlineListSelection,
-  mark: InlineTextMark,
+  action: InlineTextFormatAction,
   options: Options,
 ) {
   const source = path.at(-1)!
@@ -98,10 +103,15 @@ function plan(
     return node
   }
 
-  const at = path.findIndex((node) => markFor(tag(node, options)) === mark)
+  function matchesMark(tagName: string): boolean {
+    const mark = markFor(tagName)
+    return mark !== undefined && (action === 'clear' || mark === action)
+  }
+  const at = path.findIndex((node) => matchesMark(tag(node, options)))
   let owner = path[at] ?? source
   let next: ComponentNode
   if (at < 0) {
+    if (action === 'clear') return
     let neutral: ComponentNode | undefined
     if (!prefix && !suffix && !source.children?.length) {
       for (let i = path.length - 1; i >= 0; i--) {
@@ -115,13 +125,13 @@ function plan(
       }
     }
     if (neutral) {
-      // Reuse the same component when authors alternate the two marks on a whole word.
+      // Reuse the same component when toggling formats on a whole word.
       owner = neutral
       const draft =
         source.content === text ? owner : updateNode(owner, source.id, { content: text })
-      next = { ...draft, tagName: mark }
+      next = { ...draft, tagName: action }
     } else {
-      const selected = run(mark, words)
+      const selected = run(action, words)
       selectedId = selected.id
       const children = [selected]
       if (suffix) children.push(run('span', suffix))
@@ -133,7 +143,7 @@ function plan(
     function clear(index: number, inherited: string[]): ComponentNode {
       const node = path[index]!
       const tagName = tag(node, options)
-      const matches = markFor(tagName) === mark
+      const matches = matchesMark(tagName)
       const marks = matches ? [...inherited, tagName] : inherited
       const result = { ...node }
       if (matches) result.tagName = 'span'
@@ -190,7 +200,7 @@ export function applyInlineTextMark(
   engine: Engine,
   id: string,
   selection: InlineListSelection,
-  mark: InlineTextMark,
+  action: InlineTextFormatAction,
   options: Options = {},
 ): InlineTextMarkResult | undefined {
   if (engine.getSelection() !== id || !canFormatTextSelection(selection)) return
@@ -198,7 +208,7 @@ export function applyInlineTextMark(
   let path = editableInlineTextPath(before, id, options, 'mark')
   if (!path) return
   const source = path.at(-1)!
-  let change = plan(path, selection, mark, options)
+  let change = plan(path, selection, action, options)
   const draft = selection.text !== (source.content ?? '')
   if (
     !change ||
@@ -220,7 +230,7 @@ export function applyInlineTextMark(
     )
       return
     path = livePath
-    change = plan(path, selection, mark, options)
+    change = plan(path, selection, action, options)
     if (!change || engine.getTree() !== before || engine.getSelection() !== id) return
   }
   const changedId = change.owner.id

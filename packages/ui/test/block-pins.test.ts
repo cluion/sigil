@@ -33,6 +33,30 @@ afterEach(() => {
 })
 
 describe('區塊釘選的瀏覽器偏好', () => {
+  it('沿用既有釘選，將順序同步並依工作區保留', () => {
+    const available = ['heading', 'faq', 'agenda']
+    for (const id of available) localStorage.setItem(`sigil:pin:"activity":${id}`, '1')
+    const first = mount('activity')
+    const onChange = vi.fn()
+    const other = mount('activity', onChange)
+    expect(first.order()).toEqual([])
+    expect(first.move('agenda', -1, available)).toEqual({ position: 2, persisted: true })
+    expect(onChange).toHaveBeenCalledOnce()
+    expect(other.order()).toEqual(['heading', 'agenda', 'faq'])
+    expect(mount('other').order()).toEqual([])
+    first.destroy()
+    other.destroy()
+    const reopened = mount('activity', onChange)
+    expect(reopened.order()).toEqual(['heading', 'agenda', 'faq'])
+    expect(available.every(reopened.has)).toBe(true)
+
+    const orderKey = 'sigil:block-pin-order:"activity"'
+    localStorage.setItem(orderKey, '["faq","agenda","heading"]')
+    window.dispatchEvent(new StorageEvent('storage', { key: orderKey, storageArea: localStorage }))
+    expect(reopened.order()).toEqual(['faq', 'agenda', 'heading'])
+    expect(onChange).toHaveBeenCalledTimes(2)
+  })
+
   it('保留未載入的範本 ID，區塊重新命名或工作區重開仍可使用原釘選', () => {
     const pins = mount()
     pins.toggle('template:海報')

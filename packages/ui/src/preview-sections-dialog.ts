@@ -1,9 +1,16 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import {
+  createPreviewBookmarkControl,
+  readingBookmarkStyles,
+  type PreviewBookmarks,
+} from './preview-reading-bookmarks.js'
+import {
+  expandPreviewTextHits,
   matchesSectionDifference,
   matchesSectionSearch,
   normalizeSectionSearch as fold,
+  sectionResultKey,
   sectionSearchKeys,
   sectionSearchTerms,
   sectionTextVariants,
@@ -12,11 +19,25 @@ import {
   type PreviewSectionSearchResult,
   type SectionDifferenceFilter,
 } from './preview-sections.js'
+import { highlightSearchText, searchExcerpt, searchExcerptAt } from './search-excerpt.js'
 
 const PAGE_SIZE = 24
 
+function previewEnglish(doc: Document, i18n?: I18n) {
+  const locale =
+    (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+  return /^en(?:-|$)/i.test(locale)
+}
+
 type PreviewSectionResult = PreviewSectionSearchResult & {
   editable?: boolean
+}
+
+interface PreviewSectionData {
+  entries: readonly PreviewSectionResult[]
+  currentId?: string
+  currentResultKey?: string
+  comparingTwo?: boolean
 }
 
 const styles = `
@@ -59,6 +80,15 @@ const styles = `
 .sigil-preview-sections-current p { min-width:0; }
 .sigil-preview-sections-current strong { display:block; }
 .sigil-preview-sections-current button { flex:none; max-width:45%; overflow-wrap:anywhere; }
+.sigil-preview-sections-position { margin-block:6px; padding:0 8px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px; }
+.sigil-preview-sections-position summary { align-content:center; min-height:36px; cursor:pointer; }
+.sigil-preview-sections-position summary:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:1px; }
+.sigil-preview-sections-position input { padding:0; border:0; accent-color:var(--sigil-color-accent,#4338ca); }
+.sigil-preview-sections-position div { display:flex; flex-wrap:wrap; gap:6px; margin-block-end:8px; }
+.sigil-preview-sections-dialog .sigil-preview-sections-history ol { max-height:min(30dvh,15rem); margin-block-end:6px; }
+.sigil-preview-sections-history li > button { width:100%; text-align:start; overflow-wrap:anywhere; }
+.sigil-preview-sections-history-label { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.sigil-preview-sections-history li[aria-current] { padding:6px 9px; font-weight:650; }
 .sigil-preview-sections-dialog :is(input,button):focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:1px; }
 .sigil-preview-sections-dialog button { cursor:pointer; }
 .sigil-preview-sections-dialog [role=status] { margin-block:8px; color:var(--sigil-color-muted,#475569); }
@@ -76,8 +106,11 @@ const styles = `
   display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px;
 }
 .sigil-preview-sections-dialog ol [data-section-id] {
-  width:100%; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:baseline; gap:8px;
+  width:100%; display:grid; grid-template-columns:minmax(0,1fr); align-items:baseline; gap:8px;
   text-align:start; border-color:var(--sigil-color-border,#cbd5e1); overflow-wrap:anywhere;
+}
+.sigil-preview-sections-dialog ol [data-section-id]:has(> [data-level]) {
+  grid-template-columns:auto minmax(0,1fr);
 }
 .sigil-preview-sections-dialog ol .sigil-preview-sections-edit {
   border-color:var(--sigil-color-border,#cbd5e1); min-width:44px;
@@ -90,6 +123,15 @@ const styles = `
   border-color:var(--sigil-color-focus,#6366f1);
   box-shadow:inset 3px 0 var(--sigil-color-focus,#6366f1);
 }
+.sigil-preview-sections-dialog mark {
+  color:#4b3500; background:#fff0af; border-radius:2px; font-weight:700;
+}
+.sigil-preview-sections-dialog.sigil-theme-dark mark {
+  color:#fff5c2; background:#675227;
+}
+@media(forced-colors:active) {
+  .sigil-preview-sections-dialog mark { text-decoration:underline; }
+}
 .sigil-preview-sections-dialog :is(small,[data-level]) { color:var(--sigil-color-muted,#475569); }
 .sigil-preview-sections-dialog.sigil-theme-dark :is(small,[data-level],[role=status]) { color:var(--sigil-color-muted,#cbd5e1); }
 .sigil-preview-sections-dialog small { display:block; }
@@ -98,6 +140,7 @@ const styles = `
 .sigil-preview-sections-pages { display:flex; flex-wrap:wrap; gap:8px; margin-block-start:8px; }
 .sigil-preview-sections-pages:not(:has(button:not([hidden]))) { display:none; }
 @media(pointer:coarse),(max-width:480px) {
+  .sigil-preview-sections-position summary { min-height:44px; }
   .sigil-preview-sections-dialog :is(input,button) { min-height:44px; min-width:44px; }
   .sigil-preview-sections-dialog input { font-size:16px; }
   .sigil-preview-sections-filters button { flex:1 1 calc(50% - 4px); }
@@ -107,6 +150,171 @@ const styles = `
 }
 `
 
+function createPagePositionControl(
+  doc: Document,
+  text: (key: string, zh: string, en: string) => string,
+  read: () => number | undefined,
+  jump: (percent: number) => void,
+) {
+  const element = doc.createElement('details')
+  element.className = 'sigil-preview-sections-position'
+  element.hidden = true
+  const summary = doc.createElement('summary')
+  const range = doc.createElement('input')
+  range.type = 'range'
+  range.min = '0'
+  range.max = '100'
+  const actions = doc.createElement('div')
+  const top = doc.createElement('button')
+  const go = doc.createElement('button')
+  const bottom = doc.createElement('button')
+  for (const button of [top, go, bottom]) button.type = 'button'
+  actions.append(top, go, bottom)
+  element.append(summary, range, actions)
+  let current: number | undefined
+  let chosen = false
+
+  function renderChoice() {
+    const percent = range.value + '%'
+    range.setAttribute('aria-valuetext', percent)
+    go.textContent = text('position_go', '前往 {percent}', 'Go to {percent}').replace(
+      '{percent}',
+      percent,
+    )
+  }
+
+  function translate() {
+    summary.textContent = text(
+      'position',
+      '頁面位置 · {percent}',
+      'Page position · {percent}',
+    ).replace('{percent}', (current ?? 0) + '%')
+    range.setAttribute('aria-label', text('position_input', '跳轉百分比', 'Jump to percentage'))
+    top.textContent = text('position_top', '頁首', 'Top')
+    bottom.textContent = text('position_bottom', '頁尾', 'Bottom')
+    renderChoice()
+  }
+
+  function refresh(openInitially: boolean) {
+    current = read()
+    element.hidden = current === undefined
+    if (current === undefined) return
+    if (!chosen) range.value = String(current)
+    if (openInitially) element.open = true
+    translate()
+  }
+
+  const jumpToChoice = () => jump(range.valueAsNumber)
+  range.addEventListener('input', () => {
+    chosen = true
+    renderChoice()
+  })
+  range.addEventListener('keydown', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.key !== 'Enter'
+    )
+      return
+    event.preventDefault()
+    jumpToChoice()
+  })
+  top.addEventListener('click', () => jump(0))
+  go.addEventListener('click', jumpToChoice)
+  bottom.addEventListener('click', () => jump(100))
+  return { element, refresh, translate }
+}
+
+function bookmarkEditUnavailable(text: (key: string, zh: string, en: string) => string) {
+  return text(
+    'bookmark_edit_unavailable',
+    '目前無法編輯這筆書籤的元件。',
+    'The bookmarked component cannot be edited right now.',
+  )
+}
+
+export function openPreviewBookmarksDialog<T>(options: {
+  trigger: HTMLElement
+  i18n?: I18n
+  bookmarks: PreviewBookmarks
+  jump(key: string): T | undefined
+  edit?(key: string): T | undefined
+  onClose(destination?: T): void
+}) {
+  const { trigger, i18n } = options
+  const doc = trigger.ownerDocument
+  const dialog = doc.createElement('dialog')
+  dialog.className = 'sigil-preview-sections-dialog'
+  dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
+  const style = doc.createElement('style')
+  style.textContent = styles + readingBookmarkStyles
+  const header = doc.createElement('header')
+  header.className = 'sigil-preview-sections-head'
+  const title = doc.createElement('h2')
+  title.id = 'sigil-preview-bookmarks-' + createId()
+  dialog.setAttribute('aria-labelledby', title.id)
+  const close = doc.createElement('button')
+  close.type = 'button'
+  header.append(title, close)
+  const status = doc.createElement('p')
+  status.setAttribute('aria-live', 'polite')
+  let closed = false
+
+  function text(key: string, zh: string, en: string) {
+    return uiText(i18n, 'canvas.preview_sections_' + key, previewEnglish(doc, i18n) ? en : zh)
+  }
+
+  function choose(destination: T | undefined, failure: string) {
+    if (destination !== undefined) finish(destination)
+    else status.textContent = failure
+  }
+
+  const control = createPreviewBookmarkControl(doc, text, options.bookmarks, {
+    jump: (key) =>
+      choose(
+        options.jump(key),
+        text('bookmark_unavailable', '目前無法前往此書籤。', 'This bookmark is unavailable.'),
+      ),
+    edit: options.edit && ((key) => choose(options.edit?.(key), bookmarkEditUnavailable(text))),
+    standalone: true,
+  })
+  dialog.append(style, header, control.element, status)
+
+  function translate() {
+    title.textContent = uiText(
+      i18n,
+      'canvas.preview_bookmarks',
+      previewEnglish(doc, i18n) ? 'Reading bookmarks' : '閱讀書籤',
+    )
+    close.textContent = text('close', '關閉', 'Close')
+    control.refresh()
+  }
+  const stopLocale = subscribeLocale(i18n, translate)
+  function finish(destination?: T) {
+    if (closed) return
+    closed = true
+    stopLocale()
+    if (dialog.open) dialog.close()
+    dialog.remove()
+    options.onClose(destination)
+  }
+  close.addEventListener('click', () => finish())
+  dialog.addEventListener('close', () => finish())
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault()
+    if (!control.cancelRename()) finish()
+  })
+  translate()
+  doc.body.append(dialog)
+  dialog.showModal()
+  if (!control.focus()) close.focus()
+  return { refresh: control.refresh, close: () => finish() }
+}
+
 export function openPreviewSectionsDialog<T>(options: {
   trigger: HTMLElement
   i18n?: I18n
@@ -114,23 +322,44 @@ export function openPreviewSectionsDialog<T>(options: {
   editing?: boolean
   searchDevices?: boolean
   resumeCurrentMatch?: boolean
+  lastEdited?: boolean
   differenceFilter?: {
     active: SectionDifferenceFilter
     onChange(active: SectionDifferenceFilter): void
   }
   download?(entries: readonly PreviewSectionSearchResult[], target: HTMLElement): boolean
-  read(): { entries: readonly PreviewSectionResult[]; currentId?: string; comparingTwo?: boolean }
-  jump(id: string, entry: PreviewSectionSearchResult, query: string): T | undefined
-  edit?(id: string): T | undefined
+  position?: { read(): number | undefined; jump(percent: number): T | undefined }
+  bookmarks?: PreviewBookmarks & {
+    jump(key: string): T | undefined
+    edit?(key: string): T | undefined
+  }
+  history?: {
+    read(): readonly { step: number; name?: string; percent: number }[]
+    jump(step: number): T | undefined
+  }
+  pageText?: {
+    active: boolean
+    read(): PreviewSectionData
+    onChange(active: boolean): void
+    replace?(query: string): T | undefined
+  }
+  read(): PreviewSectionData
+  jump(
+    id: string,
+    entry: PreviewSectionSearchResult,
+    query: string,
+    matches: readonly PreviewSectionSearchResult[],
+  ): T | undefined
+  edit?(id: string, entry: PreviewSectionSearchResult): T | undefined
   onClose(query: string, destination?: T): void
 }) {
-  const { trigger, i18n, differenceFilter } = options
+  const { trigger, i18n, differenceFilter, pageText } = options
   const doc = trigger.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-preview-sections-dialog'
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   const style = doc.createElement('style')
-  style.textContent = styles
+  style.textContent = styles + (options.bookmarks ? readingBookmarkStyles : '')
   const header = doc.createElement('div')
   header.className = 'sigil-preview-sections-head'
   const title = doc.createElement('h2')
@@ -142,6 +371,7 @@ export function openPreviewSectionsDialog<T>(options: {
   const search = doc.createElement('input')
   search.type = 'search'
   search.value = options.query
+  let searchPageText = pageText?.active === true
   let filter = differenceFilter?.active ?? 'all'
   const filters = differenceFilter && doc.createElement('div')
   const filterButtons = filters && {
@@ -182,16 +412,38 @@ export function openPreviewSectionsDialog<T>(options: {
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   const download = options.download && doc.createElement('button')
-  const results = download ? doc.createElement('div') : status
+  const replace = pageText?.replace && doc.createElement('button')
+  const results = download || replace ? doc.createElement('div') : status
+  if (results !== status) {
+    results.className = 'sigil-preview-sections-results'
+    results.append(status)
+  }
+  if (replace) {
+    replace.type = 'button'
+    replace.hidden = true
+    replace.setAttribute('aria-haspopup', 'dialog')
+    results.append(replace)
+    replace.addEventListener('click', () => {
+      if (!searchPageText || !search.value.trim()) return
+      choose(
+        () => pageText?.replace?.(search.value),
+        () =>
+          text(
+            'replace_unavailable',
+            '目前無法開啟尋找與取代。',
+            'Find and replace is unavailable.',
+          ),
+      )
+    })
+  }
   const downloadError = download && doc.createElement('p')
   if (download && downloadError) {
-    results.className = 'sigil-preview-sections-results'
     download.type = 'button'
     download.disabled = true
     downloadError.className = 'sigil-preview-sections-download-error'
     downloadError.setAttribute('role', 'alert')
     downloadError.hidden = true
-    results.append(status, download)
+    results.append(download)
     download.addEventListener('click', () => {
       if (composing || imeTimer !== undefined) return
       const matching = matchingEntries()
@@ -207,6 +459,19 @@ export function openPreviewSectionsDialog<T>(options: {
   list.id = title.id + '-list'
   list.setAttribute('role', 'list')
   search.setAttribute('aria-controls', list.id)
+  const scope = pageText && doc.createElement('div')
+  const headingsButton = scope && doc.createElement('button')
+  const pageTextButton = scope && doc.createElement('button')
+  if (scope && headingsButton && pageTextButton) {
+    scope.className = 'sigil-preview-sections-filters'
+    scope.setAttribute('role', 'group')
+    headingsButton.type = pageTextButton.type = 'button'
+    headingsButton.setAttribute('aria-controls', list.id)
+    pageTextButton.setAttribute('aria-controls', list.id)
+    headingsButton.addEventListener('click', () => changeScope(false))
+    pageTextButton.addEventListener('click', () => changeScope(true))
+    scope.append(headingsButton, pageTextButton)
+  }
   for (const key of choices) filterButtons?.[key].setAttribute('aria-controls', list.id)
   locateCurrent.setAttribute('aria-controls', list.id)
   const earlier = doc.createElement('button')
@@ -220,6 +485,7 @@ export function openPreviewSectionsDialog<T>(options: {
   if (downloadError) dialog.append(downloadError)
   dialog.append(list, pages)
   if (filters) search.after(filters)
+  if (scope) search.after(scope)
 
   type IndexedSection = PreviewSectionResult & {
     searchKeys: ReturnType<typeof sectionSearchKeys>
@@ -227,6 +493,9 @@ export function openPreviewSectionsDialog<T>(options: {
   }
   let entries: readonly IndexedSection[] = []
   let currentId: string | undefined
+  let currentResultKey: string | undefined
+  let cachedTextResults:
+    { query: string; entries: typeof entries; matches: IndexedSection[] } | undefined
   let resumeCurrentMatch = options.resumeCurrentMatch === true
   let initial = true
   let start = 0
@@ -241,15 +510,99 @@ export function openPreviewSectionsDialog<T>(options: {
   } as const
 
   function text(key: string, zh: string, en: string): string {
-    const locale =
-      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     const editingLabel = options.editing
       ? editingLabels[key as keyof typeof editingLabels]
       : undefined
-    const english = /^en(?:-|$)/i.test(locale)
+    const english = previewEnglish(doc, i18n)
     return editingLabel
       ? uiText(i18n, 'canvas.edit_sections_' + key, editingLabel[english ? 1 : 0])
       : uiText(i18n, 'canvas.preview_sections_' + key, english ? en : zh)
+  }
+
+  const position =
+    options.position &&
+    createPagePositionControl(doc, text, options.position.read, (percent) => {
+      choose(
+        () => options.position?.jump(percent),
+        () => text('position_unavailable', '目前無法移到此位置。', 'This position is unavailable.'),
+      )
+    })
+  if (position) currentSection.after(position.element)
+  const bookmarkActions = options.bookmarks
+  const bookmarks =
+    bookmarkActions &&
+    createPreviewBookmarkControl(doc, text, bookmarkActions, {
+      jump: (key) =>
+        choose(
+          () => options.bookmarks?.jump(key),
+          () =>
+            text('bookmark_unavailable', '目前無法前往此書籤。', 'This bookmark is unavailable.'),
+        ),
+      edit:
+        bookmarkActions.edit &&
+        ((key) =>
+          choose(
+            () => bookmarkActions.edit?.(key),
+            () => bookmarkEditUnavailable(text),
+          )),
+    })
+  if (bookmarks) (position?.element ?? currentSection).after(bookmarks.element)
+
+  const history = options.history && doc.createElement('details')
+  const historyLabel = history && doc.createElement('summary')
+  const historyList = history && doc.createElement('ol')
+  if (history && historyLabel && historyList) {
+    history.className = 'sigil-preview-sections-position sigil-preview-sections-history'
+    historyList.setAttribute('role', 'list')
+    history.append(historyLabel, historyList)
+    ;(bookmarks?.element ?? position?.element ?? currentSection).after(history)
+  }
+
+  function refreshHistory() {
+    if (!history || !historyLabel || !historyList || !options.history) return
+    const entries = options.history.read()
+    history.hidden = !entries.length
+    historyLabel.textContent = text('history', '跳轉紀錄', 'Navigation history')
+    const focusedStep = doc.activeElement?.getAttribute('data-history-step')
+    const controls: HTMLButtonElement[] = []
+    const rows = entries.map(({ step, name, percent }) => {
+      const item = doc.createElement('li')
+      const go = doc.createElement('button')
+      go.type = 'button'
+      go.dataset.historyStep = String(step)
+      const progress = text(
+        'history_progress',
+        '頁面進度 {percent}%',
+        'Page progress {percent}%',
+      ).replace('{percent}', String(percent))
+      if (name) {
+        const label = doc.createElement('span')
+        label.className = 'sigil-preview-sections-history-label'
+        label.textContent = name
+        const detail = doc.createElement('small')
+        detail.textContent = progress
+        go.append(label, detail)
+      } else go.textContent = progress
+      go.addEventListener('click', () => {
+        choose(
+          () => options.history?.jump(step),
+          () =>
+            text('position_unavailable', '目前無法移到此位置。', 'This position is unavailable.'),
+        )
+      })
+      controls.push(go)
+      item.append(go)
+      return item
+    })
+    const current = doc.createElement('li')
+    current.setAttribute('aria-current', 'location')
+    current.textContent = text('history_current', '目前位置', 'Current position')
+    rows.splice(entries.filter((entry) => entry.step < 0).length, 0, current)
+    historyList.replaceChildren(...rows)
+    if (history.open && focusedStep)
+      controls
+        .find((button) => button.dataset.historyStep === focusedStep)
+        ?.focus({ preventScroll: true })
   }
 
   function buttons(): HTMLButtonElement[] {
@@ -263,6 +616,13 @@ export function openPreviewSectionsDialog<T>(options: {
         text('occurrence', '第 {count} 處', 'Occurrence {count}').replace(
           '{count}',
           String(entry.occurrence),
+        ),
+      )
+    if (entry.textHit && entry.textHit.total > 1)
+      context.push(
+        text('text_occurrence', '此段第 {number} 處', 'Match {number} in this text').replace(
+          '{number}',
+          String(entry.textHit.index + 1),
         ),
       )
     if (entry.previews && !sectionTextVariants(entry) && !wrapVariants(entry))
@@ -300,15 +660,39 @@ export function openPreviewSectionsDialog<T>(options: {
         line.append(previewLabel(preview), wording)
         return line
       })
-    const title = doc.createElement('strong')
+    const title = entry.level ? doc.createElement('strong') : doc.createElement('span')
     title.textContent = entry.title
     return [title, ...(wrapVariants(entry)?.map(previewLabel) ?? [])]
   }
 
+  function textCaption(entry: PreviewSectionResult, terms: string[]) {
+    const wording = entry.level ? doc.createElement('strong') : doc.createElement('span')
+    const hit = entry.textHit
+    if (hit && (hit.total > 1 || entry.title.length > 84)) {
+      const parts = searchExcerptAt(entry.title, hit, hit.total > 1 ? 24 : undefined)
+      const excerpt = parts.before + parts.match + parts.after
+      if (hit.total > 1) {
+        const mark = doc.createElement('mark')
+        mark.textContent = parts.match
+        wording.append(parts.before, mark, parts.after)
+      } else highlightSearchText(wording, excerpt, terms)
+      return { excerpt, wording }
+    }
+    const excerpt = entry.title.length > 84 ? searchExcerpt(entry.title, terms) : entry.title
+    highlightSearchText(wording, excerpt, terms)
+    return { excerpt, wording }
+  }
+
+  function isCurrent(entry: IndexedSection) {
+    return currentResultKey && search.value === options.query
+      ? sectionResultKey(entry) === currentResultKey
+      : entry.id === currentId && (!entry.textHit || entry.textHit.index === 0)
+  }
+
   function resetWindow() {
     const index =
-      currentId && preferCurrent()
-        ? matchingEntries().findIndex((entry) => entry.id === currentId)
+      (currentResultKey || currentId) && preferCurrent()
+        ? matchingEntries().findIndex(isCurrent)
         : -1
     start = Math.max(0, Math.floor(index / PAGE_SIZE) * PAGE_SIZE)
     limit = start + PAGE_SIZE
@@ -336,6 +720,19 @@ export function openPreviewSectionsDialog<T>(options: {
   }
 
   function matchingEntries() {
+    if (searchPageText) {
+      const query = search.value
+      if (cachedTextResults?.entries === entries && cachedTextResults.query === query)
+        return cachedTextResults.matches
+      const terms = sectionSearchTerms(query)
+      const matches = entries.flatMap((entry) =>
+        entry.searchKeys.some((key) => matchesSectionSearch(key, terms))
+          ? expandPreviewTextHits(entry, terms)
+          : [],
+      )
+      cachedTextResults = { query, entries, matches }
+      return matches
+    }
     const terms = sectionSearchTerms(search.value, options.searchDevices)
     const active = activeFilter()
     const candidates =
@@ -350,7 +747,9 @@ export function openPreviewSectionsDialog<T>(options: {
   }
 
   function render() {
+    const pageTerms = searchPageText ? sectionSearchTerms(search.value) : undefined
     const matches = matchingEntries()
+    if (replace) replace.hidden = !searchPageText || !search.value.trim()
     if (download && downloadError) {
       download.disabled = matches.length === 0
       downloadError.hidden = true
@@ -359,44 +758,54 @@ export function openPreviewSectionsDialog<T>(options: {
       start = Math.max(0, Math.floor((matches.length - 1) / PAGE_SIZE) * PAGE_SIZE)
       limit = start + PAGE_SIZE
     }
-    const current = entries.find((entry) => entry.id === currentId)
+    const current = matches.find(isCurrent) ?? entries.find((entry) => entry.id === currentId)
     currentSection.hidden = !current
     if (current) {
-      currentTitle.replaceChildren(...titleParts(current))
+      currentTitle.replaceChildren(
+        ...(pageTerms ? [textCaption(current, pageTerms).wording] : titleParts(current)),
+      )
       currentContext.textContent = contextOf(current)
       currentContext.hidden = !currentContext.textContent
     } else if (doc.activeElement === locateCurrent) search.focus({ preventScroll: true })
-    const message = matches.length
-      ? text(
-          'count',
-          '找到 {count} 個標題',
-          matches.length === 1 ? '{count} heading' : '{count} headings',
-        ).replace('{count}', String(matches.length))
-      : activeFilter() === 'visibility'
+    const message = searchPageText
+      ? matches.length
         ? text(
-            'no_visibility_matches',
-            '找不到只在一欄顯示的標題。',
-            'No matching headings are visible in just one preview.',
-          )
-        : activeFilter() === 'text'
+            'text_count',
+            '找到 {count} 處文字',
+            matches.length === 1 ? '{count} text result' : '{count} text results',
+          ).replace('{count}', String(matches.length))
+        : text('text_no_matches', '找不到符合的頁面文字。', 'No matching page text.')
+      : matches.length
+        ? text(
+            'count',
+            '找到 {count} 個標題',
+            matches.length === 1 ? '{count} heading' : '{count} headings',
+          ).replace('{count}', String(matches.length))
+        : activeFilter() === 'visibility'
           ? text(
-              'no_text_matches',
-              '找不到文字不同的標題。',
-              'No matching headings have different text.',
+              'no_visibility_matches',
+              '找不到只在一欄顯示的標題。',
+              'No matching headings are visible in just one preview.',
             )
-          : activeFilter() === 'wrap'
+          : activeFilter() === 'text'
             ? text(
-                'no_wrap_matches',
-                '找不到符合的換行差異。',
-                'No matching headings have different line counts.',
+                'no_text_matches',
+                '找不到文字不同的標題。',
+                'No matching headings have different text.',
               )
-            : fold(search.value)
-              ? text('no_matches', '找不到符合的標題。', 'No matching headings.')
-              : text(
-                  'empty',
-                  '此預覽沒有可跳轉的標題。',
-                  'There are no headings to jump to in this preview.',
+            : activeFilter() === 'wrap'
+              ? text(
+                  'no_wrap_matches',
+                  '找不到符合的換行差異。',
+                  'No matching headings have different line counts.',
                 )
+              : fold(search.value)
+                ? text('no_matches', '找不到符合的標題。', 'No matching headings.')
+                : text(
+                    'empty',
+                    '此預覽沒有可跳轉的標題。',
+                    'There are no headings to jump to in this preview.',
+                  )
     if (status.textContent !== message) status.textContent = message
     const focused = list.contains(doc.activeElement) ? (doc.activeElement as HTMLElement) : null
     const items = matches.slice(start, limit).map((entry) => {
@@ -404,21 +813,30 @@ export function openPreviewSectionsDialog<T>(options: {
       const button = doc.createElement('button')
       button.type = 'button'
       button.dataset.sectionId = entry.id
-      if (entry.id === currentId) button.setAttribute('aria-current', 'location')
-      const level = doc.createElement('span')
-      level.dataset.level = ''
-      level.textContent = 'H' + entry.level
+      button.dataset.resultKey = sectionResultKey(entry)
+      if (isCurrent(entry)) button.setAttribute('aria-current', 'location')
+      if (entry.level) {
+        const level = doc.createElement('span')
+        level.dataset.level = ''
+        level.textContent = 'H' + entry.level
+        button.append(level)
+      }
       const caption = doc.createElement('span')
-      caption.append(...titleParts(entry))
+      let excerpt = entry.title
+      if (pageTerms) {
+        const text = textCaption(entry, pageTerms)
+        excerpt = text.excerpt
+        caption.append(text.wording)
+      } else caption.append(...titleParts(entry))
       const label = contextOf(entry)
       if (label) {
         const small = doc.createElement('small')
         small.textContent = label
         caption.append(small)
       }
-      button.append(level, caption)
+      button.append(caption)
       button.addEventListener('click', () =>
-        choose(() => options.jump(entry.id, entry, search.value)),
+        choose(() => options.jump(entry.id, entry, search.value, matches)),
       )
       row.append(button)
       if (entry.editable && options.edit) {
@@ -426,16 +844,22 @@ export function openPreviewSectionsDialog<T>(options: {
         edit.type = 'button'
         edit.className = 'sigil-preview-sections-edit'
         edit.dataset.editSectionId = entry.id
+        edit.dataset.resultKey = button.dataset.resultKey
         edit.textContent = text('edit', '編輯', 'Edit')
-        const name = [entry.title, label].filter(Boolean).join(' · ')
+        const name = [excerpt, label].filter(Boolean).join(' · ')
         edit.setAttribute(
           'aria-label',
-          text('edit_heading', '編輯標題「{heading}」', 'Edit heading “{heading}”').replace(
-            '{heading}',
-            () => name,
-          ),
+          entry.level
+            ? text('edit_heading', '編輯標題「{heading}」', 'Edit heading “{heading}”').replace(
+                '{heading}',
+                () => name,
+              )
+            : text('edit_text', '編輯文字「{text}」', 'Edit text “{text}”').replace(
+                '{text}',
+                () => name,
+              ),
         )
-        edit.addEventListener('click', () => choose(() => options.edit?.(entry.id)))
+        edit.addEventListener('click', () => choose(() => options.edit?.(entry.id, entry)))
         row.append(edit)
       }
       return row
@@ -446,34 +870,43 @@ export function openPreviewSectionsDialog<T>(options: {
     earlier.hidden = start === 0
     more.hidden = matches.length <= limit
     if (focused) {
-      const { sectionId, editSectionId } = focused.dataset
+      const { resultKey, editSectionId } = focused.dataset
       const replacement = editSectionId
         ? (Array.from(list.querySelectorAll<HTMLButtonElement>('[data-edit-section-id]')).find(
-            (button) => button.dataset.editSectionId === editSectionId,
-          ) ?? buttons().find((button) => button.dataset.sectionId === editSectionId))
-        : buttons().find((button) => button.dataset.sectionId === sectionId)
+            (button) => button.dataset.resultKey === resultKey,
+          ) ?? buttons().find((button) => button.dataset.resultKey === resultKey))
+        : buttons().find((button) => button.dataset.resultKey === resultKey)
       const target = replacement ?? search
       target.focus({ preventScroll: true })
     }
   }
 
-  function choose(resolve: () => T | undefined) {
+  function choose(resolve: () => T | undefined, failure?: () => string) {
     if (composing || imeTimer !== undefined) return
     const destination = resolve()
     if (destination) finish(destination)
     else
-      status.textContent = text(
-        'unavailable',
-        '此處目前無法定位，請選擇其他標題。',
-        'This heading is unavailable. Choose another heading.',
-      )
+      status.textContent =
+        failure?.() ??
+        (searchPageText
+          ? text('text_unavailable', '此處目前無法定位。', 'This text is unavailable.')
+          : text(
+              'unavailable',
+              '此處目前無法定位，請選擇其他標題。',
+              'This heading is unavailable. Choose another heading.',
+            ))
   }
 
-  function refresh(): void {
+  function refresh(scopeChanged = false): void {
     if (closed) return
-    const data = options.read()
-    const currentChanged = data.currentId !== currentId
+    const data = searchPageText && pageText ? pageText.read() : options.read()
+    position?.refresh(initial && data.entries.length === 0)
+    bookmarks?.refresh()
+    refreshHistory()
+    const currentChanged =
+      data.currentId !== currentId || data.currentResultKey !== currentResultKey
     currentId = data.currentId
+    currentResultKey = data.currentResultKey
     const hideFilters = data.comparingTwo !== true
     const filterChanged = filters && filters.hidden !== hideFilters
     if (filters) {
@@ -494,7 +927,7 @@ export function openPreviewSectionsDialog<T>(options: {
       occurrences.set(duplicateKey, occurrence)
       return { ...entry, occurrence }
     })
-    const reset = initial || filterChanged || (resumeCurrentMatch && currentChanged)
+    const reset = initial || scopeChanged || filterChanged || (resumeCurrentMatch && currentChanged)
     if (reset) {
       initial = false
       resetWindow()
@@ -502,16 +935,55 @@ export function openPreviewSectionsDialog<T>(options: {
     render()
     if (reset && dialog.open && preferCurrent()) alignCurrent()
   }
-  function translate(): void {
-    title.textContent = text('title', '跳至章節', 'Jump to section')
-    closeButton.textContent = text('close', '關閉', 'Close')
-    const label = options.searchDevices
-      ? text('search_devices', '搜尋標題、區段或裝置', 'Search headings, sections, or devices')
-      : text('search', '搜尋標題或區段', 'Search headings or sections')
+  function translateSearch(): void {
+    const label = searchPageText
+      ? text('search_text', '搜尋頁面文字', 'Search page text')
+      : options.searchDevices
+        ? text('search_devices', '搜尋標題、區段或裝置', 'Search headings, sections, or devices')
+        : text('search', '搜尋標題或區段', 'Search headings or sections')
     search.setAttribute('aria-label', label)
     search.placeholder = options.searchDevices
       ? text('search_devices_hint', '標題、區段或裝置', 'Heading, section, or device')
       : label
+    if (scope && headingsButton && pageTextButton) {
+      scope.setAttribute('aria-label', text('search_scope', '搜尋範圍', 'Search scope'))
+      headingsButton.textContent = text('scope_headings', '標題', 'Headings')
+      pageTextButton.textContent = text('scope_text', '頁面文字', 'Page text')
+      headingsButton.setAttribute('aria-pressed', String(!searchPageText))
+      pageTextButton.setAttribute('aria-pressed', String(searchPageText))
+    }
+    list.setAttribute(
+      'aria-label',
+      searchPageText
+        ? text('text_list', '頁面文字', 'Page text')
+        : text('list', '預覽的標題', 'Preview headings'),
+    )
+    earlier.textContent = searchPageText
+      ? text('text_earlier', '前一批結果', 'Previous results')
+      : text('earlier', '前一批標題', 'Previous headings')
+    more.textContent = searchPageText
+      ? text('text_more', '顯示更多結果', 'Show more results')
+      : text('more', '顯示更多標題', 'Show more headings')
+  }
+
+  function changeScope(active: boolean) {
+    if (!pageText || searchPageText === active || composing || imeTimer !== undefined) return
+    searchPageText = active
+    resumeCurrentMatch = false
+    pageText.onChange(active)
+    translateSearch()
+    list.scrollTop = 0
+    refresh(true)
+    search.focus({ preventScroll: true })
+  }
+
+  function translate(): void {
+    title.textContent = pageText?.active
+      ? text('text_title', '在預覽中搜尋', 'Find in preview')
+      : text('title', '跳至章節', 'Jump to section')
+    closeButton.textContent = text('close', '關閉', 'Close')
+    if (replace) replace.textContent = text('replace_text', '尋找與取代', 'Find and replace')
+    translateSearch()
     if (filters && filterButtons) {
       filters.setAttribute('aria-label', text('filter_group', '篩選比較結果', 'Filter comparison'))
       filterButtons.visibility.textContent = text(
@@ -530,13 +1002,15 @@ export function openPreviewSectionsDialog<T>(options: {
         'Could not download the comparison. Try again.',
       )
     }
-    list.setAttribute('aria-label', text('list', '預覽的標題', 'Preview headings'))
-    currentLabel.textContent = options.resumeCurrentMatch
-      ? text('last_located', '上次定位', 'Last located')
-      : text('current', '目前章節', 'Current section')
+    currentLabel.textContent = options.lastEdited
+      ? text('last_edited', '剛才編輯', 'Last edited')
+      : options.resumeCurrentMatch
+        ? text('last_located', '上次定位', 'Last located')
+        : text('current', '目前章節', 'Current section')
     locateCurrent.textContent = text('locate_current', '在清單中定位', 'Show in list')
-    earlier.textContent = text('earlier', '前一批標題', 'Previous headings')
-    more.textContent = text('more', '顯示更多標題', 'Show more headings')
+    position?.translate()
+    bookmarks?.refresh()
+    refreshHistory()
     render()
   }
 
@@ -584,7 +1058,7 @@ export function openPreviewSectionsDialog<T>(options: {
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      finish()
+      if (!bookmarks?.cancelRename()) finish()
       return
     }
     const results = buttons()
@@ -614,7 +1088,8 @@ export function openPreviewSectionsDialog<T>(options: {
     if (currentSection.hidden || composing || imeTimer !== undefined) return
     const current = entries.find((entry) => entry.id === currentId)
     if (current && !matchesSectionDifference(current, activeFilter())) setDifferenceFilter('all')
-    search.value = ''
+    if (!searchPageText || !currentResultKey || search.value !== options.query) search.value = ''
+    else resumeCurrentMatch = true
     resetWindow()
     render()
     alignCurrent(true)
@@ -634,7 +1109,7 @@ export function openPreviewSectionsDialog<T>(options: {
   closeButton.addEventListener('click', () => finish())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (!composing && imeTimer === undefined) finish()
+    if (!composing && imeTimer === undefined && !bookmarks?.cancelRename()) finish()
   })
   const stopLocale = subscribeLocale(i18n, translate)
   function finish(destination?: T): void {

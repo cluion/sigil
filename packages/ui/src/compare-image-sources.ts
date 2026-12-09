@@ -11,6 +11,7 @@ export interface DecodedCompareImage {
 export function decodedCompareImage(
   image: HTMLImageElement,
   origin: string,
+  markerKind: 'sigil-still' | 'sigil-still-replacement' = 'sigil-still',
 ): DecodedCompareImage | undefined {
   const url = image.currentSrc
   if (!image.complete || !image.naturalWidth || !image.naturalHeight || !/^https?:/i.test(url))
@@ -27,12 +28,13 @@ export function decodedCompareImage(
   const placeholder = image.ownerDocument.createElementNS('http://www.w3.org/2000/svg', 'svg')
   placeholder.setAttribute('width', String(pixelWidth))
   placeholder.setAttribute('height', String(pixelHeight))
+  if (markerKind === 'sigil-still-replacement') placeholder.id = markerKind
   const svg = new XMLSerializer().serializeToString(placeholder)
   return {
     url,
     pixelWidth,
     pixelHeight,
-    marker: 'data:image/svg+xml,' + encodeURIComponent(svg) + '#sigil-still',
+    marker: 'data:image/svg+xml,' + encodeURIComponent(svg) + '#' + markerKind,
   }
 }
 

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import {
   blockContactInfo,
@@ -10,6 +10,16 @@ import type { ComponentNode } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+
+async function addBlockHere(sdk: Locator) {
+  const toolbar = sdk.getByRole('toolbar', { name: 'Component actions', exact: true })
+  const action = toolbar.getByRole('button', { name: 'Add block here', exact: true })
+  if (!(await action.isVisible()))
+    await toolbar
+      .getByRole('button', { name: 'More component actions', exact: true })
+      .press('Enter')
+  await action.press('Enter')
+}
 
 async function openSettings(page: Page, component: ComponentNode) {
   const errors = await prepareDemo(page)
@@ -28,6 +38,199 @@ async function openSettings(page: Page, component: ComponentNode) {
 
 function openAgenda(page: Page, items: readonly EventAgendaItemOptions[] = []) {
   return openSettings(page, blockEventAgenda({ title: 'Workshop schedule', items }))
+}
+
+test.describe('桌面嵌入版工作區', () => {
+  test.use({ viewport: { width: 1360, height: 760 }, hasTouch: false })
+
+  for (const theme of ['light', 'dark'] as const) {
+    test(`圖層與屬性各自捲動並維持 ${theme} 主題的對比`, async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&theme=' + theme)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        for (let index = 1; index <= 12; index++) {
+          engine.insert(engine.getTree().id, {
+            id: `draft-layer-${index}`,
+            type: 'text',
+            content: `Draft note ${index}`,
+          })
+        }
+      })
+      const sdk = page.locator('.sigil-sdk')
+      const settings = page.locator('.sigil-sdk-settings')
+      const layerList = settings.locator('.sigil-sdk-layers')
+      const properties = settings.locator('.sigil-sdk-props')
+      const layerHeader = settings.getByRole('heading', { name: 'Layers', exact: true })
+      const propertyHeader = settings.getByRole('heading', { name: 'Properties', exact: true })
+      const search = settings.getByRole('searchbox', { name: 'Search layers', exact: true })
+      await search.fill('Workshop agenda')
+      await search.press('Enter')
+      const row = layerList.getByRole('treeitem', { name: 'Workshop agenda', selected: true })
+      await expect(row).toBeInViewport({ ratio: 1 })
+      await expect(row).toBeFocused()
+      await expect(row).toHaveCSS('outline-style', 'solid')
+      await expect(settings).toHaveCSS('color-scheme', theme)
+      function textContrast(element: Element) {
+        function luminance(rgb: string) {
+          const [r, g, b] = rgb
+            .match(/[\d.]+/g)!
+            .slice(0, 3)
+            .map((value) => {
+              const channel = Number(value) / 255
+              return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+            })
+          return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!
+        }
+        const style = getComputedStyle(element)
+        const text = luminance(style.color)
+        let surface = element
+        let fill = style.backgroundColor
+        while (surface.parentElement && (fill === 'transparent' || fill === 'rgba(0, 0, 0, 0)')) {
+          surface = surface.parentElement
+          fill = getComputedStyle(surface).backgroundColor
+        }
+        const background = luminance(fill)
+        return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05)
+      }
+      const rootPath = sdk.locator('.sigil-path-trail').getByRole('button', { name: 'Page' })
+      expect(await row.evaluate(textContrast)).toBeGreaterThanOrEqual(4.5)
+      expect(await rootPath.evaluate(textContrast)).toBeGreaterThanOrEqual(4.5)
+      const content = properties.getByRole('textbox', { name: /^Content/ })
+      await expect(content).toHaveValue('Workshop agenda')
+      expect(await content.evaluate((el) => el.getBoundingClientRect().width)).toBeGreaterThan(190)
+      const tools = (await sdk.locator('.sigil-canvas-chrome').boundingBox())!
+      const viewport = (await sdk.locator('.sigil-canvas-viewport').boundingBox())!
+      expect(tools.y + tools.height).toBeLessThanOrEqual(viewport.y + 1)
+      if (info.project.name === 'chromium') {
+        await info.attach('sdk-desktop-settings-' + theme, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+
+      const top = (element: Element) => element.scrollTop
+      const scrollToEnd = (element: Element) => {
+        element.scrollTop = element.scrollHeight
+        return element.scrollTop
+      }
+      const propertyTop = await properties.evaluate(top)
+      const layerTop = await layerList.evaluate(scrollToEnd)
+      expect(layerTop).toBeGreaterThan(0)
+      expect(await properties.evaluate(top)).toBe(propertyTop)
+      expect(await properties.evaluate(scrollToEnd)).toBeGreaterThan(propertyTop)
+      expect(await layerList.evaluate(top)).toBe(layerTop)
+      await expect(layerHeader).toBeInViewport({ ratio: 1 })
+      await expect(propertyHeader).toBeInViewport({ ratio: 1 })
+
+      await sdk.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+      const palette = page.getByRole('combobox', { name: 'Search commands', exact: true })
+      await palette.fill('Open component properties')
+      await palette.press('Enter')
+      await expect(propertyHeader).toBeFocused()
+      await expect(content).toBeInViewport({ ratio: 1 })
+      await content.fill('Printmaking workshop')
+      await expect(
+        page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { level: 1 }),
+      ).toHaveText('Printmaking workshop')
+      expect(errors).toEqual([])
+    })
+  }
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320px 圖層狀態' : '1360px 圖層狀態', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 760 }, hasTouch: touch })
+
+    test('依狀態找出圖層，恢復顯示後接續原篩選', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('reserve-0', { hidden: true })
+        engine.update('reserve-1', { locked: true })
+        engine.update('session-0', { hiddenOn: ['mobile'] })
+        engine.update('session-1', { hidden: true })
+      })
+      const settings = page.locator('.sigil-sdk-settings')
+      const find = settings.getByRole('searchbox', { name: 'Search layers', exact: true })
+      const kind = settings.getByRole('combobox', { name: 'Component type', exact: true })
+      const state = settings.getByRole('combobox', { name: 'Layer state', exact: true })
+      const results = settings.locator('[data-layer-result]')
+      const use = (control: typeof find) => (touch ? control.tap() : control.press('Enter'))
+      if (touch) await use(settings.getByRole('button', { name: 'Filters', exact: true }))
+      await state.selectOption('device')
+      await expect(results).toHaveCount(1)
+      await expect(results.first()).toContainText('Hidden on Mobile')
+      await state.selectOption('locked')
+      await expect(results).toHaveCount(1)
+      await expect(results.first()).toHaveAttribute('data-layer-result', 'reserve-1')
+      await expect(results.first()).toContainText('Locked')
+      await state.selectOption('hidden')
+      await expect(results).toHaveCount(2)
+      await kind.selectOption('button')
+      await find.fill('reserve')
+      const match = results.filter({ hasText: 'Reserve a place' })
+      await expect(results).toHaveCount(1)
+      await expect(match).toHaveAttribute('data-layer-result', 'reserve-0')
+      await expect(match).toHaveAccessibleName(/Hidden/)
+      if (info.project.name === 'chromium') {
+        await info.attach(touch ? 'layer-state-filter-320' : 'layer-state-filter-1360', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+
+      await use(match)
+      const row = settings.getByRole('treeitem', { name: 'Reserve a place', selected: true })
+      await expect(row).toBeFocused()
+      const show = row.getByRole('button', { name: 'Show', exact: true })
+      const lock = row.getByRole('button', { name: 'Lock', exact: true })
+      await expect(show).toHaveAttribute('aria-pressed', 'true')
+      await expect(show).toHaveCSS('font-size', '0px')
+      await expect(show).toHaveAttribute('title', 'Show')
+      expect(await show.evaluate((button) => getComputedStyle(button, '::after').width)).toBe(
+        '17px',
+      )
+      for (const action of [show, lock]) {
+        const bounds = (await action.boundingBox())!
+        expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(touch ? 44 : 24)
+      }
+      if (info.project.name === 'chromium') {
+        await row.scrollIntoViewIfNeeded()
+        await info.attach(touch ? 'layer-state-icons-320' : 'layer-state-icons-1360', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      if (touch) await show.tap()
+      else {
+        await page.keyboard.press('Tab')
+        await expect(show).toBeFocused()
+        await show.press('Space')
+      }
+      await expect(row.getByRole('button', { name: 'Hide', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      )
+      await use(settings.getByRole('button', { name: 'Back to search results', exact: true }))
+      await expect(find).toBeFocused()
+      await expect(state).toHaveValue('hidden')
+      await expect(kind).toHaveValue('button')
+      await expect(find).toHaveValue('reserve')
+      await expect(
+        settings.getByRole('status').filter({ hasText: 'No matching layers' }),
+      ).toBeVisible()
+      await find.press('Escape')
+      await expect(state).toHaveValue('all')
+      await expect(kind).toHaveValue('all')
+      await expect(find).toHaveValue('')
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+        touch ? 320 : 1360,
+      )
+      expect(errors).toEqual([])
+    })
+  })
 }
 
 test('窄版 SDK 可在同一表單補寫引言來源', async ({ page }) => {
@@ -51,7 +254,8 @@ test('窄版 SDK 可在同一表單補寫引言來源', async ({ page }) => {
   const apply = form.getByRole('button', { name: 'Apply quotation', exact: true })
   await apply.scrollIntoViewIfNeeded()
   await expect(apply).toBeInViewport({ ratio: 1 })
-  expect((await apply.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  const { height } = (await apply.boundingBox())!
+  expect(height).toBeCloseTo(Math.max(height, 44), 3)
   await apply.tap()
   await expect(form.getByRole('status')).toHaveText('Quotation applied.')
   const figure = page
@@ -473,10 +677,13 @@ test('窄版 SDK 可切到整列屬性並接續原本的圖層搜尋與分欄', 
   await expect(settings.getByRole('button', { name: 'Return to split view' })).toBeVisible()
 
   await open.tap()
-  await sdk.getByRole('button', { name: 'Add block here', exact: true }).press('Enter')
+  await addBlockHere(sdk)
   await expect(library.getByRole('combobox', { name: 'Insertion position' })).toBeVisible()
   await expect(settings).toBeHidden()
   await library.getByRole('button', { name: 'Cancel', exact: true }).tap()
+  await expect(
+    sdk.getByRole('button', { name: 'More component actions', exact: true }),
+  ).toBeFocused()
   await expect(back).toBeVisible()
   await sdk.getByRole('button', { name: 'Preview', exact: true }).tap()
   await expect(settings).toBeHidden()
@@ -557,7 +764,7 @@ test('有區塊庫的窄版 SDK 可展開設定、插入區塊並回到分欄', 
   const layerSearch = settings.getByRole('searchbox', { name: 'Search layers', exact: true })
   await layerSearch.fill('Evening')
   await expect(settings.locator('.sigil-layer-search-results')).toBeVisible()
-  await sdk.getByRole('button', { name: 'Add block here', exact: true }).press('Enter')
+  await addBlockHere(sdk)
   await expect(settings).toBeHidden()
   await expect(library.getByRole('combobox', { name: 'Insertion position' })).toHaveValue('after')
   await expect.poll(() => widthOf(library)).toBe(320)
@@ -566,7 +773,7 @@ test('有區塊庫的窄版 SDK 可展開設定、插入區塊並回到分欄', 
   await layerSearch.press('Escape')
   await expect(split).toBeVisible()
   await expect(library).toBeHidden()
-  await sdk.getByRole('button', { name: 'Add block here', exact: true }).press('Enter')
+  await addBlockHere(sdk)
   await expect(library.getByRole('combobox', { name: 'Insertion position' })).toBeVisible()
   await search.fill('Note')
   await library.getByRole('button', { name: 'Insert Note', exact: true }).tap()
@@ -623,6 +830,23 @@ test('窄版 SDK 從畫布和指令直達屬性，返回可接續圖層搜尋', 
   await expect(results).toBeHidden()
   await preset.selectOption('body')
   await expect(title).toHaveCSS('font-size', '16px')
+  const family = settings.getByRole('combobox', { name: 'Font family', exact: true })
+  await family.scrollIntoViewIfNeeded()
+  await expect(family).toBeInViewport({ ratio: 1 })
+  expect((await family.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  await family.selectOption({ label: 'Monospace' })
+  await expect(title).toHaveCSS('font-family', 'ui-monospace, monospace')
+  const fluid = settings.getByRole('button', { name: 'Fluid font size', exact: true })
+  await fluid.tap()
+  const fluidDialog = page.getByRole('dialog', { name: 'Fluid font size', exact: true })
+  const narrow = fluidDialog.getByRole('spinbutton', { name: 'Narrow viewport (px)', exact: true })
+  await expect(narrow).toBeFocused()
+  await expect(fluidDialog).toBeInViewport({ ratio: 1 })
+  expect((await narrow.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  await fluidDialog.getByRole('button', { name: 'Cancel', exact: true }).tap()
+  await expect(fluid).toBeFocused()
+  await expect(title).toHaveCSS('font-size', '16px')
   if (info.project.name === 'chromium')
     await info.attach('sdk-320-canvas-typography', {
       contentType: 'image/png',
@@ -664,14 +888,31 @@ test('窄版 SDK 從畫布和指令直達屬性，返回可接續圖層搜尋', 
   await expect(linkKind).toBeFocused()
   await expect(linkKind).toBeInViewport({ ratio: 1 })
   expect((await linkKind.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('session-1', { attributes: { id: 'evening' }, hiddenOn: ['tablet', 'mobile'] })
+  })
+  const address = settings.getByRole('textbox', { name: 'Link address', exact: true })
+  await address.fill('#evening')
+  await expect(address).toHaveAccessibleDescription(
+    'The new destination is hidden on Tablet, Mobile.',
+  )
+  await expect(link).toHaveAttribute('href', '#fees')
+  await address.press('Enter')
+  await expect(link).toHaveAttribute('href', '#evening')
+  await expect(address).toHaveAccessibleDescription('This destination is hidden on Tablet, Mobile.')
   await back.tap()
   await expect(search).toHaveValue('Morning')
   expect(errors).toEqual([])
 })
 
-test('窄版 SDK 的圖片工具可直接修改構圖和圖片連結', async ({ page }) => {
+test('窄版 SDK 的圖片工具可直接修改構圖和圖片連結', async ({ page }, info) => {
   const errors = await prepareDemo(page)
   await page.goto('/fixtures/viewport-sdk.html?sections=1&insert-blocks=1&image-width=1')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('session-1', { attributes: { id: 'evening' }, hiddenOn: ['mobile'] })
+  })
   const sdk = page.locator('.sigil-sdk')
   const settings = sdk.locator('.sigil-sdk-settings')
   const toolbar = sdk.locator('.sigil-selection-toolbar')
@@ -706,6 +947,35 @@ test('窄版 SDK 的圖片工具可直接修改構圖和圖片連結', async ({ 
     'href',
     '/new-registration',
   )
+  const naming = linkGroup.locator('.sigil-link-name-field')
+  await naming.locator('summary').tap()
+  const name = naming.getByRole('textbox', { name: 'Custom link name', exact: true })
+  await name.fill('Register for the workshop')
+  await naming.getByRole('button', { name: 'Apply name', exact: true }).tap()
+  await expect(
+    frame.getByRole('link', { name: 'Register for the workshop', exact: true }),
+  ).toHaveAttribute('href', '/new-registration')
+  await toolbar.getByRole('button', { name: 'Image link', exact: true }).tap()
+  await expect(address).toBeFocused()
+  await expect(address).toBeInViewport({ ratio: 1 })
+  const previewWarning = 'The new destination is hidden on Mobile.'
+  await address.fill('#evening')
+  await expect(address).toHaveAccessibleDescription(previewWarning)
+  const availability = linkGroup.locator('.sigil-link-availability')
+  await expect(availability).toBeInViewport({ ratio: 1 })
+  if (info.project.name === 'webkit') {
+    await page.screenshot({ path: info.outputPath('image-link-availability.png') })
+  }
+  const cover = frame.locator('[data-sigil-id="cover-link"]')
+  await expect(cover).toHaveAttribute('href', '/new-registration')
+  await linkGroup.getByRole('button', { name: 'Apply', exact: true }).tap()
+  await expect(cover).toHaveAttribute('href', '#evening')
+  await expect(availability).toHaveText('This destination is hidden on Mobile.')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('session-1', { hiddenOn: [] })
+  })
+  await expect(availability).toBeHidden()
   await back.tap()
   await expect(search).toHaveValue('Morning')
   expect(errors).toEqual([])

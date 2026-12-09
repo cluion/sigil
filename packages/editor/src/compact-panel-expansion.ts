@@ -49,14 +49,18 @@ export function createCompactPanelExpansion({
     panels.removeAttribute(attribute)
     render()
   }
+  function expand() {
+    if (signal.aborted || expanded() || button.hidden || panel.closest('[hidden],[inert]')) return
+    beforeExpand?.()
+    panels.toggleAttribute(attribute, true)
+    render()
+  }
   button.addEventListener(
     'click',
     () => {
       if (button.hidden || panel.closest('[hidden],[inert]')) return
-      const open = !expanded()
-      if (open) beforeExpand?.()
-      panels.toggleAttribute(attribute, open)
-      render()
+      if (expanded()) collapse()
+      else expand()
       button.focus({ preventScroll: true })
     },
     { signal },
@@ -106,6 +110,7 @@ export function createCompactPanelExpansion({
       if (!compact) collapse()
       button.hidden = !compact
     },
+    expand,
     collapse,
     destroy() {
       if (signal.aborted) return

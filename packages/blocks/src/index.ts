@@ -1,7 +1,52 @@
 import { createId, cloneWithNewIds, type ComponentNode, type TemplateDef } from '@cluion/sigil-core'
+import { blockCallout, calloutBlockDef } from './callout.js'
 import { blockDataTable } from './data-table.js'
 
+export { blockCallout, calloutBlockDef, type CalloutBlockOptions } from './callout.js'
 export { blockDataTable, type DataTableBlockOptions } from './data-table.js'
+export {
+  blockNavigation,
+  navigationBlockDef,
+  type NavigationBlockOptions,
+  type NavigationItem,
+} from './navigation.js'
+export {
+  blockCheckboxField,
+  checkboxFieldBlockDef,
+  type CheckboxFieldBlockOptions,
+} from './checkbox-field.js'
+export {
+  blockDropdownField,
+  dropdownFieldBlockDef,
+  type DropdownChoice,
+  type DropdownFieldOptions,
+} from './dropdown-field.js'
+export {
+  blockRadioGroup,
+  radioGroupBlockDef,
+  type RadioGroupBlockOptions,
+  type RadioGroupChoice,
+} from './radio-group.js'
+export {
+  blockRegistrationForm,
+  registrationFormBlockDef,
+  type RegistrationFormOptions,
+} from './registration-form.js'
+export {
+  blockDateField,
+  blockFileField,
+  blockNumberField,
+  blockTextField,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  textFieldBlockDef,
+  type DateFieldBlockOptions,
+  type FileFieldBlockOptions,
+  type NumberFieldBlockOptions,
+  type TextFieldBlockOptions,
+} from './text-field.js'
 export { blockQuotation, quotationBlockDef, type QuotationBlockOptions } from './quotation.js'
 export {
   blockContactDetail,
@@ -59,6 +104,8 @@ export interface BlockDefinition {
   templateSource?: ComponentNode
   /** Supplies a read-only sample when an author opens the block preview. */
   preview?: () => ComponentNode
+  /** Clones an edited preview sample for a single insertion. */
+  createFromTemplate?: (sample: ComponentNode) => ComponentNode
   create: () => ComponentNode
 }
 
@@ -130,6 +177,24 @@ function blockLink(): ComponentNode {
   return { ...blockText('連結'), tagName: 'a', attributes: { href: '#' } }
 }
 
+function blockDivider(): ComponentNode {
+  return {
+    id: createId(),
+    type: 'section',
+    tagName: 'hr',
+    style: {
+      'box-sizing': 'content-box',
+      width: '100%',
+      height: '2px',
+      margin: '0 auto',
+      padding: '21px 0',
+      border: '0',
+      background: 'content-box',
+      'background-color': '#94a3b8',
+    },
+  }
+}
+
 export function blockColumn(): ComponentNode {
   return { id: createId(), type: 'column', children: [] }
 }
@@ -144,6 +209,12 @@ export function blockShortcode(name: string, props: Record<string, unknown> = {}
  * 與 paste 命令同路徑：clone 帶新 id 避免衝突，重設 locked／hidden 維持乾淨插入
  */
 export function templateToBlockDef(tpl: TemplateDef): BlockDefinition {
+  function createFromTemplate(sample: ComponentNode) {
+    const cloned = cloneWithNewIds(sample)
+    delete cloned.locked
+    delete cloned.hidden
+    return cloned
+  }
   return defineBlock({
     id: `template:${tpl.id}`,
     label: tpl.label,
@@ -152,12 +223,8 @@ export function templateToBlockDef(tpl: TemplateDef): BlockDefinition {
     category: tpl.category ?? '範本',
     icon: tpl.icon,
     preview: () => structuredClone({ ...tpl.node, hidden: false, locked: false }),
-    create: () => {
-      const cloned = cloneWithNewIds(tpl.node)
-      delete cloned.locked
-      delete cloned.hidden
-      return cloned
-    },
+    create: () => createFromTemplate(tpl.node),
+    createFromTemplate,
   })
 }
 
@@ -172,6 +239,8 @@ export const basicBlocks: Record<string, BlockFactory> = {
   button: blockButton,
   link: blockLink,
   column: blockColumn,
+  divider: blockDivider,
+  callout: blockCallout,
 }
 
 /** 含分類與圖示的預設區塊 */
@@ -289,4 +358,15 @@ export const basicBlockDefs: BlockDefinition[] = [
     preview: blockLink,
     create: blockLink,
   }),
+  defineBlock({
+    id: 'divider',
+    rootTag: 'hr',
+    label: '分隔線',
+    category: '版面',
+    icon: '━',
+    keywords: ['divider', 'separator', 'horizontal rule', 'hr', '分隔', '水平線'],
+    preview: blockDivider,
+    create: blockDivider,
+  }),
+  calloutBlockDef,
 ]

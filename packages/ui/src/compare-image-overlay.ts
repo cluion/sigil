@@ -1,10 +1,15 @@
 import type { DecodedCompareImage } from './compare-image-sources.js'
 
 interface Snapshot {
-  image: HTMLImageElement
-  markerUrl: string
-  canvas: HTMLCanvasElement
+  canvas?: HTMLCanvasElement
+  original: HTMLImageElement
+  decoded: DecodedCompareImage
   clips: HTMLDivElement[]
+}
+
+interface ImageSnapshots {
+  byMarker: Map<string, Snapshot>
+  visible?: Snapshot
   decodeKey?: string
 }
 
@@ -16,10 +21,11 @@ export function createCompareImageOverlay(
   stage: HTMLElement,
   frame: HTMLIFrameElement,
   getScale: () => number,
+  deferPixels = false,
 ) {
   const host = stage.ownerDocument
   const win = host.defaultView
-  const snapshots = new Map<HTMLImageElement, Snapshot>()
+  const snapshots = new Map<HTMLImageElement, ImageSnapshots>()
   let layer: HTMLDivElement | undefined
   let observer: ResizeObserver | undefined
   let request: number | undefined
@@ -33,10 +39,7 @@ export function createCompareImageOverlay(
     if (request === undefined) request = win.requestAnimationFrame(paint)
   }
 
-  function position(entry: Snapshot, width: number, height: number) {
-    const { image, canvas } = entry
-    const inner = image.ownerDocument
-    const view = inner.defaultView
+  function selected(image: HTMLImageElement, entry: ImageSnapshots, width: number) {
     if (image.complete) entry.decodeKey = undefined
     else if (typeof image.decode === 'function') {
       const key = width + ' ' + image.clientWidth + ' ' + image.currentSrc
@@ -45,11 +48,67 @@ export function createCompareImageOverlay(
         image.decode().then(refresh, refresh)
       }
     }
-    if (!view || image.currentSrc !== entry.markerUrl) return false
+    return entry.byMarker.get(image.currentSrc)
+  }
+
+  function capture(snapshot: Snapshot): HTMLCanvasElement | undefined {
+    if (snapshot.canvas) return snapshot.canvas
+    const { original, decoded } = snapshot
+    if (!original.complete || !original.naturalWidth || !original.naturalHeight) return
+    if (deferPixels && original.currentSrc !== decoded.url) return
+    const canvas = host.createElement('canvas')
+    let { pixelWidth, pixelHeight } = decoded
+    if (
+      pixelWidth > maxCanvasEdge ||
+      pixelHeight > maxCanvasEdge ||
+      pixelWidth * pixelHeight > maxCanvasPixels
+    ) {
+      // Fall back to the observed dimensions for excessively large authored descriptors.
+      const scale = Math.min(
+        1,
+        maxCanvasEdge / original.naturalWidth,
+        maxCanvasEdge / original.naturalHeight,
+        Math.sqrt(maxCanvasPixels / (original.naturalWidth * original.naturalHeight)),
+      )
+      pixelWidth = Math.max(1, Math.floor(original.naturalWidth * scale))
+      pixelHeight = Math.max(1, Math.floor(original.naturalHeight * scale))
+    }
+    canvas.width = pixelWidth
+    canvas.height = pixelHeight
+    const context = canvas.getContext('2d')
+    if (!context) return
+    // Freeze the decoded pixels in the host; the scriptless frame keeps the native image for layout and picking.
+    context.drawImage(original, 0, 0, canvas.width, canvas.height)
+    canvas.className = 'sigil-compare-image-still'
+    canvas.style.cssText =
+      'all:initial;display:none;position:absolute;box-sizing:border-box;border:0 solid transparent;pointer-events:none'
+    snapshot.canvas = canvas
+    return canvas
+  }
+
+  function release(snapshot: Snapshot) {
+    if (snapshot.canvas) {
+      if (deferPixels) snapshot.canvas.width = 0
+      snapshot.canvas.remove()
+      snapshot.canvas = undefined
+    }
+    for (const clip of snapshot.clips) clip.remove()
+    snapshot.clips.length = 0
+  }
+
+  function hide(snapshot: Snapshot) {
+    if (deferPixels) release(snapshot)
+    else if (snapshot.canvas) snapshot.canvas.style.display = 'none'
+  }
+
+  function position(image: HTMLImageElement, entry: Snapshot, width: number, height: number) {
+    const inner = image.ownerDocument
+    const view = inner.defaultView
+    if (!view) return
     const box = image.getBoundingClientRect()
-    if (box.right <= 0 || box.bottom <= 0 || box.left >= width || box.top >= height) return false
+    if (box.right <= 0 || box.bottom <= 0 || box.left >= width || box.top >= height) return
     const style = view.getComputedStyle(image)
-    if (!box.width || !box.height || style.visibility !== 'visible') return false
+    if (!box.width || !box.height || style.visibility !== 'visible') return
 
     const ports: HTMLElement[] = []
     let opacity = Number(style.opacity || 1)
@@ -62,7 +121,9 @@ export function createCompareImageOverlay(
       )
         ports.push(port)
     }
-    if (!opacity) return false
+    if (!opacity) return
+    const canvas = capture(entry)
+    if (!canvas) return
     let parent: HTMLElement = layer!
     let left = 0
     let top = 0
@@ -107,7 +168,7 @@ export function createCompareImageOverlay(
     canvas.style.objectFit = style.objectFit
     canvas.style.objectPosition = style.objectPosition
     canvas.style.opacity = String(opacity)
-    return true
+    return canvas
   }
 
   function paint() {
@@ -120,10 +181,16 @@ export function createCompareImageOverlay(
     layer.style.transform = 'scale(' + getScale() + ')'
     for (const [image, entry] of snapshots) {
       if (image.isConnected && image.ownerDocument === frame.contentDocument) {
-        entry.canvas.style.display = position(entry, width, height) ? 'block' : 'none'
+        const snapshot = selected(image, entry, width)
+        if (entry.visible && entry.visible !== snapshot) hide(entry.visible)
+        entry.visible = snapshot
+        if (snapshot) {
+          const canvas = position(image, snapshot, width, height)
+          if (canvas) canvas.style.display = 'block'
+          else hide(snapshot)
+        }
       } else {
-        entry.canvas.remove()
-        for (const clip of entry.clips) clip.remove()
+        for (const snapshot of entry.byMarker.values()) release(snapshot)
         observer?.unobserve(image)
         snapshots.delete(image)
       }
@@ -132,41 +199,21 @@ export function createCompareImageOverlay(
   }
 
   return {
+    readPixels(image: HTMLImageElement) {
+      return snapshots.get(image)?.byMarker.get(image.currentSrc)?.canvas
+    },
     register(image: HTMLImageElement, original: HTMLImageElement, decoded: DecodedCompareImage) {
+      const existing = snapshots.get(image)
       if (
         destroyed ||
-        snapshots.has(image) ||
+        existing?.byMarker.has(decoded.marker) ||
         !original.complete ||
         !original.naturalWidth ||
         !original.naturalHeight
       )
         return
-      const canvas = host.createElement('canvas')
-      let { pixelWidth, pixelHeight } = decoded
-      if (
-        pixelWidth > maxCanvasEdge ||
-        pixelHeight > maxCanvasEdge ||
-        pixelWidth * pixelHeight > maxCanvasPixels
-      ) {
-        // Fall back to the observed dimensions for excessively large authored descriptors.
-        const scale = Math.min(
-          1,
-          maxCanvasEdge / original.naturalWidth,
-          maxCanvasEdge / original.naturalHeight,
-          Math.sqrt(maxCanvasPixels / (original.naturalWidth * original.naturalHeight)),
-        )
-        pixelWidth = Math.max(1, Math.floor(original.naturalWidth * scale))
-        pixelHeight = Math.max(1, Math.floor(original.naturalHeight * scale))
-      }
-      canvas.width = pixelWidth
-      canvas.height = pixelHeight
-      const context = canvas.getContext('2d')
-      if (!context) return
-      // Freeze the decoded pixels in the host; the scriptless frame keeps the native image for layout and picking.
-      context.drawImage(original, 0, 0, canvas.width, canvas.height)
-      canvas.className = 'sigil-compare-image-still'
-      canvas.style.cssText =
-        'all:initial;display:none;position:absolute;box-sizing:border-box;border:0 solid transparent;pointer-events:none'
+      const snapshot: Snapshot = { original, decoded, clips: [] }
+      if (!deferPixels && !capture(snapshot)) return
       if (!layer) {
         layer = host.createElement('div')
         layer.setAttribute('aria-hidden', 'true')
@@ -178,8 +225,12 @@ export function createCompareImageOverlay(
           observer.observe(frame)
         }
       }
-      snapshots.set(image, { image, markerUrl: decoded.marker, canvas, clips: [] })
-      observer?.observe(image)
+      const entry = existing ?? { byMarker: new Map<string, Snapshot>() }
+      entry.byMarker.set(decoded.marker, snapshot)
+      if (!existing) {
+        snapshots.set(image, entry)
+        observer?.observe(image)
+      }
       refresh()
     },
     refresh,

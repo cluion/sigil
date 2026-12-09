@@ -1,14 +1,44 @@
 import { createId, type I18n } from '@cluion/sigil-core'
+import type { ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
 import { reusableColorKey } from './page-colors.js'
+import { createPinnedColorPalette } from './pinned-color-palette.js'
+
+export interface CanvasColorPaletteOptions {
+  i18n?: I18n
+  colorPins?: ColorPins
+  acceptsColorValue?: (value: string) => boolean
+  pageColors(): readonly string[]
+}
+
+export const canvasColorPaletteStyles = `
+.sigil-appearance-color-field {display:grid;gap:2px;flex:1 1 10em;min-width:0;}
+.sigil-appearance-color-field label {color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
+.sigil-appearance-color-heading {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:2px 6px;}
+.sigil-appearance-color-heading label {flex:0 1 auto;}
+.sigil-appearance-color-row {display:grid;grid-template-columns:44px minmax(0,1fr);gap:6px;}
+.sigil-appearance-color-row input[type=color] {padding:3px;}
+.sigil-appearance-palette-toggle[aria-expanded=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
+ background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;}
+.sigil-appearance-palette {display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:thin;
+ padding:4px;scroll-padding-inline:4px;}
+.sigil-appearance-palette button {display:grid;flex:none;place-items:center;padding:4px;inline-size:44px;}
+.sigil-appearance-palette button[aria-pressed=true] {border-color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
+ box-shadow:inset 0 0 0 1px var(--sigil-color-accent,var(--chrome-accent,#4338ca));}
+.sigil-appearance-palette button span {display:block;inline-size:24px;block-size:20px;pointer-events:none;
+ border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));border-radius:3px;
+ background:linear-gradient(var(--sigil-appearance-color),var(--sigil-appearance-color)),
+ conic-gradient(#d8e1ec 25%,#fff 0 50%,#d8e1ec 0 75%,#fff 0) 0 0 / 8px 8px;}
+@media (max-width:600px) {
+ .sigil-appearance-color-field:has(> .sigil-appearance-color-heading .sigil-appearance-palette-toggle[aria-expanded=true]) {flex-basis:100%;}
+}
+`
 
 export function createCanvasColorPalette(
   doc: Document,
   caption: HTMLLabelElement,
   row: HTMLElement,
-  options: {
-    i18n?: I18n
-    pageColors(): readonly string[]
+  options: CanvasColorPaletteOptions & {
     onChoose(value: string): void
   },
 ) {
@@ -22,21 +52,38 @@ export function createCanvasColorPalette(
   trigger.setAttribute('aria-expanded', 'false')
   const palette = doc.createElement('div')
   palette.className = 'sigil-appearance-palette'
-  palette.id = 'sigil-appearance-palette-' + createId()
   palette.setAttribute('role', 'group')
-  palette.hidden = true
-  trigger.setAttribute('aria-controls', palette.id)
   const empty = doc.createElement('span')
   empty.setAttribute('role', 'status')
+  const colors = doc.createElement('div')
+  colors.id = 'sigil-appearance-palette-' + createId()
+  colors.hidden = true
+  trigger.setAttribute('aria-controls', colors.id)
+  const pinned =
+    options.colorPins &&
+    createPinnedColorPalette(trigger, options.colorPins, {
+      i18n: options.i18n,
+      accepts: options.acceptsColorValue,
+      choose,
+    })
+  if (pinned) colors.append(pinned.element)
+  colors.append(palette)
   heading.append(caption, trigger)
-  field.append(heading, row, palette)
+  field.append(heading, row, colors)
 
   let currentValue = ''
   let chips: { button: HTMLButtonElement; key: string }[] = []
 
   function setOpen(open: boolean) {
-    palette.hidden = !open
+    colors.hidden = !open
     trigger.setAttribute('aria-expanded', String(open))
+    pinned?.setOpen(open)
+  }
+
+  function choose(value: string) {
+    options.onChoose(value)
+    setOpen(false)
+    trigger.focus()
   }
 
   function showSelected() {
@@ -46,7 +93,7 @@ export function createCanvasColorPalette(
   }
 
   trigger.addEventListener('click', () => {
-    if (!palette.hidden) {
+    if (!colors.hidden) {
       setOpen(false)
       return
     }
@@ -59,11 +106,7 @@ export function createCanvasColorPalette(
       sample.setAttribute('aria-hidden', 'true')
       sample.style.setProperty('--sigil-appearance-color', value)
       button.append(sample)
-      button.addEventListener('click', () => {
-        options.onChoose(value)
-        setOpen(false)
-        trigger.focus()
-      })
+      button.addEventListener('click', () => choose(value))
       return { button, key: reusableColorKey(value) ?? value }
     })
     palette.replaceChildren(...(chips.length ? chips.map(({ button }) => button) : [empty]))
@@ -73,7 +116,7 @@ export function createCanvasColorPalette(
   })
 
   field.addEventListener('keydown', (event) => {
-    if (event.key !== 'Escape' || event.isComposing || palette.hidden) return
+    if (event.key !== 'Escape' || event.isComposing || colors.hidden) return
     event.preventDefault()
     event.stopPropagation()
     setOpen(false)
@@ -82,10 +125,12 @@ export function createCanvasColorPalette(
 
   return {
     element: field,
-    refresh(value: string, disabled: boolean, language: 0 | 1) {
+    destroy: pinned?.destroy,
+    refresh(value: string, disabled: boolean, language: 0 | 1, fieldLabel?: string) {
       const label = uiText(options.i18n, 'color.palette', language ? 'Page colors' : '頁面色票')
       trigger.textContent = label
-      palette.setAttribute('aria-label', label)
+      if (fieldLabel) trigger.setAttribute('aria-label', `${label} · ${fieldLabel}`)
+      palette.setAttribute('aria-label', fieldLabel ? `${label} · ${fieldLabel}` : label)
       empty.textContent = uiText(
         options.i18n,
         'color.empty',
@@ -94,7 +139,8 @@ export function createCanvasColorPalette(
       trigger.disabled = disabled
       if (disabled) setOpen(false)
       currentValue = value
-      if (!palette.hidden) showSelected()
+      pinned?.setValue(value)
+      if (!colors.hidden) showSelected()
     },
   }
 }

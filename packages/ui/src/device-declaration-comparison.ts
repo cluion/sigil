@@ -2,34 +2,94 @@ import {
   createId,
   findComponentPath,
   findNode,
+  getEffectiveStyle,
   type ComponentNode,
   type Engine,
+  type EngineEvent,
   type I18n,
   type ReactiveI18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { componentDisplayName } from './component-name.js'
-import { deviceDeclarations } from './device-declarations-dialog.js'
+import {
+  deviceDeclarations,
+  openDeviceDeclarationsDialog,
+  ownDeviceStyle,
+} from './device-declarations-dialog.js'
 import { createDeviceOverrideRemoval } from './device-override-removal.js'
 import { uiText } from './i18n.js'
+import { openPastedStyleDialog } from './pasted-style-dialog.js'
 import { deviceLabel } from './style-device.js'
+import { styleChangesPreviewStyles } from './style-transfer-preview-panel.js'
 import type { StyleFieldLocation } from './style-search.js'
+import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
 
 const devices = ['desktop', 'tablet', 'mobile'] as const
+const differenceOptions = [
+  { id: 'all_declarations', ranges: [] },
+  {
+    id: 'any_difference',
+    ranges: [
+      [0, 1],
+      [1, 2],
+    ],
+  },
+  { id: 'desktop_tablet', ranges: [[0, 1]] },
+  { id: 'tablet_mobile', ranges: [[1, 2]] },
+  { id: 'desktop_mobile', ranges: [[0, 2]] },
+  { id: 'same_fallback_overrides', ranges: [] },
+] as const
+type DifferenceScope = (typeof differenceOptions)[number]['id']
+type DeclarationSource = { device: ResponsiveDevice; value: string }
+
+function declarationSources(values: readonly (string | undefined)[]) {
+  let source: DeclarationSource | undefined
+  return devices.map((device, index) => {
+    const stored = values[index]
+    if (stored !== undefined) source = { device, value: stored }
+    return source
+  })
+}
+
+function matchingFallback(stored: string | undefined, inherited: DeclarationSource | undefined) {
+  if (stored !== undefined && inherited?.value === stored) return inherited
+}
+
+function matchesDeclarationQuery(
+  query: string,
+  property: string,
+  field: string | undefined,
+  values: readonly (string | undefined)[],
+): boolean {
+  return (
+    !query ||
+    [property, field, ...values].some((value) =>
+      value?.normalize('NFKC').toLowerCase().includes(query),
+    )
+  )
+}
 
 export interface DeclarationComparisonReturn {
   rootId: string
   nodeId: string
   query: string
   overridesOnly: boolean
+  showFallbacks?: boolean
+  differenceScope?: DifferenceScope
   scrollTop: number
   device: ResponsiveDevice
+  column?: ResponsiveDevice
+  action?: 'override'
   property: string
-  value: string
+  value: string | undefined
 }
 
 export interface DeclarationComparisonSession {
   current?: DeclarationComparisonReturn
+}
+
+type ComparisonCell = Omit<DeclarationComparisonReturn, 'action'> & {
+  action?: 'override' | 'edit' | 'create'
 }
 
 const messages = {
@@ -42,15 +102,42 @@ const messages = {
     '各欄顯示儲存的值。選取值可跳到該裝置的樣式欄位。',
     'Each column shows stored values. Select a value to open its style field on that device.',
   ],
+  fallbackScope: [
+    '未設定的欄位會顯示上層宣告及其來源。',
+    'Unset values show the fallback and its source.',
+  ],
+  sameFallbackScope: ['覆寫與較寬裝置的同名宣告同值。', 'Same stored value as a wider device.'],
   search: ['搜尋屬性或宣告值', 'Search properties or values'],
   overrides: ['只看平板或手機覆寫', 'Tablet or mobile overrides only'],
+  fallbacks: ['顯示上層宣告', 'Show fallback declarations'],
+  difference_filter: ['裝置值差異', 'Differences between devices'],
+  all_declarations: ['所有宣告', 'All declarations'],
+  any_difference: ['任何裝置值有變化', 'Any device value changes'],
+  desktop_tablet: ['桌面 → 平板', 'Desktop → Tablet'],
+  tablet_mobile: ['平板 → 手機', 'Tablet → Mobile'],
+  desktop_mobile: ['桌面 → 手機', 'Desktop → Mobile'],
+  same_fallback_overrides: ['與上層同值的覆寫', 'Overrides matching their fallback'],
+  value_differs: ['值有變化', 'Value differs'],
+  same_as_device: ['與{device}同值', 'Same value as {device}'],
+  from_device: ['來自{device}', 'From {device}'],
   countOne: ['1 個屬性', '1 property'],
   count: ['{count} 個屬性', '{count} properties'],
   noMatches: ['找不到符合的宣告。', 'No matching declarations.'],
   unset: ['未設定', 'Unset'],
   change: ['{device}從 {before} 改為 {after}', '{device} changed from {before} to {after}'],
   reveal: ['定位{device}的 {property}', 'Go to {property} on {device}'],
+  edit: ['編輯', 'Edit'],
+  edit_device: ['編輯{device}的 {property}', 'Edit {property} on {device}'],
+  override: ['覆寫', 'Set override'],
+  override_device: ['在{device}覆寫 {property}', 'Set {property} override on {device}'],
   remove: ['批次移除覆寫', 'Remove overrides'],
+  remove_matched: ['核對相符覆寫', 'Review matching overrides'],
+  copy_matched: ['複製相符宣告', 'Copy matching declarations'],
+  copied: [
+    '已複製宣告至{device}，可一次復原。',
+    'Copied declarations to {device}. You can undo the change.',
+  ],
+  removed_one: ['已移除 1 項覆寫，可一次復原。', 'Removed 1 override. You can undo the change.'],
   removed: [
     '已移除 {count} 項覆寫，可一次復原。',
     'Removed {count} overrides. Undo restores them in one step.',
@@ -59,6 +146,7 @@ const messages = {
 } as const
 
 const styles = `
+${styleChangesPreviewStyles}
 .sigil-declaration-comparison {
   color-scheme:light; box-sizing:border-box; inline-size:min(42rem,calc(100% - 24px));
   max-block-size:calc(100dvh - 24px); padding:0; overflow:auto;
@@ -70,6 +158,29 @@ const styles = `
 .sigil-declaration-comparison.sigil-theme-dark {
   color-scheme:dark;color:var(--sigil-color-text,#f8fafc);background:var(--sigil-color-surface,#1e293b);
   --comparison-muted:var(--sigil-color-muted,#cbd5e1);
+}
+.sigil-declaration-comparison:has(.sigil-device-override-removal[data-previewing]) {
+  inline-size:min(58rem,calc(100% - 24px));
+}
+.sigil-override-removal-preview {
+  --st-bg:var(--sigil-color-surface,#fff);--st-soft:var(--sigil-color-surface-2,#f1f5f9);
+  --st-line:var(--sigil-color-border,#cbd5e1);--st-muted:var(--comparison-muted);
+  --st-accent:var(--sigil-color-accent,#4338ca);
+}
+.sigil-theme-dark .sigil-override-removal-preview {
+  --st-bg:var(--sigil-color-surface,#1e293b);--st-soft:var(--sigil-color-surface-2,#27364a);
+  --st-accent:var(--sigil-color-accent,#a5b4fc);
+}
+.sigil-override-removal-preview select {
+  min-block-size:36px;padding:4px 8px;color:inherit;background:var(--st-bg);font:inherit;
+  border:1px solid var(--sigil-color-border-strong,#64748b);border-radius:6px;
+}
+.sigil-override-removal-preview select:focus-visible {
+  outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;
+}
+.sigil-override-removal-preview .sigil-style-preview-location {display:none;}
+.sigil-override-removal-preview .sigil-style-preview-viewport {
+  flex:1 1 clamp(126px,43dvh,410px);background:var(--st-soft);
 }
 .sigil-declaration-comparison::backdrop {background:#0f172a70;}
 :is(.sigil-app,.sigil-sdk,body):has(> .sigil-declaration-comparison[open]) .sigil-return-declaration-comparison {
@@ -83,12 +194,20 @@ const styles = `
 .sigil-declaration-comparison h3 {font-size:inherit;display:flex;flex-wrap:wrap;gap:2px 8px;}
 .sigil-declaration-comparison :is(small,p,dt,.sigil-declaration-unset) {color:var(--comparison-muted);}
 .sigil-declaration-comparison h3 small {font-weight:400;}
-.sigil-declaration-comparison input[type=search] {
+.sigil-declaration-comparison :is(input[type=search],.sigil-declaration-difference select) {
   inline-size:100%;min-inline-size:0;min-block-size:36px;padding:6px 8px;
   color:inherit;background:transparent;border:1px solid var(--sigil-color-border-strong,#64748b);
   border-radius:6px;font:inherit;
 }
-.sigil-declaration-comparison header > label:last-child {display:flex;align-items:center;gap:8px;cursor:pointer;}
+.sigil-comparison-filters {display:flex;flex-wrap:wrap;gap:0 14px;}
+.sigil-comparison-filters label {display:flex;align-items:center;gap:8px;min-block-size:28px;cursor:pointer;}
+.sigil-declaration-difference {display:grid;gap:4px;}
+.sigil-declaration-difference select {color-scheme:inherit;background:var(--sigil-color-surface,#fff);}
+.sigil-theme-dark .sigil-declaration-difference select {background:var(--sigil-color-surface,#1e293b);}
+.sigil-declaration-comparison .sigil-declaration-difference-mark {
+  display:block;color:var(--sigil-color-accent,#4338ca);font-weight:600;
+}
+.sigil-theme-dark .sigil-declaration-difference-mark {color:var(--sigil-color-accent,#a5b4fc);}
 .sigil-declaration-comparison input[type=checkbox] {margin:0;accent-color:var(--sigil-color-accent,#4338ca);}
 .sigil-declaration-comparison ul {
   min-block-size:0;max-block-size:52dvh;overflow:auto;overscroll-behavior:contain;
@@ -104,10 +223,18 @@ const styles = `
   border:1px solid var(--sigil-color-border-strong,#64748b);border-radius:6px;font:inherit;cursor:pointer;
 }
 .sigil-declaration-comparison dd button {text-align:start;overflow-wrap:anywhere;}
+.sigil-declaration-comparison .sigil-declaration-fallback {display:block;color:var(--comparison-muted);font-size:.85em;}
+.sigil-declaration-comparison button.sigil-declaration-edit {
+  margin-block-start:3px;border-color:transparent;color:var(--sigil-color-focus,#4f46e5);
+  font-size:.875em;text-decoration:underline;text-underline-offset:2px;
+}
+.sigil-declaration-comparison.sigil-theme-dark button.sigil-declaration-edit {
+  color:var(--sigil-color-accent,#a5b4fc);
+}
 .sigil-declaration-comparison button:hover:not(:disabled) {background:var(--sigil-color-accent-soft,#6366f123);}
 .sigil-declaration-comparison button:disabled {opacity:.6;cursor:default;}
 .sigil-declaration-comparison code {font-family:var(--sigil-font-mono,monospace);}
-.sigil-declaration-comparison :is(button,input,ul):focus-visible,
+.sigil-declaration-comparison :is(button,input,select,ul):focus-visible,
 .sigil-declaration-comparison li:focus {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;}
 .sigil-declaration-comparison .sigil-declaration-change {font-size:.875em;margin-block-start:6px;}
 .sigil-declaration-comparison footer {
@@ -133,7 +260,17 @@ const styles = `
 }
 .sigil-declaration-comparison [hidden] {display:none;}
 @media (pointer:coarse), (max-width:480px) {
-  .sigil-declaration-comparison :is(button,header label:last-child,input[type=search],.sigil-override-removal-choice) {min-block-size:44px;min-inline-size:44px;}
+  .sigil-declaration-comparison :is(button,.sigil-comparison-filters label,input[type=search],.sigil-declaration-difference select,.sigil-override-removal-choice,.sigil-override-removal-preview select) {min-block-size:44px;min-inline-size:44px;}
+}
+@media (max-height:640px) {
+  .sigil-declaration-comparison > section:not(.sigil-device-override-removal) {max-block-size:none;}
+  .sigil-declaration-comparison > section:not(.sigil-device-override-removal) > footer {
+    position:sticky;inset-block-end:0;z-index:1;padding-block:6px;
+    background:var(--sigil-color-surface,#fff);
+  }
+  .sigil-declaration-comparison.sigil-theme-dark > section:not(.sigil-device-override-removal) > footer {
+    background:var(--sigil-color-surface,#1e293b);
+  }
 }
 @media (max-height:410px) {
   .sigil-declaration-comparison section {max-block-size:none;}
@@ -143,12 +280,15 @@ const styles = `
 export function openDeviceDeclarationComparison(options: {
   engine: Engine
   nodeId: string
+  device: ResponsiveDevice
   trigger: HTMLButtonElement
   fallback: HTMLElement
   signal: AbortSignal
+  canvasFrame?: HTMLIFrameElement
   findField(property: string): StyleFieldLocation | undefined
   returnState?: DeclarationComparisonReturn
   reveal?: (state: DeclarationComparisonReturn) => void
+  acceptsStyleDeclaration?(property: string, value: string): boolean
   i18n?: I18n
 }): void {
   const { engine, nodeId, trigger, fallback, signal, findField, returnState, reveal, i18n } =
@@ -167,7 +307,7 @@ export function openDeviceDeclarationComparison(options: {
   )
     return
 
-  let returned =
+  let returned: ComparisonCell | undefined =
     returnState?.rootId === rootId && returnState.nodeId === nodeId ? returnState : undefined
 
   function currentNode(): ComponentNode | undefined {
@@ -200,7 +340,6 @@ export function openDeviceDeclarationComparison(options: {
   dialog.setAttribute('aria-labelledby', title.id)
   const context = doc.createElement('p')
   const scope = doc.createElement('p')
-  scope.textContent = label(reveal ? 'navigableScope' : 'scope')
   const searchLabel = doc.createElement('label')
   searchLabel.textContent = label('search')
   const search = doc.createElement('input')
@@ -217,7 +356,27 @@ export function openDeviceDeclarationComparison(options: {
   overrides.type = 'checkbox'
   overrides.checked = returned?.overridesOnly ?? false
   overridesLabel.append(overrides, label('overrides'))
-  header.append(title, context, scope, searchLabel, overridesLabel)
+  const fallbackLabel = doc.createElement('label')
+  const fallbacks = doc.createElement('input')
+  fallbacks.type = 'checkbox'
+  fallbacks.checked = returned?.showFallbacks ?? false
+  fallbackLabel.append(fallbacks, label('fallbacks'))
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-comparison-filters'
+  filters.append(overridesLabel, fallbackLabel)
+  const differenceLabel = doc.createElement('label')
+  differenceLabel.className = 'sigil-declaration-difference'
+  differenceLabel.textContent = label('difference_filter')
+  const differences = doc.createElement('select')
+  for (const { id } of differenceOptions) {
+    const option = doc.createElement('option')
+    option.value = id
+    option.textContent = label(id)
+    differences.append(option)
+  }
+  differences.value = returned?.differenceScope ?? 'all_declarations'
+  differenceLabel.append(differences)
+  header.append(title, context, scope, searchLabel, differenceLabel, filters)
   const list = doc.createElement('ul')
   list.setAttribute('role', 'list')
   list.setAttribute('aria-label', label('title'))
@@ -227,13 +386,17 @@ export function openDeviceDeclarationComparison(options: {
   status.setAttribute('role', 'status')
   const actions = doc.createElement('div')
   actions.className = 'sigil-comparison-actions'
+  const copy = doc.createElement('button')
+  copy.type = 'button'
+  copy.textContent = label('copy_matched')
+  copy.setAttribute('aria-haspopup', 'dialog')
   const remove = doc.createElement('button')
   remove.type = 'button'
   remove.textContent = label('remove')
   const close = doc.createElement('button')
   close.type = 'button'
   close.textContent = label('close')
-  actions.append(remove, close)
+  actions.append(copy, remove, close)
   footer.append(status, actions)
   section.append(header, list, footer)
   dialog.append(style, section)
@@ -241,21 +404,67 @@ export function openDeviceDeclarationComparison(options: {
   let closed = false
   let node = initial
   let removal: ReturnType<typeof createDeviceOverrideRemoval> | undefined
-  let removalMessage = ''
+  let copyDialog: ReturnType<typeof openDeviceDeclarationsDialog>
+  let editDialog: ReturnType<typeof openPastedStyleDialog>
+  let resultMessage = ''
+  let parentAtRender: ComponentNode | undefined
+  let editableAtRender = false
 
-  function editableNode() {
+  function currentPath(): ComponentNode[] {
     const tree = engine.getTree()
-    if (signal.aborted || closed || tree.id !== rootId || engine.getSelection() !== nodeId) return
-    const path = findComponentPath(tree, nodeId)
+    if (signal.aborted || closed || tree.id !== rootId || engine.getSelection() !== nodeId)
+      return []
+    return findComponentPath(tree, nodeId)
+  }
+
+  function unlockedNode(path = currentPath()) {
     if (!path.some((item) => item.locked)) return path.at(-1)
   }
 
-  function update(): HTMLElement | undefined {
+  function editableNode() {
+    return unlockedNode()
+  }
+
+  function update(path = currentPath()): HTMLElement | undefined {
     const scrollTop = list.scrollTop
+    const parent = path.at(-2)
+    const editable = !!unlockedNode(path)
+    parentAtRender = parent
+    editableAtRender = editable
     context.textContent = componentDisplayName(node, { i18n, root: nodeId === rootId })
+    const comparison = differenceOptions[differences.selectedIndex] ?? differenceOptions[0]
+    const copyPair = comparison.ranges.length === 1 ? comparison.ranges[0] : undefined
+    const showingDifferences = comparison.ranges.length > 0
+    const showingMatchingFallbacks = comparison.id === 'same_fallback_overrides'
+    const scoped = showingDifferences || showingMatchingFallbacks
+    const showFallbacks = fallbacks.checked || scoped
+    fallbackLabel.hidden = scoped
+    filters.hidden = showingMatchingFallbacks
+    const guidance = label(
+      showingMatchingFallbacks
+        ? 'sameFallbackScope'
+        : showFallbacks
+          ? 'fallbackScope'
+          : reveal
+            ? 'navigableScope'
+            : 'scope',
+    )
+    if (scope.textContent !== guidance) scope.textContent = guidance
     const layers = devices.map((device) => new Map(deviceDeclarations(node, device)))
     remove.hidden = !layers.slice(1).some((layer) => layer.size)
-    remove.disabled = !remove.hidden && !editableNode()
+    remove.disabled = !remove.hidden && !editable
+    remove.textContent = label(scoped ? 'remove_matched' : 'remove')
+    const compatibleLayout =
+      showFallbacks && reveal && editable
+        ? devices.map((device) => {
+            const display = (layer?: ComponentNode, at = device) =>
+              layer && getEffectiveStyle(layer, at).display
+            return (
+              display(node) === display(node, options.device) &&
+              display(parent) === display(parent, options.device)
+            )
+          })
+        : undefined
     const properties = new Set(layers.flatMap((layer) => [...layer.keys()]))
     if (returned) properties.add(returned.property)
     const query = search.value.trim().normalize('NFKC').toLowerCase()
@@ -268,20 +477,30 @@ export function openDeviceDeclarationComparison(options: {
     let returnFocus: HTMLElement | undefined
     const fragment = doc.createDocumentFragment()
     let count = 0
+    let copyAvailable = false
     for (const property of [...properties].sort()) {
       const values = layers.map((layer) => layer.get(property))
+      const sources = declarationSources(values)
+      const changes = comparison.ranges.filter(
+        ([from, to]) => sources[from]?.value !== sources[to]?.value,
+      )
+      const matchingFallbacks = showingMatchingFallbacks
+        ? values.map((value, index) => matchingFallback(value, sources[index - 1]))
+        : undefined
       const previous = returned?.property === property ? returned : undefined
-      const field = findField(property)?.label
-      if (!previous) {
-        if (overrides.checked && values[1] === undefined && values[2] === undefined) continue
-        if (
-          query &&
-          ![property, field, ...values].some((value) =>
-            value?.normalize('NFKC').toLowerCase().includes(query),
-          )
-        )
-          continue
-      }
+      const location = findField(property)
+      const field = location?.label
+      // Layout fields can disappear when the component or its parent switches display modes.
+      const layoutField = /^(?:grid-|flex-|align-|justify-|place-|(?:row-|column-)?gap$)/.test(
+        property,
+      )
+      const matches =
+        (!showingDifferences || !!changes.length) &&
+        (!matchingFallbacks || matchingFallbacks.some(Boolean)) &&
+        (!overrides.checked || values[1] !== undefined || values[2] !== undefined) &&
+        matchesDeclarationQuery(query, property, field, values)
+      if (!matches && !previous) continue
+      if (copyPair && matches && values[copyPair[0]] !== undefined) copyAvailable = true
       const row = doc.createElement('li')
       if (previous) {
         row.tabIndex = -1
@@ -299,50 +518,122 @@ export function openDeviceDeclarationComparison(options: {
         heading.append(fieldName)
       }
       const cells = doc.createElement('dl')
+      function fieldButton(
+        column: ResponsiveDevice,
+        device: ResponsiveDevice,
+        value: string | undefined,
+        action?: ComparisonCell['action'],
+      ) {
+        const control = doc.createElement('button')
+        control.type = 'button'
+        control.dataset.device = column
+        control.dataset.property = property
+        if (action) control.dataset.action = action
+        control.addEventListener('click', () => {
+          if (currentNode() !== node || (action && editableNode() !== node)) return sync()
+          const visit = {
+            rootId,
+            nodeId,
+            query: search.value,
+            overridesOnly: overrides.checked,
+            showFallbacks: fallbacks.checked,
+            differenceScope: comparison.id,
+            scrollTop: list.scrollTop,
+            device,
+            ...(column !== device && { column }),
+            property,
+            value,
+          }
+          if (action === 'edit' || action === 'create')
+            return editDeclaration(control, { ...visit, action })
+          finish(false)
+          reveal?.({ ...visit, ...(action && { action }) })
+        })
+        if (
+          restore?.device === column &&
+          restore.property === property &&
+          (!nextFocus || nextFocus === row || restore.action === action)
+        )
+          nextFocus = control
+        if (
+          previous &&
+          (previous.column ?? previous.device) === column &&
+          (returnFocus === row || previous.action === action)
+        )
+          returnFocus = control
+        return control
+      }
       for (const [index, device] of devices.entries()) {
         const cell = doc.createElement('div')
         const term = doc.createElement('dt')
         const destination = deviceLabel(device, i18n)
         term.textContent = destination
+        const changed = changes.some(([, to]) => to === index)
+        const sameAs = matchingFallbacks?.[index]
+        const markerText = sameAs
+          ? label('same_as_device').replace('{device}', deviceLabel(sameAs.device, i18n))
+          : changed
+            ? label('value_differs')
+            : undefined
         const detail = doc.createElement('dd')
-        const value = values[index]
-        if (value === undefined) {
+        let edit: HTMLButtonElement | undefined
+        const stored = values[index]
+        const shown = stored !== undefined || showFallbacks ? sources[index] : undefined
+        if (!shown) {
           detail.className = 'sigil-declaration-unset'
           detail.textContent = label('unset')
         } else {
+          const { device: sourceDevice, value } = shown
           const code = doc.createElement('code')
           code.textContent = value
+          const fallback = sourceDevice !== device ? doc.createElement('small') : undefined
+          if (fallback) {
+            fallback.className = 'sigil-declaration-fallback'
+            fallback.textContent = label('from_device').replace(
+              '{device}',
+              deviceLabel(sourceDevice, i18n),
+            )
+          }
           if (reveal) {
-            const go = doc.createElement('button')
-            go.type = 'button'
-            go.dataset.device = device
-            go.dataset.property = property
+            const go = fieldButton(device, sourceDevice, value)
             const action = label('reveal')
-              .replace('{device}', destination)
+              .replace('{device}', deviceLabel(sourceDevice, i18n))
               .replace('{property}', property)
-            go.setAttribute('aria-label', `${value} · ${action}`)
+            go.setAttribute(
+              'aria-label',
+              [fallback && destination, value, fallback?.textContent, action]
+                .filter(Boolean)
+                .join(' · '),
+            )
             go.title = action
+            if (markerText) go.setAttribute('aria-description', markerText)
             go.append(code)
-            go.addEventListener('click', () => {
-              const latest = currentNode()
-              if (latest !== node) return sync()
-              const visit: DeclarationComparisonReturn = {
-                rootId,
-                nodeId,
-                query: search.value,
-                overridesOnly: overrides.checked,
-                scrollTop: list.scrollTop,
-                device,
-                property,
-                value,
-              }
-              finish(false)
-              reveal(visit)
-            })
-            if (restore?.device === device && restore.property === property) nextFocus = go
-            if (previous?.device === device) returnFocus = go
+            if (fallback) go.append(fallback)
             detail.append(go)
-          } else detail.append(code)
+          } else {
+            detail.append(code)
+            if (fallback) detail.append(fallback)
+          }
+          if (editable && (!fallback || !reveal || !layoutField || compatibleLayout?.[index])) {
+            const action = !fallback ? 'edit' : reveal && location?.focus ? 'override' : 'create'
+            edit = fieldButton(device, device, stored, action)
+            edit.className = 'sigil-declaration-edit'
+            edit.textContent = label(fallback ? 'override' : 'edit')
+            if (action !== 'override') edit.setAttribute('aria-haspopup', 'dialog')
+            edit.setAttribute(
+              'aria-label',
+              label(fallback ? 'override_device' : 'edit_device')
+                .replace('{device}', destination)
+                .replace('{property}', () => property),
+            )
+            detail.append(edit)
+          }
+        }
+        if (markerText) {
+          const marker = doc.createElement('small')
+          marker.className = 'sigil-declaration-difference-mark'
+          marker.textContent = markerText
+          detail.insertBefore(marker, edit ?? null)
         }
         cell.append(term, detail)
         cells.append(cell)
@@ -355,7 +646,7 @@ export function openDeviceDeclarationComparison(options: {
           change.className = 'sigil-declaration-change'
           const values: Record<string, string> = {
             device: deviceLabel(previous.device, i18n),
-            before: previous.value,
+            before: previous.value ?? label('unset'),
             after: currentValue ?? label('unset'),
           }
           change.textContent = label('change').replace(
@@ -368,11 +659,13 @@ export function openDeviceDeclarationComparison(options: {
       fragment.append(row)
       count++
     }
+    copy.hidden = !copyPair || !copyAvailable
+    copy.disabled = !editable
     list.hidden = count === 0
     list.replaceChildren(fragment)
     list.scrollTop = scrollTop
     const message =
-      removalMessage ||
+      resultMessage ||
       (count
         ? label(count === 1 ? 'countOne' : 'count').replace('{count}', String(count))
         : label('noMatches'))
@@ -381,22 +674,78 @@ export function openDeviceDeclarationComparison(options: {
     return returnFocus
   }
 
-  function sync() {
+  function sync(event?: EngineEvent) {
     const latest = currentNode()
     if (!latest) {
       finish(false)
       return
     }
-    if (latest !== node) {
+    const path = currentPath()
+    const parent = path.at(-2)
+    const changedParent =
+      parent?.id !== parentAtRender?.id ||
+      parent?.style !== parentAtRender?.style ||
+      parent?.responsiveStyles !== parentAtRender?.responsiveStyles
+    if (latest !== node || !!unlockedNode(path) !== editableAtRender || changedParent) {
       node = latest
-      update()
-    } else if (!remove.hidden) remove.disabled = !editableNode()
-    removal?.sync()
+      update(path)
+    }
+    removal?.sync(event?.type === 'metadata')
+  }
+
+  function returnToCell(cell: HTMLElement, scrollTop: number) {
+    list.scrollTop = scrollTop
+    cell.focus({ preventScroll: true })
+    const row = cell.closest('li')
+    const readable = row && row.offsetHeight <= list.clientHeight ? row : cell
+    readable.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+
+  function editDeclaration(control: HTMLButtonElement, visit: ComparisonCell) {
+    if (editDialog || copyDialog || removal) return
+    editDialog = openPastedStyleDialog({
+      engine,
+      nodeId,
+      device: visit.device,
+      trigger: control,
+      signal,
+      property: visit.property,
+      createOverride: visit.action === 'create',
+      canvasFrame: options.canvasFrame,
+      previewWidth:
+        visit.device === options.device ? undefined : COMPARE_DEVICE_WIDTHS[visit.device],
+      accepts: options.acceptsStyleDeclaration,
+      i18n,
+      fallbackFocus() {
+        const controls = [
+          ...list.querySelectorAll<HTMLButtonElement>('button[data-action]'),
+        ].filter(
+          (cell) =>
+            cell.dataset.property === visit.property && cell.dataset.device === visit.device,
+        )
+        return (
+          controls.find((cell) => cell.dataset.action === visit.action) ??
+          controls.find((cell) => cell.dataset.action === 'edit') ??
+          search
+        )
+      },
+      onClose(applied) {
+        editDialog = undefined
+        if (!applied || closed) return
+        returned = { ...visit, action: 'edit' }
+        resultMessage = ''
+        const cell = update()
+        if (cell) returnToCell(cell, visit.scrollTop)
+      },
+    })
   }
 
   function finish(restoreFocus = true) {
     if (closed) return
     closed = true
+    editDialog?.close(false)
+    copyDialog?.close(false)
+    removal?.destroy()
     unsubscribe()
     signal.removeEventListener('abort', abort)
     if (dialog.open) dialog.close()
@@ -411,7 +760,7 @@ export function openDeviceDeclarationComparison(options: {
   signal.addEventListener('abort', abort, { once: true })
   function filter() {
     returned = undefined
-    removalMessage = ''
+    resultMessage = ''
     update()
     list.scrollTop = 0
   }
@@ -425,26 +774,109 @@ export function openDeviceDeclarationComparison(options: {
     filter()
   })
   overrides.addEventListener('change', filter)
+  differences.addEventListener('change', filter)
+  fallbacks.addEventListener('change', () => update())
+  copy.addEventListener('click', () => {
+    const comparison = differenceOptions[differences.selectedIndex] ?? differenceOptions[0]
+    if (
+      copy.hidden ||
+      copy.disabled ||
+      copyDialog ||
+      !editableNode() ||
+      comparison.ranges.length !== 1
+    )
+      return
+    const [from, to] = comparison.ranges[0]!
+    const query = search.value.trim().normalize('NFKC').toLowerCase()
+    const overridesOnly = overrides.checked
+    copyDialog = openDeviceDeclarationsDialog({
+      engine,
+      nodeId,
+      device: devices[from],
+      layerName: deviceLabel(devices[from], i18n),
+      trigger: copy,
+      fallback: search,
+      signal,
+      canvasFrame: options.canvasFrame,
+      selectAllInitially: true,
+      copy: {
+        comparison: {
+          destination: devices[to],
+          includes(current, property) {
+            const values = devices.map(
+              (device) => ownDeviceStyle(current, device)?.[property] || undefined,
+            )
+            return (
+              values[from] !== undefined &&
+              values[from] !== declarationSources(values)[to]?.value &&
+              (!overridesOnly || values[1] !== undefined || values[2] !== undefined) &&
+              matchesDeclarationQuery(query, property, findField(property)?.label, values)
+            )
+          },
+        },
+        onApplied() {
+          resultMessage = label('copied').replace('{device}', () => deviceLabel(devices[to], i18n))
+          update()
+        },
+      },
+      onClose() {
+        copyDialog = undefined
+      },
+      i18n,
+    })
+  })
   remove.addEventListener('click', () => {
     const initial = editableNode()
     if (!initial || removal) return
     const scrollTop = list.scrollTop
-    removalMessage = ''
+    const comparison = differenceOptions[differences.selectedIndex] ?? differenceOptions[0]
+    const showingMatchingFallbacks = comparison.id === 'same_fallback_overrides'
+    const scoped = showingMatchingFallbacks || comparison.ranges.length > 0
+    const searchValue = search.value
+    const query = searchValue.trim().normalize('NFKC').toLowerCase()
+    resultMessage = ''
     removal = createDeviceOverrideRemoval({
       doc,
       engine,
       initial,
       editableNode,
-      query: search.value,
+      canvasFrame: options.canvasFrame,
+      device: options.device,
+      query: scoped ? '' : searchValue,
+      ...(scoped && {
+        scope: {
+          label: label(comparison.id),
+          includes(node, { device, property }) {
+            const values = devices.map((at) => ownDeviceStyle(node, at)?.[property] || undefined)
+            const sources = declarationSources(values)
+            const index = devices.indexOf(device)
+            const matches = showingMatchingFallbacks
+              ? !!matchingFallback(values[index], sources[index - 1])
+              : comparison.ranges.some(
+                  ([from, to]) =>
+                    devices[to] === device && sources[from]?.value !== sources[to]?.value,
+                )
+            return (
+              matches &&
+              matchesDeclarationQuery(query, property, findField(property)?.label, values)
+            )
+          },
+        },
+      }),
       fieldLabel: (property) => findField(property)?.label,
       i18n,
       onClose(removed) {
+        removal?.destroy()
         removal?.section.remove()
         removal = undefined
         if (closed) return
         section.hidden = false
         dialog.setAttribute('aria-labelledby', title.id)
-        if (removed) removalMessage = label('removed').replace('{count}', String(removed))
+        if (removed)
+          resultMessage = label(removed === 1 ? 'removed_one' : 'removed').replace(
+            '{count}',
+            String(removed),
+          )
         update()
         list.scrollTop = scrollTop
         ;(remove.hidden || remove.disabled ? close : remove).focus({ preventScroll: true })
@@ -465,12 +897,6 @@ export function openDeviceDeclarationComparison(options: {
   mount.append(dialog)
   const returnFocus = update()
   dialog.showModal()
-  if (returned && returnFocus) {
-    list.scrollTop = returned.scrollTop
-    returnFocus.focus({ preventScroll: true })
-    const cell = returnFocus.getBoundingClientRect()
-    const viewport = list.getBoundingClientRect()
-    if (cell.top < viewport.top) list.scrollTop += cell.top - viewport.top
-    else if (cell.bottom > viewport.bottom) list.scrollTop += cell.bottom - viewport.bottom
-  } else initialFocus.focus({ preventScroll: true })
+  if (returned && returnFocus) returnToCell(returnFocus, returned.scrollTop)
+  else initialFocus.focus({ preventScroll: true })
 }

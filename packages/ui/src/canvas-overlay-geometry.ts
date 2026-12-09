@@ -4,6 +4,17 @@ export function canvasAncestors(element: HTMLElement) {
   return nodes
 }
 
+export function iframeClientPoint(iframe: HTMLIFrameElement, clientX: number, clientY: number) {
+  const box = iframe.getBoundingClientRect()
+  const scaleX = (iframe.offsetWidth && box.width / iframe.offsetWidth) || 1
+  const scaleY = (iframe.offsetHeight && box.height / iframe.offsetHeight) || 1
+  return {
+    x: (clientX - box.left) / scaleX - (iframe.clientLeft || 0),
+    y: (clientY - box.top) / scaleY - (iframe.clientTop || 0),
+    box,
+  }
+}
+
 interface AxisProjection {
   x: number
   y: number

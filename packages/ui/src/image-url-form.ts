@@ -1,6 +1,9 @@
 import { createId, type AssetItem, type I18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
-import { openImageSourceReview, type ImageSourceReview } from './image-source-replacement-dialog.js'
+import {
+  openImageSourceReview,
+  type PrepareImageSourceReview,
+} from './image-source-replacement-dialog.js'
 import { galleryImageFilename } from './page-images.js'
 
 interface ImageUrlFormOptions {
@@ -8,7 +11,7 @@ interface ImageUrlFormOptions {
   acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
   selectOnly?: boolean
   pickLabel?: () => string | undefined
-  prepareSourceReview?: (item: AssetItem) => ImageSourceReview | undefined
+  prepareSourceReview?: PrepareImageSourceReview
   onInsert: (url: string, alt: string) => void
 }
 
@@ -88,13 +91,21 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
   insert.className = 'sigil-btn sigil-btn--primary sigil-image-url-insert'
   const actions = document.createElement('div')
   actions.className = 'sigil-image-url-actions'
-  const batch = opts.prepareSourceReview ? document.createElement('button') : undefined
-  if (batch) {
-    batch.type = 'button'
-    batch.className = 'sigil-btn'
-    batch.setAttribute('aria-haspopup', 'dialog')
-    actions.append(batch)
-  }
+  const reviewActions = opts.prepareSourceReview
+    ? (
+        [
+          ['review_replacement_crop', '核對換圖裁切', 'current'],
+          ['replace_matching', '批次替換相同圖源', undefined],
+        ] as const
+      ).map(([key, caption, scope]) => {
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'sigil-btn'
+        button.setAttribute('aria-haspopup', 'dialog')
+        actions.append(button)
+        return { button, key, caption, scope }
+      })
+    : []
   actions.append(insert)
   el.append(address.wrap, figure, status)
   if (!opts.selectOnly) el.append(alt.wrap)
@@ -146,10 +157,17 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
       : ''
     previewButton.setAttribute('aria-disabled', String(state === 'loading'))
     insert.disabled = state !== 'ready'
-    if (batch) {
+    if (reviewActions.length) {
       const url = previewedUrl()
-      batch.hidden = !url || !opts.prepareSourceReview?.(imageItem(url))
-      batch.textContent = t('replace_matching', '批次替換相同圖源')
+      const item = url && imageItem(url)
+      for (const { button, key, caption, scope } of reviewActions) {
+        const plan = item && opts.prepareSourceReview?.(item, scope, image)
+        button.hidden = !plan || (scope === 'current' && !plan.singleFrame && !plan.singleLayout)
+        button.textContent =
+          plan && plan.singleLayout
+            ? t('review_replacement_layout', '預覽換圖後的版面')
+            : t(key, caption)
+      }
     }
   }
 
@@ -237,28 +255,30 @@ export function createImageUrlForm(opts: ImageUrlFormOptions) {
     { signal },
   )
   previewButton.addEventListener('click', preview, { signal })
-  batch?.addEventListener(
-    'click',
-    () => {
-      const url = previewedUrl()
-      if (!url || !validSource(url)) return
-      const replacement = imageItem(url)
-      const plan = opts.prepareSourceReview?.(replacement)
-      if (!plan) return
-      closeReview()
-      review = openImageSourceReview({
-        trigger: batch,
-        i18n: opts.i18n,
-        replacement,
-        backTo: 'url',
-        review: {
-          ...plan,
-          apply: (ids) => previewedUrl() === url && validSource(url) && plan.apply(ids),
-        },
-      })
-    },
-    { signal },
-  )
+  for (const { button, scope } of reviewActions)
+    button.addEventListener(
+      'click',
+      () => {
+        const url = previewedUrl()
+        if (!url || !validSource(url)) return
+        const replacement = imageItem(url)
+        const plan = opts.prepareSourceReview?.(replacement, scope, image)
+        if (!plan || (scope === 'current' && !plan.singleFrame && !plan.singleLayout)) return
+        closeReview()
+        review = openImageSourceReview({
+          trigger: button,
+          i18n: opts.i18n,
+          replacement,
+          backTo: 'url',
+          review: {
+            ...plan,
+            apply: (ids, positions, alt) =>
+              previewedUrl() === url && validSource(url) && plan.apply(ids, positions, alt),
+          },
+        })
+      },
+      { signal },
+    )
   el.addEventListener(
     'submit',
     (event) => {

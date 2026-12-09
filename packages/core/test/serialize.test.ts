@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest'
-import { DATA_TABLE_READER_CSS, toHTML, toHTMLParts } from '../src/index.js'
+import {
+  DATA_TABLE_READER_CSS,
+  INTERACTION_FEEDBACK_CSS,
+  toHTML,
+  toHTMLParts,
+} from '../src/index.js'
 import type { SigilDoc, ComponentNode, RichTextResolver, ShortcodeResolver } from '../src/index.js'
 
 const richTextResolver: RichTextResolver = {
@@ -76,6 +81,52 @@ describe('scrollable native tables', () => {
     expect(toHTML({ ...doc, root: ordinary })).toBe(
       '<div><table><caption>Schedule</caption></table></div>',
     )
+  })
+})
+
+describe('interaction feedback', () => {
+  it.each(['static', 'hydrated'] as const)(
+    'exports one reader stylesheet and omits editor state in %s markup',
+    (mode) => {
+      const root: ComponentNode = {
+        id: 'root',
+        type: 'section',
+        children: [
+          {
+            id: 'action',
+            type: 'button',
+            attributes: {
+              'data-interaction-feedback': 'lift',
+              'data-sigil-interaction-preview': 'pressed',
+            },
+            content: 'Reserve',
+          },
+          {
+            id: 'link',
+            type: 'text',
+            tagName: 'a',
+            attributes: { href: '#schedule', 'data-interaction-feedback': 'underline' },
+            content: 'Schedule',
+          },
+        ],
+      }
+      const parts = toHTMLParts({ version: 1, root }, { mode })
+      expect(parts.styles).toBe(
+        '<style data-sigil-interaction-feedback>' + INTERACTION_FEEDBACK_CSS + '</style>',
+      )
+      expect(parts.html).toContain('<button data-interaction-feedback="lift">Reserve</button>')
+      expect(parts.html).toContain('href="#schedule" data-interaction-feedback="underline"')
+      expect(toHTML({ version: 1, root }, { mode })).not.toContain('data-sigil-interaction-preview')
+    },
+  )
+
+  it('does not emit interaction CSS when the preset is absent or unrecognized', () => {
+    const root: ComponentNode = {
+      id: 'action',
+      type: 'button',
+      attributes: { 'data-interaction-feedback': 'unknown' },
+    }
+    expect(toHTMLParts({ version: 1, root }).styles).toBe('')
   })
 })
 

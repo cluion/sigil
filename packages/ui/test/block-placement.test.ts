@@ -6,7 +6,12 @@ import {
   type ComponentNode,
 } from '@cluion/sigil-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { blockPlacementOptions, type BlockPlacementPosition } from '../src/block-placement.js'
+import {
+  blockPlacementContext,
+  blockPlacementOptions,
+  chosenInsertionPoint,
+  type BlockPlacementPosition,
+} from '../src/block-placement.js'
 import { createBlocksPanel } from '../src/blocks-panel.js'
 import { setMobileImageSource } from '../src/mobile-image-source.js'
 
@@ -34,8 +39,10 @@ afterEach(() => {
 function library() {
   const engine = createEngine({ doc: { version: 1, root } })
   const mount = document.createElement('aside'),
-    frame = document.createElement('iframe')
-  document.body.append(mount, frame)
+    frame = document.createElement('iframe'),
+    viewport = document.createElement('div')
+  viewport.append(frame)
+  document.body.append(mount, viewport)
   const factory = vi.fn((): ComponentNode => ({ id: 'new', type: 'text' }))
   const i18n = createI18n({
     zh: {},
@@ -64,7 +71,7 @@ function library() {
     panel.destroy()
     engine.destroy()
     mount.remove()
-    frame.remove()
+    viewport.remove()
   })
   const finish = vi.fn()
   const begin = (id: string, position?: BlockPlacementPosition) => {
@@ -94,7 +101,83 @@ function library() {
   }
 }
 
+function mockCanvasHit(frame: HTMLIFrameElement, hit: HTMLElement) {
+  const bounds = new DOMRect(0, 0, 300, 300)
+  const viewport = frame.parentElement!
+  frame.getBoundingClientRect = () => bounds
+  viewport.getBoundingClientRect = () => bounds
+  Object.defineProperties(viewport, {
+    clientWidth: { value: bounds.width },
+    clientHeight: { value: bounds.height },
+  })
+  hit.ownerDocument.elementFromPoint = () => hit
+  const ownerHit = vi.spyOn(frame.ownerDocument, 'elementFromPoint').mockReturnValue(viewport)
+  disposals.push(() => ownerHit.mockRestore())
+}
+
 describe('relative block placement', () => {
+  it('keeps the form insertion pending when its submit position disappears', () => {
+    const h = library()
+    h.engine.insert('page', {
+      id: 'form',
+      type: 'section',
+      tagName: 'form',
+      children: [
+        {
+          id: 'locked-actions',
+          type: 'section',
+          locked: true,
+          children: [{ id: 'locked-submit', type: 'button' }],
+        },
+        { id: 'submit', type: 'text', tagName: 'input', attributes: { type: 'submit' } },
+      ],
+    })
+    h.begin('form', 'before-submit')
+    expect(h.select().value).toBe('before-submit')
+    h.engine.update('submit', { attributes: { form: 'other-form' } })
+    expect(h.select().selectedIndex).toBe(-1)
+    h.item().click()
+    expect(h.factory).not.toHaveBeenCalled()
+    expect(h.children('form')).toEqual(['locked-actions', 'submit'])
+  })
+
+  it('inserts after lower-level material and before the next section even if its wrapper is hidden', () => {
+    const h = library()
+    h.engine.update('row', {
+      children: [
+        { id: 'first-heading', type: 'text', tagName: 'h2', content: 'Programme' },
+        { id: 'subheading', type: 'text', tagName: 'h3', content: 'Materials' },
+        { id: 'materials', type: 'text', tagName: 'p', locked: true, content: 'Paper' },
+        {
+          id: 'next',
+          type: 'section',
+          hidden: true,
+          children: [{ id: 'next-heading', type: 'text', tagName: 'h2', content: 'Questions' }],
+        },
+      ],
+    })
+    h.begin('first-heading')
+    expect(h.select().value).toBe('after')
+    expect(blockPlacementOptions(h.engine.getTree(), 'materials')).not.toContain('section-end')
+    h.choose('section-end')
+    h.item().click()
+    expect(h.children('row')).toEqual(['first-heading', 'subheading', 'materials', 'new', 'next'])
+    h.engine.undo()
+    expect(h.children('row')).toEqual(['first-heading', 'subheading', 'materials', 'next'])
+    const last = blockPlacementContext(h.engine.getTree(), 'next-heading')!
+    expect(chosenInsertionPoint(last, 'section-end')).toMatchObject({
+      parent: { id: 'next' },
+      index: 1,
+    })
+
+    h.begin('first-heading', 'section-end')
+    h.engine.update('first-heading', { tagName: 'p' })
+    expect(h.select().selectedIndex).toBe(-1)
+    h.item().click()
+    expect(h.children('row')).toEqual(['first-heading', 'subheading', 'materials', 'next'])
+    expect(h.factory).toHaveBeenCalledTimes(1)
+  })
+
   it.each(['insert after', 'preview', 'drag with tag', 'drag without tag'] as const)(
     'rejects a linked cover inside another link and allows the sibling position (%s)',
     (method) => {
@@ -145,8 +228,7 @@ describe('relative block placement', () => {
         hit.dataset.sigilId = 'inside'
         doc.body.append(hit)
         hit.getBoundingClientRect = () => new DOMRect(10, 10, 200, 200)
-        h.frame.getBoundingClientRect = () => new DOMRect(0, 0, 300, 300)
-        doc.elementFromPoint = () => hit
+        mockCanvasHit(h.frame, hit)
         const pointer = { pointerId: 1, isPrimary: true, button: 0, bubbles: true }
         h.item().dispatchEvent(
           new PointerEvent('pointerdown', { ...pointer, clientX: -25, clientY: 100 }),
@@ -468,8 +550,7 @@ describe('relative block placement', () => {
       hit.dataset.sigilId = 'empty'
       doc.body.append(hit)
       hit.getBoundingClientRect = () => new DOMRect(30, 30, 180, 180)
-      h.frame.getBoundingClientRect = () => new DOMRect(0, 0, 300, 300)
-      doc.elementFromPoint = () => hit
+      mockCanvasHit(h.frame, hit)
       const item = h.item()
       item.dispatchEvent(
         new PointerEvent('pointerdown', {

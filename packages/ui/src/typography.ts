@@ -2,6 +2,7 @@ import {
   findNode,
   type ComponentNode,
   type Engine,
+  type ResponsiveBreakpoint,
   type ResponsiveDevice,
   type Style,
 } from '@cluion/sigil-core'
@@ -11,6 +12,14 @@ import type { DeviceStyleValue } from './style-device.js'
 export type TypographyProperty = 'font-size' | 'line-height' | 'font-weight' | 'letter-spacing'
 /** 宿主回傳此文字屬性和值是否可保存。 */
 export type AcceptsTypographyValue = (property: TypographyProperty, value: string) => boolean
+export type TypographyFieldProperty = TypographyProperty | 'font-family' | 'text-wrap-style'
+
+export const textAlignmentChoices = [
+  ['left', '靠左', 'Left'],
+  ['center', '置中', 'Center'],
+  ['right', '靠右', 'Right'],
+  ['justify', '左右對齊', 'Justify'],
+] as const
 
 export const presets = {
   display: {
@@ -39,10 +48,33 @@ export const presets = {
   },
 } satisfies Record<string, Record<TypographyProperty, string>>
 
-const properties = Object.keys(presets.body) as TypographyProperty[]
+export const presetLabels = {
+  display: ['展示標題', 'Display'],
+  heading: ['章節標題', 'Heading'],
+  body: ['內文', 'Body'],
+  caption: ['註解', 'Caption'],
+} as const
+
+const properties: TypographyFieldProperty[] = [
+  ...(Object.keys(presets.body) as TypographyProperty[]),
+  'font-family',
+  'text-wrap-style',
+]
+const shorthands = new Map<string, readonly TypographyFieldProperty[]>([
+  ['all', properties],
+  ['font', ['font-size', 'line-height', 'font-weight', 'font-family']],
+  ['text-wrap', ['text-wrap-style']],
+])
 let probe: CSSStyleDeclaration | undefined
 
-export function validTypography(property: TypographyProperty, value: string): boolean {
+function parsedDeclaration(property: string, value: string): string {
+  const style = (probe ??= document.createElement('span').style)
+  style.cssText = ''
+  style.setProperty(property, value)
+  return style.getPropertyValue(property)
+}
+
+export function validTypography(property: TypographyFieldProperty, value: string): boolean {
   if (/[;<>{}!]/.test(value)) return false
   const tokens = value.replace(/\/\*[\s\S]*?\*\//g, ' ')
   if (tokens.includes('/*')) return false
@@ -59,32 +91,29 @@ export function validTypography(property: TypographyProperty, value: string): bo
   }
   if (tokens.includes('(') && typeof CSS !== 'undefined' && typeof CSS.supports === 'function')
     return CSS.supports(property, value)
-  const style = (probe ??= document.createElement('span').style)
-  style.cssText = ''
-  style.setProperty(property, value)
-  return !!style.getPropertyValue(property)
+  return !!parsedDeclaration(property, value)
 }
 
 export function typographyValues(node: ComponentNode, device: ResponsiveDevice) {
-  const result = {} as Record<TypographyProperty, DeviceStyleValue>
+  const result = {} as Record<TypographyFieldProperty, DeviceStyleValue>
   for (const prop of properties)
     result[prop] = { source: null, inherited: false, effective: undefined, override: undefined }
   for (const at of ['desktop', 'tablet', 'mobile'] as const) {
     const layer = at === 'desktop' ? node.style : node.responsiveStyles?.[at]
     for (const [name, value] of Object.entries(layer ?? {})) {
       const key = name.toLowerCase()
-      if (key === 'all' || key === 'font') {
+      const shorthand = shorthands.get(key)
+      if (shorthand) {
         const style = (probe ??= document.createElement('span').style)
         style.cssText = ''
         style.setProperty(key, value)
         if (!style.getPropertyValue(key)) continue
-        for (const prop of properties) {
-          if (key === 'font' && prop === 'letter-spacing') continue
+        for (const prop of shorthand) {
           const effective = key === 'all' ? value : style.getPropertyValue(prop) || undefined
           result[prop] = { source: at, inherited: at !== device, effective, override: undefined }
         }
       } else if (Object.hasOwn(result, key)) {
-        result[key as TypographyProperty] = {
+        result[key as TypographyFieldProperty] = {
           source: at,
           inherited: at !== device,
           effective: value,
@@ -98,7 +127,7 @@ export function typographyValues(node: ComponentNode, device: ResponsiveDevice) 
 }
 
 export function sameTypography(
-  prop: TypographyProperty,
+  prop: TypographyFieldProperty,
   current: string | undefined,
   requested: string,
 ): boolean {
@@ -107,14 +136,43 @@ export function sameTypography(
       value === 'normal' ? '400' : value === 'bold' ? '700' : value
     return weight(current) === weight(requested)
   }
+  if (prop === 'font-family') {
+    if (!current || !requested) return current === requested
+    return (
+      (parsedDeclaration(prop, current) || current.trim()) ===
+      (parsedDeclaration(prop, requested) || requested.trim())
+    )
+  }
   return current?.trim().replace(/\s*,\s*/g, ',') === requested.trim().replace(/\s*,\s*/g, ',')
+}
+
+export function typographyInheritanceChanges(
+  node: ComponentNode,
+  device: ResponsiveBreakpoint,
+  requested: readonly TypographyProperty[],
+): { patch: Style; shorthand: TypographyProperty[] } {
+  const layer = node.responsiveStyles?.[device]
+  const patch: Style = {}
+  const shorthand: TypographyProperty[] = []
+  const declarations = Object.entries(layer ?? {}).filter(([, value]) => value.trim())
+  for (const property of requested) {
+    const shared = declarations.some(([key]) =>
+      shorthands.get(key.toLowerCase())?.includes(property),
+    )
+    if (shared) shorthand.push(property)
+    else
+      for (const [key] of declarations) {
+        if (key.toLowerCase() === property) patch[key] = ''
+      }
+  }
+  return { patch, shorthand }
 }
 
 export function writeTypography(
   engine: Engine,
   id: string,
   device: ResponsiveDevice,
-  values: Partial<Record<TypographyProperty, string>>,
+  values: Partial<Record<TypographyFieldProperty, string>>,
   skipMatching: boolean,
 ): void {
   if (engine.getSelection() !== id) return
@@ -139,16 +197,12 @@ export function writeTypography(
     }
     const key = existing.at(-1) ?? prop
     if (current[prop].override === value) continue
-    // Move a declaration past a later font or all shorthand so its new value wins.
+    // Move the declaration past a later shorthand that controls it.
     if (
       existing.length &&
       keys
         .slice(keys.indexOf(key) + 1)
-        .some(
-          (after) =>
-            after.toLowerCase() === 'all' ||
-            (after.toLowerCase() === 'font' && prop !== 'letter-spacing'),
-        )
+        .some((after) => shorthands.get(after.toLowerCase())?.includes(prop))
     )
       removeFirst[key] = ''
     patch[key] = value

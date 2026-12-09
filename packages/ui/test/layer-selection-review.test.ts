@@ -43,7 +43,7 @@ function setup() {
   })
   const dialog = document.querySelector<HTMLDialogElement>('.sigil-layer-review')!
   const search = dialog.querySelector<HTMLInputElement>('input[type="search"]')!
-  const checks = () => [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+  const checks = () => [...dialog.querySelectorAll<HTMLInputElement>('li input[type="checkbox"]')]
   const button = (text: string) =>
     [...dialog.querySelectorAll('button')].find((node) => node.textContent === text)!
   function query(value: string) {
@@ -91,5 +91,123 @@ describe('reviewing a batch selection', () => {
     button('Cancel').click()
     expect(onClose).toHaveBeenCalledExactlyOnceWith(undefined)
     expect(engine.getSelection()).toBe('card-1')
+  })
+
+  it('combines selection status and query, then restores exclusions with a usable focus target', () => {
+    const { button, checks, dialog, engine, onClose, query } = setup()
+    const before = engine.getTree()
+    for (const slot of [41, 42]) {
+      query(`printing slot ${slot}`)
+      checks()[0]!.click()
+    }
+    query('')
+    button('Kept (40)').click()
+    expect(checks()).toHaveLength(40)
+    expect(checks().every((check) => check.checked)).toBe(true)
+    const excluded = button('Excluded (2)')
+    excluded.click()
+    expect(excluded.getAttribute('aria-pressed')).toBe('true')
+    expect(checks()).toHaveLength(2)
+    expect(checks().every((check) => !check.checked)).toBe(true)
+    query('slot 33')
+    expect(button('Excluded (0)')).toBe(excluded)
+    expect(dialog.querySelector('[role="status"]')?.textContent).toContain(
+      'No excluded layers match.',
+    )
+    query('')
+    checks()[0]!.focus()
+    checks()[0]!.click()
+    expect(checks()).toHaveLength(1)
+    expect(document.activeElement).toBe(checks()[0])
+    checks()[0]!.click()
+    expect(checks()).toHaveLength(0)
+    expect(document.activeElement).toBe(excluded)
+    expect(button('Kept (42)')).toBeDefined()
+    expect(button('Apply selection').disabled).toBe(true)
+    expect(onClose).not.toHaveBeenCalled()
+    expect(engine.getTree()).toBe(before)
+  })
+
+  it('replaces the draft with the full query scope and restores the previous selection', () => {
+    const { button, checks, engine, onClose, query } = setup()
+    const before = engine.getTree()
+    query('printing slot 41')
+    checks()[0]!.click()
+    query('printing slot 42')
+    const only = button('Select these 1 only')
+    only.click()
+    expect(only.hidden).toBe(true)
+    const restore = button('Restore selection')
+    expect(document.activeElement).toBe(restore)
+    expect(button('Kept (1)')).toBeDefined()
+
+    query('')
+    button('Excluded (41)').click()
+    expect(checks()).toHaveLength(40)
+    restore.click()
+    expect(restore.hidden).toBe(true)
+    expect(checks()).toHaveLength(1)
+    expect(checks()[0]!.getAttribute('aria-describedby')).toBeTruthy()
+    expect(checks()[0]!.closest('li')?.textContent).toContain('Printing slot 41')
+
+    button('Undo').click()
+    expect(restore.hidden).toBe(false)
+    expect(button('Excluded (41)').getAttribute('aria-pressed')).toBe('true')
+    expect(checks()).toHaveLength(40)
+    button('Redo').click()
+    expect(restore.hidden).toBe(true)
+    expect(checks()).toHaveLength(1)
+
+    query('printing slot 42')
+    button('All (1)').click()
+    button('Select these 1 only').click()
+    expect(engine.getTree()).toBe(before)
+    expect(onClose).not.toHaveBeenCalled()
+    button('Apply selection').click()
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(['card-42'])
+    expect(engine.getTree()).toBe(before)
+  })
+
+  it('undoes a filtered batch as one action and replaces redo after a new change', () => {
+    const { button, dialog, checks, engine, onClose, query, search } = setup()
+    const before = engine.getTree()
+    query('card-4')
+    const batch = dialog.querySelector<HTMLInputElement>(
+      '.sigil-layer-review-filter-selection input',
+    )!
+    batch.click()
+    expect(checks()).toHaveLength(4)
+    expect(checks().every((check) => !check.checked)).toBe(true)
+    const textUndo = new KeyboardEvent('keydown', {
+      key: 'z',
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    expect(search.dispatchEvent(textUndo)).toBe(true)
+    expect(checks().every((check) => !check.checked)).toBe(true)
+
+    query('')
+    const excluded = button('Excluded (4)')
+    excluded.click()
+    checks()[2]!.focus()
+    checks()[2]!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true }),
+    )
+    expect(checks()).toHaveLength(0)
+    expect(document.activeElement).toBe(excluded)
+    expect(button('Apply selection').disabled).toBe(true)
+    button('Redo').click()
+    expect(checks()).toHaveLength(4)
+    button('Undo').click()
+    button('All (42)').click()
+    query('printing slot 42')
+    checks()[0]!.click()
+    expect(button('Redo').disabled).toBe(true)
+    button('Apply selection').click()
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(
+      before.children!.slice(0, 41).map(({ id }) => id),
+    )
+    expect(engine.getTree()).toBe(before)
   })
 })

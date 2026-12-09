@@ -18,9 +18,10 @@ const title = (id: string, content: string): ComponentNode => ({
 
 describe('destination excerpts', () => {
   it('keeps nested destination headings with the container that owns them', () => {
-    const child = section('card', [title('name', '陶藝教室')])
+    const registry = createTypeRegistry({ card: { tagName: 'article' } })
+    const child = { ...section('card', [title('name', '陶藝教室')]), type: 'card' }
     const root = section('floor', [child, title('floor-title', '創作樓層')])
-    const context = createTransferDestinationContext()
+    const context = createTransferDestinationContext(undefined, registry)
     expect(context(root, '樓層', new Set())).toEqual(['創作樓層'])
     expect(context(child, '場館', new Set())).toEqual(['陶藝教室'])
   })

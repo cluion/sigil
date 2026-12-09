@@ -39,9 +39,9 @@ export function inheritedStylePreview(
 ) {
   const raw = el.getAttribute('style')
   const originalClass = el.className
-  const snapshot = () => {
+  const snapshot = (text = raw ?? '') => {
     const style = el.ownerDocument.createElement('div').style
-    style.cssText = raw ?? ''
+    style.cssText = text
     return style
   }
   const original = snapshot()
@@ -69,12 +69,17 @@ export function inheritedStylePreview(
     return
   const projected = rendered(next)
   const projectedText = projected.cssText
+  let displayed = projected
+  let displayedText = projectedText
   return {
     show() {
       el.style.cssText = projectedText
+      // The mounted browser can normalize shorthand serialization during assignment.
+      displayedText = el.style.cssText
+      displayed = displayedText === projectedText ? projected : snapshot(displayedText)
     },
     intact() {
-      return el.style.cssText === projectedText && el.className === originalClass
+      return el.style.cssText === displayedText && el.className === originalClass
     },
     atBaseline() {
       return el.getAttribute('style') === raw && el.className === originalClass
@@ -82,15 +87,15 @@ export function inheritedStylePreview(
     restore(live: ComponentNode | null) {
       const unchanged =
         !live || (live.style === node.style && live.responsiveStyles === node.responsiveStyles)
-      if (unchanged && el.style.cssText === projectedText) {
+      if (unchanged && el.style.cssText === displayedText) {
         if (raw === null) el.removeAttribute('style')
         else el.setAttribute('style', raw)
         return
       }
       // Retain model updates and inline changes made by the host while the draft was open.
       const result = unchanged ? original : rendered(live!)
-      for (const key of new Set([...Array.from(projected), ...Array.from(el.style)])) {
-        if (!sameProperty(el.style, projected, key) && !sameProperty(el.style, result, key)) {
+      for (const key of new Set([...Array.from(displayed), ...Array.from(el.style)])) {
+        if (!sameProperty(el.style, displayed, key) && !sameProperty(el.style, result, key)) {
           result.removeProperty(key)
           result.setProperty(key, el.style.getPropertyValue(key), el.style.getPropertyPriority(key))
         }

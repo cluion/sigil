@@ -7,7 +7,13 @@ import {
   type EngineEvent,
 } from '@cluion/sigil-core'
 import { describe, expect, it, vi } from 'vitest'
-import { replaceAll, replaceOne, replaceSelected, searchPageText } from '../src/page-text-search.js'
+import {
+  replaceAll,
+  replaceOne,
+  replaceReviewedPageText,
+  replaceSelected,
+  searchPageText,
+} from '../src/page-text-search.js'
 
 function text(id: string, content = '文字', extra: Partial<ComponentNode> = {}): ComponentNode {
   return { id, type: 'text', content, ...extra }
@@ -22,6 +28,197 @@ function mount(root: ComponentNode) {
 }
 
 describe('頁面文字尋找與取代', () => {
+  it('applies reviewed replacements literally and aborts the batch when an occurrence changed', () => {
+    const root = page(text('first', 'Book / Book'), text('next', 'Book now'))
+    const [first, second, third] = searchPageText(root, 'Book')
+    const reviewed = new Map([
+      [first!, 'Register'],
+      [second!, '$&'],
+      [third!, ''],
+    ])
+    const stale = mount(root)
+    stale.update('next', { content: 'Book later' })
+    expect(replaceReviewedPageText(stale, 'Book', reviewed)).toBe(0)
+    expect(findNode(stale.getTree(), 'first')?.content).toBe('Book / Book')
+
+    const engine = mount(root)
+    expect(replaceReviewedPageText(engine, 'Book', reviewed)).toBe(3)
+    expect(findNode(engine.getTree(), 'first')?.content).toBe('Register / $&')
+    expect(findNode(engine.getTree(), 'next')?.content).toBe(' now')
+    engine.undo()
+    expect(engine.getTree()).toEqual(root)
+  })
+
+  it('preserves the casing of each occurrence for one, selected, and all replacements', () => {
+    const root = page(
+      text('line', 'BOOK / Book / book / BoOk'),
+      text('locked', 'BOOK', { locked: true }),
+    )
+    const options = { preserveCase: true }
+    const engine = mount(root)
+    const [upper] = searchPageText(root, 'book')
+    expect(replaceOne(engine, 'book', 'straße', upper!, options)).toBe(1)
+    expect(findNode(engine.getTree(), 'line')?.content).toBe('STRASSE / Book / book / BoOk')
+    const rest = searchPageText(engine.getTree(), 'book')
+    expect(replaceSelected(engine, 'book', 'straße', new Set(rest.slice(0, 2)), options)).toBe(2)
+    expect(findNode(engine.getTree(), 'line')?.content).toBe('STRASSE / Straße / straße / BoOk')
+    expect(findNode(engine.getTree(), 'locked')?.content).toBe('BOOK')
+
+    const all = mount(root)
+    expect(replaceAll(all, 'book', 'straße', options)).toBe(4)
+    expect(findNode(all.getTree(), 'line')?.content).toBe('STRASSE / Straße / straße / straße')
+    expect(findNode(all.getTree(), 'locked')?.content).toBe('BOOK')
+    const unchanged = mount(page(text('line', 'BOOK / Book / book')))
+    expect(replaceAll(unchanged, 'book', 'book', options)).toBe(0)
+    expect(replaceAll(unchanged, 'book', '', options)).toBe(3)
+    expect(findNode(unchanged.getTree(), 'line')?.content).toBe(' /  / ')
+  })
+
+  it('browses marked text runs and restricts replacement to visible native highlights', () => {
+    const root = page(
+      text('plain', 'Book now', { tagName: 'p' }),
+      {
+        id: 'link',
+        type: 'text',
+        tagName: 'a',
+        attributes: { href: '/signup' },
+        children: [
+          text('highlight', '', {
+            tagName: 'MARK',
+            children: [text('inside', 'Book now', { tagName: 'em' })],
+          }),
+        ],
+      },
+      text('mobile', 'Book on mobile', { tagName: 'mark', hiddenOn: ['desktop', 'tablet'] }),
+      text('locked', 'Book a group', { tagName: 'mark', locked: true }),
+      text('hidden', 'Book after preview', { tagName: 'mark', style: { display: 'none' } }),
+    )
+    const options = { highlightedOnly: true }
+    const browsing = searchPageText(root, '', options)
+    expect(browsing.map(({ nodeId, start, end }) => [nodeId, start, end])).toEqual([
+      ['inside', 0, 8],
+      ['locked', 0, 12],
+    ])
+    expect(searchPageText(root, '', { ...options, scopeId: 'inside', textKind: 'link' })).toEqual([
+      browsing[0],
+    ])
+    expect(
+      searchPageText(root, '', { ...options, device: 'mobile' }).map((match) => match.nodeId),
+    ).toEqual(['inside', 'mobile', 'locked'])
+    expect(searchPageText(root, 'Book', options).map(({ start, end }) => [start, end])).toEqual([
+      [0, 4],
+      [0, 4],
+    ])
+    const engine = mount(root)
+    expect(replaceAll(engine, '', 'Reserve', options)).toBe(0)
+    expect(replaceAll(engine, 'Book', 'Reserve', options)).toBe(1)
+    expect(findNode(engine.getTree(), 'inside')?.content).toBe('Reserve now')
+    expect(findNode(engine.getTree(), 'plain')?.content).toBe('Book now')
+    expect(findNode(engine.getTree(), 'locked')?.content).toBe('Book a group')
+  })
+
+  it('依標題、連結與按鈕的語意搜尋內層文字，並以相同範圍保護取代', () => {
+    const root = page(
+      {
+        id: 'heading',
+        type: 'text',
+        tagName: 'h2',
+        children: [text('heading-copy', 'Book', { tagName: 'em' })],
+      },
+      {
+        id: 'link',
+        type: 'text',
+        tagName: 'a',
+        attributes: { href: '/events' },
+        children: [text('link-copy', 'Book', { tagName: 'strong' })],
+      },
+      text('body', 'Book', { tagName: 'p' }),
+      text('button', 'Book', { type: 'button' }),
+      text('mobile', 'Book', { type: 'button', hiddenOn: ['desktop', 'tablet'] }),
+      text('locked', 'Book', { type: 'button', locked: true }),
+    )
+    expect(
+      searchPageText(root, 'Book', { textKind: 'heading' }).map((match) => match.nodeId),
+    ).toEqual(['heading-copy'])
+    expect(
+      searchPageText(root, 'Book', { textKind: 'link', scopeId: 'link-copy' }).map(
+        (match) => match.nodeId,
+      ),
+    ).toEqual(['link-copy'])
+    expect(
+      searchPageText(root, 'Book', { textKind: 'other' }).map((match) => match.nodeId),
+    ).toEqual(['body'])
+    const engine = mount(root)
+    const [heading, link] = searchPageText(root, 'Book')
+    expect(replaceOne(engine, 'Book', 'Reserve', heading!, { textKind: 'link' })).toBe(0)
+    expect(
+      replaceSelected(engine, 'Book', 'Reserve', new Set([heading!, link!]), { textKind: 'link' }),
+    ).toBe(0)
+    expect(engine.getTree()).toBe(root)
+    expect(replaceAll(engine, 'Book', 'Reserve', { textKind: 'button', device: 'mobile' })).toBe(2)
+    for (const id of ['button', 'mobile'])
+      expect(findNode(engine.getTree(), id)?.content).toBe('Reserve')
+    for (const id of ['heading-copy', 'link-copy', 'body', 'locked'])
+      expect(findNode(engine.getTree(), id)?.content).toBe('Book')
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+  })
+
+  it('整詞搜尋與所有取代入口共用字詞邊界，保留同詞內的字串', () => {
+    const root = page(
+      text('en', '😀Book notebook book BOOK bookcase book_book book’s book-book'),
+      text('zh', '奶茶，茶。茶水；茶。'),
+      text('locked', 'Book', { locked: true }),
+    )
+    const engine = mount(root)
+    const options = { wholeWord: true }
+    const books = searchPageText(root, 'book', options)
+    expect(books[0]).toMatchObject({ start: 2, end: 6 })
+    expect(books.map(({ content, start, end }) => content.slice(start, end))).toEqual([
+      'Book',
+      'book',
+      'BOOK',
+      'book',
+      'book',
+      'Book',
+    ])
+    const partial = searchPageText(root, 'book')[1]!
+    expect(partial.content.slice(partial.start - 4, partial.end)).toBe('notebook')
+    expect(replaceOne(engine, 'book', 'go', partial, options)).toBe(0)
+    expect(replaceSelected(engine, 'book', 'go', new Set([books[0]!, partial]), options)).toBe(0)
+    expect(engine.getTree()).toBe(root)
+    expect(replaceSelected(engine, 'book', '$&', new Set([books[0]!, books[2]!]), options)).toBe(2)
+    expect(findNode(engine.getTree(), 'en')?.content).toBe(
+      '😀$& notebook book $& bookcase book_book book’s book-book',
+    )
+    engine.undo()
+    expect(replaceAll(engine, 'Book', 'Reserve', { ...options, matchCase: true })).toBe(1)
+    expect(findNode(engine.getTree(), 'en')?.content).toBe(
+      '😀Reserve notebook book BOOK bookcase book_book book’s book-book',
+    )
+    expect(replaceAll(engine, '茶', '咖啡', options)).toBe(2)
+    expect(findNode(engine.getTree(), 'zh')?.content).toBe('奶茶，咖啡。茶水；咖啡。')
+    expect(findNode(engine.getTree(), 'locked')?.content).toBe('Book')
+    engine.destroy()
+  })
+
+  it('字詞邊界不符的命中不會遮住重疊的有效片語', () => {
+    expect(searchPageText(page(text('mixed', 'ba—a—a')), 'a—a', { wholeWord: true })).toMatchObject(
+      [{ nodeId: 'mixed', start: 3, end: 6 }],
+    )
+  })
+
+  it('沒有字詞切分器時仍會避開相鄰的 Unicode 字母與底線', () => {
+    const content = 'Élan préélan élan_2 Élan'
+    vi.stubGlobal('Intl', Object.create(Intl, { Segmenter: { value: undefined } }))
+    try {
+      const hits = searchPageText(page(text('fallback', content)), 'élan', { wholeWord: true })
+      expect(hits.map(({ start }) => start)).toEqual([0, content.lastIndexOf('Élan')])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('只掃描指定容器，沿用祖先鎖定和裝置顯示，範圍失效時不改其他區段', () => {
     const root = page(
       { id: 'outside', type: 'section', children: [text('other')] },
@@ -231,6 +428,51 @@ describe('頁面文字尋找與取代', () => {
     expect(ids('desktop')).toEqual(['responsive', 'child', 'shown'])
     expect(ids('tablet')).toEqual(['shown'])
     expect(ids('mobile')).toEqual(['responsive', 'child', 'shown'])
+  })
+
+  it('跨裝置依文件順序找出每處文字，取代共用與裝置專用內容後可一次復原', () => {
+    const root = page(
+      {
+        id: 'mobile-group',
+        type: 'section',
+        style: { display: 'none' },
+        responsiveStyles: { mobile: { display: 'block' } },
+        children: [text('mobile', 'Book')],
+      },
+      text('desktop', 'Book', { hiddenOn: ['tablet', 'mobile'] }),
+      text('shared', 'Book'),
+      text('tablet', 'Book', { hiddenOn: ['desktop', 'mobile'], locked: true }),
+      text('hidden', 'Book', { hidden: true }),
+    )
+    const supports = vi.fn<(node: ComponentNode) => boolean>().mockReturnValue(false)
+    const options = {
+      devices: ['desktop', 'tablet', 'mobile', 'desktop'] as const,
+      richText: { supports },
+    }
+    const matches = searchPageText(root, 'Book', options)
+    expect(matches.map(({ nodeId, visibleOn, locked }) => [nodeId, visibleOn, locked])).toEqual([
+      ['mobile', ['mobile'], false],
+      ['desktop', ['desktop'], false],
+      ['shared', ['desktop', 'tablet', 'mobile'], false],
+      ['tablet', ['tablet'], true],
+    ])
+    expect(supports.mock.calls.map(([node]) => node.id)).not.toContain('hidden')
+    expect(searchPageText(root, 'Book', { device: 'tablet', devices: ['mobile'] })).toMatchObject([
+      { nodeId: 'mobile' },
+      { nodeId: 'shared' },
+    ])
+
+    const engine = mount(root)
+    expect(replaceAll(engine, 'Book', 'Reserve', options)).toBe(3)
+    expect(
+      searchPageText(engine.getTree(), 'Reserve', options).map(({ nodeId }) => nodeId),
+    ).toEqual(['mobile', 'desktop', 'shared'])
+    expect(findNode(engine.getTree(), 'tablet')?.content).toBe('Book')
+    expect(findNode(engine.getTree(), 'hidden')?.content).toBe('Book')
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+    expect(engine.canUndo()).toBe(false)
+    engine.destroy()
   })
 
   it('可選第二處、清空或填入含 $ 的文字，更新父段落保留內嵌連結身分', () => {

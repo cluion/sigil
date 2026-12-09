@@ -7,13 +7,23 @@ import {
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { createImageUrlForm } from './image-url-form.js'
-import { createMediaResults, indexAsset } from './media-results.js'
+import {
+  createMediaResults,
+  indexAsset,
+  mediaShapes,
+  type MediaOrder,
+  type MediaShape,
+} from './media-results.js'
 import { createMediaPreview } from './media-preview.js'
-import type { ImageSourceReview } from './image-source-replacement-dialog.js'
+import type { PrepareImageSourceReview } from './image-source-replacement-dialog.js'
 import { createMediaUploadBatch, describeUploadError } from './media-upload-batch.js'
+import { createMediaDroppedReview } from './media-dropped-review.js'
 import { bindMediaFileDrop } from './media-file-drop.js'
 import { createMediaAlbum, type MediaAlbumPhoto } from './media-album.js'
+import type { MediaAlbumLayout } from './photo-album-layout.js'
 import { mediaPickerStyles } from './media-picker-styles.js'
+import { createBlockPlacementControl } from './block-placement-control.js'
+import type { BlockPlacementPosition } from './block-placement.js'
 import {
   galleryImageFilename,
   type PageImage,
@@ -46,10 +56,11 @@ function trapFocus(event: KeyboardEvent, root: HTMLElement): void {
   }
   const first = focusable[0]!
   const last = focusable[focusable.length - 1]!
-  if (event.shiftKey && document.activeElement === first) {
+  const focused = root.ownerDocument.activeElement
+  if (event.shiftKey && focused === first) {
     event.preventDefault()
     last.focus()
-  } else if (!event.shiftKey && document.activeElement === last) {
+  } else if (!event.shiftKey && focused === last) {
     event.preventDefault()
     first.focus()
   }
@@ -62,16 +73,26 @@ interface AlbumPosition {
 
 export interface MediaPickerOptions {
   assets?: AssetStore
-  /** 首次瀏覽本頁圖片時取得可重用的圖片與使用次數。 */
+  /** Use the native modal stack when choosing an image from another modal. */
+  modalMount?: HTMLElement
+  title?: () => string
+  /** Review dropped files before handing them to the host's upload adapter. */
+  droppedFiles?: { files: readonly File[]; ignored: number }
+  /** 取得本頁圖片與使用位置，供選圖與篩選素材。 */
   pageImages?: () => readonly PageImage[]
   /** Prepare navigation to an image location while the picker is still open. */
   preparePageImageLocation?: PreparePageImageLocation
-  /** Optional confirmation before applying a replacement across reviewed uses. */
-  prepareSourceReview?: (item: AssetItem) => ImageSourceReview | undefined
+  /** Optional confirmation for the current crop or a replacement across reviewed uses. */
+  prepareSourceReview?: PrepareImageSourceReview
   /** 提供此回呼以顯示可預覽的圖片網址表單。 */
   onInsertUrl?: (url: string, alt: string) => void
   /** 插入有序相簿。回傳 false 或使用者可讀的錯誤訊息會保留草稿。 */
-  onInsertGallery?: (photos: readonly MediaAlbumPhoto[]) => boolean | string | void
+  onInsertGallery?: (
+    photos: readonly MediaAlbumPhoto[],
+    layout?: MediaAlbumLayout,
+  ) => boolean | string | void
+  /** 顯示相簿預覽中的版面設定，宿主須套用送出的版面。 */
+  customizeAlbumLayout?: boolean
   /** 直接選取要加入既有相簿的照片，並在確認時顯示插入位置。 */
   galleryDestination?: AlbumPosition & {
     hasChanged?(): boolean
@@ -81,6 +102,13 @@ export interface MediaPickerOptions {
   /** 選擇現有圖片的替代圖源時，網址頁籤沿用元件原有的替代文字。 */
   onSelectUrl?: (url: string) => void
   acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
+  /** Keep the authored destination visible while choosing or previewing an image. */
+  placement?: {
+    name: string
+    positions: readonly BlockPlacementPosition[]
+    initial: BlockPlacementPosition
+    onChange(position: BlockPlacementPosition): void
+  }
   i18n?: I18n
   /** 目前已選 url，可高亮 */
   currentUrl?: string
@@ -93,6 +121,20 @@ type AlbumDestinationPicker = Omit<MediaPickerOptions, 'onPick'> &
 
 type ListSource = 'library' | 'page'
 type Source = ListSource | 'url'
+type UsageFilter = 'all' | 'used' | 'unused'
+const SHAPE_LABELS = {
+  all: ['不限', 'Any'],
+  landscape: ['橫幅', 'Landscape'],
+  portrait: ['直幅', 'Portrait'],
+  square: ['正方形', 'Square'],
+  unknown: ['尺寸未標註', 'Size unknown'],
+} as const
+const ORDER_LABELS = {
+  default: ['原始順序', 'Original order'],
+  name: ['名稱', 'Name'],
+  resolution: ['解析度優先', 'Highest resolution'],
+  usage: ['本頁使用次數', 'Most used on page'],
+} as const satisfies Record<MediaOrder, readonly [string, string]>
 const SOURCE_LABELS = {
   library: ['media.library', '素材庫'],
   page: ['media.page_images', '本頁圖片'],
@@ -102,12 +144,22 @@ interface SourceState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   items: ReturnType<typeof indexAsset>[]
   query: string
+  shape: MediaShape
+  order: MediaOrder
   rendered: number
   scrollTop: number
 }
 
 function emptySource(): SourceState {
-  return { status: 'idle', items: [], query: '', rendered: 0, scrollTop: 0 }
+  return {
+    status: 'idle',
+    items: [],
+    query: '',
+    shape: 'all',
+    order: 'default',
+    rendered: 0,
+    scrollTop: 0,
+  }
 }
 
 function albumDestinationNote(
@@ -164,12 +216,15 @@ function albumDestinationNote(
 
 /** 從宿主素材庫、本頁圖片或網址選擇圖片。 */
 export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicker): () => void {
+  const document = opts.modalMount?.ownerDocument ?? globalThis.document
   const previousFocus = document.activeElement
   const destination = opts.onInsertGallery && opts.galleryDestination
   let closed = false
   const lifetime = new AbortController()
   lifetime.signal.addEventListener('abort', close)
   const sources = { library: emptySource(), page: emptySource() }
+  let pageUsage: Map<string, PageImage> | undefined
+  let usageFilter: UsageFilter = 'all'
   const available: Source[] = []
   if (opts.assets) available.push('library')
   if (opts.pageImages) available.push('page')
@@ -180,8 +235,10 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   let uploadState: 'idle' | 'loading' | 'error' = 'idle'
   let failedUpload: File | null = null
   let uploadError: ReturnType<NonNullable<AssetStore['describeUploadError']>>
-  const backdrop = document.createElement('div')
+  const modal = opts.modalMount && document.createElement('dialog')
+  const backdrop: HTMLElement = modal ?? document.createElement('div')
   backdrop.className = 'sigil-media-backdrop'
+  if (modal) backdrop.classList.add('sigil-media-modal')
   backdrop.classList.toggle('sigil-theme-dark', !!previousFocus?.closest('.sigil-theme-dark'))
   backdrop.setAttribute('role', 'dialog')
   backdrop.setAttribute('aria-modal', 'true')
@@ -192,6 +249,26 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
 
   const panel = document.createElement('div')
   panel.className = 'sigil-media-panel'
+  const placement = opts.placement
+  const placementSection = placement ? document.createElement('div') : undefined
+  const placementName = placement ? document.createElement('p') : undefined
+  let insertionPosition = placement?.initial
+  const positionControl =
+    placement &&
+    createBlockPlacementControl({
+      document,
+      i18n: opts.i18n,
+      onChange(next) {
+        insertionPosition = next
+        placement.onChange(next)
+      },
+    })
+  if (placementSection && placementName && positionControl) {
+    placementSection.className = 'sigil-media-placement'
+    placementName.id = 'sigil-media-placement-' + createId()
+    positionControl.select.setAttribute('aria-describedby', placementName.id)
+    placementSection.append(placementName, positionControl.el)
+  }
   const destinationNote =
     destination &&
     albumDestinationNote(destination, () =>
@@ -216,6 +293,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   head.append(title, closeBtn)
 
   let previewIndex: number | undefined
+  let returnToPreviewButton = true
   let batchPhotos: { item: AssetItem; trigger: HTMLButtonElement }[] | undefined
   let batchListChanged = false
   let listPanelScroll = 0
@@ -232,13 +310,16 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   let startAlbum: HTMLButtonElement | undefined
   let arrangeAlbum: HTMLButtonElement | undefined
   let addUploads: HTMLButtonElement | undefined
-  function albumText(key: string, zh: string, en: string) {
+  function mediaText(key: string, zh: string, en: string) {
     const lang =
       (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
       document.documentElement.lang
-    return uiText(opts.i18n, 'media.album.' + key, /^en(?:-|$)/i.test(lang) ? en : zh)
+    return uiText(opts.i18n, 'media.' + key, /^en(?:-|$)/i.test(lang) ? en : zh)
   }
-  function prepareSourceReview(item: AssetItem): ImageSourceReview | undefined {
+  function albumText(key: string, zh: string, en: string) {
+    return mediaText('album.' + key, zh, en)
+  }
+  const prepareSourceReview: PrepareImageSourceReview = (item, scope, preview) => {
     if (
       !closed &&
       !choosingAlbum &&
@@ -246,7 +327,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       !batch?.hasWaiting() &&
       uploadState !== 'loading'
     )
-      return opts.prepareSourceReview?.(item)
+      return opts.prepareSourceReview?.(item, scope, preview)
   }
   const results = createMediaResults(
     opts.currentUrl,
@@ -340,18 +421,112 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   search.type = 'search'
   search.hidden = true
   search.setAttribute('aria-controls', results.grid.id)
+  search.setAttribute('aria-keyshortcuts', 'ArrowDown')
+  search.setAttribute('aria-describedby', results.keys.id)
+  search.addEventListener(
+    'keydown',
+    (event) => {
+      if (
+        event.key !== 'ArrowDown' ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return
+      if (results.focusResult(0, false)) event.preventDefault()
+    },
+    { signal: lifetime.signal },
+  )
+  const usageField = document.createElement('label')
+  usageField.className = 'sigil-media-filter sigil-media-page-usage'
+  usageField.hidden = true
+  const usageCaption = document.createElement('span')
+  const usageSelect = document.createElement('select')
+  usageSelect.setAttribute('aria-controls', results.grid.id)
+  usageField.append(usageCaption, usageSelect)
+  const usageOptions = (['all', 'used', 'unused'] as const).map((filter) => {
+    const option = document.createElement('option')
+    option.value = filter
+    usageSelect.append(option)
+    return { filter, option }
+  })
+  usageSelect.addEventListener(
+    'change',
+    () => {
+      const choice = usageOptions.find(({ filter }) => filter === usageSelect.value)
+      if (
+        !choice ||
+        closed ||
+        active !== 'library' ||
+        previewIndex !== undefined ||
+        usageField.hidden
+      )
+        return
+      usageFilter = choice.filter
+      refreshFilters('library')
+    },
+    { signal: lifetime.signal },
+  )
+  const shapeField = document.createElement('label')
+  shapeField.className = 'sigil-media-filter'
+  shapeField.hidden = true
+  const shapeCaption = document.createElement('span')
+  const shapeSelect = document.createElement('select')
+  shapeSelect.setAttribute('aria-controls', results.grid.id)
+  shapeField.append(shapeCaption, shapeSelect)
+  const shapeOptions = mediaShapes.map((shape) => {
+    const option = document.createElement('option')
+    option.value = shape
+    shapeSelect.append(option)
+    return { shape, option }
+  })
+  shapeSelect.addEventListener(
+    'change',
+    () => {
+      if (closed || active === 'url' || previewIndex !== undefined || shapeField.hidden) return
+      const choice = shapeOptions.find(({ shape }) => shape === shapeSelect.value)
+      if (!choice) return
+      sources[active].shape = choice.shape
+      refreshFilters(active)
+    },
+    { signal: lifetime.signal },
+  )
+  const orderField = document.createElement('label')
+  orderField.className = 'sigil-media-filter sigil-media-order'
+  orderField.hidden = true
+  const orderCaption = document.createElement('span')
+  const orderSelect = document.createElement('select')
+  orderSelect.setAttribute('aria-controls', results.grid.id)
+  orderField.append(orderCaption, orderSelect)
+  const orderOptions = (Object.keys(ORDER_LABELS) as MediaOrder[]).map((order) => {
+    const option = document.createElement('option')
+    option.value = order
+    orderSelect.append(option)
+    return { order, option }
+  })
+  orderSelect.addEventListener(
+    'change',
+    () => {
+      if (closed || active === 'url' || previewIndex !== undefined || orderField.hidden) return
+      const choice = orderOptions.find(({ option }) => option.selected && !option.disabled)
+      if (!choice) return
+      sources[active].order = choice.order
+      refreshFilters(active)
+    },
+    { signal: lifetime.signal },
+  )
   let noMatches = false
   let listIssue: 'rejected' | 'changed' | undefined
   search.addEventListener(
     'input',
     () => {
       if (active === 'url' || previewIndex !== undefined) return
-      listIssue = undefined
-      const source = sources[active]
-      source.query = search.value
-      source.rendered = 0
-      source.scrollTop = 0
-      renderItems(active)
+      sources[active].query = search.value
+      refreshFilters(active)
     },
     { signal: lifetime.signal },
   )
@@ -366,12 +541,31 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   listRetry.addEventListener('click', () => {
     if (active !== 'url') void loadItems(active)
   })
+  const resetUsage = document.createElement('button')
+  resetUsage.type = 'button'
+  resetUsage.className = 'sigil-btn sigil-media-usage-reset'
+  resetUsage.hidden = true
+  resetUsage.addEventListener(
+    'click',
+    () => {
+      if (closed || active === 'url' || previewIndex !== undefined || resetUsage.hidden) return
+      sources[active].shape = 'all'
+      if (active === 'library') usageFilter = 'all'
+      refreshFilters(active)
+      const focus = usageField.hidden ? shapeSelect : usageSelect
+      focus.focus({ preventScroll: true })
+    },
+    { signal: lifetime.signal },
+  )
 
   const actions = document.createElement('div')
   actions.className = 'sigil-media-actions'
   const tools = document.createElement('div')
   tools.className = 'sigil-media-tools'
-  tools.append(search, actions)
+  const filters = document.createElement('div')
+  filters.className = 'sigil-media-filters'
+  filters.append(usageField, shapeField, orderField)
+  tools.append(search, filters, actions)
   const feedback = document.createElement('div')
   feedback.className = 'sigil-media-feedback'
 
@@ -391,6 +585,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         if (addUploads) addUploads.hidden = false
         batchListChanged = true
         if (active === 'library' && previewIndex !== undefined) renderItems(active)
+        else if (active === 'library') refreshAlbumActions()
       },
       onPreview(item, trigger) {
         if (!canUpload()) return
@@ -427,10 +622,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
           const photos = batch!.previewEntries().map(({ item }) => item)
           if (!photos.length) return
           beginAlbum(false)
-          for (const item of photos) {
-            if (!album!.has(item)) librarySelections.set(item.url, item.id)
-          }
-          album!.add(photos)
+          addAlbumPhotos(photos, true)
           showAlbumReview()
         },
         { signal: lifetime.signal },
@@ -455,6 +647,28 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       signal: lifetime.signal,
       onFiles: (files) => receiveFiles(files, true),
     })
+    backdrop.addEventListener(
+      'paste',
+      (event) => {
+        const target = event.target
+        if (
+          event.defaultPrevented ||
+          !canReceiveUpload() ||
+          !(target instanceof HTMLElement) ||
+          target.isContentEditable ||
+          target.closest('input, textarea, select, [hidden], [inert]')
+        )
+          return
+        const clipboard = event.clipboardData
+        if (!clipboard) return
+        const files = Array.from(clipboard.files).filter((file) => file.type.startsWith('image/'))
+        if (!files.length) return
+        event.preventDefault()
+        if (active !== 'library') selectSource('library')
+        receiveFiles(files, true)
+      },
+      { signal: lifetime.signal },
+    )
     uploadBtn.addEventListener('click', () => {
       if (canUpload()) fileInput?.click()
     })
@@ -478,13 +692,73 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     feedback.append(uploadStatus, uploadRetry)
   }
 
+  const intake =
+    opts.assets?.upload && opts.droppedFiles?.files.length
+      ? createMediaDroppedReview({
+          doc: document,
+          signal: lifetime.signal,
+          ...opts.droppedFiles,
+          text: mediaText,
+          canUpload,
+          onConfirm(files) {
+            receiveFiles(files, true)
+            batch?.focusSummary()
+          },
+          onEmpty() {
+            ;(uploadBtn?.disabled ? closeBtn : (uploadBtn ?? closeBtn)).focus()
+          },
+        })
+      : undefined
   const uploadControls = dropHint && batch ? [dropHint, batch.el] : []
+  const referenceSummary = document.createElement('div')
+  referenceSummary.className = 'sigil-media-reference-summary'
+  referenceSummary.hidden = true
+  const referenceName = document.createElement('p')
+  referenceName.setAttribute('role', 'status')
+  const clearReference = document.createElement('button')
+  clearReference.type = 'button'
+  clearReference.className = 'sigil-btn sigil-btn--ghost'
+  clearReference.addEventListener(
+    'click',
+    () => {
+      preview?.clearReference()
+      refreshText()
+      ;(search.hidden ? closeBtn : search).focus()
+    },
+    { signal: lifetime.signal },
+  )
+  referenceSummary.append(referenceName, clearReference)
+  const albumSelection = document.createElement('div')
+  albumSelection.className = 'sigil-media-album-selection'
+  albumSelection.setAttribute('role', 'group')
+  albumSelection.hidden = true
+  const selectResults = document.createElement('button')
+  const clearResults = document.createElement('button')
+  for (const control of [selectResults, clearResults]) {
+    control.type = 'button'
+    control.className = 'sigil-btn'
+    control.setAttribute('aria-controls', results.grid.id)
+  }
+  selectResults.dataset.mediaAlbumSelectResults = ''
+  clearResults.dataset.mediaAlbumClearResults = ''
+  selectResults.addEventListener('click', () => selectAlbumResults(true), {
+    signal: lifetime.signal,
+  })
+  clearResults.addEventListener('click', () => selectAlbumResults(false), {
+    signal: lifetime.signal,
+  })
+  albumSelection.append(selectResults, clearResults)
   const listControls = [
+    ...(intake ? [intake.element] : []),
     tools,
+    referenceSummary,
     ...uploadControls,
     listStatus,
     listRetry,
+    resetUsage,
     feedback,
+    albumSelection,
+    results.keys,
     results.grid,
     results.more,
   ]
@@ -523,7 +797,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     album ??= createMediaAlbum({
       doc: panel.ownerDocument,
       i18n: opts.i18n,
+      placement: placementSection,
       destination: destinationNote,
+      customizeLayout: opts.customizeAlbumLayout,
       acceptsImageAttribute: opts.acceptsImageAttribute,
       acceptsCaption: opts.acceptsGalleryCaption,
       isAvailable: (item) => !outdatedPhotos.has(item.url),
@@ -543,9 +819,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         preview?.refreshLocale()
       },
       onBack: returnFromAlbum,
-      onSubmit(photos) {
+      onSubmit(...args) {
         if (closed || !reviewingAlbum || !opts.onInsertGallery) return false
-        const result = opts.onInsertGallery(photos)
+        const result = opts.onInsertGallery(...args)
         if (result === false || typeof result === 'string') return result
         close()
         return true
@@ -579,6 +855,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     album.show()
   }
   panel.append(head)
+  if (placementSection) panel.append(placementSection)
   if (destinationNote) head.append(destinationNote.el)
   if (tabButtons.size) panel.append(tabs)
   panel.append(content)
@@ -586,17 +863,22 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   backdrop.addEventListener('click', (e) => {
     if (e.target === backdrop) close()
   })
-  document.body.appendChild(backdrop)
+  ;(opts.modalMount ?? document.body).appendChild(backdrop)
+  if (modal) {
+    modal.addEventListener('cancel', (event) => {
+      event.preventDefault()
+      close()
+    })
+    modal.showModal()
+  }
   closeBtn.focus()
 
+  function canReceiveUpload(): boolean {
+    return !closed && !reviewingAlbum && previewIndex === undefined && uploadState !== 'loading'
+  }
+
   function canUpload(): boolean {
-    return (
-      !closed &&
-      !reviewingAlbum &&
-      active === 'library' &&
-      previewIndex === undefined &&
-      uploadState !== 'loading'
-    )
+    return active === 'library' && canReceiveUpload()
   }
 
   function refreshAlbumActions() {
@@ -619,6 +901,71 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       addUploads.textContent = destination
         ? albumText('review_uploads', '選取本次上傳的照片', 'Select uploaded photos')
         : albumText('add_uploads', '將本次上傳編成相簿', 'Arrange uploaded photos in an album')
+    const items = matchingAlbumPhotos()
+    albumSelection.hidden = !items.length
+    if (albumSelection.hidden) return
+    const selected = items.filter((item) => album?.has(item)).length
+    albumSelection.setAttribute(
+      'aria-label',
+      albumText('result_selection', '選取目前結果', 'Result selection'),
+    )
+    selectResults.textContent = albumText(
+      'select_results',
+      '全選目前結果（{n}）',
+      'Select all results ({n})',
+    ).replace('{n}', String(items.length))
+    clearResults.textContent = albumText(
+      'clear_results',
+      '取消選取目前結果（{n}）',
+      'Clear selected results ({n})',
+    ).replace('{n}', String(selected))
+    selectResults.disabled = selected === items.length
+    clearResults.disabled = selected === 0
+  }
+
+  function matchingAlbumPhotos() {
+    if (!choosingAlbum || reviewingAlbum || previewIndex !== undefined || active === 'url')
+      return []
+    const current =
+      active === 'library' && batchListChanged
+        ? new Map(sources.library.items.map(({ item }) => [item.id, item.url]))
+        : undefined
+    const unique = new Map<string, AssetItem>()
+    for (const item of results.matchingItems()) {
+      if ((!current || current.get(item.id) === item.url) && !unique.has(item.url))
+        unique.set(item.url, item)
+    }
+    return [...unique.values()]
+  }
+
+  function addAlbumPhotos(items: readonly AssetItem[], fromLibrary: boolean) {
+    if (!album) return
+    for (const item of items) {
+      if (!album.has(item)) {
+        if (fromLibrary) librarySelections.set(item.url, item.id)
+        else librarySelections.delete(item.url)
+        outdatedPhotos.delete(item.url)
+      }
+    }
+    album.add(items)
+  }
+
+  function selectAlbumResults(select: boolean) {
+    if (closed || !album || albumSelection.hidden) return
+    const items = matchingAlbumPhotos()
+    if (!items.length) return
+    const control = select ? selectResults : clearResults
+    const moveFocus = document.activeElement === control
+    if (select) addAlbumPhotos(items, active === 'library')
+    else {
+      for (const { url } of items) {
+        librarySelections.delete(url)
+        outdatedPhotos.delete(url)
+      }
+      album.removeResults(items)
+    }
+    if (moveFocus && control.disabled)
+      (select ? clearResults : selectResults).focus({ preventScroll: true })
   }
 
   function selectPhotoLabel() {
@@ -638,6 +985,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   function returnFromAlbum() {
     if (!album || closed || !reviewingAlbum) return
     reviewingAlbum = false
+    if (placementSection) head.after(placementSection)
     if (destinationNote) head.append(destinationNote.el)
     album.hide()
     album.el.remove()
@@ -657,9 +1005,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       return uiText(opts.i18n, 'media.pick_and_stop', '使用圖片並停止待傳檔案')
   }
 
-  function receiveFiles(files: File[], dropped: boolean) {
+  function receiveFiles(files: File[], review: boolean) {
     if (!canUpload() || !files.length) return
-    if (!choosingAlbum && !dropped && !hasBatch && files.length === 1) {
+    if (!choosingAlbum && !review && !hasBatch && files.length === 1) {
       void uploadFile(files[0]!)
       return
     }
@@ -679,7 +1027,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       return { item, index, total: batchPhotos.length, filename: galleryImageFilename(item.url) }
   }
 
-  function showPreview(index: number): void {
+  function showPreview(index: number, returnToPreview = true): void {
     if (closed || reviewingAlbum || active === 'url') return
     const entry = previewAt(index)
     if (!entry || !stillAvailable(entry.item)) return
@@ -694,7 +1042,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       preparePageImageLocation(location, url) {
         if (
           closed ||
-          active !== 'page' ||
+          active === 'url' ||
           choosingAlbum ||
           album?.size() ||
           batch?.hasWaiting() ||
@@ -704,7 +1052,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         const destination = opts.preparePageImageLocation?.(location, url)
         if (!destination) return
         return {
-          device: destination.device,
+          ...destination,
           reveal() {
             close()
             destination.reveal()
@@ -737,6 +1085,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       onBack: returnToResults,
     })
     if (opening) {
+      returnToPreviewButton = returnToPreview
       listPanelScroll = panel.scrollTop
       sources[active].scrollTop = results.grid.scrollTop
       sources[active].rendered = results.grid.childElementCount
@@ -789,7 +1138,8 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (batch?.focusPreview(item)) return
     }
     const index = item ? results.indexOf(item) : -1
-    if (!results.focusResult(index)) (search.hidden ? closeBtn : search).focus()
+    if (!results.focusResult(index, returnToPreviewButton))
+      (search.hidden ? closeBtn : search).focus()
   }
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -797,8 +1147,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     if (event.key === 'Escape') {
       event.preventDefault()
       if (previewIndex !== undefined) returnToResults()
-      else if (reviewingAlbum) returnFromAlbum()
-      else close()
+      else if (reviewingAlbum) {
+        if (!album?.closePreview() && !album?.cancelDrag()) returnFromAlbum()
+      } else close()
       return
     }
     trapFocus(event, backdrop)
@@ -806,6 +1157,14 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   document.addEventListener('keydown', onKeyDown)
 
   function refreshText(): void {
+    if (placement && placementName && positionControl && insertionPosition) {
+      placementName.textContent = mediaText(
+        'placement',
+        '插入位置以「{name}」為基準',
+        'Place relative to “{name}”',
+      ).replace('{name}', () => placement.name)
+      positionControl.refresh(placement.positions, insertionPosition)
+    }
     if (closed) return
     refreshAlbumActions()
     title.textContent = destination
@@ -814,7 +1173,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         ? albumText('choose', '選取相簿照片', 'Choose album photos')
         : active === 'url' && available.length === 1
           ? uiText(opts.i18n, 'media.image_url', '圖片網址')
-          : uiText(opts.i18n, 'media.title', '媒體庫')
+          : (opts.title?.() ?? uiText(opts.i18n, 'media.title', '媒體庫'))
     closeBtn.textContent = uiText(opts.i18n, 'media.close', '關閉')
     tabs.setAttribute('aria-label', uiText(opts.i18n, 'media.sources', '圖片來源'))
     for (const [key, button] of tabButtons) {
@@ -825,16 +1184,26 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (key === active) content.setAttribute('aria-labelledby', button.id)
     }
     if (active === 'url') return
+    const referenceCaption = preview?.getReferenceCaption() ?? ''
+    referenceSummary.hidden = !referenceCaption
+    if (referenceName.textContent !== referenceCaption) referenceName.textContent = referenceCaption
+    clearReference.textContent = mediaText('clear_reference_short', '清除基準', 'Clear reference')
+    clearReference.setAttribute(
+      'aria-label',
+      mediaText('clear_reference', '清除比較基準', 'Clear comparison reference'),
+    )
     const source = sources[active]
     const library = active === 'library'
+    intake?.refresh(library)
     const focused = document.activeElement
     if (dropHint) {
       dropHint.hidden = !library
-      dropHint.textContent = uiText(
-        opts.i18n,
-        'media.drop_files',
-        '可拖放圖片，或按「上傳圖片」選取多張。',
-      )
+      const drop = uiText(opts.i18n, 'media.drop_files', '可拖放圖片，或按「上傳圖片」選取多張。')
+      dropHint.textContent = `${drop} ${mediaText(
+        'paste_images',
+        '也可按 Ctrl+V 或 ⌘V 貼上圖片。',
+        'Paste images with Ctrl+V or ⌘V.',
+      )}`
     }
     if (batch) batch.el.hidden = !library || !hasBatch
     if (
@@ -845,13 +1214,74 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       // Keep focus inside the dialog before its current control becomes unavailable.
       closeBtn.focus()
     }
-    search.placeholder = library
-      ? uiText(opts.i18n, 'media.search', '搜尋圖片名稱')
-      : uiText(opts.i18n, 'media.search_page', '搜尋本頁圖片')
+    const hasDimensions = source.items.some(({ dimensions }) => dimensions)
+    if (hasDimensions) {
+      search.placeholder =
+        library && pageUsage
+          ? mediaText(
+              'search_size_usage',
+              '搜尋名稱、尺寸或位置',
+              'Search names, sizes or locations',
+            )
+          : mediaText('search_size', '搜尋名稱或尺寸', 'Search names or sizes')
+    } else {
+      search.placeholder = library
+        ? pageUsage
+          ? mediaText('search_library_usage', '搜尋名稱或使用位置', 'Search names or locations')
+          : uiText(opts.i18n, 'media.search', '搜尋圖片名稱')
+        : uiText(opts.i18n, 'media.search_page', '搜尋本頁圖片')
+    }
     search.setAttribute('aria-label', search.placeholder)
     search.hidden = source.items.length < (library ? 2 : 1)
+    usageField.hidden = !library || !pageUsage || source.status !== 'ready' || !source.items.length
+    if (!usageField.hidden) {
+      usageCaption.textContent = mediaText('page_usage', '本頁使用情況', 'Page usage')
+      const used = source.items.filter(({ uses }) => !!uses).length
+      const all = source.items.length
+      for (const { filter, option } of usageOptions) {
+        const label =
+          filter === 'all'
+            ? mediaText('usage_all', '全部素材', 'All assets')
+            : filter === 'used'
+              ? mediaText('usage_used', '本頁已使用', 'Used here')
+              : mediaText('usage_unused', '本頁未使用', 'Unused here')
+        const count = filter === 'all' ? all : filter === 'used' ? used : all - used
+        const text = label + ' (' + count + ')'
+        if (option.textContent !== text) option.textContent = text
+      }
+      usageSelect.value = usageFilter
+    }
+    shapeField.hidden = source.status !== 'ready' || source.items.length < 2 || !hasDimensions
+    if (!shapeField.hidden) {
+      shapeCaption.textContent = mediaText('orientation', '圖片方向', 'Image orientation')
+      for (const { shape, option } of shapeOptions) {
+        const [zh, en] = SHAPE_LABELS[shape]
+        const text = mediaText('orientation_' + shape, zh, en)
+        if (option.textContent !== text) option.textContent = text
+      }
+      shapeSelect.value = source.shape
+    }
+    orderField.hidden = source.status !== 'ready' || source.items.length < 2
+    if (!orderField.hidden) {
+      orderCaption.textContent = mediaText('order', '排序', 'Sort by')
+      for (const { order, option } of orderOptions) {
+        const [zh, en] = ORDER_LABELS[order]
+        const text = mediaText('order_' + order, zh, en)
+        if (option.textContent !== text) option.textContent = text
+        option.hidden = option.disabled =
+          (order === 'resolution' && !hasDimensions) || (order === 'usage' && !pageUsage)
+      }
+      orderSelect.value = source.order
+    }
+    const shapeFiltered = !shapeField.hidden && source.shape !== 'all'
+    const usageFiltered = !usageField.hidden && usageFilter !== 'all'
+    filters.hidden = usageField.hidden && shapeField.hidden && orderField.hidden
     actions.hidden = !library
-    tools.hidden = search.hidden && (!library || !uploadBtn)
+    tools.hidden = search.hidden && filters.hidden && (!library || !uploadBtn)
+    resetUsage.hidden = !(shapeFiltered || usageFiltered) || !noMatches
+    resetUsage.textContent = shapeFiltered
+      ? mediaText('filter_reset', '清除篩選', 'Clear filters')
+      : mediaText('usage_reset', '顯示所有素材', 'Show all assets')
     feedback.hidden = !library || uploadState === 'idle'
     listStatus.hidden =
       !listIssue && source.status === 'ready' && source.items.length > 0 && !noMatches
@@ -874,11 +1304,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         ? uiText(opts.i18n, 'media.empty', '尚無媒體')
         : uiText(opts.i18n, 'media.empty_page', '本頁尚無圖片')
     else if (noMatches)
-      listStatus.textContent = uiText(
-        opts.i18n,
-        'media.empty_search',
-        '沒有符合的圖片，請試試其他名稱。',
-      )
+      listStatus.textContent = !resetUsage.hidden
+        ? mediaText('usage_empty', '這個範圍沒有符合的圖片。', 'No images match these filters.')
+        : uiText(opts.i18n, 'media.empty_search', '沒有符合的圖片，請試試其他名稱。')
     else if (source.status === 'ready') listStatus.textContent = ''
     else listStatus.textContent = uiText(opts.i18n, 'media.loading', '正在載入媒體…')
     listRetry.hidden = source.status !== 'error'
@@ -933,6 +1361,13 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     if (sources[active].status === 'idle') void loadItems(active)
   }
 
+  function refreshFilters(key: ListSource): void {
+    listIssue = undefined
+    sources[key].rendered = 0
+    sources[key].scrollTop = 0
+    renderItems(key)
+  }
+
   function renderItems(key: ListSource): void {
     if (reviewingAlbum) {
       refreshAfterAlbum = true
@@ -957,7 +1392,17 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       card &&
       results.previewAt(Number(card.dataset.mediaPreviewIndex ?? card.dataset.mediaIndex))?.item
     if (key === 'library') batchListChanged = false
-    const count = results.render(source.items, source.query, source.rendered)
+    const usage = key === 'library' && pageUsage ? usageFilter : 'all'
+    const shape = source.shape
+    const items =
+      usage === 'all' && shape === 'all'
+        ? source.items
+        : source.items.filter(
+            (entry) =>
+              (usage === 'all' || !!entry.uses === (usage === 'used')) &&
+              (shape === 'all' || entry.shape === shape),
+          )
+    const count = results.render(items, source.query, source.rendered, source.order)
     noMatches = source.items.length > 0 && count === 0
     results.grid.scrollTop = source.scrollTop
     refreshText()
@@ -973,7 +1418,10 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
 
   function pick(item: AssetItem): void {
     if (closed || active === 'url') return
-    if (opts.onSelectUrl && opts.acceptsImageAttribute?.('src', item.url) === false) {
+    if (
+      (opts.onSelectUrl || placement) &&
+      opts.acceptsImageAttribute?.('src', item.url) === false
+    ) {
       listIssue = 'rejected'
       uploadState = 'idle'
       refreshText()
@@ -996,7 +1444,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     outdatedPhotos.delete(item.url)
     if (library.status !== 'ready') pendingLibraryItems.set(item.id, item)
     library.items = [
-      indexAsset(item),
+      indexAsset(item, pageUsage?.get(item.url)),
       ...library.items.filter((entry) => entry.item.id !== item.id),
     ]
   }
@@ -1052,16 +1500,24 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (key === 'library') {
         const assets = await opts.assets!.list()
         if (closed) return
+        if (opts.pageImages && sources.page.status === 'idle') void loadItems('page')
+        if (closed) return
         const items = pendingLibraryItems.size
           ? [
               ...Array.from(pendingLibraryItems.values()).reverse(),
               ...assets.filter((asset) => !pendingLibraryItems.has(asset.id)),
             ]
           : assets
-        source.items = items.map((item) => indexAsset(item))
+        source.items = items.map((item) => indexAsset(item, pageUsage?.get(item.url)))
         pendingLibraryItems.clear()
       } else {
-        source.items = (opts.pageImages?.() ?? []).map((item) => indexAsset(item, item))
+        const images = opts.pageImages?.() ?? []
+        if (closed) return
+        pageUsage = new Map(images.map((image) => [image.url, image]))
+        source.items = images.map((item) => indexAsset(item, item))
+        sources.library.items = sources.library.items.map(({ item }) =>
+          indexAsset(item, pageUsage?.get(item.url)),
+        )
       }
       source.status = 'ready'
     } catch {
@@ -1089,6 +1545,8 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   if (destination) beginAlbum(false)
   refreshLocale()
   showSource()
+  if (intake) intake.upload.focus()
+  else positionControl?.select.focus()
 
   function close(): void {
     if (closed) return
@@ -1102,6 +1560,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     urlForm?.destroy()
     unsubLocale()
     document.removeEventListener('keydown', onKeyDown)
+    modal?.close()
     backdrop.remove()
     if (previousFocus instanceof HTMLElement && previousFocus.isConnected) previousFocus.focus()
     opts.onClose()

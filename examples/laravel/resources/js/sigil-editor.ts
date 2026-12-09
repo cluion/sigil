@@ -323,6 +323,9 @@ function mountDocument(doc: SigilDoc, savedDocument = doc): void {
     store,
     assets,
     blockPinStorageKey: mount.dataset.blockPinScope ?? false,
+    selectionPinStorageKey: mount.dataset.blockPinScope
+      ? JSON.stringify([mount.dataset.blockPinScope, pageKey])
+      : false,
     layerClipboard,
     acceptsCustomGridTracks,
     acceptsGalleryCaption,

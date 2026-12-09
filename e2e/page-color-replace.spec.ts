@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import type { SigilApp } from '@cluion/sigil-app'
-import type { SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import type { SigilEditor } from '@cluion/sigil'
 import { fileURLToPath } from 'node:url'
 import { prepareDemo } from './demo-fixture'
 import { enforcedPolicy } from './security-policy'
@@ -542,7 +543,29 @@ test.describe('320px 手機色票', () => {
     await expect(source(panel)).toHaveValue(ink)
     await use(panel, 'register', 'color').tap()
     await expect(use(panel, 'register', 'color')).not.toBeChecked()
+    const pinsToggle = button(panel, '釘選色票')
+    const pins = panel.getByRole('group', { name: '已釘選色彩', exact: true })
+    await pinsToggle.tap()
+    await expect(pins).toContainText('輸入新色值後，即可將它釘選。')
+    await expect(button(pins, '釘選目前色彩')).toBeDisabled()
     await target(panel).fill(clay)
+    await button(pins, '釘選目前色彩').tap()
+    await button(pins, '命名色票 ' + clay).tap()
+    await pins.getByRole('textbox', { name: `${clay} 的色票名稱` }).fill('版畫品牌色')
+    await button(pins, '儲存名稱').tap()
+    await target(panel).fill('')
+    const swatch = button(pins, `版畫品牌色 · ${clay}`)
+    await expect(swatch).toBeInViewport()
+    expect((await swatch.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await expect(panel.getByRole('group', { name: '頁面來源色', exact: true })).toBeVisible()
+    await panel.locator('.sigil-pc-body').evaluate((body) => body.scrollTo({ top: 0 }))
+    await capture(page, info, 'pinned-color-320')
+    await swatch.tap()
+    await expect(pinsToggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(pinsToggle).toBeFocused()
+    await expect(target(panel)).toHaveValue(clay)
+    await expect(use(panel, 'register', 'color')).not.toBeChecked()
+    await expect(node(page, 'title')).toHaveCSS('color', inkRgb)
     const apply = button(panel, '套用至 2 處')
     const cancel = button(panel, '取消')
     for (const control of [apply, cancel]) {
@@ -653,6 +676,119 @@ test.describe('橫向觸控視窗', () => {
   })
 })
 
+test('已命名的來源色可從大量色值中直接選取，配色預覽顯示名稱與原色值', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 812 })
+  const firstColor = '#550000'
+  const label = '展覽品牌墨色'
+  const sourceLabel = `${label} · ${ink} · 2`
+  const leaflet: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'leaflet',
+      type: 'section',
+      children: [
+        ...Array.from({ length: 42 }, (_, index): ComponentNode => ({
+          id: `sample-${index}`,
+          type: 'text',
+          content: `色樣 ${index + 1}`,
+          style: { color: '#5500' + index.toString(16).padStart(2, '0') },
+        })),
+        { id: 'brand-ink', type: 'text', content: '展覽標題', style: { color: ink } },
+        { id: 'brand-link', type: 'text', content: '預約入場', style: { color: inkRgb } },
+      ],
+    },
+  }
+  const errors = await load(page, leaflet, true)
+  const panel = await openCommand(page)
+  const sourceField = source(panel)
+  const currentUses = panel.locator('.sigil-pc-count')
+  await expect(sourceField).toHaveValue(firstColor)
+  await expect(sourceField.locator(`option[value="${ink}"]`)).toHaveCount(0)
+  await use(panel, 'sample-0', 'color').press('Space')
+  await expect(currentUses).toHaveText('已選 0 / 1 處')
+  const findSource = button(panel, '搜尋來源色')
+  const sourceSearch = panel.getByRole('searchbox', { name: '搜尋來源色', exact: true })
+  const swatches = panel.getByRole('group', { name: '頁面來源色', exact: true })
+  await findSource.press('Enter')
+  await expect(sourceSearch).toBeFocused()
+  await expect(panel.getByText('找到 43 種來源色', { exact: true })).toBeVisible()
+  await sourceSearch.fill('#55000')
+  await expect(swatches.getByRole('button')).toHaveCount(12)
+  await button(panel, '顯示更多結果').press('Enter')
+  await expect(swatches.getByRole('button')).toHaveCount(16)
+  await expect(button(swatches, '#55000c · 1')).toBeFocused()
+  await sourceSearch.fill('沒有這種色票')
+  await expect(panel.getByText('找不到相符的來源色。請試試色票名稱或 CSS 色值。')).toBeVisible()
+  await expect(swatches).toBeHidden()
+  await sourceSearch.fill(inkRgb)
+  await expect(button(swatches, `${ink} · 2`)).toBeVisible()
+  await expect(sourceField).toHaveValue(firstColor)
+  await sourceSearch.press('Escape')
+  await expect(sourceSearch).toBeHidden()
+  await expect(findSource).toBeFocused()
+  await expect(currentUses).toHaveText('已選 0 / 1 處')
+
+  await target(panel).fill(inkRgb)
+  const pinToggle = button(panel, '釘選色票')
+  const pins = panel.getByRole('group', { name: '已釘選色彩', exact: true })
+  await pinToggle.press('Enter')
+  await button(pins, '釘選目前色彩').press('Enter')
+  await button(pins, `命名色票 ${inkRgb}`).press('Enter')
+  const name = pins.getByRole('textbox', { name: `${inkRgb} 的色票名稱` })
+  await name.fill(label)
+  await name.press('Enter')
+  await expect(sourceField.locator('option').first()).toHaveText(sourceLabel)
+  await expect(sourceField).toHaveValue(firstColor)
+  await expect(currentUses).toHaveText('已選 0 / 1 處')
+  await expect(target(panel)).toHaveValue(inkRgb)
+
+  await pinToggle.press('Escape')
+  await target(panel).fill(clay)
+  await expect(button(swatches, sourceLabel)).toHaveText(label)
+  await findSource.press('Enter')
+  await sourceSearch.evaluate((input: HTMLInputElement) => {
+    input.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }))
+    input.value = '品牌墨'
+    input.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }))
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }),
+    )
+  })
+  await expect(sourceSearch).toBeFocused()
+  await expect(sourceField).toHaveValue(firstColor)
+  await expect(swatches.getByRole('button')).toHaveCount(12)
+  await sourceSearch.dispatchEvent('compositionend', { bubbles: true })
+  await expect(swatches.getByRole('button')).toHaveCount(1)
+  await expect(button(swatches, sourceLabel)).toBeVisible()
+  await sourceSearch.press('ArrowDown')
+  await expect(button(swatches, sourceLabel)).toBeFocused()
+  await panel.locator('.sigil-pc-body').evaluate((body) => body.scrollTo({ top: 0 }))
+  await capture(page, info, 'source-search-320')
+  await button(swatches, sourceLabel).press('Enter')
+  await expect(sourceSearch).toBeHidden()
+  await expect(sourceField).toBeFocused()
+  await expect(button(swatches, sourceLabel)).toHaveAttribute('aria-pressed', 'true')
+  await expect(sourceField).toHaveValue(ink)
+  await expect(currentUses).toHaveText('已選 2 / 2 處')
+  await expect(target(panel)).toHaveValue(clay)
+  await panel.locator('.sigil-pc-body').evaluate((body) => body.scrollTo({ top: 0 }))
+  await capture(page, info, 'named-source-320')
+
+  await button(panel, '預覽配色').press('Enter')
+  await expect(
+    panel.getByRole('img', { name: `來源顏色 ${label} · ${ink} · 新顏色 ${clay}` }),
+  ).toBeVisible()
+  await expect(node(page, 'brand-ink')).toHaveCSS('color', inkRgb)
+  await button(panel, '套用至 2 處').press('Enter')
+  await expect(panel).toBeHidden()
+  for (const id of ['brand-ink', 'brand-link'])
+    await expect(node(page, id)).toHaveCSS('color', clayRgb)
+  await expect(node(page, 'sample-0')).toHaveCSS('color', 'rgb(85, 0, 0)')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(node(page, 'brand-ink')).toHaveCSS('color', inkRgb)
+  expect(errors).toEqual([])
+})
+
 test('畫布配色預覽：英文 SDK 可用鍵盤搜尋使用位置、個別勾選、套用與復原', async ({
   page,
 }, info) => {
@@ -681,6 +817,18 @@ test('畫布配色預覽：英文 SDK 可用鍵盤搜尋使用位置、個別勾
   await expect(button(panel, 'Replace 2 uses')).toBeDisabled()
   await panel.getByLabel('Pick new color', { exact: true }).fill(clay)
   await expect(target(panel, true)).toHaveValue(clay)
+  const pinnedToggle = button(panel, 'Pinned colors')
+  const pins = panel.getByRole('group', { name: 'Pinned colors', exact: true })
+  await pinnedToggle.press('Enter')
+  await button(pins, 'Pin current color').press('Enter')
+  await button(pins, clay).press('Escape')
+  await expect(pins).toBeHidden()
+  await expect(pinnedToggle).toBeFocused()
+  await target(panel, true).fill('')
+  await pinnedToggle.press('Enter')
+  await button(pins, clay).press('Enter')
+  await expect(target(panel, true)).toHaveValue(clay)
+  await expect(node(page, 'session-0')).toHaveCSS('color', inkRgb)
   const search = panel.getByRole('searchbox', { name: 'Search color uses', exact: true })
   await search.fill('Workshop agenda')
   await expect(use(panel, 'session-0', 'color')).toBeHidden()
@@ -717,8 +865,162 @@ test('畫布配色預覽：英文 SDK 可用鍵盤搜尋使用位置、個別勾
   await expect(node(page, 'session-0')).toHaveCSS('color', clayRgb)
   await page.keyboard.press('ControlOrMeta+z')
   await expect(node(page, 'session-0')).toHaveCSS('color', inkRgb)
+  const field = page.locator('.sigil-sdk-settings [data-color-property="color"]')
+  await button(field, 'Page colors').press('Enter')
+  await expect(
+    button(field.getByRole('group', { name: 'Pinned colors', exact: true }), clay),
+  ).toBeVisible()
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 全頁換色篩選' : '桌面全頁換色篩選', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1440, height: touch ? 812 : 900 },
+      hasTouch: touch,
+    })
+    test('只勾選符合用途和來源的位置，可復原勾選並一次套用跨頁結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections=1')
+      const initial = await page.evaluate((ink) => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const cards: ComponentNode[] = Array.from({ length: 44 }, (_, index) => ({
+          id: 'west-' + index,
+          type: 'text',
+          tagName: 'p',
+          name: 'West card ' + index,
+          content: 'Workshop ' + index,
+          style: { 'background-color': index === 43 ? '#fff' : ink },
+          ...(index === 43 && { responsiveStyles: { tablet: { 'background-color': ink } } }),
+        }))
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            ...cards,
+            {
+              id: 'local',
+              type: 'text',
+              name: 'West mobile card',
+              content: 'Mobile',
+              responsiveStyles: { mobile: { 'background-color': ink } },
+            },
+            {
+              id: 'unrelated-text',
+              type: 'text',
+              name: 'West text',
+              content: 'Text',
+              style: { color: ink },
+            },
+            {
+              id: 'locked',
+              type: 'text',
+              name: 'West sponsor',
+              content: 'Sponsor',
+              locked: true,
+              style: { 'background-color': ink },
+            },
+          ],
+        })
+        return editor.toJSON()
+      }, ink)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page.getByRole('group', { name: 'Canvas controls' }), 'Mobile'))
+      const panel = await openCommand(page, true)
+      await source(panel, true).selectOption(ink)
+      await target(panel, true).fill(clay)
+      const result = panel.locator('.sigil-pc-list')
+      const count = panel.locator('.sigil-pc-count')
+      const first = use(panel, 'west-0', 'background-color')
+      const undoSelection = button(panel, 'Undo selection')
+      const redoSelection = button(panel, 'Redo selection')
+      await expect(count).toHaveText('46 of 47 selected')
+      await expect(undoSelection).toBeDisabled()
+      await expect(redoSelection).toBeDisabled()
+      if (touch) await first.tap()
+      else await first.press('Space')
+      await expect(count).toHaveText('45 of 47 selected')
+      const filters = panel.locator('.sigil-pc-filters')
+      await activate(filters.locator('summary'))
+      const roles = filters.getByRole('combobox', { name: 'Color role' })
+      const origin = filters.getByRole('combobox', { name: 'Style source' })
+      await roles.selectOption({ label: 'Background' })
+      await origin.selectOption({ label: 'Inherited' })
+      const matches = panel.getByRole('status').filter({ hasText: /^45 matching/ })
+      await expect(matches).toHaveText('45 matching · 43 selected')
+      await expect(result.locator('input')).toHaveCount(40)
+      await expect(use(panel, 'west-43', 'background-color')).toHaveCount(0)
+
+      await activate(button(panel, 'Select only matches'))
+      const replace = button(panel, 'Replace 44 uses')
+      await expect(replace).toBeEnabled()
+      await expect(first).toBeChecked()
+      await activate(undoSelection)
+      await expect(first).not.toBeChecked()
+      await expect(count).toHaveText('45 of 47 selected')
+      await activate(undoSelection)
+      await expect(first).toBeChecked()
+      await expect(count).toHaveText('46 of 47 selected')
+      if (!touch) await expect(redoSelection).toBeFocused()
+      await activate(redoSelection)
+      await expect(first).not.toBeChecked()
+      await activate(redoSelection)
+      await expect(first).toBeChecked()
+      await expect(count).toHaveText('44 of 47 selected')
+      const search = panel.getByRole('searchbox', { name: 'Search color uses' })
+      await search.fill('４３ background-color WEST')
+      const far = use(panel, 'west-43', 'background-color')
+      await expect(far).toBeChecked()
+      await expect(result.getByText('From tablet', { exact: true })).toBeVisible()
+      await expect(result.locator('input')).toHaveCount(1)
+      await activate(button(panel, 'Preview colors'))
+      const preview = previewFrame(panel, true)
+      await expect
+        .poll(() => previewStyles(preview, 'west-43'))
+        .toMatchObject({ background: clayRgb })
+      await expect(node(page, 'west-43')).toHaveCSS('background-color', inkRgb)
+      await activate(button(panel, 'Back to color uses'))
+      await expect(search).toHaveValue('４３ background-color WEST')
+      await expect(roles).toHaveValue('backgroundKind')
+      await expect(origin).toHaveValue('inheritedStyle')
+      await expect(far).toBeChecked()
+      await activate(undoSelection)
+      await expect(count).toHaveText('45 of 47 selected')
+      await expect(search).toHaveValue('４３ background-color WEST')
+      await expect(target(panel, true)).toHaveValue(clay)
+      await activate(redoSelection)
+      await expect(count).toHaveText('44 of 47 selected')
+      await capture(page, info, touch ? 'use-filters-320' : 'use-filters-desktop')
+
+      await search.fill('sponsor')
+      await expect(use(panel, 'locked', 'background-color')).toBeDisabled()
+      const selected = filters.getByRole('checkbox', { name: 'Only selected' })
+      if (touch) await selected.tap()
+      else await selected.press('Space')
+      await expect(result.locator('input')).toHaveCount(0)
+      await expect(panel.getByText('No matching color uses.', { exact: true })).toBeVisible()
+      await activate(button(filters, 'Clear filters'))
+      await expect(count).toHaveText('44 of 47 selected')
+      await expect(roles).toHaveValue('anyKind')
+      await expect(origin).toHaveValue('anySource')
+      await expect(selected).not.toBeChecked()
+      await expect(search).toHaveValue('')
+      expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      await activate(replace)
+      await expect(panel).toBeHidden()
+      for (const id of ['west-0', 'west-43'])
+        await expect(node(page, id)).toHaveCSS('background-color', clayRgb)
+      for (const id of ['local', 'locked'])
+        await expect(node(page, id)).toHaveCSS('background-color', inkRgb)
+      await expect(node(page, 'unrelated-text')).toHaveCSS('color', inkRgb)
+      await page.keyboard.press('ControlOrMeta+z')
+      await expect
+        .poll(() =>
+          page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+        )
+        .toEqual(initial)
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 test('畫布配色預覽：搜尋清單外的位置仍可勾選，套用前重查已變更的宣告', async ({ page }, info) => {
   const doc = structuredClone(poster)

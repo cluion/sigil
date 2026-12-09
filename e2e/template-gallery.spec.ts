@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import type { SigilEditor } from '@cluion/sigil'
 import type { HistoryEngine } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
@@ -6,8 +7,19 @@ import { enforcedPolicy } from './security-policy'
 
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
 
+const sandboxDenial =
+  "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+
 function button(root: Page | Locator, name: string) {
   return root.getByRole('button', { name, exact: true })
+}
+
+async function openLibraryForSelection(page: Page, use: (control: Locator) => Promise<void>) {
+  const toolbar = page.getByRole('toolbar', { name: 'Component actions' })
+  await expect(toolbar).toBeVisible()
+  const insert = button(toolbar, 'Add block here')
+  if (!(await insert.isVisible())) await use(button(toolbar, 'More component actions'))
+  await use(insert)
 }
 
 function snapshot(page: Page) {
@@ -54,6 +66,1529 @@ async function shot(page: Page, info: TestInfo, name: string) {
       body: await page.screenshot({ animations: 'disabled' }),
     })
 }
+
+for (const width of [375, 1440]) {
+  test.describe(`${width} px 範本同步閱讀`, () => {
+    test.use({ viewport: { width, height: 820 }, hasTouch: width === 375 })
+    const read = (pane: Locator) =>
+      pane.evaluate((view) => {
+        const frame = view.querySelector('iframe')!
+        const inner = frame.contentDocument!
+        const line = frame.clientHeight / 4
+        const heading = inner.elementFromPoint(frame.clientWidth / 2, line)?.closest('h2')
+        const rect = heading?.getBoundingClientRect()
+        return {
+          label: heading?.textContent,
+          fraction: rect ? (line - rect.top) / rect.height : 0,
+          offset: inner.scrollingElement!.scrollTop,
+        }
+      })
+    const scrollSample = (pane: Locator, label: string, fraction: number) =>
+      pane.evaluate(
+        (view, { label, fraction }) => {
+          const frame = view.querySelector('iframe')!
+          const doc = frame.contentDocument!
+          const scroller = doc.scrollingElement!
+          const heading = [...doc.querySelectorAll('h2')].find((el) => el.textContent === label)!
+          const rect = heading.getBoundingClientRect()
+          scroller.scrollTop += rect.top + rect.height * fraction - frame.clientHeight / 4
+        },
+        { label, fraction },
+      )
+    async function expectReading(pane: Locator, label: string, fraction: number) {
+      await expect.poll(async () => (await read(pane)).label).toBe(label)
+      await expect
+        .poll(async () => Math.abs((await read(pane)).fraction - fraction))
+        .toBeLessThan(0.04)
+    }
+    test('同步比對不同範本中的共同段落與錨點', async ({ page }, info) => {
+      const use = (control: Locator) => (width === 375 ? control.tap() : control.press('Enter'))
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&reading-templates')
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const before = await snapshot(page)
+      await use(button(panel, 'Preview Studio guide'))
+      const dialog = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      await use(button(dialog, 'Compare templates'))
+      const viewport = (name: string) =>
+        dialog
+          .getByRole('region', { name, exact: true, includeHidden: true })
+          .getByRole('region', { name: 'Scroll preview content', exact: true, includeHidden: true })
+      const primary = viewport('Selected version')
+      const secondary = viewport('Comparison version')
+      const sync = button(dialog, 'Sync scrolling')
+      const missing = dialog.getByText('No matching content at this position.', { exact: true })
+      const views = dialog.getByRole('group', { name: 'View versions', exact: true })
+      const compact = width === 375
+      const slot = (pane: Locator) =>
+        pane.evaluate((el) => {
+          const frame = el.getBoundingClientRect()
+          const comparison = el.closest('.sigil-block-preview-panes')!.getBoundingClientRect()
+          return [
+            frame.left - comparison.left,
+            frame.top - comparison.top,
+            frame.width,
+            frame.height,
+          ]
+        })
+      const scrollToHeading = (pane: Locator, label: string) =>
+        pane.evaluate((view, text) => {
+          const frame = view.querySelector('iframe')!
+          const doc = frame.contentDocument!
+          const heading = [...doc.querySelectorAll('h2')].find((el) => el.textContent === text)!
+          const rect = heading.getBoundingClientRect()
+          const scale = frame.getBoundingClientRect().width / frame.clientWidth
+          const offset = doc.scrollingElement!.scrollTop + rect.top
+          view.scrollTop = (offset + rect.height * 0.35 - frame.clientHeight / 4) * scale
+        }, label)
+      async function reach(left: string, right: string) {
+        await expect
+          .poll(async () => {
+            const [a, b] = await Promise.all([read(primary), read(secondary)])
+            return a.label === left && b.label === right && Math.abs(a.fraction - b.fraction) < 0.03
+          })
+          .toBe(true)
+        await expect(missing).toBeHidden()
+      }
+
+      await expect(sync).toHaveAttribute('aria-pressed', 'false')
+      if (compact) {
+        await expect(button(views, 'Both')).toHaveAttribute('aria-pressed', 'true')
+        await use(button(views, 'Selected'))
+        await expect(
+          dialog.getByRole('region', { name: 'Comparison version', exact: true }),
+        ).toHaveCount(0)
+      } else await expect(views).toHaveCount(0)
+      await use(sync)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect(missing).toBeVisible()
+      await scrollToHeading(primary, 'Workshop schedule')
+      await reach('Workshop schedule', 'Workshop schedule')
+      if (compact) {
+        const selectedSlot = await slot(primary)
+        await use(button(views, 'Comparison'))
+        await expect(button(views, 'Comparison')).toHaveAttribute('aria-pressed', 'true')
+        await expect(
+          dialog.getByRole('region', { name: 'Selected version', exact: true }),
+        ).toHaveCount(0)
+        const otherSlot = await slot(secondary)
+        for (const [index, measurement] of otherSlot.entries())
+          expect(measurement).toBeCloseTo(selectedSlot[index]!, 2)
+        await reach('Workshop schedule', 'Workshop schedule')
+        await scrollToHeading(secondary, 'Reserve a place')
+        await reach('Booking information', 'Reserve a place')
+        await use(button(views, 'Selected'))
+        await expect.poll(async () => (await read(primary)).label).toBe('Booking information')
+        await use(button(views, 'Both'))
+        await expect(
+          dialog.getByRole('region', { name: 'Selected version', exact: true }),
+        ).toBeVisible()
+        await expect(
+          dialog.getByRole('region', { name: 'Comparison version', exact: true }),
+        ).toBeVisible()
+        await reach('Booking information', 'Reserve a place')
+        await scrollToHeading(primary, 'Workshop schedule')
+        await reach('Workshop schedule', 'Workshop schedule')
+      }
+      await shot(page, info, 'synchronized-templates-' + width)
+      const schedule = (await read(secondary)).offset
+      await scrollToHeading(primary, 'Packing the studio')
+      await expect.poll(async () => (await read(primary)).label).toBe('Packing the studio')
+      await expect(missing).toBeVisible()
+      expect((await read(secondary)).offset).toBe(schedule)
+
+      await scrollToHeading(secondary, 'Reserve a place')
+      await reach('Booking information', 'Reserve a place')
+      const booking = (await read(secondary)).offset
+      await use(sync)
+      await expect(sync).toHaveAttribute('aria-pressed', 'false')
+      await primary.press('Home')
+      await expect.poll(async () => (await read(primary)).offset).toBe(0)
+      expect((await read(secondary)).offset).toBe(booking)
+      if (compact) {
+        await use(button(views, 'Selected'))
+        await page.setViewportSize({ width: 1152, height: 820 })
+        await expect(views).toHaveCount(0)
+        await expect(
+          dialog.getByRole('region', { name: 'Selected version', exact: true }),
+        ).toBeVisible()
+        await expect(
+          dialog.getByRole('region', { name: 'Comparison version', exact: true }),
+        ).toBeVisible()
+      }
+      expect(await snapshot(page)).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('切換裝置時保留同一段，返回範本時接續各自的閱讀位置', async ({ page }, info) => {
+      const use = (control: Locator) => (width === 375 ? control.tap() : control.press('Enter'))
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&reading-templates')
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const before = await snapshot(page)
+      const studio = button(panel, 'Preview Studio guide')
+      await use(studio)
+      const dialog = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      const viewport = dialog.getByRole('region', { name: 'Scroll preview content', exact: true })
+      const next = button(dialog, 'Next result')
+      const previous = button(dialog, 'Previous result')
+      const desktop = button(dialog, 'Desktop')
+      const mobile = button(dialog, 'Mobile')
+      await use(desktop)
+      await scrollSample(viewport, 'Booking information', 0.35)
+      await expectReading(viewport, 'Booking information', 0.35)
+      await use(mobile)
+      await expect(viewport.locator('iframe')).toHaveCSS('width', '375px')
+      await expectReading(viewport, 'Booking information', 0.35)
+      await use(next)
+      await expect(dialog.locator('.sigil-block-preview-label strong')).toHaveText('Visitor guide')
+      await expect.poll(async () => (await read(viewport)).offset).toBe(0)
+      await scrollSample(viewport, 'Reserve a place', 0.1)
+      await expectReading(viewport, 'Reserve a place', 0.1)
+      await use(desktop)
+      await expectReading(viewport, 'Reserve a place', 0.1)
+      await use(previous)
+      await expectReading(viewport, 'Booking information', 0.35)
+      await use(next)
+      await expectReading(viewport, 'Reserve a place', 0.1)
+      if (width === 375 && info.project.name === 'chromium') {
+        const path = info.outputPath('resume-template-reading.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('resume-template-reading', { path, contentType: 'image/png' })
+      }
+      await viewport.press('Home')
+      await expect.poll(async () => (await read(viewport)).offset).toBe(0)
+      await use(previous)
+      await expectReading(viewport, 'Booking information', 0.35)
+      await use(next)
+      await expect.poll(async () => (await read(viewport)).offset).toBe(0)
+      await use(button(dialog, 'Close'))
+      await expect(studio).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('比較開關保留兩欄各自的位置，選用另一版後從原段落繼續', async ({ page }, info) => {
+      const use = (control: Locator) => (width === 375 ? control.tap() : control.press('Enter'))
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&reading-templates')
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const before = await snapshot(page)
+      await use(button(panel, 'Preview Studio guide'))
+      const dialog = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      const readingPane = (host: Locator) =>
+        host.getByRole('region', { name: 'Scroll preview content', exact: true })
+      const comparison = dialog.getByRole('region', { name: 'Comparison version', exact: true })
+      const primary = readingPane(
+        dialog.getByRole('region', { name: 'Selected version', exact: true }),
+      )
+      const other = readingPane(comparison)
+      const compare = button(dialog, 'Compare templates')
+      await use(button(dialog, 'Desktop'))
+      await scrollSample(readingPane(dialog), 'Booking information', 0.35)
+      await use(compare)
+      await expectReading(primary, 'Booking information', 0.35)
+      await scrollSample(other, 'Reserve a place', 0.1)
+      await expectReading(other, 'Reserve a place', 0.1)
+
+      await use(compare)
+      await expectReading(readingPane(dialog), 'Booking information', 0.35)
+      await use(compare)
+      await expectReading(primary, 'Booking information', 0.35)
+      await expectReading(other, 'Reserve a place', 0.1)
+      if (width === 375) {
+        const views = dialog.getByRole('group', { name: 'View versions', exact: true })
+        await use(button(views, 'Comparison'))
+        await expectReading(other, 'Reserve a place', 0.1)
+      }
+
+      const choose = button(
+        width === 375 ? dialog.locator('footer') : comparison,
+        'Use this version',
+      )
+      await use(choose)
+      await expect(dialog.locator('.sigil-block-preview-label strong')).toHaveText('Visitor guide')
+      await expect(compare).toHaveAttribute('aria-pressed', 'false')
+      await expect(dialog.locator('iframe')).toHaveCount(1)
+      await expectReading(readingPane(dialog), 'Reserve a place', 0.1)
+      expect(await snapshot(page)).toEqual(before)
+      if (width === 375 && info.project.name === 'chromium') {
+        const path = info.outputPath('choose-template-resumes-reading.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('choose-template-resumes-reading', { path, contentType: 'image/png' })
+      }
+
+      await use(button(dialog, 'Insert block'))
+      await expect(dialog).toBeHidden()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(
+        canvas.getByRole('heading', { name: 'Reserve a place', exact: true }),
+      ).toHaveCount(1)
+      await expect(canvas.getByRole('heading', { name: 'Booking information' })).toHaveCount(0)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px touch' : 'Desktop keyboard', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 820 }, hasTouch: touch })
+
+    test('downloads a responsive template and imports an independent copy in another library', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      const panel = page.locator('.sigil-blocks-panel')
+      await panel.getByRole('searchbox').fill('Archive cover')
+      await use(button(panel, 'Archive cover Template actions'))
+      const downloaded = page.waitForEvent('download')
+      await use(page.getByRole('menuitem', { name: 'Download template', exact: true }))
+      const file = await downloaded
+      expect(file.suggestedFilename()).toBe('sigil-Archive cover.sigil-template.json')
+      const data = await readFile(await file.path())
+      expect(JSON.parse(data.toString())).toMatchObject({
+        format: 'sigil-template',
+        version: 1,
+        label: 'Archive cover',
+      })
+
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates')
+      const before = await snapshot(page)
+      const importer = button(panel, 'Import template')
+      const dialog = page.getByRole('dialog', { name: 'Import template', exact: true })
+      async function choose(buffer: Buffer) {
+        const chosen = page.waitForEvent('filechooser')
+        await use(importer)
+        await (
+          await chosen
+        ).setFiles({ name: 'archive.sigil-template.json', mimeType: 'application/json', buffer })
+      }
+
+      await choose(Buffer.from(JSON.stringify({ ...JSON.parse(data.toString()), version: 2 })))
+      await expect(panel.getByText('This template file version is unsupported.')).toBeVisible()
+      await expect(dialog).toBeHidden()
+      await choose(data)
+      const name = dialog.getByRole('textbox', { name: 'Template name' })
+      const category = dialog.getByRole('textbox', { name: 'Category' })
+      await expect(name).toHaveValue('Archive cover')
+      await expect(name).toBeFocused()
+      await expect(category).toHaveValue('Archive')
+      await use(button(dialog, 'Cancel'))
+      await expect(importer).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+      await expect(button(panel, 'Insert Archive cover')).toHaveCount(0)
+
+      await choose(data)
+      await name.fill('Portable exhibition cover')
+      await category.fill('Shared designs')
+      await shot(page, info, touch ? 'portable-import-320' : 'portable-import-desktop')
+      await use(button(dialog, 'Import template'))
+      await expect(dialog.getByRole('status')).toHaveText('Saved “Portable exhibition cover”.')
+      await use(button(dialog, 'Show in block library'))
+      const card = button(panel, 'Insert Portable exhibition cover')
+      await expect(card).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+      await use(card)
+      const picture = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('picture[data-mobile-picture]')
+      await expect(picture.locator('source')).toHaveAttribute(
+        'srcset',
+        /unopened-exhibition-portrait/,
+      )
+      await expect(picture.locator('img')).toHaveAttribute('alt', 'Archived printmaking exhibition')
+      await expect(picture).toHaveCSS('display', 'contents')
+      expect(errors).toEqual([])
+    })
+
+    test('reviews a batch of template files and imports only the selected valid templates', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates')
+      const before = await snapshot(page)
+      const panel = page.locator('.sigil-blocks-panel')
+      const importer = button(panel, 'Import template')
+      const chooser = page.waitForEvent('filechooser')
+      await use(importer)
+      const file = (label: string, content: string, version = 1) => ({
+        name: label + '.sigil-template.json',
+        mimeType: 'application/json',
+        buffer: Buffer.from(
+          JSON.stringify({
+            format: 'sigil-template',
+            version,
+            label,
+            category: 'Festival',
+            node: { id: 'note', type: 'text', tagName: 'p', content },
+          }),
+        ),
+      })
+      await (
+        await chooser
+      ).setFiles([
+        file('Opening note', 'Join us at the opening.'),
+        file('Visitor notice', 'Last admission at five.'),
+        file('Member notice', 'Members enter at nine.'),
+        file('Later version', 'Unsupported.', 2),
+      ])
+
+      const dialog = page.getByRole('dialog', { name: 'Import templates', exact: true })
+      const status = dialog.getByRole('status')
+      await expect(status).toHaveText('3 selected · 1 unavailable')
+      await expect(dialog.getByText('This template file version is unsupported.')).toBeVisible()
+      const first = dialog
+        .getByRole('listitem')
+        .filter({ hasText: 'Opening note.sigil-template.json' })
+      await expect(
+        first.getByText('Festival · Join us at the opening.', { exact: true }),
+      ).toBeVisible()
+      await use(first.getByText('Edit name and category', { exact: true }))
+      await first.getByRole('textbox', { name: 'Template name' }).fill('Exhibition opening')
+      await first.getByRole('textbox', { name: 'Category' }).fill('Exhibitions')
+      await dialog.getByRole('checkbox', { name: 'Member notice' }).uncheck()
+      await expect(status).toHaveText('2 selected · 1 unavailable')
+      await shot(page, info, touch ? 'batch-import-320' : 'batch-import-desktop')
+      await use(button(dialog, 'Import selected templates'))
+      await expect(status).toHaveText('0 selected · 1 unavailable · Imported 2')
+      await use(button(dialog, 'Show in block library'))
+      await expect(dialog).toBeHidden()
+      await expect(button(panel, 'Insert Exhibition opening')).toBeFocused()
+      await expect(button(panel, 'Insert Visitor notice')).toBeVisible()
+      await expect(button(panel, 'Insert Member notice')).toHaveCount(0)
+      await expect(button(panel, 'Insert Later version')).toHaveCount(0)
+      expect(await snapshot(page)).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('downloads a filtered template collection and restores it in another library', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards&shared-heading')
+      const beforeExport = await snapshot(page)
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const search = panel.getByRole('searchbox')
+      await search.fill('Exhibition card')
+      const exporter = button(panel, 'Download collection')
+      const exportDialog = page.getByRole('dialog', { name: 'Download collection' })
+      await use(exporter)
+      const selectAll = exportDialog.getByRole('checkbox', {
+        name: 'Select all downloadable templates',
+      })
+      await expect(selectAll).toBeFocused()
+      const cards = exportDialog.getByRole('checkbox', { name: 'Exhibition card', exact: true })
+      await expect(cards).toHaveCount(2)
+      await expect(cards.first()).toBeChecked()
+      await expect(selectAll).toBeChecked()
+      await expect(exportDialog.getByText(/Cut and ink a maple block/)).toBeVisible()
+      await expect(
+        exportDialog.getByText(/Late admission for the evening exhibition/),
+      ).toBeVisible()
+      await selectAll.uncheck()
+      const save = button(exportDialog, 'Download selected templates')
+      await expect(save).toBeDisabled()
+      await cards.first().check()
+      await expect(exportDialog.getByRole('status')).toHaveText('1 selected')
+      await expect(selectAll).toHaveJSProperty('indeterminate', true)
+      await use(button(exportDialog, 'Cancel'))
+      await expect(exporter).toBeFocused()
+      await expect(search).toHaveValue('Exhibition card')
+      await search.fill('')
+      await use(exporter)
+      await exportDialog.getByRole('checkbox', { name: 'Archive cover' }).uncheck()
+      await expect(exportDialog.getByRole('status')).toHaveText('2 selected')
+      await shot(page, info, touch ? 'collection-export-320' : 'collection-export-desktop')
+      const downloaded = page.waitForEvent('download')
+      await use(save)
+      const file = await downloaded
+      expect(file.suggestedFilename()).toBe('sigil-templates.sigil-template-collection.json')
+      const data = await readFile(await file.path())
+      const collection = JSON.parse(data.toString())
+      expect(collection).toMatchObject({ format: 'sigil-template-collection', version: 1 })
+      expect(collection.templates.map(({ label }: { label: string }) => label)).toEqual([
+        'Exhibition card',
+        'Exhibition card',
+      ])
+      await expect(exporter).toBeFocused()
+      expect(await snapshot(page)).toEqual(beforeExport)
+
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates')
+      const beforeImport = await snapshot(page)
+      const chooser = page.waitForEvent('filechooser')
+      await use(button(panel, 'Import template'))
+      await (
+        await chooser
+      ).setFiles({
+        name: file.suggestedFilename(),
+        mimeType: 'application/json',
+        buffer: data,
+      })
+      const importDialog = page.getByRole('dialog', { name: 'Import templates' })
+      await expect(importDialog.getByRole('status')).toHaveText('2 selected')
+      await use(button(importDialog, 'Import selected templates'))
+      await expect(importDialog.getByRole('status')).toHaveText('0 selected · Imported 2')
+      await use(button(importDialog, 'Show in block library'))
+      await expect(button(panel, 'Insert Exhibition card')).toHaveCount(2)
+      expect(await snapshot(page)).toEqual(beforeImport)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('keeps separate insertion copy for same-name templates and preserves it when changing destinations', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1280, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+  const panel = page.locator('.sigil-blocks-panel')
+  await button(panel, 'Template gallery').press('Enter')
+  await panel.getByRole('searchbox').fill('Exhibition card')
+  const start = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+  const before = await snapshot(page)
+  await button(start, 'Preview Exhibition card').press('Enter')
+  const dialog = page.getByRole('dialog', { name: 'Block preview', exact: true })
+  const toggle = button(dialog, 'Edit insertion copy')
+  const copy = dialog.getByRole('region', { name: 'Copy for this insertion' })
+  const field = copy.getByRole('textbox').first()
+  const choice = dialog.getByRole('combobox', { name: 'Templates with this name' })
+  await toggle.press('Enter')
+  await expect(field).toHaveValue('Relief printing')
+  await field.fill('Sunday relief printing')
+  await field.press('Escape')
+  await expect(toggle).toBeFocused()
+  await expect(dialog).toBeVisible()
+  await expect(copy).toBeHidden()
+  await toggle.press('Enter')
+  await expect(field).toHaveValue('Sunday relief printing')
+  await choice.selectOption('template:evening')
+  await expect(field).toHaveValue('Open studio')
+  await field.fill('Evening print studio')
+  await choice.selectOption('template:carving')
+  await expect(field).toHaveValue('Sunday relief printing')
+  await button(dialog, 'Compare variants').press('Enter')
+  const selectedVersion = dialog.getByRole('region', { name: 'Selected version', exact: true })
+  const comparedVersion = dialog.getByRole('region', { name: 'Comparison version', exact: true })
+  await expect(
+    selectedVersion.frameLocator('iframe').getByRole('heading', { name: 'Sunday relief printing' }),
+  ).toBeVisible()
+  await expect(
+    comparedVersion.frameLocator('iframe').getByRole('heading', { name: 'Evening print studio' }),
+  ).toBeVisible()
+  await button(comparedVersion, 'Use this version').press('Enter')
+  await expect(choice).toHaveValue('template:evening')
+  await expect(field).toHaveValue('Evening print studio')
+
+  await button(dialog, 'Choose insertion target').press('Enter')
+  const picker = page.getByRole('dialog', { name: 'Choose insertion target', exact: true })
+  await picker.getByRole('searchbox', { name: 'Search layers' }).fill('Evening session')
+  await button(picker, 'Use this target').press('Enter')
+  await expect(field).toHaveValue('Evening print studio')
+  await button(dialog, 'Preview in page').press('Enter')
+  const sample = dialog.frameLocator('iframe')
+  await expect(sample.getByRole('heading', { name: 'Evening print studio' })).toBeVisible()
+  await expect(sample.getByRole('heading', { name: 'Sunday relief printing' })).toHaveCount(0)
+  await button(dialog, 'Before insertion').press('Enter')
+  await expect(sample.getByRole('heading', { name: 'Evening print studio' })).toHaveCount(0)
+  await button(dialog, 'After insertion').press('Enter')
+  await expect(sample.getByRole('heading', { name: 'Evening print studio' })).toBeVisible()
+  expect(await snapshot(page)).toEqual(before)
+  await button(dialog, 'Insert block').press('Enter')
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  const sibling = frame.locator('[data-sigil-id="session-1"] + article')
+  await expect(sibling.getByRole('heading', { name: 'Evening print studio' })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px preview batch' : 'keyboard preview batch', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1360, height: touch ? 660 : 860 },
+      hasTouch: touch,
+    })
+
+    test('compares the same batch on two devices through editing, page preview, and reload', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&templates&gallery-cards&hide-carving-on-mobile&workspace-session=batch-compare',
+      )
+      const before = (await snapshot(page)).document
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      await panel.getByRole('searchbox').fill('Exhibition card')
+      await use(button(panel, 'Add in batch'))
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const selectAll = batch.getByRole('checkbox', { name: 'Select all results (2)' })
+      if (touch) await selectAll.tap()
+      else await selectAll.press('Space')
+      await use(button(batch, 'Review block order'))
+      await use(button(batch, 'Preview layout'))
+      await use(button(batch, 'Tablet'))
+      const compare = button(batch, 'Compare devices')
+      await use(compare)
+      await expect(compare).toHaveAttribute('aria-pressed', 'true')
+      const tablet = batch.getByRole('region', { name: 'Tablet preview', exact: true })
+      const mobile = batch.getByRole('region', { name: 'Mobile preview', exact: true })
+      const comparison = batch.getByRole('combobox', { name: 'Comparison device' })
+      await expect(comparison).toHaveValue('mobile')
+      await expect(tablet.locator('iframe')).toHaveCSS('width', '768px')
+      await expect(mobile.locator('iframe')).toHaveCSS('width', '375px')
+      expect(await batch.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      const [a, b] = await Promise.all([tablet.boundingBox(), mobile.boundingBox()])
+      if (touch) expect(b!.y).toBeGreaterThanOrEqual(a!.y + a!.height)
+      else {
+        expect(a!.y).toBe(b!.y)
+        expect(b!.x).toBeGreaterThanOrEqual(a!.x + a!.width)
+      }
+      const chooseBlock = batch.getByRole('combobox', { name: 'Preview block' })
+      const marked = '[data-sigil-batch-preview-current]'
+      await expect(batch.getByText('This block is hidden on Mobile.')).toBeVisible()
+      await expect(tablet.frameLocator('iframe').locator(marked)).toContainText('Relief printing')
+      await expect(mobile.frameLocator('iframe').locator(marked)).toHaveCount(0)
+      await chooseBlock.selectOption('1')
+      for (const pane of [tablet, mobile])
+        await expect(pane.frameLocator('iframe').locator(marked)).toContainText('Open studio')
+      const sync = button(batch, 'Sync scrolling')
+      await expect(sync).toHaveAttribute('aria-pressed', 'false')
+      await use(sync)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      if (touch) {
+        const [toggle, selector, link] = await Promise.all([
+          compare.boundingBox(),
+          comparison.boundingBox(),
+          sync.boundingBox(),
+        ])
+        expect(Math.abs(toggle!.y - link!.y)).toBeLessThan(0.5)
+        expect(Math.abs(selector!.y - link!.y)).toBeLessThan(0.5)
+        expect(Math.round(selector!.height)).toBeGreaterThanOrEqual(44)
+        expect(Math.round((await chooseBlock.boundingBox())!.height)).toBeGreaterThanOrEqual(44)
+        await shot(page, info, 'batch-compare-scroll-tools')
+      }
+      await use(button(batch, 'Edit this block'))
+      const copy = batch.getByRole('region', { name: 'Copy for this insertion' })
+      await copy.getByRole('textbox').first().fill('Studio walkthrough')
+      await use(button(batch, 'Apply copy'))
+      await expect(compare).toHaveAttribute('aria-pressed', 'true')
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect(chooseBlock).toHaveValue('1')
+      for (const pane of [tablet, mobile])
+        await expect(pane.frameLocator('iframe').locator(marked)).toContainText(
+          'Studio walkthrough',
+        )
+      if (touch) {
+        await mobile.scrollIntoViewIfNeeded()
+        await expect(mobile).toBeInViewport({ ratio: 0.95 })
+        await expect(button(batch, 'Insert together')).toBeInViewport({ ratio: 1 })
+      }
+      await shot(page, info, 'batch-compare-devices')
+
+      await use(button(batch, 'Preview in page'))
+      const incoming = '[data-sigil-incoming-block]'
+      for (const pane of [tablet, mobile])
+        await expect(pane.frameLocator('iframe').locator(incoming)).toHaveCount(2)
+      await use(button(batch, 'Before insertion'))
+      for (const pane of [tablet, mobile])
+        await expect(pane.frameLocator('iframe').locator(incoming)).toHaveCount(0)
+      await expect(chooseBlock).toBeHidden()
+      await use(button(batch, 'After insertion'))
+      await use(button(batch, 'Mobile'))
+      await expect(comparison).toHaveValue('tablet')
+      await expect(mobile.locator('iframe')).toHaveCSS('width', '375px')
+      await comparison.selectOption('desktop')
+      await use(button(batch, 'Keep for later'))
+      expect((await snapshot(page)).document).toEqual(before)
+
+      await page.reload()
+      await use(button(panel, 'Continue batch (2)'))
+      await use(button(batch, 'Preview layout'))
+      await expect(compare).toHaveAttribute('aria-pressed', 'true')
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect(comparison).toHaveValue('desktop')
+      await expect(button(batch, 'After insertion')).toHaveAttribute('aria-pressed', 'true')
+      const desktop = batch.getByRole('region', { name: 'Desktop preview', exact: true })
+      for (const pane of [mobile, desktop]) {
+        await expect(pane.frameLocator('iframe').locator(incoming)).toHaveCount(2)
+        await expect(pane.frameLocator('iframe').getByText('Studio walkthrough')).toBeVisible()
+      }
+      await use(compare)
+      await expect(batch.locator('iframe')).toHaveCount(1)
+      await expect(compare).toHaveAttribute('aria-pressed', 'false')
+      await use(button(batch, 'Insert together'))
+      await expect(batch).toBeHidden()
+      await expect(
+        page.frameLocator('.sigil-canvas-iframe').getByText('Studio walkthrough'),
+      ).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('sets independent batch preview widths across and within a breakpoint', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&templates&gallery-cards&hide-carving-on-mobile&workspace-session=batch-widths',
+      )
+      const before = (await snapshot(page)).document
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      await panel.getByRole('searchbox').fill('Exhibition card')
+      await use(button(panel, 'Add in batch'))
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const all = batch.getByRole('checkbox', { name: 'Select all results (2)' })
+      if (touch) await all.tap()
+      else await all.press('Space')
+      await use(button(batch, 'Review block order'))
+      await use(button(batch, 'Preview layout'))
+
+      const primaryWidth = batch.getByRole('button', { name: /^Preview width(?: \(|$)/ })
+      const otherWidth = batch.getByRole('button', { name: /^Comparison width(?: \(|$)/ })
+      const widthDialog = (name: string) => page.getByRole('dialog', { name, exact: true })
+      const sizeField = (dialog: Locator) => dialog.getByRole('spinbutton', { name: 'Width (px)' })
+      async function setWidth(trigger: Locator, name: string, width: number) {
+        await use(trigger)
+        const dialog = widthDialog(name)
+        await sizeField(dialog).fill(String(width))
+        await use(button(dialog, 'Apply'))
+        await expect(dialog).toBeHidden()
+        await expect(trigger).toHaveAccessibleName(`${name} (${width} px)`)
+      }
+
+      await use(primaryWidth)
+      const width = widthDialog('Preview width')
+      await expect(sizeField(width)).toHaveValue(touch ? '375' : '960')
+      await sizeField(width).fill('0')
+      await use(button(width, 'Apply'))
+      await expect(sizeField(width)).toHaveAttribute('aria-invalid', 'true')
+      await sizeField(width).fill('480')
+      await use(button(width, 'Apply'))
+      await expect(width).toBeHidden()
+      await expect(batch.locator('iframe')).toHaveCSS('width', '480px')
+      await use(button(batch, 'Compare devices'))
+      await setWidth(otherWidth, 'Comparison width', 481)
+      const mobile = batch.getByRole('region', { name: 'Mobile preview', exact: true })
+      const tablet = batch.getByRole('region', { name: 'Tablet preview', exact: true })
+      await expect(mobile.locator('iframe')).toHaveCSS('width', '480px')
+      await expect(tablet.locator('iframe')).toHaveCSS('width', '481px')
+      await expect(mobile.frameLocator('iframe').getByText('Relief printing')).toBeHidden()
+      await expect(tablet.frameLocator('iframe').getByText('Relief printing')).toBeVisible()
+
+      await setWidth(otherWidth, 'Comparison width', 420)
+      const main = batch.getByRole('region', { name: 'Primary preview · Mobile', exact: true })
+      const reference = batch.getByRole('region', {
+        name: 'Comparison preview · Mobile',
+        exact: true,
+      })
+      await expect(main.locator('iframe')).toHaveCSS('width', '480px')
+      await expect(reference.locator('iframe')).toHaveCSS('width', '420px')
+      await batch.getByRole('combobox', { name: 'Preview block' }).selectOption('1')
+      await use(button(batch, 'Edit this block'))
+      await expect(button(batch, 'Hide preview')).toBeVisible()
+      await expect(batch.locator('iframe')).toHaveCSS('width', '480px')
+      await setWidth(primaryWidth, 'Preview width', 390)
+      await use(button(batch, 'Apply copy'))
+      await expect(main.locator('iframe')).toHaveCSS('width', '390px')
+      await expect(reference.locator('iframe')).toHaveCSS('width', '420px')
+      expect(await batch.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      await shot(page, info, 'batch-exact-widths')
+      await use(button(batch, 'Preview in page'))
+      await use(button(batch, 'Keep for later'))
+      expect((await snapshot(page)).document).toEqual(before)
+
+      await page.reload()
+      await use(button(panel, 'Continue batch (2)'))
+      await use(button(batch, 'Preview layout'))
+      await expect(main.locator('iframe')).toHaveCSS('width', '390px')
+      await expect(reference.locator('iframe')).toHaveCSS('width', '420px')
+      await expect(button(batch, 'After insertion')).toHaveAttribute('aria-pressed', 'true')
+      await use(otherWidth)
+      await use(button(widthDialog('Comparison width'), 'Use device preset'))
+      await expect(main.locator('iframe')).toHaveCSS('width', '390px')
+      await expect(reference.locator('iframe')).toHaveCSS('width', '375px')
+      await use(button(batch, 'Insert together'))
+      await expect(batch).toBeHidden()
+      await expect(page.frameLocator('.sigil-canvas-iframe').getByText('Open studio')).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('reviews hidden and unavailable batch blocks at the current preview widths', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&templates&gallery-cards&hide-carving-on-mobile&batch-blocks',
+      )
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert('agenda', {
+          id: 'tablet-hidden-area',
+          type: 'section',
+          name: 'Tablet-hidden area',
+          hiddenOn: ['tablet'],
+        })
+      })
+      const before = (await snapshot(page)).document
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Add in batch'))
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const search = batch.getByRole('searchbox')
+      await search.fill('Exhibition card')
+      const all = batch.getByRole('checkbox', { name: 'Select all results (2)' })
+      if (touch) await all.tap()
+      else await all.press('Space')
+      await search.fill('Protected block')
+      const protectedBlock = batch.getByRole('checkbox', { name: 'Protected block', exact: true })
+      if (touch) await protectedBlock.tap()
+      else await protectedBlock.press('Space')
+      await use(button(batch, 'Review block order'))
+      await use(
+        batch
+          .getByRole('listitem')
+          .first()
+          .getByRole('button', { name: /^Add another / }),
+      )
+      await use(button(batch, 'Preview layout'))
+      await use(button(batch, 'Desktop'))
+      const reportButton = batch.getByRole('button', { name: /^Visibility \(/ })
+      await expect(reportButton).toHaveAccessibleName('Visibility (1)')
+      await use(button(batch, 'Compare devices'))
+      await expect(reportButton).toHaveAccessibleName('Visibility (3)')
+      await use(reportButton)
+      const report = page.getByRole('dialog', { name: 'Block visibility', exact: true })
+      const rows = report.getByRole('listitem')
+      await expect(rows).toHaveText([
+        /^1\. Exhibition card.*Relief printing.*Mobile · 375 px: hidden/s,
+        /^2\. Exhibition card.*Relief printing.*Mobile · 375 px: hidden/s,
+        /^4\. Protected block.*Desktop · 960 px: unable to verify.*Mobile · 375 px: unable to verify/s,
+      ])
+      await shot(page, info, 'batch-visibility')
+      await use(rows.nth(1).getByRole('button'))
+      await expect(report).toBeHidden()
+      const chooseBlock = batch.getByRole('combobox', { name: 'Preview block' })
+      await expect(chooseBlock).toHaveValue('1')
+      await expect(chooseBlock).toBeFocused()
+      const desktop = batch.getByRole('region', { name: 'Desktop preview', exact: true })
+      await expect(
+        desktop.frameLocator('iframe').locator('[data-sigil-batch-preview-current]'),
+      ).toHaveAttribute('data-sigil-batch-preview-block', '1')
+
+      await use(button(batch, 'Comparison width'))
+      const width = page.getByRole('dialog', { name: 'Comparison width', exact: true })
+      await width.getByRole('spinbutton', { name: 'Width (px)' }).fill('481')
+      await use(button(width, 'Apply'))
+      await expect(reportButton).toHaveAccessibleName('Visibility (1)')
+      await use(reportButton)
+      await expect(rows).toHaveText([
+        /^4\. Protected block.*Desktop · 960 px: unable to verify.*Tablet · 481 px: unable to verify/s,
+      ])
+      await rows.first().getByRole('button').press('Escape')
+      await expect(report).toBeHidden()
+      await expect(reportButton).toBeFocused()
+      await expect(chooseBlock).toHaveValue('1')
+
+      await use(button(batch, 'Preview in page'))
+      await expect(reportButton).toHaveAccessibleName('Visibility (1)')
+      await use(button(batch, 'Before insertion'))
+      await expect(reportButton).toBeHidden()
+      await use(button(batch, 'After insertion'))
+      await expect(reportButton).toHaveAccessibleName('Visibility (1)')
+
+      const destination = button(batch, 'Choose insertion target')
+      if (!(await destination.isVisible())) await use(button(batch, 'Insertion settings'))
+      await use(destination)
+      await batch.getByRole('searchbox', { name: 'Search layers' }).fill('Tablet-hidden area')
+      await expect(batch.getByLabel('Matching insertion targets')).toHaveValue('tablet-hidden-area')
+      await use(button(batch, 'Use this target'))
+      await batch.getByRole('combobox', { name: 'Insertion position' }).selectOption('last')
+      await expect(reportButton).toHaveAccessibleName('Visibility (4)')
+      await use(reportButton)
+      await expect(rows.nth(2)).toContainText('Tablet · 481 px: hidden')
+      await use(button(report, 'Close'))
+      expect((await snapshot(page)).document).toEqual(before)
+      await use(button(batch, 'Insert together'))
+      await expect(batch).toBeHidden()
+      const target = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="tablet-hidden-area"]')
+      await expect(target.getByRole('heading', { name: 'Relief printing' })).toHaveCount(2)
+      await expect(target.getByText('Protected content')).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('restores a suspended batch after reload and checks changed template copy', async ({
+      page,
+    }) => {
+      const errors = await prepareDemo(page)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const fixture = '/fixtures/viewport-sdk.html?sections&templates&gallery-cards'
+      const original = fixture + '&workspace-session=editing-agenda'
+      await page.goto(original)
+      const before = (await snapshot(page)).document
+      const panel = page.locator('.sigil-blocks-panel')
+      await activate(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+      await activate(button(card, 'Preview Exhibition card'))
+      const preview = page.locator('dialog.sigil-block-preview-dialog')
+      await activate(button(preview, 'Edit insertion copy'))
+      await preview
+        .getByRole('region', { name: 'Copy for this insertion' })
+        .getByRole('textbox')
+        .first()
+        .fill('Weekend workshop')
+      await activate(button(preview, 'Add to batch'))
+      await activate(button(preview, 'Review batch (1)'))
+
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      await activate(button(batch, 'Edit selection'))
+      await activate(button(batch, 'Paste text'))
+      await batch.getByRole('textbox', { name: 'Text to add' }).fill('### Bring **paper**')
+      const markdown = batch.getByRole('checkbox', { name: 'Recognize Markdown formatting' })
+      if (touch) await markdown.tap()
+      else await markdown.press('Space')
+      const add = button(batch, 'Add to batch')
+      await expect(add).toBeEnabled()
+      await activate(add)
+      await activate(button(batch, 'Move Bring paper up'))
+      await activate(button(batch, 'Preview layout'))
+      await activate(button(batch, 'Tablet'))
+      await activate(button(batch, 'Keep for later'))
+      expect((await snapshot(page)).document).toEqual(before)
+
+      const resume = button(panel, 'Continue batch (2)')
+      await expect(resume).toBeFocused()
+      await page.reload()
+      await expect(resume).toBeVisible()
+      await page.goto(fixture + '&workspace-session=another-agenda')
+      await expect(button(panel, 'Add in batch')).toBeVisible()
+      await expect(resume).toHaveCount(0)
+
+      await page.goto(original + '&shared-heading')
+      await activate(resume)
+      await expect(batch.getByRole('alert')).toHaveText(
+        'A block changed or was removed. Update the selection.',
+      )
+      await expect(button(batch, 'Insert together')).toBeDisabled()
+      expect((await snapshot(page)).document).toEqual(before)
+
+      await page.goto(original)
+      await activate(resume)
+      await expect(batch).toHaveAccessibleName('Review block order')
+      await expect(batch.getByRole('listitem').first()).toContainText('Bring paper')
+      await expect(batch.getByRole('listitem').nth(1)).toContainText('Weekend workshop')
+      await activate(button(batch, 'Preview layout'))
+      await expect(batch.locator('iframe')).toHaveCSS('width', '768px')
+      await expect(batch.frameLocator('iframe').locator('h3 strong')).toHaveText('paper')
+      expect((await snapshot(page)).document).toEqual(before)
+      await activate(button(batch, 'Insert together'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(
+        canvas.getByRole('heading', { name: 'Bring paper' }).locator('strong'),
+      ).toHaveText('paper')
+      await expect(canvas.getByRole('heading', { name: 'Weekend workshop' })).toBeVisible()
+      await page.reload()
+      await expect(button(panel, 'Add in batch')).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('collects edited variants from normal previews and reviews them at the selected target', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      const search = panel.getByRole('searchbox')
+      await activate(button(panel, 'Template gallery'))
+      await search.fill('Exhibition card')
+      const start = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+      const before = await snapshot(page)
+      await activate(button(start, 'Preview Exhibition card'))
+      const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      const add = button(preview, 'Add to batch')
+      const choice = preview.getByRole('combobox', { name: 'Templates with this name' })
+      const copy = preview.getByRole('region', { name: 'Copy for this insertion' })
+      const field = copy.getByRole('textbox').first()
+      await activate(button(preview, 'Edit insertion copy'))
+      const devices = button(preview, 'Compare devices')
+      await activate(devices)
+      await field.fill('Sunday relief printing')
+      for (const name of ['Desktop', 'Mobile']) {
+        await expect(
+          preview
+            .getByRole('region', { name, exact: true })
+            .frameLocator('iframe')
+            .getByText('Sunday relief printing', { exact: true }),
+        ).toBeVisible()
+      }
+      const variants = button(preview, 'Compare variants')
+      await activate(variants)
+      await expect(variants).toHaveAttribute('aria-pressed', 'true')
+      await expect(devices).toHaveAttribute('aria-pressed', 'false')
+      await activate(devices)
+      await expect(field).toHaveValue('Sunday relief printing')
+      await expect(variants).toHaveAttribute('aria-pressed', 'false')
+      await activate(devices)
+      await activate(add)
+      await expect(preview.getByText('Added “Exhibition card” to the batch.')).toBeVisible()
+      await expect(button(preview, 'Review batch (1)')).toBeVisible()
+      await activate(button(preview, 'Close'))
+      await expect(button(panel, 'Continue batch (1)')).toBeVisible()
+      await activate(button(start, 'Preview Exhibition card'))
+      await expect(button(preview, 'Review batch (1)')).toBeVisible()
+      await activate(button(preview, 'Edit insertion copy'))
+
+      await choice.selectOption('template:evening')
+      await expect(field).toHaveValue('Open studio')
+      await field.fill('Evening print studio')
+      await activate(add)
+      const review = button(preview, 'Review batch (2)')
+      await expect(review).toBeVisible()
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'staged-preview-320' : 'staged-preview-desktop', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      const originalCopy = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+      await expect(originalCopy).not.toContainText('Sunday relief printing')
+      expect(await snapshot(page)).toEqual(before)
+
+      await activate(button(preview, 'Tablet'))
+      await activate(button(preview, 'Choose insertion target'))
+      const picker = page.getByRole('dialog', { name: 'Choose insertion target', exact: true })
+      await picker.getByRole('searchbox', { name: 'Search layers' }).fill('Evening session')
+      await activate(button(picker, 'Use this target'))
+      await activate(button(preview, 'Preview in page'))
+      await activate(review)
+      await expect(preview).toBeHidden()
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      await expect(batch).toHaveAccessibleName('Review block order')
+      const position = batch.getByRole('combobox', { name: 'Insertion position' })
+      await expect(position).toHaveValue('after')
+      await expect(
+        batch.getByRole('listitem').filter({ hasText: 'Sunday relief printing' }),
+      ).toBeVisible()
+      await expect(
+        batch.getByRole('listitem').filter({ hasText: 'Evening print studio' }),
+      ).toBeVisible()
+      const order = batch.getByRole('listitem')
+      await activate(order.first().getByRole('button', { name: /^Add another / }))
+      await expect(order).toHaveCount(3)
+      const firstCopyEdit = order.first().getByRole('button', { name: /^Edit copy for / })
+      await activate(firstCopyEdit)
+      await expect(batch).toHaveAccessibleName('Edit template copy')
+      const batchCopy = batch.getByRole('region', { name: 'Copy for this insertion' })
+      const batchTitle = batchCopy.getByRole('textbox').first()
+      await expect(batchTitle).toBeFocused()
+      await expect(batchTitle).toHaveValue('Sunday relief printing')
+      const draftPreview = button(batch, 'Preview draft')
+      await activate(draftPreview)
+      const draft = batch.frameLocator('iframe')
+      await expect(draft.getByRole('heading', { name: 'Sunday relief printing' })).toBeVisible()
+      await activate(button(batch, 'Mobile'))
+      await expect(batch.locator('iframe')).toHaveCSS('width', '375px')
+      await activate(button(batchCopy, 'Reset to template text'))
+      await expect(batchTitle).toHaveValue('Relief printing')
+      await batchTitle.fill('Printmaking for beginners')
+      await expect(draft.getByRole('heading', { name: 'Printmaking for beginners' })).toBeVisible()
+      await expect(batch.locator('iframe')).toHaveCSS('width', '375px')
+      await expect(batchTitle).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'edit-batch-copy-320' : 'edit-batch-copy-desktop', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      if (touch) {
+        expect(await batch.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+        expect((await button(batch, 'Hide preview').boundingBox())!.height).toBeGreaterThanOrEqual(
+          44,
+        )
+        const fields = (await batchCopy.boundingBox())!
+        const devices = (await batch.getByRole('group', { name: 'Preview device' }).boundingBox())!
+        expect(fields.y + fields.height).toBeLessThanOrEqual(devices.y)
+      }
+      await activate(button(batch, 'Hide preview'))
+      await expect(draftPreview).toHaveAttribute('aria-expanded', 'false')
+      await expect(batch.locator('iframe')).toHaveCount(0)
+      await expect(batchTitle).toHaveValue('Printmaking for beginners')
+      await activate(draftPreview)
+      await expect(batch.locator('iframe')).toHaveCSS('width', '375px')
+      await activate(button(batch, 'Tablet'))
+      await activate(button(batch, 'Apply copy'))
+      await expect(firstCopyEdit).toBeFocused()
+      await expect(batch.locator('iframe')).toHaveCount(0)
+      await expect(order.first()).toContainText('Printmaking for beginners')
+      const duplicate = order.nth(1)
+      await expect(duplicate).toContainText('Sunday relief printing')
+      const frame = batch.frameLocator('iframe')
+      const chooser = batch.getByRole('combobox', { name: 'Preview block' })
+      const editBlock = button(batch, 'Edit this block')
+      const active = frame.locator('[data-sigil-batch-preview-current]')
+      await activate(button(batch, 'Preview layout'))
+      await chooser.selectOption('1')
+      await expect(chooser.locator('option:checked')).toContainText('2. Exhibition card')
+      await expect(active).toHaveAttribute('data-sigil-batch-preview-block', '1')
+      await expect(active.getByRole('heading', { name: 'Sunday relief printing' })).toBeInViewport()
+      await activate(editBlock)
+      await expect(batchTitle).toHaveValue('Sunday relief printing')
+      await expect(button(batch, 'Hide preview')).toHaveAttribute('aria-expanded', 'true')
+      await batchTitle.fill('Unapplied text')
+      await expect(draft.getByRole('heading', { name: 'Unapplied text' })).toBeVisible()
+      await activate(button(batch, 'Cancel edit'))
+      await expect(editBlock).toBeFocused()
+      await expect(chooser).toHaveValue('1')
+      await expect(active.getByRole('heading', { name: 'Sunday relief printing' })).toBeVisible()
+      await activate(button(batch, 'Before insertion'))
+      await expect(chooser).toBeHidden()
+      await activate(button(batch, 'After insertion'))
+      await expect(chooser).toHaveValue('1')
+      await expect(active).toHaveAttribute('data-sigil-batch-preview-block', '1')
+      await activate(button(batch, 'Back to block order'))
+      await expect(duplicate).toContainText('Sunday relief printing')
+      await activate(duplicate.getByRole('button', { name: /^Deselect / }))
+      await expect(order).toHaveCount(2)
+      await expect(position).toHaveValue('after')
+      expect(await snapshot(page)).toEqual(before)
+      await activate(button(batch, 'Preview layout'))
+      await expect(batch.locator('iframe')).toHaveCSS('width', '768px')
+      const incoming = frame.locator('[data-sigil-incoming-block]')
+      await expect(incoming).toHaveCount(2)
+      await expect(
+        incoming.nth(0).getByRole('heading', { name: 'Printmaking for beginners' }),
+      ).toBeVisible()
+      await expect(
+        incoming.nth(1).getByRole('heading', { name: 'Evening print studio' }),
+      ).toBeVisible()
+      await expect(incoming.first().locator('xpath=preceding-sibling::*[1]')).toHaveText(
+        'Evening session',
+      )
+      await chooser.selectOption('1')
+      await expect(active.getByRole('heading', { name: 'Evening print studio' })).toBeVisible()
+      await activate(editBlock)
+      await expect(batchTitle).toHaveValue('Evening print studio')
+      await batchTitle.fill('Evening print workshop')
+      await expect(draft.getByRole('heading', { name: 'Evening print workshop' })).toBeVisible()
+      await activate(button(batch, 'Apply copy'))
+      await expect(editBlock).toBeFocused()
+      await expect(chooser).toHaveValue('1')
+      await expect(batch.locator('iframe')).toHaveCSS('width', '768px')
+      await expect(active.getByRole('heading', { name: 'Evening print workshop' })).toBeVisible()
+      await expect(
+        incoming.nth(0).getByRole('heading', { name: 'Printmaking for beginners' }),
+      ).toBeVisible()
+      expect(await snapshot(page)).toEqual(before)
+      if (info.project.name === 'chromium')
+        await info.attach(touch ? 'batch-from-preview-320' : 'batch-from-preview-desktop', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      await activate(button(batch, 'Insert together'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const first = canvas.locator('[data-sigil-id="session-1"] + article')
+      await expect(first.getByRole('heading', { name: 'Printmaking for beginners' })).toBeVisible()
+      await expect(
+        first.locator('+ article').getByRole('heading', { name: 'Evening print workshop' }),
+      ).toBeVisible()
+      const inserted = await snapshot(page)
+      expect(inserted.history.entries).toHaveLength(before.history.entries.length + 1)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      const undone = await snapshot(page)
+      expect(undone.document).toEqual(before.document)
+      expect(undone.history.currentId).toBe(before.history.currentId)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px template replacement' : 'keyboard template replacement', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1360, height: touch ? 660 : 860 },
+      hasTouch: touch,
+    })
+
+    test('reuses original copy in a replacement and keeps insertion copy separate', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', {
+          type: 'section',
+          tagName: 'article',
+          name: 'Evening registration',
+          content: '',
+          attributes: { id: 'evening-session' },
+          children: [
+            { id: 'reopen', type: 'text', tagName: 'h2', content: 'Open late Friday' },
+            { id: 'members', type: 'text', tagName: 'h3', content: 'Members’ evening' },
+            { id: 'member-details', type: 'text', content: 'Bring your member card.' },
+            { id: 'private', type: 'text', tagName: 'h2', hidden: true, content: 'Hidden title' },
+          ],
+        })
+        engine.select('session-1')
+      })
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:evening"].sigil-block-row')
+      await use(button(card, 'Preview Exhibition card'))
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      const scene = dialog.frameLocator('iframe')
+      const incoming = scene.locator('[data-sigil-incoming-block]')
+      const insertion = dialog.getByRole('region', { name: 'Copy for this insertion' })
+      const editInsertion = button(dialog, 'Edit insertion copy')
+      await use(editInsertion)
+      await insertion.getByRole('textbox').first().fill('Draft for another insertion')
+      await use(editInsertion)
+      await use(button(dialog, 'Preview replacing selection'))
+      await expect(dialog.locator('iframe')).toHaveAttribute('sandbox', 'allow-same-origin')
+
+      const editReplacement = button(dialog, 'Edit replacement copy')
+      await use(editReplacement)
+      const copy = dialog.getByRole('region', { name: 'Copy for this replacement' })
+      const heading = copy.getByRole('textbox').first()
+      const quick = button(copy, 'Copy matching text')
+      await expect(quick).toBeFocused()
+      await expect(heading).toHaveValue('Draft for another insertion')
+      await use(quick)
+      await expect(copy.getByRole('status')).toHaveText('Copied to 1 field.')
+      await expect(quick).toBeDisabled()
+      await expect(heading).toHaveValue('Draft for another insertion')
+      await expect(incoming.getByText('Bring your member card.', { exact: true })).toBeVisible()
+
+      const pickHeading = copy.getByRole('combobox', { name: /^Copy from original/ }).filter({
+        has: page.getByRole('option', { name: 'Members’ evening', exact: true }),
+      })
+      await expect(pickHeading.getByRole('option', { name: 'Hidden title' })).toHaveCount(0)
+      await pickHeading.selectOption({ label: 'Members’ evening' })
+      await expect(heading).toHaveValue('Members’ evening')
+      await expect(pickHeading.locator('option:checked')).toHaveText('Members’ evening')
+      const revisedHeading = incoming.getByRole('heading', { name: 'Members’ evening', level: 2 })
+      await expect(revisedHeading).toBeVisible()
+      if (touch) {
+        expect((await pickHeading.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+        await expect(pickHeading).toBeInViewport({ ratio: 0.95 })
+        await expect(revisedHeading).toBeInViewport({ ratio: 0.95 })
+      }
+      expect(await snapshot(page)).toEqual(before)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('reuse-replacement-copy-320.png'),
+          animations: 'disabled',
+        })
+
+      await use(editReplacement)
+      await use(button(dialog, 'Before replacement'))
+      await expect(scene.getByRole('heading', { name: 'Members’ evening', level: 3 })).toBeVisible()
+      await expect(incoming).toHaveCount(0)
+      await use(button(dialog, 'Back to insertion preview'))
+      await expect(
+        scene.getByRole('heading', { name: 'Draft for another insertion' }),
+      ).toBeVisible()
+      await expect(scene.getByText('Late admission for the evening exhibition.')).toBeVisible()
+      await use(button(dialog, 'Preview replacing selection'))
+      await expect(
+        incoming.getByRole('heading', { name: 'Members’ evening', level: 2 }),
+      ).toBeVisible()
+      await expect(incoming.getByText('Bring your member card.', { exact: true })).toBeVisible()
+
+      await use(button(dialog, 'Replace block'))
+      await expect(dialog).toBeHidden()
+      const result = page.frameLocator('.sigil-canvas-iframe').locator('article#evening-session')
+      await expect(
+        result.getByRole('heading', { name: 'Members’ evening', level: 2 }),
+      ).toBeVisible()
+      await expect(result.getByText('Bring your member card.', { exact: true })).toBeVisible()
+      expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(
+        errors.filter((message) => info.project.name !== 'webkit' || message !== sandboxDenial),
+      ).toEqual([])
+    })
+
+    test('previews replacing a layer in place, preserves its anchor and undoes in one step', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', { attributes: { id: 'evening-session' } })
+        engine.insert(engine.getTree().id, {
+          id: 'evening-link',
+          type: 'text',
+          tagName: 'a',
+          content: 'Go to the evening session',
+          attributes: { href: '#evening-session' },
+        })
+        engine.select('session-1')
+      })
+      const before = await snapshot(page)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      await activate(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:evening"].sigil-block-row')
+      await activate(button(card, 'Preview Exhibition card'))
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      await activate(button(dialog, 'Preview replacing selection'))
+      await expect(dialog).toHaveAccessibleName('Replace block')
+      await expect(dialog.getByText('Replace Evening session', { exact: true })).toBeVisible()
+      const scene = dialog.frameLocator('iframe')
+      const replacement = scene.locator('[data-sigil-incoming-block]')
+      await expect(replacement.getByRole('heading', { name: 'Open studio' })).toBeVisible()
+      await expect(replacement).toHaveAttribute('id', 'evening-session')
+      await expect(
+        scene.getByRole('heading', { name: 'Evening session', exact: true }),
+      ).toHaveCount(0)
+      await activate(button(dialog, 'Mobile'))
+      await expect(dialog.locator('iframe')).toHaveCSS('width', '375px')
+      await activate(button(dialog, 'Before replacement'))
+      const replace = button(dialog, 'Replace block')
+      await expect(replace).toBeDisabled()
+      await expect(
+        scene.getByRole('heading', { name: 'Evening session', exact: true }),
+      ).toBeVisible()
+      await expect(replacement).toHaveCount(0)
+      await activate(button(dialog, 'After replacement'))
+      await expect(replace).toBeEnabled()
+      await expect(replacement.getByRole('heading', { name: 'Open studio' })).toBeInViewport()
+      expect(await snapshot(page)).toEqual(before)
+      await shot(page, info, touch ? 'replace-template-320' : 'replace-template-desktop')
+
+      await activate(replace)
+      await expect(dialog).toBeHidden()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const saved = canvas.locator('article#evening-session')
+      await expect(saved.getByRole('heading', { name: 'Open studio' })).toBeVisible()
+      await expect(saved.locator('xpath=preceding-sibling::*[1]')).toHaveAttribute(
+        'data-sigil-id',
+        'reserve-0',
+      )
+      await expect(saved.locator('xpath=following-sibling::*[1]')).toHaveAttribute(
+        'data-sigil-id',
+        'reserve-1',
+      )
+      await expect(canvas.getByRole('link', { name: 'Go to the evening session' })).toHaveAttribute(
+        'href',
+        '#evening-session',
+      )
+      const after = await snapshot(page)
+      expect(after.history.entries).toHaveLength(before.history.entries.length + 1)
+      expect(after.selection).toBe(await saved.getAttribute('data-sigil-id'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px replacement chooser' : 'keyboard replacement chooser', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1360, height: touch ? 660 : 860 },
+      hasTouch: touch,
+    })
+
+    test('opens replacement directly from commands and restores the template search when going back', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const commands = button(page, 'Search commands')
+      const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      const command = palette.getByRole('combobox', { name: 'Search commands' })
+      const option = palette.getByRole('option', { name: 'Replace with a template', exact: true })
+      await activate(commands)
+      await command.fill('Replace with a template')
+      await expect(option).toHaveCount(0)
+      await command.press('Escape')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('session-1'),
+      )
+      const before = await snapshot(page)
+      await activate(commands)
+      await command.fill('Replace with a template')
+      await expect(option).toBeVisible()
+      if (touch) await option.tap()
+      else await command.press('Enter')
+      const chooser = page.getByRole('dialog', { name: 'Replace with a template', exact: true })
+      await expect(chooser).toHaveAccessibleDescription('Replace Evening session')
+      const search = chooser.getByRole('searchbox', { name: 'Search templates' })
+      const showPreview = button(chooser, 'Preview replacement')
+      await search.fill('no matching template')
+      await expect(chooser.getByRole('status')).toContainText('No matching templates.')
+      await expect(showPreview).toBeDisabled()
+      await search.fill('Exhibition')
+      const evening = chooser.getByRole('radio', { name: /Exhibition card.*Open studio/ })
+      const morning = chooser.getByRole('radio', { name: /Exhibition card.*Relief printing/ })
+      if (touch) {
+        const row = evening.locator('..')
+        expect((await row.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await row.tap()
+      } else {
+        await search.press('ArrowDown')
+        await expect(morning).toBeFocused()
+        await morning.press('ArrowDown')
+      }
+      await expect(evening).toBeChecked()
+      await shot(page, info, touch ? 'direct-replacement-320' : 'direct-replacement-desktop')
+      if (touch) await showPreview.tap()
+      else await evening.press('Enter')
+      const preview = page.getByRole('dialog', { name: 'Replace block', exact: true })
+      await expect(
+        preview.frameLocator('iframe').getByRole('heading', { name: 'Open studio' }),
+      ).toBeVisible()
+      await expect(button(preview, 'Insert block')).toHaveCount(0)
+      await activate(button(preview, 'Back to template choices'))
+      await expect(preview).toBeHidden()
+      await expect(search).toHaveValue('Exhibition')
+      await expect(evening).toBeChecked()
+      await expect(showPreview).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+      await search.fill('maple block')
+      await expect(morning).toBeChecked()
+      await activate(showPreview)
+      await expect(
+        preview.frameLocator('iframe').getByRole('heading', { name: 'Relief printing' }),
+      ).toBeVisible()
+      await activate(button(preview, 'Replace block'))
+      await expect(preview).toBeHidden()
+      await expect(chooser).toBeHidden()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(
+        canvas
+          .locator('[data-sigil-id="reserve-0"] + article')
+          .getByRole('heading', { name: 'Relief printing' }),
+      ).toBeVisible()
+      expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('Studio opens the replacement chooser from the canvas context menu', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const canvas = page.frameLocator('.sigil-canvas-iframe')
+  const heading = canvas.locator('[data-sigil-id="activity-title"]')
+  await heading.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+  const headingBox = (await heading.boundingBox())!
+  await page.mouse.click(headingBox.x + 6, headingBox.y + 6)
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+  await button(page, '存為範本').press('Enter')
+  const save = page.getByRole('dialog', { name: '存為範本', exact: true })
+  await save.getByRole('textbox', { name: '範本名稱' }).fill('工作坊標題範本')
+  await button(save, '儲存範本').press('Enter')
+  await button(save, '完成').press('Enter')
+  const target = canvas.getByText('用紙張、色塊與油墨，親手完成一張屬於你的海報。', { exact: true })
+  await target.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+  const targetBox = (await target.boundingBox())!
+  await page.mouse.click(targetBox.x + 6, targetBox.y + 6, { button: 'right' })
+  await page.getByRole('menuitem', { name: '用範本替換', exact: true }).press('Enter')
+  const chooser = page.getByRole('dialog', { name: '用範本替換', exact: true })
+  await expect(chooser).toHaveAccessibleDescription('替換「活動說明」')
+  await chooser.getByRole('searchbox', { name: '搜尋範本' }).fill('工作坊標題範本')
+  await button(chooser, '預覽替換').press('Enter')
+  const preview = page.getByRole('dialog', { name: '替換區塊', exact: true })
+  await expect(preview.frameLocator('iframe').locator('[data-sigil-incoming-block]')).toBeVisible()
+  await button(preview, '返回範本清單').press('Enter')
+  await button(chooser, '取消').press('Enter')
+  await expect(chooser).toBeHidden()
+  await expect(target).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('protects referenced descendants and refuses a stale replacement target', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    const rootId = engine.getTree().id
+    engine.insert(rootId, {
+      id: 'session-summary',
+      type: 'section',
+      name: 'Session summary',
+      children: [
+        {
+          id: 'session-facts',
+          type: 'text',
+          tagName: 'h2',
+          content: 'Old session facts',
+          attributes: { id: 'facts' },
+        },
+      ],
+    })
+    engine.insert(rootId, {
+      id: 'facts-link',
+      type: 'text',
+      tagName: 'a',
+      content: 'See facts',
+      attributes: { href: '#facts' },
+    })
+    engine.select('session-summary')
+  })
+  const before = await snapshot(page)
+  const panel = page.locator('.sigil-blocks-panel')
+  await button(panel, 'Template gallery').press('Enter')
+  await button(
+    panel.locator('[data-block-id="template:evening"].sigil-block-row'),
+    'Preview Exhibition card',
+  ).press('Enter')
+  const dialog = page.locator('dialog.sigil-block-preview-dialog')
+  await button(dialog, 'Preview replacing selection').press('Enter')
+  const replace = button(dialog, 'Replace block')
+  await expect(replace).toBeDisabled()
+  await expect(dialog.getByRole('status')).toContainText(
+    'remove a target used by existing links or references',
+  )
+  expect(await snapshot(page)).toEqual(before)
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.remove('facts-link'),
+  )
+  await expect(replace).toBeEnabled()
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.update('session-facts', {
+      content: 'Updated session facts',
+    }),
+  )
+  await expect(replace).toBeDisabled()
+  await expect(dialog.getByRole('status')).toContainText('The original block changed')
+  await button(dialog, 'Back to insertion preview').press('Enter')
+  await expect(dialog).toHaveAccessibleName('Block preview')
+  await expect(button(dialog, 'Insert block')).toBeEnabled()
+  await button(dialog, 'Close').press('Enter')
+  await expect(
+    page
+      .frameLocator('.sigil-canvas-iframe')
+      .getByRole('heading', { name: 'Updated session facts' }),
+  ).toBeVisible()
+  expect(errors).toEqual([])
+})
 
 test('batch catalog distinguishes same-name templates and adds a previewed version without leaving the search', async ({
   page,
@@ -112,16 +1647,26 @@ test('batch catalog distinguishes same-name templates and adds a previewed versi
   await expect(
     dialog.getByRole('button', { name: /Move Exhibition card.*maple block.*up/ }),
   ).toBeEnabled()
+  await dialog
+    .getByRole('button', { name: /Edit copy for Exhibition card.*evening exhibition/ })
+    .press('Enter')
+  const copy = dialog.getByRole('region', { name: 'Copy for this insertion' })
+  const heading = copy.getByRole('textbox').first()
+  await expect(heading).toHaveValue('Exhibition details')
+  await heading.fill('Evening exhibit timetable')
+  await button(dialog, 'Apply copy').press('Enter')
   expect(await snapshot(page)).toEqual(initial)
   await button(dialog, 'Insert together').press('Enter')
   await expect(dialog).toBeHidden()
   const canvas = page.frameLocator('.sigil-canvas-iframe')
   const cards = canvas
     .locator('article')
-    .filter({ has: canvas.getByRole('heading', { name: 'Exhibition details' }) })
+    .filter({ hasText: /Late admission|Cut and ink a maple block/ })
   await expect(cards).toHaveText([/Late admission/, /Cut and ink/])
-  const sandboxDenial =
-    "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+  await expect(
+    cards.first().getByRole('heading', { name: 'Evening exhibit timetable' }),
+  ).toBeVisible()
+  await expect(cards.last().getByRole('heading', { name: 'Exhibition details' })).toBeVisible()
   expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
 })
 
@@ -244,6 +1789,310 @@ for (const width of [1440, 375]) {
   const touch = width === 375
   test.describe(width + ' px 同名範本預覽', () => {
     test.use({ viewport: { width, height: touch ? 812 : 900 }, hasTouch: touch })
+    test('在圖庫瀏覽已釘選與最近範本，批次沿用目前篩選', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+      const layers = page.getByRole('searchbox', { name: 'Search layers' })
+      await layers.fill('Break')
+      await layers.press('Enter')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await openLibraryForSelection(page, use)
+      const panel = page.locator('.sigil-blocks-panel')
+      const gallery = button(panel, 'Template gallery')
+      const search = panel.getByRole('searchbox')
+      const category = panel.getByRole('combobox', { name: 'Template category' })
+      const pins = button(panel, 'Pinned templates')
+      const recents = button(panel, 'Recent templates')
+      const cards = panel.locator('.sigil-block-row')
+      const morning = cards.filter({ hasText: 'Morning registration' })
+      const evening = cards.filter({ hasText: 'Evening registration' })
+      await use(gallery)
+      await search.fill('Session card')
+      await expect(evening).toBeVisible()
+      await use(button(morning, 'Pin Session card'))
+      await use(pins)
+      await expect(pins).toHaveAttribute('aria-pressed', 'true')
+      await expect(gallery).toHaveAttribute('aria-pressed', 'true')
+      await expect(search).toHaveValue('Session card')
+      await expect(cards).toHaveCount(1)
+      await expect(morning).toBeVisible()
+      await category.selectOption({ label: 'Morning' })
+      await shot(page, info, 'pinned-gallery')
+      await use(button(panel, 'Add in batch'))
+      const batch = page.getByRole('dialog', { name: 'Add blocks in a batch' })
+      const scope = batch.getByRole('combobox', { name: 'Block source' })
+      await expect(scope.locator('option:checked')).toHaveText('Pinned templates · Morning')
+      await expect(batch.getByRole('checkbox', { name: /Morning registration/ })).toBeVisible()
+      await expect(batch.getByRole('checkbox', { name: /Evening registration/ })).toHaveCount(0)
+      await scope.selectOption({ label: 'Evening' })
+      await expect(batch.getByRole('checkbox', { name: /Evening registration/ })).toBeVisible()
+      await use(button(batch, 'Cancel'))
+      await use(gallery)
+      await expect(gallery).toHaveAttribute('aria-pressed', 'false')
+      await use(gallery)
+      await expect(pins).toHaveAttribute('aria-pressed', 'true')
+      await expect(category).toHaveValue('category:Morning')
+      await expect(search).toHaveValue('Session card')
+      await use(button(morning, 'Insert Session card'))
+      await expect(
+        page
+          .frameLocator('.sigil-canvas-iframe')
+          .getByText('Morning registration', { exact: true }),
+      ).toBeVisible()
+      if (!(await panel.isVisible())) await openLibraryForSelection(page, use)
+      if ((await gallery.getAttribute('aria-pressed')) === 'false') await use(gallery)
+      await use(recents)
+      await expect(recents).toHaveAttribute('aria-pressed', 'true')
+      await expect(pins).toHaveAttribute('aria-pressed', 'false')
+      await expect(morning).toBeVisible()
+      await expect(evening).toHaveCount(0)
+      expect(errors).toEqual([])
+    })
+
+    test('從圖庫依分類預覽，保留搜尋並跨分類批次插入', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+      const layers = page.getByRole('searchbox', { name: 'Search layers' })
+      await layers.fill('Break')
+      await layers.press('Enter')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await openLibraryForSelection(page, use)
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const search = panel.getByRole('searchbox')
+      const category = panel.getByRole('combobox', { name: 'Template category' })
+      await search.fill('Session card')
+      await category.selectOption({ label: 'Morning' })
+      const openPreview = button(panel, 'Preview Session card')
+      await expect(openPreview).toHaveCount(1)
+      await shot(page, info, 'category-' + width)
+      await use(openPreview)
+      const preview = page.getByRole('dialog', { name: 'Block preview' })
+      await expect(preview.frameLocator('iframe').getByText('Morning registration')).toBeVisible()
+      await expect(preview.getByRole('combobox', { name: 'Templates with this name' })).toBeHidden()
+      await use(button(preview, 'Close'))
+      await expect(openPreview).toBeFocused()
+      await expect(category).toHaveValue('category:Morning')
+      await search.fill('Evening registration')
+      await expect(openPreview).toHaveCount(0)
+      await use(button(panel, 'Show all categories'))
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('Evening registration')
+      await expect(panel.locator('.sigil-block-row')).toContainText('Evening registration')
+
+      await search.fill('Session card')
+      await category.selectOption({ label: 'Morning' })
+      await use(button(panel, 'Add in batch'))
+      const batch = page.getByRole('dialog', { name: 'Add blocks in a batch' })
+      const scope = batch.getByRole('combobox', { name: 'Block source' })
+      const batchSearch = batch.getByRole('searchbox')
+      const morning = batch.getByRole('checkbox', { name: /Morning registration/ })
+      const evening = batch.getByRole('checkbox', { name: /Evening registration/ })
+      await expect(batchSearch).toHaveValue('Session card')
+      await expect(scope).toHaveValue('category:Morning')
+      await expect(evening).toHaveCount(0)
+      if (touch) {
+        expect((await category.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        expect((await scope.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      if (touch) await morning.tap()
+      else await morning.press('Space')
+      await expect(morning).toBeChecked()
+      await scope.selectOption({ label: 'All blocks' })
+      await batchSearch.fill('Note')
+      await expect(batch.getByRole('checkbox', { name: 'Note' })).toBeVisible()
+      await scope.selectOption({ label: 'Evening' })
+      await batchSearch.fill('Session card')
+      if (touch) await evening.tap()
+      else await evening.press('Space')
+      await expect(batch.getByRole('status')).toHaveText('2 selected')
+      await shot(page, info, 'category-batch-' + width)
+      await use(button(batch, 'Review block order'))
+      await expect(
+        page.getByRole('dialog', { name: 'Review block order' }).getByRole('listitem'),
+      ).toHaveText([/Morning registration/, /Evening registration/])
+      await use(button(page, 'Insert together'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.getByText(/^(Morning|Evening) registration$/)).toHaveText([
+        'Morning registration',
+        'Evening registration',
+      ])
+      await expect(category).toHaveValue('category:Morning')
+      await expect(search).toHaveValue('Session card')
+      expect(errors).toEqual([])
+    })
+
+    test('selects batch results without changing picks outside the current search or category', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 568 })
+      await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+      const layers = page.getByRole('searchbox', { name: 'Search layers' })
+      await layers.fill('Break')
+      await layers.press('Enter')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      await openLibraryForSelection(page, use)
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      await panel.getByRole('combobox', { name: 'Template category' }).selectOption({
+        label: 'Morning',
+      })
+      await use(button(panel, 'Add in batch'))
+      const batch = page.getByRole('dialog', { name: 'Add blocks in a batch' })
+      const search = batch.getByRole('searchbox')
+      const scope = batch.getByRole('combobox', { name: 'Block source' })
+      const master = batch.getByRole('checkbox', { name: /^Select all results/ })
+      const morning = batch.getByRole('checkbox', { name: /Morning registration/ })
+      const evening = batch.getByRole('checkbox', { name: /Evening registration/ })
+      const status = batch.getByRole('status')
+      const before = await snapshot(page)
+
+      await scope.selectOption({ label: 'All blocks' })
+      await search.fill('Note')
+      await toggle(batch.getByRole('checkbox', { name: 'Note', exact: true }))
+      await search.fill('no matching blocks here')
+      await expect(master).toBeDisabled()
+      await expect(status).toHaveText('1 selected')
+
+      await search.fill('Session card')
+      await scope.selectOption({ label: 'All templates' })
+      await expect(master).toHaveAccessibleName('Select all results (14)')
+      await toggle(morning)
+      await expect(master).toHaveJSProperty('indeterminate', true)
+      await expect(evening).not.toBeChecked()
+      await expect(status).toHaveText('2 selected')
+      if (touch) {
+        const label = master.locator('..')
+        await expect(label).toBeInViewport({ ratio: 1 })
+        expect((await label.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      await toggle(master)
+      if (!touch) await expect(master).toBeFocused()
+      await expect(master).toBeChecked()
+      await expect(morning).toBeChecked()
+      await expect(evening).toBeChecked()
+      await expect(status).toHaveText('15 selected')
+      await shot(page, info, 'batch-select-results')
+
+      await scope.selectOption({ label: 'Morning' })
+      await expect(master).toHaveAccessibleName('Select all results (1)')
+      await toggle(master)
+      await expect(morning).not.toBeChecked()
+      await expect(status).toHaveText('14 selected')
+      await expect.poll(() => snapshot(page)).toEqual(before)
+
+      await use(button(batch, 'Review block order'))
+      const review = page.getByRole('dialog', { name: 'Review block order' })
+      const order = review.getByRole('listitem')
+      await expect(order).toHaveCount(14)
+      await expect(order.nth(0)).toContainText('Note')
+      await expect(order.nth(1)).toContainText('Evening registration')
+      await expect(order.last()).toContainText('Day 12 registration')
+      await use(button(review, 'Insert together'))
+      await expect(review).toBeHidden()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.getByText('Bring a notebook')).toBeVisible()
+      await expect(canvas.getByText('Evening registration')).toBeVisible()
+      await expect(canvas.getByText('Morning registration')).toHaveCount(0)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors).toEqual([])
+    })
+
+    test('recovers edited copies in their original order after clearing a batch filter', async ({
+      page,
+    }, info) => {
+      if (touch) await page.setViewportSize({ width: 320, height: 568 })
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+      const layers = page.getByRole('searchbox', { name: 'Search layers' })
+      await layers.fill('Break')
+      await layers.press('Enter')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      await openLibraryForSelection(page, use)
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      await panel.getByRole('combobox', { name: 'Template category' }).selectOption({
+        label: 'Morning',
+      })
+      await use(button(panel, 'Add in batch'))
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const search = batch.getByRole('searchbox')
+      const scope = batch.getByRole('combobox', { name: 'Block source' })
+      const master = batch.getByRole('checkbox', { name: 'Select all results (1)' })
+      const morning = batch.getByRole('checkbox', { name: /Morning registration/ })
+      const status = batch.getByRole('status')
+      const undo = button(batch, 'Undo selection')
+      const redo = button(batch, 'Redo selection')
+      const before = await snapshot(page)
+
+      await scope.selectOption({ label: 'All blocks' })
+      await search.fill('Note')
+      await toggle(batch.getByRole('checkbox', { name: 'Note', exact: true }))
+      await scope.selectOption({ label: 'Morning' })
+      await search.fill('Session card')
+      await toggle(morning)
+      await use(button(batch, 'Review block order'))
+      const order = batch.getByRole('listitem')
+      const template = order.nth(1)
+      await use(template.getByRole('button', { name: /^Add another / }))
+      await use(template.getByRole('button', { name: /^Edit copy for / }))
+      const copy = batch.getByRole('region', { name: 'Copy for this insertion' })
+      await copy.getByRole('textbox').fill('Doors open at nine')
+      await use(button(batch, 'Apply copy'))
+      await use(template.getByRole('button', { name: /^Move .* up$/ }))
+      await expect(order).toHaveText([/Doors open at nine/, /^Note/, /Morning registration/])
+      await use(button(batch, 'Edit selection'))
+
+      await expect(morning).toHaveAccessibleName(/2 copies selected/)
+      await toggle(master)
+      await expect(status).toHaveText('1 selected')
+      await expect(master).not.toBeChecked()
+      await expect(redo).toBeDisabled()
+      await expect(undo).toBeInViewport({ ratio: 1 })
+      if (touch) expect((await undo.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await shot(page, info, 'undo-cleared-batch')
+
+      if (touch) await use(undo)
+      else {
+        await master.press('ControlOrMeta+z')
+        await expect(master).toBeFocused()
+      }
+      await expect(master).toBeChecked()
+      await expect(status).toHaveText('3 selected')
+      await expect(undo).toBeDisabled()
+      await expect(redo).toBeEnabled()
+      await scope.selectOption({ label: 'Evening' })
+      await use(redo)
+      await expect(status).toHaveText('1 selected')
+      await expect(scope).toHaveValue('category:Evening')
+      await expect(search).toHaveValue('Session card')
+      await use(undo)
+      await expect(status).toHaveText('3 selected')
+      if (!touch) await expect(redo).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+
+      await use(button(batch, 'Review block order'))
+      await expect(order).toHaveText([/Doors open at nine/, /^Note/, /Morning registration/])
+      await use(button(batch, 'Insert together'))
+      await expect(batch).toBeHidden()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(
+        canvas.getByText(/^(Doors open at nine|Bring a notebook|Morning registration)$/),
+      ).toHaveText(['Doors open at nine', 'Bring a notebook', 'Morning registration'])
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors).toEqual([])
+    })
+
     test('同一視窗切換同名範本，沿用裝置與位置並插入目前這份', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto(
@@ -254,7 +2103,7 @@ for (const width of [1440, 375]) {
       await layers.fill('Break')
       await layers.press('Enter')
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
-      await use(button(page, 'Add block here'))
+      await openLibraryForSelection(page, use)
       const panel = page.locator('.sigil-blocks-panel')
       await use(button(panel, 'Template gallery'))
       const search = panel.getByRole('searchbox')
@@ -279,7 +2128,59 @@ for (const width of [1440, 375]) {
       await use(button(dialog, 'Mobile'))
       await position.selectOption('first')
       const before = await snapshot(page)
-      await choice.selectOption('template:evening')
+      const compare = button(dialog, 'Compare variants')
+      await use(compare)
+      const selectedVersion = dialog.getByRole('region', { name: 'Selected version', exact: true })
+      const comparisonVersion = dialog.getByRole('region', {
+        name: 'Comparison version',
+        exact: true,
+      })
+      await expect(compare).toHaveAttribute('aria-pressed', 'true')
+      await expect(dialog.locator('iframe')).toHaveCount(2)
+      await expect(
+        selectedVersion.frameLocator('iframe').getByText(carving, { exact: true }),
+      ).toBeVisible()
+      await expect(
+        comparisonVersion.frameLocator('iframe').getByText(evening, { exact: true }),
+      ).toBeVisible()
+      await use(button(dialog, 'Desktop'))
+      await expect(selectedVersion.locator('iframe')).toHaveCSS('width', '960px')
+      await expect(comparisonVersion.locator('iframe')).toHaveCSS('width', '960px')
+      await use(button(dialog, 'Mobile'))
+      await expect(selectedVersion.locator('iframe')).toHaveCSS('width', '375px')
+      await expect(comparisonVersion.locator('iframe')).toHaveCSS('width', '375px')
+      const firstBox = (await selectedVersion.boundingBox())!
+      const secondBox = (await comparisonVersion.boundingBox())!
+      if (touch) {
+        expect(secondBox.y).toBeGreaterThanOrEqual(firstBox.y + firstBox.height)
+        await expect(
+          comparisonVersion.frameLocator('iframe').getByText(evening, { exact: true }),
+        ).toBeInViewport()
+      } else {
+        expect(secondBox.x).toBeGreaterThanOrEqual(firstBox.x + firstBox.width)
+        expect((await selectedVersion.locator('iframe').boundingBox())!.y).toBeCloseTo(
+          (await comparisonVersion.locator('iframe').boundingBox())!.y,
+        )
+      }
+      expect(await snapshot(page)).toEqual(before)
+      await shot(page, info, 'same-name-compare-' + width)
+      if (touch) {
+        const mode = dialog.getByRole('group', { name: 'View versions', exact: true })
+        await use(button(mode, 'Comparison'))
+        await expect(button(mode, 'Comparison')).toHaveAttribute('aria-pressed', 'true')
+        await expect(
+          comparisonVersion.frameLocator('iframe').getByText(evening, { exact: true }),
+        ).toBeInViewport()
+        await expect(button(dialog, 'Insert selected version')).toHaveCount(0)
+        const useCompared = button(dialog.locator('footer'), 'Use this version')
+        await expect(useCompared).toBeInViewport()
+        if (info.project.name === 'chromium')
+          await page.screenshot({ path: info.outputPath('template-single-view-375.png') })
+        await use(useCompared)
+      } else await use(button(comparisonVersion, 'Use this version'))
+      await expect(choice).toBeFocused()
+      await expect(choice).toHaveValue('template:evening')
+      await expect(compare).toHaveAttribute('aria-pressed', 'false')
       await expect(dialog.locator('iframe')).toHaveCount(1)
       await expect(dialog.frameLocator('iframe').getByText(evening, { exact: true })).toBeVisible()
       await expect(dialog.getByRole('listitem').filter({ hasText: 'New' })).toContainText(evening)
@@ -310,6 +2211,29 @@ for (const width of [1440, 375]) {
       await expect(choice).toBeHidden()
       await expect(button(dialog, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
       await expect(position).toHaveValue('first')
+      const compareTemplates = button(dialog, 'Compare templates')
+      await use(compareTemplates)
+      const counterpart = dialog.getByRole('combobox', { name: 'Compare with', exact: true })
+      await expect(counterpart).toHaveValue('template:carving')
+      await expect(counterpart.locator('option').first()).toHaveText('Exhibition card · ' + carving)
+      await counterpart.selectOption('template:evening')
+      await expect(
+        comparisonVersion.frameLocator('iframe').getByText(evening, { exact: true }),
+      ).toBeVisible()
+      if (touch && info.project.name === 'chromium') {
+        await counterpart.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('compare-templates-mobile.png') })
+      }
+      await use(button(comparisonVersion, 'Use this version'))
+      await expect(choice).toHaveValue('template:evening')
+      await use(compare)
+      await counterpart.selectOption('template:archive-photo')
+      await expect(counterpart.locator('option:checked')).toHaveText(/^Archive cover/)
+      await use(button(comparisonVersion, 'Use this version'))
+      await expect(compareTemplates).toBeFocused()
+      await expect(choice).toBeHidden()
+      await expect(button(dialog, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
+      await expect(position).toHaveValue('first')
       await use(button(navigation, 'Previous result'))
       await expect(choice).toHaveValue('template:evening')
       await expect(dialog.frameLocator('iframe').getByText(evening, { exact: true })).toBeVisible()
@@ -321,8 +2245,9 @@ for (const width of [1440, 375]) {
 
       await search.fill('Exhibition card')
       await use(start)
-      await choice.selectOption('template:evening')
       await position.selectOption('first')
+      await use(compare)
+      await use(button(comparisonVersion, 'Use this version'))
       await use(button(dialog, 'Insert block'))
       const canvas = page.frameLocator('.sigil-canvas-iframe')
       await expect(

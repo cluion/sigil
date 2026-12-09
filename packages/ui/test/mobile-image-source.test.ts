@@ -4,6 +4,7 @@ import {
   createRenderer,
   createTypeRegistry,
   findNode,
+  responsivePictureUrl,
   toHTML,
   type ComponentNode,
   type Engine,
@@ -12,7 +13,9 @@ import {
   isMobileImagePicture,
   readMobileImageSource,
   removeMobileImageSource,
+  removeResponsiveImageSource,
   setMobileImageSource,
+  setResponsiveImageSource,
 } from '../src/mobile-image-source.js'
 import {
   isImageLinkLayout,
@@ -57,6 +60,43 @@ function node(engine: Engine, id: string) {
 }
 
 describe('mobile art direction', () => {
+  it.each(['mobile', 'tablet'] as const)(
+    'orders responsive sources when %s is set first',
+    (first) => {
+      const engine = page()
+      const original = engine.toJSON()
+      const tablet = '/assets/tablet.webp'
+      const [firstUrl, secondUrl] = first === 'tablet' ? [tablet, mobile] : [mobile, tablet]
+      expect(setResponsiveImageSource(engine, image.id, first, firstUrl)).toBe(true)
+      expect(
+        setResponsiveImageSource(
+          engine,
+          image.id,
+          first === 'tablet' ? 'mobile' : 'tablet',
+          secondUrl,
+        ),
+      ).toBe(true)
+      const picture = engine.getTree().children![1]!
+      expect(isMobileImagePicture(picture, image)).toBe(true)
+      expect(picture.children?.map((node) => node.attributes?.media)).toEqual([
+        '(max-width: 480px)',
+        '(max-width: 768px)',
+        undefined,
+      ])
+      expect(responsivePictureUrl(picture, 'tablet')).toBe(tablet)
+      expect(responsivePictureUrl(picture, 'mobile')).toBe(mobile)
+      expect(removeResponsiveImageSource(engine, image.id, 'mobile')).toBe(true)
+      const remaining = engine.getTree().children![1]!
+      expect(remaining.id).toBe(picture.id)
+      expect(responsivePictureUrl(remaining, 'mobile')).toBe(tablet)
+      engine.undo()
+      expect(engine.getTree().children![1]).toBe(picture)
+      engine.redo()
+      expect(removeResponsiveImageSource(engine, image.id, 'tablet')).toBe(true)
+      expect(engine.toJSON()).toEqual(original)
+      expect(engine.getSelection()).toBe(image.id)
+    },
+  )
   it('keeps the same live img, fallback attributes, focus identity, sibling order and one undo step per change', () => {
     const engine = page()
     const original = engine.toJSON()

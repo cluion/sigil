@@ -39,6 +39,15 @@ describe('decoded photo marker dimensions', () => {
     expect(markerSize(photo(''))).toEqual(['300', '150'])
   })
 
+  it('gives the original and replacement different still markers even when they have the same dimensions', () => {
+    const image = photo('')
+    const original = decodedCompareImage(image, origin)!
+    const replacement = decodedCompareImage(image, origin, 'sigil-still-replacement')!
+    expect(replacement.marker.split('#')[0]).not.toBe(original.marker.split('#')[0])
+    expect(new URL(replacement.marker).hash).toBe('#sigil-still-replacement')
+    expect(compareImageUrl(remote, base, origin, replacement)).toBe(replacement.marker)
+  })
+
   it('uses the original picture viewport and the source before the fallback image', () => {
     const picture = document.createElement('picture')
     const wide = document.createElement('source')

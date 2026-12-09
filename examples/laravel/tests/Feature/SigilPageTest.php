@@ -89,6 +89,27 @@ class SigilPageTest extends TestCase
             ->assertJsonPath('doc.meta.direction', 'rtl');
     }
 
+    public function test_stores_publication_settings_and_rejects_incomplete_urls(): void
+    {
+        $this->actingAs($this->user());
+        $doc = $this->doc();
+        $doc->meta->canonicalUrl = 'https://events.example.com/workshop?term=spring';
+        $doc->meta->shareImageUrl = 'https://images.example.com/cover.png';
+        $doc->meta->shareImageAlt = '活動海報';
+        $route = '/sigil/pages/publication';
+        $this->putJson($route, ['baseRevision' => 0, 'doc' => $doc])->assertCreated();
+        foreach (['/workshop', '//events.example.com', 'https://events.example.com/#times', 'https://reader@events.example.com/'] as $invalid) {
+            $doc->meta->canonicalUrl = $invalid;
+            $this->putJson($route, ['baseRevision' => 1, 'doc' => $doc])->assertUnprocessable()
+                ->assertJsonValidationErrors('doc.meta.canonicalUrl');
+        }
+        $this->getJson($route)->assertOk()
+            ->assertJsonPath('revision', 1)
+            ->assertJsonPath('doc.meta.canonicalUrl', 'https://events.example.com/workshop?term=spring')
+            ->assertJsonPath('doc.meta.shareImageUrl', 'https://images.example.com/cover.png')
+            ->assertJsonPath('doc.meta.shareImageAlt', '活動海報');
+    }
+
     public function test_stores_embedded_page_icon_and_rejects_non_png_or_truncated_icons(): void
     {
         $this->actingAs($this->user());
@@ -292,6 +313,14 @@ class SigilPageTest extends TestCase
         $this->assertSame([], $created->doc->root->children);
 
         $doc->root->name = '已更新活動';
+        $doc->root->children = [(object) [
+            'id' => 'schedule', 'type' => 'section', 'tagName' => 'ol',
+            'attributes' => (object) ['start' => '7', 'reversed' => ''],
+            'children' => [(object) [
+                'id' => 'check-in', 'type' => 'text', 'tagName' => 'li', 'content' => '報到',
+                'attributes' => (object) ['value' => '5'],
+            ]],
+        ]];
         $this->putJson('/sigil/pages/activity', ['baseRevision' => 1, 'doc' => $doc])
             ->assertOk()->assertExactJson(['revision' => 2]);
         $updated = json_decode($this->getJson('/sigil/pages/activity')->assertOk()->getContent());

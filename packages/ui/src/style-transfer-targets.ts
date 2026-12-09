@@ -1,7 +1,10 @@
 import {
   createTypeRegistry,
   getEffectiveStyle,
+  mergeResponsiveStyles,
+  mergeStyle,
   type ComponentNode,
+  type ComponentUpdate,
   type Engine,
   type ResponsiveDevice,
   type Style,
@@ -20,6 +23,8 @@ import {
   styleTransferGroups,
   type StyleTransferGroup,
 } from './style-transfer-values.js'
+
+export const styleTransferDeviceOrder = ['desktop', 'tablet', 'mobile'] as const
 
 export interface StyleTransferSnapshot {
   /** A live copy identifies its source. A saved preset can target any component. */
@@ -105,6 +110,47 @@ export function styleTransferTargetStatus(
     : 'same'
 }
 
+type StyleTransferDeviceEffect = (device: ResponsiveDevice, effect: 'write' | 'inherit') => void
+
+function styleTransferLayers(
+  node: ComponentNode,
+  snapshot: StyleTransferSnapshot,
+  devices: readonly ResponsiveDevice[],
+  onDeviceEffect?: StyleTransferDeviceEffect,
+): Pick<ComponentUpdate, 'style' | 'responsiveStyles'> | undefined {
+  let projected = node
+  const layers: Pick<ComponentUpdate, 'style' | 'responsiveStyles'> = {}
+  for (const device of styleTransferDeviceOrder) {
+    if (!devices.includes(device) || isSource(node, snapshot, device)) continue
+    const changes = styleTransferChanges(snapshot.values, projected, device, snapshot.selected)
+    if (!Object.keys(changes).length) {
+      if (
+        onDeviceEffect &&
+        projected !== node &&
+        Object.keys(styleTransferChanges(snapshot.values, node, device, snapshot.selected)).length
+      )
+        onDeviceEffect(device, 'inherit')
+      continue
+    }
+    onDeviceEffect?.(device, 'write')
+    if (device === 'desktop') {
+      layers.style = changes
+      projected = { ...projected, style: mergeStyle(projected.style, changes, true) }
+    } else {
+      ;(layers.responsiveStyles ??= {})[device] = changes
+      projected = {
+        ...projected,
+        responsiveStyles: mergeResponsiveStyles(
+          projected.responsiveStyles,
+          { [device]: changes },
+          true,
+        ),
+      }
+    }
+  }
+  return layers.style || layers.responsiveStyles ? layers : undefined
+}
+
 export function visitStyleComponents(
   root: ComponentNode,
   options: StyleTreeOptions,
@@ -135,13 +181,20 @@ export function visitStyleComponents(
 export function collectStyleTransferTargets(
   root: ComponentNode,
   snapshot: StyleTransferSnapshot,
-  device: ResponsiveDevice,
+  device: ResponsiveDevice | readonly ResponsiveDevice[],
   options: ComponentDisplayNameOptions = {},
 ): StyleTransferTarget[] {
   const targets: StyleTransferTarget[] = []
   visitStyleComponents(root, options, (node, name, path, locked) => {
     const type = layerResultKindLabel(node, layerKind(node, options.richText), options.i18n)
-    const status = styleTransferTargetStatus(node, locked, snapshot, device)
+    const status =
+      typeof device === 'string'
+        ? styleTransferTargetStatus(node, locked, snapshot, device)
+        : locked
+          ? 'locked'
+          : styleTransferLayers(node, snapshot, device)
+            ? 'ready'
+            : 'same'
     targets.push({
       id: node.id,
       name,
@@ -164,6 +217,36 @@ export function filterStyleTransferTargets(
     : targets
 }
 
+export function previewSelectedStyle(
+  root: ComponentNode,
+  id: string,
+  snapshot: StyleTransferSnapshot,
+  device: ResponsiveDevice,
+  options: ComponentDisplayNameOptions,
+) {
+  const path = findComponentPath(root, id)
+  const node = path.at(-1)
+  if (!node || path.some((part) => part.locked)) return
+  const changes = styleTransferChanges(snapshot.values, node, device, snapshot.selected)
+  if (!Object.keys(changes).length) return
+  const label = path
+    .map((part) => componentDisplayName(part, { ...options, root: part === root }))
+    .join(' › ')
+  return { target: { id, path: label }, changes }
+}
+
+export function writeStyleTransferChanges(
+  engine: Engine,
+  id: string,
+  device: ResponsiveDevice,
+  changes: Style,
+): void {
+  engine.update(id, {
+    ...(device === 'desktop' ? { style: changes } : { responsiveStyles: { [device]: changes } }),
+    appendStyleDeclarations: true,
+  })
+}
+
 export function collectStyleTransferUpdates(
   root: ComponentNode,
   snapshot: StyleTransferSnapshot,
@@ -177,6 +260,26 @@ export function collectStyleTransferUpdates(
     if (ids.has(node.id) && !isSource(node, snapshot, device)) {
       const changes = styleTransferChanges(snapshot.values, node, device, snapshot.selected)
       if (Object.keys(changes).length) updates.set(node.id, changes)
+    }
+    if (hasStyleTransferChildren(node, options)) node.children!.forEach(visit)
+  }
+  if (ids.size && snapshot.selected.size) visit(root)
+  return updates
+}
+
+export function collectStyleTransferLayers(
+  root: ComponentNode,
+  snapshot: StyleTransferSnapshot,
+  devices: readonly ResponsiveDevice[],
+  ids: ReadonlySet<string>,
+  options: StyleTransferUpdateOptions & { onDeviceEffect?: StyleTransferDeviceEffect } = {},
+) {
+  const updates = new Map<string, NonNullable<ReturnType<typeof styleTransferLayers>>>()
+  function visit(node: ComponentNode) {
+    if (node.locked || options.acceptsBranch?.(node) === false) return
+    if (ids.has(node.id)) {
+      const layers = styleTransferLayers(node, snapshot, devices, options.onDeviceEffect)
+      if (layers) updates.set(node.id, layers)
     }
     if (hasStyleTransferChildren(node, options)) node.children!.forEach(visit)
   }
@@ -215,12 +318,7 @@ export function applyStyleTransferTargets(
         continue
       const changes = changesFor(target)
       if (!Object.keys(changes).length) continue
-      engine.update(id, {
-        ...(device === 'desktop'
-          ? { style: changes }
-          : { responsiveStyles: { [device]: changes } }),
-        appendStyleDeclarations: true,
-      })
+      writeStyleTransferChanges(engine, id, device, changes)
       written.add(id)
     }
   })

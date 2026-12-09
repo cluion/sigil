@@ -92,7 +92,7 @@ describe('native inline text emphasis', () => {
     expect(engine.getTree()).toBe(before)
     expect(engine.canUndo()).toBe(false)
   })
-  it.each(['strong', 'em'] as const)(
+  it.each(['strong', 'em', 'u', 's', 'mark'] as const)(
     'formats a selected part of a draft with <%s> and keeps the authored element and undo point',
     (mark) => {
       const tail: ComponentNode = {
@@ -109,6 +109,9 @@ describe('native inline text emphasis', () => {
       expect(inlineTextMarkStates(beforeTyping, title.id, selection)).toEqual({
         strong: 'off',
         em: 'off',
+        u: 'off',
+        s: 'off',
+        mark: 'off',
       })
       const result = applyInlineTextMark(engine, title.id, selection, mark)!
       expect(result.changedId).toBe(title.id)
@@ -156,6 +159,9 @@ describe('native inline text emphasis', () => {
     expect(inlineTextMarkStates(engine.getTree(), italic.id, italic.selection)).toEqual({
       strong: 'on',
       em: 'on',
+      u: 'off',
+      s: 'off',
+      mark: 'off',
     })
     const cleared = applyInlineTextMark(engine, italic.id, italic.selection, 'strong')!
     expect(cleared.changedId).toBe(bold.id)
@@ -163,6 +169,9 @@ describe('native inline text emphasis', () => {
     expect(inlineTextMarkStates(engine.getTree(), cleared.id, cleared.selection)).toEqual({
       strong: 'off',
       em: 'on',
+      u: 'off',
+      s: 'off',
+      mark: 'off',
     })
     expect(findNode(engine.getTree(), title.id)!.attributes).toEqual(anchor.attributes)
     expect(toHTML(engine.toJSON())).toContain(
@@ -173,6 +182,9 @@ describe('native inline text emphasis', () => {
     expect(inlineTextMarkStates(engine.getTree(), one.id, one.selection)).toEqual({
       strong: 'off',
       em: 'off',
+      u: 'off',
+      s: 'off',
+      mark: 'off',
     })
     engine.undo()
     expect(toHTML(engine.toJSON())).toContain('<em>報名說明</em>')
@@ -218,6 +230,56 @@ describe('native inline text emphasis', () => {
     expect(engine.getTree()).toBe(result.after)
   })
 
+  it('clears all supported marks from the selected letters in one undoable write', () => {
+    const source = { ...marked, tagName: 'mark', attributes: { id: 'highlight' } }
+    const link: ComponentNode = {
+      id: 'register',
+      type: 'text',
+      tagName: 'a',
+      attributes: { href: '#signup', target: '_blank', rel: 'noopener' },
+      children: [
+        {
+          id: 'underline',
+          type: 'text',
+          tagName: 'u',
+          children: [{ id: 'strike', type: 'text', tagName: 's', children: [source] }],
+        },
+      ],
+    }
+    const owner: ComponentNode = {
+      ...title,
+      tagName: 'b',
+      content: '請看',
+      children: [{ id: 'italic', type: 'text', tagName: 'i', children: [link] }],
+    }
+    const engine = setup(owner)
+    engine.select(source.id)
+    const before = engine.getTree()
+    const cleared = applyInlineTextMark(engine, source.id, pick(source.content!, 1, 3), 'clear')!
+    expect(cleared.selection).toEqual(pick('乙丙'))
+    expect(inlineTextMarkStates(cleared.after, cleared.id, cleared.selection)).toEqual({
+      strong: 'off',
+      em: 'off',
+      u: 'off',
+      s: 'off',
+      mark: 'off',
+    })
+    expect(findNode(cleared.after, owner.id)).toMatchObject({ tagName: 'span', className: 'lead' })
+    expect(findNode(cleared.after, source.id)?.attributes).toBe(source.attributes)
+    expect(findNode(cleared.after, link.id)?.attributes).toBe(link.attributes)
+    expect(toHTML(engine.toJSON())).toContain(
+      '<b><i><u><s><mark>甲</mark></s></u></i></b><span>乙丙</span><b><i><u><s><mark>丁</mark></s></u></i></b>',
+    )
+    engine.select(cleared.id)
+    expect(applyInlineTextMark(engine, cleared.id, cleared.selection, 'clear')).toBeUndefined()
+    expect(engine.getTree()).toBe(cleared.after)
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
+    engine.redo()
+    expect(engine.getTree()).toBe(cleared.after)
+  })
+
   it('preserves the native button and recognizes semantic tags from the component registry', () => {
     const button = { id: 'b', type: 'button', content: '前往報名' }
     const engine = setup(button)
@@ -254,6 +316,9 @@ describe('native inline text emphasis', () => {
       expect(inlineTextMarkStates(engine.getTree(), title.id, range)).toEqual({
         strong: undefined,
         em: undefined,
+        u: undefined,
+        s: undefined,
+        mark: undefined,
       })
       expect(applyInlineTextMark(engine, title.id, range, 'em')).toBeUndefined()
     }
@@ -280,6 +345,8 @@ describe('native inline text emphasis', () => {
       inlineTextMarkStates(engine.getTree(), marked.id, pick(marked.content!)).strong,
     ).toBeUndefined()
     expect(applyInlineTextMark(engine, marked.id, pick(marked.content!), 'strong')).toBeUndefined()
+    expect(applyInlineTextMark(engine, marked.id, pick(marked.content!), 'clear')).toBeUndefined()
+    expect(engine.canUndo()).toBe(false)
   })
 
   it('abandons a structural write when a host changes the document during the typing checkpoint', () => {

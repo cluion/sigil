@@ -1,8 +1,12 @@
-import type {
-  AssetItem,
-  ComponentNode,
-  ResponsiveDevice,
-  RichTextResolver,
+import {
+  findResponsivePictureSource,
+  readResponsiveImageSource,
+  type AssetItem,
+  type ComponentNode,
+  type ImageSourceDevice,
+  type ResponsiveDevice,
+  type RichTextResolver,
+  type SigilDoc,
 } from '@cluion/sigil-core'
 import {
   documentTag,
@@ -13,21 +17,41 @@ import {
 import { isCanvasPickableBranch } from './device-compare-target.js'
 import { blockedBySettings } from './device-visibility.js'
 import { attribute } from './link-destination.js'
-import { mobileSourceUrl } from './mobile-image-source.js'
+
+export type PageImageVariant = 'default' | ImageSourceDevice
 
 export interface PageImageLocation {
   componentId?: string
   label?: string
   path?: string
   alt?: string
-  variant: 'default' | 'mobile' | 'both'
+  variant: PageImageVariant | 'both' | 'multiple'
+  variants?: readonly PageImageVariant[]
+}
+
+export function pageImageLocationVariants(
+  location: PageImageLocation,
+): readonly PageImageVariant[] {
+  if (location.variant === 'both') return ['default', 'mobile']
+  if (location.variant === 'multiple') return location.variants ?? []
+  return [location.variant]
 }
 
 /** Resolve the destination before closing the picker, then navigate once the canvas is active. */
 export type PreparePageImageLocation = (
   location: PageImageLocation,
   url: string,
-) => { device: ResponsiveDevice; reveal(): void } | undefined
+) =>
+  | { device: ResponsiveDevice; reveal(): void; preview?(): PageImageLocationPreview | undefined }
+  | undefined
+
+export interface PageImageLocationPreview extends Pick<SigilDoc, 'meta' | 'stylesheets'> {
+  root: ComponentNode
+  node: ComponentNode
+  canvasFrame: HTMLIFrameElement
+  device: ResponsiveDevice
+  width: number
+}
 
 export interface PageImage extends AssetItem {
   uses: number
@@ -47,8 +71,18 @@ function managed(node: ComponentNode, richText?: RichText) {
   )
 }
 
-function authoredMobileUrl(source?: ComponentNode, richText?: RichText): string | null {
-  return source && !managed(source, richText) ? mobileSourceUrl(source) : null
+function imageSources(image: ComponentNode, picture?: ComponentNode, richText?: RichText) {
+  const result = new Map<PageImageVariant, { url: string; id: string }>()
+  const fallback = attribute(image, 'src')
+  if (fallback?.trim()) result.set('default', { url: fallback, id: image.id })
+  if (picture) {
+    for (const device of ['mobile', 'tablet'] as const) {
+      const source = findResponsivePictureSource(picture, device)
+      const url = readResponsiveImageSource(source)?.url
+      if (source && url && !managed(source, richText)) result.set(device, { url, id: source.id })
+    }
+  }
+  return result
 }
 
 export function pageImageLocationDevice(
@@ -63,24 +97,29 @@ export function pageImageLocationDevice(
   const image = path.at(-1)
   if (!image || documentTag(image) !== 'img' || path.some((node) => managed(node, richText))) return
   const picture = path.at(-2)
-  const mobile =
+  const sources = imageSources(
+    image,
     picture && documentTag(picture) === 'picture' && picture.children?.at(-1) === image
-      ? authoredMobileUrl(picture.children[0], richText)
-      : null
-  const fallback = attribute(image, 'src')
-  if (
-    (location.variant !== 'default' && mobile !== url) ||
-    (location.variant !== 'mobile' && fallback !== url)
+      ? picture
+      : undefined,
+    richText,
   )
-    return
+  const variants = pageImageLocationVariants(location)
+  if (variants.some((variant) => sources.get(variant)?.url !== url)) return
 
-  return [current, ...pageDevices.filter((device) => device !== current)].find(
-    (device) =>
-      (device === 'mobile' ? (mobile ?? fallback) : fallback) === url &&
-      (location.variant !== 'mobile' || device === 'mobile') &&
+  return [current, ...pageDevices.filter((device) => device !== current)].find((device) => {
+    const variant =
+      device === 'mobile' && sources.has('mobile')
+        ? 'mobile'
+        : device !== 'desktop' && sources.has('tablet')
+          ? 'tablet'
+          : 'default'
+    return (
+      variants.includes(variant) &&
       path.every((node) => isCanvasPickableBranch(node, device)) &&
-      !blockedBySettings(path, device),
-  )
+      !blockedBySettings(path, device)
+    )
+  })
 }
 
 function filename(src: string, forGallery = false): string {
@@ -121,7 +160,8 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
       const file = filename(url)
       source = {
         id,
-        name: (variant === 'mobile' && file) || label || alt || file || id,
+        name:
+          ((variant === 'mobile' || variant === 'tablet') && file) || label || alt || file || id,
         locations: [],
         terms: new Set(file ? [file] : []),
       }
@@ -132,22 +172,27 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
     if (alt) source.terms.add(alt)
     if (path) source.terms.add(path)
   }
-  function visit(node: ComponentNode, mobileSource?: ComponentNode): void {
+  function visit(node: ComponentNode, picture?: ComponentNode): void {
     if (managed(node, richText)) return
     const tag = documentTag(node)
     if (tag === 'img') {
-      const src = attribute(node, 'src')
-      const mobile = authoredMobileUrl(mobileSource, richText)
       const location = {
         componentId: node.id,
         label: node.name?.trim() || undefined,
         path: ancestors.length ? ancestors.join(' › ') : undefined,
         alt: attribute(node, 'alt')?.trim(),
       }
-      if (src?.trim())
-        add(src, node.id, { ...location, variant: src === mobile ? 'both' : 'default' })
-      if (mobileSource && mobile && mobile !== src)
-        add(mobile, mobileSource.id, { ...location, variant: 'mobile' })
+      const byUrl = new Map<string, { id: string; variants: PageImageVariant[] }>()
+      for (const [variant, { url, id }] of imageSources(node, picture, richText)) {
+        const existing = byUrl.get(url)
+        if (existing) existing.variants.push(variant)
+        else byUrl.set(url, { id, variants: [variant] })
+      }
+      for (const [url, { id, variants }] of byUrl) {
+        if (variants.length === 1) add(url, id, { ...location, variant: variants[0]! })
+        else if (!variants.includes('tablet')) add(url, id, { ...location, variant: 'both' })
+        else add(url, id, { ...location, variant: 'multiple', variants })
+      }
       return
     }
     if (hasDocumentChildren(tag)) {
@@ -156,7 +201,7 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
       if (label) ancestors.push(label)
       const children = node.children ?? []
       const last = tag === 'picture' ? children.at(-1) : undefined
-      for (const child of children) visit(child, child === last ? children[0] : undefined)
+      for (const child of children) visit(child, child === last ? node : undefined)
       if (label) ancestors.pop()
     }
   }

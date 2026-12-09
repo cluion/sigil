@@ -77,6 +77,68 @@ it('單張快速上傳也能在宿主無法描述錯誤時重試並選用', asyn
   expect(upload.mock.calls[0]![0]).toBe(upload.mock.calls[1]![0])
 })
 
+it('一次重試可恢復的檔案，排在待傳列後並保留成功與需要換檔的結果', async () => {
+  let finish!: (item: AssetItem) => void
+  const attempted = new WeakSet<File>()
+  const unsupported = new Error('unsupported')
+  const upload = vi.fn<NonNullable<AssetStore['upload']>>((file) => {
+    if (file.name === 'unsupported.jpg') throw unsupported
+    if (file.name.startsWith('retry-') && !attempted.has(file)) {
+      attempted.add(file)
+      throw new Error('offline')
+    }
+    if (file.name === 'active.jpg')
+      return new Promise((resolve) => {
+        finish = resolve
+      })
+    return imported(file.name)
+  })
+  const { dialog, button, choose, onPick } = mount({
+    list: () => [],
+    upload,
+    describeUploadError(error) {
+      if (error === unsupported) return { retryable: false, message: '請使用支援的圖片格式' }
+    },
+  })
+  const names = [
+    'retry-a.jpg',
+    'ready.jpg',
+    'retry-b.jpg',
+    'unsupported.jpg',
+    'active.jpg',
+    'waiting.jpg',
+  ]
+  choose(...names)
+  await vi.waitFor(() => expect(finish).toBeTypeOf('function'))
+  const batch = dialog.querySelector('.sigil-media-batch')!
+  const summary = batch.querySelector<HTMLElement>('[role=status]')!
+  const retry = button('.sigil-media-batch-retry-failed')
+  expect(retry.textContent).toBe('重試 2 個失敗檔案')
+  expect(retry.hidden).toBe(false)
+  const requestNames = () => upload.mock.calls.map(([file]) => file.name)
+  expect(requestNames()).toEqual(names.slice(0, 5))
+  retry.focus()
+  retry.click()
+  expect(retry.hidden).toBe(true)
+  expect(document.activeElement).toBe(summary)
+  retry.click()
+  expect(batch.querySelectorAll('[data-upload-state=queued]')).toHaveLength(3)
+  expect(requestNames()).toEqual(names.slice(0, 5))
+  finish(imported('active.jpg'))
+  await vi.waitFor(() => expect(summary.textContent).toBe('已上傳 5 / 6 · 1 個失敗'))
+  expect(requestNames()).toEqual([...names, 'retry-a.jpg', 'retry-b.jpg'])
+  expect(upload.mock.calls[6]![0]).toBe(upload.mock.calls[0]![0])
+  expect(upload.mock.calls[7]![0]).toBe(upload.mock.calls[2]![0])
+  expect(
+    [...batch.querySelectorAll('.sigil-media-batch-name')].map((el) => el.textContent),
+  ).toEqual(names)
+  expect(batch.querySelector('[data-upload-state=failed]')?.textContent).toContain(
+    '請使用支援的圖片格式',
+  )
+  expect(batch.querySelectorAll('[data-batch-action=retry]')).toHaveLength(0)
+  expect(onPick).not.toHaveBeenCalled()
+})
+
 it('有檔案仍在等候時，快速點選先開大圖，明確確認才套用並停止尚未送出的照片', async () => {
   let finish!: (item: AssetItem) => void
   const upload = vi.fn<NonNullable<AssetStore['upload']>>(

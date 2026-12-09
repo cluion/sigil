@@ -7,11 +7,16 @@ import {
   spreadsheetFilename,
   spreadsheetRows,
   spreadsheetTextValue,
+  writeSpreadsheetCsv,
   writeSpreadsheetTsv,
   type SpreadsheetRegion,
 } from './data-table-spreadsheet-export.js'
 import { uiText } from './i18n.js'
-import { copySpreadsheetText, downloadSpreadsheetText } from './spreadsheet-tsv.js'
+import {
+  copySpreadsheetText,
+  downloadSpreadsheetText,
+  type SpreadsheetFormat,
+} from './spreadsheet-tsv.js'
 
 const words = {
   exportScope: ['選擇輸出範圍', 'Choose what to export'],
@@ -326,14 +331,16 @@ export function createDataTableCopyView({
         output.select()
       }
     },
-    download() {
+    download(format: SpreadsheetFormat) {
       if (!available() || !region) return
       const draft = getDraft()
+      const write = format === 'csv' ? writeSpreadsheetCsv : writeSpreadsheetTsv
       if (
         !downloadSpreadsheetText(
           el,
-          writeSpreadsheetTsv(draft, region),
-          spreadsheetFilename(draft.caption),
+          write(draft, region),
+          spreadsheetFilename(draft.caption, 'data-table', format),
+          format,
         )
       ) {
         notice = 'failed'

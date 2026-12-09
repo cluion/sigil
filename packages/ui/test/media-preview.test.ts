@@ -43,6 +43,7 @@ function setup() {
   const figure = (kind = 'candidate') =>
     preview.el.querySelector<HTMLElement>('[data-media-preview-photo="' + kind + '"]')!
   const image = (kind?: string) => figure(kind).querySelector('img')!
+  const zoom = preview.el.querySelector<HTMLSelectElement>('.sigil-media-preview-zoom select')!
   function loaded(img: HTMLImageElement, width: number, height: number) {
     Object.defineProperties(img, {
       naturalWidth: { value: width },
@@ -54,7 +55,7 @@ function setup() {
     preview.destroy()
     preview.el.remove()
   })
-  return { preview, button, figure, image, loaded, onPick, onBack, onStep, i18n }
+  return { preview, button, figure, image, zoom, loaded, onPick, onBack, onStep, i18n }
 }
 
 it('明確開啟才讀原圖，失敗可重試，已離開的原圖不能回寫新選擇', () => {
@@ -87,13 +88,13 @@ it('明確開啟才讀原圖，失敗可重試，已離開的原圖不能回寫�
 })
 
 it('比較沿用同一張現用圖，個別失敗不影響候選；切換到現用圖時只顯示一張', () => {
-  const { preview, button, image, figure, loaded, onPick, i18n } = setup()
+  const { preview, button, image, figure, zoom, loaded, onPick, i18n } = setup()
   preview.show(first)
   loaded(image(), 960, 800)
   button('compare').click()
   const current = image('current')
   expect(current.getAttribute('src')).toBe(original.item.url)
-  expect(button('zoom').hidden).toBe(true)
+  expect(zoom.value).toBe('fit')
   preview.show(second)
   expect(image('current')).toBe(current)
   current.dispatchEvent(new Event('error'))
@@ -116,20 +117,23 @@ it('比較沿用同一張現用圖，個別失敗不影響候選；切換到現�
 })
 
 it('原尺寸圖片區的方向鍵保留給平移，Esc 退回縮放，拒絕套用時仍可返回', () => {
-  const { preview, button, image, loaded, onPick, onStep, onBack } = setup()
+  const { preview, button, image, zoom, loaded, onPick, onStep, onBack } = setup()
   preview.show(second)
   loaded(image(), 1200, 800)
-  button('zoom').click()
-  const stage = image().parentElement!
+  zoom.value = '1'
+  zoom.dispatchEvent(new Event('change', { bubbles: true }))
+  const stage = image().closest<HTMLElement>('.sigil-media-preview-stage')!
+  stage.focus()
   expect(document.activeElement).toBe(stage)
-  expect(stage.hasAttribute('data-actual-size')).toBe(true)
+  expect(stage.hasAttribute('data-media-zoomed')).toBe(true)
   stage.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
   expect(onStep).not.toHaveBeenCalled()
   const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
   stage.dispatchEvent(esc)
   expect(esc.defaultPrevented).toBe(true)
-  expect(document.activeElement).toBe(button('zoom'))
-  button('zoom').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+  expect(document.activeElement).toBe(zoom)
+  expect(zoom.value).toBe('fit')
+  button('next').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
   expect(onStep).toHaveBeenCalledExactlyOnceWith(1)
   expect(onBack).not.toHaveBeenCalled()
   button('pick').focus()
@@ -140,6 +144,28 @@ it('原尺寸圖片區的方向鍵保留給平移，Esc 退回縮放，拒絕套
   expect(onPick).not.toHaveBeenCalled()
   button('back').click()
   expect(onBack).toHaveBeenCalledOnce()
+})
+
+it('同位置比較可以查看載入失敗的原圖，返回候選圖前不會套用', () => {
+  const { preview, button, image, figure, loaded, onPick } = setup()
+  preview.show(first)
+  const candidate = image()
+  loaded(candidate, 1200, 800)
+  button('compare').click()
+  image('current').dispatchEvent(new Event('error'))
+  button('flip-comparison').click()
+  button('swap-photo').click()
+  expect(figure().inert).toBe(true)
+  expect(figure('current').inert).toBe(false)
+  expect(figure('current').textContent).toContain('無法載入原圖')
+  button('pick').dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  expect(onPick).not.toHaveBeenCalled()
+  button('swap-photo').click()
+  expect(figure().inert).toBe(false)
+  expect(figure('current').inert).toBe(true)
+  expect(image()).toBe(candidate)
+  button('pick').click()
+  expect(onPick).toHaveBeenCalledExactlyOnceWith(first.item)
 })
 
 it('5000 個節點可找到最後一處圖片，並限制使用位置清單的掛載數', () => {
@@ -178,14 +204,14 @@ it('5000 個節點可找到最後一處圖片，並限制使用位置清單的�
 })
 
 it('切換圖片時，載入中或隱藏的操作將焦點留在可用的預覽控制項', () => {
-  const { preview, button, image, loaded } = setup()
+  const { preview, button, image, zoom, loaded } = setup()
   preview.show(first)
   loaded(image(), 1200, 800)
   button('pick').focus()
   preview.show(second)
   expect(document.activeElement).toBe(button('next'))
   loaded(image(), 1200, 600)
-  button('zoom').focus()
+  zoom.focus()
   preview.show(first)
   expect(document.activeElement).toBe(button('back'))
   button('compare').click()
@@ -193,4 +219,41 @@ it('切換圖片時，載入中或隱藏的操作將焦點留在可用的預覽�
   preview.show(original)
   expect(button('compare').hidden).toBe(true)
   expect(document.activeElement).toBe(button('back'))
+})
+
+it('保留比較基準並用檔名區分同名圖片，切換基準與現用圖時仍套用候選圖', () => {
+  const { preview, button, figure, image, zoom, loaded, onPick } = setup()
+  preview.show(first)
+  loaded(image(), 1200, 800)
+  button('set-reference').click()
+  expect(image('current')).toBeNull()
+  expect(preview.getReferenceCaption()).toBe('比較基準 · 會場 · 入口.webp')
+  preview.hide()
+  preview.show(second)
+  expect(image('current').getAttribute('src')).toBe(first.item.url)
+  loaded(image('current'), 1200, 800)
+  loaded(image(), 800, 1200)
+  expect(figure('current').querySelector('figcaption')?.textContent).toContain('入口.webp')
+  expect(button('compare-reference').getAttribute('aria-pressed')).toBe('true')
+  zoom.value = '2'
+  zoom.dispatchEvent(new Event('change', { bubbles: true }))
+  preview.show(first)
+  expect(image('current')).toBeNull()
+  expect(zoom.value).toBe('2')
+  preview.show(second)
+  loaded(image(), 800, 1200)
+  expect(zoom.value).toBe('2')
+  expect(image('current').getAttribute('src')).toBe(first.item.url)
+  button('compare').click()
+  expect(image('current').getAttribute('src')).toBe(original.item.url)
+  expect(button('compare-reference').getAttribute('aria-pressed')).toBe('false')
+  button('compare-reference').click()
+  expect(image('current').getAttribute('src')).toBe(first.item.url)
+  button('clear-reference').click()
+  expect(image('current')).toBeNull()
+  expect(preview.getReferenceCaption()).toBe('')
+  expect(document.activeElement).toBe(button('set-reference'))
+  expect(onPick).not.toHaveBeenCalled()
+  button('pick').click()
+  expect(onPick).toHaveBeenCalledExactlyOnceWith(second.item)
 })

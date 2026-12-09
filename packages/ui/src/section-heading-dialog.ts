@@ -8,8 +8,11 @@ import {
 import { componentDisplayName } from './component-name.js'
 import { headingLevelDialogStyles } from './heading-level-dialog.js'
 import {
+  createSelectedHeadingPreview,
   createSectionHeadingPreview,
+  readSelectedHeadingLevels,
   readSectionHeadingLevels,
+  type SelectedHeadingLevels,
   type SectionHeadingLevels,
 } from './heading-level-review.js'
 import { subscribeLocale, uiText } from './i18n.js'
@@ -17,6 +20,7 @@ import { subscribeLocale, uiText } from './i18n.js'
 const copy = {
   title: ['調整章節層級', 'Change section heading levels'],
   level: ['章節的新層級', 'New section level'],
+  choose_level: ['選擇層級', 'Choose a level'],
   headings: ['章節標題（{count}）', 'Section headings ({count})'],
   scope: ['這些標題的層級會在所有裝置一起變更。', 'These headings change level on every device.'],
   impacts: ['套用後可能新增的跳級', 'New level gaps after applying'],
@@ -37,15 +41,29 @@ const copy = {
   apply: ['套用章節層級', 'Apply section levels'],
 } as const
 
-export function openSectionHeadingDialog(opts: {
+const selectedCopy: Partial<Record<keyof typeof copy, readonly [string, string]>> = {
+  title: ['批次調整標題層級', 'Set heading level for selected layers'],
+  level: ['所選標題的新層級', 'New heading level'],
+  headings: ['所選標題（{count}）', 'Selected headings ({count})'],
+  stale: [
+    '頁面內容或所選標題已變更。請關閉後重新開啟。',
+    'The page or selected headings changed. Close and reopen to review them.',
+  ],
+  apply: ['套用標題層級', 'Apply heading level'],
+}
+
+type HeadingLevels = SectionHeadingLevels | SelectedHeadingLevels
+type HeadingLevelsOptions = {
   engine: Engine
-  scope: SectionHeadingLevels
   trigger: HTMLElement
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   onClose?(applied: boolean): void
-}): () => void {
+} & ({ scope: SectionHeadingLevels } | { scope: SelectedHeadingLevels; isCurrent(): boolean })
+
+export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void {
   const { engine, scope, trigger, i18n, richText } = opts
+  const section = 'selectionId' in scope ? scope : undefined
   const doc = trigger.ownerDocument
   const events = new AbortController()
   const { signal } = events
@@ -75,14 +93,23 @@ export function openSectionHeadingDialog(opts: {
   const field = doc.createElement('label')
   const caption = doc.createElement('span')
   const level = doc.createElement('select')
+  const first = scope.headings[0]?.level
+  const initialLevel =
+    section?.level ??
+    (first && scope.headings.every((heading) => heading.level === first) ? first : 0)
+  const placeholder = initialLevel === 0 ? doc.createElement('option') : undefined
+  if (placeholder) {
+    placeholder.value = ''
+    level.append(placeholder)
+  }
   for (let candidate = 1; candidate <= 6; candidate++) {
     const item = doc.createElement('option')
     item.textContent = 'H' + candidate
     item.value = String(candidate)
-    item.disabled = candidate > scope.maximum
+    item.disabled = candidate > (section?.maximum ?? 6)
     level.append(item)
   }
-  level.value = String(scope.level)
+  level.value = initialLevel ? String(initialLevel) : ''
   field.append(caption, level)
   const note = doc.createElement('p')
   const list = doc.createElement('ul')
@@ -105,7 +132,12 @@ export function openSectionHeadingDialog(opts: {
   body.append(field, note, context, list, more, impact, status)
   footer.append(cancel, apply)
   dialog.append(style, header, body, footer)
-  const plan = createSectionHeadingPreview(scope, richText)
+  function previewPlan(current: HeadingLevels) {
+    return 'selectionId' in current
+      ? createSectionHeadingPreview(current, richText)
+      : createSelectedHeadingPreview(current, richText)
+  }
+  const plan = previewPlan(scope)
   let limit = 32
   let preview: ReturnType<typeof plan>
   let stale = false
@@ -115,19 +147,22 @@ export function openSectionHeadingDialog(opts: {
   function t(key: keyof typeof copy): string {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
-    return uiText(i18n, 'section_levels.' + key, copy[key][/^en(?:-|$)/i.test(locale) ? 1 : 0])
+    const selected = !section && selectedCopy[key]
+    const prefix = selected ? 'selected_heading_levels.' : 'section_levels.'
+    return uiText(i18n, prefix + key, (selected || copy[key])[/^en(?:-|$)/i.test(locale) ? 1 : 0])
   }
   function current() {
     return (
       trigger.isConnected &&
       !trigger.closest('[inert]') &&
       engine.getTree() === scope.root &&
-      engine.getSelection() === scope.selectionId
+      ('isCurrent' in opts ? opts.isCurrent() : engine.getSelection() === section?.selectionId)
     )
   }
   function render() {
     title.textContent = t('title')
     caption.textContent = t('level')
+    if (placeholder) placeholder.textContent = t('choose_level')
     note.textContent = t('scope')
     context.textContent = t('headings').replace('{count}', String(scope.headings.length))
     list.setAttribute('aria-label', context.textContent)
@@ -166,7 +201,7 @@ export function openSectionHeadingDialog(opts: {
     apply.disabled = stale || !preview
     status.textContent = stale
       ? t('stale')
-      : Number(level.value) !== scope.level && !preview
+      : Number(level.value) !== initialLevel && !preview
         ? t('unavailable')
         : ''
     status.hidden = !status.textContent
@@ -221,19 +256,24 @@ export function openSectionHeadingDialog(opts: {
       if (working || !preview || !checkCurrent()) return
       working = true
       try {
-        const fresh = readSectionHeadingLevels(
-          scope.root,
-          scope.headings[0]!.node.id,
-          scope.selectionId,
-          richText,
-        )
+        const fresh =
+          'selectionId' in scope
+            ? readSectionHeadingLevels(
+                scope.root,
+                scope.headings[0]!.node.id,
+                scope.selectionId,
+                richText,
+              )
+            : readSelectedHeadingLevels(
+                scope.root,
+                scope.parentId,
+                scope.headings.map(({ node }) => node.id),
+                richText,
+              )
         const sameScope =
           fresh?.headings.length === scope.headings.length &&
           fresh.headings.every((heading, index) => heading.node === scope.headings[index]!.node)
-        const next =
-          sameScope && fresh
-            ? createSectionHeadingPreview(fresh, richText)(Number(level.value))
-            : undefined
+        const next = sameScope && fresh ? previewPlan(fresh)(Number(level.value)) : undefined
         if (!next || !checkCurrent()) {
           preview = undefined
           render()

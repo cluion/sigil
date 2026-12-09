@@ -12,6 +12,7 @@ import { subscribeLocale, uiText } from './i18n.js'
 import {
   applyLinkRepair,
   inspectLinkRepairs,
+  linkRepairSourceDevices,
   type LinkRepairGroup,
   type LinkRepairTarget,
 } from './link-repair.js'
@@ -19,7 +20,7 @@ import { highlightSearchText, normalizeSearchText, searchExcerpt } from './searc
 import { pageDevices } from './component-path.js'
 import { pageLinkSearchKey } from './page-links.js'
 import { deviceLabel } from './style-device.js'
-import { createLinkRepairDestinationPreview } from './link-repair-destination-preview.js'
+import { createLinkRepairPreview } from './link-repair-preview.js'
 
 export interface LinkRepairDialogOptions {
   mount: HTMLElement
@@ -29,6 +30,7 @@ export interface LinkRepairDialogOptions {
   canvasFrame?: HTMLIFrameElement
   getDevice?(): ResponsiveDevice
   initialGroupQuery?: string
+  initialGroupDevice?: ResponsiveDevice
   trigger?: HTMLElement
   onClose?(reason: 'done' | 'dismiss'): void
 }
@@ -44,10 +46,39 @@ const copy = {
   count: ['{n} 個連結', '{n} links'],
   single: ['1 個連結', '1 link'],
   sources: ['查看 {count} 的來源', 'Review sources for {count}'],
+  previewSource: ['預覽', 'Preview'],
+  previewSourceName: ['預覽來源「{name}」', 'Preview source “{name}”'],
+  sourcePreviewTitle: ['預覽連結來源', 'Preview link source'],
+  backToSources: ['返回來源', 'Back to sources'],
+  chooseSources: ['選擇來源 · 已選 {n} / {total}', 'Choose sources · {n} of {total} selected'],
+  selectedSources: ['來源 · 已選 {n} / {total}', 'Sources · {n} of {total} selected'],
+  selectAllSources: ['全選', 'Select all'],
+  selectMatchingSources: ['只選符合項目 ({n})', 'Select matches ({n})'],
+  selectEditableSources: ['只選可編輯項目 ({n})', 'Select editable ({n})'],
+  selectEditableMatches: ['只選符合且可編輯的項目 ({n})', 'Select editable matches ({n})'],
+  noSourcesSelected: ['請至少選取一個來源。', 'Select at least one source.'],
+  lockedSelection: [
+    '取消勾選已鎖定的來源，即可改指其他連結。',
+    'Clear locked sources to update the other links.',
+  ],
   unnamed: ['未命名連結', 'Untitled link'],
   search: ['搜尋目的區段', 'Search destinations'],
   groupSearch: ['搜尋待修復的網址或連結來源', 'Search addresses or source links to repair'],
   groupPlaceholder: ['網址片段、按鈕文字或來源區段', 'Fragment, link text or source section'],
+  groupReason: ['問題類型', 'Issue type'],
+  allReasons: ['所有問題', 'All issues'],
+  missingFilter: ['找不到目的地', 'Missing'],
+  hiddenFilter: ['目的地已隱藏', 'Hidden'],
+  missingReason: ['找不到目的地', 'Missing destination'],
+  groupDevice: ['受影響裝置', 'Affected device'],
+  allDevices: ['所有裝置', 'All devices'],
+  groupResults: ['符合 {n} / {total} 個目的地', '{n} of {total} destinations'],
+  resetGroupFilters: ['清除搜尋與篩選', 'Clear search and filters'],
+  matchedCount: ['{matched} / {total} 個連結', '{matched} of {total} links'],
+  sourceScope: [
+    '{matching} 符合清單篩選。請核對此群組的全部 {count}。',
+    'Filters match {matching}. Review all {count} in this group.',
+  ],
   noGroups: ['沒有符合的連結群組。', 'No matching link groups.'],
   placeholder: ['名稱、標題或錨點', 'Name, heading or anchor'],
   empty: ['沒有待修復的頁內連結。', 'No page links found to repair.'],
@@ -141,15 +172,29 @@ const styles = `
 .sigil-link-repair-choice strong,.sigil-link-repair-choice small {min-width:0;overflow-wrap:anywhere;}
 .sigil-link-repair-choice small {grid-column:1/-1;color:var(--lr-muted);font-size:.86rem;}
 .sigil-link-repair-choice span:not([class]) {color:var(--lr-muted);font-size:.83rem;}
-.sigil-link-repair-dialog button.sigil-link-repair-original {display:grid;gap:3px;text-align:start;background:var(--lr-fill);overflow-wrap:anywhere;}
+.sigil-link-repair-dialog button.sigil-link-repair-original:not([hidden]) {display:grid;gap:3px;text-align:start;background:var(--lr-fill);overflow-wrap:anywhere;}
 .sigil-link-repair-original small {color:var(--lr-muted);}
 .sigil-link-repair-dialog [data-repair-sources] {border-block:1px solid var(--lr-line);}
 .sigil-link-repair-dialog summary {padding:11px 0;cursor:pointer;overflow-wrap:anywhere;}
 .sigil-link-repair-dialog [data-repair-sources] ul {display:grid;gap:6px;max-height:25dvh;overflow:auto;padding:0 4px 8px;}
 .sigil-link-repair-dialog [data-repair-sources] li {display:grid;overflow-wrap:anywhere;}
+.sigil-link-repair-dialog [data-repair-sources] li:has([data-repair-preview-source]) {grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;}
+.sigil-link-repair-dialog [data-repair-sources] li [data-repair-preview-source] {font-size:.86rem;padding-inline:8px;}
 .sigil-link-repair-dialog [data-repair-sources] small {color:var(--lr-muted);}
 .sigil-link-repair-dialog label {display:grid;gap:4px;}
 .sigil-link-repair-dialog input {width:100%;font-size:1rem;background:var(--lr-surface);border:1px solid var(--lr-line);border-radius:7px;padding:6px 9px;}
+.sigil-link-repair-dialog .sigil-link-repair-source {grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;min-height:44px;padding:4px;border-radius:5px;}
+.sigil-link-repair-source:has(input:enabled) {cursor:pointer;}
+.sigil-link-repair-source:has(input:focus-visible) {outline:2px solid var(--sigil-color-focus,var(--lr-accent));outline-offset:-2px;}
+.sigil-link-repair-source > span,.sigil-link-repair-source-text {display:grid;}
+.sigil-link-repair-dialog [data-repair-sources] input[type=checkbox] {width:1.125rem;height:1.125rem;min-height:0;margin:0;accent-color:var(--lr-accent);}
+.sigil-link-repair-source-actions {display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;padding:0 4px 8px;}
+.sigil-link-repair-dialog .sigil-link-repair-source-actions .sigil-link-repair-source {padding-inline:0 4px;}
+.sigil-link-repair-filters {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.sigil-link-repair-filters select {inline-size:100%;font-size:1rem;background:var(--lr-surface);border:1px solid var(--lr-line);border-radius:7px;padding:6px 8px;}
+.sigil-link-repair-filter-status {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px 8px;}
+.sigil-link-repair-filter-status p,.sigil-link-repair-source-scope {color:var(--lr-muted);overflow-wrap:anywhere;}
+.sigil-link-repair-dialog .sigil-link-repair-source-scope {padding:0 4px 8px;}
 .sigil-link-repair-dialog [data-repair-preview] {display:grid;gap:4px;background:var(--lr-fill);border-inline-start:3px solid var(--lr-accent);border-radius:5px;padding:12px;overflow-wrap:anywhere;}
 .sigil-link-repair-dialog [data-repair-preview] small {color:var(--lr-muted);}
 .sigil-link-repair-dialog [data-repair-destination-preview] {min-width:0;border-block:1px solid var(--lr-line);}
@@ -158,7 +203,10 @@ const styles = `
 .sigil-link-repair-preview-controls select {inline-size:100%;padding:6px 9px;border:1px solid var(--lr-line);border-radius:7px;background:var(--lr-surface);}
 .sigil-link-repair-preview-canvas {height:clamp(172px,33dvh,306px);min-width:0;border:1px solid var(--lr-line);border-radius:6px;overflow:hidden;background:var(--lr-fill);margin-block-end:8px;}
 .sigil-link-repair-preview-canvas:empty {display:none;}
-.sigil-link-repair-dialog [data-repair-destination-preview]>p {margin-block:8px;color:var(--lr-muted);}
+.sigil-link-repair-dialog :is([data-repair-destination-preview],[data-repair-source-preview])>p {margin-block:8px;color:var(--lr-muted);}
+.sigil-link-repair-source-dialog h2,.sigil-link-repair-source-info {overflow-wrap:anywhere;}
+.sigil-link-repair-source-info small {display:block;color:var(--lr-muted);}
+.sigil-link-repair-source-dialog .sigil-link-repair-preview-canvas {height:clamp(172px,54dvh,520px);}
 .sigil-link-repair-dialog mark {background:#fff0ad;color:#332800;}
 .sigil-link-repair-dialog [hidden] {display:none;}
 @media(max-width:480px){.sigil-link-repair-dialog header,.sigil-link-repair-dialog footer,.sigil-link-repair-content{padding-inline:10px;}.sigil-link-repair-dialog footer{flex-wrap:wrap;}}
@@ -166,6 +214,11 @@ const styles = `
 
 const pageSize = 24
 type Stage = 'groups' | 'targets' | 'preview' | 'done'
+const reasonLabels = {
+  all: 'allReasons',
+  missing: 'missingFilter',
+  hidden: 'hiddenFilter',
+} as const
 
 export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): void } {
   const { mount, engine, i18n } = opts
@@ -191,6 +244,17 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   const detail = doc.createElement('details')
   detail.dataset.repairSources = ''
   const summary = doc.createElement('summary')
+  summary.setAttribute('aria-live', 'polite')
+  const sourceScope = doc.createElement('p')
+  sourceScope.className = 'sigil-link-repair-source-scope'
+  const sourceActions = doc.createElement('div')
+  sourceActions.className = 'sigil-link-repair-source-actions'
+  const selectAllLabel = doc.createElement('label')
+  selectAllLabel.className = 'sigil-link-repair-source'
+  const selectAllSources = doc.createElement('input')
+  selectAllSources.type = 'checkbox'
+  const selectAllText = doc.createElement('span')
+  selectAllLabel.append(selectAllSources, selectAllText)
   const sourceList = doc.createElement('ul')
   const searchLabel = doc.createElement('label')
   const searchText = doc.createElement('span')
@@ -199,12 +263,35 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   search.autocomplete = 'off'
   search.dataset.repairSearch = ''
   searchLabel.append(searchText, search)
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-link-repair-filters'
+  function groupFilter(values: readonly string[]) {
+    const label = doc.createElement('label')
+    const text = doc.createElement('span')
+    const select = doc.createElement('select')
+    for (const value of values) {
+      const option = doc.createElement('option')
+      option.value = value
+      select.append(option)
+    }
+    label.append(text, select)
+    filters.append(label)
+    return { text, select }
+  }
+  const reasonFilter = groupFilter(Object.keys(reasonLabels))
+  const deviceFilter = groupFilter(['all', ...pageDevices])
+  if (opts.initialGroupDevice && pageDevices.includes(opts.initialGroupDevice))
+    deviceFilter.select.value = opts.initialGroupDevice
+  const filterStatus = doc.createElement('div')
+  filterStatus.className = 'sigil-link-repair-filter-status'
+  const groupResults = doc.createElement('p')
+  groupResults.setAttribute('aria-live', 'polite')
   const list = doc.createElement('ul')
   list.className = 'sigil-link-repair-list'
   const preview = doc.createElement('div')
   preview.dataset.repairPreview = ''
   const destinationPreview = opts.canvasFrame
-    ? createLinkRepairDestinationPreview(opts.canvasFrame, engine, i18n, opts.getDevice)
+    ? createLinkRepairPreview(opts.canvasFrame, engine, i18n, opts.getDevice)
     : undefined
   const empty = doc.createElement('p')
   const message = doc.createElement('p')
@@ -212,6 +299,8 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   const foot = doc.createElement('footer')
   let snapshot = inspectLinkRepairs(engine.getTree(), opts.richText)
   let group: LinkRepairGroup | undefined
+  let sourceIds: ReadonlySet<string> | undefined
+  let matchingSourceIds: ReadonlySet<string> = new Set()
   let target: LinkRepairTarget | undefined
   let original: LinkRepairTarget | undefined
   let choices: readonly LinkRepairTarget[] = []
@@ -262,6 +351,14 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     return el
   }
   const closeButton = button('close', () => finish('done'))
+  const sourceReview = opts.canvasFrame && makeSourceReview(opts.canvasFrame)
+  const resetGroupFilters = button('resetGroupFilters', () => {
+    search.value = ''
+    reasonFilter.select.value = deviceFilter.select.value = 'all'
+    applySearch()
+    ;(searchLabel.hidden ? closeButton : search).focus()
+  })
+  filterStatus.append(groupResults, resetGroupFilters)
   head.append(title, closeButton)
   const showOriginal = button('showOriginal', () => {
     if (!original) return
@@ -273,14 +370,22 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   const originalAction = doc.createElement('strong')
   const originalLabel = doc.createElement('small')
   showOriginal.replaceChildren(originalAction, originalLabel)
+  const selectMatchingSources = button('selectMatchingSources', () => {
+    if (!selectMatchingSources.hidden) setSourceSelection(matchingSourceIds)
+  })
+  selectAllSources.addEventListener('change', () => {
+    if (!sourceActions.hidden) setSourceSelection(selectAllSources.checked ? undefined : new Set())
+  })
+  sourceActions.append(selectAllLabel, selectMatchingSources)
   const moreSources = button('more', () => {
     const next = sourceLimit
     sourceLimit += pageSize
     showSources()
     const entry = sourceList.children[next] as HTMLElement | undefined
-    entry?.focus()
+    const control = entry?.querySelector<HTMLInputElement>('input:enabled')
+    ;(control ?? entry)?.focus()
   })
-  detail.append(summary, sourceList, moreSources)
+  detail.append(summary, sourceActions, sourceScope, sourceList, moreSources)
   const more = button('more', () => {
     const next = limit
     limit += pageSize
@@ -293,6 +398,8 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     detail,
     showOriginal,
     searchLabel,
+    filters,
+    filterStatus,
     preview,
     list,
     empty,
@@ -313,10 +420,51 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     engine.canUndo() &&
     undoEntry !== undefined &&
     history.getHistory?.().currentId === undoEntry
+  function canChooseSources(item: LinkRepairGroup) {
+    return (
+      sourceIds !== undefined ||
+      (item.sources.length > 1 && item.sources.some((source) => !source.locked))
+    )
+  }
+  function setSourceSelection(next: ReadonlySet<string> | undefined) {
+    if (stage !== 'targets' || !group || !editable()) return
+    sourceIds = next?.size === group.sources.length ? undefined : next
+    for (const input of sourceList.querySelectorAll<HTMLInputElement>('input[data-repair-source]'))
+      input.checked = sourceIds?.has(input.dataset.repairSource!) ?? true
+    updateChoices()
+    limit = pageSize
+    render(true)
+  }
   function showSources() {
     sourceList.replaceChildren()
-    const sources = group?.sources ?? []
-    summary.textContent = t('sources', { count: countText(sources.length) })
+    if (!group) return
+    const matches = matchingSources(group, groupSearchTerms())
+    const prioritized = matches.length > 0 && matches.length < group.sources.length
+    const matching = prioritized ? new Set(matches) : undefined
+    const sources = matching
+      ? [...matches, ...group.sources.filter((source) => !matching.has(source))]
+      : group.sources
+    const hasSelection = canChooseSources(group)
+    sourceActions.hidden = stage !== 'targets' || !hasSelection
+    matchingSourceIds = new Set(
+      matches.filter((source) => !source.locked).map((source) => source.id),
+    )
+    selectMatchingSources.hidden =
+      !matchingSourceIds.size || matchingSourceIds.size === sources.length
+    selectMatchingSources.textContent = t(
+      !prioritized
+        ? 'selectEditableSources'
+        : matchingSourceIds.size === matches.length
+          ? 'selectMatchingSources'
+          : 'selectEditableMatches',
+      { n: matchingSourceIds.size },
+    )
+    selectAllText.textContent = t('selectAllSources')
+    sourceScope.hidden = !prioritized || (!sourceActions.hidden && !selectMatchingSources.hidden)
+    sourceScope.textContent = t('sourceScope', {
+      matching: countText(matches.length),
+      count: countText(sources.length),
+    })
     for (const source of sources.slice(0, sourceLimit)) {
       const row = doc.createElement('li')
       row.tabIndex = -1
@@ -331,7 +479,40 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       ]
         .filter(Boolean)
         .join(' · ')
-      row.append(name, context)
+      name.id = 'sigil-link-repair-source-' + createId()
+      context.id = name.id + '-context'
+      const sourceText = doc.createElement('span')
+      sourceText.className = 'sigil-link-repair-source-text'
+      sourceText.append(name, context)
+      if (hasSelection) {
+        const label = doc.createElement('label')
+        label.className = 'sigil-link-repair-source'
+        const input = doc.createElement('input')
+        input.type = 'checkbox'
+        input.dataset.repairSource = source.id
+        input.checked = sourceIds?.has(source.id) ?? true
+        input.disabled = stage !== 'targets'
+        input.setAttribute('aria-labelledby', name.id)
+        input.setAttribute('aria-describedby', context.id)
+        input.addEventListener('change', () => {
+          if (stage !== 'targets' || !group || !editable() || !input.isConnected) return
+          const next = new Set(sourceIds ?? group.sources.map((item) => item.id))
+          if (input.checked) next.add(source.id)
+          else next.delete(source.id)
+          setSourceSelection(next)
+        })
+        label.append(input, sourceText)
+        row.append(label)
+      } else row.append(sourceText)
+      if (sourceReview) {
+        const view = button('previewSource', () => {
+          if (group && view.isConnected && editable()) sourceReview.open(group, source, view)
+        })
+        view.dataset.repairPreviewSource = source.id
+        view.setAttribute('aria-label', t('previewSourceName', { name: name.textContent }))
+        view.setAttribute('aria-describedby', context.id)
+        row.append(view)
+      }
       sourceList.append(row)
     }
     moreSources.textContent = t('more')
@@ -382,43 +563,68 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     return key
   }
 
+  function groupSearchTerms() {
+    return normalizeSearchText(groupQuery).split(' ').filter(Boolean)
+  }
+
+  function matchingSources(item: LinkRepairGroup, terms: string[]) {
+    const reason = reasonFilter.select.value
+    const device = deviceFilter.select.value as 'all' | ResponsiveDevice
+    if (reason !== 'all' && reason !== item.reason) return []
+    if (device === 'all' && !terms.length) return item.sources
+    return item.sources.filter((source) => {
+      if (device !== 'all' && !linkRepairSourceDevices(item, source).includes(device)) return false
+      if (!terms.length) return true
+      const key = sourceKey(source, '#' + item.fragment)
+      return terms.every((term) => key.includes(term))
+    })
+  }
+
+  function filteringGroups() {
+    return (
+      !!groupQuery.trim() ||
+      reasonFilter.select.value !== 'all' ||
+      deviceFilter.select.value !== 'all'
+    )
+  }
+
   function showList() {
     list.replaceChildren()
     let total = 0
     if (stage === 'groups') {
-      const terms = normalizeSearchText(groupQuery).split(' ').filter(Boolean)
+      const terms = groupSearchTerms()
       for (const item of snapshot.groups) {
         const fragment = '#' + item.fragment
-        const source = terms.length
-          ? item.sources.find((candidate) => {
-              const key = sourceKey(candidate, fragment)
-              return terms.every((term) => key.includes(term))
-            })
-          : undefined
-        if (terms.length && !source) continue
+        const matches = matchingSources(item, terms)
+        if (!matches.length) continue
         total++
         if (total > limit) continue
-        const unavailable = affected(
-          pageDevices.filter((device) =>
-            item.sources.some((s) => s.unavailableOn?.includes(device)),
-          ),
-        )
-        const names = source
-          ? [source.label, source.context].filter(Boolean).join(' · ')
-          : item.sources
+        const status =
+          item.reason === 'missing'
+            ? t('missingReason')
+            : affected(
+                pageDevices.filter((device) =>
+                  item.sources.some((s) => s.unavailableOn?.includes(device)),
+                ),
+              )
+        const names = terms.length
+          ? [matches[0]!.label, matches[0]!.context].filter(Boolean).join(' · ')
+          : matches
               .slice(0, 2)
               .map((s) => s.label || t('unnamed'))
               .join(' · ')
         choice(
           fragment,
           names,
-          countText(item.sources.length),
+          matches.length === item.sources.length
+            ? countText(item.sources.length)
+            : t('matchedCount', { matched: matches.length, total: item.sources.length }),
           terms,
           () => chooseGroup(item),
-          unavailable,
+          status,
         ).dataset.repairFragment = item.fragment
       }
-      empty.textContent = t(terms.length && snapshot.groups.length ? 'noGroups' : 'empty')
+      empty.textContent = t(filteringGroups() && snapshot.groups.length ? 'noGroups' : 'empty')
     } else if (stage === 'targets') {
       const terms = normalizeSearchText(search.value).split(' ').filter(Boolean)
       const hits = terms.length
@@ -441,20 +647,46 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
           heading.focus()
         }).dataset.repairTarget = item.id
       }
-      empty.textContent = t(terms.length && choices.length ? 'noMatches' : 'noTargets')
+      empty.textContent = t(
+        sourceIds?.size === 0
+          ? 'noSourcesSelected'
+          : sourceIds && group?.sources.some((source) => source.locked && sourceIds?.has(source.id))
+            ? 'lockedSelection'
+            : terms.length && choices.length
+              ? 'noMatches'
+              : 'noTargets',
+      )
     }
     const browsing = stage === 'groups' || stage === 'targets'
+    const filtering = filteringGroups()
+    const groupTools = stage === 'groups' && (!!snapshot.groups.length || filtering)
+    filters.hidden = !groupTools
+    if (stage === 'groups') searchLabel.hidden = !groupTools
+    filterStatus.hidden = stage !== 'groups' || !filtering
+    groupResults.textContent = t('groupResults', { n: total, total: snapshot.groups.length })
     empty.hidden = !browsing || total > 0 || (stage === 'targets' && !!original && !choices.length)
     list.hidden = !browsing || !total
     more.hidden = !browsing || total <= limit
     more.textContent = t('more') + ' (' + Math.min(limit, total) + '/' + total + ')'
   }
+  function updateChoices() {
+    original =
+      group && engine.updateDeviceVisibility ? snapshot.originalFor(group, sourceIds) : undefined
+    choices = group ? snapshot.targetsFor(group, sourceIds) : []
+  }
   function chooseGroup(next: LinkRepairGroup, keepQuery = false) {
     if (stage === 'groups') groupLimit = limit
+    const previousSelection = keepQuery ? sourceIds : undefined
     group = next
     target = undefined
-    original = engine.updateDeviceVisibility ? snapshot.originalFor(next) : undefined
-    choices = snapshot.targetsFor(next)
+    sourceIds =
+      previousSelection &&
+      new Set(
+        next.sources
+          .filter((source) => previousSelection.has(source.id))
+          .map((source) => source.id),
+      )
+    updateChoices()
     if (!keepQuery) search.value = ''
     changeStage('targets')
     ;(original ? showOriginal : search).focus()
@@ -462,17 +694,22 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   function showGroups(restored?: string, undone = false) {
     snapshot = inspectLinkRepairs(engine.getTree(), opts.richText)
     group = undefined
+    sourceIds = undefined
     target = undefined
     original = undefined
     choices = []
     search.value = groupQuery
     changeStage('groups', undone ? 'undone' : undefined)
+    focusGroups(restored)
+  }
+  function focusGroups(restored?: string) {
     const row =
       restored &&
       [...list.querySelectorAll<HTMLElement>('[data-repair-fragment]')].find(
         (el) => el.dataset.repairFragment === restored,
       )
-    ;(row || (groupQuery.trim() ? search : list.querySelector('button')) || closeButton).focus()
+    const fallback = groupQuery.trim() ? search : list.querySelector('button')
+    ;(row || fallback || (!filters.hidden && deviceFilter.select) || closeButton).focus()
   }
   function changeStage(next: Stage, notice?: typeof issue) {
     stage = next
@@ -499,6 +736,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       result = applyLinkRepair(engine, group, target, {
         richText: opts.richText,
         canApply: editable,
+        sourceIds,
       })
     } finally {
       working = false
@@ -533,9 +771,21 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     }
     if (!closed) showGroups(restored, true)
   }
-  function render() {
+  function render(keepSourceRows = false) {
     title.textContent = t('title')
     closeButton.textContent = t('close')
+    resetGroupFilters.textContent = t('resetGroupFilters')
+    reasonFilter.text.textContent = t('groupReason')
+    deviceFilter.text.textContent = t('groupDevice')
+    for (const option of reasonFilter.select.options) {
+      option.textContent = t(reasonLabels[option.value as keyof typeof reasonLabels])
+    }
+    for (const option of deviceFilter.select.options) {
+      option.textContent =
+        option.value === 'all'
+          ? t('allDevices')
+          : deviceLabel(option.value as ResponsiveDevice, i18n)
+    }
     heading.textContent =
       stage === 'groups'
         ? t('groups')
@@ -545,12 +795,24 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
             ' · #' +
             group!.fragment
     detail.hidden = !group || stage === 'done'
-    if (!detail.hidden) showSources()
+    const scopedSources = group?.sources.filter((source) => sourceIds?.has(source.id) ?? true) ?? []
+    if (!detail.hidden && group) {
+      summary.textContent = canChooseSources(group)
+        ? t(stage === 'targets' ? 'chooseSources' : 'selectedSources', {
+            n: scopedSources.length,
+            total: group.sources.length,
+          })
+        : t('sources', { count: countText(scopedSources.length) })
+      selectAllSources.checked = scopedSources.length === group.sources.length
+      selectAllSources.indeterminate = !selectAllSources.checked && !!scopedSources.length
+      if (!keepSourceRows) showSources()
+    }
     required.hidden = group?.reason !== 'hidden' || detail.hidden
     if (!required.hidden) {
       const devices = pageDevices.filter((device) =>
-        group!.sources.some((source) => source.devices.includes(device)),
+        scopedSources.some((source) => source.devices.includes(device)),
       )
+      required.hidden = !devices.length
       required.textContent = t('required', { devices: deviceNames(devices) })
     }
     showOriginal.hidden = stage !== 'targets' || original?.mode !== 'show-original'
@@ -560,10 +822,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
         .filter(Boolean)
         .join(' · ')
     }
-    searchLabel.hidden =
-      stage === 'targets'
-        ? !!original && !choices.length
-        : !(stage === 'groups' && (snapshot.groups.length > 1 || !!groupQuery))
+    searchLabel.hidden = stage !== 'targets' || (!!original && !choices.length)
     search.toggleAttribute('data-repair-group-search', stage === 'groups')
     searchText.textContent = t(stage === 'groups' ? 'groupSearch' : 'search')
     search.placeholder = t(stage === 'groups' ? 'groupPlaceholder' : 'placeholder')
@@ -575,7 +834,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       const values = {
         anchor: '#' + target.anchor,
         old: '#' + group.fragment,
-        count: countText(group.sources.length),
+        count: countText(scopedSources.length),
         devices: target.mode === 'show-original' ? deviceNames(target.showOn) : '',
       }
       name.textContent = target.label
@@ -616,7 +875,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       stage === 'preview' ? target : undefined,
       group &&
         pageDevices.filter((device) =>
-          group!.sources.some((source) => source.unavailableOn?.includes(device)),
+          scopedSources.some((source) => source.unavailableOn?.includes(device)),
         ),
     )
     showList()
@@ -649,16 +908,22 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     if (stage === 'groups') {
       groupQuery = search.value
       groupLimit = pageSize
+      body.scrollTop = 0
     }
     limit = pageSize
     showList()
   }
-  search.addEventListener('input', applySearch)
+  search.addEventListener('input', (event) => {
+    if (!composing && !(event as InputEvent).isComposing) applySearch()
+  })
+  for (const filter of [reasonFilter.select, deviceFilter.select])
+    filter.addEventListener('change', applySearch)
   dialog.addEventListener('compositionstart', () => {
     composing = true
   })
-  dialog.addEventListener('compositionend', () => {
+  dialog.addEventListener('compositionend', (event) => {
     composing = false
+    if (event.target === search) applySearch()
   })
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
@@ -728,6 +993,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     closed = true
     unsub()
     unsubLocale()
+    sourceReview?.destroy()
     destinationPreview?.destroy()
     if (dialog.open) dialog.close()
     dialog.remove()
@@ -738,7 +1004,10 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   dialog.addEventListener('close', () => finish('done'))
   const unsub = engine.subscribe((ev) => {
     if (working || closed || ev.type === 'selection') return
-    if (ev.type === 'tree' || ev.type === 'patch') destinationPreview?.refresh()
+    if (ev.type === 'tree' || ev.type === 'patch') {
+      sourceReview?.refresh()
+      destinationPreview?.refresh()
+    }
     if (stage === 'done') {
       const revert = foot.querySelector<HTMLButtonElement>('[data-repair-action=undo]')
       if (revert) revert.disabled = !canUndo()
@@ -750,7 +1019,6 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
         const active = doc.activeElement as HTMLElement | null
         const focused = active?.dataset.repairFragment
         snapshot = inspectLinkRepairs(engine.getTree(), opts.richText)
-        searchLabel.hidden = snapshot.groups.length <= 1 && !groupQuery
         showList()
         if (focused)
           (
@@ -765,7 +1033,17 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     const active = doc.activeElement as HTMLElement | null
     sourceKeys = new WeakMap()
     render()
+    sourceReview?.localize()
+    if (active === selectMatchingSources && selectMatchingSources.hidden)
+      selectAllSources.focus({ preventScroll: true })
     if (active && !active.isConnected) {
+      if (active.dataset.repairSource) {
+        const replacement = [...sourceList.querySelectorAll<HTMLInputElement>('input')].find(
+          (input) => input.dataset.repairSource === active.dataset.repairSource,
+        )
+        ;(replacement ?? summary).focus({ preventScroll: true })
+        return
+      }
       const replacement = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(
         (el) =>
           !el.disabled &&
@@ -774,13 +1052,87 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
             ? el.dataset.repairFragment === active.dataset.repairFragment
             : active.dataset.repairTarget
               ? el.dataset.repairTarget === active.dataset.repairTarget
-              : el.dataset.repairAction === active.dataset.repairAction),
+              : active.dataset.repairPreviewSource
+                ? el.dataset.repairPreviewSource === active.dataset.repairPreviewSource
+                : el.dataset.repairAction === active.dataset.repairAction),
       )
       ;(replacement ?? heading).focus({ preventScroll: true })
     }
   })
   render()
   dialog.showModal()
-  ;((groupQuery.trim() ? search : list.querySelector('button')) ?? closeButton).focus()
+  focusGroups()
   return { close: () => finish('dismiss') }
+
+  function makeSourceReview(canvas: HTMLIFrameElement) {
+    const review = doc.createElement('dialog')
+    review.className = dialog.className + ' sigil-link-repair-source-dialog'
+    const reviewHeader = doc.createElement('header')
+    const reviewTitle = doc.createElement('h2')
+    reviewTitle.id = title.id + '-source-preview'
+    review.setAttribute('aria-labelledby', reviewTitle.id)
+    review.setAttribute('aria-modal', 'true')
+    const back = button('backToSources', () => close(true))
+    reviewHeader.append(reviewTitle, back)
+    const content = doc.createElement('div')
+    content.className = 'sigil-link-repair-content'
+    const info = doc.createElement('p')
+    info.className = 'sigil-link-repair-source-info'
+    const label = doc.createElement('strong')
+    const path = doc.createElement('small')
+    info.append(label, path)
+    const view = createLinkRepairPreview(canvas, engine, i18n, opts.getDevice, {
+      close: () => close(true),
+      focus: () => back.focus({ preventScroll: true }),
+    })
+    content.append(info, view.el)
+    review.append(reviewHeader, content)
+
+    let location: (Source & { mode: 'source' }) | undefined
+    let devices: typeof pageDevices | undefined
+    function localize() {
+      if (!location) return
+      reviewTitle.textContent = t('sourcePreviewTitle')
+      back.textContent = t('backToSources')
+      label.textContent = location.label || t('unnamed')
+      path.textContent = [location.context, location.href].filter(Boolean).join(' · ')
+      view.show(location, devices)
+    }
+    function close(restoreFocus: boolean) {
+      if (!review.open) return
+      const id = location?.id
+      location = undefined
+      view.destroy()
+      review.close()
+      if (restoreFocus) {
+        const row = [
+          ...sourceList.querySelectorAll<HTMLButtonElement>('button[data-repair-preview-source]'),
+        ].find((item) => item.dataset.repairPreviewSource === id)
+        ;(row ?? summary).focus({ preventScroll: true })
+      }
+    }
+    review.addEventListener('cancel', (event) => {
+      event.preventDefault()
+      close(true)
+    })
+    return {
+      open(item: LinkRepairGroup, source: Source, trigger: HTMLButtonElement) {
+        if (review.open) return
+        trigger.focus({ preventScroll: true })
+        location = { ...source, mode: 'source' }
+        devices = linkRepairSourceDevices(item, source)
+        localize()
+        if (!review.isConnected) mount.append(review)
+        review.showModal()
+        back.focus({ preventScroll: true })
+        view.expand()
+      },
+      localize,
+      refresh: view.refresh,
+      destroy() {
+        close(false)
+        review.remove()
+      },
+    }
+  }
 }

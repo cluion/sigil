@@ -8,20 +8,35 @@ import {
   type I18n,
   type Patch,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { createLayerRenameForm } from './layer-rename.js'
 import { createLayerDrag, type LayerDropTarget, type StartLayerMove } from './layer-drag.js'
 import { createLayerBatch, type LayerSelection } from './layer-batch.js'
+import type { ColorPins } from './color-pins.js'
 import type { LayerClipboard } from './layer-clipboard.js'
-import { createLayerSearch, layerDeviceSummary } from './layer-search.js'
+import {
+  createLayerSearch,
+  layerDeviceSummary,
+  type LayerSearchViewport,
+  type SavedLayerSearchCommand,
+} from './layer-search.js'
 import { createHeadingOutline } from './heading-outline.js'
 import { findComponentPath } from './component-path.js'
-import { componentDisplayName, componentNameUsesChildren } from './component-name.js'
+import {
+  componentDisplayName,
+  componentNameUsesChildren,
+  isOpaqueComponent,
+} from './component-name.js'
+import { attribute } from './link-destination.js'
+import type { CommandPaletteItem } from './command-palette.js'
 import { someChangedChild, sameOwnFields, singleChangedNode } from './single-changed-node.js'
 import { inlineSectionChange } from './inline-section-rendering.js'
 import { figureCaptionHistoryChange } from './figure-caption-history.js'
+import type { AcceptsTypographyValue } from './typography.js'
+import type { FocusedLayerBranch } from './canvas-layer-branch.js'
 
 type InsertPatch = Extract<Patch, { type: 'insert' }>
 type TreeEvent = Extract<EngineEvent, { type: 'tree' }>
@@ -32,10 +47,15 @@ export interface LayersPanelOptions {
   ariaLabel?: string
   /** 在圖層樹上方提供可搜尋整份文件的欄位。 */
   searchable?: boolean
+  /** Persist saved layer searches in the supplied document scope. */
+  searchStorageKey?: string | false
+  searchViewport?: LayerSearchViewport
   /** 提供依文件順序瀏覽原生標題的檢視。 */
   headingOutline?: boolean
   /** 在標題大綱提供層級檢查入口。 */
   onReviewHeadingLevels?: (trigger: HTMLButtonElement) => void
+  /** 從裝置大綱選取標題，並切換到指定的畫布裝置。 */
+  onActivateHeading?: (id: string, device: ResponsiveDevice) => void
   /** 加入可供讀者點選的頁面目錄。 */
   onInsertTableOfContents?: (trigger: HTMLButtonElement) => void
   /** 辨識由宿主管理的內容，供圖層名稱、搜尋與標題大綱使用。 */
@@ -44,16 +64,31 @@ export interface LayersPanelOptions {
   preserveSearchOnActivate?: () => boolean
   /** 定位鍵盤焦點所在的搜尋結果，無法顯示時回傳 false。離開傳入 null，確認選取傳入 keepScroll。 */
   onPreviewLayer?: (id: string | null, options?: { keepScroll?: boolean }) => boolean | void
+  onFocusedBranch?: (branch: FocusedLayerBranch | null) => void
   /** 點選圖層或按 Enter、空白鍵確認選取後觸發。 */
   onActivate?: (id: string) => void
   /** 右鍵選單命中節點與游標座標 */
   onContextMenu?: (id: string, x: number, y: number) => void
   /** Connect moves initiated by the tree to the canvas. */
   startMove?: StartLayerMove
+  /** Step the focused layer within its siblings using the canvas's move rules. */
+  stepLayer?: (id: string, direction: -1 | 1, event: KeyboardEvent) => boolean
   /** Allows the move dialog to review embedded frames in a batch destination. */
   getCanvasDocument?: () => Document | null
+  /** The active style device for layer actions. */
+  getDevice?: () => ResponsiveDevice
+  /** Keep device-dependent layer filters fresh when the canvas changes device. */
+  subscribeDevice?: (listener: (device: ResponsiveDevice) => void) => () => void
+  acceptsTypographyValue?: AcceptsTypographyValue
+  acceptsSpacingValue?: (value: string) => boolean
+  acceptsStyleDeclaration?(property: string, value: string): boolean
+  acceptsImageAttribute?(name: 'src' | 'alt', value: string): boolean
+  /** Reuse the workspace's pinned colors in batch appearance. */
+  colorPins?: ColorPins
   /** Share copied layers between pages or editor instances. */
   layerClipboard?: LayerClipboard
+  /** Start saving the selected layers as a template. */
+  saveSelectionAsTemplate?(): void
 }
 
 /**
@@ -78,14 +113,22 @@ export function createLayersPanel(
   collapseOtherBranches: () => boolean
   canRestoreBranchExpansion: () => boolean
   restoreBranchExpansion: () => boolean
+  /** Show the selected container and its descendants as an editable tree. */
+  canFocusBranch: () => boolean
+  focusBranch: () => boolean
   /** 是否可搜尋指定元件所屬的非根容器。 */
   canSearchWithin: (id: string) => boolean
   /** 顯示容器內的搜尋結果，保留原查詢與畫布選取。 */
   searchWithin: (id: string) => boolean
+  /** Build palette entries for the current document's saved layer searches. */
+  savedSearchCommands: () => readonly SavedLayerSearchCommand[]
+  /** Find named layers from the workspace command palette. */
+  paletteLayers: () => readonly CommandPaletteItem[]
   /** 將焦點移回目前檢視的控制項，或直接移到其搜尋欄。 */
   focus: (target?: 'previous' | 'search') => void
   /** 面板隱藏時延後更新搜尋與大綱，再次顯示時同步。 */
   setSearchVisible: (visible: boolean) => void
+  setCompactSearch: (compact: boolean) => void
   /** Accept moves from another editing surface for this tree. */
   dropTarget: LayerDropTarget
   /** Share the layer panel's multi-selection with the canvas. */
@@ -104,6 +147,41 @@ export function createLayersPanel(
       richText: opts?.richText,
     })
   }
+  let paletteLayerCache:
+    { root: ComponentNode; locale: string; items: readonly CommandPaletteItem[] } | undefined
+  function paletteLayers(): readonly CommandPaletteItem[] {
+    const root = engine.getTree()
+    const locale =
+      (opts?.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    if (paletteLayerCache?.root === root && paletteLayerCache.locale === locale)
+      return paletteLayerCache.items
+
+    const items: CommandPaletteItem[] = []
+    const options = opts ?? {}
+    function visit(node: ComponentNode, path: string) {
+      const label = typeLabel(node, false)
+      const htmlId = attribute(node, 'id')
+      const anchor = htmlId ? '#' + htmlId : ''
+      const description = [path, anchor].filter(Boolean).join(' · ')
+      items.push({
+        id: node.id,
+        label,
+        description,
+        keywords: [
+          htmlId ?? '',
+          attribute(node, 'alt') ?? '',
+          attribute(node, 'aria-label') ?? '',
+          isOpaqueComponent(node, options) ? '' : (node.content ?? ''),
+        ],
+        pinnable: false,
+      })
+      const nextPath = path ? path + ' › ' + label : label
+      for (const child of node.children ?? []) visit(child, nextPath)
+    }
+    for (const child of root.children ?? []) visit(child, '')
+    paletteLayerCache = { root, locale, items }
+    return items
+  }
   function refreshLabel(): void {
     treeView.setAttribute(
       'aria-label',
@@ -115,6 +193,7 @@ export function createLayersPanel(
   let renderedTree = engine.getTree()
   let expanded = initialExpansion(renderedTree)
   let savedExpansion: { rootId: string; branches: Set<string> } | undefined
+  let focusedBranch: { rootId: string; id: string; expansion: Set<string> } | undefined
   const rows = new Map<string, HTMLElement>()
   let tabStop: HTMLElement | null = null
   let selectedId = engine.getSelection()
@@ -147,6 +226,15 @@ export function createLayersPanel(
   restoreBranches.type = 'button'
   restoreBranches.className = 'sigil-btn sigil-layer-restore-branches'
   restoreBranches.hidden = true
+  const branchBar = doc.createElement('div')
+  branchBar.className = 'sigil-layer-branch-scope'
+  branchBar.hidden = true
+  const branchLabel = doc.createElement('span')
+  const exitBranch = doc.createElement('button')
+  exitBranch.type = 'button'
+  exitBranch.className = 'sigil-btn'
+  exitBranch.setAttribute('aria-keyshortcuts', 'Escape')
+  branchBar.append(branchLabel, exitBranch)
   const picker = doc.createElement('button')
   picker.type = 'button'
   picker.className = 'sigil-btn sigil-layer-rename-picker'
@@ -159,18 +247,66 @@ export function createLayersPanel(
   const controlStyles = doc.createElement('style')
   controlStyles.textContent = `
 .sigil-layers-panel .sigil-layer-label { overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
+.sigil-layer-search-controls {gap:4px;}
+.sigil-layer-search-field {position:relative;display:flex;flex:1;min-inline-size:0;}
+.sigil-layer-search-disclosure {flex:none;min-inline-size:44px;min-block-size:44px;white-space:nowrap;}
+.sigil-layer-search-disclosure[hidden],.sigil-layer-search-options[hidden] {display:none;}
+.sigil-layer-search-disclosure[data-active-filters] {font-weight:700;color:var(--sigil-color-accent,#4338ca);}
+.sigil-layer-active-filters:not([hidden]) {display:flex;flex-wrap:wrap;gap:4px;grid-column:1/-1;}
+.sigil-layer-active-filters .sigil-btn:not([hidden]) {
+  display:inline-flex;align-items:center;gap:8px;min-block-size:44px;min-inline-size:44px;
+  max-inline-size:100%;white-space:normal;text-align:start;overflow-wrap:anywhere;
+}
+.sigil-layer-active-filters .sigil-btn:focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;}
+.sigil-layer-search-options {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sigil-space-2,6px);min-inline-size:0;}
+.sigil-layer-search-filters {
+  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);align-items:end;gap:4px 8px;
+}
+.sigil-layer-search-filters .sigil-layer-search-filter {
+  display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-inline-size:0;
+}
+.sigil-layer-search-filters .sigil-layer-search-filter > select {inline-size:100%;min-inline-size:0;}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel :is([data-layer-action=visibility],[data-layer-action=lock]) {
+  position:relative;font-size:0;
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel :is([data-layer-action=visibility],[data-layer-action=lock])::before,
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel :is([data-layer-action=visibility],[data-layer-action=lock])::after {
+  content:'';position:absolute;box-sizing:border-box;top:50%;left:50%;pointer-events:none;
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=visibility]::before {
+  width:15px;height:10px;border:1.5px solid currentColor;border-radius:70% 30%;
+  transform:translate(-50%,-50%) rotate(18deg);
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=visibility]::after {
+  width:4px;height:4px;border:2px solid currentColor;border-radius:50%;transform:translate(-50%,-50%);
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=visibility][aria-pressed=true]::after {
+  width:17px;height:2px;border-width:2px 0 0;border-radius:0;transform:translate(-50%,-50%) rotate(-45deg);
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=lock]::before {
+  width:11px;height:8px;border:1.5px solid currentColor;border-radius:2px;transform:translate(-50%,-15%);
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=lock]::after {
+  width:7px;height:7px;border:1.5px solid currentColor;border-bottom:0;
+  border-radius:5px 5px 0 0;transform:translate(-3%,-100%);
+}
+:is(.sigil-app,.sigil-sdk) .sigil-layers-panel [data-layer-action=lock][aria-pressed=true]::after {
+  transform:translate(-50%,-100%);
+}
 .sigil-layer-batch[hidden], .sigil-layer-batch > button[hidden], [data-layer-batch-toggle][hidden] { display:none; }
-.sigil-layer-batch { display:flex; flex:none; flex-wrap:wrap; align-items:center; gap:4px 8px; padding-block:2px; }
+.sigil-layer-batch { display:flex; flex:none; flex-wrap:wrap; align-items:center; gap:4px 8px; padding-block:2px;
+  --layer-batch-active:var(--sigil-color-accent-soft,#eef2ff); }
+.sigil-theme-dark .sigil-layer-batch { --layer-batch-active:var(--sigil-color-accent-soft,#343d61); }
 .sigil-layer-batch .sigil-btn { min-height:30px; max-width:100%; -webkit-tap-highlight-color:transparent; }
-.sigil-layer-batch .sigil-btn:active:not(:disabled) { background:var(--sigil-color-accent-soft,#eef2ff); }
+.sigil-layer-batch .sigil-btn:active:not(:disabled),
+.sigil-layer-batch-actions[aria-expanded=true] { background:var(--layer-batch-active); }
 .sigil-layer-batch-actions:not([hidden]) { display:inline-flex; align-items:center; gap:6px; }
 .sigil-layer-batch-actions[aria-haspopup=menu]::after {
   content:''; width:5px; height:5px; border:solid currentColor; border-width:0 1.5px 1.5px 0;
   transform:translateY(-2px) rotate(45deg);
 }
-.sigil-layer-batch-actions[aria-expanded=true] { background:var(--sigil-color-accent-soft,#eef2ff); }
 .sigil-layer-batch [role=status] { flex:1 1 6em; min-width:0; font:inherit; font-size:.85em; overflow-wrap:anywhere; }
-.sigil-layer-search-controls > .sigil-layer-batch-toggle { flex:none; margin-inline-start:4px; padding-inline:6px; }
+.sigil-layer-search-controls > .sigil-layer-batch-toggle { flex:none; padding-inline:6px; }
 .sigil-layer-batch-toggle[aria-pressed=true] { font-weight:700; color:var(--sigil-color-accent,#4338ca); }
 .sigil-context-menu.sigil-context-menu--anchored {
   box-sizing:border-box; min-width:min(200px,calc(100vw - 8px)); max-width:calc(100vw - 8px);
@@ -225,16 +361,47 @@ export function createLayersPanel(
   border-radius:6px; color:var(--sigil-color-text,CanvasText);
 }
 .sigil-layer-restore-branches:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:1px; }
+.sigil-layer-branch-scope:not([hidden]) {display:flex;align-items:center;justify-content:space-between;
+  gap:6px;flex-wrap:wrap;padding:6px 8px;border:1px solid var(--sigil-color-border,#cbd5e1);
+  border-radius:6px;background:var(--sigil-color-surface-2,#f1f5f9);}
+.sigil-theme-dark .sigil-layer-branch-scope {background:var(--sigil-color-surface-2,#27364a);}
+.sigil-layer-branch-scope span {flex:1 1 8rem;min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-layer-branch-scope button {min-block-size:32px;}
+@media(pointer:coarse),(max-width:900px){.sigil-layer-branch-scope button {min-block-size:44px;}}
 @media(pointer:coarse),(max-width:900px){ .sigil-layer-restore-branches { min-height:44px; min-width:44px; } }
 .sigil-layer-reveal-back[hidden] { display:none; }
 .sigil-layer-reveal-back:not([hidden]) { position:sticky; inset-block-start:0; z-index:1; flex:none; min-height:32px; max-width:100%; padding-inline:8px; color:var(--sigil-color-text,var(--layer-text,CanvasText)); background:var(--sigil-color-surface,var(--layer-surface,Canvas)); cursor:pointer; }
 @media(pointer:coarse),(max-width:900px){.sigil-layer-reveal-back:not([hidden]) { min-height:44px; }}
 .sigil-heading-outline-label {min-width:0;overflow-wrap:anywhere;}
+.sigil-heading-outline-filters:not([hidden]) {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,6rem),1fr));gap:6px 8px;flex:none;
+  --outline-filter-height:32px;
+}
+.sigil-heading-outline-filters > label:not([hidden]) {display:grid;gap:3px;min-width:0;position:relative;}
+.sigil-heading-outline .sigil-heading-outline-filters select {
+  appearance:none;box-sizing:border-box;height:auto;min-width:0;min-height:var(--outline-filter-height);padding-block:4px;padding-inline:8px 25px;
+  border:1px solid var(--sigil-color-border-strong,var(--layer-line,GrayText));border-radius:5px;
+  background:var(--sigil-color-surface,var(--layer-surface,Canvas));
+  color:var(--sigil-color-text,var(--layer-text,CanvasText));font:inherit;cursor:pointer;
+}
+.sigil-heading-outline .sigil-heading-outline-filters select:focus-visible {
+  outline:2px solid var(--sigil-color-focus,var(--layer-focus,Highlight));outline-offset:-2px;
+}
+@media (pointer:coarse),(max-width:600px) {
+  .sigil-heading-outline-filters:not([hidden]) {--outline-filter-height:44px;}
+  .sigil-heading-outline .sigil-heading-outline-filters select {font-size:16px;}
+}
+.sigil-heading-outline-filters > label::after {
+  content:'';position:absolute;inset-inline-end:11px;inset-block-end:calc(var(--outline-filter-height)/2 - 2px);pointer-events:none;
+  inline-size:6px;block-size:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;
+  transform:rotate(45deg);
+}
 .sigil-heading-outline-title {display:block;}
-.sigil-heading-outline-context:not([hidden]) {
+:is(.sigil-heading-outline-context,.sigil-heading-outline-anchor,.sigil-heading-outline-availability):not([hidden]) {
   display:block;margin-block-start:2px;line-height:1.4;font-weight:400;
   color:var(--sigil-color-muted,var(--layer-muted,GrayText));font-size:var(--sigil-font-size-sm,12px);
 }
+.sigil-heading-outline-anchor {font-family:var(--sigil-font-mono,monospace);}
 .sigil-heading-outline-item:has(> .sigil-heading-outline-toggle:not([hidden])) {
   display:grid;grid-template-columns:minmax(0,1fr) 32px;gap:2px;
 }
@@ -271,10 +438,57 @@ export function createLayersPanel(
 .sigil-layer-search-scope-ordinal { flex:none; white-space:pre; }
 .sigil-layer-search-scope button { max-width:100%; min-height:32px; font-size:.88em; cursor:pointer; }
 @media(pointer:coarse),(max-width:900px){.sigil-layer-search-scope button { min-height:44px; }}
+.sigil-layer-saved-searches { grid-column:1/-1; }
+.sigil-layer-saved-searches summary { display:list-item; min-block-size:44px; padding:10px 6px; cursor:pointer; box-sizing:border-box; }
+.sigil-layer-saved-searches[open] { border-block-end:1px solid var(--sigil-color-border, #cbd5e1); padding-block-end:6px; }
+.sigil-layer-saved-searches button { min-block-size:44px; }
+.sigil-layer-saved-searches button:disabled { opacity:.55; }
+.sigil-layer-save-actions { display:flex; flex-wrap:wrap; gap:4px; }
+.sigil-layer-saved-list { display:grid; gap:4px; margin:6px 0 0; padding:0; list-style:none; }
+.sigil-layer-saved-list li { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:4px; }
+.sigil-layer-saved-list li > button:first-child { text-align:start; white-space:normal; overflow-wrap:anywhere; }
+.sigil-layer-saved-list li > button:not(:first-child) { min-inline-size:44px; }
+.sigil-layer-saved-list small { display:block; margin-block-start:2px; }
+.sigil-layer-saved-size { grid-column:1/-1; display:flex; align-items:center; gap:8px; padding-inline:6px; min-block-size:44px; cursor:pointer; }
+.sigil-layer-search .sigil-layer-saved-size input[type=checkbox] { margin:0; inline-size:1rem; block-size:1rem; min-block-size:0; accent-color:var(--sigil-color-accent,#4f46e5); }
+.sigil-layer-saved-rename:not([hidden]) { display:grid; gap:4px; margin-block:8px; }
+.sigil-layer-saved-rename input { min-inline-size:0; width:100%; min-block-size:44px; }
+.sigil-layer-saved-rename > div { display:flex; flex-wrap:wrap; gap:4px; }
+.sigil-layer-search-source-result {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:4px;}
+.sigil-layer-search-source {max-inline-size:100%;min-block-size:44px;white-space:normal;overflow-wrap:anywhere;}
+.sigil-layer-search-actions:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-block:4px;}
+.sigil-layer-search-actions > button {max-inline-size:100%;min-block-size:36px;white-space:normal;}
+.sigil-layer-search-menu:not([hidden]) {display:inline-flex;align-items:center;gap:8px;}
+.sigil-layer-search-menu::after {
+  content:'';flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;
+  transform:translateY(-2px) rotate(45deg);
+}
+.sigil-layer-search-batch-excluded {color:var(--sigil-color-muted,#475569);}
+@media(pointer:coarse),(max-width:900px){.sigil-layer-search-actions > button {min-block-size:44px;}}
 .sigil-layer-search-batch:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; margin-block:4px 8px; }
 .sigil-layer-search-batch > span { font-size:.86em; color:var(--sigil-color-muted); overflow-wrap:anywhere; }
 .sigil-layer-search-batch > button { max-width:100%; min-height:32px; white-space:normal; }
-@media(pointer:coarse),(max-width:900px){.sigil-layer-search-batch > button { min-height:44px; }}
+.sigil-layer-search-group-only[aria-pressed=true] {
+  border-color:var(--sigil-color-accent,#4338ca); background:var(--sigil-color-accent-soft,#eef2ff);
+  color:var(--sigil-color-accent,#4338ca); font-weight:600;
+}
+.sigil-layer-search-group:not([hidden]) { display:grid; flex:1 1 100%; gap:4px; min-width:0; }
+.sigil-layer-search-group > select {
+  -webkit-appearance:none; appearance:none; grid-area:2/1; width:100%; min-width:0; min-height:32px;
+  padding-inline-end:26px; text-overflow:ellipsis;
+}
+.sigil-layer-search-group:not([hidden])::after {
+  content:''; grid-area:2/1; place-self:center end; margin-inline-end:11px;
+  width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0;
+  transform:translateY(-2px) rotate(45deg); pointer-events:none;
+}
+.sigil-layer-search-result[data-layer-group-match] {
+  border-inline-start:3px solid var(--sigil-color-accent,#4338ca);
+}
+@media(pointer:coarse),(max-width:900px){
+  .sigil-layer-search-batch :is(button,select) { min-height:44px; }
+  .sigil-layer-search-group > select { font-size:16px; }
+}
 @media(pointer:coarse),(max-width:540px){.sigil-layer-rename-picker { min-height:44px; }}
 `
   doc.head.append(controlStyles)
@@ -296,6 +510,7 @@ export function createLayersPanel(
       : ''
     hint.hidden = !next
     restoreBranches.disabled = next || !!editing
+    setBranchExitDisabled(next || !!editing)
     if (next) picker.setAttribute('aria-describedby', hint.id)
     else picker.removeAttribute('aria-describedby')
   }
@@ -307,6 +522,7 @@ export function createLayersPanel(
     form.destroy()
     back.disabled = false
     restoreBranches.disabled = picking
+    setBranchExitDisabled(picking)
     return !returnPoint && (search?.resumeSearch() ?? false)
   }
   function restoreRenameForm() {
@@ -359,6 +575,7 @@ export function createLayersPanel(
     editing = { id, selection: engine.getSelection(), form }
     back.disabled = true
     restoreBranches.disabled = true
+    setBranchExitDisabled(true)
     row.classList.add('sigil-layer-row--renaming')
     row.append(form.el)
     form.focus()
@@ -373,13 +590,14 @@ export function createLayersPanel(
     }
     return true
   }
-  function activate(id: string) {
+  function activate(id: string, revealInTree = false) {
     if (picking) {
       startRenaming(id, true)
       return
     }
     engine.select(id)
-    if (!showingOutline && !treeView.hidden) rows.get(id)?.focus({ preventScroll: true })
+    if (revealInTree) revealSelection()
+    else if (!showingOutline && !treeView.hidden) rows.get(id)?.focus({ preventScroll: true })
     opts?.onActivate?.(id)
   }
   const outline = opts?.headingOutline
@@ -389,7 +607,11 @@ export function createLayersPanel(
         onInsertTableOfContents: opts.onInsertTableOfContents,
         i18n: opts.i18n,
         richText: opts.richText,
-        onActivate: activate,
+        deviceScope: !!opts.onActivateHeading,
+        onActivate(id, device) {
+          if (device && opts.onActivateHeading) opts.onActivateHeading(id, device)
+          else activate(id)
+        },
       })
     : undefined
   const treePane = outline ? document.createElement('div') : container
@@ -415,6 +637,12 @@ export function createLayersPanel(
     batchFor: (id) => batch?.batchFor(id),
     onStart: () => opts?.onPreviewLayer?.(null, { keepScroll: true }),
     onMoved: focusMovedLayer,
+    onCopied({ placedIds, selectedId }) {
+      if (batch?.canvasSelection.selectPlaced?.(placedIds)) {
+        const anchorId = engine.getSelection()
+        if (anchorId) focusLayerRow(anchorId)
+      } else focusMovedLayer(selectedId)
+    },
   })
   function focusMovedLayer(id: string) {
     engine.select(id)
@@ -438,7 +666,14 @@ export function createLayersPanel(
           i18n: opts?.i18n,
           richText: opts?.richText,
           getCanvasDocument: opts?.getCanvasDocument,
+          getDevice: opts?.getDevice,
+          acceptsTypographyValue: opts?.acceptsTypographyValue,
+          acceptsSpacingValue: opts?.acceptsSpacingValue,
+          acceptsStyleDeclaration: opts?.acceptsStyleDeclaration,
+          acceptsImageAttribute: opts?.acceptsImageAttribute,
+          colorPins: opts?.colorPins,
           clipboard: opts?.layerClipboard,
+          saveSelectionAsTemplate: opts?.saveSelectionAsTemplate,
           canChoose: () =>
             !destroyed &&
             visible &&
@@ -456,7 +691,7 @@ export function createLayersPanel(
           cancelDrag: drag.cancel,
           scrollToSelection: syncSelection,
           onMoved: focusMovedLayer,
-          onRemoved: focusLayerRow,
+          focusRow: focusLayerRow,
         })
       : undefined
   const search = opts?.searchable
@@ -465,28 +700,51 @@ export function createLayersPanel(
         i18n: opts.i18n,
         labelForNode: typeLabel,
         richText: opts.richText,
+        searchStorageKey: opts.searchStorageKey,
+        searchViewport: opts.searchViewport,
+        getDevice: opts.getDevice,
         preserveSearchOnActivate: opts.preserveSearchOnActivate,
         onSearchWithin: searchWithin,
         onPreviewLayer: opts.onPreviewLayer,
         onShowTree: syncPendingSelection,
         onActivate: activate,
+        onRevealStateResult: (id) => activate(id, true),
+        onRevealConstraintSource(id) {
+          setPicking(false)
+          engine.select(id)
+          if (engine.getSelection() === id) revealSelection()
+        },
+        canEditMatches:
+          engine.renameLayers ||
+          engine.updateLayersVisibility ||
+          engine.updateLinkDestinations ||
+          engine.updateLinkOpenings ||
+          engine.updateImageAltTexts ||
+          engine.setLayersLocked
+            ? canRename
+            : undefined,
+        canEditLinks: !!(engine.updateLinkDestinations || engine.updateLinkOpenings),
+        canEditImageDescriptions: !!engine.updateImageAltTexts,
+        canLockMatches: !!engine.setLayersLocked,
+        getCanvasDocument: opts.getCanvasDocument,
+        acceptsImageAttribute: opts.acceptsImageAttribute,
         batch: batch && {
-          describe(ids) {
-            if (!canRename()) return
-            const choice = batch.searchSelection(ids)
-            if (!choice) return
-            const node = findNode(engine.getTree(), choice.reference)
-            if (node) return { name: typeLabel(node), count: choice.ids.length }
+          groups(ids, unlocking) {
+            if (canRename()) return batch.searchGroups(ids, unlocking)
           },
-          select(ids, trigger) {
-            if (!canRename() || !batch.selectSearchMatches(ids)) return
+          select(ids, key, trigger) {
+            if (!canRename() || !batch.selectSearchMatches(ids, key)) return
             lastSearchControl = trigger
             revealSelection()
             refreshBatchVisibility()
           },
+          unlock(ids, key, trigger, onApplied) {
+            if (canRename()) batch.unlockSearchMatches(ids, key, trigger, onApplied)
+          },
         },
       })
     : undefined
+  const stopSearchDevice = search && opts?.subscribeDevice?.(() => search.refreshDevice())
 
   function refreshBatchVisibility() {
     batch?.setVisible(visible && !showingOutline && !treeView.hidden)
@@ -500,7 +758,7 @@ export function createLayersPanel(
     }
     treeView.classList.add('sigil-layer-tree')
     container.classList.add('sigil-layer-browser')
-    treePane.replaceChildren(...(search ? [search.el, back, treeView] : [back, treeView]))
+    treePane.replaceChildren(...(search ? [search.el] : []), back, branchBar, treeView)
     if (views && outline) {
       treePane.className = 'sigil-layer-tree-view'
       container.replaceChildren(views.el, treePane, outline.el)
@@ -633,7 +891,7 @@ export function createLayersPanel(
     setPicking(false)
     leaveRevealedTree()
     setOutlineActive(true)
-    return outline.reveal(id)
+    return outline.reveal(id, opts?.onActivateHeading ? opts.getDevice?.() : undefined)
   }
 
   function translateRestoreBranches() {
@@ -646,7 +904,7 @@ export function createLayersPanel(
 
   function selectedBranchExpansion(root = engine.getTree()) {
     const id = engine.getSelection()
-    if (!id || destroyed || editing || picking || (!search && !views)) return
+    if (!id || focusedBranch || destroyed || editing || picking || (!search && !views)) return
     const path = findComponentPath(root, id)
     if (!path.length) return
     const branches = new Set(path.filter((node) => node.children?.length).map((node) => node.id))
@@ -670,7 +928,92 @@ export function createLayersPanel(
   }
 
   function canRestoreBranchExpansion(): boolean {
-    return !destroyed && !editing && !picking && savedExpansion?.rootId === engine.getTree().id
+    return (
+      !focusedBranch &&
+      !destroyed &&
+      !editing &&
+      !picking &&
+      savedExpansion?.rootId === engine.getTree().id
+    )
+  }
+
+  function branchCandidate() {
+    if ((!search && !views) || destroyed || editing || picking || batch?.active()) return
+    const id = engine.getSelection()
+    const root = engine.getTree()
+    if (!id || id === root.id || id === focusedBranch?.id) return
+    const node = findNode(root, id)
+    if (node?.children?.length) return node
+  }
+
+  function currentBranch(root = engine.getTree()) {
+    if (root.id !== focusedBranch?.rootId) return
+    const node = findNode(root, focusedBranch.id)
+    if (node?.children?.length) return node
+  }
+
+  function showBranchLabel(node: ComponentNode | undefined) {
+    branchBar.hidden = !node || treeView.hidden
+    restoreBranches.hidden = !!node || !savedExpansion
+    if (!node) return
+    const name = typeLabel(node)
+    const label = renameCaption(
+      'layers.focused_branch',
+      '目前容器：{name}',
+      'Container: {name}',
+    ).replace('{name}', () => name)
+    if (branchLabel.textContent !== label) branchLabel.textContent = label
+    exitBranch.textContent = renameCaption('layers.exit_branch', '查看全部圖層', 'Show all layers')
+    opts?.onFocusedBranch?.({
+      id: node.id,
+      name,
+      exitDisabled: exitBranch.disabled,
+      exit: exitBranchFromCanvas,
+    })
+  }
+
+  function setBranchExitDisabled(disabled: boolean) {
+    if (exitBranch.disabled === disabled) return
+    exitBranch.disabled = disabled
+    if (focusedBranch) showBranchLabel(currentBranch())
+  }
+
+  function focusBranch(): boolean {
+    if (!canRename() || !container.isConnected) return false
+    const node = branchCandidate()
+    if (!node) return false
+    const root = engine.getTree()
+    drag.cancel()
+    focusedBranch = {
+      rootId: root.id,
+      id: node.id,
+      expansion: focusedBranch?.expansion ?? expanded,
+    }
+    expanded = new Set(expanded)
+    expanded.add(node.id)
+    showTreeFromCurrentView(root.id)
+    render(true)
+    return focusLayerRow(node.id)
+  }
+
+  function clearBranchFocus(root: ComponentNode) {
+    if (!focusedBranch) return
+    expanded = focusedBranch.rootId === root.id ? focusedBranch.expansion : initialExpansion(root)
+    focusedBranch = undefined
+    opts?.onFocusedBranch?.(null)
+  }
+
+  function exitBranchFromCanvas() {
+    exitBranchFocus(false)
+  }
+
+  function exitBranchFocus(restoreFocus = true) {
+    if (!focusedBranch || destroyed || (restoreFocus && !canRename()) || editing || picking) return
+    const id = focusedBranch.id
+    drag.cancel()
+    clearBranchFocus(engine.getTree())
+    render(true)
+    if (restoreFocus) focusLayerRow(engine.getSelection() ?? id)
   }
 
   function restoreBranchExpansion(): boolean {
@@ -867,8 +1210,13 @@ export function createLayersPanel(
 
   function syncSelection(): void {
     // A host can select a newly inserted node before our insert notification arrives.
-    if (renderedTree !== engine.getTree()) render(true)
+    const tree = engine.getTree()
     const nextId = engine.getSelection()
+    const branch = focusedBranch && currentBranch(tree)
+    if (focusedBranch && (!branch || (nextId && !findNode(branch, nextId)))) {
+      clearBranchFocus(tree)
+      render(true)
+    } else if (renderedTree !== tree) render(true)
     if (nextId) reveal(nextId)
     const previous = selectedId ? rows.get(selectedId) : undefined
     const next = nextId ? rows.get(nextId) : undefined
@@ -882,10 +1230,11 @@ export function createLayersPanel(
     if (!next || pendingSelection || !container.clientHeight) return
     const scrollBox = treeView.scrollHeight > treeView.clientHeight ? treeView : container
     if (scrollBox.scrollHeight > scrollBox.clientHeight) {
-      const bounds = scrollBox.getBoundingClientRect()
+      const top = scrollBox.getBoundingClientRect().top + scrollBox.clientTop
+      const bottom = top + scrollBox.clientHeight
       const item = next.getBoundingClientRect()
-      if (item.top < bounds.top) scrollBox.scrollTop += item.top - bounds.top
-      else if (item.bottom > bounds.bottom) scrollBox.scrollTop += item.bottom - bounds.bottom
+      if (item.top < top) scrollBox.scrollTop -= Math.ceil(top - item.top)
+      else if (item.bottom > bottom) scrollBox.scrollTop += Math.ceil(item.bottom - bottom)
     }
   }
 
@@ -1077,11 +1426,11 @@ export function createLayersPanel(
     if (before === after) return
     const row = rows.get(after.id)
     if (!row) return
-    // Name, anchor, text and device visibility can change a row's presentation.
     if (
       before.name !== after.name ||
       before.hidden !== after.hidden ||
       before.hiddenOn !== after.hiddenOn ||
+      before.locked !== after.locked ||
       ((opts?.richText ||
         before.attributes !== after.attributes ||
         componentNameUsesChildren(after)) &&
@@ -1344,7 +1693,10 @@ export function createLayersPanel(
     selectedId = engine.getSelection()
     rows.clear()
     tabStop = null
-    treeView.replaceChildren(renderNode(renderedTree, 0))
+    const branch = currentBranch(renderedTree)
+    if (!branch) clearBranchFocus(renderedTree)
+    showBranchLabel(branch)
+    treeView.replaceChildren(renderNode(branch ?? renderedTree, 0))
     if (revealSelection && selectedId) reveal(selectedId)
     restoreRenameForm()
     const focusedRow = focusedId ? rows.get(focusedId) : undefined
@@ -1376,6 +1728,10 @@ export function createLayersPanel(
     }
     if (event.target === restoreBranches) {
       restoreBranchExpansion()
+      return
+    }
+    if (event.target === exitBranch) {
+      exitBranchFocus()
       return
     }
     if (event.target === picker) {
@@ -1459,7 +1815,7 @@ export function createLayersPanel(
   }
 
   function onKeyDown(event: KeyboardEvent): void {
-    if (event.isComposing || event.keyCode === 229) return
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
     if (
       (event.key === 'Delete' || event.key === 'Backspace') &&
       !event.altKey &&
@@ -1497,6 +1853,23 @@ export function createLayersPanel(
       return
     }
     if (
+      focusedBranch &&
+      !editing &&
+      !picking &&
+      event.key === 'Escape' &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      (event.target === exitBranch ||
+        (event.target instanceof Node && treeView.contains(event.target)))
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      exitBranchFocus()
+      return
+    }
+    if (
       returnPoint &&
       !editing &&
       event.key === 'Escape' &&
@@ -1515,6 +1888,23 @@ export function createLayersPanel(
     if (!row || row !== event.target) return
     const id = row.dataset.layerId!
     const key = event.key
+    if (opts?.stepLayer && event.altKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
+      if (
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        !picking &&
+        !editing &&
+        !batch?.active() &&
+        !row.closest('[hidden],[inert]') &&
+        opts.stepLayer(id, key === 'ArrowUp' ? -1 : 1, event)
+      ) {
+        event.preventDefault()
+        event.stopPropagation()
+        focusLayerRow(id)
+      }
+      return
+    }
     if (
       batch &&
       !picking &&
@@ -1633,6 +2023,7 @@ export function createLayersPanel(
   }
   function searchVisibility() {
     refreshBatchVisibility()
+    branchBar.hidden = treeView.hidden || !focusedBranch
     if (treeView.hidden) drag.cancel()
     if (treeView.hidden && revealedId) markRevealed(null)
     if (treeView.hidden && editing) stopRenaming()
@@ -1668,13 +2059,36 @@ export function createLayersPanel(
       search?.refreshTree()
       searchVisibility()
     }
-    if (showingOutline) return
+    if (showingOutline) {
+      if (focusedBranch) {
+        const tree = engine.getTree()
+        const branch = currentBranch(tree)
+        const selected = engine.getSelection()
+        if (!branch || (selected && !findNode(branch, selected))) {
+          clearBranchFocus(tree)
+          treeLocaleChanged = true
+        } else if (event.type !== 'selection') showBranchLabel(branch)
+      }
+      return
+    }
     if (event.type === 'selection') syncSelection()
     else if (event.type === 'tree' || event.type === 'patch') {
+      if (focusedBranch) {
+        const tree = engine.getTree()
+        const branch = currentBranch(tree)
+        if (selectedId !== engine.getSelection()) syncSelection()
+        else if (branch && branch === currentBranch(renderedTree)) renderedTree = tree
+        else render(true)
+        return
+      }
       if (
         event.type === 'tree' &&
-        (event.attributeChanges ?? event.visibilityChanges ?? event.layerNameChanges)?.from ===
-          renderedTree &&
+        (
+          event.attributeChanges ??
+          event.visibilityChanges ??
+          event.layerNameChanges ??
+          event.layerLockChanges
+        )?.from === renderedTree &&
         event.tree === engine.getTree()
       ) {
         refreshLayerMetadata(renderedTree, event.tree)
@@ -1767,15 +2181,20 @@ export function createLayersPanel(
     batch?.translate()
     if (returnPoint) translateBack()
     setPicking(picking)
-    if (showingOutline) treeLocaleChanged = true
-    else {
+    if (showingOutline) {
+      treeLocaleChanged = true
+      if (focusedBranch) showBranchLabel(currentBranch())
+    } else {
       function translateBranch(node: ComponentNode) {
         const row = rows.get(node.id)
         if (!row) return
         paintRow(row, node)
         if (expanded.has(node.id)) for (const child of node.children ?? []) translateBranch(child)
       }
-      translateBranch(engine.getTree())
+      const tree = engine.getTree()
+      const branch = currentBranch(tree)
+      showBranchLabel(branch)
+      translateBranch(branch ?? tree)
     }
   })
   render(true)
@@ -1791,19 +2210,43 @@ export function createLayersPanel(
     collapseOtherBranches,
     canRestoreBranchExpansion,
     restoreBranchExpansion,
+    canFocusBranch: () => !!branchCandidate(),
+    focusBranch,
     canSearchWithin: (id) => search?.canSearchWithin(id) ?? false,
     searchWithin,
+    paletteLayers,
+    savedSearchCommands: () =>
+      (search?.savedSearchCommands() ?? []).map((item) => ({
+        ...item,
+        apply() {
+          if (destroyed || item.disabled) return false
+          stopRenaming()
+          leaveRevealedTree()
+          setPicking(false)
+          if (showingOutline) setOutlineActive(false)
+          return item.apply()
+        },
+      })),
     startRenaming: (id) => startRenaming(id),
     setSearchVisible: setVisible,
+    setCompactSearch(compact) {
+      search?.setCompact(compact)
+    },
     destroy() {
       if (destroyed) return
       destroyed = true
+      if (focusedBranch) {
+        focusedBranch = undefined
+        opts?.onFocusedBranch?.(null)
+      }
+      stopSearchDevice?.()
       drag.cancel()
       batch?.destroy()
       stopRenaming()
       controlStyles.remove()
       back.remove()
       restoreBranches.remove()
+      branchBar.remove()
       picker.remove()
       hint.remove()
       container.removeEventListener('input', searchVisibility)
@@ -1911,8 +2354,12 @@ function setRowDepth(row: HTMLElement, depth: number): void {
 function paintSelection(row: HTMLElement, selected: boolean): void {
   row.classList.toggle('sigil-layer-row--active', selected)
   row.setAttribute('aria-selected', String(selected))
-  row.style.backgroundColor = selected ? 'var(--sigil-color-accent-soft, #e9e7ff)' : ''
-  row.style.color = selected ? 'var(--sigil-color-accent, #4338ca)' : ''
+  row.style.backgroundColor = selected
+    ? 'var(--sigil-layer-selection-bg, var(--sigil-color-accent-soft, #e9e7ff))'
+    : ''
+  row.style.color = selected
+    ? 'var(--sigil-layer-selection-fg, var(--sigil-color-accent, #4338ca))'
+    : ''
   row.style.fontWeight = selected ? '600' : ''
 }
 

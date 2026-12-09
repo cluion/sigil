@@ -162,6 +162,44 @@ describe('修復頁內連結', () => {
     expect(engine.getTree()).toBe(before)
   })
 
+  it('只改指選取的來源，避開未修復來源的舊錨點並可一次復原', () => {
+    const engine = engineWith(
+      { ...link('desktop', '#old-schedule'), locked: true, hiddenOn: ['mobile', 'tablet'] },
+      { ...link('mobile', '#old-schedule'), hiddenOn: ['desktop', 'tablet'] },
+      section('schedule', { name: 'Old Schedule' }),
+      section('mobile-target', { attributes: { id: 'mobile-info' }, hiddenOn: ['desktop'] }),
+    )
+    const before = engine.getTree()
+    const index = inspectLinkRepairs(before)
+    const group = index.groups[0]!
+    const assign = index.targetsFor(group)[0]!
+    const sourceIds = new Set(['mobile'])
+    const choices = index.targetsFor(group, sourceIds)
+    expect(assign).toMatchObject({ id: 'schedule', mode: 'assign', anchor: 'old-schedule' })
+    expect(choices).toMatchObject([
+      { id: 'schedule', mode: 'create-and-retarget', anchor: 'old-schedule-2' },
+      { id: 'mobile-target', mode: 'retarget', anchor: 'mobile-info' },
+    ])
+    expect(index.targetsFor(group, new Set())).toEqual([])
+    expect(index.targetsFor(group, new Set(['desktop']))).toEqual([])
+    expect(applyLinkRepair(engine, group, assign, { sourceIds })).toBe('stale')
+    expect(applyLinkRepair(engine, group, choices[0]!, { sourceIds: new Set(['unknown']) })).toBe(
+      'stale',
+    )
+    expect(engine.getTree()).toBe(before)
+    expect(applyLinkRepair(engine, group, choices[0]!, { sourceIds })).toBe('applied')
+    const [desktop, mobile, target] = engine.getTree().children!
+    expect(desktop).toBe(before.children![0])
+    expect(mobile?.attributes?.HREF).toBe('#old-schedule-2')
+    expect(target?.attributes?.id).toBe('old-schedule-2')
+    expect(inspectLinkRepairs(engine.getTree()).groups[0]?.sources.map(({ id }) => id)).toEqual([
+      'desktop',
+    ])
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
+  })
+
   it('只列出可確認缺少的純頁內連結，排除頁首、文字片段、named anchor、重複 id 與不透明內容', () => {
     const native = [
       first,

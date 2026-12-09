@@ -26,7 +26,7 @@ async function fixture() {
     [...container.querySelectorAll('button')].find(
       (el) => el.textContent === name && !el.closest('[hidden]'),
     )!
-  const input = () => container.querySelector<HTMLInputElement>('input')!
+  const input = () => container.querySelector<HTMLInputElement>('.sigil-preset-editor input')!
   const status = () => container.querySelector('[role=status]')!.textContent
   const select = () => container.querySelector('select')!
   const panel = container.querySelector<HTMLElement>('.sigil-preset-panel')!

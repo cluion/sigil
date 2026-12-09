@@ -1,6 +1,10 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import { pathToFileURL } from 'node:url'
+import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
+
+// Playwright's DOM snapshotter injects scripts into preview frames.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
@@ -73,6 +77,19 @@ test('從活動資訊前方開啟區塊庫，取消後還原焦點，可在加�
   await expect(
     library.getByRole('status').filter({ hasText: '插入於「活動資訊」之前' }),
   ).toBeVisible()
+  const search = library.getByRole('searchbox', { name: '搜尋區塊' })
+  await search.fill('折疊式 FAQ')
+  const mediaAction = library.getByRole('button', { name: '插入圖片或相簿', exact: true })
+  await mediaAction.press('Enter')
+  const media = page.getByRole('dialog', { name: '在此插入圖片', exact: true })
+  const mediaPosition = media.getByRole('combobox', { name: '插入位置' })
+  await expect(mediaPosition).toHaveValue('before')
+  await mediaPosition.selectOption('after')
+  await mediaPosition.press('Escape')
+  await expect(media).toBeHidden()
+  await expect(mediaAction).toBeFocused()
+  await expect(search).toHaveValue('折疊式 FAQ')
+  await expect(position).toHaveValue('before')
   await library.getByRole('button', { name: '取消', exact: true }).click()
   await expect(handle).toBeFocused()
   expect(await children(root)).toEqual(initial)
@@ -185,7 +202,13 @@ test('英文 SDK 由鍵盤開啟空容器的加號，並在容器內連續插入
   const repeat = page.getByRole('checkbox', { name: 'Keep adding blocks' })
   await repeat.press('Space')
   await expect(repeat).toBeChecked()
-  await button(page, 'Insert Note').press('Enter')
+  const blockSearch = page.getByRole('searchbox', { name: 'Search blocks', exact: true })
+  await blockSearch.fill('Note')
+  await expect(blockSearch).toHaveAccessibleDescription(/Enter focuses the first result/)
+  await blockSearch.press('Enter')
+  await expect(button(page, 'Insert Note')).toBeFocused()
+  expect(await children(empty)).toEqual([])
+  await page.keyboard.press('Enter')
   const note = empty.getByText('Bring a notebook', { exact: true })
   await expect(note).toHaveAttribute('data-sigil-selected', '1')
   const first = await note.getAttribute('data-sigil-id')
@@ -198,6 +221,71 @@ test('英文 SDK 由鍵盤開啟空容器的加號，並在容器內連續插入
   await expect(position).toBeHidden()
   expect(errors).toEqual([])
 })
+
+for (const width of [1280, 320]) {
+  test(`區塊搜尋可直接預覽、取消後回原焦點，再依原位置插入 (${width} px)`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width, height: 760 })
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&batch-blocks')
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.select('break')
+    })
+    const empty = canvas(page).locator('[data-sigil-id="break"]')
+    await expect(empty).toHaveAttribute('data-sigil-selected', '1')
+    const add = button(page, 'Add block here')
+    await expect(add).toBeVisible()
+    await add.press('Enter')
+    const search = page.getByRole('searchbox', { name: 'Search blocks', exact: true })
+    const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+    await page.getByRole('combobox', { name: 'Insertion position' }).selectOption('last')
+    await search.focus()
+    await expect(search).toBeFocused()
+    await search.fill('not-matched-entry')
+    await search.press('Enter')
+    await expect(preview).toBeHidden()
+    await expect(search).toBeFocused()
+    await search.fill('Note')
+    await expect(search).toHaveAccessibleDescription(
+      /Insert at the end of Break.*Enter previews the first result/,
+    )
+    await search.dispatchEvent('keydown', { key: 'Enter', isComposing: true })
+    await expect(preview).toBeHidden()
+    if (width === 320 && info.project.name === 'chromium') {
+      const path = info.outputPath('keyboard-block-search.png')
+      await page.screenshot({ path, animations: 'disabled' })
+      await info.attach('keyboard-block-search', { path, contentType: 'image/png' })
+    }
+
+    await search.press('Enter')
+    await expect(preview.frameLocator('iframe').getByText('Notebook sample')).toBeVisible()
+    expect(await children(empty)).toEqual([])
+    await page.keyboard.press('Escape')
+    await expect(preview).toBeHidden()
+    await expect(search).toBeFocused()
+    await expect(search).toHaveValue('Note')
+
+    await search.press('ArrowDown')
+    const result = button(page, 'Insert Note')
+    await expect(result).toBeFocused()
+    await page.keyboard.press('Alt+Enter')
+    await expect(preview.frameLocator('iframe').getByText('Notebook sample')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(result).toBeFocused()
+    expect(await children(empty)).toEqual([])
+
+    await search.press('Enter')
+    await preview.getByRole('button', { name: 'Insert block', exact: true }).press('Enter')
+    await expect(preview).toBeHidden()
+    const inserted = empty.locator(':scope > [data-sigil-id]')
+    await expect(inserted).toHaveCount(1)
+    await expect(inserted).toContainText('Bring a notebook')
+    await expect(inserted).toHaveAttribute('data-sigil-selected', '1')
+    expect(errors).toEqual([])
+  })
+}
 
 test.describe('375px 觸控 SDK', () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true })
@@ -229,6 +317,70 @@ test.describe('375px 觸控 SDK', () => {
       contentType: 'application/json',
       body: JSON.stringify({ target, hit }),
     })
+    expect(errors).toEqual([])
+  })
+
+  test('從畫布加號選圖並放在同一個插入位置', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&image-width&asset-usage')
+    const frame = canvas(page)
+    const anchor = frame.getByRole('heading', { name: 'Morning session' })
+    const source = (await frame.locator('[data-sigil-id="cover-photo"]').getAttribute('src'))!
+    async function openFromCanvas() {
+      await expect(anchor).toBeInViewport()
+      const bounds = (await anchor.boundingBox())!
+      await page.touchscreen.tap(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+      await expect(anchor).toHaveAttribute('data-sigil-selected', '1')
+      await button(page, 'Add block after Morning session').tap()
+    }
+    await openFromCanvas()
+    const library = page.locator('.sigil-sdk-blocks')
+    const imageAction = library.getByRole('button', { name: 'Insert image or album', exact: true })
+    await expect(imageAction).toBeInViewport()
+    const actionBounds = (await imageAction.boundingBox())!
+    expect(Math.min(actionBounds.height, actionBounds.width)).toBeGreaterThanOrEqual(44)
+    if (info.project.name === 'chromium') {
+      await page.screenshot({
+        path: info.outputPath('sdk-positioned-image-insertion.png'),
+        animations: 'disabled',
+      })
+    }
+    await imageAction.tap()
+    const media = page.getByRole('dialog', { name: 'Insert image here', exact: true })
+    await expect(media.getByRole('combobox', { name: 'Insertion position' })).toHaveValue('after')
+    await media.getByRole('tab', { name: 'Image URL', exact: true }).tap()
+    await media.locator('[data-image-url]').fill(source)
+    await media.getByRole('button', { name: 'Preview image', exact: true }).tap()
+    await media.locator('[data-image-alt]').fill('Printed workshop samples')
+    await media.getByRole('button', { name: 'Insert image', exact: true }).tap()
+    await expect(media).toBeHidden()
+    await expect(imageAction).toBeHidden()
+    const inserted = anchor.locator('+ img')
+    await expect(inserted).toHaveAttribute('alt', 'Printed workshop samples')
+    await expect(inserted).toHaveAttribute('data-sigil-selected', '1')
+    const findCommand = page.getByRole('combobox', { name: 'Search commands' })
+    await button(page, 'Search commands').tap()
+    await findCommand.fill('Undo')
+    await page.getByRole('option', { name: 'Undo', exact: true }).tap()
+    await expect(inserted).toHaveCount(0)
+    await expect(anchor.locator('+ [data-sigil-id]')).toHaveAttribute('data-sigil-id', 'reserve-0')
+
+    await openFromCanvas()
+    await imageAction.tap()
+    await media.getByRole('button', { name: 'Create album', exact: true }).tap()
+    const choosePhotos = page.getByRole('dialog', { name: 'Choose album photos', exact: true })
+    await choosePhotos.getByRole('button', { name: 'Select all results (2)', exact: true }).tap()
+    await choosePhotos.getByRole('button', { name: 'Arrange album (2)', exact: true }).tap()
+    const albumReview = page.getByRole('dialog', { name: 'Arrange album', exact: true })
+    await expect(albumReview.getByRole('combobox', { name: 'Insertion position' })).toHaveValue(
+      'after',
+    )
+    await albumReview.getByRole('button', { name: 'Insert album', exact: true }).tap()
+    await expect(albumReview).toBeHidden()
+    await expect(imageAction).toBeHidden()
+    const album = anchor.locator('+ section[aria-label="Photo album"]')
+    await expect(album).toHaveAttribute('data-sigil-selected', '1')
+    await expect(album.locator('img')).toHaveCount(2)
     expect(errors).toEqual([])
   })
 })

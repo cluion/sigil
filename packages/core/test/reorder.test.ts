@@ -102,6 +102,15 @@ describe('reordering direct children', () => {
     expect(dup.reorderChildren!('card', ['x', 'x', 'y'], ['y', 'x', 'x'])).toBe(false)
   })
 
+  it('reorders fields in a native form and in an ordinary container inside it', () => {
+    const direct = create({ ...parent, tagName: 'form' })
+    expect(direct.reorderChildren!('card', ids, order)).toBe(true)
+    const wrapped = create({ ...root, tagName: 'form' })
+    expect(wrapped.reorderChildren!('card', ids, order)).toBe(true)
+    const customized = create({ ...root, tagName: 'form', attributes: { is: 'custom-form' } })
+    expect(customized.reorderChildren!('card', ids, order)).toBe(false)
+  })
+
   it.each([
     { locked: true },
     { type: 'shortcode' },

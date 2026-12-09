@@ -1,10 +1,12 @@
 import {
   createId,
   findNode,
+  linkRelForNewTab,
   renameHtmlAnchor,
   type ComponentNode,
   type Engine,
   type I18n,
+  type PageLinkCatalog,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
@@ -13,6 +15,10 @@ import { resolveLinkFragment } from './link-fragment.js'
 import { createLinkTargetPicker } from './link-target-picker.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
+import { createLinkNameField } from './link-name-field.js'
+import { createLinkAvailabilityNotice } from './link-availability-notice.js'
+import { createPageLinkAction } from './page-link-picker.js'
+import { createPageLinkBatchAction } from './page-link-batch-action.js'
 import {
   collectPageLinkTargets,
   linkTargetsChanged,
@@ -55,6 +61,8 @@ export function createLinkFields(
     richText?: Pick<RichTextResolver, 'supports'>
     onRevealLinkTarget?: (visit: LinkTargetVisit) => void
     linkTargetViewport?: LinkTargetViewport
+    linkPages?: PageLinkCatalog
+    canvasFrame?: HTMLIFrameElement
   },
 ) {
   const i18n = options?.i18n
@@ -129,20 +137,64 @@ export function createLinkFields(
   section.setAttribute('aria-describedby', notice.id)
   const url = field('address', address, row)
   const error = status('error')
-  address.setAttribute('aria-describedby', error.id)
+  const availability = createLinkAvailabilityNotice(
+    el.ownerDocument,
+    engine,
+    i18n,
+    options?.richText,
+  )
+  const pagePicker =
+    options?.linkPages &&
+    createPageLinkAction(el.ownerDocument, options.linkPages, i18n, signal, (href) => {
+      if (mode !== 'url' || !currentLink() || address.disabled) return
+      address.value = href
+      resetError()
+      refreshApply()
+      address.focus()
+    })
+  if (pagePicker) url.wrap.append(pagePicker)
+  url.wrap.append(availability.el)
+  address.setAttribute('aria-describedby', error.id + ' ' + availability.el.id)
   const tabLabel = document.createElement('label')
   tabLabel.className = 'sigil-link-new-tab'
   const newTab = document.createElement('input')
   newTab.type = 'checkbox'
   const tabText = document.createElement('span')
   tabLabel.append(newTab, tabText)
-  el.append(error, tabLabel, remove)
+  const linkName = createLinkNameField(
+    engine,
+    () => {
+      if (settingButton) return
+      const node = currentLink()
+      return node ? { node } : undefined
+    },
+    signal,
+    i18n,
+    options?.richText,
+  )
+  el.append(error, tabLabel, linkName.el, remove)
 
   let href = attribute(link, 'href') ?? ''
   let mode = linkKind(href)
   let available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
   const drafts = new Map<LinkKind, string>()
   address.value = addressFor(mode, href)
+  const replaceSame = createPageLinkBatchAction({
+    owner: el,
+    address,
+    engine,
+    selectionId: link.id,
+    i18n,
+    richText: options?.richText,
+    canvasFrame: options?.canvasFrame,
+    getDevice: options?.linkTargetViewport?.getDevice,
+    readSource(root) {
+      if (settingButton || mode !== 'url') return
+      const source = findNode(root, link.id)
+      if (source && isNativeLink(source)) return source
+    },
+  })
+  if (replaceSame) url.wrap.insertBefore(replaceSame.el, availability.el)
   const reveal = createLinkTargetReveal({
     engine,
     mount: sections.wrap,
@@ -199,6 +251,7 @@ export function createLinkFields(
   }
   function refreshApply(): void {
     apply.disabled = address.disabled || address.value.trim() === addressFor(mode, href)
+    availability.refresh(link.id, mode === 'url' ? address.value : '', href)
     reveal.refresh()
   }
   function sync(): void {
@@ -209,7 +262,12 @@ export function createLinkFields(
     newTab.checked = attribute(current, 'target')?.toLowerCase() === '_blank'
     kind.value = mode
     address.inputMode = mode
+    replaceSame?.refresh()
     sections.wrap.hidden = mode !== 'url'
+    if (pagePicker) {
+      pagePicker.hidden = mode !== 'url'
+      pagePicker.disabled = address.disabled
+    }
     if (mode === 'email') url.label.textContent = t('email_address', '電子郵件地址')
     else if (mode === 'tel') url.label.textContent = t('phone_number', '電話號碼')
     else url.label.textContent = t('address', '連結網址')
@@ -245,12 +303,14 @@ export function createLinkFields(
     )
     sections.label.textContent = t('section', '連到頁內區段')
     apply.textContent = t('apply', '套用')
+    replaceSame?.refreshLocale()
     tabText.textContent = t('new_tab', '在新分頁開啟')
     remove.textContent = restoreButton
       ? t('restore_button', '移除連結並還原按鈕')
       : t('remove_text_link', '移除連結，保留文字')
     sectionPicker.refreshLocale()
     sync()
+    linkName.refreshLocale()
   }
   function showSaved(saved: string): void {
     href = saved
@@ -372,7 +432,9 @@ export function createLinkFields(
       if (!removeTextLink(engine, link.id, options)) return
       if (!panel || engine.getSelection() !== link.id) return
       // Removing the link can replace the entire content panel, including the focused button.
-      const input = panel.querySelector<HTMLInputElement>('input.sigil-text-content')
+      const input = panel.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        '.sigil-text-content',
+      )
       if (!input || input.disabled) return
       const feedback = status('removed')
       input.closest('.sigil-field, label')?.after(feedback)
@@ -401,11 +463,8 @@ export function createLinkFields(
       const attributes: Record<string, string> = { [targetKey]: target }
       if (newTab.checked) {
         const rel = current.attributes?.[relKey] ?? ''
-        const tokens = rel
-          .split(/[\t\n\f\r ]+/)
-          .filter((token) => token && token.toLowerCase() !== 'opener')
-        if (!tokens.some((token) => token.toLowerCase() === 'noopener')) tokens.push('noopener')
-        if (tokens.join(' ') !== rel) attributes[relKey] = tokens.join(' ')
+        const nextRel = linkRelForNewTab(rel)
+        if (nextRel !== rel) attributes[relKey] = nextRel
       }
       if (current.attributes?.[targetKey] !== target || attributes[relKey] !== undefined)
         engine.update(link.id, { attributes })
@@ -444,12 +503,16 @@ export function createLinkFields(
       if (changed.includes('href')) showSaved(attribute(currentLink(), 'href') ?? '')
       else if (changed.includes('target') || changed.includes('rel')) sync()
     }
+    if (patch.type === 'update' && patch.id !== link.id && changed.includes('href'))
+      replaceSame?.refresh()
     if (settingButton) sync()
+    linkName.sync()
   })
   return {
     el,
     refreshLocale,
     destroy() {
+      replaceSame?.destroy()
       events.abort()
       unsubscribe()
     },

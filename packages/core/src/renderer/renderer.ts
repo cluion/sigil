@@ -3,7 +3,7 @@ import type { TypeRegistry } from '../model/registry.js'
 import { acceptsUnwrapIn, canUnwrapContainer } from '../model/unwrap-container.js'
 import { createTypeRegistry } from '../model/registry.js'
 import { isHiddenOnDevice } from '../model/device-visibility.js'
-import { isManagedMobileSource } from '../model/mobile-image.js'
+import { isManagedResponsiveImageSource } from '../model/mobile-image.js'
 import { scopeInlineDisplay } from '../model/visibility-style.js'
 import { htmlAttributeName, updateAttributes } from '../model/tree.js'
 import { getEffectiveStyle, mergeResponsiveStyles, mergeStyle } from '../model/responsive-style.js'
@@ -269,7 +269,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
       for (const [k, v] of Object.entries(node.attributes)) el.setAttribute(k, v)
     }
     // A source inside display:contents must not become an item in the surrounding grid or flexbox.
-    if (isManagedMobileSource(node)) el.hidden = true
+    if (isManagedResponsiveImageSource(node)) el.hidden = true
     if (node.className) el.className = node.className
     if (node.shortcode) el.setAttribute('data-shortcode', node.shortcode.name)
     return el
@@ -390,8 +390,9 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
           }
           const nextNode = updateTrackedNode(currentNode, patch)
           nodes.set(patch.id, nextNode)
-          const hideMobileSource = isManagedMobileSource(nextNode)
-          if (!hideMobileSource && isManagedMobileSource(currentNode)) el.removeAttribute('hidden')
+          const hideResponsiveImageSource = isManagedResponsiveImageSource(nextNode)
+          if (!hideResponsiveImageSource && isManagedResponsiveImageSource(currentNode))
+            el.removeAttribute('hidden')
           if (patch.shortcode) {
             shortcodeInstances.get(patch.id)?.setProps(patch.shortcode.props)
           }
@@ -416,7 +417,7 @@ export function createRenderer(opts: RendererOptions = {}): Renderer {
                 restorePresentation = true
             }
           }
-          if (hideMobileSource && !el.hidden) el.hidden = true
+          if (hideResponsiveImageSource && !el.hidden) el.hidden = true
           const state = presentation.get(patch.id)
           if (state && patch.style !== undefined) state.style = nextNode.style
           if (state && patch.responsiveStyles !== undefined)

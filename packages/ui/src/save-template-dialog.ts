@@ -11,8 +11,11 @@ import {
   type RichTextResolver,
   type TemplateDef,
 } from '@cluion/sigil-core'
+import { createGroupWrapper, getSelectedGroup, type GroupLayout } from './group-components.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import type { LayerSelection } from './layer-batch.js'
 import { attribute } from './link-destination.js'
+import type { SiblingBatch } from './sibling-transfer.js'
 import { createTemplateComparison } from './template-comparison.js'
 import type { TemplateLibraryController, TemplateSaveResult } from './template-library.js'
 
@@ -23,6 +26,7 @@ export interface SaveTemplateDialogOptions {
     Pick<TemplateLibraryController, 'listForUpdate' | 'updateWithResult'>
   canvasFrame?: HTMLIFrameElement
   device?: ResponsiveDevice
+  layerSelection?: Pick<LayerSelection, 'selectedBatch' | 'subscribe'>
   richText?: Pick<RichTextResolver, 'supports'>
   i18n?: I18n
   trigger?: HTMLElement
@@ -33,7 +37,15 @@ export interface SaveTemplateDialogOptions {
 
 const labels = {
   title: ['存為範本', 'Save as template'],
+  group_title: ['將所選圖層存為範本', 'Save selected layers as template'],
   source: ['來源元件', 'Source component'],
+  group_source: ['所選圖層', 'Selected layers'],
+  group_count: ['已選 {count} 個圖層', 'Selected layers: {count}'],
+  group_more: ['及另外 {count} 個', 'and {count} more'],
+  layout: ['範本排列', 'Template layout'],
+  layout_flow: ['依文件順序', 'Natural flow'],
+  layout_row: ['並排，可換行', 'Side by side, with wrapping'],
+  layout_column: ['垂直排列', 'Stacked vertically'],
   picture: ['含預設圖片與手機圖片', 'Includes default and mobile images'],
   linked_picture: [
     '含預設圖片、手機圖片與圖片連結',
@@ -177,6 +189,29 @@ export function getTemplateSource(
   return source
 }
 
+function getTemplateGroup(
+  root: ComponentNode,
+  id: string | null,
+  batch: SiblingBatch,
+  richText?: Pick<RichTextResolver, 'supports'>,
+) {
+  if (batch.anchorId !== id) return
+  const group = getSelectedGroup(root, batch.anchorId, batch.ids, richText)
+  return group?.parent.id === batch.parentId ? group : undefined
+}
+
+export function canSaveTemplateSource(
+  root: ComponentNode,
+  id: string | null,
+  richText?: Pick<RichTextResolver, 'supports'>,
+  batch?: SiblingBatch | false,
+): boolean {
+  if (batch === false) return false
+  return batch
+    ? !!getTemplateGroup(root, id, batch, richText)
+    : !!getTemplateSource(root, id, richText)
+}
+
 function templateChoices(templates: TemplateDef[]): TemplateChoice[] {
   const choices = templates.map((template) => ({
     template,
@@ -221,17 +256,30 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   const trigger = opts.trigger ?? (doc.activeElement as HTMLElement | null)
   const id = engine.getSelection()
   const root = engine.getTree()
-  const node = getTemplateSource(root, id, opts.richText)
+  const batch = opts.layerSelection?.selectedBatch?.()
+  const templateGroup = batch ? getTemplateGroup(root, id, batch, opts.richText) : undefined
+  const layouts = new Map<GroupLayout, ComponentNode>()
+  if (templateGroup) {
+    for (const layout of ['flow', 'row', 'column'] as const) {
+      const wrapper = createGroupWrapper(templateGroup.members, { layout, richText: opts.richText })
+      if (wrapper) layouts.set(layout, { ...wrapper, children: [...templateGroup.members] })
+    }
+  }
+  const node =
+    batch === undefined ? getTemplateSource(root, id, opts.richText) : layouts.values().next().value
   if (!node || !mount.isConnected || mount.closest('[inert],[hidden]')) {
     opts.onClose?.()
     return { close: () => {}, settled: Promise.resolve() }
   }
   const original = node
-  const image = mobileImageFallback(original)
+  let templateNode = original
+  const image = templateGroup ? undefined : mobileImageFallback(original)
   const templateId = createId()
   let savedId = templateId
   const count = subtreeSize(original)
-  const originalName = sourceName(image?.id === id ? image : original)
+  const originalName = sourceName(
+    templateGroup?.members[0] ?? (image?.id === id ? image : original),
+  )
   let finish!: () => void
   const settled = new Promise<void>((resolve) => {
     finish = resolve
@@ -304,6 +352,19 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   name.input.required = true
   name.input.value = originalName
   const category = field()
+  const layoutField = doc.createElement('div')
+  layoutField.className = 'sigil-template-fields sigil-template-layout'
+  const layoutLabel = doc.createElement('label')
+  const layoutCaption = doc.createElement('span')
+  const layout = doc.createElement('select')
+  const layoutOptions = Array.from(layouts.keys(), (value) => {
+    const option = doc.createElement('option')
+    option.value = value
+    layout.append(option)
+    return { option, value }
+  })
+  layoutLabel.append(layoutCaption, layout)
+  layoutField.append(layoutLabel)
   const targetFields = doc.createElement('div')
   targetFields.className = 'sigil-template-fields'
   const filterLabel = doc.createElement('label')
@@ -332,6 +393,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     i18n,
     canvasFrame: opts.canvasFrame,
     device: opts.device,
+    previewGroup: !!templateGroup,
   })
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
@@ -349,7 +411,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   footer.append(dismiss, save, next)
   body.append(summary)
   if (supportsUpdate) body.append(modes)
-  body.append(fields, targetFields, comparison.element, status)
+  body.append(fields, targetFields, layoutField, comparison.element, status)
   form.append(body, footer)
   dialog.append(style, title, form)
   mount.append(dialog)
@@ -360,18 +422,29 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   }
 
   function render() {
-    title.textContent = t('title')
+    title.textContent = t(templateGroup ? 'group_title' : 'title')
     name.caption.textContent = t('name')
     category.caption.textContent = t('category')
-    sourceLabel.textContent = t('source')
+    sourceLabel.textContent = t(templateGroup ? 'group_source' : 'source')
     if (included)
       included.textContent = t(
         original.tagName?.toLowerCase() === 'a' && attribute(original, 'href')?.trim()
           ? 'linked_picture'
           : 'picture',
       )
-    components.textContent =
-      count === 1 ? t('one') : t('count').replaceAll('{count}', String(count))
+    if (templateGroup) {
+      const labels = templateGroup.members.slice(0, 3).map(sourceName)
+      const more = templateGroup.members.length - labels.length
+      if (more) labels.push(t('group_more').replace('{count}', String(more)))
+      originalLabel.textContent = labels.join(' · ')
+      components.textContent = t('group_count').replace(
+        '{count}',
+        String(templateGroup.members.length),
+      )
+    } else {
+      components.textContent =
+        count === 1 ? t('one') : t('count').replaceAll('{count}', String(count))
+    }
     const editing = phase === 'edit'
     const beforeSave = editing || phase === 'saving'
     modes.hidden = !beforeSave
@@ -381,6 +454,10 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     updateMode.text.textContent = t('update_mode')
     fields.hidden = !beforeSave || updating
     targetFields.hidden = !beforeSave || !updating
+    layoutField.hidden = !templateGroup || !beforeSave
+    layout.disabled = !editing || stale
+    layoutCaption.textContent = t('layout')
+    for (const { option, value } of layoutOptions) option.textContent = t(`layout_${value}`)
     filterText.textContent = t('filter')
     filterLabel.hidden = targetState !== 'ready' || targets.length <= 12
     filter.disabled = !editing || stale
@@ -429,11 +506,28 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     return !closed && dialog.isConnected && dialog.open && !mount.closest('[hidden],[inert]')
   }
   function sourceMatches() {
+    if (engine.getSelection() !== id) return false
+    const currentRoot = engine.getTree()
+    const currentBatch = opts.layerSelection?.selectedBatch?.()
+    if (!templateGroup)
+      return (
+        currentBatch === undefined && getTemplateSource(currentRoot, id, opts.richText) === original
+      )
+    if (!currentBatch || currentRoot.id !== root.id) return false
+    const latest = getTemplateGroup(currentRoot, id, currentBatch, opts.richText)
     return (
-      engine.getSelection() === id &&
-      getTemplateSource(engine.getTree(), id, opts.richText) === original
+      latest?.parent.id === templateGroup.parent.id &&
+      latest.members.length === templateGroup.members.length &&
+      latest.members.every((member, index) => member === templateGroup.members[index])
     )
   }
+
+  layout.addEventListener('change', () => {
+    const next = layouts.get(layout.value as GroupLayout)
+    if (!next || phase !== 'edit' || stale) return
+    templateNode = next
+    comparison.setGroupSource(next)
+  })
   function checkSource() {
     if ((phase === 'edit' || (updating && phase === 'saving')) && !stale && !sourceMatches()) {
       stale = true
@@ -514,17 +608,20 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     render()
     let result: TemplateSaveResult | 'stale'
     try {
+      const snapshot = structuredClone(
+        templateGroup ? { ...templateNode, name: label } : templateNode,
+      )
       result = target
         ? await opts.library.updateWithResult!(
             target,
-            structuredClone(original),
+            snapshot,
             () => live() && !stale && sourceMatches(),
           )
         : await opts.library.saveWithResult({
             id: templateId,
             label,
             ...(group ? { category: group } : {}),
-            node: structuredClone(original),
+            node: snapshot,
           })
     } catch {
       result = 'failed'
@@ -581,6 +678,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
       dialog.isConnected && (doc.activeElement === doc.body || dialog.contains(doc.activeElement))
     events.abort()
     stopEngine()
+    stopSelection?.()
     stopLocale()
     comparison.destroy()
     observer?.disconnect()
@@ -746,6 +844,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     }
   }
   const stopEngine = engine.subscribe(checkSource)
+  const stopSelection = opts.layerSelection?.subscribe(checkSource)
   const stopLocale = subscribeLocale(i18n, render)
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(fit)
   observer?.observe(mount)

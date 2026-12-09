@@ -6,6 +6,7 @@ import {
   type I18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
+import type { ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
 import {
   collectPageColors,
@@ -14,6 +15,7 @@ import {
   nativeColorHex,
   reusableColorKey,
 } from './page-colors.js'
+import { createPinnedColorPalette } from './pinned-color-palette.js'
 import { deviceLabel, getDeviceStyleValue, updateDeviceStyle } from './style-device.js'
 
 type ColorProperty = 'color' | 'background-color'
@@ -33,6 +35,7 @@ export function createColorField(
   i18n?: I18n,
   acceptsColorValue?: (value: string) => boolean,
   pageColorAction?: PageColorFieldAction,
+  colorPins?: ColorPins,
 ) {
   const events = new AbortController()
   const { signal } = events
@@ -81,6 +84,14 @@ export function createColorField(
   const empty = document.createElement('p')
   empty.className = 'sigil-muted'
   empty.textContent = uiText(i18n, 'color.empty', '此頁尚無可重用的顏色')
+  const pinned =
+    colorPins &&
+    createPinnedColorPalette(toggle, colorPins, {
+      i18n,
+      accepts: acceptsColorValue,
+      choose: chooseColor,
+    })
+  if (pinned) palette.append(pinned.element)
   palette.append(options, empty)
   const replace = pageColorAction && document.createElement('button')
   if (replace && pageColorAction) {
@@ -131,6 +142,7 @@ export function createColorField(
   function closePalette(): void {
     toggle.setAttribute('aria-expanded', 'false')
     palette.hidden = true
+    pinned?.setOpen(false)
   }
 
   function refresh(current: ComponentNode | null): void {
@@ -164,6 +176,7 @@ export function createColorField(
       control.dataset.styleSource = from ?? ''
       control.dataset.styleInherited = String(!!from && from !== device)
     }
+    pinned?.setValue(text.value)
   }
 
   function sync(): void {
@@ -241,6 +254,15 @@ export function createColorField(
   function commit(): boolean {
     return !composing && (!draft || apply(text.value.trim()))
   }
+  function chooseColor(value: string): void {
+    const selected = reusableColorKey(value) === reusableColorKey(currentValue)
+    if (selected) {
+      draft = false
+      sync()
+    } else if (!apply(value)) return
+    closePalette()
+    toggle.focus({ preventScroll: true })
+  }
   text.addEventListener(
     'compositionstart',
     () => {
@@ -260,6 +282,7 @@ export function createColorField(
     () => {
       draft = true
       feedback()
+      pinned?.setValue(text.value)
     },
     { signal },
   )
@@ -316,6 +339,7 @@ export function createColorField(
         renderPalette()
         palette.hidden = false
         toggle.setAttribute('aria-expanded', 'true')
+        pinned?.setOpen(true)
       } else closePalette()
     },
     { signal },
@@ -325,12 +349,7 @@ export function createColorField(
     (event) => {
       const button = event.target instanceof Element ? event.target.closest('button') : null
       if (!button || !options.contains(button)) return
-      if (button.getAttribute('aria-pressed') === 'true') {
-        draft = false
-        sync()
-      } else if (!apply(button.value)) return
-      closePalette()
-      toggle.focus({ preventScroll: true })
+      chooseColor(button.value)
     },
     { signal },
   )
@@ -380,6 +399,7 @@ export function createColorField(
     destroy() {
       events.abort()
       unsubscribe()
+      pinned?.destroy()
     },
   }
 }

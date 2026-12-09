@@ -18,6 +18,8 @@ interface ScrollPort extends Offset {
  */
 export interface DeviceComparePosition extends Offset {
   anchor?: Offset & { id: string }
+  pageLeft?: number
+  viewportTop?: number
   scrollers: ScrollPort[]
 }
 
@@ -44,11 +46,15 @@ export function createComparePosition(
   moved: Set<Element>,
   getScale: () => number,
   resolveAnchor = (id: string) => elements.get(id),
+  getStageOffset = () => 0,
 ) {
   function capture(anchorId?: string): DeviceComparePosition {
     const root = frame.contentDocument?.scrollingElement
     const left = view.scrollLeft / getScale()
     const position: DeviceComparePosition = { top: root?.scrollTop ?? 0, left, scrollers: [] }
+    const viewportTop = Math.min(view.scrollTop, getStageOffset()) / getScale()
+    if (viewportTop > 0) position.viewportTop = viewportTop
+    if (root?.scrollLeft) position.pageLeft = root.scrollLeft
     const anchor = anchorId && resolveAnchor(anchorId)
     const nested = new Map<Element, Offset | undefined>()
     for (const el of moved)
@@ -108,7 +114,11 @@ export function createComparePosition(
     const root = frame.contentDocument?.scrollingElement
     if (!root) return false
     const scale = getScale()
+    if (getStageOffset() > 0)
+      view.scrollTop = Math.min((position.viewportTop ?? 0) * scale, getStageOffset())
     root.scrollTop = position.top
+    const pageLeft = position.pageLeft ?? 0
+    root.scrollLeft = Number.isFinite(pageLeft) ? pageLeft : 0
     view.scrollLeft = position.left * scale
     const offsets = new Map<Element, Offset>()
     for (const port of position.scrollers) {

@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createEngine, createI18n, type ComponentNode } from '@cluion/sigil-core'
+import {
+  createEngine,
+  createI18n,
+  type ComponentNode,
+  type ResponsiveDevice,
+} from '@cluion/sigil-core'
 import { createHeadingOutline } from '../src/heading-outline.js'
 import { createLayersPanel } from '../src/layers.js'
 
@@ -12,12 +17,14 @@ function heading(id: string, level: number, content: string): ComponentNode {
   return { id, type: 'text', tagName: 'h' + level, content }
 }
 
-function mount(children: ComponentNode[]) {
+function mount(children: ComponentNode[], deviceScope = false) {
   const engine = createEngine({
     doc: { version: 1, root: { type: 'section', id: 'root', children } },
   })
   const getTree = vi.spyOn(engine, 'getTree')
-  const onActivate = vi.fn((id: string) => engine.select(id))
+  const onActivate = vi.fn<(id: string, device?: ResponsiveDevice) => void>((id) =>
+    engine.select(id),
+  )
   const i18n = createI18n({
     zh: {},
     en: {
@@ -27,6 +34,7 @@ function mount(children: ComponentNode[]) {
   })
   const outline = createHeadingOutline(engine, {
     i18n,
+    deviceScope,
     richText: { supports: (node) => node.attributes?.['data-markup'] === 'true' },
     onActivate,
   })
@@ -96,6 +104,42 @@ describe('標題大綱', () => {
     expect(names()).toEqual(['H2 特別場次 · 夜間場'])
   })
 
+  it('依網址片段找標題，區分大小寫與原樣存在的百分比錨點', () => {
+    const { engine, outline, query, results, input, key, status } = mount([
+      { ...heading('case-upper', 2, '報名'), attributes: { id: 'Workshop+Evening' } },
+      { ...heading('case-lower', 2, '報名'), attributes: { id: 'workshop+evening' } },
+      { ...heading('materials', 2, '報名'), attributes: { ID: '材料-領取' } },
+      { ...heading('literal', 2, '報名'), attributes: { id: 'section%2Ftwo' } },
+      { ...heading('encoded', 2, '報名'), attributes: { id: 'section/two' } },
+      heading('no-anchor', 2, '未連結'),
+    ])
+    outline.setVisible(true)
+    const ids = () => results().map((row) => row.dataset.headingId)
+    query('#')
+    expect(ids()).toEqual(['case-upper', 'case-lower', 'materials', 'literal', 'encoded'])
+    query('#Workshop%2BEvening')
+    expect(ids()).toEqual(['case-upper'])
+    query('#領取')
+    expect(ids()).toEqual(['materials'])
+    expect(results()[0]?.getAttribute('aria-label')).toContain('#材料-領取')
+    query('https://example.test/workshop/#' + encodeURIComponent('材料-領取'))
+    expect(ids()).toEqual(['materials'])
+    key(input, 'ArrowDown')
+    key(results()[0]!, 'Enter')
+    expect(engine.getSelection()).toBe('materials')
+    expect(engine.canUndo()).toBe(false)
+    query('https://example.test/workshop/#section%2Ftwo:~:text=example')
+    expect(ids()).toEqual(['literal'])
+    query('https://example.test/workshop/#領取')
+    expect(ids()).toEqual([])
+    expect(status()).toBe('找不到符合的標題')
+    query('#材料-領取')
+    engine.update('materials', { attributes: { ID: '材料更新' } })
+    expect(ids()).toEqual([])
+    query('#材料更新')
+    expect(ids()).toEqual(['materials'])
+  })
+
   it('以完整的標題順序維護收合範圍，巢狀狀態在改變層級後仍正確', () => {
     const { engine, outline, results, key, status } = mount([
       heading('morning', 2, '上午'),
@@ -113,6 +157,20 @@ describe('標題大綱', () => {
     key(morning!, 'ArrowLeft')
     expect(ids()).toEqual(['morning', 'afternoon', 'agenda'])
     expect(status()).toBe('顯示 3／59 個標題')
+    const levels = outline.el.querySelector<HTMLSelectElement>(
+      '.sigil-heading-outline-level-filter select',
+    )!
+    function showLevels(value: string) {
+      levels.value = value
+      levels.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    showLevels('3')
+    expect(ids()).toEqual(['morning', 'notes', 'afternoon', 'agenda'])
+    expect(status()).toBe('顯示 4／59 個標題')
+    showLevels('2')
+    expect(ids()).toEqual(['morning', 'afternoon'])
+    showLevels('all')
+    expect(ids()).toEqual(['morning', 'afternoon', 'agenda'])
     key(morning!, 'ArrowRight')
     expect(ids()).toEqual(['morning', 'notes', 'afternoon', 'agenda'])
     engine.update('detail-54', { tagName: 'h3' })
@@ -139,6 +197,58 @@ describe('標題大綱', () => {
     expect(ids()).toEqual(['closed', 'open'])
     engine.undo()
     expect(ids()).toEqual(['open'])
+  })
+
+  it('依裝置取用可見文字和層級，從附近標題返回後保留原裝置與搜尋', () => {
+    const { outline, onActivate, query, input, results, status, key } = mount(
+      [
+        { ...heading('desktop-branch', 2, '桌面場'), hiddenOn: ['tablet', 'mobile'] },
+        {
+          ...heading('venue', 3, ''),
+          children: [
+            {
+              id: 'desktop-wording',
+              type: 'text',
+              tagName: 'span',
+              content: '工作坊 A',
+              hiddenOn: ['tablet', 'mobile'],
+            },
+            {
+              id: 'mobile-wording',
+              type: 'text',
+              tagName: 'span',
+              content: '工作坊 B',
+              hiddenOn: ['desktop', 'tablet'],
+            },
+          ],
+        },
+        { ...heading('mobile-note', 4, '備註'), hiddenOn: ['desktop', 'tablet'] },
+      ],
+      true,
+    )
+    const device = outline.el.querySelector('select')!
+    const scope = (value: string) => {
+      device.value = value
+      device.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    const names = () => results().map((row) => row.getAttribute('aria-label'))
+    outline.setVisible(true)
+    expect(names()[0]).toBe('H2 桌面場 · 顯示於桌面')
+    scope('mobile')
+    expect(names()).toEqual(['H3 工作坊 B', 'H4 備註'])
+    query('工作坊')
+    expect(names()).toEqual(['H3 工作坊 B', 'H4 備註 · 工作坊 B'])
+    results()[0]!.click()
+    expect(onActivate).toHaveBeenLastCalledWith('venue', 'mobile')
+
+    expect(outline.reveal('desktop-branch', 'desktop')).toBe(true)
+    expect(names()).toEqual(['H2 桌面場', 'H3 工作坊 A'])
+    key(results()[0]!, 'Escape')
+    expect(device.value).toBe('mobile')
+    expect(input.value).toBe('工作坊')
+    expect(names()).toEqual(['H3 工作坊 B', 'H4 備註 · 工作坊 B'])
+    scope('tablet')
+    expect(status()).toBe('找不到符合的標題')
   })
   it('按文件順序讀出原生層級、行內內容、替代文字與空標題，不顯示隱藏或由 adapter 管理的節點', () => {
     const { outline, results, i18n, query, status } = mount([

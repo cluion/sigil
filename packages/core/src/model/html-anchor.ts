@@ -139,10 +139,70 @@ export function listHtmlAnchorReferences(
   return { ...describeAnchor(node, anchorName(node), index, references), references }
 }
 
-/** Find surviving structured references whose current HTML target would be removed. */
+/** List authored reference attributes that have no target in this tree. */
+export function listUnresolvedHtmlReferences(root: ComponentNode): HtmlAnchorReference[] {
+  const { references, counts, hasTarget } = indexDocument(root)
+  return references
+    .filter(({ fragment, value }) =>
+      fragment
+        ? !hasTarget(resolvedId(fragment.literal, hasTarget))
+        : value.split(/[\t\n\f\r ]+/).some((name) => name && !counts.has(name)),
+    )
+    .map(({ node, key, value }) => ({ nodeId: node.id, attribute: key, value }))
+}
+
+/** Clean structured references to known targets on the source page outside the fragment. */
+export function removeHtmlReferencesOutsideFragment(
+  fragmentRoot: ComponentNode,
+  documentRoot: ComponentNode,
+): ComponentNode {
+  const fragmentIndex = indexDocument(fragmentRoot)
+  if (!fragmentIndex.references.length) return fragmentRoot
+  const source = indexDocument(documentRoot)
+  const edits = new Map<ComponentNode, Attrs>()
+  for (const { node, key, value, fragment } of fragmentIndex.references) {
+    let replacement: string | undefined
+    if (fragment) {
+      const tag = node.tagName?.toLowerCase()
+      const destination = resolvedId(fragment.literal, source.hasTarget)
+      if (
+        (tag !== 'a' && tag !== 'area') ||
+        !source.hasTarget(destination) ||
+        fragmentIndex.hasTarget(resolvedId(fragment.literal, fragmentIndex.hasTarget)) ||
+        fragment.suffix.startsWith(':~:') ||
+        destination.toLowerCase() === 'top'
+      )
+        continue
+    } else {
+      const tokens = value.split(/[\t\n\f\r ]+/).filter(Boolean)
+      const remaining = tokens.filter(
+        (id) => fragmentIndex.counts.has(id) || !source.counts.has(id),
+      )
+      if (remaining.length === tokens.length) continue
+      replacement = remaining.join(' ') || undefined
+    }
+    const attrs = edits.get(node) ?? { ...node.attributes }
+    if (replacement === undefined) delete attrs[key]
+    else attrs[key] = replacement
+    edits.set(node, attrs)
+  }
+  if (!edits.size) return fragmentRoot
+
+  function rewrite(node: ComponentNode): ComponentNode {
+    const attributes = edits.get(node)
+    const children = node.children?.map(rewrite)
+    if (!attributes && !children?.some((child, index) => child !== node.children?.[index]))
+      return node
+    return { ...node, ...(attributes && { attributes }), ...(children && { children }) }
+  }
+  return rewrite(fragmentRoot)
+}
+
+/** Find surviving references that would lose their targets, optionally recording the affected HTML IDs. */
 export function listHtmlReferencesAffectedByRemoval(
   root: ComponentNode,
   removedIds: ReadonlySet<string>,
+  lostTargets?: Set<string>,
 ): HtmlAnchorReference[] {
   if (!removedIds.size) return []
   const remaining = indexDocument(root, undefined, removedIds)
@@ -152,9 +212,16 @@ export function listHtmlReferencesAffectedByRemoval(
   const removedId = (name: string) => original.counts.has(name) && !remaining.counts.has(name)
   const affected: HtmlAnchorReference[] = []
   for (const ref of remaining.references) {
-    const losesTarget = ref.fragment
-      ? removed(resolvedId(ref.fragment.literal, original.hasTarget))
-      : ref.value.split(/[\t\n\f\r ]+/).some(removedId)
+    const names = ref.fragment
+      ? [resolvedId(ref.fragment.literal, original.hasTarget)]
+      : ref.value.split(/[\t\n\f\r ]+/)
+    let losesTarget = false
+    for (const name of names) {
+      if (!(ref.fragment ? removed(name) : removedId(name))) continue
+      losesTarget = true
+      if (!lostTargets) break
+      lostTargets.add(name)
+    }
     if (losesTarget) affected.push({ nodeId: ref.node.id, attribute: ref.key, value: ref.value })
   }
   return affected

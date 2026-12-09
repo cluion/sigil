@@ -9,16 +9,21 @@ import {
 } from '@cluion/sigil-core'
 import { computeGuides, computeGaps, type AlignLine, type GapHint, type Rect } from './alignment.js'
 import { findComponentPath } from './component-path.js'
-import { wouldNestLink } from './block-placement.js'
+import { iframeClientPoint } from './canvas-overlay-geometry.js'
+import { canvasViewportScale } from './canvas-visibility.js'
+import { nestedBlockPlacementIssue } from './block-placement.js'
 import { componentDisplayName } from './component-name.js'
+import { dragEdgeStep } from './drag-edge-scroll.js'
 import { createDragFeedback, dragBatchName } from './drag-feedback.js'
 import { watchDrag } from './pointer-drag.js'
 import type { LayerDropHit, LayerDropSession, LayerDropTarget } from './layer-drag.js'
 import {
   moveSiblingBatch,
+  prepareDragCopy,
   resolveSiblingBatchDrop,
   transferSourceLocation,
   type SiblingBatch,
+  type SiblingTransferResult,
 } from './sibling-transfer.js'
 
 export type Side = 'before' | 'after'
@@ -35,7 +40,6 @@ export interface DropTarget {
 }
 
 const EDGE_SCROLL_PX = 48
-const EDGE_SCROLL_STEP = 14
 const GUIDE_NEIGHBORS = 16
 const ACCENT = '#4f46e5'
 const ACCENT_SOFT = 'rgba(79, 70, 229, 0.14)'
@@ -107,7 +111,7 @@ function acceptsDrop(root: ComponentNode, parentId: string, child: ComponentNode
     !canPlaceListChild(parent, child)
   )
     return false
-  return !wouldNestLink(path, child.tagName)
+  return !nestedBlockPlacementIssue(path, child)
 }
 
 /**
@@ -125,9 +129,7 @@ export function hitTest(
 }
 
 export function canvasHit(iframe: HTMLIFrameElement, clientX: number, clientY: number) {
-  const rect = iframe.getBoundingClientRect()
-  const x = clientX - rect.left - iframe.clientLeft
-  const y = clientY - rect.top - iframe.clientTop
+  const { x, y } = iframeClientPoint(iframe, clientX, clientY)
   const el = iframe.contentDocument?.elementFromPoint(x, y)?.closest('[data-sigil-id]')
   return { x, y, id: el?.getAttribute('data-sigil-id') ?? null }
 }
@@ -148,11 +150,10 @@ export function computeDrop(
 ): DropTarget | null {
   const doc = iframe.contentDocument
   if (!doc) return null
-  const rect = iframe.getBoundingClientRect()
-  const x = clientX - rect.left
-  const y = clientY - rect.top
+  const { x, y, box } = iframeClientPoint(iframe, clientX, clientY)
   // 完全離開 iframe 矩形 → 無目標
-  if (x < 0 || y < 0 || x > rect.width || y > rect.height) return null
+  if (x < 0 || y < 0 || clientX > box.left + box.width || clientY > box.top + box.height)
+    return null
   const el = doc.elementFromPoint(x, y)?.closest('[data-sigil-id]') as HTMLElement | null
   if (!el) return null
   const id = el.getAttribute('data-sigil-id')
@@ -252,19 +253,48 @@ export interface IndicatorShowOpts {
   hitId?: string | null
 }
 
-function edgeStep(iframe: HTMLIFrameElement, clientX: number, clientY: number) {
-  const rect = iframe.getBoundingClientRect()
-  const x = clientX - rect.left
-  const y = clientY - rect.top
-  if (x < 0 || y < 0 || x > rect.width || y > rect.height) return
+function canvasDragBounds(iframe: HTMLIFrameElement, area?: HTMLElement) {
+  const frame = iframe.getBoundingClientRect()
+  if (!area) return frame
+  const viewport = area.getBoundingClientRect()
+  const left = viewport.left + area.clientLeft
+  const top = viewport.top + area.clientTop
+  return {
+    left: Math.max(frame.left, left),
+    top: Math.max(frame.top, top),
+    right: Math.min(frame.right, left + area.clientWidth),
+    bottom: Math.min(frame.bottom, top + area.clientHeight),
+  }
+}
 
-  let dx = 0
-  let dy = 0
-  if (y < EDGE_SCROLL_PX) dy = -EDGE_SCROLL_STEP
-  else if (y > rect.height - EDGE_SCROLL_PX) dy = EDGE_SCROLL_STEP
-  if (x < EDGE_SCROLL_PX) dx = -EDGE_SCROLL_STEP
-  else if (x > rect.width - EDGE_SCROLL_PX) dx = EDGE_SCROLL_STEP
+function edgeStep(iframe: HTMLIFrameElement, clientX: number, clientY: number, area?: HTMLElement) {
+  const { left, top, right, bottom } = canvasDragBounds(iframe, area)
+  if (clientX < left || clientX >= right || clientY < top || clientY >= bottom) return
+  const dx = dragEdgeStep(clientX, left, right, EDGE_SCROLL_PX)
+  const dy = dragEdgeStep(clientY, top, bottom, EDGE_SCROLL_PX)
   if (dx || dy) return { dx, dy }
+}
+
+function scrollEdgeStep(
+  iframe: HTMLIFrameElement,
+  { dx, dy }: { dx: number; dy: number },
+  behavior?: ScrollBehavior,
+  area?: HTMLElement,
+): boolean {
+  let workspaceDelta = 0
+  if (dx && area && area.scrollWidth > area.clientWidth) {
+    const before = area.scrollLeft
+    area.scrollBy({ left: dx, behavior: 'instant' })
+    workspaceDelta = area.scrollLeft - before
+    dx -= workspaceDelta
+  }
+  const viewport = iframe.contentWindow
+  if (!viewport || (!dx && !dy)) return workspaceDelta !== 0
+  const { scrollX, scrollY } = viewport
+  const scale = iframe.parentElement ? canvasViewportScale(iframe.parentElement) : 1
+  if (behavior) viewport.scrollBy({ left: dx / scale, top: dy / scale, behavior })
+  else viewport.scrollBy(dx / scale, dy / scale)
+  return workspaceDelta !== 0 || viewport.scrollX !== scrollX || viewport.scrollY !== scrollY
 }
 
 /**
@@ -276,16 +306,15 @@ export function autoScrollNearEdge(
   clientY: number,
   behavior?: ScrollBehavior,
 ): boolean {
-  const viewport = iframe.contentWindow
   const step = edgeStep(iframe, clientX, clientY)
-  if (!step || !viewport) return false
-  const { scrollX, scrollY } = viewport
-  if (behavior) viewport.scrollBy({ left: step.dx, top: step.dy, behavior })
-  else viewport.scrollBy(step.dx, step.dy)
-  return viewport.scrollX !== scrollX || viewport.scrollY !== scrollY
+  return step !== undefined && scrollEdgeStep(iframe, step, behavior)
 }
 
-function trackEdgeScroll(iframe: HTMLIFrameElement, paint: (event: PointerEvent) => void) {
+function trackEdgeScroll(
+  iframe: HTMLIFrameElement,
+  paint: (event: PointerEvent) => void,
+  area?: HTMLElement,
+) {
   const win = iframe.ownerDocument.defaultView!
   let point: PointerEvent | undefined
   let frame: number | undefined
@@ -294,10 +323,11 @@ function trackEdgeScroll(iframe: HTMLIFrameElement, paint: (event: PointerEvent)
   function scroll(time: number) {
     frame = undefined
     if (!point || !iframe.isConnected || iframe.closest('[hidden],[inert]')) return
-    if (!edgeStep(iframe, point.clientX, point.clientY)) return
+    const step = edgeStep(iframe, point.clientX, point.clientY, area)
+    if (!step) return
     if (lastStep === undefined || time - lastStep >= 16) {
       lastStep = time
-      if (!autoScrollNearEdge(iframe, point.clientX, point.clientY, 'instant')) return
+      if (!scrollEdgeStep(iframe, step, 'instant', area)) return
       paint(point)
       if (!point) return
     }
@@ -307,7 +337,7 @@ function trackEdgeScroll(iframe: HTMLIFrameElement, paint: (event: PointerEvent)
   return {
     follow(event: PointerEvent) {
       point = event
-      if (frame === undefined && edgeStep(iframe, event.clientX, event.clientY)) {
+      if (frame === undefined && edgeStep(iframe, event.clientX, event.clientY, area)) {
         lastStep = undefined
         frame = win.requestAnimationFrame(scroll)
       }
@@ -322,12 +352,20 @@ function trackEdgeScroll(iframe: HTMLIFrameElement, paint: (event: PointerEvent)
 
 type DragLabels = { i18n?: I18n; richText?: Pick<RichTextResolver, 'supports'> }
 
-function dragHints(iframe: HTMLIFrameElement, options: DragLabels, operation: 'insert' | 'move') {
-  const feedback = createDragFeedback(iframe, options.i18n)
+function dragHints(
+  iframe: HTMLIFrameElement,
+  options: DragLabels,
+  operation: 'insert' | 'move' | 'copy',
+) {
+  const feedback = createDragFeedback(iframe, options.i18n, 'canvas', operation === 'copy')
   let lastRoot: ComponentNode | undefined
   let lastId: string | undefined
   let lastLabel = ''
   return {
+    setCopying(value: boolean) {
+      operation = value ? 'copy' : 'move'
+      feedback.setCopying(value)
+    },
     show(
       root: ComponentNode,
       event: PointerEvent,
@@ -337,7 +375,7 @@ function dragHints(iframe: HTMLIFrameElement, options: DragLabels, operation: 'i
       both = false,
     ) {
       const cursor =
-        target && operation === 'insert' ? 'copy' : !target && over ? 'not-allowed' : 'grabbing'
+        target && operation !== 'move' ? 'copy' : !target && over ? 'not-allowed' : 'grabbing'
       feedback.cursor(cursor)
       if (!target) {
         feedback.show(event, source, over ? 'invalid' : 'outside', '', both ? 'both' : 'canvas')
@@ -353,7 +391,7 @@ function dragHints(iframe: HTMLIFrameElement, options: DragLabels, operation: 'i
       feedback.show(event, source, target.mode === 'child' ? 'inside' : target.side, lastLabel)
     },
     showLayer(event: PointerEvent, source: string, hit: NonNullable<LayerDropHit>) {
-      feedback.cursor(hit.place ? (operation === 'insert' ? 'copy' : 'grabbing') : 'not-allowed')
+      feedback.cursor(hit.place ? (operation === 'move' ? 'grabbing' : 'copy') : 'not-allowed')
       feedback.show(
         event,
         source,
@@ -632,7 +670,7 @@ export function startInsertDrag(
   const indicator = makeIndicator(iframe)
   const guides = makeGuides(iframe)
   const hints = dragHints(iframe, opts, 'insert')
-  const edge = trackEdgeScroll(iframe, paint)
+  const edge = trackEdgeScroll(iframe, paint, opts.canvasArea)
   const source =
     opts.sourceLabel ?? (typeof node === 'function' ? '' : componentDisplayName(node, opts))
   let dragging = !opts.origin
@@ -644,7 +682,7 @@ export function startInsertDrag(
   }
 
   function targetAt(e: PointerEvent, fresh: boolean, root: ComponentNode) {
-    const overCanvas = hitsCanvas(iframe, e, fresh, layer && opts.canvasArea)
+    const overCanvas = hitsCanvas(iframe, e, fresh, opts.canvasArea)
     const hit = overCanvas ? undefined : layer?.hit(e)
     const place = hit?.place
     const hitId = hit?.row.dataset.layerId
@@ -789,8 +827,11 @@ export function startMoveDrag(
     canvasArea?: HTMLElement
     canContinue?: () => boolean
     batch?: SiblingBatch
+    copy?: boolean
+    switchCopyWithAlt?: boolean
     onStart?: () => void
     onDrop?: (moved: boolean, destination?: 'canvas' | 'layers') => void
+    onCopy?: (result: SiblingTransferResult, destination: 'canvas' | 'layers') => void
     onCancel?: () => void
     onEnd?: () => void
   },
@@ -798,13 +839,17 @@ export function startMoveDrag(
   const { engine, iframe, id, pointerId, startX, startY, threshold = 4, batch, richText } = opts
   const indicator = makeIndicator(iframe)
   const guides = makeGuides(iframe)
-  const hints = dragHints(iframe, opts, 'move')
-  const edge = trackEdgeScroll(iframe, paint)
+  let copying = !!opts.copy
+  const hints = dragHints(iframe, opts, copying ? 'copy' : 'move')
+  const edge = trackEdgeScroll(iframe, paint, opts.canvasArea)
   let layer: LayerDropSession | undefined
   let started = false
   let active = true
   const initialTree = engine.getTree()
+  const initialSelection = engine.getSelection()
   const startItem = structuralItem(initialTree, id)
+  let copy: ReturnType<typeof prepareDragCopy>
+  let lastPoint: PointerEvent | undefined
   const source = findNode(initialTree, id) ?? startItem?.node
   const label = batch
     ? dragBatchName(iframe.ownerDocument, opts.i18n, batch.ids.length)
@@ -815,6 +860,11 @@ export function startMoveDrag(
   let batchLocation: ReturnType<typeof transferSourceLocation>
 
   function placement(root: ComponentNode, e: PointerEvent) {
+    if (copying) {
+      if (!copy || !startItem) return null
+      const target = computeDrop(iframe, root, e.clientX, e.clientY)
+      return target && copy.canPlace(target) ? { source: startItem.node, target } : null
+    }
     if (batch) {
       if (batchRoot !== root) {
         batchRoot = root
@@ -839,19 +889,47 @@ export function startMoveDrag(
   }
 
   function onCanvas(e: PointerEvent, fresh: boolean) {
-    return hitsCanvas(iframe, e, fresh, layer && opts.canvasArea)
+    return hitsCanvas(iframe, e, fresh, opts.canvasArea)
+  }
+
+  function openLayer() {
+    layer?.clear()
+    if (!startItem?.parent || startItem.locked) return
+    if (
+      copying &&
+      !copy &&
+      engine.getTree() === initialTree &&
+      engine.getSelection() === initialSelection
+    )
+      copy = prepareDragCopy(engine, id, batch, richText)
+    layer = copying
+      ? opts.layers?.openCopy?.(id, paint, copy?.canPlace ?? (() => false))
+      : opts.layers?.open(id, paint, initialTree, batch)
+  }
+
+  function setCopying(value: boolean) {
+    if (copying === value) return false
+    copying = value
+    hints.setCopying(value)
+    if (started) openLayer()
+    return true
   }
 
   function onMove(e: PointerEvent): void {
     if (e.pointerId !== pointerId) return
     if (!started) {
       if (Math.abs(e.clientX - startX) + Math.abs(e.clientY - startY) <= threshold) return
+      if (opts.switchCopyWithAlt) setCopying(e.altKey)
       started = true
-      if (startItem?.parent && !startItem.locked)
-        layer = opts.layers?.open(id, paint, initialTree, batch)
+      openLayer()
       opts.onStart?.()
-    }
-    const overCanvas = paint(e, true)
+    } else if (opts.switchCopyWithAlt) setCopying(e.altKey)
+    lastPoint = e
+    refreshPoint(e, true)
+  }
+
+  function refreshPoint(e: PointerEvent, fresh = false) {
+    const overCanvas = paint(e, fresh)
     if (active) {
       if (overCanvas) edge.follow(e)
       layer?.follow(overCanvas ? undefined : e)
@@ -887,7 +965,7 @@ export function startMoveDrag(
       const { target, source: item } = move
       indicator.show({ target })
       const doc = iframe.contentDocument
-      if (doc && !batch) {
+      if (doc && !batch && !copying) {
         const source = rectOf(doc, id)
         const candidates = collectGuidesCandidates(doc, root, target, item.id)
         const lines = source ? computeGuides(source, candidates) : []
@@ -925,12 +1003,19 @@ export function startMoveDrag(
       cancel()
       return
     }
+    if (started && opts.switchCopyWithAlt) setCopying(e.altKey)
     const overCanvas = started && onCanvas(e, true)
     const layerPlace = started && !overCanvas && layer?.hit(e)?.place
     cleanup()
     try {
       if (!started) return
       const root = engine.getTree()
+      if (copying) {
+        const target = layerPlace || (overCanvas ? placement(root, e)?.target : undefined)
+        const result = target && copy?.apply(target)
+        if (result) opts.onCopy?.(result, layerPlace ? 'layers' : 'canvas')
+        return
+      }
       if (layerPlace && startItem) {
         const moved = commit(root, startItem.node.id, layerPlace)
         if (moved) opts.layers?.focus(id)
@@ -962,7 +1047,19 @@ export function startMoveDrag(
       opts.onEnd?.()
     }
   }
-  const stopWatching = watchDrag(iframe, onMove, onUp, cancel, pointerId, () => started)
+  const stopWatching = watchDrag(
+    iframe,
+    onMove,
+    onUp,
+    cancel,
+    pointerId,
+    () => started,
+    opts.switchCopyWithAlt
+      ? (pressed) => {
+          if (lastPoint && setCopying(pressed)) refreshPoint(lastPoint)
+        }
+      : undefined,
+  )
   function cleanup(): void {
     if (!active) return
     active = false
@@ -982,17 +1079,13 @@ function hitsCanvas(
   fresh: boolean,
   area?: HTMLElement,
 ) {
-  if (!isOverIframe(iframe, e.clientX, e.clientY)) return false
+  const { left, top, right, bottom } = canvasDragBounds(iframe, area)
+  if (e.clientX < left || e.clientX >= right || e.clientY < top || e.clientY >= bottom) return false
   if (!area) return true
   const hit = e.target
   if (fresh && hit instanceof Element && !hit.hasPointerCapture?.(e.pointerId))
     return area.contains(hit)
   return area.contains(iframe.ownerDocument.elementFromPoint(e.clientX, e.clientY))
-}
-
-function isOverIframe(iframe: HTMLIFrameElement, clientX: number, clientY: number): boolean {
-  const r = iframe.getBoundingClientRect()
-  return clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom
 }
 
 /**

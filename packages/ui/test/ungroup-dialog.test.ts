@@ -46,7 +46,11 @@ const cleanups: (() => void)[] = []
 afterEach(() => {
   while (cleanups.length) cleanups.pop()?.()
 })
-function setup(wrapper = box(), richText?: Pick<RichTextResolver, 'supports'>) {
+function setup(
+  wrapper = box(),
+  richText?: Pick<RichTextResolver, 'supports'>,
+  canSelectChildren?: () => boolean,
+) {
   const engine = createEngine({ doc: { version: 1, root: page(wrapper) } })
   engine.select('box')
   const i18n = createI18n({ zh: {}, en: { 'ungroup.parent': 'Parent layer' } }, 'zh')
@@ -54,7 +58,15 @@ function setup(wrapper = box(), richText?: Pick<RichTextResolver, 'supports'>) {
   document.body.append(trigger)
   trigger.focus()
   const onClose = vi.fn()
-  const close = openUngroupDialog({ engine, id: 'box', trigger, i18n, richText, onClose })
+  const close = openUngroupDialog({
+    engine,
+    id: 'box',
+    trigger,
+    i18n,
+    richText,
+    canSelectChildren,
+    onClose,
+  })
   cleanups.push(() => {
     close()
     trigger.remove()
@@ -161,6 +173,29 @@ describe('解除容器的範圍與確認', () => {
     expect(ui.engine.getTree()).toEqual(before)
     expect(ui.engine.canUndo()).toBe(false)
     expect(ui.engine.getSelection()).toBe('box')
+  })
+  it('勾選後以實際升層順序交接多選，解除仍只佔一步復原', () => {
+    const ui = setup(box(), undefined, () => true)
+    const before = ui.engine.getTree()
+    const checkbox = ui.dialog.querySelector<HTMLInputElement>('input[type=checkbox]')!
+    expect(checkbox.disabled).toBe(false)
+    expect(checkbox.checked).toBe(false)
+    ui.confirm.focus()
+    key(ui.confirm, 'Tab')
+    expect(document.activeElement).toBe(checkbox)
+    key(checkbox, 'Tab', true)
+    expect(document.activeElement).toBe(ui.confirm)
+    checkbox.click()
+    expect(ui.engine.getTree()).toBe(before)
+    ui.confirm.click()
+    expect(ui.onClose).toHaveBeenCalledExactlyOnceWith('heading', {
+      root: ui.engine.getTree(),
+      ids: ['heading', 'link'],
+    })
+    ui.engine.undo()
+    expect(ui.engine.getTree()).toEqual(before)
+    expect(ui.engine.getSelection()).toBe('box')
+    expect(ui.engine.canUndo()).toBe(false)
   })
   it.each(['member', 'reorder', 'parent', 'hidden'])(
     '確認前檢查變更過的 %s 並拒絕舊範圍',

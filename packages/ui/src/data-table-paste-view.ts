@@ -1,5 +1,6 @@
 import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import {
+  decodeSpreadsheetFile,
   planRangePaste,
   readRangePaste,
   readTablePaste,
@@ -10,19 +11,41 @@ import {
 import type { DataTableDraft } from './data-table-model.js'
 import { uiText } from './i18n.js'
 import { selectTextareaRange } from './select-textarea-range.js'
+import type { SpreadsheetFormat } from './spreadsheet-tsv.js'
 
 const words = {
   pasteMode: ['貼上方式', 'Paste mode'],
   replaceTable: ['取代整張表', 'Replace table'],
   updateCells: ['更新指定儲存格', 'Update cells'],
   source: ['試算表資料', 'Spreadsheet data'],
+  transpose: ['列與欄互換', 'Swap rows and columns'],
+  format: ['資料格式', 'Data format'],
+  tsv: ['TSV（Tab）', 'TSV (Tab)'],
+  csv: ['CSV（逗號）', 'CSV (,)'],
+  chooseFile: ['選擇 CSV 或 TSV', 'Choose CSV or TSV'],
+  readingFile: ['正在讀取檔案…', 'Reading file…'],
+  fileLoaded: ['已讀取 {name}', 'Loaded {name}'],
+  fileType: ['請選擇 .csv 或 .tsv 檔案。', 'Choose a .csv or .tsv file.'],
+  fileEmpty: ['檔案沒有資料。', 'The file is empty.'],
+  fileRead: [
+    '無法讀取檔案。可重新選擇或貼上資料。',
+    'Could not read the file. Choose a file again or paste the data.',
+  ],
+  fileEncoding: [
+    '無法辨識文字編碼。請存成 UTF-8 後再匯入。',
+    'The file encoding could not be read. Save it as UTF-8 and import it again.',
+  ],
   hint: [
-    '貼上包含欄標題的範圍。匯入會取代草稿的全部欄與列，保留表格標題。',
-    'Paste a range including its column headers. Import replaces every draft column and row and keeps the caption.',
+    '資料第一列需要欄標題。匯入會取代草稿的欄與列，保留表格標題。',
+    'Include column headers in the first row. Import replaces the draft’s columns and rows and keeps the caption.',
+  ],
+  transposeHint: [
+    '來源第一欄需要欄標題，互換後會成為第一列。匯入會取代草稿的欄與列，保留表格標題。',
+    'Include headers in the source’s first column. After swapping, they become the first row. Import replaces the draft’s columns and rows and keeps the caption.',
   ],
   rangeHint: [
-    '請只貼上要修改的儲存格。空白格會清除該位置的內容，超過表尾時會新增資料列。',
-    'Paste the cells to update. Blank cells clear their destination. Rows past the end are added.',
+    '資料只需包含要修改的儲存格。空白格會清除原內容，超過表尾時會新增資料列。',
+    'Provide the cells to update. Blank cells clear their destination. Rows past the end are added.',
   ],
   startAtRow: ['起始資料列', 'Start at row'],
   startAtColumn: ['起始欄位', 'Start at column'],
@@ -31,10 +54,7 @@ const words = {
   unnamed: ['未命名欄', 'Untitled column'],
   blank: ['空白', 'Blank'],
   review: ['預覽前 {rows} 列、{cols} 欄', 'Preview of the first {rows} rows and {cols} columns'],
-  replacement: [
-    '貼上後為 {rows} 列資料，{cols} 欄',
-    'Pasted table has {rows} data rows and {cols} columns',
-  ],
+  replacement: ['預覽結果為 {rows} 列資料，{cols} 欄', 'Data rows: {rows} · Columns: {cols}'],
   rangeBounds: [
     '更新範圍：第 {firstRow}–{lastRow} 列，第 {firstColumn}–{lastColumn} 欄',
     'Destination: rows {firstRow}–{lastRow}, columns {firstColumn}–{lastColumn}',
@@ -50,11 +70,11 @@ const words = {
   quotes: ['請檢查第 {line} 行的試算表引號。', 'Check the quotation marks on line {line}.'],
   width: [
     '第 {line} 行有 {actual} 欄，標題列有 {expected} 欄。請檢查分欄。',
-    'Line {line} has {actual} columns. The header row has {expected}. Check the tabs on this line.',
+    'Line {line} has {actual} columns. The header row has {expected}. Check the separators.',
   ],
   rangeWidth: [
     '第 {line} 行有 {actual} 欄，第一行有 {expected} 欄。請檢查分欄。',
-    'Line {line} has {actual} columns. The first line has {expected}. Check the tabs on this line.',
+    'Line {line} has {actual} columns. The first line has {expected}. Check the separators.',
   ],
   startRow: [
     '起始資料列須為 1 到 {limit} 之間的整數。',
@@ -67,6 +87,9 @@ const words = {
 } as const
 
 type PasteWord = keyof typeof words
+type FileNotice =
+  | { key: 'readingFile' | 'fileType' | 'fileEmpty' | 'fileRead' | 'fileEncoding' }
+  | { key: 'fileLoaded'; name: string }
 
 export function createDataTablePasteView({
   doc,
@@ -83,7 +106,7 @@ export function createDataTablePasteView({
   canUse(): boolean
   onReady(ready: boolean): void
 }) {
-  function t(key: PasteWord, values: Record<string, number> = {}) {
+  function t(key: PasteWord, values: Record<string, number | string> = {}) {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     return uiText(i18n, 'dataTable.' + key, words[key][/^en(?:-|$)/i.test(locale) ? 1 : 0]).replace(
@@ -130,7 +153,32 @@ export function createDataTablePasteView({
   const rowLabel = label(row)
   const columnLabel = label(column)
   const sourceLabel = label(source)
+  const transpose = doc.createElement('input')
+  transpose.type = 'checkbox'
+  const transposeLabel = label(transpose)
+  transposeLabel.wrap.className = 'sigil-dt-paste-transpose'
   destination.append(rowLabel.wrap, columnLabel.wrap)
+  const importControls = doc.createElement('div')
+  importControls.className = 'sigil-dt-import-controls'
+  const format = doc.createElement('select')
+  const formats = (['tsv', 'csv'] as const).map((value) => {
+    const option = doc.createElement('option')
+    option.value = value
+    format.append(option)
+    return { option, value }
+  })
+  const formatLabel = label(format)
+  const pickFile = doc.createElement('button')
+  pickFile.type = 'button'
+  const file = doc.createElement('input')
+  file.type = 'file'
+  file.accept = '.csv,.tsv,text/csv,text/tab-separated-values'
+  file.hidden = true
+  const fileFeedback = doc.createElement('p')
+  fileFeedback.id = id + '-spreadsheet-file'
+  fileFeedback.setAttribute('aria-live', 'polite')
+  pickFile.setAttribute('aria-describedby', fileFeedback.id)
+  importControls.append(formatLabel.wrap, pickFile, file, fileFeedback)
 
   const destinationError = doc.createElement('p')
   destinationError.id = id + '-paste-destination-error'
@@ -149,11 +197,23 @@ export function createDataTablePasteView({
   const preview = doc.createElement('div')
   preview.className = 'sigil-dt-preview'
   preview.dataset.dataTablePastePreview = ''
-  el.append(modes, hint, destination, sourceLabel.wrap, feedback, locate, preview)
+  el.append(
+    modes,
+    hint,
+    destination,
+    importControls,
+    sourceLabel.wrap,
+    transposeLabel.wrap,
+    feedback,
+    locate,
+    preview,
+  )
 
   let mode: 'table' | 'range' = 'table'
   let errorLine: number | undefined
   let staged: (() => { draft: DataTableDraft; origin?: PasteOrigin }) | undefined
+  let fileRevision = 0
+  let fileNotice: FileNotice | undefined
 
   function switchMode(next: typeof mode) {
     if (next === mode || !canUse()) return
@@ -172,10 +232,64 @@ export function createDataTablePasteView({
   })
   row.addEventListener('input', review)
   column.addEventListener('change', review)
+  transpose.addEventListener('change', render)
+  format.addEventListener('change', () => {
+    clearFileStatus()
+    review()
+  })
   source.addEventListener('input', (event) => {
+    clearFileStatus()
     if (!(event as InputEvent).isComposing) review()
   })
+  source.addEventListener('compositionstart', clearFileStatus)
   source.addEventListener('compositionend', review)
+  pickFile.addEventListener('click', () => {
+    if (canUse()) file.click()
+  })
+  file.addEventListener('change', () => {
+    const selection = file.files?.[0]
+    file.value = ''
+    if (selection && canUse()) void importFile(selection)
+  })
+
+  function clearFileStatus() {
+    fileRevision++
+    fileNotice = undefined
+  }
+
+  async function importFile(selection: File) {
+    const revision = ++fileRevision
+    const extension = /\.(csv|tsv)$/i.exec(selection.name)?.[1]?.toLowerCase()
+    if (extension !== 'csv' && extension !== 'tsv') {
+      fileNotice = { key: 'fileType' }
+      review()
+      return
+    }
+    fileNotice = { key: 'readingFile' }
+    review()
+    let bytes: ArrayBuffer
+    try {
+      bytes = await selection.arrayBuffer()
+    } catch {
+      if (revision === fileRevision && canUse()) {
+        fileNotice = { key: 'fileRead' }
+        review()
+      }
+      return
+    }
+    if (revision !== fileRevision || !canUse()) return
+    try {
+      const text = decodeSpreadsheetFile(new Uint8Array(bytes))
+      if (text.length) {
+        source.value = text
+        format.value = extension
+        fileNotice = { key: 'fileLoaded', name: selection.name }
+      } else fileNotice = { key: 'fileEmpty' }
+    } catch {
+      fileNotice = { key: 'fileEncoding' }
+    }
+    review()
+  }
 
   function columnText(index: number) {
     return getDraft().headers[index]?.text.trim() || t('unnamed')
@@ -188,21 +302,24 @@ export function createDataTablePasteView({
     range.textContent = t('updateCells')
     whole.setAttribute('aria-pressed', String(!inRange))
     range.setAttribute('aria-pressed', String(inRange))
-    hint.textContent = t(inRange ? 'rangeHint' : 'hint')
+    hint.textContent = t(inRange ? 'rangeHint' : transpose.checked ? 'transposeHint' : 'hint')
     destination.hidden = !inRange
     rowLabel.name.textContent = t('startAtRow')
     columnLabel.name.textContent = t('startAtColumn')
     for (const [index, option] of Array.from(column.options).entries())
       option.textContent = t('columnName', { n: index + 1 }) + ' · ' + columnText(index)
     sourceLabel.name.textContent = t('source')
+    transposeLabel.name.textContent = t('transpose')
+    formatLabel.name.textContent = t('format')
+    for (const { option, value } of formats) option.textContent = t(value)
+    pickFile.textContent = t('chooseFile')
+    file.setAttribute('aria-label', t('chooseFile'))
     locate.textContent = t('locate')
     review()
   }
 
   function review() {
     const draft = getDraft()
-    const table = mode === 'table' ? readTablePaste(source.value) : undefined
-    const pasted = table ?? readRangePaste(source.value)
     preview.hidden = locate.hidden = true
     preview.replaceChildren()
     const rowInvalid = mode === 'range' && (!row.value || !row.validity.valid)
@@ -211,12 +328,30 @@ export function createDataTablePasteView({
     destinationError.textContent = rowInvalid ? t('startRow', { limit: draft.rows.length + 1 }) : ''
     errorLine = undefined
     staged = undefined
+    const fileError =
+      fileNotice && fileNotice.key !== 'readingFile' && fileNotice.key !== 'fileLoaded'
+    fileFeedback.classList.toggle('sigil-dt-error', !!fileError)
+    fileFeedback.textContent = fileNotice
+      ? t(fileNotice.key, 'name' in fileNotice ? { name: fileNotice.name } : {})
+      : ''
+    fileFeedback.hidden = !fileNotice
+    if (fileError || fileNotice?.key === 'readingFile') {
+      feedback.textContent = ''
+      source.removeAttribute('aria-invalid')
+      onReady(false)
+      return
+    }
+    const selectedFormat: SpreadsheetFormat = format.value === 'csv' ? 'csv' : 'tsv'
+    const table =
+      mode === 'table' ? readTablePaste(source.value, selectedFormat, transpose.checked) : undefined
+    const pasted = table ?? readRangePaste(source.value, selectedFormat, transpose.checked)
     source.setAttribute('aria-invalid', String(!pasted.ok && source.value.length > 0))
     if (!pasted.ok) {
       errorLine = 'line' in pasted.error ? pasted.error.line : undefined
       locate.hidden = errorLine === undefined
       const { reason, ...values } = pasted.error
-      const key = reason === 'width' && mode === 'range' ? 'rangeWidth' : reason
+      const key =
+        reason === 'width' && (mode === 'range' || transpose.checked) ? 'rangeWidth' : reason
       feedback.textContent = source.value ? t(key, values) : ''
     } else if (table?.ok) {
       feedback.textContent = t('replacement', {
@@ -302,8 +437,11 @@ export function createDataTablePasteView({
     open(origin: PasteOrigin, clipboard?: string) {
       const draft = getDraft()
       if (clipboard !== undefined) {
+        clearFileStatus()
         mode = 'range'
+        format.value = 'tsv'
         source.value = clipboard
+        transpose.checked = false
       }
       row.max = String(draft.rows.length + 1)
       row.value = String(origin.row + 1)
@@ -320,9 +458,15 @@ export function createDataTablePasteView({
     stage() {
       return canUse() ? staged?.() : undefined
     },
+    leave() {
+      if (fileNotice?.key === 'readingFile') clearFileStatus()
+    },
     reset() {
+      clearFileStatus()
       mode = 'table'
+      format.value = 'tsv'
       source.value = ''
+      transpose.checked = false
       staged = undefined
       onReady(false)
     },

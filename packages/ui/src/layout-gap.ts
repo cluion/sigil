@@ -11,6 +11,11 @@ import { writeLayoutDeclaration } from './layout-declaration.js'
 export const layoutGapAxes = ['row', 'column'] as const
 export type LayoutGapAxis = (typeof layoutGapAxes)[number]
 type Axis = LayoutGapAxis
+
+export function layoutGapDirection(axis: LayoutGapAxis, writingMode: string): 'x' | 'y' {
+  return (axis === 'column') === writingMode.startsWith('horizontal') ? 'x' : 'y'
+}
+
 const wideKeyword = /^(?:initial|inherit|unset|revert|revert-layer)$/i
 const substitution = /^(?:var|env|attr)\(/i
 

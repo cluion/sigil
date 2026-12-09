@@ -1,4 +1,24 @@
-export const PAGE_METADATA_LIMITS = Object.freeze({ seoTitle: 120, description: 320 })
+import { isLinkDestination } from './link-destination.js'
+
+export const PAGE_METADATA_LIMITS = Object.freeze({
+  seoTitle: 120,
+  description: 320,
+  shareImageAlt: 320,
+})
+export const PAGE_METADATA_URL_LIMIT = 2048
+
+export function readPageMetadataUrl(value: unknown): string | undefined {
+  if (
+    typeof value !== 'string' ||
+    value.length > PAGE_METADATA_URL_LIMIT ||
+    !/^https?:\/\/[^/?#@]+(?:[/?]|$)/i.test(value) ||
+    value.includes('#') ||
+    !isLinkDestination(value)
+  )
+    return
+  const normalized = new URL(value).href
+  return normalized.length <= PAGE_METADATA_URL_LIMIT ? normalized : undefined
+}
 const iconPrefix = 'data:image/png;base64,'
 const iconMaxBytes = 32 * 1024
 

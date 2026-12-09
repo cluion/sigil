@@ -48,7 +48,7 @@ const css = `
 }
 `
 
-function validSize(doc: Document, property: SizeProperty, value: string): boolean {
+export function isValidSizeValue(doc: Document, property: SizeProperty, value: string): boolean {
   const size = value.replace(/\s*!\s*important$/i, '').trim()
   const tokens = size.replace(/\/\*[\s\S]*?\*\//g, ' ').trim()
   if (!tokens || tokens.includes('/*') || /[;{}!]/.test(tokens)) return false
@@ -145,7 +145,7 @@ export function createSizeFields(options: {
       errorClass: 'sigil-size-error',
       editable: () => engine.getSelection() === node.id,
       validate(value) {
-        if (!validSize(input.ownerDocument, property, value))
+        if (!isValidSizeValue(input.ownerDocument, property, value))
           return uiText(
             i18n,
             'style.invalid_size',

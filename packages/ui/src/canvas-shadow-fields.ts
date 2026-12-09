@@ -1,6 +1,6 @@
-import { createId, type I18n } from '@cluion/sigil-core'
+import { createId } from '@cluion/sigil-core'
 import type { AppearanceValueField } from './canvas-appearance-controls.js'
-import { createCanvasColorPalette } from './canvas-color-palette.js'
+import { createCanvasColorPalette, type CanvasColorPaletteOptions } from './canvas-color-palette.js'
 import { formatShadowLayers, parseShadowLayers, type ShadowLayer } from './canvas-shadow-value.js'
 import { uiText } from './i18n.js'
 import { nativeColorHex } from './page-colors.js'
@@ -29,8 +29,9 @@ type FieldState = Parameters<AppearanceValueField['refresh']>[0]
 export function createShadowFields(
   doc: Document,
   onInput: () => void,
-  { i18n, pageColors }: { i18n?: I18n; pageColors(): readonly string[] },
+  options: CanvasColorPaletteOptions,
 ): AppearanceValueField {
+  const { i18n } = options
   const element = doc.createElement('div')
   element.className = 'sigil-appearance-shadow-fields'
   const heading = doc.createElement('div')
@@ -88,8 +89,7 @@ export function createShadowFields(
   colorRow.className = 'sigil-appearance-color-row'
   colorRow.append(picker, color)
   const palette = createCanvasColorPalette(doc, colorCaption, colorRow, {
-    i18n,
-    pageColors,
+    ...options,
     onChoose(value) {
       color.value = value
       changeColor()
@@ -279,6 +279,7 @@ export function createShadowFields(
 
   return {
     element,
+    destroy: palette.destroy,
     get focusTarget() {
       return cssMode ? css : layers?.length ? numeric[0]!.input : add
     },

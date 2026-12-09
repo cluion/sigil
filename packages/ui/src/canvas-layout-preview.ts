@@ -104,7 +104,8 @@ export function createLayoutStylePreview<Property extends string>(
           const names = localNames.filter((name) => declarations.includes(name.toLowerCase()))
           return names.length ? [{ property, names }] : []
         })
-  let projected: ReturnType<typeof inheritedStylePreview>
+  let projected:
+    (NonNullable<ReturnType<typeof inheritedStylePreview>> & { node: ComponentNode }) | undefined
   let suspendedRule: string | undefined
 
   const frame = element.ownerDocument
@@ -246,9 +247,12 @@ export function createLayoutStylePreview<Property extends string>(
     show({})
     const plan = inheritancePlan(scope, changes)
     if (!plan) return false
-    projected = inheritedStylePreview(element, node, updateNode(node, node.id, plan.patch), device)
-    projected?.show()
-    return !!projected
+    const next = updateNode(node, node.id, plan.patch)
+    const inheritance = inheritedStylePreview(element, node, next, device)
+    if (!inheritance) return false
+    projected = { ...inheritance, node: next }
+    projected.show()
+    return true
   }
   function applyInheritance(scope?: Property, changes: Partial<Record<Property, string>> = {}) {
     if (suspendedRule !== undefined || !valid()) return 'failed'
@@ -265,6 +269,16 @@ export function createLayoutStylePreview<Property extends string>(
         plan.removed.every((name) => !Object.hasOwn(style, name)) &&
         plan.changed.every((name) => style[name] === changes[name]),
     )
+  }
+
+  function projectStyles(changes: Partial<Record<Property, string>>) {
+    const changed = properties.filter((name) => !!changes[name])
+    const next =
+      projected?.node ??
+      (changed.length
+        ? updateNode(node, node.id, stylePatch(editValues(changes, changed)))
+        : undefined)
+    if (next) return { style: next.style, responsiveStyles: next.responsiveStyles }
   }
 
   const comparison = {
@@ -306,6 +320,7 @@ export function createLayoutStylePreview<Property extends string>(
     apply,
     previewInheritance,
     applyInheritance,
+    projectStyles,
     destroy,
   }
 }

@@ -33,9 +33,19 @@ export interface FigureCaptionState {
   text: string
 }
 
-type CaptionResult =
+export type CaptionResult =
   | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' }
   | { status: 'rejected'; message: string }
+
+type CaptionPlan =
+  | { status: 'unchanged' | 'stale' | 'invalid' }
+  | {
+      status: 'ready'
+      figure: ComponentNode
+      caption?: ComponentNode
+      next?: ComponentNode
+      children: ComponentNode[]
+    }
 
 const nativeTypes = createTypeRegistry()
 const outsideFlow = new Set(['svg', 'math', 'select', 'audio', 'video', 'object'])
@@ -143,39 +153,28 @@ export function readFigureCaption(
   }
 }
 
-export function applyFigureCaption(
-  engine: Engine,
+export function planFigureCaption(
+  root: ComponentNode,
   expected: FigureCaptionState,
   value: string,
   options: FigureCaptionOptions = {},
-): CaptionResult {
-  const root = engine.getTree()
-  const live = () =>
-    options.canEdit?.() !== false &&
-    engine.getTree() === root &&
-    engine.getSelection() === expected.imageId
-  let figure: ComponentNode
-  let caption: ComponentNode | undefined
-  let next: ComponentNode | undefined
+): CaptionPlan {
   try {
-    if (!live()) return { status: 'stale' }
     const current = inspect(root, expected.imageId, options)
     if (
       !current ||
       current.imageSource !== expected.imageSource ||
       current.figure.id !== expected.figureId ||
       (current.caption?.id ?? null) !== expected.captionId ||
-      (current.caption?.content ?? '') !== expected.text ||
-      !live()
+      (current.caption?.content ?? '') !== expected.text
     )
       return { status: 'stale' }
-    figure = current.figure
-    caption = current.caption
+    const { figure, caption } = current
     const text = value.trim() ? value : ''
     if (text === expected.text && (!!text || !caption)) return { status: 'unchanged' }
     if (text && options.acceptsGalleryCaption?.(text) === false) return { status: 'invalid' }
-    if (text)
-      next = caption
+    const next = text
+      ? caption
         ? { ...caption, content: text }
         : {
             id: createId(),
@@ -188,31 +187,72 @@ export function applyFigureCaption(
               'overflow-wrap': 'anywhere',
             },
           }
-    if (options.validateGalleryDocument || options.richText) {
-      const children = figure.children!
-      const proposed = !caption
-        ? [...children, next!]
-        : next
-          ? children.map((n) => (n === caption ? next! : n))
-          : children.filter((n) => n !== caption)
-      const candidate = {
-        ...engine.toJSON(),
-        root: updateNode(root, figure.id, { children: proposed }),
-      }
-      if (options.richText && !inspect(candidate.root, expected.imageId, options))
-        return { status: 'invalid' }
-      if (options.validateGalleryDocument) {
-        const message = options.validateGalleryDocument(structuredClone(candidate), 'edit-caption')
-        if (message !== undefined)
-          return typeof message === 'string' && message.trim()
-            ? { status: 'rejected', message }
-            : { status: 'invalid' }
-      }
+      : undefined
+    const currentChildren = figure.children!
+    const children = !caption
+      ? [...currentChildren, next!]
+      : next
+        ? currentChildren.map((node) => (node === caption ? next : node))
+        : currentChildren.filter((node) => node !== caption)
+    if (
+      options.richText &&
+      !inspect(updateNode(root, figure.id, { children }), expected.imageId, options)
+    )
+      return { status: 'invalid' }
+    return { status: 'ready', figure, caption, next, children }
+  } catch {
+    return { status: 'invalid' }
+  }
+}
+
+export function validateFigureCaptionDocument(
+  engine: Engine,
+  root: ComponentNode,
+  validate?: FigureCaptionOptions['validateGalleryDocument'],
+): CaptionResult | undefined {
+  if (!validate) return
+  try {
+    const message = validate(structuredClone({ ...engine.toJSON(), root }), 'edit-caption')
+    if (message === undefined) return
+    return typeof message === 'string' && message.trim()
+      ? { status: 'rejected', message }
+      : { status: 'invalid' }
+  } catch {
+    return { status: 'invalid' }
+  }
+}
+
+export function applyFigureCaption(
+  engine: Engine,
+  expected: FigureCaptionState,
+  value: string,
+  options: FigureCaptionOptions = {},
+): CaptionResult {
+  const root = engine.getTree()
+  const live = () =>
+    options.canEdit?.() !== false &&
+    engine.getTree() === root &&
+    engine.getSelection() === expected.imageId
+  let plan: CaptionPlan
+  try {
+    if (!live()) return { status: 'stale' }
+    plan = planFigureCaption(root, expected, value, options)
+    if (!live()) return { status: 'stale' }
+    if (plan.status !== 'ready') return plan
+    const { figure, children } = plan
+    if (options.validateGalleryDocument) {
+      const rejection = validateFigureCaptionDocument(
+        engine,
+        updateNode(root, figure.id, { children }),
+        options.validateGalleryDocument,
+      )
+      if (rejection) return rejection
     }
     if (!live()) return { status: 'stale' }
   } catch {
     return { status: 'invalid' }
   }
+  const { figure, caption, next } = plan
 
   if (caption) {
     if (next) engine.batch(() => engine.update(caption.id, { content: next.content! }))

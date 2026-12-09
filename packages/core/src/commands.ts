@@ -119,5 +119,11 @@ export function matchShortcut(shortcut: string, e: KeyboardEvent): boolean {
   if (keyToken === 'backspace') return eventKey === 'Backspace'
   if (keyToken === 'enter' || keyToken === 'return') return eventKey === 'Enter'
 
-  return eventKey === keyToken || e.key.toLowerCase() === keyToken
+  const optionLetter =
+    wantAlt &&
+    e.metaKey &&
+    /^[a-z]$/.test(keyToken) &&
+    !/^[a-z]$/.test(eventKey) &&
+    e.code === `Key${keyToken.toUpperCase()}`
+  return eventKey === keyToken || e.key.toLowerCase() === keyToken || optionLetter
 }

@@ -1,10 +1,16 @@
-import { createId, type ComponentNode, type Engine, type I18n } from '@cluion/sigil-core'
+import {
+  createId,
+  type ComponentNode,
+  type Engine,
+  type I18n,
+  type ImageSourceDevice,
+} from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import type { ReplaceImage } from './image-fields.js'
 import { rememberPreviewPhoto } from './preview-photo-memory.js'
 import {
-  readMobileImageSource,
-  removeMobileImageSource,
+  readResponsiveImageSourceState,
+  removeResponsiveImageSource,
   type MobileImageOptions,
 } from './mobile-image-source.js'
 
@@ -12,15 +18,17 @@ interface MobileImageFieldOptions extends MobileImageOptions {
   i18n?: I18n
 }
 
-export function createMobileImageField(
+export function createResponsiveImageField(
   engine: Engine,
   node: ComponentNode,
+  device: ImageSourceDevice,
   replace: ReplaceImage,
-  labelDefaultSource: (hasMobileImage: boolean) => void,
+  syncLabel: (device: ImageSourceDevice, hasOverride: boolean) => void,
   opts?: MobileImageFieldOptions,
 ) {
   const el = document.createElement('div')
   el.className = 'sigil-field sigil-mobile-image'
+  const tablet = device === 'tablet'
   el.setAttribute('role', 'group')
   const title = document.createElement('span')
   title.className = 'sigil-field-label'
@@ -40,7 +48,8 @@ export function createMobileImageField(
   const pick = document.createElement('button')
   pick.type = 'button'
   pick.className = 'sigil-btn'
-  pick.dataset.mobileImagePick = node.id
+  if (!tablet) pick.dataset.mobileImagePick = node.id
+  pick.dataset.responsiveImagePick = device
   pick.style.minHeight = '44px'
   pick.setAttribute('aria-haspopup', 'dialog')
   pick.setAttribute('aria-describedby', note.id)
@@ -63,34 +72,49 @@ export function createMobileImageField(
     { signal },
   )
   let close: (() => void) | undefined
-  const t = (key: string, fallback: string) => uiText(opts?.i18n, 'image.mobile_' + key, fallback)
+  const t = (key: string, fallback: string) =>
+    uiText(opts?.i18n, `image.${device}_${key}`, fallback)
   function current() {
     if (signal.aborted || engine.getSelection() !== node.id) return null
-    return readMobileImageSource(engine.getTree(), node.id, opts)
+    return readResponsiveImageSourceState(engine.getTree(), node.id, device, opts)
   }
   function sync() {
     const state = current()
     el.hidden = !state
     pick.disabled = reset.disabled = !state?.canEdit
     const url = state?.url
-    labelDefaultSource(!!url)
-    pick.textContent = url ? t('change', '更換手機圖片') : t('choose', '選擇手機圖片')
-    note.textContent = url
-      ? t('custom', '480 px 以下使用這張圖片。')
-      : t('inherited', '480 px 以下沿用原有圖源。')
+    syncLabel(device, !!url)
+    pick.textContent = url
+      ? t('change', tablet ? '更換平板圖片' : '更換手機圖片')
+      : t('choose', tablet ? '選擇平板圖片' : '選擇手機圖片')
+    const inheritsTablet =
+      !tablet &&
+      state &&
+      !!readResponsiveImageSourceState(engine.getTree(), node.id, 'tablet', opts)?.url
+    note.textContent = tablet
+      ? url
+        ? t('custom', '768 px 以下使用這張圖片，手機圖源優先。')
+        : t('inherited', '平板沿用預設圖片。')
+      : url
+        ? t('custom', '480 px 以下使用這張圖片。')
+        : inheritsTablet
+          ? t('inherits_tablet', '480 px 以下沿用平板圖片。')
+          : t('inherited', '480 px 以下沿用原有圖源。')
+    reset.textContent = inheritsTablet
+      ? t('use_tablet', '沿用平板圖片')
+      : t('reset', '沿用預設圖片')
     reset.hidden = preview.hidden = !url
     if (url && preview.getAttribute('src') !== url) preview.src = url
     if (!url) preview.removeAttribute('src')
   }
   function refreshLocale() {
-    title.textContent = t('title', '手機版圖片')
-    reset.textContent = t('reset', '沿用預設圖片')
+    title.textContent = t('title', tablet ? '平板版圖片' : '手機版圖片')
     sync()
   }
   pick.addEventListener(
     'click',
     () => {
-      close = replace(node.id, pick, 'mobile')
+      close = replace(node.id, pick, device)
     },
     { signal },
   )
@@ -98,10 +122,15 @@ export function createMobileImageField(
     'click',
     () => {
       const panel = el.parentElement
-      if (!panel || !current()?.canEdit || !removeMobileImageSource(engine, node.id, opts)) return
+      if (
+        !panel ||
+        !current()?.canEdit ||
+        !removeResponsiveImageSource(engine, node.id, device, opts)
+      )
+        return
       // Clearing a generated picture can rebuild the settings for the same selected image.
       panel
-        .querySelector<HTMLButtonElement>('[data-mobile-image-pick]')
+        .querySelector<HTMLButtonElement>(`[data-responsive-image-pick="${device}"]`)
         ?.focus({ preventScroll: true })
     },
     { signal },

@@ -211,3 +211,65 @@ describe('批次更新原生連結的目的地', () => {
     expect(events).toEqual([])
   })
 })
+
+describe('批次設定原生連結的分頁方式', () => {
+  const first = {
+    ...source,
+    attributes: { HREF: '/booking#morning', TARGET: '_self', REL: 'external Opener noreferrer' },
+  }
+  const second = { ...source, id: 'peer', attributes: { href: 'https://example.com/faq' } }
+  const ready = {
+    ...source,
+    id: 'ready',
+    attributes: { href: '/ready', target: '_BLANK', rel: 'NoOpEnEr' },
+  }
+  const ids = new Set([first.id, second.id, ready.id])
+
+  it('沿用網址及屬性大小寫，並以一筆歷程保留已完成或新加的屬性', () => {
+    const { engine, events } = setup(first, second, ready)
+    const before = engine.getTree()
+    expect(engine.updateLinkOpenings!(before, ids, 'new-tab')).toBe(true)
+    const after = engine.getTree()
+    expect(after.children!.map((node) => node.attributes)).toEqual([
+      { ...first.attributes, TARGET: '_blank', REL: 'external noreferrer noopener' },
+      { ...second.attributes, target: '_blank', rel: 'noopener' },
+      ready.attributes,
+    ])
+    expect(after.children![2]).toBe(ready)
+    expect(events[0]?.attributeChanges?.patches).toHaveLength(2)
+    expect(engine.updateLinkOpenings!(after, ids, 'new-tab')).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    expect(events.at(-1)?.attributeChanges?.patches[1]).toEqual({
+      type: 'update',
+      id: 'peer',
+      removeAttributes: ['target', 'rel'],
+    })
+    engine.redo()
+    expect(engine.getTree()).toBe(after)
+    expect(engine.updateLinkOpenings!(after, ids, 'same-tab')).toBe(true)
+    expect(engine.getTree().children![0]?.attributes).toEqual({
+      ...first.attributes,
+      TARGET: '_self',
+      REL: 'external noreferrer noopener',
+    })
+  })
+
+  const unavailableLinks: ComponentNode[] = [
+    { ...second, id: 'elsewhere' },
+    { ...second, locked: true },
+    { id: 'locked', type: 'section', locked: true, children: [second] },
+    { ...second, attributes: { href: 'mailto:book@example.com' } },
+    { ...second, attributes: { href: '/programme.pdf', download: '' } },
+    { ...second, attributes: { href: '/faq', target: '_self', TARGET: '_blank' } },
+  ]
+  it.each(unavailableLinks)('任一位置無法更新時，整批保持原設定', (unavailable) => {
+    const { engine, events } = setup(first, unavailable, ready)
+    const before = engine.getTree()
+    expect(engine.updateLinkOpenings!({ ...before }, ids, 'new-tab')).toBe(false)
+    expect(engine.updateLinkOpenings!(before, ids, 'new-tab')).toBe(false)
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
+    expect(events).toEqual([])
+  })
+})

@@ -1,4 +1,5 @@
-import { expect, test, type Page, type TestInfo } from '@playwright/test'
+import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import type { SigilApp } from '@cluion/sigil-app'
 import { prepareDemo } from './demo-fixture'
 
 async function capture(page: Page, info: TestInfo, name: string): Promise<void> {
@@ -148,9 +149,22 @@ test('Studio 鍵盤搜尋文字及外觀欄位，手機圓角可編輯和復原'
   await search.fill('color')
   await expect(panel.getByRole('button', { name: /文字顏色.*color/ })).toBeVisible()
   await expect(panel.getByRole('button', { name: /背景顏色.*background-color/ })).toBeVisible()
+  const textColor = panel.getByRole('button', { name: /文字顏色.*color/ })
+  const resultButtons = panel.locator('.sigil-style-search-results li > button:first-child')
+  await expect(panel.getByRole('status').filter({ hasText: /找到 \d+ 個欄位/ })).toBeVisible()
+  await search.press('ArrowDown')
+  await expect(textColor).toBeFocused()
+  await textColor.press('ArrowDown')
+  await expect(resultButtons.nth(1)).toBeFocused()
+  await resultButtons.nth(1).press('ArrowUp')
+  await expect(textColor).toBeFocused()
+  await textColor.press('ArrowUp')
+  await expect(search).toBeFocused()
   await panel.locator('.sigil-inspector-head').scrollIntoViewIfNeeded()
   await capture(page, info, 'studio-style-search')
-  await search.press('Escape')
+  await search.press('ArrowUp')
+  await expect(resultButtons.last()).toBeFocused()
+  await resultButtons.last().press('Escape')
   await expect(search).toBeFocused()
   await expect(search).toHaveValue('')
   await expect(panel.getByRole('button', { name: /文字顏色.*color/ })).toHaveCount(0)
@@ -158,8 +172,12 @@ test('Studio 鍵盤搜尋文字及外觀欄位，手機圓角可編輯和復原'
   const radius = panel.getByLabel('圓角', { exact: true })
   const undo = page.getByRole('button', { name: '復原', exact: true })
   const original = await title.evaluate((el) => getComputedStyle(el).borderRadius)
-  await search.fill('BORDER radius')
-  await search.press('Enter')
+  await search.fill('radius 外觀 BORDER')
+  await expect(panel.getByRole('status').filter({ hasText: '找到 1 個欄位' })).toBeVisible()
+  const radiusResult = panel.getByRole('button', { name: /圓角.*外觀.*border-radius/ })
+  await search.press('ArrowDown')
+  await expect(radiusResult).toBeFocused()
+  await radiusResult.press('Enter')
   await expect(radius).toBeFocused()
   await expect(undo).toBeDisabled()
   await radius.fill('18px')
@@ -201,7 +219,8 @@ test.describe('320px 觸控', () => {
     const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
     await expect(search).toBeFocused()
     await search.tap()
-    await search.fill('padding-bottom')
+    await search.fill('內距 bottom')
+    await expect(panel.getByRole('status').filter({ hasText: '找到 1 個欄位' })).toBeVisible()
     const result = panel.getByRole('button', { name: /下方內距.*padding-bottom/ })
     const bottom = panel.getByLabel('下方內距', { exact: true })
     await expect(bottom).toHaveCount(0)
@@ -251,6 +270,197 @@ test('Studio 切換 Grid 後，列間距出現在同一次搜尋', async ({ page
   await expect(empty).toHaveCount(0)
   await search.press('Enter')
   await expect(panel.getByLabel('列間距', { exact: true })).toBeFocused()
+  expect(errors).toEqual([])
+})
+
+test('Studio 釘選列間距，切換版面後保留欄位並可取消', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const tree = page.getByRole('tree', { name: '圖層', exact: true })
+  for (const name of ['活動頁', '主視覺']) {
+    const row = tree.getByRole('treeitem', { name, exact: true })
+    if ((await row.getAttribute('aria-expanded')) === 'false') await row.press('ArrowRight')
+  }
+  await tree.getByRole('treeitem', { name: '活動簡介', exact: true }).press('Enter')
+  const panel = page.locator('.sigil-inspector')
+  await panel.getByRole('tab', { name: '樣式', exact: true }).press('Enter')
+  const display = panel.getByLabel('顯示方式', { exact: true })
+  await display.selectOption('grid')
+  const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
+  await search.fill('row-gap')
+  await search.focus()
+  await page.keyboard.press('Tab')
+  await expect(panel.getByRole('button', { name: /列間距.*row-gap/ })).toBeFocused()
+  await page.keyboard.press('Tab')
+  const pin = panel.getByRole('button', { name: '釘選「列間距」', exact: true })
+  await expect(pin).toBeFocused()
+  await expect(pin).toHaveAttribute('aria-pressed', 'false')
+  await pin.press('Space')
+  await expect(pin).toHaveAttribute('aria-pressed', 'true')
+  await expect(pin).toBeFocused()
+  await search.press('Escape')
+  const pins = panel.getByRole('list', { name: '已釘選的樣式欄位' })
+  await expect(pins.getByRole('button', { name: '列間距', exact: true })).toBeEnabled()
+  await display.selectOption('block')
+  await expect(pins.getByRole('button', { name: /^列間距/ })).toBeDisabled()
+  await expect(pins).toContainText('目前無法使用此欄位')
+  await display.selectOption('grid')
+  const gap = pins.getByRole('button', { name: '列間距', exact: true })
+  await expect(gap).toBeEnabled()
+  await capture(page, info, 'studio-pinned-style-fields')
+  await gap.press('Enter')
+  await expect(panel.getByLabel('列間距', { exact: true })).toBeFocused()
+  await pins.getByRole('button', { name: '取消釘選「列間距」' }).press('Enter')
+  await expect(pins).toHaveCount(0)
+  await expect(search).toBeFocused()
+  expect(errors).toEqual([])
+})
+
+test.describe('320px 手機樣式釘選', () => {
+  test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('SDK 在另一個元件的手機樣式中開啟已釘選的最大寬度', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const panel = page.locator('.sigil-sdk-settings')
+    await panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }).tap()
+    const search = panel.getByRole('searchbox', { name: 'Find style fields' })
+    await search.fill('max-width')
+    const star = panel.getByRole('button', { name: 'Pin Maximum width', exact: true })
+    await star.scrollIntoViewIfNeeded()
+    await expect(star).toHaveCSS('min-height', '44px')
+    await expect(star).toBeInViewport({ ratio: 1 })
+    await star.tap()
+    await expect(star).toHaveAttribute('aria-pressed', 'true')
+    await search.fill('')
+
+    await panel.locator('.sigil-layer-row[data-layer-id="reserve-0"]').tap()
+    const devices = page.getByRole('group', { name: 'Canvas controls' })
+    await devices.getByRole('button', { name: 'Mobile', exact: true }).tap()
+    await expect(panel.locator('[data-style-device]')).toHaveAttribute(
+      'data-style-device',
+      'mobile',
+    )
+    const pins = panel.getByRole('list', { name: 'Pinned style fields' })
+    const locate = pins.getByRole('button', { name: 'Maximum width', exact: true })
+    await locate.scrollIntoViewIfNeeded()
+    await expect(locate).toBeInViewport()
+    await capture(page, info, 'sdk-pinned-style-fields-320')
+    await locate.tap()
+    const maximum = panel.getByLabel('Maximum width', { exact: true })
+    await expect(maximum).toBeFocused()
+    await maximum.fill('104px')
+    await maximum.press('Enter')
+    const edited = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="reserve-0"]')
+    await expect(edited).toHaveCSS('max-width', '104px')
+    await devices.getByRole('button', { name: 'Desktop', exact: true }).tap()
+    await expect(edited).not.toHaveCSS('max-width', '104px')
+    await expect(pins).toBeVisible()
+    const summary = panel.getByText('Pinned fields (1)', { exact: true })
+    await summary.tap()
+    await expect(pins).not.toBeVisible()
+    await devices.getByRole('button', { name: 'Mobile', exact: true }).tap()
+    await expect(pins).not.toBeVisible()
+    await summary.tap()
+    await expect(locate).toBeVisible()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+})
+
+test('Studio 平衡手機標題的行長，可復原及離線匯出', async ({ page, browser }, info) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  const titleText = 'Design with care today'
+  const doc = {
+    version: 1,
+    root: {
+      id: 'page',
+      type: 'section',
+      children: [
+        {
+          id: 'headline',
+          type: 'text',
+          name: '活動主標題',
+          tagName: 'h2',
+          content: titleText,
+          style: { width: '198px', padding: '0', 'font-family': 'monospace', 'font-size': '20px' },
+          responsiveStyles: {
+            tablet: { 'text-wrap': 'nowrap' },
+            mobile: { 'text-wrap-style': 'auto', 'text-wrap': 'wrap auto' },
+          },
+        },
+      ],
+    },
+  }
+  await page.evaluate((draft) => localStorage.setItem('sigil-demo', JSON.stringify(draft)), doc)
+  await page.getByRole('button', { name: '讀 localStorage', exact: true }).click()
+  const title = page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { name: titleText })
+  const lines = (item: Locator) =>
+    item.evaluate((el) => {
+      const node = el.firstChild!
+      const groups = new Map<number, string[]>()
+      const range = el.ownerDocument.createRange()
+      for (const word of node.textContent!.matchAll(/\S+/g)) {
+        range.setStart(node, word.index!)
+        range.setEnd(node, word.index! + word[0].length)
+        const y = range.getBoundingClientRect().y
+        const words = groups.get(y) ?? []
+        words.push(word[0])
+        groups.set(y, words)
+      }
+      return [...groups.values()].map((words) => words.join(' '))
+    })
+  const natural = ['Design with care', 'today']
+  const balanced = ['Design with', 'care today']
+  await expect.poll(() => lines(title)).toEqual(natural)
+  await page.getByRole('treeitem', { name: '活動主標題', exact: true }).press('Enter')
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await openStyleCommand(page, 'zh')
+  const inspector = page.locator('.sigil-inspector')
+  const search = inspector.getByRole('searchbox', { name: '尋找樣式欄位' })
+  await search.fill('換行分布')
+  await search.press('Enter')
+  const wrap = inspector.getByRole('combobox', { name: '換行分布', exact: true })
+  await expect(wrap).toBeFocused()
+  await wrap.selectOption({ label: '平衡各行長度' })
+  await expect(title).toHaveCSS('text-wrap-mode', 'wrap')
+  await expect.poll(() => lines(title)).toEqual(balanced)
+  await expect(title).toHaveText(titleText)
+  await capture(page, info, 'studio-balanced-title')
+  const undo = page.getByRole('button', { name: '復原', exact: true })
+  await undo.press('Enter')
+  await expect.poll(() => lines(title)).toEqual(natural)
+  await expect(undo).toBeDisabled()
+  await page.getByRole('button', { name: '重做', exact: true }).press('Enter')
+  await expect.poll(() => lines(title)).toEqual(balanced)
+  await page.getByRole('button', { name: '平板', exact: true }).press('Enter')
+  await expect(title).toHaveCSS('text-wrap-mode', 'nowrap')
+  await expect.poll(() => lines(title)).toEqual([titleText])
+  await page.getByRole('button', { name: '桌面', exact: true }).press('Enter')
+  await expect.poll(() => lines(title)).toEqual(natural)
+
+  const html = await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilApp }).__sigil.toHTML(),
+  )
+  const reader = await browser.newContext({
+    javaScriptEnabled: false,
+    viewport: { width: 390, height: 740 },
+  })
+  try {
+    const exported = await reader.newPage()
+    await exported.setContent(html)
+    await expect
+      .poll(() => lines(exported.getByRole('heading', { name: titleText })))
+      .toEqual(balanced)
+  } finally {
+    await reader.close()
+  }
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await inspector.locator('[data-style-reset="text-wrap-style"]').press('Enter')
+  await expect(wrap).toBeFocused()
+  await expect(title).toHaveCSS('text-wrap-mode', 'wrap')
+  await expect.poll(() => lines(title)).toEqual(natural)
   expect(errors).toEqual([])
 })
 
@@ -305,5 +515,32 @@ test('英文 SDK 可以用搜尋跳到字級、背景和單邊內距', async ({ 
   await capture(page, info, 'sdk-recent-style-fields')
   await search.press('Enter')
   await expect(panel.getByLabel(/^left padding$/i)).toBeFocused()
+  await search.fill('family font')
+  await search.press('Enter')
+  const family = panel.getByRole('combobox', { name: 'Font family', exact: true })
+  await expect(family).toBeFocused()
+  const familyLabel = panel.getByText('Font family', { exact: true })
+  expect((await family.boundingBox())!.y).toBeGreaterThan((await familyLabel.boundingBox())!.y)
+  await family.selectOption({ label: 'Serif' })
+  await expect(
+    page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { name: 'Workshop agenda' }),
+  ).toHaveCSS('font-family', /Georgia/)
+  await capture(page, info, 'sdk-font-family')
+  await search.fill('text-wrap-style')
+  await search.press('Enter')
+  const wrapping = panel.getByRole('combobox', { name: 'Line wrapping style', exact: true })
+  await expect(wrapping).toBeFocused()
+  await wrapping.selectOption({ label: 'Balance line lengths' })
+  await expect(
+    page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { name: 'Workshop agenda' }),
+  ).toHaveCSS('text-wrap-style', 'balance')
+  const supportsPretty = await page.evaluate(() => CSS.supports('text-wrap-style', 'pretty'))
+  expect(await wrapping.locator('option[value="pretty"]').isEnabled()).toBe(supportsPretty)
+  if (supportsPretty) {
+    await wrapping.selectOption({ label: 'Improve paragraph wrapping' })
+    await expect(
+      page.frameLocator('.sigil-canvas-iframe').getByRole('heading', { name: 'Workshop agenda' }),
+    ).toHaveCSS('text-wrap-style', 'pretty')
+  }
   expect(errors).toEqual([])
 })

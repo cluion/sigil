@@ -1,14 +1,26 @@
 import type { ComponentNode } from '@cluion/sigil-core'
 import { attribute } from './link-destination.js'
 
-type EditingMode = 'single' | 'list' | 'multiline'
+export type PlainEditingMode = 'single' | 'list' | 'multiline'
+
+const multilineTags = new Set(['blockquote', 'dd', 'div', 'figcaption', 'p', 'pre'])
+
+export function supportsMultilineDraft(element: HTMLElement, node: ComponentNode): boolean {
+  if (node.type === 'button' || node.children?.length || !multilineTags.has(element.localName))
+    return false
+  if (element.localName === 'p' && element.parentElement?.localName === 'blockquote') return true
+  const style = element.ownerDocument.defaultView?.getComputedStyle(element)
+  const collapse = style?.getPropertyValue('white-space-collapse')
+  if (collapse) return /^(preserve|preserve-breaks|break-spaces)$/.test(collapse)
+  return /^(pre|pre-wrap|pre-line|break-spaces)$/.test(style?.whiteSpace ?? '')
+}
 
 /** Restore the canvas leaf's authored attributes when editing ends. */
 function setPlainEditingAttributes(
   element: HTMLElement,
   node: ComponentNode,
   label: string,
-  mode: EditingMode = 'single',
+  mode: PlainEditingMode = 'single',
 ) {
   function temporary(key: string, value: string, set: (value: string) => void) {
     const original = element.getAttribute(key)
@@ -46,7 +58,7 @@ export function createPlainEditingSurface(
   original: HTMLElement,
   node: ComponentNode,
   label: string,
-  mode: EditingMode = 'single',
+  mode: PlainEditingMode = 'single',
 ) {
   if (node.children?.length) {
     const text = original.firstChild!
@@ -100,6 +112,8 @@ export function createPlainEditingSurface(
       'letter-spacing',
       'text-align',
       'white-space',
+      'text-wrap-mode',
+      'text-wrap-style',
       'align-items',
       'align-content',
       'justify-content',

@@ -76,9 +76,10 @@ async function setup() {
     session.close()
     session.options.onEditComponent!(state.componentId, state.panes[state.editedPane].device, state)
   }
-  const enter = () => {
+  const enter = async () => {
     canvas.setMode('preview')
     control.open(trigger)
+    await vi.dynamicImportSettled()
     pick()
   }
   return { canvas, engine, control, trigger, sessions, onError, beforeEdit, onEdit, pick, enter }
@@ -93,7 +94,10 @@ describe('returning to device comparison', () => {
     canvas.setMode('preview')
     control.open(trigger)
     control.open(trigger)
+    expect(trigger.getAttribute('aria-busy')).toBe('true')
+    await vi.dynamicImportSettled()
     expect(sessions).toHaveLength(1)
+    expect(trigger.hasAttribute('aria-busy')).toBe(false)
     sessions[0]!.close()
     expect(control.returnButton.hidden).toBe(true)
     control.open(trigger)
@@ -125,7 +129,7 @@ describe('returning to device comparison', () => {
 
   it('keeps the composition draft and offers the same return when the author completes it', async () => {
     const { canvas, control, engine, enter, onError, sessions } = await setup()
-    enter()
+    await enter()
     canvas.startEditing('heading')
     const heading = canvas.iframe.contentDocument!.querySelector('[data-sigil-id=heading]')!
     heading.dispatchEvent(new Event('compositionstart', { bubbles: true }))
@@ -143,5 +147,26 @@ describe('returning to device comparison', () => {
     engine.undo()
     expect(engine.getTree().children![0]!.content).toBe('Before edit')
     expect(engine.canUndo()).toBe(false)
+  })
+
+  it('cancels a pending first open on mode change or destruction', async () => {
+    const { canvas, control, trigger, sessions, onError } = await setup()
+    trigger.setAttribute('aria-busy', 'false')
+    canvas.setMode('preview')
+    control.open(trigger)
+    expect(trigger.getAttribute('aria-busy')).toBe('true')
+    canvas.setMode('edit')
+    expect(trigger.getAttribute('aria-busy')).toBe('false')
+    await vi.dynamicImportSettled()
+    expect(sessions).toHaveLength(0)
+
+    canvas.setMode('preview')
+    control.open(trigger)
+    expect(trigger.getAttribute('aria-busy')).toBe('true')
+    control.destroy()
+    await vi.dynamicImportSettled()
+    expect(trigger.getAttribute('aria-busy')).toBe('false')
+    expect(sessions).toHaveLength(0)
+    expect(onError).not.toHaveBeenCalled()
   })
 })

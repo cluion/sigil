@@ -141,8 +141,161 @@ describe('reviewing differences between document snapshots', () => {
     })
     const tree = engine.getTree()
     expect(engine.restoreComponentFields!(tree, 'notice', { content: 'Old text' })).toBe(false)
+    expect(
+      engine.restoreComponentChanges!(tree, 'notice', {
+        styleLayers: { mobile: { reference: { color: 'navy' }, properties: ['color'] } },
+      }),
+    ).toBe(false)
     expect(engine.restoreComponentFields!(tree, 'contents', { content: 'Old label' })).toBe(false)
     expect(engine.getTree()).toBe(tree)
     expect(engine.canUndo()).toBe(false)
+  })
+
+  it('restores text and chosen style declarations in one step across devices', () => {
+    const notice = text('notice', 'Original', {
+      style: { padding: '12px', 'padding-left': '24px', color: 'navy' },
+      responsiveStyles: { tablet: { 'font-size': '20px' }, mobile: { 'font-size': '16px' } },
+    })
+    const engine = createEngine({ doc: doc(notice) })
+    engine.update('notice', {
+      content: 'Draft',
+      style: { padding: '', 'padding-left': '40px', color: 'red', 'background-color': 'white' },
+      responsiveStyles: {
+        tablet: { 'font-size': '25px' },
+        mobile: { 'font-size': '18px', 'letter-spacing': '1px' },
+      },
+    })
+    const draft = engine.getTree()
+    expect(
+      engine.restoreComponentChanges!(draft, 'notice', {
+        content: notice.content,
+        styleLayers: {
+          desktop: { reference: notice.style, properties: ['padding'] },
+          mobile: {
+            reference: notice.responsiveStyles?.mobile,
+            properties: ['font-size', 'letter-spacing'],
+          },
+        },
+      }),
+    ).toBe(true)
+    const restored = engine.getTree()
+    const node = restored.children![0]!
+    expect(node.content).toBe('Original')
+    expect(Object.entries(node.style!)).toEqual([
+      ['padding', '12px'],
+      ['padding-left', '40px'],
+      ['color', 'red'],
+      ['background-color', 'white'],
+    ])
+    expect(node.responsiveStyles).toEqual({
+      tablet: { 'font-size': '25px' },
+      mobile: { 'font-size': '16px' },
+    })
+    expect(
+      engine.restoreComponentChanges!(draft, 'notice', {
+        styleLayers: { desktop: { reference: notice.style, properties: ['color'] } },
+      }),
+    ).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(draft)
+    engine.redo()
+    expect(engine.getTree()).toBe(restored)
+  })
+
+  it('restores declaration order while preserving draft values and slots for draft-only styles', () => {
+    const notice = text('notice', 'Original', {
+      style: { padding: '12px', 'padding-left': '24px', color: 'navy' },
+    })
+    const engine = createEngine({ doc: doc(notice) })
+    engine.update('notice', {
+      style: { color: 'red', 'background-color': 'white', 'padding-left': '40px', padding: '15px' },
+      appendStyleDeclarations: true,
+    })
+    const draft = engine.getTree()
+    expect(
+      engine.restoreComponentChanges!(draft, 'notice', {
+        styleLayers: { desktop: { reference: notice.style, properties: [], restoreOrder: true } },
+      }),
+    ).toBe(true)
+    const restored = engine.getTree()
+    expect(Object.entries(restored.children![0]!.style!)).toEqual([
+      ['padding', '15px'],
+      ['background-color', 'white'],
+      ['padding-left', '40px'],
+      ['color', 'red'],
+    ])
+    engine.undo()
+    expect(engine.getTree()).toBe(draft)
+    engine.redo()
+    expect(engine.getTree()).toBe(restored)
+  })
+
+  it('restores nested component fields and page metadata as one published history step', () => {
+    const engine = createEngine({
+      doc: {
+        ...doc(group('section', [text('inside', 'Draft', { style: { color: 'red' } })])),
+        meta: { seoTitle: 'Draft page', direction: 'rtl' },
+      },
+    })
+    engine.select('inside')
+    const draft = engine.toJSON()
+    const event = vi.fn()
+    engine.subscribe(event)
+    const edits = {
+      components: new Map([
+        ['section', { name: 'Welcome' }],
+        ['inside', { content: 'Original' }],
+      ]),
+      metadata: { seoTitle: undefined },
+    }
+    const history = engine.getHistory()
+    const projection = engine.previewPageFields!(draft, edits)
+    expect(engine.toJSON()).toEqual(draft)
+    expect(engine.getHistory()).toEqual(history)
+    expect(event).not.toHaveBeenCalled()
+    expect(engine.restorePageFields!(draft, edits)).toBe(true)
+    const restored = engine.toJSON()
+    expect(projection).toEqual(restored)
+    expect(restored.meta).toEqual({ direction: 'rtl' })
+    expect(restored.root.children![0]).toMatchObject({
+      name: 'Welcome',
+      children: [{ content: 'Original', style: { color: 'red' } }],
+    })
+    expect(engine.getSelection()).toBe('inside')
+    expect(event.mock.calls.map(([entry]) => entry.type)).toEqual(['history', 'tree', 'metadata'])
+    expect(engine.getHistory().entries).toHaveLength(2)
+    engine.undo()
+    expect(engine.getTree()).toBe(draft.root)
+    expect(engine.toJSON().meta).toBe(draft.meta)
+    engine.redo()
+    expect(engine.getTree()).toBe(restored.root)
+    expect(engine.toJSON().meta).toBe(restored.meta)
+  })
+
+  it('leaves the entire draft intact when a batch target is locked or the metadata is stale', () => {
+    const engine = createEngine({
+      doc: doc(text('open', 'Draft'), { ...group('locked', [text('inside')]), locked: true }),
+    })
+    const stale = engine.toJSON()
+    engine.updatePageMetadata!(stale.meta, { language: 'en' })
+    const draft = engine.toJSON()
+    const history = engine.getHistory()
+    const event = vi.fn()
+    engine.subscribe(event)
+    const components = new Map([
+      ['open', { content: 'First change' }],
+      ['inside', { content: 'Blocked change' }],
+    ])
+    expect(engine.previewPageFields!(draft, { components })).toBeUndefined()
+    expect(engine.restorePageFields!(draft, { components, metadata: { language: 'zh-TW' } })).toBe(
+      false,
+    )
+    components.delete('inside')
+    expect(engine.previewPageFields!(stale, { components })).toBeUndefined()
+    expect(engine.restorePageFields!(stale, { components })).toBe(false)
+    expect(engine.getTree()).toBe(draft.root)
+    expect(engine.toJSON().meta).toBe(draft.meta)
+    expect(engine.getHistory()).toEqual(history)
+    expect(event).not.toHaveBeenCalled()
   })
 })

@@ -249,6 +249,13 @@ importers:
       '@cluion/sigil-core':
         specifier: workspace:*
         version: link:../core
+      markdown-it:
+        specifier: ^14.3.3
+        version: 14.3.3
+    devDependencies:
+      '@types/markdown-it':
+        specifier: ^14.1.2
+        version: 14.1.2
 
 packages:
 

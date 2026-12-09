@@ -24,7 +24,13 @@ export interface PageLinksPanelOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   onEdit?: (id: string) => void
-  view?: { open: boolean; onlyIssues: boolean; limit?: number; query?: string }
+  view?: {
+    open: boolean
+    onlyIssues: boolean
+    limit?: number
+    query?: string
+    affectedDevice?: ResponsiveDevice
+  }
 }
 
 const PAGE_SIZE = 40
@@ -195,15 +201,34 @@ export function indexPageLinks(root: ComponentNode, richText: PageLinksPanelOpti
   visit(root, true)
   // HTML gives matching IDs precedence over legacy anchor names.
   const find = (name: string) => ids.get(name) ?? names.get(name)
+  const inspect = (href: string, devices: typeof pageDevices) =>
+    inspectDestination(href, devices, find, opaque, hasDocumentBase)
   const all = sources.map((source) => ({
     ...source,
-    ...inspectDestination(source.href, source.devices, find, opaque, hasDocumentBase),
+    ...inspect(source.href, source.devices),
   }))
   const issues = all.filter(({ status }) => needsAttention(status))
-  return { all, issues, findTarget: find, hasDocumentBase }
+  function unavailableOn(sourceId: string, href: string) {
+    const path = findComponentPath(root, sourceId)
+    if (!path.length) return []
+    let devices = pageDevices
+    for (const node of path) {
+      if (isHidden(node) || isRich(node, richText) || isShortcode(node)) return []
+      devices = linkDevices(node, devices)
+    }
+    return inspect(href, devices).unavailableOn ?? []
+  }
+  return { all, issues, findTarget: find, hasDocumentBase, unavailableOn }
 }
 
 type PageLink = ReturnType<typeof indexPageLinks>['all'][number]
+
+function affectedDevices(link: PageLink): readonly ResponsiveDevice[] {
+  if (link.unavailableOn) return link.unavailableOn
+  if (link.status === 'unset' || link.status === 'missing' || link.status === 'duplicate')
+    return link.devices
+  return []
+}
 
 export function pageLinkSearchKey(link: PageLink, i18n?: I18n): string {
   const fragment = resolveLinkFragment(link.href.trim(), () => false)
@@ -214,7 +239,7 @@ export function pageLinkSearchKey(link: PageLink, i18n?: I18n): string {
       link.href,
       fragment && '#' + fragment,
       uiText(i18n, 'page_links.' + link.status, STATUS[link.status]),
-      ...(link.unavailableOn ?? []).map((device) => deviceLabel(device, i18n)),
+      ...affectedDevices(link).map((device) => deviceLabel(device, i18n)),
     ].join(' '),
   )
 }
@@ -241,6 +266,8 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   body.className = 'sigil-page-links-body'
   const scope = document.createElement('p')
   scope.className = 'sigil-page-links-scope'
+  const fields = document.createElement('div')
+  fields.className = 'sigil-page-links-fields'
   const searchField = document.createElement('label')
   searchField.className = 'sigil-page-links-search'
   const searchLabel = document.createElement('span')
@@ -250,6 +277,21 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   search.autocomplete = 'off'
   search.value = opts.view?.query ?? ''
   searchField.append(searchLabel, search)
+  const deviceField = document.createElement('label')
+  deviceField.className = 'sigil-page-links-search'
+  const deviceLabelText = document.createElement('span')
+  const deviceFilter = document.createElement('select')
+  deviceFilter.className = 'sigil-input'
+  for (const value of ['all', ...pageDevices]) {
+    const option = document.createElement('option')
+    option.value = value
+    deviceFilter.append(option)
+  }
+  let affectedDevice = opts.view?.affectedDevice
+  if (affectedDevice && !pageDevices.includes(affectedDevice)) affectedDevice = undefined
+  deviceFilter.value = affectedDevice ?? 'all'
+  deviceField.append(deviceLabelText, deviceFilter)
+  fields.append(searchField, deviceField)
   const controls = document.createElement('div')
   controls.className = 'sigil-page-links-controls'
   const meta = document.createElement('div')
@@ -277,6 +319,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   list.id = 'sigil-page-links-' + createId()
   list.setAttribute('role', 'list')
   search.setAttribute('aria-controls', list.id)
+  deviceFilter.setAttribute('aria-controls', list.id)
   filter.setAttribute('aria-controls', list.id)
   const empty = document.createElement('p')
   empty.className = 'sigil-page-links-empty'
@@ -284,7 +327,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   more.type = 'button'
   more.className = 'sigil-btn sigil-page-links-more'
   more.setAttribute('aria-controls', list.id)
-  body.append(scope, searchField, controls, list, empty, more)
+  body.append(scope, fields, controls, list, empty, more)
   el.append(summary, body)
   const events = new AbortController()
   const { signal } = events
@@ -323,15 +366,14 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
       entry.append(context)
     }
     entry.append(href)
-    if (link.unavailableOn?.length) {
+    const affected = affectedDevices(link)
+    if (affected.length) {
       const devices = document.createElement('span')
       devices.className = 'sigil-page-link-devices'
       devices.id = list.id + '-devices-' + position
       const label = t('affected_devices', '受影響裝置 · {devices}').replace(
         '{devices}',
-        link.unavailableOn
-          .map((device) => deviceLabel(device, opts.i18n))
-          .join(t('device_separator', '、')),
+        affected.map((device) => deviceLabel(device, opts.i18n)).join(t('device_separator', '、')),
       )
       highlightSearchText(devices, label, terms)
       description.push(devices.id)
@@ -361,7 +403,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     const row = Array.from(
       list.querySelectorAll<HTMLButtonElement>('button[data-page-link-id]'),
     ).find((entry) => entry.dataset.pageLinkId === id)
-    const fallback = search.value.trim() ? search : filter
+    const fallback = search.value.trim() ? search : affectedDevice ? deviceFilter : filter
     ;(row ?? fallback).focus({ preventScroll })
   }
 
@@ -370,20 +412,27 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     const available = onlyIssues ? index.issues : index.all
     const query = normalizeSearchText(search.value)
     const terms = query ? query.split(' ') : []
-    const matches = terms.length
-      ? available.filter((link) => terms.every((term) => searchKey(link).includes(term)))
-      : available
+    const matches =
+      terms.length || affectedDevice
+        ? available.filter((link) => {
+            if (affectedDevice && !affectedDevices(link).includes(affectedDevice)) return false
+            if (!terms.length) return true
+            const key = searchKey(link)
+            return terms.every((term) => key.includes(term))
+          })
+        : available
     return { index, matches, terms }
   }
 
   function render(append = false): void {
     if (!el.open || signal.aborted) return
     const { index, matches, terms } = results()
-    const message = terms.length
-      ? t('matches', '找到 {count} 個連結').replace('{count}', String(matches.length))
-      : t('count', '共 {count} 個連結，{issues} 個待處理')
-          .replace('{count}', String(index.all.length))
-          .replace('{issues}', String(index.issues.length))
+    const message =
+      terms.length || affectedDevice
+        ? t('matches', '找到 {count} 個連結').replace('{count}', String(matches.length))
+        : t('count', '共 {count} 個連結，{issues} 個待處理')
+            .replace('{count}', String(index.all.length))
+            .replace('{issues}', String(index.issues.length))
     if (count.textContent !== message) count.textContent = message
     download.disabled = !matches.length
     download.textContent = t('download', '下載 TSV（{count} 筆）').replace(
@@ -400,11 +449,13 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
       if (focusedId !== undefined) focusSource(focusedId, true)
     }
     empty.hidden = matches.length > 0
-    empty.textContent = terms.length
-      ? t('no_matches', '找不到符合的連結。試試連結文字、容器名稱或網址。')
-      : onlyIssues
-        ? t('clear', '沒有待處理的連結')
-        : t('empty', '這個頁面沒有元件連結')
+    empty.textContent = affectedDevice
+      ? t('no_device_matches', '這個裝置沒有符合條件的連結問題。')
+      : terms.length
+        ? t('no_matches', '找不到符合的連結。試試連結文字、容器名稱或網址。')
+        : onlyIssues
+          ? t('clear', '沒有待處理的連結')
+          : t('empty', '這個頁面沒有元件連結')
     more.hidden = matches.length <= limit
   }
 
@@ -428,7 +479,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
       link.href,
       t(link.status, STATUS[link.status]),
       devicesText(link.devices),
-      devicesText(link.unavailableOn),
+      devicesText(affectedDevices(link)),
     ])
     const started = downloadSpreadsheetText(
       el,
@@ -445,6 +496,13 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     scope.textContent = t('scope', '檢查元件連結與頁內目標。外部連結僅列出網址。')
     searchLabel.textContent = t('search', '搜尋頁面連結')
     search.placeholder = t('search_hint', '連結文字、容器、網址或錨點')
+    deviceLabelText.textContent = t('device_filter', '受影響裝置')
+    for (const option of deviceFilter.options) {
+      option.textContent =
+        option.value === 'all'
+          ? t('all_devices', '所有裝置')
+          : deviceLabel(option.value as ResponsiveDevice, opts.i18n)
+    }
     filter.textContent = t('filter', '只看待處理')
     more.textContent = t('more', '顯示更多連結')
     notice.textContent = ''
@@ -458,6 +516,15 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     render()
   }
   el.addEventListener('toggle', () => render(), { signal })
+  deviceFilter.addEventListener(
+    'change',
+    () => {
+      affectedDevice =
+        deviceFilter.value === 'all' ? undefined : (deviceFilter.value as ResponsiveDevice)
+      applyFilters()
+    },
+    { signal },
+  )
   search.addEventListener('input', applyFilters, { signal })
   search.addEventListener(
     'keydown',
@@ -528,7 +595,13 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   refreshLocale()
   return {
     el,
-    view: () => ({ open: el.open, onlyIssues, limit, query: search.value }),
+    view: () => ({
+      open: el.open,
+      onlyIssues,
+      limit,
+      query: search.value,
+      ...(affectedDevice && { affectedDevice }),
+    }),
     refreshLocale,
     refresh(next: ComponentNode) {
       if (root === next || signal.aborted) return
@@ -549,6 +622,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
         root === current && index ? index : indexPageLinks(current, opts.richText)
       const link = currentIndex.all.find((row) => row.id === id)
       const devices = link?.unavailableOn?.length ? link.unavailableOn : link?.devices
+      if (affectedDevice && devices?.includes(affectedDevice)) return affectedDevice
       return devices?.includes(preferred) ? preferred : devices?.[0]
     },
     focusSource,

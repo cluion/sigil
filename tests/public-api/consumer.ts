@@ -11,6 +11,8 @@ import {
   canUnwrapContainer,
   nativeListTag,
   canPlaceListChild,
+  wouldNestForm,
+  isFormSubmissionAction,
   findComponentPath,
   resolveComponentStructure,
   resolveHtmlIdConflicts,
@@ -138,14 +140,28 @@ import {
   accordionFAQBlockDef,
   blockAccordionFAQ,
   blockDataTable,
+  blockCheckboxField,
+  checkboxFieldBlockDef,
+  blockDropdownField,
   blockFAQItem,
   blockHeading,
   blockList,
+  blockRegistrationForm,
   blockSection,
   blockText,
+  blockTextField,
   blockShortcode,
+  dropdownFieldBlockDef,
+  registrationFormBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
   templateToBlockDef,
   type BlocksInput,
+  type CheckboxFieldBlockOptions,
+  type DropdownChoice,
+  type DropdownFieldOptions,
+  type RegistrationFormOptions,
+  type TextFieldBlockOptions,
   type FAQItemOptions,
 } from '@cluion/sigil-blocks'
 import {
@@ -273,6 +289,23 @@ export const sectionHeading: ComponentNode = blockHeading('Workshop details', 2)
 export const checklist = blockList(['Register', 'Check in'], 'ol')
 export const checklistTag: 'ul' | 'ol' | undefined = nativeListTag(checklist)
 export const acceptsItem: boolean = canPlaceListChild(checklist, { tagName: 'li' })
+const sessionChoice: DropdownChoice = { label: 'Morning workshop', value: 'morning' }
+const dropdownOptions: DropdownFieldOptions = {
+  label: 'Workshop session',
+  choices: [sessionChoice],
+}
+export const dropdown: ComponentNode = blockDropdownField(dropdownOptions)
+const registrationOptions: RegistrationFormOptions = {
+  session: dropdownOptions,
+  action: '/register',
+}
+export const registration: ComponentNode = blockRegistrationForm(registrationOptions)
+export const nestedRegistration: boolean = wouldNestForm([registration], registration)
+export const registrationActionIsValid: boolean = isFormSubmissionAction(registrationOptions.action)
+const notesOptions: TextFieldBlockOptions = { kind: 'textarea', name: 'notes', label: 'Notes' }
+export const notes: ComponentNode = blockTextField(notesOptions)
+const checkboxOptions: CheckboxFieldBlockOptions = { label: 'Receive updates', name: 'updates' }
+export const notificationConsent: ComponentNode = blockCheckboxField(checkboxOptions)
 const faqItem: FAQItemOptions = { question: '何時報到？', answer: '下午兩點。' }
 export const faqEntry: ComponentNode = blockFAQItem(faqItem)
 export const faqEditing: FAQEditingOptions = { createItem: blockFAQItem }
@@ -281,6 +314,11 @@ export const faqBlocks: BlocksInput = [accordionFAQBlockDef]
 export const definitionBlocks: UIBlocksInput = [
   ...basicBlockDefs,
   ...marketingBlockDefs,
+  dropdownFieldBlockDef,
+  registrationFormBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  checkboxFieldBlockDef,
   defineBlock({
     id: 'custom',
     label: 'Custom',

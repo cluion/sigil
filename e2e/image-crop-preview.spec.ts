@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
 import { findNode } from '@cluion/sigil-core'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
 import { prepareDemo } from './demo-fixture'
@@ -247,10 +248,67 @@ test('原圖裁切框與畫布像素吻合，拖曳可取消、放開一次復�
   expect(errors).toEqual([])
 })
 
+test('先預覽手機自訂裁切比例，套用後和實際畫布一致並可單步復原', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const { cover, errors } = await studio(page)
+  const ui = framing(page)
+  const desktop = await contentBox(cover)
+  await button(page, '手機').press('Enter')
+  await expect(cover).toHaveCSS('height', '125px')
+  const mobile = await contentBox(cover)
+  const width = ui.group.getByRole('spinbutton', { name: '比例寬', exact: true })
+  const height = ui.group.getByRole('spinbutton', { name: '比例高', exact: true })
+  const apply = button(ui.group, '套用比例')
+  const preview = button(ui.group, '比例預覽')
+  await expect(width).toBeHidden()
+
+  await ui.ratio.selectOption('custom')
+  await expect(width).toBeFocused()
+  await width.fill('0')
+  await expect(width).toHaveAttribute('aria-invalid', 'true')
+  await expect(apply).toBeDisabled()
+  await width.press('Escape')
+  await expect(ui.ratio).toBeFocused()
+  await expect(width).toBeHidden()
+  await expect(cover).toHaveCSS('height', '125px')
+  await expect(button(page, '存檔')).toBeDisabled()
+
+  await ui.ratio.selectOption('custom')
+  await width.fill('5')
+  await height.fill('2')
+  await expect(preview).toHaveAttribute('aria-pressed', 'true')
+  await expect(ui.original).toBeVisible()
+  await expect(cover).toHaveCSS('height', '125px')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await ui.source.press('Enter')
+  await expect(ui.guide).toBeVisible()
+  await preview.press('Enter')
+  const projected = (await ui.original.boundingBox())!
+  await shot(page, info, 'custom-frame-ratio')
+  await height.press('Enter')
+  await expect(width).toBeHidden()
+  await expect(cover).toHaveCSS('aspect-ratio', '5 / 2')
+  const applied = await contentBox(cover)
+  expect(applied.height).not.toBeCloseTo(mobile.height, 0)
+  expect(applied.width / applied.height).toBeCloseTo(projected.width / projected.height, 2)
+  expect(applied.position).toBe(mobile.position)
+
+  await ui.ratio.selectOption('custom')
+  await expect(width).toHaveValue('5')
+  await expect(height).toHaveValue('2')
+  await button(ui.group, '取消').press('Enter')
+  await button(page, '復原').press('Enter')
+  expect(await contentBox(cover)).toEqual(mobile)
+  await button(page, '桌面').press('Enter')
+  await expect(cover).toHaveCSS('height', '340px')
+  expect(await contentBox(cover)).toEqual(desktop)
+  expect(errors).toEqual([])
+})
+
 test('英文 SDK 可用鍵盤平移裁切，原尺寸與完整顯示時隱藏裁切框', async ({ page }, info) => {
   await page.setViewportSize({ width: 1280, height: 850 })
   const errors = await prepareDemo(page)
-  await load(page, '/fixtures/viewport-sdk.html?image-width')
+  await load(page, '/fixtures/viewport-sdk.html?image-width&sections')
   const query = page.getByRole('searchbox', { name: 'Search layers' })
   await query.fill('Workshop cover')
   await page.locator('[data-layer-result="cover-photo"]').press('Enter')
@@ -281,6 +339,35 @@ test('英文 SDK 可用鍵盤平移裁切，原尺寸與完整顯示時隱藏裁
     await expect(ui.result).toBeHidden()
     await expect(ui.pan).toBeHidden()
   }
+  await ui.fit.selectOption('contain')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('cover-photo', { style: { 'object-position': 'right 6px bottom 8px' } })
+  })
+  const before = await contentBox(photo)
+  const link = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="cover-link"]')
+  const ratioPreview = button(ui.group, 'Ratio preview')
+  await ui.ratio.selectOption({ label: 'Custom ratio' })
+  expect((await ui.ratio.boundingBox())!.y).toBe((await ui.fit.boundingBox())!.y)
+  await expect(ratioPreview).toHaveAttribute('aria-pressed', 'true')
+  await expect(ui.original).toHaveCSS('object-fit', 'contain')
+  await expect(ui.original).toHaveCSS('object-position', before.position)
+  await ratioPreview.press('Escape')
+  await expect(ui.ratio).toBeFocused()
+  await expect(photo).toHaveCSS('aspect-ratio', '1 / 1')
+  await ui.ratio.selectOption({ label: 'Custom ratio' })
+  await ui.group.getByRole('spinbutton', { name: 'Ratio width', exact: true }).fill('7')
+  await ui.group.getByRole('spinbutton', { name: 'Ratio height', exact: true }).fill('4')
+  await shot(page, info, 'sdk-custom-frame')
+  await button(ui.group, 'Apply ratio').press('Enter')
+  await expect(photo).toHaveCSS('aspect-ratio', '7 / 4')
+  await expect(photo).toHaveCSS('object-fit', 'contain')
+  await expect(link).toHaveAttribute('href', '/registration')
+  await expect
+    .poll(async () =>
+      Math.abs((await photo.boundingBox())!.height - (await link.boundingBox())!.height),
+    )
+    .toBeLessThan(1)
   expect(errors).toEqual([])
 })
 

@@ -425,6 +425,214 @@ describe('selection navigation', () => {
     expect(trail.pinned()).toEqual([])
   })
 
+  it('restores pins only for their saved scope and current root, and drops deleted pins', () => {
+    const key = 'saved-doc-selection-test'
+    const engine = setup()
+    const storage = { view: window, key }
+    const first = createSelectionNavigation(engine, vi.fn(), storage)
+    engine.select('a')
+    first.togglePin('a')
+    engine.select('b')
+    first.togglePin('b')
+    first.destroy()
+
+    const other = createSelectionNavigation(engine, vi.fn(), { ...storage, key: 'copied-doc' })
+    const otherRoot = createSelectionNavigation(
+      setup(component('new-page', component('b'))),
+      vi.fn(),
+      storage,
+    )
+    const missing = createSelectionNavigation(
+      setup(component('page', component('a'))),
+      vi.fn(),
+      storage,
+    )
+    expect(other.pinned()).toEqual([])
+    expect(otherRoot.pinned()).toEqual([])
+    expect(missing.pinned()).toEqual(['a'])
+    other.destroy()
+    otherRoot.destroy()
+    missing.destroy()
+
+    const restored = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(restored.pinned()).toEqual(['b', 'a'])
+    expect(restored.recent()).toEqual([])
+    expect(engine.canUndo()).toBe(false)
+    restored.togglePin('b')
+    engine.remove('a')
+    engine.undo()
+    restored.destroy()
+    const reopened = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(reopened.pinned()).toEqual([])
+    reopened.destroy()
+  })
+
+  it('keeps a saved viewport with its current pin while reordering, reopening and repinning', () => {
+    const engine = setup()
+    const key = 'fixed-viewport-navigation-test'
+    const storage = { key, view: window }
+    const scope = JSON.stringify([key, 'page'])
+    const pinKey = `sigil:selection-pin:${scope}:a`
+    const oldViewport = `sigil:selection-pin-viewport:${scope}:${JSON.stringify(['a', 7])}`
+    window.localStorage.setItem(pinKey, '7')
+    const trail = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(trail.pinned()).toEqual(['a'])
+    expect(trail.pinnedViewport('a')).toBeUndefined()
+    engine.select('b')
+    expect(trail.togglePin('b')).toBe(true)
+    expect(trail.setPinnedViewport('a', { device: 'mobile', width: 420 })).toBe(true)
+    expect(window.localStorage.getItem(pinKey)).toBe('7')
+    expect(trail.movePin('a', -1)).toBe(1)
+    trail.destroy()
+
+    const restored = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(restored.pinned()).toEqual(['a', 'b'])
+    expect(restored.pinnedViewport('a')).toEqual({ device: 'mobile', width: 420 })
+    window.localStorage.setItem(oldViewport, JSON.stringify(['desktop', 420]))
+    restored.syncPins()
+    expect(restored.pinnedViewport('a')).toBeUndefined()
+    expect(restored.pinned()).toEqual(['a', 'b'])
+    engine.select('a')
+    expect(restored.togglePin('a')).toBe(true)
+    expect(restored.togglePin('a')).toBe(true)
+    window.localStorage.setItem(oldViewport, JSON.stringify(['mobile', 420]))
+    restored.syncPins()
+    expect(restored.pinnedViewport('a')).toBeUndefined()
+    expect(engine.canUndo()).toBe(false)
+    restored.togglePin('a')
+    restored.togglePin('b')
+    restored.destroy()
+    window.localStorage.removeItem(oldViewport)
+    window.localStorage.removeItem(`sigil:selection-pin-order:${scope}`)
+  })
+
+  it('renames only the current bookmark and preserves its saved viewport', () => {
+    const engine = setup()
+    const key = 'named-pin-navigation-test'
+    const storage = { key, view: window }
+    const scope = JSON.stringify([key, 'page'])
+    const pinKey = `sigil:selection-pin:${scope}:a`
+    const oldNameKey = `sigil:selection-pin-name:${scope}:${JSON.stringify(['a', 7])}`
+    window.localStorage.setItem(pinKey, '7')
+    const trail = createSelectionNavigation(engine, vi.fn(), storage)
+    const other = createSelectionNavigation(engine, vi.fn(), storage)
+    const original = { savedAt: 7, name: undefined }
+    expect(trail.pinnedName('a')).toEqual(original)
+    engine.select('b')
+    expect(trail.setPinnedViewport('a', { device: 'mobile', width: 420 })).toBe(true)
+    expect(trail.renamePin('a', original, '  川岸早場  ')).toBe(true)
+    expect(trail.renamePin('a', { savedAt: 7, name: '川岸早場' }, 'a'.repeat(41))).toBe(false)
+    expect(other.renamePin('a', original, '過期的草稿')).toBe(false)
+    expect(window.localStorage.getItem(pinKey)).toBe('7')
+    expect(engine.getSelection()).toBe('b')
+    expect(engine.canUndo()).toBe(false)
+    trail.destroy()
+    other.destroy()
+
+    const restored = createSelectionNavigation(engine, vi.fn(), storage)
+    const named = { savedAt: 7, name: '川岸早場' }
+    expect(restored.pinnedName('a')).toEqual(named)
+    expect(restored.pinnedViewport('a')).toEqual({ device: 'mobile', width: 420 })
+    expect(restored.renamePin('a', named, '')).toBe(true)
+    expect(restored.pinnedName('a')).toEqual(original)
+    engine.select('a')
+    expect(restored.togglePin('a')).toBe(true)
+    expect(restored.togglePin('a')).toBe(true)
+    expect(restored.renamePin('a', original, '過期的書籤')).toBe(false)
+    window.localStorage.setItem(oldNameKey, '舊名稱')
+    restored.syncPins()
+    expect(restored.pinnedName('a')).toMatchObject({ name: undefined })
+    restored.togglePin('a')
+    restored.destroy()
+    window.localStorage.removeItem(oldNameKey)
+  })
+
+  it('keeps options usable during a failed storage write and across a refresh of the open list', () => {
+    const engine = setup()
+    const write = vi.fn(() => {
+      throw new DOMException('Storage is full', 'QuotaExceededError')
+    })
+    const storage = {
+      key: 'blocked-doc-selection-test',
+      view: {
+        localStorage: {
+          length: 0,
+          key: () => null,
+          getItem: () => null,
+          setItem: write,
+          removeItem: vi.fn(),
+          clear: vi.fn(),
+        },
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+    }
+    const trail = createSelectionNavigation(engine, vi.fn(), storage)
+    try {
+      engine.select('b')
+      expect(trail.togglePin('b')).toBe(true)
+      expect(write).toHaveBeenCalledOnce()
+      trail.syncPins()
+      expect(trail.pinned()).toEqual(['b'])
+      expect(trail.hasSessionPins()).toBe(true)
+      expect(trail.renamePin('b', trail.pinnedName('b')!, 'Session bookmark')).toBe(true)
+      engine.select('a')
+      trail.togglePin('a')
+      expect(trail.movePin('b', -1)).toBe(1)
+      trail.syncPins()
+      expect(trail.pinned()).toEqual(['b', 'a'])
+      expect(trail.pinnedName('b')?.name).toBe('Session bookmark')
+      expect(trail.selectRecent('b')).toBe('b')
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      trail.destroy()
+    }
+    const reopened = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(reopened.pinned()).toEqual([])
+    reopened.destroy()
+  })
+
+  it('retains the preferred pin order across reopen and keeps newly pinned members ahead', () => {
+    const engine = setup()
+    const storage = { view: window, key: 'arranged-doc-selection-test' }
+    const first = createSelectionNavigation(engine, vi.fn(), storage)
+    for (const id of ['a', 'b', 'c']) {
+      engine.select(id)
+      first.togglePin(id)
+    }
+    expect(first.movePin('a', -1)).toBe(2)
+    expect(first.movePin('a', -1)).toBe(1)
+    expect(first.movePin('a', -1)).toBeUndefined()
+    expect(first.pinned()).toEqual(['a', 'c', 'b'])
+    expect(engine.getSelection()).toBe('c')
+    expect(engine.canUndo()).toBe(false)
+    first.destroy()
+
+    const reopened = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(reopened.pinned()).toEqual(['a', 'c', 'b'])
+    expect(reopened.togglePin('b')).toBe(true)
+    expect(reopened.pinned()).toEqual(['a', 'c'])
+    engine.select('b')
+    reopened.togglePin('b')
+    reopened.syncPins()
+    expect(reopened.pinned()).toEqual(['b', 'a', 'c'])
+    reopened.destroy()
+  })
+
+  it('can reorder session-only pins without changing the current component', () => {
+    const engine = setup()
+    const trail = createSelectionNavigation(engine, vi.fn())
+    engine.select('a')
+    trail.togglePin('a')
+    engine.select('b')
+    trail.togglePin('b')
+    expect(trail.movePin('a', -1)).toBe(1)
+    expect(trail.pinned()).toEqual(['a', 'b'])
+    expect(trail.hasSessionPins()).toBe(false)
+    expect(engine.getSelection()).toBe('b')
+    trail.destroy()
+  })
+
   it('manages recent and older pinned destinations without moving the current visit', () => {
     const nodes = Array.from({ length: 24 }, (_, index) => component(String(index)))
     const engine = setup(component('page', ...nodes))

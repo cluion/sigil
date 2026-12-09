@@ -218,6 +218,7 @@ interface HeadingLevelImpact {
   title: string
   level: number
   devices: ResponsiveDevice[]
+  worsened?: true
 }
 
 export interface SectionHeadingLevels {
@@ -226,6 +227,38 @@ export interface SectionHeadingLevels {
   level: number
   maximum: number
   headings: readonly { node: ComponentNode; level: number }[]
+}
+
+export interface SelectedHeadingLevels {
+  root: ComponentNode
+  parentId: string
+  headings: SectionHeadingLevels['headings']
+}
+
+export function readSelectedHeadingLevels(
+  root: ComponentNode,
+  parentId: string,
+  ids: readonly string[],
+  richText?: RichText,
+): SelectedHeadingLevels | undefined {
+  if (ids.length < 2) return
+  const path = findComponentPath(root, parentId)
+  const parent = path.at(-1)
+  if (!parent) return
+  const selected = new Set(ids)
+  const headings: { node: ComponentNode; level: number }[] = []
+  for (const node of parent.children ?? []) {
+    if (!selected.has(node.id)) continue
+    const tag = node.tagName?.toLowerCase() ?? ''
+    if (
+      !/^h[1-6]$/.test(tag) ||
+      managed(node, tag, richText) ||
+      !editableNativeHeading([...path, node], richText)
+    )
+      return
+    headings.push({ node, level: Number(tag.slice(1)) })
+  }
+  if (headings.length === ids.length) return { root, parentId, headings }
 }
 
 export function readSectionHeadingLevels(
@@ -271,13 +304,32 @@ export function readSectionHeadingLevels(
 }
 
 export function createSectionHeadingPreview(scope: SectionHeadingLevels, richText?: RichText) {
-  let prior: Map<ResponsiveDevice, Map<string, number>> | undefined
+  const preview = createHeadingChangesPreview(scope.root, richText)
   return (level: number) => {
     if (!levels.includes(level) || level > scope.maximum || level === scope.level) return
     const delta = level - scope.level
-    const updates = new Map(
-      scope.headings.map((heading) => [heading.node.id, heading.level + delta]),
+    return preview(
+      new Map(scope.headings.map((heading) => [heading.node.id, heading.level + delta])),
     )
+  }
+}
+
+export function createSelectedHeadingPreview(scope: SelectedHeadingLevels, richText?: RichText) {
+  const preview = createHeadingChangesPreview(scope.root, richText)
+  return (level: number) => {
+    if (!levels.includes(level)) return
+    const updates = new Map(
+      scope.headings
+        .filter((heading) => heading.level !== level)
+        .map((heading) => [heading.node.id, level]),
+    )
+    if (updates.size) return preview(updates)
+  }
+}
+
+function createHeadingChangesPreview(root: ComponentNode, richText?: RichText) {
+  let prior: Map<ResponsiveDevice, Map<string, number>> | undefined
+  return (updates: Map<string, number>) => {
     let available = true
     function retag(node: ComponentNode): ComponentNode {
       const target = updates.get(node.id)
@@ -292,7 +344,7 @@ export function createSectionHeadingPreview(scope: SectionHeadingLevels, richTex
       if (richText?.supports(next)) available = false
       return next
     }
-    const next = retag(scope.root)
+    const next = retag(root)
     if (!available) return
     function gaps(root: ComponentNode, device: ResponsiveDevice) {
       return inspectHeadingLevels(root, device, richText).issues
@@ -300,9 +352,7 @@ export function createSectionHeadingPreview(scope: SectionHeadingLevels, richTex
     prior ??= new Map(
       pageDevices.map((device) => [
         device,
-        new Map(
-          gaps(scope.root, device).map((issue) => [issue.id, issue.level - issue.suggestedLevel]),
-        ),
+        new Map(gaps(root, device).map((issue) => [issue.id, issue.level - issue.suggestedLevel])),
       ]),
     )
     const impacts = new Map<string, HeadingLevelImpact>()
@@ -325,40 +375,104 @@ export function createSectionHeadingPreview(scope: SectionHeadingLevels, richTex
   }
 }
 
-/** Index the next readable heading per device once for an immutable document snapshot. */
+/** Preview the selected heading and its immediate successor in each device's readable outline. */
 export function createHeadingLevelPreview(root: ComponentNode, richText?: RichText) {
-  type Adjacent = { heading: ReviewHeading; device: ResponsiveDevice }
-  let nextById: Map<string, Adjacent[]> | undefined
-  return (id: string, level: number): HeadingLevelImpact[] => {
-    if (!levels.includes(level)) return []
-    if (!nextById) {
-      const index = new Map<string, Adjacent[]>()
+  type Context = { device: ResponsiveDevice; level: number; ceiling?: number; next?: ReviewHeading }
+  let byId: Map<string, Context[]> | undefined
+  return (id: string, level: number) => {
+    if (!levels.includes(level)) return { outcomes: [], impacts: [] }
+    if (!byId) {
+      const index = new Map<string, Context[]>()
       for (const device of pageDevices) {
-        visitHeadings(root, device, richText, (heading, previous) => {
-          if (!previous || heading.level < 3 || heading.level > previous.level + 1) return
-          const next = index.get(previous.id)
-          if (next) next.push({ heading, device })
-          else index.set(previous.id, [{ heading, device }])
+        let last: Context | undefined
+        visitHeadings(root, device, richText, (heading, previous, atStart) => {
+          if (last && previous) last.next = heading
+          const current: Context = {
+            device,
+            level: heading.level,
+            ceiling: previous ? previous.level + 1 : atStart ? 1 : undefined,
+          }
+          const contexts = index.get(heading.id)
+          if (contexts) contexts.push(current)
+          else index.set(heading.id, [current])
+          last = current
         })
       }
-      nextById = index
+      byId = index
     }
+    const contexts = byId.get(id) ?? []
+    const outcomes = pageDevices.map((device) => {
+      const context = contexts.find((entry) => entry.device === device)
+      if (!context) return { device, status: 'notVisible' } as const
+      const { ceiling } = context
+      if (ceiling === undefined) return { device, status: 'unknown' } as const
+      if (level <= ceiling)
+        return { device, status: context.level > ceiling ? 'resolved' : 'continuous' } as const
+      return {
+        device,
+        status: context.level > ceiling ? 'remaining' : 'introduced',
+        suggestedLevel: ceiling,
+      } as const
+    })
     const impacts: HeadingLevelImpact[] = []
-    for (const { heading, device } of nextById.get(id) ?? []) {
-      if (heading.level <= level + 1) continue
+    for (const { next, device, level: previousLevel } of contexts) {
+      if (!next) continue
+      const before = next.level - previousLevel - 1
+      const after = next.level - level - 1
+      if (after <= Math.max(0, before)) continue
+      const worsened = before > 0
       const existing = impacts.find(
-        (impact) => impact.id === heading.id && impact.title === heading.title,
+        (impact) =>
+          impact.id === next.id && impact.title === next.title && !!impact.worsened === worsened,
       )
       if (existing) existing.devices.push(device)
       else
         impacts.push({
-          id: heading.id,
-          level: heading.level,
-          title: heading.title,
+          id: next.id,
+          level: next.level,
+          title: next.title,
           devices: [device],
+          ...(worsened && { worsened: true }),
         })
     }
-    return impacts
+    return { outcomes, impacts }
+  }
+}
+
+/** Preview the readable hierarchy around one heading without changing the document. */
+export function createHeadingOutlinePreview(
+  root: ComponentNode,
+  device: ResponsiveDevice,
+  id: string,
+  richText?: RichText,
+) {
+  let headings: ReviewHeading[] = []
+  let section: ReviewHeading[] | undefined
+  let index = -1
+  visitHeadings(root, device, richText, (heading, previous) => {
+    if (!previous) headings = []
+    if (heading.id === id) {
+      section = headings
+      index = headings.length
+    }
+    headings.push(heading)
+  })
+  if (!section) return
+  const first = Math.max(0, index - 2)
+  const window = section.slice(0, index + 5)
+  return (draft?: number) => {
+    const stack: ReviewHeading[] = []
+    const rows: (ReviewHeading & { depth: number; current: boolean })[] = []
+    let parent: ReviewHeading | undefined
+    for (const [i, original] of window.entries()) {
+      const current = i === index
+      const heading = current && draft ? { ...original, level: draft } : original
+      while (stack.length && stack.at(-1)!.level >= heading.level) stack.pop()
+      if (current) parent = stack.at(-1)
+      if (i >= first) rows.push({ ...heading, depth: stack.length, current })
+      stack.push(heading)
+    }
+    return { parent, rows }
   }
 }
 

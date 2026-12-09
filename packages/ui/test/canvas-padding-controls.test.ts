@@ -188,7 +188,7 @@ describe('canvas padding controls', () => {
       expect(h.values[side]).toBe(result)
     },
   )
-  it('restores the initial side on pointer cancellation and cancels the full session on Escape', () => {
+  it('restores the current side on pointer cancellation or Escape and keeps the other draft values', () => {
     const h = fixture()
     h.change('5')
     h.pointer(h.handle('left'), 'pointerdown', 100, 100)
@@ -197,10 +197,13 @@ describe('canvas padding controls', () => {
     h.pointer(document, 'pointercancel', 0, 100)
     expect(h.values).toEqual({ top: 5, right: 20, bottom: 16, left: 12 })
     h.pointer(h.handle('top'), 'pointerdown', 150, 100)
+    h.pointer(document, 'pointermove', 150, 123)
+    expect(h.values.top).toBe(28)
     const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
     document.dispatchEvent(escape)
     expect(escape.defaultPrevented).toBe(true)
-    expect(h.onClose).toHaveBeenCalledExactlyOnceWith(false)
+    expect(h.values).toEqual({ top: 5, right: 20, bottom: 16, left: 12 })
+    expect(h.onClose).not.toHaveBeenCalled()
     expect(h.draft.apply).not.toHaveBeenCalled()
   })
   it('keeps the previous draft for invalid values or a rejected commit and supports host cancellation', () => {

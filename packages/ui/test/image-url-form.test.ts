@@ -88,12 +88,24 @@ describe('圖片網址表單', () => {
 
   it('修改網址時關閉批次核對，舊確認按鈕無法套用原預覽', () => {
     const apply = vi.fn(() => true)
-    const { form, edit, preview, loaded } = setup(undefined, () => ({
-      current: { id: 'old', url: '/old.jpg' },
-      rows: [{ componentId: 'cover', variant: 'default', targets: [['cover', 'src']] }],
-      apply,
-    }))
-    const batch = form.el.querySelector<HTMLButtonElement>('button[aria-haspopup=dialog]')!
+    const { form, edit, preview, loaded } = setup(undefined, (_item, scope) =>
+      scope
+        ? undefined
+        : {
+            current: { id: 'old', url: '/old.jpg' },
+            rows: [
+              {
+                componentId: 'cover',
+                variant: 'default',
+                sources: [{ variant: 'default', target: ['cover', 'src'] }],
+              },
+            ],
+            apply,
+          },
+    )
+    const batch = Array.from(form.el.querySelectorAll('button')).find(
+      (button) => button.textContent === '批次替換相同圖源',
+    )!
     edit('/first.jpg')
     const pending = preview()!
     expect(batch.hidden).toBe(true)

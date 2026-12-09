@@ -12,7 +12,15 @@ export * from './commands.js'
 export * from './builtin-commands.js'
 export * from './hooks.js'
 export * from './project-persistence.js'
-export type { ProjectStore, AssetStore, AssetItem, TemplateStore, TemplateDef } from './adapters.js'
+export type {
+  ProjectStore,
+  LinkPage,
+  PageLinkCatalog,
+  AssetStore,
+  AssetItem,
+  TemplateStore,
+  TemplateDef,
+} from './adapters.js'
 export { sameTemplateSnapshot } from './template-snapshot.js'
 
 export { SIGIL_CORE_VERSION } from './version.js'

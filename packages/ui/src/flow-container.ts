@@ -14,6 +14,7 @@ const flowContainers = new Set([
   'header',
   'footer',
   'nav',
+  'form',
   'blockquote',
 ])
 

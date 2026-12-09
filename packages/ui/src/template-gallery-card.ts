@@ -2,9 +2,11 @@ import { createId, type I18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { galleryImageFilename } from './page-images.js'
 import type { TemplateCardSummary } from './template-card-summary.js'
+import { templateCategoryFilterStyles } from './template-category-filter.js'
 import type { createGalleryPhotos } from './template-gallery-photos.js'
 
 export const galleryStyles = `
+${templateCategoryFilterStyles}
 .sigil-blocks-panel .sigil-blocks-list[data-gallery] {
   --gallery-border:var(--library-line,var(--sigil-color-border,#cbd5e1));
   --gallery-muted:var(--library-muted,var(--sigil-color-muted,#475569));
@@ -53,6 +55,12 @@ export const galleryStyles = `
 .sigil-gallery-description > .sigil-gallery-accessible {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
 .sigil-gallery-more,.sigil-blocks-panel [data-gallery] > .sigil-muted {grid-column:1/-1;}
 .sigil-blocks-panel button.sigil-gallery-more {min-height:44px;border:1px solid var(--gallery-border);border-radius:5px;color:inherit;background:var(--gallery-paper);font:inherit;cursor:pointer;}
+.sigil-blocks-panel button.sigil-gallery-reset {
+  display:block;min-height:44px;margin-block-start:6px;padding-inline:8px;
+  border:1px solid var(--gallery-border,var(--sigil-color-border,#cbd5e1));border-radius:5px;
+  color:var(--library-accent,var(--sigil-color-accent,currentColor));
+  background:var(--gallery-paper,var(--sigil-color-surface,#fff));font:inherit;cursor:pointer;
+}
 `
 
 export function renderGalleryCard(
@@ -75,7 +83,7 @@ export function renderGalleryCard(
   if (image) {
     const images = span('sigil-gallery-images')
     images.setAttribute('aria-hidden', 'true')
-    const paired = image.mobile && image.mobile !== image.desktop
+    const hasVariants = image.tablet || image.mobile
     function addPhoto(url: string, device?: string) {
       const variant = span('sigil-gallery-variant')
       const slot = span('sigil-gallery-photo')
@@ -90,9 +98,12 @@ export function renderGalleryCard(
       images.append(variant)
       photos.observe(slot, url)
     }
-    addPhoto(image.desktop, paired ? uiText(i18n, 'blocks.gallery_desktop', '桌面') : undefined)
-    if (paired && image.mobile)
-      addPhoto(image.mobile, uiText(i18n, 'blocks.gallery_mobile', '手機'))
+    addPhoto(
+      image.desktop,
+      hasVariants ? uiText(i18n, 'blocks.gallery_desktop', '桌面') : undefined,
+    )
+    if (image.tablet) addPhoto(image.tablet, uiText(i18n, 'device.tablet', '平板'))
+    if (image.mobile) addPhoto(image.mobile, uiText(i18n, 'blocks.gallery_mobile', '手機'))
     item.append(images)
   }
   const name = label.textContent
@@ -117,11 +128,12 @@ export function renderGalleryCard(
   add('sigil-gallery-detail', detail)
   add('sigil-gallery-detail', image?.alt)
   add('sigil-gallery-category', category)
-  if (image?.mobile && image.mobile !== image.desktop) {
+  if (image?.mobile && !image.tablet) {
     add('sigil-gallery-accessible', uiText(i18n, 'blocks.gallery_pair', '含桌面與手機圖片'))
   }
   if (image) {
     add('sigil-gallery-accessible', galleryImageFilename(image.desktop))
+    add('sigil-gallery-accessible', galleryImageFilename(image.tablet))
     add('sigil-gallery-accessible', galleryImageFilename(image.mobile))
   }
   if (!description.childElementCount) return

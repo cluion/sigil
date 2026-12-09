@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
@@ -13,6 +14,15 @@ const original = 'rgb(250, 237, 211)'
 const frame = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const button = (host: Page | Locator, name: string) =>
   host.getByRole('button', { name, exact: true })
+
+function previewBackground(dialog: Locator, id: string) {
+  return expect.poll(() =>
+    dialog.locator('iframe').evaluate((frame: HTMLIFrameElement, id) => {
+      const target = frame.contentDocument?.querySelector('[data-sigil-id="' + id + '"]')
+      return target && frame.contentWindow!.getComputedStyle(target).backgroundColor
+    }, id),
+  )
+}
 
 function workshop(name: string, children: ComponentNode[]): SigilDoc {
   return { version: 1, root: { id: 'workshop', name, type: 'section', children } }
@@ -154,6 +164,17 @@ test('在另一份活動稿重用外觀預設，預覽後一次套用至兩個�
   await expect(early).toHaveCSS('background-color', original)
   await expect(button(page, '復原')).toBeDisabled()
   await expect(button(page, '存檔')).toBeDisabled()
+  const inspect = button(page, '預覽套用效果')
+  await inspect.press('Enter')
+  const preview = page.getByRole('dialog', { name: '預覽套用樣式', exact: true })
+  await previewBackground(preview, id).toBe(background)
+  await button(preview, '套用前').press('Enter')
+  await previewBackground(preview, id).toBe(original)
+  await expect(early).toHaveCSS('background-color', original)
+  await capture(info, page, 'single-preview')
+  await page.keyboard.press('Escape')
+  await expect(preview).toBeHidden()
+  await expect(inspect).toBeFocused()
   await button(page, '套用樣式').click()
   await expect(early).toHaveCSS('background-color', background)
   await expect(early).toHaveCSS('font-size', '19px')
@@ -206,6 +227,86 @@ test('在另一份活動稿重用外觀預設，預覽後一次套用至兩個�
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320px 宣告選擇' : '桌面宣告選擇', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 850 }, hasTouch: touch })
+    test('可從載入的預設略過圓角，預覽和批次套用使用相同的宣告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      async function use(control: Locator) {
+        await expect(control).toBeEnabled()
+        if (touch) await control.tap()
+        else await control.press('Enter')
+      }
+      await openDraft(page, brand)
+      await selectStyle(page, '秋季工作坊', '秋季入場證', touch)
+      await use(button(page, '複製樣式'))
+      const toggle = button(page, '套用範圍')
+      if ((await toggle.getAttribute('aria-expanded')) === 'false') await use(toggle)
+      await page.getByRole('checkbox', { name: '文字排版', exact: true }).uncheck()
+      await page.getByRole('checkbox', { name: '內外距', exact: true }).uncheck()
+      await openLibrary(page)
+      await use(button(page, '儲存為預設'))
+      await page.getByRole('textbox', { name: '預設名稱', exact: true }).fill('入場證外觀')
+      await use(button(page, '儲存預設'))
+      await expect(
+        page.getByRole('combobox', { name: '已儲存的預設' }).locator('option:checked'),
+      ).toHaveText('入場證外觀')
+      const destination = structuredClone(spring)
+      const morningRadius = touch ? '3px' : '20px'
+      destination.root.children![0]!.style!['border-radius'] = '20px'
+      destination.root.children![1]!.style = { 'border-radius': '5px' }
+      await openDraft(page, destination)
+      await selectStyle(page, '春季工作坊', '上午入場證', touch)
+      await openLibrary(page)
+      await page
+        .getByRole('combobox', { name: '已儲存的預設' })
+        .selectOption({ label: '入場證外觀' })
+      await use(button(page, '載入預設'))
+      if ((await toggle.getAttribute('aria-expanded')) === 'false') await use(toggle)
+      const declarations = page.locator('.sigil-style-transfer-declarations')
+      await use(declarations.locator('summary'))
+      const radius = declarations.getByRole('checkbox', { name: 'border-radius', exact: true })
+      await expect(radius).toHaveAccessibleDescription(
+        new RegExp(`目前 ${morningRadius}.*來源 14px`),
+      )
+      await radius.uncheck()
+      await expect(page.getByRole('checkbox', { name: '外觀', exact: true })).toHaveJSProperty(
+        'indeterminate',
+        true,
+      )
+      await expect(declarations.locator('summary')).toContainText('（2）')
+      await capture(info, page, 'selected-declarations')
+      const canvas = frame(page)
+      const morning = canvas.locator('[data-sigil-id=admission]')
+      const evening = canvas.locator('[data-sigil-id=evening]')
+      await use(button(page, '預覽套用效果'))
+      const preview = page.getByRole('dialog', { name: '預覽套用樣式' })
+      await previewBackground(preview, 'admission').toBe(background)
+      await expect
+        .poll(() =>
+          preview.locator('iframe').evaluate((frame: HTMLIFrameElement) => {
+            const target = frame.contentDocument?.querySelector('[data-sigil-id="admission"]')
+            return target && frame.contentWindow?.getComputedStyle(target).borderRadius
+          }),
+        )
+        .toBe(morningRadius)
+      await expect(morning).toHaveCSS('background-color', original)
+      await page.keyboard.press('Escape')
+      await expect(preview).toBeHidden()
+      await use(button(page, '套用至多個元件'))
+      const picker = page.getByRole('dialog', { name: '批次套用樣式', exact: true })
+      await picker.getByRole('searchbox').fill('入場證')
+      await use(button(picker, '勾選相符元件（2）'))
+      await use(button(picker, '套用至 2 個元件'))
+      await expect(morning).toHaveCSS('background-color', background)
+      await expect(evening).toHaveCSS('background-color', background)
+      await expect(morning).toHaveCSS('border-radius', morningRadius)
+      await expect(evening).toHaveCSS('border-radius', '5px')
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 async function prepareSdkLibrary(tab: Page, reload = false) {
   await tab.setViewportSize({ width: 1320, height: 850 })
   if (reload) await tab.reload()
@@ -226,6 +327,116 @@ async function saveSdkPreset(panel: Locator, name: string) {
   await panel.getByRole('textbox', { name: 'Preset name', exact: true }).fill(name)
   await button(panel, 'Save preset').press('Enter')
 }
+
+test('匯出單一外觀預設，在另一個瀏覽器工作區核對、改名後套用', async ({ page, browser }, info) => {
+  await page.setViewportSize({ width: 1420, height: 878 })
+  const errors = await prepareDemo(page)
+  await openDraft(page, brand)
+  await selectStyle(page, '秋季工作坊', '秋季入場證')
+  await button(page, '複製樣式').click()
+  await button(page, '套用範圍').click()
+  for (const group of ['文字排版', '內外距'])
+    await page.getByRole('checkbox', { name: group, exact: true }).uncheck()
+  await openLibrary(page)
+  const source = page.locator('.sigil-preset-library')
+  await button(source, '儲存為預設').click()
+  await source.getByRole('textbox', { name: '預設名稱' }).fill(presetName)
+  await button(source, '儲存預設').click()
+  const ready = button(source, '匯出預設')
+  await expect(ready).toBeEnabled()
+  const pending = page.waitForEvent('download')
+  await ready.click()
+  const download = await pending
+  expect(download.suggestedFilename()).toBe(`sigil-${presetName}.json`)
+  const file = info.outputPath('style-preset.json')
+  await download.saveAs(file)
+  const exported = JSON.parse(await readFile(file, 'utf8'))
+  expect(exported).toEqual({
+    format: 'sigil-style-preset',
+    version: 1,
+    name: presetName,
+    device: 'desktop',
+    values: appearance,
+  })
+
+  const context = await browser.newContext({
+    baseURL: new URL(page.url()).origin,
+    viewport: { width: 320, height: 812 },
+    hasTouch: true,
+  })
+  try {
+    const target = await context.newPage()
+    const destinationErrors = await prepareDemo(target)
+    await openDraft(target, spring)
+    await selectStyle(target, '春季工作坊', '上午入場證', true)
+    await openLibrary(target)
+    const library = target.locator('.sigil-preset-library')
+    const color = frame(target).locator('[data-sigil-id="admission"]')
+    const importButton = button(library, '匯入預設')
+    const save = button(library, '核對後儲存')
+    const name = library.getByRole('textbox', { name: '預設名稱' })
+    const stored = library.getByRole('combobox', { name: '已儲存的預設' })
+    const form = library.locator('.sigil-preset-editor')
+    async function choose(input: Parameters<Locator['setInputFiles']>[0]) {
+      const chooser = target.waitForEvent('filechooser')
+      await importButton.tap()
+      await (await chooser).setFiles(input)
+    }
+    await choose({
+      name: 'unsupported.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(JSON.stringify({ ...exported, version: 2 })),
+    })
+    await expect(library.getByRole('status')).toContainText('此檔案的樣式預設版本不受支援。')
+    await expect(save).toBeHidden()
+    await expect(stored).toBeHidden()
+    await choose({
+      name: 'invalid.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({ ...exported, values: { color: 'red; background: blue' } }),
+      ),
+    })
+    await expect(library.getByRole('status')).toContainText('無法讀取此預設')
+    await expect(save).toBeHidden()
+    await choose(file)
+    await expect(name).toHaveValue(presetName)
+    await expect(form.getByText('桌面 · 外觀', { exact: true })).toBeVisible()
+    await expect(form.locator('dt')).toHaveText(Object.keys(appearance))
+    await expect(form.locator('dd')).toHaveText(Object.values(appearance))
+    await expect(color).toHaveCSS('background-color', original)
+    await button(form, '取消').tap()
+    await expect(stored).toBeHidden()
+
+    await choose(file)
+    await expect(name).toHaveValue(presetName)
+    await capture(info, target, 'preset-import-review-320')
+    await save.tap()
+    await expect(stored.locator('option:checked')).toHaveText(presetName)
+    await expect(library.getByRole('status')).toContainText(`已匯入預設「${presetName}」`)
+    await expect(color).toHaveCSS('background-color', original)
+    await choose(file)
+    await save.tap()
+    await expect(library.getByRole('status')).toContainText('已有相同名稱')
+    await expect(form.locator('dd')).toHaveText(Object.values(appearance))
+    const renamed = '讀者入場配色'
+    await name.fill(renamed)
+    await save.tap()
+    await expect(stored.locator('option:checked')).toHaveText(renamed)
+    await expect(stored.getByRole('option', { name: presetName, exact: true })).toHaveCount(1)
+    await expect(stored.locator('option')).toHaveCount(2)
+    await button(library, '載入預設').tap()
+    await expect(color).toHaveCSS('background-color', original)
+    await button(target, '套用樣式').tap()
+    await expect(color).toHaveCSS('background-color', background)
+    await expect(color).toHaveCSS('font-size', '19px')
+    await expect(color).toHaveText('初學者場次')
+    expect(destinationErrors).toEqual([])
+  } finally {
+    await context.close()
+  }
+  expect(errors).toEqual([])
+})
 
 test('英文 SDK 同步兩個已開啟分頁的新增、釘選、重新命名和刪除', async ({ page }, info) => {
   const other = await page.context().newPage()
@@ -395,7 +606,14 @@ test.describe('320px 觸控', () => {
     await shortcut.tap()
     await expect(button(page, '套用樣式')).toBeEnabled()
     await expect(button(page, '存檔')).toBeDisabled()
-    await button(page, '套用樣式').tap()
+    await button(page, '預覽套用效果').tap()
+    const preview = page.getByRole('dialog', { name: '預覽套用樣式', exact: true })
+    await previewBackground(preview, 'evening').toBe(background)
+    await capture(info, page, 'single-preview-320')
+    const apply = button(preview, '套用樣式')
+    await expect(apply).toBeInViewport({ ratio: 1 })
+    await apply.tap()
+    await expect(preview).toBeHidden()
     const styled = frame(page).locator('[data-sigil-id="evening"]')
     await expect(styled).toHaveText('進階場次')
     await expect(styled).toHaveCSS('background-color', background)

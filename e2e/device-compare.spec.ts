@@ -123,8 +123,8 @@ test('未儲存的標題和裝置顯示可並排比較，關閉後保留平板�
   await expectWidth(desktop, 768)
   await expectWidth(mobile, 1024)
   await expect(dialog.getByRole('combobox', { name: '第一個預覽裝置' })).toHaveValue('tablet')
-  await dialog.getByRole('button', { name: '第二欄預覽寬度', exact: true }).press('Enter')
-  const width = page.getByRole('dialog', { name: '第二欄預覽寬度' })
+  await dialog.getByRole('button', { name: '第二欄預覽尺寸', exact: true }).press('Enter')
+  const width = page.getByRole('dialog', { name: '第二欄預覽尺寸' })
   await width
     .getByRole('button', { name: `使用畫布 ${canvasWidth} px`, exact: true })
     .press('Enter')
@@ -147,7 +147,7 @@ test('未儲存的標題和裝置顯示可並排比較，關閉後保留平板�
   await dialog.getByRole('button', { name: '定位選取元件' }).press('Enter')
   const hiddenNotice = dialog.getByRole('status')
   await expect(hiddenNotice).toHaveCount(1)
-  await expect(hiddenNotice).toHaveText('這個尺寸無法顯示選取的元件。')
+  await expect(hiddenNotice).toHaveText('「主要行動」在手機隱藏。')
   await select.selectOption('tablet')
   await expect(hiddenNotice).toHaveCount(0)
   await dialog.getByRole('button', { name: '關閉' }).press('Enter')
@@ -181,7 +181,7 @@ test.describe('窄版觸控預覽', () => {
       await expectWidth(pane(dialog, 0), 1024)
       await expectWidth(pane(dialog, 1), 375)
       await assertFit(page, dialog)
-      const controls = dialog.getByRole('combobox')
+      const controls = dialog.getByRole('combobox', { name: /個預覽裝置$/ })
       await expect(controls).toHaveCount(2)
       const readLayout = () =>
         dialog.evaluate((el) => {
@@ -190,7 +190,7 @@ test.describe('窄版觸控預覽', () => {
             return { x, y, width, height }
           }
           return {
-            headers: Array.from(el.querySelectorAll('select'), box),
+            headers: Array.from(el.querySelectorAll('.sigil-compare-pane-head select'), box),
             rects: Array.from(el.querySelectorAll('iframe'), box),
           }
         })
@@ -253,6 +253,7 @@ test.describe('320 × 568 裝置比較工具列', () => {
       compare: '比較裝置',
       size: '原尺寸',
       caption: '原尺寸',
+      zoom: '縮放百分比',
       sections: '跳至章節',
       sync: '同步捲動',
     },
@@ -262,7 +263,8 @@ test.describe('320 × 568 裝置比較工具列', () => {
       preview: 'Preview',
       compare: 'Compare devices',
       size: 'Actual size',
-      caption: 'Actual',
+      caption: '100%',
+      zoom: 'Zoom percentage',
       sections: 'Jump to section',
       sync: 'Sync scrolling',
     },
@@ -279,20 +281,23 @@ test.describe('320 × 568 裝置比較工具列', () => {
       const dialog = compare(page)
       const tool = (name: string) => dialog.getByRole('button', { name, exact: true })
       const actual = tool(example.size)
+      const zoom = dialog.getByRole('combobox', { name: example.zoom, exact: true })
       await expect(actual).toBeEnabled()
       await assertFit(page, dialog)
       const metrics = await dialog.evaluate((el) => {
         const toolbar = el.querySelector('.sigil-compare-tools')!.getBoundingClientRect()
-        const buttons = Array.from(el.querySelectorAll('.sigil-compare-tools button')).flatMap(
-          (b) => (b.getClientRects().length ? [b.getBoundingClientRect()] : []),
+        const controls = Array.from(
+          el.querySelectorAll('.sigil-compare-tools :is(button,select)'),
+        ).flatMap((control) =>
+          control.getClientRects().length ? [control.getBoundingClientRect()] : [],
         )
         const previews = Array.from(el.querySelectorAll('.sigil-compare-viewport')).map((view) =>
           view.getBoundingClientRect(),
         )
         return {
           toolbarHeight: toolbar.height,
-          rows: new Set(buttons.map((b) => Math.round(b.top))).size,
-          touchSize: buttons.every((b) => b.width >= 44 && b.height >= 44),
+          rows: new Set(controls.map((control) => Math.round(control.top))).size,
+          touchSize: controls.every((control) => control.width >= 44 && control.height >= 44),
           previews: previews.map(({ top, bottom, height }) => ({ top, bottom, height })),
         }
       })
@@ -313,6 +318,13 @@ test.describe('320 × 568 裝置比較工具列', () => {
       await actual.tap()
       await expect(actual).toHaveAttribute('aria-pressed', 'true')
       await expectWidth(pane(dialog, 1), 375)
+      await zoom.selectOption('2')
+      await expect(actual).toHaveAttribute('aria-pressed', 'false')
+      await expectWidth(pane(dialog, 1), 375)
+      await assertFit(page, dialog)
+      await capture(page, info, 'zoom-200-' + example.locale)
+      await actual.tap()
+      await expect(zoom).toHaveValue('')
       const sync = tool(example.sync)
       await sync.tap()
       await expect(sync).toHaveAttribute('aria-pressed', 'true')
@@ -341,7 +353,9 @@ test('英文 SDK 可定位遠處選取的元件並以鍵盤回到原有的自訂
   await search.press('Enter')
   await button(page, 'Preview').press('Enter')
   await page.locator('.sigil-viewport-width-trigger').press('Enter')
-  const widthField = page.getByRole('dialog', { name: 'Canvas width' }).getByRole('spinbutton')
+  const widthField = page
+    .getByRole('dialog', { name: 'Canvas width' })
+    .getByRole('spinbutton', { name: 'Width (px)' })
   await widthField.fill('600')
   await widthField.press('Enter')
   await expectWidth(page.locator('.sigil-canvas-iframe'), 600)

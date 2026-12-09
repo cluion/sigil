@@ -1,18 +1,24 @@
 import {
   createId,
+  findNode,
   renameHtmlAnchor,
   type ComponentNode,
   type Engine,
   type I18n,
+  type PageLinkCatalog,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
-import { readImageLink, removeImageLink, setImageLink } from './image-link.js'
-import { attribute, destination } from './link-destination.js'
+import { readImageLink, removeImageLink, setImageLink, type ImageLinkState } from './image-link.js'
+import { attribute, destination, linkKind } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
 import { createLinkTargetPicker } from './link-target-picker.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
+import { createLinkNameField } from './link-name-field.js'
+import { createLinkAvailabilityNotice } from './link-availability-notice.js'
+import { createPageLinkAction } from './page-link-picker.js'
+import { createPageLinkBatchAction } from './page-link-batch-action.js'
 import {
   collectPageLinkTargets,
   linkTargetsChanged,
@@ -28,6 +34,8 @@ export function createImageLinkField(
   navigation?: {
     onRevealLinkTarget?: (visit: LinkTargetVisit) => void
     linkTargetViewport?: LinkTargetViewport
+    linkPages?: PageLinkCatalog
+    canvasFrame?: HTMLIFrameElement
   },
 ) {
   const options = { richText }
@@ -71,7 +79,35 @@ export function createImageLinkField(
   error.id = address.id + '-error'
   error.className = 'sigil-muted sigil-link-error'
   error.setAttribute('role', 'status')
-  url.wrap.append(row, shared, error)
+  const availability = createLinkAvailabilityNotice(el.ownerDocument, engine, i18n, richText)
+  const pagePicker =
+    navigation?.linkPages &&
+    createPageLinkAction(el.ownerDocument, navigation.linkPages, i18n, signal, (href) => {
+      if (!current()?.canEdit) return
+      address.value = href
+      showError(false)
+      refreshApply()
+      address.focus()
+    })
+  url.wrap.append(row)
+  if (pagePicker) url.wrap.append(pagePicker)
+  const replaceSame = createPageLinkBatchAction({
+    owner: el,
+    address,
+    engine,
+    selectionId: image.id,
+    i18n,
+    richText,
+    canvasFrame: navigation?.canvasFrame,
+    getDevice: navigation?.linkTargetViewport?.getDevice,
+    readSource(root) {
+      const state = readImageLink(root, image.id, options)
+      const link = state?.canEdit ? state.link : null
+      if (link && linkKind(attribute(link, 'href') ?? '') === 'url') return link
+    },
+  })
+  if (replaceSame) url.wrap.append(replaceSame.el)
+  url.wrap.append(shared, error, availability.el)
   const sections = field(section)
   const sectionPicker = createLinkTargetPicker(section, {
     i18n,
@@ -91,7 +127,19 @@ export function createImageLinkField(
   remove.type = 'button'
   remove.className = 'sigil-btn sigil-btn--ghost sigil-image-link-remove'
   remove.dataset.imageLinkRemove = ''
-  el.append(tabLabel, remove)
+  function nameTarget(state: ImageLinkState | null) {
+    if (!state?.link) return
+    return {
+      node: state.link,
+      editable: state.canEdit,
+      shared: state.shared,
+      imageAlt: state.shared
+        ? undefined
+        : () => attribute(findNode(engine.getTree(), image.id) ?? undefined, 'alt'),
+    }
+  }
+  const linkName = createLinkNameField(engine, () => nameTarget(current()), signal, i18n, richText)
+  el.append(tabLabel, linkName.el, remove)
 
   let href = ''
   let linkId: string | undefined
@@ -125,6 +173,7 @@ export function createImageLinkField(
     const draft = address.value.trim()
     apply.disabled = address.disabled || !draft || draft === href
     newTab.disabled = tabLabel.hidden || address.disabled || draft !== href
+    availability.refresh(linkId ?? image.id, draft, href)
     reveal.refresh()
   }
   function refreshTargets() {
@@ -137,13 +186,19 @@ export function createImageLinkField(
     const state = current()
     el.hidden = !state
     address.disabled = !state?.canEdit
+    replaceSame?.refresh()
+    if (pagePicker) pagePicker.disabled = address.disabled
     remove.hidden = remove.disabled = !state?.canRemove
     shared.hidden = !state?.shared
     const link = state?.link ?? undefined
     const nextHref = attribute(link, 'href') ?? ''
     tabLabel.hidden = !/^(?:https?:\/\/|\/)/i.test(nextHref) || !destination('url', nextHref)
     newTab.checked = attribute(link, 'target')?.toLowerCase() === '_blank'
-    address.setAttribute('aria-describedby', shared.hidden ? error.id : shared.id + ' ' + error.id)
+    address.setAttribute(
+      'aria-describedby',
+      [!shared.hidden && shared.id, error.id, availability.el.id].filter(Boolean).join(' '),
+    )
+    linkName.sync(nameTarget(state) ?? null)
     if (!state) {
       sectionPicker.setSelection('', true)
       refreshApply()
@@ -169,6 +224,7 @@ export function createImageLinkField(
   function refreshLocale() {
     url.label.textContent = t('image.link', '圖片連結')
     apply.textContent = t('link.apply', '套用')
+    replaceSame?.refreshLocale()
     sections.label.textContent = t('link.section', '連到頁內區段')
     tabCaption.textContent = t('link.new_tab', '在新分頁開啟')
     remove.textContent = t('image.remove_link', '移除圖片連結')
@@ -176,6 +232,7 @@ export function createImageLinkField(
     showError(invalid)
     sectionPicker.refreshLocale()
     sync()
+    linkName.refreshLocale()
   }
   function submit() {
     if (!current()?.canEdit || !address.value.trim()) return
@@ -261,6 +318,7 @@ export function createImageLinkField(
     el,
     refreshLocale,
     destroy() {
+      replaceSame?.destroy()
       events.abort()
       unsubscribe()
     },

@@ -35,6 +35,7 @@ beforeEach(() => {
           frame.title = title
         }),
         setFit: vi.fn(),
+        setZoom: vi.fn(),
         setScrollLinked: vi.fn(),
         readScrollAnchor: vi.fn(() => ({
           points: [{ id: 'card', componentFraction: 0.5, viewportFraction: 0.25, ports: [] }],
@@ -47,8 +48,21 @@ beforeEach(() => {
         hasHeading: vi.fn(() => false),
         readHeading: vi.fn(() => undefined),
         readSearchComponent: vi.fn(() => undefined),
+        hasHiddenStyle: vi.fn(() => false),
+        setComparedStyles: vi.fn(),
+        readWrappingStyle: vi.fn(() => undefined),
+        readTypographyPixels: vi.fn(() => undefined),
+        readImageCrop: vi.fn(() => undefined),
+        pendingCropImages: vi.fn(() => []),
+        observeImageSource: vi.fn(() => undefined),
+        readComponentBox: vi.fn(() => undefined),
+        readComponentStyles: vi.fn(() => undefined),
+        observeComponentBox: vi.fn(() => undefined),
+        readTextMeasurements: vi.fn(() => undefined),
         measureComponent: vi.fn(() => ({ kind: 'unavailable' }) as const),
-        readOverflow: vi.fn(() => undefined),
+        readLayoutIssues: vi.fn(() => undefined),
+        locateLayoutIssue: vi.fn(() => false),
+        clearLayoutIssue: vi.fn(),
         revealSearchComponent: vi.fn(() => false),
         revealHeading: vi.fn(() => false),
         retryAfterImageLayout: vi.fn(() => undefined),
@@ -109,7 +123,7 @@ function open(
   })
   for (const [, options] of vi.mocked(createDeviceCompareFrame).mock.calls) options.onReady?.()
   const el = mount.querySelector('dialog')!
-  const selects = [...el.querySelectorAll('select')]
+  const selects = [...el.querySelectorAll<HTMLSelectElement>('.sigil-compare-pane-head select')]
   const button = (caption: string) => namedButton(el, caption)
   const change = (index: number, device: string) => {
     selects[index]!.value = device
@@ -373,14 +387,15 @@ describe('device comparison dialog', () => {
       expect(opts.root.children![0]!.content).toBe('最新草稿')
       opts.onReady?.()
     }
-    expect([...el.querySelectorAll('select')].map((item) => item.value)).toEqual([
-      'tablet',
-      'desktop',
-    ])
+    expect(
+      [...el.querySelectorAll<HTMLSelectElement>('.sigil-compare-pane-head select')].map(
+        (item) => item.value,
+      ),
+    ).toEqual(['tablet', 'desktop'])
     expect(fresh[0]!.restorePosition).toHaveBeenCalledExactlyOnceWith(first)
     expect(fresh[1]!.restorePosition).toHaveBeenCalledExactlyOnceWith(second)
     for (const frame of fresh) {
-      expect(frame.setFit).toHaveBeenCalledExactlyOnceWith(false)
+      expect(frame.setZoom).toHaveBeenCalledExactlyOnceWith(1)
       expect(frame.reveal).not.toHaveBeenCalled()
       expect(frame.setPicking).not.toHaveBeenCalled()
     }
@@ -392,10 +407,10 @@ describe('device comparison dialog', () => {
     expect(fresh[1]!.setPickPaneActive).toHaveBeenLastCalledWith(true)
     factory.mock.calls[3]![1].onEscape?.()
     expect(
-      el.querySelector('.sigil-compare-zoom button:last-child')?.getAttribute('aria-pressed'),
+      el.querySelector('.sigil-compare-zoom button:last-of-type')?.getAttribute('aria-pressed'),
     ).toBe('true')
     el.querySelector<HTMLButtonElement>('.sigil-compare-zoom button')!.click()
-    const select = el.querySelector('select')!
+    const select = el.querySelector<HTMLSelectElement>('.sigil-compare-pane-head select')!
     select.value = 'mobile'
     select.dispatchEvent(new Event('change', { bubbles: true }))
     const nextPosition = { left: 0, top: 930, scrollers: [] }
@@ -489,10 +504,11 @@ describe('device comparison dialog', () => {
     expect(hidden.frames[1]!.reveal).not.toHaveBeenCalled()
     hidden.handle.close()
     const fresh = reopen({ ...state, rootId: 'different-page' })
-    expect([...fresh.el.querySelectorAll('select')].map((el) => el.value)).toEqual([
-      'desktop',
-      'mobile',
-    ])
+    expect(
+      [...fresh.el.querySelectorAll<HTMLSelectElement>('.sigil-compare-pane-head select')].map(
+        (el) => el.value,
+      ),
+    ).toEqual(['desktop', 'mobile'])
     expect(fresh.frames[0]!.restorePosition).not.toHaveBeenCalled()
     expect(fresh.frames[0]!.reveal).toHaveBeenCalledWith('card')
   })
@@ -528,15 +544,15 @@ describe('device comparison dialog', () => {
     const [left, right] = factory.mock.results.map((result) => result.value!)
     expect(left!.reveal).toHaveBeenCalledWith('card')
     expect(right!.reveal).toHaveBeenCalledWith('card')
-    expect(
-      h.el.querySelector('.sigil-compare-pane:last-child [role=status]')?.textContent,
-    ).toContain('無法顯示')
+    expect(h.el.querySelector('.sigil-compare-pane:last-child [role=status]')?.textContent).toBe(
+      '「尚未儲存」在手機隱藏。',
+    )
     h.change(1, 'tablet')
     expect(h.el.querySelector('.sigil-compare-pane:last-child [role=status]')?.textContent).toBe('')
     expect(left!.setDevice).not.toHaveBeenCalled()
     expect(right!.setDevice).toHaveBeenCalledWith('tablet', expect.stringContaining('768 px'))
     h.button('原尺寸').click()
-    for (const frame of [left, right]) expect(frame!.setFit).toHaveBeenCalledWith(false)
+    for (const frame of [left, right]) expect(frame!.setZoom).toHaveBeenCalledWith(1)
     expect(h.button('原尺寸').getAttribute('aria-pressed')).toBe('true')
     h.button('符合面板').click()
     expect(h.button('符合面板').getAttribute('aria-pressed')).toBe('true')
@@ -568,7 +584,7 @@ describe('device comparison dialog', () => {
     h.button('定位選取元件').click()
     settled(false)
     expect(notice.hidden).toBe(false)
-    expect(notice.textContent).toContain('無法顯示')
+    expect(notice.textContent).toBe('「尚未儲存」在手機隱藏。')
     h.button('定位選取元件').click()
     h.dialogHandle.close()
     expect(cancel).toHaveBeenCalledOnce()
@@ -596,9 +612,9 @@ describe('device comparison dialog', () => {
     const h = open()
     h.change(0, 'mobile')
     expect(h.selects.map((el) => el.value)).toEqual(['mobile', 'desktop'])
-    expect(
-      h.el.querySelector('.sigil-compare-pane:first-child [role=status]')?.textContent,
-    ).toContain('無法顯示')
+    expect(h.el.querySelector('.sigil-compare-pane:first-child [role=status]')?.textContent).toBe(
+      '「尚未儲存」在手機隱藏。',
+    )
     expect(h.el.querySelector('.sigil-compare-pane:last-child [role=status]')?.textContent).toBe('')
     expect(h.engine.getHistory()).toEqual(h.history)
   })

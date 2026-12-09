@@ -6,6 +6,7 @@ const maxPanelWidth = 480
 
 interface ResizablePanel {
   panel: HTMLElement
+  preferenceId?: string
   minimum: number
   label(): string
   focusFallback(): HTMLElement | null
@@ -15,6 +16,7 @@ interface PanelResizeOptions {
   row: HTMLElement
   canvas: HTMLElement
   panels: ResizablePanel[]
+  storageKey?: string | false
   enabled(): boolean
   resetHint(): string
   captureCanvasPosition?(): (() => void) | undefined
@@ -44,7 +46,11 @@ export function createWorkspacePanelResize(options: PanelResizeOptions) {
 `
   row.append(style)
   const dividers = options.panels.map((config) => {
-    const { panel, minimum, label } = config
+    const { panel, minimum, label, preferenceId } = config
+    const key =
+      typeof options.storageKey === 'string' && preferenceId !== undefined
+        ? 'sigil:workspace-panel:' + JSON.stringify(options.storageKey) + ':' + preferenceId
+        : undefined
     const separator = doc.createElement('div')
     separator.className = 'sigil-panel-divider'
     separator.hidden = true
@@ -57,10 +63,38 @@ export function createWorkspacePanelResize(options: PanelResizeOptions) {
       panel.after(separator)
     else panel.before(separator)
 
-    let preferred: number | null = null
+    let preferred: number | null = readPreferredWidth()
     let direction = 1
     let maximum = minimum
     let finishDrag: ((restore: boolean) => void) | undefined
+
+    function readPreferredWidth(): number | null {
+      if (!key) return null
+      try {
+        const saved = view.localStorage.getItem(key)
+        if (saved === null) return null
+        const width = Number(saved)
+        if (Number.isInteger(width) && width >= minimum && width <= maxPanelWidth) return width
+      } catch {
+        // A blocked store leaves the default width in place.
+      }
+      return null
+    }
+
+    function savePreferredWidth() {
+      if (!key) return
+      try {
+        if (preferred === null) view.localStorage.removeItem(key)
+        else view.localStorage.setItem(key, String(preferred))
+      } catch {
+        // Keep the resize active for this editor when storage is blocked.
+      }
+    }
+
+    function resetWidth() {
+      updateWidth(null)
+      savePreferredWidth()
+    }
 
     function updateWidth(value: number | null, restore?: (() => void) | null) {
       if (preferred === value) return
@@ -117,6 +151,7 @@ export function createWorkspacePanelResize(options: PanelResizeOptions) {
         if (event.pointerId !== pointer) return
         apply(event.clientX)
         finish(false)
+        if (preferred !== initial) savePreferredWidth()
       }
 
       function finish(cancelled: boolean) {
@@ -172,12 +207,16 @@ export function createWorkspacePanelResize(options: PanelResizeOptions) {
       }
       event.preventDefault()
       event.stopPropagation()
-      if (width === null) updateWidth(null)
-      else setWidth(width)
+      if (width === null) resetWidth()
+      else {
+        const previous = preferred
+        setWidth(width)
+        if (preferred !== previous) savePreferredWidth()
+      }
     })
 
     separator.addEventListener('dblclick', () => {
-      if (canInteract()) updateWidth(null)
+      if (canInteract()) resetWidth()
     })
 
     return {

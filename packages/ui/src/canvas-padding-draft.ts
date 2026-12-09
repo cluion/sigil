@@ -68,7 +68,9 @@ function eligiblePath(
   property: BoxProperty,
 ): boolean {
   const target = path.at(-1)
-  if (!target || (property === 'padding' && !acceptsFlowComponents(target, richText, registry)))
+  if (!target) return false
+  const divider = tagOf(target, registry) === 'hr'
+  if (property === 'padding' && !divider && !acceptsFlowComponents(target, richText, registry))
     return false
   for (const node of path) {
     const tag = tagOf(node, registry)
@@ -83,7 +85,7 @@ function eligiblePath(
       attribute(node, 'inert') !== undefined ||
       attribute(node, 'aria-hidden')?.trim().toLowerCase() === 'true' ||
       (!hasDocumentChildren(tag) &&
-        !(property === 'margin' && node === target && inlineMarginBoxes.has(tag)))
+        !(node === target && (divider || (property === 'margin' && inlineMarginBoxes.has(tag)))))
     )
       return false
     if (!node.style && !node.responsiveStyles) continue

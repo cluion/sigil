@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { createEngine, findNode, type Engine } from '@cluion/sigil-core'
+import { createEngine, findNode, getEffectiveStyle, type Engine } from '@cluion/sigil-core'
 import { createCanvas } from '../src/canvas.js'
 import { createLayersPanel } from '../src/layers.js'
 import {
   applyStyleTransferTargets,
+  collectStyleTransferLayers,
   collectStyleTransferTargets,
   filterStyleTransferTargets,
   type StyleTransferSnapshot,
@@ -170,5 +171,47 @@ describe('selecting several style targets', () => {
     expect(applyStyleTransferTargets(legacy, snapshot, 'mobile', new Set(['source', 'a']))).toBe(1)
     expect(findNode(engine.getTree(), 'a')?.responsiveStyles).toBeUndefined()
     expect(engine.getHistory().entries).toHaveLength(2)
+  })
+
+  it('plans wider layers first and respects a narrower override separated by an unselected layer', () => {
+    const engine = setup()
+    engine.update('a', { responsiveStyles: { tablet: { color: 'blue' } } })
+    const before = engine.getTree()
+    const layers = collectStyleTransferLayers(
+      before,
+      snapshot,
+      ['mobile', 'desktop'],
+      new Set(['a', 'lockedChild']),
+    )
+    expect([...layers]).toEqual([
+      ['a', { style: { color: 'red' }, responsiveStyles: { mobile: { color: 'red' } } }],
+    ])
+    expect(engine.updateStyleLayers!(before, layers)).toBe(true)
+    const target = findNode(engine.getTree(), 'a')!
+    expect(getEffectiveStyle(target, 'desktop').color).toBe('red')
+    expect(getEffectiveStyle(target, 'tablet').color).toBe('blue')
+    expect(getEffectiveStyle(target, 'mobile').color).toBe('red')
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+  })
+
+  it('counts only targets that write a layer or finish matching through a wider change', () => {
+    const engine = setup()
+    engine.update('a', { responsiveStyles: { mobile: { color: 'blue' } } })
+    const tree = engine.getTree()
+    const effects: string[] = []
+    const layers = collectStyleTransferLayers(
+      tree,
+      snapshot,
+      ['desktop', 'tablet', 'mobile'],
+      new Set(['a', 'b', 'lockedChild']),
+      { onDeviceEffect: (device, effect) => effects.push(device + ':' + effect) },
+    )
+    expect(effects).toEqual(['desktop:write', 'tablet:inherit', 'mobile:write'])
+    expect([...layers]).toEqual([
+      ['a', { style: { color: 'red' }, responsiveStyles: { mobile: { color: 'red' } } }],
+    ])
+    expect(engine.getTree()).toBe(tree)
+    engine.destroy()
   })
 })

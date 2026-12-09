@@ -84,6 +84,42 @@ describe.each([
     }
   })
 
+  it('換行內容從畫布或宿主進入時，保留欄位的標籤、焦點及游標', () => {
+    const engine = createEngine({
+      doc: { version: 1, root: { id: 'copy', type, content: '原稿' } },
+    })
+    const host = document.createElement('div')
+    document.body.append(host)
+    engine.select('copy')
+    const panel = mount(engine, host)
+    try {
+      const input = host.querySelector<HTMLInputElement>('input.sigil-text-content')!
+      input.focus()
+      input.setSelectionRange(1, 1)
+      const label = input.labels?.[0]?.textContent
+      input.dispatchEvent(new CompositionEvent('compositionstart'))
+      engine.update('copy', { content: '原稿\n\n補充說明' })
+      expect(input.isConnected).toBe(true)
+      input.dispatchEvent(new CompositionEvent('compositionend'))
+
+      const multiline = host.querySelector<HTMLTextAreaElement>('textarea.sigil-text-content')!
+      expect(multiline.labels?.[0]?.textContent).toBe(label)
+      expect(multiline.value).toBe('原稿\n\n補充說明')
+      expect(document.activeElement).toBe(multiline)
+      expect(multiline.selectionStart).toBe(1)
+      multiline.value = '新稿\n\n補充說明'
+      multiline.dispatchEvent(new Event('input'))
+      expect(engine.getTree().content).toBe(multiline.value)
+      engine.update('copy', { content: '同一段' })
+      expect(host.querySelector('textarea.sigil-text-content')).toBe(multiline)
+      expect(multiline.value).toBe('同一段')
+    } finally {
+      panel.destroy()
+      engine.destroy()
+      host.remove()
+    }
+  })
+
   it('加入、移動及移除子元件時，欄位名稱更新並保留輸入焦點', () => {
     const engine = createEngine({
       doc: {

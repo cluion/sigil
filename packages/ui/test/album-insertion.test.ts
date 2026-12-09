@@ -1,6 +1,6 @@
 import { createEngine, findNode, type ComponentNode } from '@cluion/sigil-core'
 import { describe, expect, it } from 'vitest'
-import { insertAlbumPhotos } from '../src/album-insertion.js'
+import { insertAlbumPhotos, insertPhotoAlbumAt } from '../src/album-insertion.js'
 import { readAlbumOrder, readAlbumPhoto } from '../src/album-order.js'
 
 const photos = [
@@ -112,6 +112,39 @@ describe('insertAlbumPhotos', () => {
     expect(readAlbumOrder(engine.getTree(), 'press')).toBeTruthy()
   })
 
+  it.each([undefined, '4 / 3'] as const)(
+    'inherits the uniform crop only when every photo and device agrees (mobile override %s)',
+    (mobileRatio) => {
+      const { engine, target, children } = workshop()
+      const style = {
+        width: '100%',
+        height: 'auto',
+        'aspect-ratio': '1 / 1',
+        'object-fit': 'cover',
+      }
+      engine.update('press', {
+        style,
+        responsiveStyles: mobileRatio
+          ? {
+              mobile: { 'aspect-ratio': mobileRatio },
+            }
+          : undefined,
+      })
+      engine.update('ink', { style: { ...style, 'object-position': '30% 50%' } })
+      const before = engine.getTree()
+      expect(insertAlbumPhotos(engine, target, photos)).toBe(true)
+      for (const figure of children().slice(1, 3)) {
+        const added = figure.children![0]!
+        expect(added.style?.['aspect-ratio']).toBe(mobileRatio ? undefined : '1 / 1')
+        expect(added.style?.['object-fit']).toBe(mobileRatio ? undefined : 'cover')
+        expect(added.style?.['object-position']).toBeUndefined()
+      }
+      expect(findNode(engine.getTree(), 'ink')?.style?.['object-position']).toBe('30% 50%')
+      engine.undo()
+      expect(engine.getTree()).toBe(before)
+    },
+  )
+
   it('follows the anchor within its album and accepts concurrent caption or alt edits', () => {
     const { engine, target, children } = workshop()
     engine.update('caption', { content: 'Revised caption' })
@@ -213,5 +246,71 @@ describe('insertAlbumPhotos', () => {
       if (changed === 'tree') engine.undo()
       expect(engine.canUndo()).toBe(false)
     }
+  })
+})
+
+describe('insertPhotoAlbumAt', () => {
+  it('validates the album at its nested location and restores the original tree in one undo', () => {
+    const { engine, root, album } = workshop()
+    const result = insertPhotoAlbumAt(engine, photos, {
+      name: 'Workshop album',
+      placement: { parentId: 'workshop', index: 0 },
+      canInsert: () => true,
+      validateGalleryDocument(doc) {
+        const container = findNode(doc.root, 'workshop')!
+        expect(container.children!.map((node) => node.name ?? node.id)).toEqual([
+          'Workshop album',
+          'album',
+        ])
+        expect(findNode(doc.root, 'other')?.children).toEqual([])
+        return undefined
+      },
+    })
+    expect(result).toEqual({ albumId: expect.any(String) })
+    const id = typeof result === 'object' ? result.albumId! : ''
+    const siblings = findNode(engine.getTree(), 'workshop')!.children!
+    expect(siblings[1]).toBe(album)
+    expect(siblings[0]!.id).toBe(id)
+    expect(siblings[0]!.children?.map((entry) => entry.children?.[0]?.attributes?.alt)).toEqual([
+      'Red print',
+      'Blue print',
+    ])
+    expect(engine.getSelection()).toBe(id)
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+    expect(engine.canUndo()).toBe(false)
+  })
+
+  it('rejects a stale position and preserves host validation feedback', () => {
+    const { engine, root } = workshop()
+    const options = { name: 'Workshop album', canInsert: () => true }
+    for (const placement of [
+      { parentId: 'anchor', index: 0 },
+      { parentId: 'workshop', index: 2 },
+    ]) {
+      expect(insertPhotoAlbumAt(engine, photos, { ...options, placement })).toBe(false)
+      expect(engine.getTree()).toBe(root)
+    }
+    expect(
+      insertPhotoAlbumAt(engine, photos, {
+        ...options,
+        placement: { parentId: 'workshop', index: 1 },
+        validateGalleryDocument: () => 'Limit reached',
+      }),
+    ).toBe('Limit reached')
+    expect(engine.getTree()).toBe(root)
+    let available = true
+    expect(
+      insertPhotoAlbumAt(engine, photos, {
+        ...options,
+        placement: { parentId: 'workshop', index: 1 },
+        canInsert: () => available,
+        validateGalleryDocument() {
+          available = false
+          return undefined
+        },
+      }),
+    ).toBe(false)
+    expect(engine.getTree()).toBe(root)
   })
 })

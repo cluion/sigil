@@ -1,16 +1,24 @@
 import type { ComponentNode } from '@cluion/sigil-core'
 import type { ContrastRow } from './page-color-contrast-panel.js'
 import { visitStyleComponents, type StyleTreeOptions } from './style-transfer-targets.js'
-import { createTextContrastReader, type TextContrastMeasurement } from './text-contrast.js'
+import {
+  createTextContrastReader,
+  isolatedTextContrast,
+  type TextContrastMeasurement,
+} from './text-contrast.js'
 
 interface ScanOptions extends Omit<StyleTreeOptions, 'root'> {
   root: ComponentNode
   frame: HTMLIFrameElement
+  signal: AbortSignal
+  onProgress(checked: number, total?: number): void
+}
+
+interface ColorChangeScanOptions extends ScanOptions {
+  isolated?: boolean
   selected: ReadonlySet<string>
   showingAfter: boolean
   setAfter(value: boolean): void
-  signal: AbortSignal
-  onProgress(checked: number, total?: number): void
   locations: WeakMap<ContrastRow, Text>
 }
 
@@ -21,7 +29,11 @@ interface Candidate {
   before?: TextContrastMeasurement
 }
 
-function textRegion(text: Text, paths: ReadonlyMap<string, string>, selected: ReadonlySet<string>) {
+function textRegion(
+  text: Text,
+  paths: ReadonlyMap<string, string>,
+  selected?: ReadonlySet<string>,
+) {
   let path: string | undefined
   for (let el = text.parentElement; el; el = el.parentElement) {
     if (
@@ -33,7 +45,7 @@ function textRegion(text: Text, paths: ReadonlyMap<string, string>, selected: Re
     const id = el.getAttribute('data-sigil-id')
     if (!id) continue
     path ??= paths.get(id)
-    if (selected.has(id) && path) return { text, path, targetId: id }
+    if (path && (selected ? selected.has(id) : paths.has(id))) return { text, path, targetId: id }
   }
 }
 
@@ -49,7 +61,21 @@ function samePaint(before: TextContrastMeasurement, after: TextContrastMeasureme
 }
 
 /** Both readings use the same rendered text nodes and viewport. Only the isolated draft styles change. */
-export async function scanPageColorContrast(opts: ScanOptions): Promise<ContrastRow[]> {
+export function scanPageColorContrast(opts: ColorChangeScanOptions): Promise<ContrastRow[]> {
+  return scanTextContrast(opts, opts, opts.isolated)
+}
+
+export function scanPageTextContrast(
+  opts: ScanOptions & { isolated?: boolean },
+): Promise<ContrastRow[]> {
+  return scanTextContrast(opts, undefined, opts.isolated)
+}
+
+async function scanTextContrast(
+  opts: ScanOptions,
+  comparison?: ColorChangeScanOptions,
+  isolated = false,
+): Promise<ContrastRow[]> {
   const { signal, frame, onProgress } = opts
   const doc = frame.contentDocument
   if (
@@ -84,57 +110,67 @@ export async function scanPageColorContrast(opts: ScanOptions): Promise<Contrast
   const candidates: Candidate[] = []
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     if (node.textContent?.trim()) {
-      const candidate = textRegion(node as Text, paths, opts.selected)
+      const candidate = textRegion(node as Text, paths, comparison?.selected)
       if (candidate) candidates.push(candidate)
     }
     if (performance.now() >= deadline) await yieldTask()
   }
   const rows: ContrastRow[] = []
   if (!candidates.length) return rows
-  function showState(after: boolean) {
-    opts.setAfter(after)
-    // Measure the settled colors of this snapshot even when authored CSS transitions are slow.
+  function settleTransitions() {
+    // Measure the settled colors of the preview even when authored CSS transitions are slow.
     for (const animation of doc!.getAnimations?.() ?? []) {
       if ('transitionProperty' in animation) animation.finish()
     }
+  }
+  function showState(after: boolean) {
+    comparison?.setAfter(after)
+    settleTransitions()
   }
   let changed = false
   function restore() {
     if (!changed) return
     changed = false
-    showState(opts.showingAfter)
+    if (comparison) showState(comparison.showingAfter)
   }
   signal.addEventListener('abort', restore, { once: true })
   try {
     // Ordinary tasks leave room for rendering without nested timer delays.
     if (typeof MessageChannel !== 'undefined') tasks = new MessageChannel()
     let checked = 0
-    for (const after of [false, true]) {
+    const readings = comparison ? [false, true] : [true]
+    for (const after of readings) {
       signal.throwIfAborted()
-      changed = true
-      showState(after)
+      changed = !!comparison
+      if (comparison) showState(after)
+      else if (isolated) settleTransitions()
       const reader = createTextContrastReader(doc)
       while (!reader.prepare(32)) {
         if (performance.now() >= deadline) await yieldTask()
       }
       for (const candidate of candidates) {
-        const measurement = reader.measure(candidate.text)
+        let measurement = reader.measure(candidate.text)
+        if (isolated) measurement = isolatedTextContrast(candidate.text, measurement)
         if (!after) candidate.before = measurement
-        else if (candidate.before && !samePaint(candidate.before, measurement)) {
+        else if (
+          comparison
+            ? candidate.before && !samePaint(candidate.before, measurement)
+            : measurement.kind !== 'hidden'
+        ) {
           const row: ContrastRow = {
             id: String(rows.length),
             targetId: candidate.targetId,
             path: candidate.path,
             excerpt: candidate.text.data.trim().replace(/\s+/gu, ' '),
-            before: candidate.before,
+            ...(candidate.before && { before: candidate.before }),
             after: measurement,
           }
-          opts.locations.set(row, candidate.text)
+          comparison?.locations.set(row, candidate.text)
           rows.push(row)
         }
         checked++
         if (performance.now() >= deadline) {
-          onProgress(checked, candidates.length * 2)
+          onProgress(checked, candidates.length * readings.length)
           await yieldTask()
         }
       }

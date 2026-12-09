@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { insertNode, removeNode, updateNode, moveNode, findNode, findParent } from '../src/index.js'
 import type { ComponentNode } from '../src/index.js'
+import { planInsertChildren, planMoveChildren } from '../src/engine/child-transfer.js'
 
 const makeTree = (): ComponentNode => ({
   id: 'root',
@@ -44,6 +45,33 @@ describe('tree ops — 不可變 + 結構共享', () => {
     const next = moveNode(makeTree(), 'b1', 'root', 0)
     expect(next.children?.[0]?.id).toBe('b1')
     expect(findNode(next, 'b')?.children).toHaveLength(0)
+  })
+
+  it('拒絕把新表單或含表單的容器插入另一個表單，保留原節點', () => {
+    const form: ComponentNode = {
+      id: 'form',
+      type: 'section',
+      tagName: 'form',
+      children: [{ id: 'form-body', type: 'section' }],
+    }
+    const wrapper: ComponentNode = {
+      id: 'wrapper',
+      type: 'section',
+      children: [{ id: 'nested-form', type: 'section', tagName: 'FORM' }],
+    }
+    const tree: ComponentNode = { ...makeTree(), children: [form, wrapper] }
+    const copy = { id: 'new-form', type: 'section', tagName: 'form' } as const
+    expect(insertNode(tree, 'form-body', copy)).toBe(tree)
+    expect(planInsertChildren(tree, 'form-body', [copy], 0)).toBeUndefined()
+    expect(moveNode(tree, 'wrapper', 'form-body')).toBe(tree)
+    expect(planMoveChildren(tree, 'root', ['wrapper'], 'form-body', 0)).toBeUndefined()
+    expect(findNode(insertNode(tree, 'root', copy), 'new-form')).toBe(copy)
+    expect(
+      findNode(
+        insertNode(tree, 'form-body', { id: 'label', type: 'section', tagName: 'label' }),
+        'label',
+      ),
+    ).not.toBeNull()
   })
 
   it('findNode / findParent', () => {

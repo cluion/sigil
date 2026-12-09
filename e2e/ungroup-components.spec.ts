@@ -2,6 +2,9 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
+// Playwright's DOM snapshots attempt script injection into the read-only preview.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+
 const workshop: SigilDoc = {
   version: 1,
   meta: { title: '工作坊報名' },
@@ -64,6 +67,26 @@ async function tapCanvas(page: Page, locator: Locator) {
   await locator.evaluate((el) => el.scrollIntoView({ block: 'center' }))
   const box = (await locator.boundingBox())!
   await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+  await expect(locator).toHaveAttribute('data-sigil-selected', '1')
+}
+
+async function openWorkshop(page: Page) {
+  const errors = await prepareDemo(page)
+  await page.addInitScript((doc) => {
+    const key = 'sigil-demo-activity-v1'
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(doc))
+  }, workshop)
+  await page.goto('/activity/')
+  return errors
+}
+
+async function revealUngroupOnTouch(dock: Locator) {
+  const open = dock.getByRole('button', { name: '解除容器', exact: true })
+  if (!(await open.isVisible())) {
+    await dock.getByRole('button', { name: '更多元件操作', exact: true }).tap()
+    await dock.getByRole('searchbox').fill('解除容器')
+  }
+  return open
 }
 
 const order = (parent: Locator) =>
@@ -80,12 +103,7 @@ for (const viewport of [
   test.describe(`${viewport.width}px 解除容器`, () => {
     test.use({ viewport, hasTouch: touch })
     test('保留最新子標題、錨點與兄弟順序，復原重做和重開可接續編輯', async ({ page }, info) => {
-      const errors = await prepareDemo(page)
-      await page.addInitScript((doc) => {
-        const key = 'sigil-demo-activity-v1'
-        if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(doc))
-      }, workshop)
-      await page.goto('/activity/')
+      const errors = await openWorkshop(page)
       const frame = page.frameLocator('iframe[title="編輯畫布"]')
       const node = (id: string) => frame.locator(`[data-sigil-id="${id}"]`)
       const root = node('workshop'),
@@ -98,7 +116,7 @@ for (const viewport of [
       const activate = (item: Locator) => (touch ? item.tap() : item.press('Enter'))
       const selectParent = async () => {
         const parent = action('選取父層')
-        if (touch && !(await parent.isVisible())) await action('更多元件操作').tap()
+        await expect(parent).toBeVisible()
         await activate(parent)
       }
       const tree = page.getByRole('tree', { name: '圖層', exact: true })
@@ -159,17 +177,8 @@ for (const viewport of [
         }),
       )
       if (touch) {
-        const caption = open.locator('span')
-        await expect(caption).toHaveText('解除容器')
-        await expect(caption).toBeVisible()
-        expect(await caption.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
         expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(viewport.width)
-        expect(controls.map((c) => c.label)).toEqual(
-          expect.arrayContaining(['組成容器', '解除容器']),
-        )
-        expect(controls.find((c) => c.label === '解除容器')!.top).toBe(
-          Math.min(...controls.map((c) => c.top)),
-        )
+        expect(controls.map((c) => c.label)).toContain('組成容器')
         expect(new Set(controls.map((c) => c.top)).size).toBeLessThanOrEqual(2)
         for (const c of controls) {
           expect(Math.min(c.width, c.height), c.label ?? '').toBeGreaterThanOrEqual(44)
@@ -177,6 +186,19 @@ for (const viewport of [
           expect(c.right).toBeLessThanOrEqual(viewport.width)
           expect(c.hittable, c.label ?? '').toBe(true)
         }
+        await revealUngroupOnTouch(dock)
+        await expect(open).toBeVisible()
+        const text = await open.evaluate((el) => {
+          const caption = el.querySelector('span')
+          if (caption?.getClientRects().length) return caption.textContent
+          const content = getComputedStyle(el, '::after').content
+          return content === 'attr(aria-label)'
+            ? el.getAttribute('aria-label')
+            : content.replace(/^"|"$/g, '')
+        })
+        expect(text).toBe('解除容器')
+        const bounds = (await open.boundingBox())!
+        expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(44)
         await activate(open)
       } else {
         await layer('卡片').press('Shift+F10')
@@ -202,7 +224,7 @@ for (const viewport of [
           path: info.outputPath('ungroup-toolbar-320.png'),
           animations: 'disabled',
         })
-      await activate(open)
+      await activate(touch ? await revealUngroupOnTouch(dock) : open)
       await expect(cancel).toBeFocused()
       if (viewport.width !== 320 && info.project.name === 'chromium')
         await page.screenshot({
@@ -253,6 +275,107 @@ for (const viewport of [
           href: await link.getAttribute('href'),
         }),
       })
+    })
+
+    test('選取全部升層子元件並直接使用圖層動作', async ({ page }, info) => {
+      const errors = await openWorkshop(page)
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const node = (id: string) => frame.locator(`[data-sigil-id="${id}"]`)
+      const card = node('card')
+      const children = ['title', 'details', 'jump']
+      const activate = (item: Locator) => (touch ? item.tap() : item.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      const dock = page.getByRole('toolbar', { name: '元件操作', exact: true })
+      if (touch) {
+        await tapCanvas(page, node('title'))
+        await activate(button(dock, '選取父層'))
+        await activate(await revealUngroupOnTouch(dock))
+      } else {
+        const tree = page.getByRole('tree', { name: '圖層', exact: true })
+        const root = tree.getByRole('treeitem', { name: '活動總覽', exact: true })
+        if ((await root.getAttribute('aria-expanded')) === 'false') await root.press('ArrowRight')
+        await tree.getByRole('treeitem', { name: '卡片', exact: true }).press('Shift+F10')
+        await page.getByRole('menuitem', { name: '解除容器', exact: true }).press('Enter')
+      }
+      const dialog = page.getByRole('dialog', { name: '解除容器', exact: true })
+      const cancel = button(dialog, '取消')
+      const label = '解除後選取全部子元件'
+      const checkbox = dialog.getByRole('checkbox', { name: label, exact: true })
+      await expect(cancel).toBeFocused()
+      await expect(checkbox).not.toBeChecked()
+      if (touch) await dialog.getByText(label, { exact: true }).tap()
+      else {
+        await cancel.press('Shift+Tab')
+        await expect(checkbox).toBeFocused()
+        await checkbox.press('Space')
+      }
+      await expect(checkbox).toBeChecked()
+      expect(await order(card)).toEqual(children)
+      if (viewport.width === 320 && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('ungroup-select-all.png'),
+          animations: 'disabled',
+        })
+      await activate(button(dialog, '解除容器'))
+
+      await expect(dialog).toBeHidden()
+      await expect(card).toHaveCount(0)
+      expect(await order(node('workshop'))).toEqual(['eyebrow', ...children, 'protected'])
+      await expect(node('title')).toHaveAttribute('data-sigil-selected', '1')
+      expect(
+        await frame
+          .locator('[data-sigil-batch-selected="1"]')
+          .evaluateAll((items) => items.map((item) => item.getAttribute('data-sigil-id'))),
+      ).toEqual(children.slice(1))
+      const group = page.getByRole('group', { name: '畫布多選', exact: true })
+      const actions = button(group, '圖層動作')
+      await expect(group.getByRole('status')).toHaveText('已選 3 個元件')
+      await expect(actions).toBeFocused()
+      await activate(actions)
+      const review = '核對所選圖層'
+      await activate(page.getByRole('menuitem', { name: review, exact: true }))
+      const reviewDialog = page.getByRole('dialog', { name: review, exact: true })
+      for (const name of ['報名標題', '報名說明', '回到清單'])
+        await expect(reviewDialog).toContainText(name)
+      const inspect = button(reviewDialog, '看畫布：報名說明')
+      await activate(inspect)
+      const preview = page.getByRole('dialog', { name: '圖層畫布預覽', exact: true })
+      const previewFrame = preview.locator('iframe[sandbox="allow-same-origin"]')
+      await expect
+        .poll(() =>
+          previewFrame.evaluate((iframe: HTMLIFrameElement) => ({
+            text: iframe.contentDocument?.querySelector('[data-sigil-batch-preview-current]')
+              ?.textContent,
+            scripts: iframe.contentDocument?.querySelectorAll('script').length,
+          })),
+        )
+        .toEqual({ text: '請自備鉛筆。', scripts: 0 })
+      const keep = preview.getByRole('checkbox', { name: '保留此圖層', exact: true })
+      const apply = button(preview, '套用選取')
+      await expect(apply).toBeDisabled()
+      if (touch) await keep.tap()
+      else await keep.press('Space')
+      await expect(preview.getByText('保留 2 個 · 取消選取 1 個', { exact: true })).toBeVisible()
+      await expect(apply).toBeEnabled()
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      if (viewport.width === 320 && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('studio-review-apply-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await activate(button(preview, '返回核對'))
+      await expect(inspect).toBeFocused()
+      await page.keyboard.press('Escape')
+      await expect(reviewDialog).toBeHidden()
+      await expect(group.getByRole('status')).toHaveText('已選 3 個元件')
+      if (touch) await button(page, '更多工具').tap()
+      await activate(button(page, '復原'))
+      await expect(card).toHaveAttribute('data-sigil-selected', '1')
+      expect(await order(card)).toEqual(children)
+      await expect(group).toBeHidden()
+      expect(errors).toEqual([])
     })
   })
 }

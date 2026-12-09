@@ -1,6 +1,6 @@
 import {
   mobileImageFallback,
-  mobileSourceUrl,
+  responsivePictureUrl,
   type ComponentNode,
   type I18n,
   type ReactiveI18n,
@@ -18,6 +18,7 @@ const labels = {
   revised: ['更新後', 'After update'],
   unavailable: ['無法顯示這個版本的預覽。', 'The preview for this version is unavailable.'],
   mobile_changed: ['手機圖片已變更。', 'The mobile image has changed.'],
+  tablet_changed: ['平板圖片已變更。', 'The tablet image has changed.'],
   device: ['預覽裝置', 'Preview device'],
   desktop: ['桌面', 'Desktop'],
   tablet: ['平板', 'Tablet'],
@@ -29,7 +30,7 @@ const styles = `
 .sigil-template-compare summary { padding-block:10px; min-block-size:44px; box-sizing:border-box; cursor:pointer; font-weight:600; }
 .sigil-template-compare summary:focus-visible, .sigil-template-compare [role=region]:focus-visible { outline:2px solid var(--sigil-color-focus,var(--tpl-accent)); outline-offset:-2px; }
 .sigil-template-compare-tools { display:flex; flex-wrap:wrap; gap:4px 12px; margin-block-end:6px; }
-.sigil-template-compare-tools [role=group] { display:flex; gap:4px; flex:1 1 auto; }
+.sigil-template-compare-tools [role=group]:not([hidden]) { display:flex; gap:4px; flex:1 1 auto; }
 .sigil-template-compare-tools button { flex:1; }
 .sigil-template-compare-change { margin:0 0 6px; color:var(--tpl-muted); }
 .sigil-template-compare button[aria-pressed=true] { border-color:var(--tpl-accent); color:var(--tpl-accent); font-weight:600; }
@@ -41,8 +42,8 @@ const styles = `
 @container sigil-template-review (min-width:42rem) {
   .sigil-template-body { grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:20px; align-items:start; }
   .sigil-template-source, .sigil-template-mode { grid-column:1; }
-  .sigil-template-fields { grid-column:2; grid-row:1 / span 2; }
-  .sigil-template-compare, .sigil-template-body > [role=status] { grid-column:1 / -1; }
+  .sigil-template-fields:not(.sigil-template-layout) { grid-column:2; grid-row:1 / span 2; }
+  .sigil-template-layout, .sigil-template-compare, .sigil-template-body > [role=status] { grid-column:1 / -1; }
 }
 `
 
@@ -50,20 +51,25 @@ function photoSources(node: ComponentNode) {
   const photo = mobileImageFallback(node)
   if (photo) {
     const picture = node.tagName === 'picture' ? node : node.children![0]!
-    return { desktop: attribute(photo, 'src'), mobile: mobileSourceUrl(picture.children?.[0]) }
+    return {
+      desktop: attribute(photo, 'src'),
+      tablet: responsivePictureUrl(picture, 'tablet'),
+      mobile: responsivePictureUrl(picture, 'mobile'),
+    }
   }
   if (node.type === 'image' && !node.shortcode && (node.tagName ?? 'img').toLowerCase() === 'img')
-    return { desktop: attribute(node, 'src'), mobile: null }
+    return { desktop: attribute(node, 'src'), tablet: null, mobile: null }
 }
 
 /** Build the selected version's frame only while the preview is open. */
 export function createTemplateComparison(
-  source: ComponentNode,
+  initialSource: ComponentNode,
   opts: {
     document: Document
     canvasFrame?: HTMLIFrameElement
     device?: ResponsiveDevice
     i18n?: I18n
+    previewGroup?: boolean
   },
 ) {
   const doc = opts.document
@@ -120,8 +126,9 @@ export function createTemplateComparison(
   let target: TemplateDef | undefined
   let sourceOnly = false
   let showRevised = false
-  const sourcePhoto = photoSources(source)
-  let mobileChanged = false
+  let source = initialSource
+  const sourcePhoto = photoSources(initialSource)
+  let changedDevice: 'tablet' | 'mobile' | undefined
   let device: ResponsiveDevice = 'desktop'
   let failed = false
   let frame: ReturnType<typeof createBlockPreviewFrame> | undefined
@@ -140,8 +147,8 @@ export function createTemplateComparison(
     current.textContent = t('current')
     revised.textContent = t('revised')
     versions.hidden = sourceOnly
-    change.hidden = !mobileChanged
-    change.textContent = mobileChanged ? t('mobile_changed') : ''
+    change.hidden = !changedDevice
+    change.textContent = changedDevice ? t(`${changedDevice}_changed`) : ''
     devices.setAttribute('aria-label', t('device'))
     for (const { size, button } of deviceButtons) {
       button.textContent = t(size)
@@ -181,23 +188,27 @@ export function createTemplateComparison(
   translate()
   return {
     element,
+    setGroupSource(next: ComponentNode) {
+      if (!opts.previewGroup || source === next) return
+      source = next
+      refresh()
+    },
     setTarget(next?: TemplateDef, previewSource = false) {
-      const only = !next && !!sourcePhoto?.mobile && previewSource
+      const only = !next && (opts.previewGroup || !!sourcePhoto?.mobile) && previewSource
       if (next === target && only === sourceOnly) return
       target = next
       sourceOnly = only
       showRevised = false
       const oldPhoto = target && photoSources(target.node)
-      mobileChanged = !!(
-        sourcePhoto &&
-        oldPhoto &&
-        (sourcePhoto.mobile ?? sourcePhoto.desktop) !== (oldPhoto.mobile ?? oldPhoto.desktop) &&
-        sourcePhoto.desktop === oldPhoto.desktop
-      )
+      changedDevice =
+        sourcePhoto && oldPhoto && sourcePhoto.desktop === oldPhoto.desktop
+          ? (['tablet', 'mobile'] as const).find(
+              (size) =>
+                (sourcePhoto[size] ?? sourcePhoto.desktop) !== (oldPhoto[size] ?? oldPhoto.desktop),
+            )
+          : undefined
       const width = opts.canvasFrame?.clientWidth || doc.documentElement.clientWidth
-      device = mobileChanged
-        ? 'mobile'
-        : (opts.device ?? (width > 0 && width <= 480 ? 'mobile' : 'desktop'))
+      device = changedDevice ?? opts.device ?? (width > 0 && width <= 480 ? 'mobile' : 'desktop')
       element.hidden = !next && !sourceOnly
       if (element.hidden) element.open = false
       refresh()

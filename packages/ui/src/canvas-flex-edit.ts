@@ -7,6 +7,7 @@ import {
 import {
   flexCrossAxisChoices,
   flexDirectionChoices,
+  flexLineAlignmentChoices,
   flexMainAxisChoices,
   flexWrapChoices,
 } from './flex-options.js'
@@ -16,6 +17,7 @@ export const flexEditorCss = `
 .sigil-guide-flex-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; pointer-events:auto; }
 .sigil-guide-flex-fields { display:contents; }
 .sigil-guide-flex-form label { display:grid; align-content:start; gap:4px; min-width:0; }
+.sigil-guide-flex-line-alignment { grid-column:1/-1; }
 .sigil-guide-flex-form :is(input,select) { width:100%; min-width:0; block-size:36px; box-sizing:border-box; }
 .sigil-guide-flex-form input[aria-invalid=true] { border-color:var(--sigil-color-danger,#b91c1c); }
 .sigil-guide-flex-form small { color:var(--sigil-color-muted,#475569); }
@@ -38,6 +40,7 @@ const copy = {
   'flex-wrap': ['項目換行', 'Wrapping'],
   'justify-content': ['主軸對齊', 'Main axis alignment'],
   'align-items': ['交叉軸對齊', 'Cross axis alignment'],
+  'align-content': ['換行分布', 'Line distribution'],
   'align-self': ['個別對齊', 'Item alignment'],
   'flex-grow': ['填補空間', 'Extra space'],
   'flex-basis': ['起始尺寸', 'Starting size'],
@@ -78,6 +81,7 @@ const containerFields = {
   'flex-wrap': flexWrapChoices,
   'justify-content': [normal, ...flexMainAxisChoices],
   'align-items': [normal, ...flexCrossAxisChoices],
+  'align-content': [normal, ...flexLineAlignmentChoices],
 } as const
 
 const itemFields = {
@@ -118,12 +122,14 @@ export function openCanvasFlexEditor(options: CanvasLayoutEditorOptions) {
       'flex-wrap': ['nowrap', 'wrap'],
       'justify-content': ['flex-start', 'center'],
       'align-items': ['stretch', 'center'],
+      'align-content': ['flex-start', 'space-between'],
     },
     {
       'flex-direction': ['flex-direction', 'flex-flow'],
       'flex-wrap': ['flex-wrap', 'flex-flow'],
-      'justify-content': ['justify-content'],
+      'justify-content': ['justify-content', 'place-content'],
       'align-items': ['align-items'],
+      'align-content': ['align-content', 'place-content'],
     },
   )
 }
@@ -205,6 +211,7 @@ function openFlexSettings<Property extends keyof typeof copy>(
   let sizeError: 'invalidBasis' | 'unsupportedBasis' | undefined
   const controls = (Object.keys(fields) as Property[]).map((property) => {
     const label = doc.createElement('label')
+    if (property === 'align-content') label.className = 'sigil-guide-flex-line-alignment'
     const caption = doc.createElement('span')
     caption.textContent = t(property)
     const choices: 'size' | readonly FlexChoice[] = fields[property]
@@ -273,14 +280,26 @@ function openFlexSettings<Property extends keyof typeof copy>(
       if (value === current) delete values[property]
       else if (choices === 'size' || choices.some(([choice]) => choice === value))
         values[property] = value
+      if (property === 'flex-wrap') syncLineAlignment()
       draft.show(values)
       report()
       keepLayoutPreviewInFrame(element)
       options.onPreview()
     })
     fieldGroup.append(label)
-    return control
+    return { property, control, label, current }
   })
+  const wrapping = controls.find(({ property }) => property === 'flex-wrap')
+  const lineAlignment = controls.find(({ property }) => property === 'align-content')
+  function syncLineAlignment() {
+    if (!wrapping || !lineAlignment) return
+    const wrapped = wrapping.control.value !== 'nowrap'
+    lineAlignment.label.hidden = !wrapped
+    if (!wrapped) delete values['align-content']
+    else if (lineAlignment.control.value !== lineAlignment.current)
+      values['align-content'] = lineAlignment.control.value
+  }
+  syncLineAlignment()
   const note = doc.createElement('p')
   note.setAttribute('role', 'note')
   note.textContent = t(item ? 'inheritItemNote' : 'inheritNote')
@@ -361,7 +380,11 @@ function openFlexSettings<Property extends keyof typeof copy>(
   report()
   mount.append(form)
   keepLayoutPreviewInFrame(element)
-  ;(controls.find((select) => !select.disabled) ?? cancel).focus({ preventScroll: true })
+  ;(
+    controls.find(({ label, control }) => !label.hidden && !control.disabled)?.control ?? cancel
+  ).focus({
+    preventScroll: true,
+  })
   return {
     form,
     valid: draft.valid,

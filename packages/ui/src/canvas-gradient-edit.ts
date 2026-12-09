@@ -5,6 +5,7 @@ import {
   type AppearanceResult,
 } from './canvas-appearance-controls.js'
 import { createGradientFields } from './canvas-gradient-fields.js'
+import type { CanvasColorPaletteOptions } from './canvas-color-palette.js'
 import { formatLinearGradient, parseLinearGradient } from './canvas-gradient-value.js'
 import { createLayoutStylePreview } from './canvas-layout-preview.js'
 
@@ -127,10 +128,10 @@ const labels = {
 } as const
 
 export function createCanvasGradientControls(
-  options: AppearanceControlsOptions<typeof image> & {
-    unsupportedBackground: boolean
-    pageColors(): readonly string[]
-  },
+  options: AppearanceControlsOptions<typeof image> &
+    CanvasColorPaletteOptions & {
+      unsupportedBackground: boolean
+    },
 ) {
   return createCanvasAppearanceControls({
     ...options,

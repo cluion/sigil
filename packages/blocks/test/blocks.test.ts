@@ -5,7 +5,26 @@ import {
   blockText,
   blockHeading,
   blockList,
+  blockCallout,
+  calloutBlockDef,
   blockDataTable,
+  blockNavigation,
+  navigationBlockDef,
+  blockDropdownField,
+  dropdownFieldBlockDef,
+  blockRegistrationForm,
+  registrationFormBlockDef,
+  blockTextField,
+  blockNumberField,
+  blockDateField,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  blockCheckboxField,
+  checkboxFieldBlockDef,
+  blockRadioGroup,
+  radioGroupBlockDef,
+  multilineFieldBlockDef,
+  textFieldBlockDef,
   blockEventAgenda,
   blockEventAgendaItem,
   eventAgendaBlockDef,
@@ -36,6 +55,261 @@ import {
 import { toHTML, type ComponentNode, type TemplateDef } from '@cluion/sigil-core'
 
 describe('blocks', () => {
+  it('輸出有名稱的原生導覽，保留目的地和新分頁設定', () => {
+    const menu = blockNavigation({
+      label: '活動導覽',
+      layout: 'vertical',
+      items: [
+        { label: '交通資訊', href: '#arrival' },
+        { label: '報名', href: '/registration?date=1', newTab: true },
+      ],
+    })
+    expect(menu).toMatchObject({
+      tagName: 'nav',
+      attributes: { 'aria-label': '活動導覽' },
+      children: [{ tagName: 'ul', style: { 'flex-direction': 'column' } }],
+    })
+    const html = toHTML({ version: 1, root: menu })
+    expect(html).toContain('href="#arrival"')
+    expect(html).toContain('href="/registration?date=1" target="_blank" rel="noopener"')
+    const copy = navigationBlockDef.createFromTemplate!(menu)
+    expect(copy.id).not.toBe(menu.id)
+    expect(copy.children![0]!.children![0]!.id).not.toBe(menu.children![0]!.children![0]!.id)
+    expect(() => blockNavigation({ items: [] })).toThrow(TypeError)
+    expect(() =>
+      blockNavigation({ items: [{ label: '無效網址', href: '//external.example' }] }),
+    ).toThrow(TypeError)
+  })
+
+  it('輸出原生數字與日期欄位，保留零值和有效的閏日', () => {
+    const number = blockNumberField({
+      min: 0,
+      max: 120,
+      step: 'any',
+      defaultValue: 0,
+      required: true,
+    })
+    const date = blockDateField({
+      min: '2028-02-01',
+      max: '2028-03-01',
+      defaultValue: '2028-02-29',
+    })
+    expect(number.children?.[1]).toMatchObject({
+      tagName: 'input',
+      attributes: {
+        type: 'number',
+        name: 'quantity',
+        min: '0',
+        max: '120',
+        step: 'any',
+        value: '0',
+        required: '',
+      },
+    })
+    expect(date.children?.[1]).toMatchObject({
+      tagName: 'input',
+      attributes: {
+        type: 'date',
+        name: 'date',
+        min: '2028-02-01',
+        max: '2028-03-01',
+        value: '2028-02-29',
+      },
+    })
+    expect(numberFieldBlockDef.create().children?.[1]?.attributes?.type).toBe('number')
+    expect(dateFieldBlockDef.create().children?.[1]?.attributes?.type).toBe('date')
+    expect(toHTML({ version: 1, root: date })).toContain('value="2028-02-29"')
+    expect(() => blockNumberField({ min: 2, max: 1 })).toThrow(RangeError)
+    expect(() => blockNumberField({ min: 0, defaultValue: -1 })).toThrow(RangeError)
+    expect(() => blockNumberField({ step: 0 })).toThrow(RangeError)
+    expect(() => blockDateField({ defaultValue: '2027-02-29' })).toThrow(RangeError)
+  })
+
+  it('建立有獨立提交名稱的原生單選群組，並依索引預選答案', () => {
+    const sample = blockRadioGroup({
+      label: '工作坊時段',
+      required: true,
+      defaultIndex: 1,
+      choices: [
+        { label: '上午', value: '' },
+        { label: '下午', value: '' },
+      ],
+    })
+    const inputs = (node: ComponentNode) => node.children!.slice(1).map((row) => row.children![0]!)
+    const inserted = radioGroupBlockDef.createFromTemplate!(sample)
+    expect(inserted).toMatchObject({ tagName: 'fieldset', attributes: { name: inserted.id } })
+    expect(inserted.id).not.toBe(sample.id)
+    expect(inserted.children![0]).toMatchObject({ tagName: 'legend', content: '工作坊時段' })
+    expect(inputs(sample).map((input) => input.attributes?.name)).toEqual([sample.id, sample.id])
+    expect(inputs(inserted).map((input) => input.attributes)).toEqual([
+      { type: 'radio', name: inserted.id, required: '', value: '' },
+      { type: 'radio', name: inserted.id, required: '', value: '', checked: '' },
+    ])
+    const html = toHTML({ version: 1, root: inserted })
+    expect(html).toContain('type="radio"')
+    expect(html).toContain('checked=""')
+    const explicit = radioGroupBlockDef.createFromTemplate!(blockRadioGroup({ name: 'session' }))
+    expect(inputs(explicit).map((option) => option.attributes?.name)).toEqual([
+      'session',
+      'session',
+    ])
+  })
+
+  it('建立相互關聯的可見標籤、必填選單與空白提示選項', () => {
+    const node = blockDropdownField({ label: '工作坊場次' })
+    expect(node).toMatchObject({
+      tagName: 'label',
+      children: [
+        { tagName: 'span', content: '工作坊場次' },
+        {
+          tagName: 'select',
+          attributes: { name: 'session', required: '' },
+          children: [
+            {
+              tagName: 'option',
+              content: '請選擇場次',
+              attributes: { value: '', selected: '', disabled: '' },
+            },
+            { tagName: 'option', content: '上午場', attributes: { value: 'morning' } },
+            { tagName: 'option', content: '下午場', attributes: { value: 'afternoon' } },
+          ],
+        },
+      ],
+    })
+    const html = toHTML({ version: 1, root: node })
+    expect(html).toContain('<label')
+    expect(html).toContain('工作坊場次')
+    expect(html).toContain('name="session" required=""')
+    expect(html).toContain('value="" selected="" disabled=""')
+
+    const sample = dropdownFieldBlockDef.preview!()
+    sample.children![0]!.content = '自訂欄位'
+    const inserted = dropdownFieldBlockDef.createFromTemplate!(sample)
+    expect(inserted.children![0]!.content).toBe('自訂欄位')
+    expect(inserted.id).not.toBe(sample.id)
+    expect(inserted.children![1]!.id).not.toBe(sample.children![1]!.id)
+    expect(dropdownFieldBlockDef.create().children![0]!.content).toBe('場次')
+  })
+
+  it('報名表單預設可供預覽，宿主設定收件網址後才會輸出 POST', () => {
+    const sample = registrationFormBlockDef.preview!()
+    expect(sample).toMatchObject({
+      tagName: 'form',
+      attributes: { method: 'dialog', 'aria-label': '活動報名' },
+      children: [
+        { tagName: 'h2', content: '活動報名' },
+        {
+          tagName: 'label',
+          children: [
+            { content: '姓名（必填）' },
+            {
+              tagName: 'input',
+              attributes: { type: 'text', name: 'name', autocomplete: 'name', required: '' },
+            },
+          ],
+        },
+        {
+          tagName: 'label',
+          children: [
+            { content: '電子郵件（必填）' },
+            {
+              tagName: 'input',
+              attributes: { type: 'email', name: 'email', autocomplete: 'email', required: '' },
+            },
+          ],
+        },
+        {
+          tagName: 'label',
+          children: [
+            { content: '場次（必填）' },
+            { tagName: 'select', attributes: { name: 'session', required: '' } },
+          ],
+        },
+        { tagName: 'button', attributes: { type: 'submit' }, content: '送出報名' },
+      ],
+    })
+    const draftHtml = toHTML({ version: 1, root: sample })
+    expect(draftHtml).toContain('method="dialog"')
+    expect(draftHtml).not.toContain('action=')
+    const inserted = registrationFormBlockDef.createFromTemplate!(sample)
+    expect(inserted.id).not.toBe(sample.id)
+    expect(inserted.children![1]!.children![1]!.id).not.toBe(sample.children![1]!.children![1]!.id)
+
+    const configured = blockRegistrationForm({
+      title: '報名工作坊',
+      session: false,
+      action: '/registrations',
+    })
+    const html = toHTML({ version: 1, root: configured })
+    expect(html).toContain('method="post" action="/registrations"')
+    expect(html).not.toContain('<select')
+    for (const action of [
+      '//other.example/receive',
+      'javascript:alert(1)',
+      '#fragment',
+      'mailto:news@example.test',
+    ]) {
+      expect(() => blockRegistrationForm({ action })).toThrow('Invalid registration form action')
+    }
+  })
+
+  it('文字欄位和多行文字欄位保留原生標籤、欄位名稱及格式', () => {
+    const email = blockTextField({
+      kind: 'email',
+      label: '聯絡信箱',
+      name: 'guest[email]',
+      placeholder: 'name@example.test',
+      required: true,
+      autocomplete: 'email',
+    })
+    const notes = multilineFieldBlockDef.preview!()
+    expect(email).toMatchObject({
+      tagName: 'label',
+      children: [
+        { tagName: 'span', content: '聯絡信箱' },
+        {
+          tagName: 'input',
+          attributes: { type: 'email', name: 'guest[email]', required: '', autocomplete: 'email' },
+        },
+      ],
+    })
+    expect(notes.children?.[1]).toMatchObject({
+      tagName: 'textarea',
+      attributes: { name: 'notes', rows: '3' },
+    })
+    const html = toHTML({ version: 1, root: notes })
+    expect(html).toContain('<textarea rows="3" name="notes"')
+    expect(html).toContain('</textarea>')
+    expect(textFieldBlockDef.create().children?.[1]?.attributes?.type).toBe('text')
+    expect(multilineFieldBlockDef.createFromTemplate!(notes).children?.[1]?.id).not.toBe(
+      notes.children?.[1]?.id,
+    )
+  })
+
+  it('核取方塊保留瀏覽器預設值、明確空白值與預設勾選', () => {
+    const sample = checkboxFieldBlockDef.preview!()
+    expect(sample).toMatchObject({
+      tagName: 'label',
+      children: [
+        { tagName: 'input', attributes: { type: 'checkbox', name: 'notifications' } },
+        { tagName: 'span', content: '接收活動通知' },
+      ],
+    })
+    expect(sample.children?.[0]?.attributes).not.toHaveProperty('value')
+    expect(sample.children?.[0]?.attributes).not.toHaveProperty('checked')
+    const explicit = blockCheckboxField({
+      label: '收到通知',
+      value: '',
+      checked: true,
+      required: true,
+    })
+    const html = toHTML({ version: 1, root: explicit })
+    expect(html).toContain('type="checkbox" name="notifications" value="" required="" checked=""')
+    expect(checkboxFieldBlockDef.createFromTemplate!(explicit).children?.[0]?.id).not.toBe(
+      explicit.children?.[0]?.id,
+    )
+  })
+
   it('blockShortcode 產生 shortcode 節點', () => {
     const node = blockShortcode('counter', { count: 0 })
     expect(node.type).toBe('shortcode')
@@ -79,6 +353,15 @@ describe('blocks', () => {
     expect(def.create().type).toBe('section')
   })
 
+  it('分隔線可預覽與重複插入，匯出為獨立的原生空元素', () => {
+    const definition = basicBlockDefs.find((block) => block.id === 'divider')!
+    const nodes = [definition.preview!(), definition.create(), basicBlocks.divider!()]
+    expect(new Set(nodes.map((node) => node.id)).size).toBe(3)
+    expect(nodes.every((node) => node.tagName === 'hr' && !node.children?.length)).toBe(true)
+    const html = toHTML({ version: 1, root: nodes[1]! })
+    expect(html).toMatch(/^<hr\b[^>]*>$/)
+  })
+
   it('資料表區塊包含可捲動的外框、公開標題與欄標頭，各份預覽和插入獨立', () => {
     const definition = basicBlockDefs.find((block) => block.id === 'data-table')!
     const preview = definition.preview!()
@@ -100,6 +383,35 @@ describe('blocks', () => {
       /<tbody><tr><td[^>]*>9:00<\/td><td[^>]*>Studio &amp; Hall<\/td><\/tr><\/tbody><\/table>/,
     )
     expect(() => blockDataTable({ caption: '', headers: ['H'], rows: [['x', 'y']] })).toThrow(
+      TypeError,
+    )
+  })
+
+  it('重點提示的預覽與插入可獨立編輯，匯出保留提示語意與原生連結', () => {
+    expect(basicBlockDefs).toContain(calloutBlockDef)
+    const preview = calloutBlockDef.preview!()
+    const inserted = basicBlocks.callout!()
+    const ids = (node: ComponentNode) => [node.id, ...(node.children ?? []).map(({ id }) => id)]
+    const copies = [...ids(preview), ...ids(inserted)]
+    expect(new Set(copies).size).toBe(copies.length)
+    preview.children![0]!.content = '僅在預覽改名'
+    expect(inserted.children![0]!.content).toBe('活動提醒')
+    const important = blockCallout({
+      tone: 'important',
+      title: '活動 <須知>',
+      text: '請帶證件 & 確認信。',
+      action: { label: '查看報名資訊', href: '#registration' },
+    })
+    expect(important.tagName).toBe('aside')
+    expect(important.style?.['background-color']).toBe('#fff7ed')
+    expect(blockCallout({ tone: 'tip' }).children?.[0]?.content).toBe('參加小提示')
+    const html = toHTML({ version: 1, root: important })
+    expect(html).toMatch(/^<aside\b[^>]*role="note"/)
+    expect(html).toContain('活動 &lt;須知&gt;')
+    expect(html).toContain('請帶證件 &amp; 確認信。')
+    expect(html).toMatch(/<a\b[^>]*href="#registration"[^>]*>查看報名資訊<\/a>/)
+    expect(() => blockCallout({ action: { label: '', href: '/registration' } })).toThrow(TypeError)
+    expect(() => blockCallout({ action: { label: '報名', href: 'javascript:alert(1)' } })).toThrow(
       TypeError,
     )
   })

@@ -3,16 +3,33 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { openBlockPreviewDialog } from '../src/block-preview-dialog.js'
 import { createBlockPreviewFrame } from '../src/block-preview-frame.js'
 
-vi.mock('../src/block-preview-frame.js', () => ({ createBlockPreviewFrame: vi.fn() }))
+vi.mock(import('../src/block-preview-frame.js'), async (importOriginal) => ({
+  ...(await importOriginal()),
+  createBlockPreviewFrame: vi.fn(),
+}))
 
-const frame = { setDevice: vi.fn(), destroy: vi.fn() }
+const frame = { setDevice: vi.fn(), setNode: vi.fn(), destroy: vi.fn() }
 const cleanups: Array<() => void> = []
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(createBlockPreviewFrame).mockImplementation((mount) => {
     const iframe = mount.ownerDocument.createElement('iframe')
     mount.append(iframe)
-    return { ...frame, iframe }
+    return {
+      ...frame,
+      viewport: iframe,
+      getViewportWidth: () => 320,
+      fitViewport: vi.fn(),
+      setReadingLink: vi.fn(),
+      readAnchor: () => undefined,
+      followAnchor: () => false,
+      readPosition: () => undefined,
+      restorePosition: vi.fn(),
+      destroy() {
+        frame.destroy()
+        iframe.remove()
+      },
+    }
   })
 })
 afterEach(() => {
@@ -52,6 +69,100 @@ function mountPreview(change: Partial<Options> = {}) {
   return { mount, trigger, preview, onInsert, onClose, handle, dialog, button }
 }
 describe('block preview dialog', () => {
+  it('keeps copy edits per template and only submits the editable text of the selected sample', () => {
+    const template: ComponentNode = {
+      ...sample,
+      children: [
+        ...sample.children!,
+        { id: 'locked', type: 'text', content: 'Protected', locked: true },
+        { id: 'dynamic', type: 'shortcode', content: 'Dynamic' },
+        { id: 'hosted', type: 'text', content: '<em>Hosted text</em>' },
+      ],
+    }
+    const first = { id: 'first', label: 'Spring', preview: () => template, editableCopy: true }
+    const second = {
+      id: 'second',
+      label: 'Summer',
+      preview: () => sample,
+      editableCopy: true,
+    }
+    const h = mountPreview({
+      block: first,
+      browse: { results: [first, second], sameNames: false },
+      richText: { supports: (node) => node.id === 'hosted' },
+    })
+    h.button('編輯插入文案').click()
+    expect(h.dialog.querySelectorAll('textarea')).toHaveLength(1)
+    const edit = (value: string) => {
+      const field = h.dialog.querySelector('textarea')!
+      field.value = value
+      field.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    }
+    edit('Spring <2026>')
+    h.dialog.querySelector<HTMLButtonElement>('[aria-label="下一個結果"]')!.click()
+    expect(h.dialog.querySelector('textarea')?.value).toBe('Spring')
+    edit('Summer 2026')
+    h.dialog.querySelector<HTMLButtonElement>('[aria-label="上一個結果"]')!.click()
+    expect(h.dialog.querySelector('textarea')?.value).toBe('Spring <2026>')
+    expect(h.onInsert).not.toHaveBeenCalled()
+    h.button('插入區塊').click()
+    expect(h.onInsert).toHaveBeenCalledWith(first.id, undefined, {
+      ...template,
+      children: [
+        { ...template.children![0], content: 'Spring <2026>' },
+        ...template.children!.slice(1),
+      ],
+    })
+    expect(template.children![0]?.content).toBe('Spring')
+  })
+
+  it('changes the comparison candidate, skips a replaced version and inserts the chosen one', () => {
+    const original = {
+      id: 'original',
+      label: '版畫課程',
+      preview: vi.fn(() => sample),
+      description: () => '上午',
+    }
+    const first = {
+      id: 'first',
+      label: original.label,
+      preview: vi.fn(() => sample),
+      description: () => '下午',
+    }
+    const second = {
+      id: 'second',
+      label: original.label,
+      preview: vi.fn(() => sample),
+      description: () => '晚上',
+    }
+    const stale = new Set<string>()
+    const h = mountPreview({
+      block: original,
+      browse: { results: [original, first, second], sameNames: true },
+      isCurrent: (id) => !stale.has(id),
+    })
+    h.button('對照版本').click()
+    expect(h.dialog.querySelectorAll('iframe')).toHaveLength(2)
+    expect(first.preview).toHaveBeenCalledOnce()
+    expect(second.preview).not.toHaveBeenCalled()
+    const comparison = h.dialog.querySelector<HTMLSelectElement>(
+      '.sigil-block-preview-panes select',
+    )!
+    comparison.value = second.id
+    comparison.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(second.preview).toHaveBeenCalledOnce()
+    expect(h.onInsert).not.toHaveBeenCalled()
+    stale.add(second.id)
+    h.handle.refreshPlacement?.()
+    expect(h.dialog.querySelectorAll('iframe')).toHaveLength(2)
+    expect(first.preview).toHaveBeenCalledTimes(2)
+    h.button('選用這份').click()
+    expect(h.dialog.querySelectorAll('iframe')).toHaveLength(1)
+    expect(h.onInsert).not.toHaveBeenCalled()
+    h.button('插入區塊').click()
+    expect(h.onInsert).toHaveBeenCalledWith(first.id, undefined)
+  })
+
   it('browses matching previews without inserting, skips replaced definitions and keeps placement', () => {
     const block = { id: 'card', label: '春季課程', preview: vi.fn(() => sample) }
     const stale = { id: 'stale', label: '已移除', preview: vi.fn(() => sample) }
@@ -199,7 +310,9 @@ describe('block preview dialog', () => {
       const insert = h.button('插入區塊')
       insert.click()
       expect(h.dialog.open).toBe(true)
-      expect(h.dialog.querySelector('[role=status]')?.textContent).toContain('重新選擇插入位置')
+      expect(
+        h.dialog.querySelector('.sigil-block-preview-message[role=status]')?.textContent,
+      ).toContain('重新選擇插入位置')
       expect(insert.disabled).toBe(true)
       expect(document.activeElement).toBe(h.button('關閉'))
       insert.click()
@@ -212,7 +325,9 @@ describe('block preview dialog', () => {
     })
     const h = mountPreview({ block: { id: 'bad', label: 'Bad', preview } })
     expect(h.dialog.open).toBe(true)
-    expect(h.dialog.querySelector('[role=status]')?.textContent).toBe('無法顯示此區塊的預覽。')
+    expect(h.dialog.querySelector('.sigil-block-preview-message[role=status]')?.textContent).toBe(
+      '無法顯示此區塊的預覽。',
+    )
     expect(h.button('插入區塊').disabled).toBe(true)
     expect(document.activeElement).toBe(h.button('關閉'))
     expect(preview).toHaveBeenCalledOnce()

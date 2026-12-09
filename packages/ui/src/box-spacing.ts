@@ -117,6 +117,40 @@ export function readBoxSpacing(
   return sides
 }
 
+export function batchBoxSpacingChanges(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  property: BoxProperty,
+  values: Partial<Record<BoxSide, string>>,
+  current = readBoxSpacing(node, device, property),
+): Style {
+  const patch: Style = {}
+  const names = Object.keys(layer(node, device) ?? {})
+  for (const side of boxSides) {
+    const value = values[side]
+    if (!value || current[side].value === value) continue
+    const key = `${property}-${side}`
+    for (const name of names) {
+      if (name !== key && name.toLowerCase() === key) patch[name] = ''
+    }
+    patch[key] = value
+  }
+  return patch
+}
+
+export function batchBoxSpacingInheritance(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  property: BoxProperty,
+): Style | undefined {
+  if (device === 'desktop') return {}
+  const names = Object.keys(layer(node, device) ?? {})
+  if (names.some((name) => name.toLowerCase() === 'all')) return
+  return Object.fromEntries(
+    names.filter((name) => isBoxSpacingDeclaration(name, property)).map((name) => [name, '']),
+  )
+}
+
 function setDeclaration(
   engine: Engine,
   id: string,

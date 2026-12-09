@@ -163,6 +163,16 @@ describe('尋找與取代對話框', () => {
       }),
     )
     expect(visited).toHaveLength(3)
+    continuation!.previous!('last', 0)
+    expect(visited.at(-1)).toEqual(['first', 4])
+    engine.update('first', { content: '晚春天・夏天' })
+    continuation!.previous!('first', 4)
+    expect(visited.at(-1)).toEqual(['first', 1])
+    continuation!.previous!('first', 1)
+    expect(resumed).toHaveBeenLastCalledWith(
+      expect.objectContaining({ editedNodeId: 'first', reachedStart: true }),
+    )
+    expect(visited).toHaveLength(5)
   })
 
   it('容器被移除時解除取代確認，範圍相同 ID 重現仍須手動選擇範圍', async () => {
@@ -416,6 +426,29 @@ describe('尋找與取代對話框', () => {
     expect(ui.button('reveal').disabled).toBe(false)
   })
 
+  it('元件批次勾選略過相同取代值，修改草稿後會重算可取代與已勾選數量', () => {
+    const ui = fixture([{ id: 'title', type: 'text', content: 'Tea tea TEA' }], {
+      initialQuery: 'Tea',
+    })
+    const group = ui.dialog.querySelector('.sigil-page-text-pick-group')!
+    ui.input(ui.replacement, 'tea')
+    ui.button('pick').click()
+    ui.button('pick-component').click()
+    expect(group.textContent).toContain('此元件已勾選 2 / 2 處')
+    expect(ui.rows().map((row) => row.getAttribute('aria-selected'))).toEqual([
+      'true',
+      'false',
+      'true',
+    ])
+    expect(ui.rows()[1]?.getAttribute('aria-disabled')).toBe('true')
+    ui.input(ui.replacement, 'Tea')
+    expect(group.textContent).toContain('此元件已勾選 1 / 2 處')
+    expect(ui.button('pick-component').disabled).toBe(false)
+    ui.button('clear-component').click()
+    expect(group.textContent).toContain('此元件已勾選 0 / 2 處')
+    expect(ui.engine.canUndo()).toBe(false)
+  })
+
   it('確認顯示可寫筆數，空取代可刪除全部命中並一次復原，外層與鎖定內容保留', async () => {
     const ui = fixture()
     const tree = ui.engine.getTree()
@@ -498,7 +531,14 @@ describe('尋找與取代對話框', () => {
     const review = ui.dialog.querySelector<HTMLOListElement>('[aria-label="取代預覽"]')!
     expect(ui.list.hidden).toBe(true)
     expect(review.children).toHaveLength(30)
-    expect(review.firstElementChild).toHaveProperty('textContent', 'Tea 2原文Tea 2取代後TEA 2')
+    expect(review.firstElementChild?.querySelector('.sigil-page-text-name')).toHaveProperty(
+      'textContent',
+      'Tea 2',
+    )
+    expect(review.firstElementChild?.querySelector('.sigil-page-text-comparison')).toHaveProperty(
+      'textContent',
+      '原文Tea 2取代後TEA 2',
+    )
     expect(ui.button('confirm').textContent).toBe('確認取代 32 處')
     ui.button('next').click()
     expect(document.activeElement).toBe(review)
@@ -511,6 +551,27 @@ describe('尋找與取代對話框', () => {
     expect(review.hidden).toBe(true)
     expect(ui.list.getAttribute('aria-activedescendant')).toBe(last)
     expect(ui.engine.getTree().children?.[33]?.content).toBe('Tea 33')
+  })
+
+  it('所選項目的預覽可全部略過，重新勾選後只套用那一處', () => {
+    const ui = fixture([children[0]!])
+    ui.input(ui.replacement, '夏令營')
+    ui.button('pick').click()
+    ui.key(ui.list, ' ', { code: 'Space' })
+    ui.key(ui.list, 'ArrowDown')
+    ui.key(ui.list, ' ', { code: 'Space' })
+    ui.button('replace_picked').click()
+    const [first, second] = ui.dialog.querySelectorAll<HTMLInputElement>('[data-review-index]')
+    first!.click()
+    second!.click()
+    expect(ui.button('confirm').disabled).toBe(true)
+    expect(ui.status.textContent).toContain('將套用 0 處')
+    expect(ui.engine.getTree().children?.[0]?.content).toBe('春天・春天')
+    second!.click()
+    expect(ui.button('confirm').textContent).toBe('確認取代所選 1 處')
+    ui.button('confirm').click()
+    expect(ui.engine.getTree().children?.[0]?.content).toBe('春天・夏令營')
+    expect(ui.rows()).toHaveLength(1)
   })
 
   it('組字時不查詢、關閉或取代，完成時只通知一次並保留大小寫與語系切換中的輸入', () => {

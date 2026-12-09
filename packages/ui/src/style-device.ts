@@ -1,5 +1,4 @@
 import {
-  createClearStylePatch,
   createId,
   createStylePatch,
   findNode,
@@ -47,11 +46,6 @@ export function updateDeviceStyle(
   const style = device === 'desktop' ? node.style : node.responsiveStyles?.[device]
   if ((style?.[property] ?? '') === value) return
   engine.update(id, createStylePatch(device, property, value))
-}
-
-export function clearDeviceStyles(engine: Engine, id: string, device: ResponsiveDevice): void {
-  if (!findNode(engine.getTree(), id)) return
-  engine.update(id, createClearStylePatch(device))
 }
 
 export function deviceLabel(device: ResponsiveDevice, i18n?: I18n): string {

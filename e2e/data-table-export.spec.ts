@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
 import { readRangePaste, readTablePaste } from '../packages/ui/src/data-table-dialog-paste.js'
 
 for (const touch of [false, true]) {
@@ -114,6 +115,145 @@ for (const touch of [false, true]) {
       await expect(firstRoom).toHaveText(originalRoom!)
       await use(action('apply'))
       await expect(firstRoom).toHaveText(workshop)
+    })
+
+    test('imports a CSV and a TSV file into the draft and downloads the edited CSV', async ({
+      page,
+    }, info) => {
+      await page.goto('/fixtures/viewport-sdk.html?data-table')
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const headers = table.getByRole('columnheader')
+      await expect(headers).toHaveText(['Time', 'Session', 'Room'])
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const action = (name: string) => dialog.locator(`[data-data-table-action="${name}"]`)
+      const file = dialog.locator('input[type="file"]')
+      const source = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
+      const format = dialog.getByRole('combobox', { name: 'Data format' })
+      const preview = dialog.locator('[data-data-table-paste-preview]')
+
+      await use(action('paste'))
+      await page.evaluate(() => {
+        const state = window as Window & { releaseSpreadsheetFile?: () => Promise<void> }
+        const read = File.prototype.arrayBuffer
+        File.prototype.arrayBuffer = function () {
+          return new Promise<ArrayBuffer>((resolve) => {
+            state.releaseSpreadsheetFile = async () => {
+              File.prototype.arrayBuffer = read
+              delete state.releaseSpreadsheetFile
+              resolve(await read.call(this))
+            }
+          })
+        }
+      })
+      await file.setInputFiles({
+        name: 'delayed.csv',
+        mimeType: 'text/csv',
+        buffer: Buffer.from('Session,Notes\nOld session,Old notes'),
+      })
+      await expect(dialog.getByText('Reading file…')).toBeVisible()
+      await expect(action('use-paste')).toBeDisabled()
+      await source.fill('Time\tNotes\n10:00\tExisting input')
+      await page.evaluate(async () => {
+        await (
+          window as unknown as { releaseSpreadsheetFile: () => Promise<void> }
+        ).releaseSpreadsheetFile()
+      })
+      await expect(source).toHaveValue('Time\tNotes\n10:00\tExisting input')
+      await expect(format).toHaveValue('tsv')
+      await file.setInputFiles({
+        name: 'broken.csv',
+        mimeType: 'text/csv',
+        buffer: Buffer.from([0xc3, 0x28]),
+      })
+      await expect(dialog.getByText(/encoding could not be read/)).toBeVisible()
+      await expect(source).toHaveValue('Time\tNotes\n10:00\tExisting input')
+      await expect(action('use-paste')).toBeDisabled()
+      await file.setInputFiles({
+        name: 'empty.tsv',
+        mimeType: 'text/tab-separated-values',
+        buffer: Buffer.alloc(0),
+      })
+      await expect(dialog.getByText('The file is empty.')).toBeVisible()
+      await expect(source).toHaveValue('Time\tNotes\n10:00\tExisting input')
+      await expect(action('use-paste')).toBeDisabled()
+      await file.setInputFiles({
+        name: 'unclosed.csv',
+        mimeType: 'text/csv',
+        buffer: Buffer.from('Session,Notes\n"Unclosed quote'),
+      })
+      await expect(dialog.getByText('Check the quotation marks on line 2.')).toBeVisible()
+      await expect(action('use-paste')).toBeDisabled()
+
+      await file.setInputFiles({
+        name: 'Workshops.CSV',
+        mimeType: 'text/csv',
+        buffer: Buffer.from(
+          '\uFEFFSession,Notes\r\n"木刻,上午","第一行\r\n第二行"\r\n=1+2,"備註 ""引用"""',
+        ),
+      })
+      await expect(format).toHaveValue('csv')
+      await expect(dialog.getByText('Loaded Workshops.CSV')).toBeVisible()
+      await expect(preview.getByRole('columnheader')).toHaveText(['Session', 'Notes'])
+      await expect(preview.getByRole('cell').first()).toHaveText('木刻,上午')
+      await expect(preview.getByRole('cell').nth(1)).toHaveText('第一行\n第二行', {
+        useInnerText: true,
+      })
+      await expect(headers).toHaveText(['Time', 'Session', 'Room'])
+      if (info.project.name === 'chromium') {
+        await preview.scrollIntoViewIfNeeded()
+        await info.attach(touch ? 'csv-import-320' : 'csv-import-desktop', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+      }
+
+      await use(action('use-paste'))
+      await expect(headers).toHaveText(['Time', 'Session', 'Room'])
+      await use(action('paste'))
+      await use(dialog.getByRole('button', { name: 'Update cells', exact: true }))
+      await dialog.getByRole('spinbutton', { name: 'Start at row' }).fill('2')
+      await dialog.getByRole('combobox', { name: 'Start at column' }).selectOption('1')
+      await file.setInputFiles({
+        name: 'Notes.tsv',
+        mimeType: 'text/tab-separated-values',
+        buffer: Buffer.from('\uFEFF"新版備註"\r\n"追加說明"', 'utf16le'),
+      })
+      await expect(format).toHaveValue('tsv')
+      await expect(preview.locator('tbody').getByRole('cell')).toHaveText(['新版備註', '追加說明'])
+      await use(action('use-paste'))
+      await use(action('copy-data'))
+      const download = page.waitForEvent('download')
+      await use(action('download-csv'))
+      const exported = await download
+      expect(exported.suggestedFilename()).toBe('sigil-Workshop timetable.csv')
+      const path = info.outputPath('workshop.csv')
+      await exported.saveAs(path)
+      const csv = await readFile(path, 'utf8')
+      expect(csv.charCodeAt(0)).toBe(0xfeff)
+      expect(readTablePaste(csv, 'csv')).toEqual({
+        ok: true,
+        headers: ['Session', 'Notes'],
+        rows: [
+          ['木刻,上午', '第一行\n第二行'],
+          ["'=1+2", '新版備註'],
+          ['', '追加說明'],
+        ],
+      })
+      await use(action('copy-back'))
+      await expect(headers).toHaveText(['Time', 'Session', 'Room'])
+      await use(action('apply'))
+      await expect(headers).toHaveText(['Session', 'Notes'])
+      await expect(table.locator('tbody tr')).toHaveCount(3)
+      await expect(table.locator('tbody tr').nth(1).locator('td')).toHaveText(['=1+2', '新版備註'])
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.undo()
+      })
+      await expect(headers).toHaveText(['Time', 'Session', 'Room'])
     })
   })
 }

@@ -2,7 +2,8 @@ import {
   createTypeRegistry,
   getEffectiveStyle,
   mobileImageFallback,
-  mobileSourceUrl,
+  findResponsivePictureSource,
+  readResponsiveImageSource,
   type ComponentNode,
   type RichTextResolver,
   type TypeRegistry,
@@ -15,7 +16,7 @@ import { attribute } from './link-destination.js'
 export interface TemplateCardSummary {
   title: string
   detail: string
-  image?: { desktop: string; mobile?: string; alt: string }
+  image?: { desktop: string; tablet?: string; mobile?: string; alt: string }
 }
 
 const defaultRegistry = createTypeRegistry()
@@ -91,7 +92,7 @@ export function templateCardSummary(
     node: ComponentNode,
     inherited: SummaryVisibility,
     group?: Copy,
-    mobileSource?: ComponentNode,
+    responsivePicture?: ComponentNode,
   ): void {
     remaining--
     const visibility = summaryVisibility(node, inherited)
@@ -107,12 +108,19 @@ export function templateCardSummary(
       const alt = excerpt(attribute(node, 'alt') ?? '', 120)
       const desktop = attribute(node, 'src')?.trim()
       if (!image && desktop) {
-        const mobile =
-          visible.includes('mobile') &&
-          mobileSource &&
-          !richText?.supports(mobileSource) &&
-          mobileSourceUrl(mobileSource)
-        image = { desktop, alt, ...(mobile && mobile !== desktop ? { mobile } : {}) }
+        image = { desktop, alt }
+        for (const device of ['tablet', 'mobile'] as const) {
+          const source = responsivePicture && findResponsivePictureSource(responsivePicture, device)
+          const url = readResponsiveImageSource(source)?.url
+          if (
+            source &&
+            visible.includes(device) &&
+            url &&
+            url !== desktop &&
+            !richText?.supports(source)
+          )
+            image[device] = url
+        }
       }
       if (group && alt && group.text.length < textBudget) group.text += ' ' + alt + ' '
       return
@@ -152,7 +160,7 @@ export function templateCardSummary(
           child,
           visibility,
           textElement ? group : inheritedGroup,
-          child === picture ? node.children?.[0] : undefined,
+          child === picture ? node : undefined,
         )
       if (closedDetails) break
     }

@@ -23,11 +23,12 @@ it('keeps the native range when a mark is pressed and exposes the current state 
   })
   try {
     controls.translate()
-    controls.show('開場', false)
+    controls.show('開場', 'single')
     expect(dock.querySelector('[data-inline-mark]')).toBeNull()
-    controls.setTextMarks({ strong: true, em: false })
+    controls.setTextMarks({ strong: true, em: false, u: false, s: false, mark: false, clear: true })
     const bold = dock.querySelector<HTMLButtonElement>('[aria-label="粗體"]')!
     const italic = dock.querySelector<HTMLButtonElement>('[aria-label="斜體"]')!
+    const clear = dock.querySelector<HTMLButtonElement>('[aria-label="清除格式"]')!
     expect(bold.getAttribute('aria-pressed')).toBe('true')
     expect(italic.getAttribute('aria-pressed')).toBe('false')
     expect(bold.getAttribute('aria-keyshortcuts')).toBe('Control+b Meta+b')
@@ -60,18 +61,24 @@ it('keeps the native range when a mark is pressed and exposes the current state 
 
     controls.setComposing(true)
     italic.click()
+    clear.click()
     expect(toggleTextMark).toHaveBeenCalledTimes(2)
     controls.setComposing(false)
+    expect(clear.getAttribute('aria-label')).toBe('Clear formatting')
+    clear.click()
+    expect(toggleTextMark).toHaveBeenLastCalledWith('clear')
     italic.focus()
-    controls.setTextMarks({ strong: false, em: null })
+    controls.setTextMarks({ strong: false, em: null, u: null, s: null, mark: null })
     expect(dock.querySelector('[aria-label="Italic"]')).toBeNull()
+    expect(clear.isConnected).toBe(false)
     expect(bold.getAttribute('aria-pressed')).toBe('false')
     expect(document.activeElement).toBe(dock.querySelector('[data-finish-editing]'))
     italic.click()
+    clear.click()
     controls.hide()
     bold.click()
-    expect(toggleTextMark).toHaveBeenCalledTimes(2)
-    controls.show('下一段', false)
+    expect(toggleTextMark).toHaveBeenCalledTimes(3)
+    controls.show('下一段', 'single')
     expect(dock.querySelector('[data-inline-mark]')).toBeNull()
   } finally {
     controls.destroy()

@@ -20,7 +20,63 @@ function row(
   return { id, targetId: 'card', path: '海報 › 活動資訊', excerpt: '場次 ' + id, before, after }
 }
 
-function create(scan: Options['scan'], options: Partial<Options> = {}) {
+it('在對照畫面保留所點的裝置，標示無相符與重複的文字', async () => {
+  const mount = document.createElement('div')
+  document.body.append(mount)
+  const desktop = { device: 'desktop', width: 1024, height: 640 } as const
+  const tablet = { device: 'tablet', width: 768, height: 640 } as const
+  const mobile = { device: 'mobile', width: 375, height: 640 } as const
+  const original: ContrastRow = {
+    id: 'desktop-0',
+    targetId: 'card',
+    path: '頁面 › 交通資訊',
+    excerpt: '交通資訊',
+    after: rated(2.324),
+    viewport: desktop,
+  }
+  const repeated = [1, 2].map((id) => ({
+    ...original,
+    id: `tablet-${id}`,
+    after: rated(7),
+    viewport: tablet,
+  }))
+  const onReveal = vi.fn()
+  const panel = createPageColorContrastPanel(mount, {
+    mode: 'page',
+    viewports: [desktop, tablet, mobile],
+    scan: async () => [original, ...repeated],
+    canEditColor: () => true,
+    onBack: vi.fn(),
+    onReveal,
+  })
+  cleanups.push(() => {
+    panel.destroy()
+    mount.remove()
+  })
+  await vi.waitFor(() => expect(panel.isScanning()).toBe(false))
+  const opener = mount.querySelector<HTMLButtonElement>('[data-contrast-action=compare]')!
+  opener.click()
+  const result = (device: string) =>
+    mount.querySelector<HTMLElement>(`[data-comparison-device="${device}"]`)!
+  expect(result('desktop').textContent).toContain('2.32:1')
+  expect(result('tablet').textContent).toContain('有重複文字，無法唯一比對')
+  expect(result('tablet').querySelector('button')).toBeNull()
+  expect(result('mobile').textContent).toContain('此尺寸無相符文字')
+  expect(result('mobile').querySelector('button')).toBeNull()
+  result('desktop').querySelector<HTMLButtonElement>('[data-contrast-action=color]')!.click()
+  expect(onReveal).toHaveBeenCalledExactlyOnceWith(
+    original,
+    expect.objectContaining({ comparison: original }),
+    'color',
+  )
+  expect(panel.closeComparison()).toBe(true)
+  expect(document.activeElement).toBe(mount.querySelector('[data-contrast-action=compare]'))
+})
+
+function create(
+  scan: Options['scan'],
+  options: Partial<Extract<Options, { mode?: undefined }>> = {},
+) {
   const mount = document.createElement('div')
   document.body.append(mount)
   const onReveal = vi.fn()
@@ -70,6 +126,33 @@ it('依換色後的實際門檻分類、顯示前後值與人工原因，並可�
   expect(h.rows()[0]!.textContent).toContain('4.5:1 → 3:1')
   expect(h.panel.lastControl()).toBe(h.find('在預覽中查看'))
   expect(scan).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  { sameSize: false, duplicates: false, notice: '量測尺寸有變' },
+  { sameSize: true, duplicates: true, notice: '未找到可唯一對照的文字' },
+])('只在原文字可唯一辨認且尺寸相符時比較舊數值', async ({ sameSize, duplicates, notice }) => {
+  const mount = document.createElement('div')
+  document.body.append(mount)
+  const old = { ...row('previous', rated(6), rated(2)), excerpt: '活動資訊', before: undefined }
+  const current = { ...old, id: 'current', after: rated(8) }
+  const panel = createPageColorContrastPanel(mount, {
+    mode: 'page',
+    comparePrevious: sameSize,
+    resume: { query: '活動資訊', filter: 'fail', sample: { row: old, unique: true } },
+    scan: async () => (duplicates ? [current, { ...current, id: 'duplicate' }] : [current]),
+    onBack: vi.fn(),
+    onReveal: vi.fn(),
+  })
+  cleanups.push(() => {
+    panel.destroy()
+    mount.remove()
+  })
+  await vi.waitFor(() => expect(panel.isScanning()).toBe(false))
+  expect(mount.querySelector('.sigil-pc-contrast-recheck')?.textContent).toContain(notice)
+  expect(mount.querySelector<HTMLInputElement>('input[type=search]')?.value).toBe('活動資訊')
+  expect(mount.querySelector('[data-contrast-side=before]')).toBeNull()
+  expect(mount.querySelectorAll('[data-contrast-status=pass]')).toHaveLength(duplicates ? 2 : 1)
 })
 
 it('分批顯示長清單並保留焦點，切換語言沿用相同報告', async () => {

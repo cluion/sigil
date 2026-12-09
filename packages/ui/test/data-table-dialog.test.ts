@@ -35,7 +35,7 @@ function setup(
   const order: string[] = []
   const onApplied = vi.fn(() => order.push('applied')),
     onClose = vi.fn(() => order.push('closed'))
-  const handle = openDataTableDialog({
+  const dialogOptions = {
     engine,
     mount,
     trigger,
@@ -44,7 +44,9 @@ function setup(
     onApplied,
     onClose,
     ...options,
-  })
+  }
+  const handle = openDataTableDialog(dialogOptions)
+  const handles = [handle]
   const dlg = mount.querySelector('dialog')!
   const field = (sel: string) => dlg.querySelector<HTMLTextAreaElement>(sel)!
   const action = (name: string) =>
@@ -63,7 +65,7 @@ function setup(
       .children!.at(-1)!
       .children!.map((row) => row.children!.map((cell) => cell.content ?? ''))
   clean.push(() => {
-    handle.close()
+    for (const opened of handles) opened.close()
     mount.remove()
     engine.destroy()
   })
@@ -85,6 +87,10 @@ function setup(
     onClose,
     order,
     handle,
+    reopen() {
+      handles.push(openDataTableDialog(dialogOptions))
+      return mount.querySelector('dialog')!
+    },
     id,
   }
 }
@@ -132,9 +138,54 @@ describe('spreadsheet clipboard data', () => {
       error: { reason: 'width', line: 2, expected: 2, actual: 1 },
     })
   })
+  it('swaps source rows and columns after parsing quotes and validates the rotated headers', () => {
+    const source = 'Time\t10:00\t\nNote\t"Paper\nfolds"\t"<tag>"'
+    const expected = [
+      ['10:00', 'Paper\nfolds'],
+      ['', '<tag>'],
+    ]
+    expect(readRangePaste(source, 'tsv', true)).toEqual({
+      ok: true,
+      rows: [['Time', 'Note'], ...expected],
+    })
+    expect(readTablePaste(source, 'tsv', true)).toEqual({
+      ok: true,
+      headers: ['Time', 'Note'],
+      rows: expected,
+    })
+    expect(readTablePaste('Time,10:00\n,Studio A', 'csv', true)).toEqual({
+      ok: false,
+      error: { reason: 'header', column: 2 },
+    })
+    expect(readTablePaste('Time\nNote', 'tsv', true)).toEqual({
+      ok: false,
+      error: { reason: 'body' },
+    })
+    expect(readRangePaste('Time,10:00\nNote', 'csv', true)).toEqual({
+      ok: false,
+      error: { reason: 'width', line: 2, expected: 2, actual: 1 },
+    })
+  })
 })
 
 describe('editing a data table', () => {
+  it('keeps the host value when a fill preview becomes stale before staging', () => {
+    const x = setup(3, 3, [0, 0])
+    x.edit(x.cell(0, 0), '')
+    x.header(0).focus()
+    x.action('arrange').click()
+    x.arrange('fill').click()
+    x.edit(x.field('.sigil-dt-fill textarea'), 'Studio A')
+    expect(x.action('fill-draft').disabled).toBe(false)
+    x.engine.update(x.id, { content: 'Studio B' })
+    expect(x.action('fill-draft').disabled).toBe(true)
+    x.action('fill-draft').click()
+    expect(x.dlg.querySelector('[role=alert]')?.textContent).toContain('The table changed')
+    x.action('reload').click()
+    expect(x.cell(0, 0).value).toBe('Studio B')
+    expect(x.values()[0]?.[0]).toBe('Studio B')
+  })
+
   it('blocks a previewed sort if the host changes the table, then shows the latest rows on reload', () => {
     const x = setup(3, 3, [0, 0])
     x.action('arrange').click()
@@ -202,6 +253,54 @@ describe('editing a data table', () => {
     )
     expect(writer).toHaveBeenCalledWith('Header 1\tHeader 2\r\nLocal draft\t0/1\r\n1/0\t1/1')
     expect(x.values()[0]?.[0]).toBe('Host revision')
+  })
+  it('recovers a suspended draft for copying when its source changed while closed', async () => {
+    const writer = vi.spyOn(window.navigator.clipboard, 'writeText').mockResolvedValue(undefined)
+    clean.push(() => writer.mockRestore())
+    const x = setup(2, 2, [0, 0])
+    x.edit(x.cell(0, 0), 'Suspended draft')
+    x.action('suspend').click()
+    expect(x.dlg.isConnected).toBe(false)
+    expect(x.values()[0]?.[0]).toBe('0/0')
+
+    x.engine.update(x.id, { content: 'Updated by host' })
+    const dialog = x.reopen()
+    const action = (name: string) =>
+      dialog.querySelector<HTMLButtonElement>(`[data-data-table-action="${name}"]`)!
+    const cell = dialog.querySelector<HTMLTextAreaElement>(
+      '[data-data-table-row="0"][data-data-table-column="0"]',
+    )!
+    expect(cell.value).toBe('Suspended draft')
+    expect(action('apply').disabled).toBe(true)
+    x.engine.update('elsewhere', { content: 'Unrelated edit' })
+    expect(action('apply').disabled).toBe(true)
+    action('copy-data').click()
+    action('copy-tsv').click()
+    await vi.waitFor(() =>
+      expect(writer).toHaveBeenCalledWith('Header 1\tHeader 2\r\nSuspended draft\t0/1\r\n1/0\t1/1'),
+    )
+    action('reload').click()
+    expect(action('apply').disabled).toBe(false)
+    expect(dialog.querySelector<HTMLTextAreaElement>('[data-data-table-row="0"]')?.value).toBe(
+      'Updated by host',
+    )
+    expect(x.values()[0]?.[0]).toBe('Updated by host')
+  })
+  it('keeps editing open when the browser cannot save a checkpoint', () => {
+    const storage = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('Storage is full', 'QuotaExceededError')
+    })
+    clean.push(() => storage.mockRestore())
+    const x = setup(2, 2, undefined, { workspaceSessionStorageKey: 'table-checkpoint-test' })
+    x.edit(x.cell(0, 0), 'Keep this input')
+    x.action('suspend').click()
+    expect(x.dlg.open).toBe(true)
+    expect(x.cell(0, 0).value).toBe('Keep this input')
+    expect(x.dlg.querySelector('[role=alert]')?.textContent).toContain(
+      'Could not keep the table draft',
+    )
+    expect(x.action('copy-data').disabled).toBe(false)
+    expect(x.values()[0]?.[0]).toBe('0/0')
   })
   it('previews ranged changes past the visible pages and keeps existing cell IDs', () => {
     const x = setup(7, 7, [5, 4])

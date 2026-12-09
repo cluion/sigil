@@ -1,6 +1,7 @@
-import { createId, type I18n } from '@cluion/sigil-core'
+import { createId, type I18n, type PageLinkCatalog } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { destination, linkKind } from './link-destination.js'
+import { createPageLinkAction } from './page-link-picker.js'
 
 import type { InlineLinkSection } from './inline-link-sections.js'
 
@@ -8,6 +9,7 @@ interface TextLinkDialogOptions {
   i18n?: I18n
   text: string
   sectionChoices?(): readonly InlineLinkSection[]
+  linkPages?: PageLinkCatalog
   onApply(href: string, newTab: boolean, targetId?: string): boolean
   onApplied?(): void
   onCancel(): void
@@ -131,7 +133,20 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
   footer.append(cancel, apply)
   const controls = doc.createElement('div')
   controls.className = 'sigil-link-options'
+  const events = new AbortController()
   if (options.sectionChoices) controls.append(switchDestination)
+  const pagePicker =
+    options.linkPages &&
+    createPageLinkAction(doc, options.linkPages, options.i18n, events.signal, (href) => {
+      if (closed || choosingSection) return
+      input.value = href
+      newTab.disabled = false
+      problem = undefined
+      input.removeAttribute('aria-invalid')
+      translate()
+      input.focus()
+    })
+  if (pagePicker) controls.append(pagePicker)
   controls.append(tabLabel)
   form.append(address, input, sectionField, error, controls, footer)
   dialog.append(style, title, selection, form)
@@ -200,6 +215,7 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
   function destroy() {
     if (closed) return
     closed = true
+    events.abort()
     unsubscribe()
     if (dialog.open) dialog.close()
     dialog.remove()
@@ -223,6 +239,7 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
     if (filterField.hidden) filterField.remove()
     else address.before(filterField)
     input.hidden = tabLabel.hidden = choosingSection
+    if (pagePicker) pagePicker.hidden = choosingSection
     sectionField.hidden = !choosingSection
     apply.disabled = choosingSection && !section.value
     problem = undefined

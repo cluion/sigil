@@ -40,14 +40,16 @@ function fixture(nodes: ComponentNode[], options: Partial<PageColorDialogOptions
   const source = dialog.querySelector('select')!
   const input = dialog.querySelector<HTMLInputElement>('[type=text]')!
   const picker = dialog.querySelector<HTMLInputElement>('[type=color]')!
-  const search = dialog.querySelector<HTMLInputElement>('[type=search]')!
+  const search = dialog.querySelector<HTMLInputElement>('.sigil-pc-tools [type=search]')!
   const apply = dialog.querySelector<HTMLButtonElement>('.sigil-pc-primary')!
   const count = dialog.querySelector('.sigil-pc-count')!
   const rows = () => [...dialog.querySelectorAll<HTMLInputElement>('[data-color-use]')]
   const row = (id: string, property = 'color') =>
     rows().find((input) => input.dataset.nodeId === id && input.dataset.property === property)!
   const button = (text: string) =>
-    [...dialog.querySelectorAll('button')].find((button) => button.textContent === text)!
+    [...dialog.querySelectorAll('button')].find(
+      (button) => button.textContent === text || button.getAttribute('aria-label') === text,
+    )!
   return {
     engine,
     mount,
@@ -252,6 +254,44 @@ describe('全頁換色對話框', () => {
     expect(document.activeElement).toBe(ui.trigger)
     expect(ui.onClose).toHaveBeenCalledExactlyOnceWith(0)
     expect(ui.engine.canUndo()).toBe(false)
+  })
+
+  it('勾選新項目會清除重做紀錄，宿主鎖定宣告後無法復原至過期範圍', async () => {
+    const ui = fixture([node('title', '#123'), node('label', '#123'), node('other', '#456')], {
+      initialColor: '#123',
+    })
+    const undo = ui.button('復原勾選')
+    const redo = ui.button('重做勾選')
+    const original = ui.engine.getTree()
+    ui.row('title').click()
+    undo.click()
+    expect(ui.row('title').checked).toBe(true)
+    expect(redo.disabled).toBe(false)
+    ui.row('label').click()
+    expect(redo.disabled).toBe(true)
+    expect(ui.engine.getTree()).toBe(original)
+    expect(ui.engine.canUndo()).toBe(false)
+
+    ui.engine.update('title', { name: 'New title' })
+    await Promise.resolve()
+    expect(undo.disabled).toBe(false)
+    undo.focus()
+    ui.engine.update('label', { locked: true })
+    await Promise.resolve()
+    expect(undo.disabled).toBe(true)
+    expect(redo.disabled).toBe(true)
+    expect(ui.row('label').disabled).toBe(true)
+    expect(ui.row('label').checked).toBe(false)
+    expect(ui.apply.textContent).toBe('確認更新後的範圍')
+    expect(document.activeElement).toBe(ui.source)
+
+    ui.row('title').click()
+    expect(undo.disabled).toBe(false)
+    ui.source.value = '#445566'
+    ui.source.dispatchEvent(new Event('change'))
+    expect(ui.row('other').checked).toBe(true)
+    expect(undo.disabled).toBe(true)
+    expect(redo.disabled).toBe(true)
   })
 
   it('預覽完整勾選範圍，切換前後與語言後仍可返回原清單或套用一次', async () => {

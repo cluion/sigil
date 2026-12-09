@@ -93,7 +93,7 @@ it('previews exactly the one-step style edit, without changing the model, live c
   const initialCss = live.style.cssText
   const selected = node('card')
   const copiedControl = preview.frame.contentDocument!.querySelector('input')!
-  await Promise.resolve()
+  await new Promise<void>((done) => requestAnimationFrame(() => done()))
   expect(ready).toHaveBeenCalledOnce()
   expect(preview.frame.style.width).toBe('437px')
   expect(copiedControl.value).toBe('Unsubmitted')

@@ -129,7 +129,7 @@ export function groupComponents(
   )
     return null
   if (!members.every((n) => canBeGrouped(n, richText, registry))) return null
-  const wrapper = createWrapper(members, options)
+  const wrapper = createGroupWrapper(members, options)
   if (!wrapper || tree !== engine.getTree() || engine.getSelection() !== startId) return null
 
   if (engine.wrapChildren) {
@@ -168,14 +168,14 @@ export function groupSelectedComponents(
     (options.expectedParentId !== undefined && group.parent.id !== options.expectedParentId)
   )
     return null
-  const wrapper = createWrapper(group.members, options)
+  const wrapper = createGroupWrapper(group.members, options)
   if (!wrapper || engine.getSelection() !== anchorId || engine.getTree() !== expectedRoot)
     return null
   engine.wrapSelectedChildren(expectedRoot, group.parent.id, ids, wrapper)
   return selectWrapper(engine, anchorId, group.parent.id, wrapper.id, group.members)
 }
 
-function createWrapper(members: readonly ComponentNode[], options: GroupOptions) {
+export function createGroupWrapper(members: readonly ComponentNode[], options: GroupOptions) {
   const { layout = 'flow', richText } = options
   const wrapper: ComponentNode = { id: createId(), type: 'section', tagName: 'div' }
   const name = options.name?.trim()

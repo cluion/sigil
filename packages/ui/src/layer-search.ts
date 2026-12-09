@@ -1,23 +1,47 @@
 import {
   createId,
   findNode,
+  readLinkOpening,
   type ComponentNode,
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { openContextMenu, type MenuActionItem } from './context-menu.js'
+import type { CommandPaletteItem } from './command-palette.js'
 import {
   normalizeSearchText as normalize,
   highlightSearchText as highlight,
   searchExcerpt as excerpt,
 } from './search-excerpt.js'
 import { attribute } from './link-destination.js'
+import {
+  inheritedVisibilitySource,
+  visibilityAlong,
+  visibilityEffect,
+  visibilityForChildren,
+  type AncestorVisibility,
+} from './device-visibility.js'
 import { isOpaqueComponent } from './component-name.js'
-import { findComponentPath } from './component-path.js'
+import { readPhotoImage } from './album-order.js'
+import { openLayerImageAltDialog } from './layer-image-alt-dialog.js'
+import { editableLink, openLayerLinkDialog, type SelectedLink } from './layer-link-dialog.js'
+import { openLayerLinkOpeningDialog } from './layer-link-opening-dialog.js'
+import { openLayerLockDialog } from './layer-lock-dialog.js'
+import { openLayerNamesDialog } from './layer-names-dialog.js'
+import { openLayerVisibilityDialog } from './layer-visibility-dialog.js'
+import { openLayerSelectionReview } from './layer-selection-review.js'
+import { collectPageImageAlts } from './page-image-alt.js'
+import { documentTag, findComponentPath, hasDocumentChildren } from './component-path.js'
 import { describeLayerScope, showLayerScopeName } from './layer-scope-name.js'
+import { createLayerSearchPresets, MAX_LAYER_SEARCH_NAME_LENGTH } from './layer-search-presets.js'
+import { samePinViewport, type SelectionPinViewport } from './selection-pins.js'
+import { deviceLabel } from './style-device.js'
 import type { LayersPanelOptions } from './layers.js'
+import type { LayerSearchGroup } from './sibling-transfer.js'
 import {
   createLayerSectionMatcher,
   indexLayerSections,
@@ -35,6 +59,49 @@ import {
 const PAGE_SIZE = 30
 type KindFilter = LayerKind | 'all'
 
+const stateLabels = {
+  all: ['所有狀態', 'All states'],
+  hidden: ['已隱藏', 'Hidden'],
+  locked: ['已鎖定', 'Locked'],
+  ancestorLocked: ['受上層鎖定', 'Locked by parent'],
+  ancestorHidden: ['受上層隱藏', 'Hidden by parent'],
+  device: ['依裝置隱藏', 'Hidden by device'],
+} as const
+type StateFilter = keyof typeof stateLabels
+type SearchCriteria = [query: string, kind: KindFilter, state: StateFilter, scope: string | null]
+type SearchPreset = [...SearchCriteria, targets?: readonly string[]]
+export type SavedLayerSearchCommand = CommandPaletteItem & { apply(): boolean }
+export interface LayerSearchViewport {
+  read(): SelectionPinViewport
+  restore(viewport: SelectionPinViewport): boolean
+}
+
+const savedSearchLabels = {
+  title: ['常用搜尋', 'Saved searches'],
+  save: ['儲存目前搜尋', 'Save current search'],
+  save_layers: ['儲存這批圖層', 'Save these layers'],
+  fixed_count: ['固定 {count} 個圖層', '{count} saved layers'],
+  fixed_scope: ['固定範圍 · {name}', 'Saved layers · {name}'],
+  exit_fixed: ['離開固定範圍', 'Leave saved layers'],
+  empty: ['尚未儲存圖層搜尋。', 'No saved layer searches.'],
+  remove: ['移除搜尋「{name}」', 'Remove search “{name}”'],
+  rename: ['重新命名搜尋「{name}」', 'Rename search “{name}”'],
+  rename_short: ['改名', 'Rename'],
+  name: ['搜尋名稱', 'Search name'],
+  name_hint: ['清空名稱可恢復原本的顯示方式。', 'Clear the name to show the search criteria.'],
+  save_name: ['儲存名稱', 'Save name'],
+  cancel: ['取消', 'Cancel'],
+  name_unavailable: ['目前無法儲存這筆搜尋的名稱。', 'The search name could not be saved.'],
+  remember_size: ['記住畫布尺寸', 'Remember canvas size'],
+  remember_named_size: ['記住「{name}」的畫布尺寸', 'Remember canvas size for “{name}”'],
+  size_unavailable: [
+    '目前無法更新這筆搜尋的畫布尺寸。',
+    'The canvas size for this search could not be updated.',
+  ],
+  missing: ['原搜尋容器已移除', 'Search container is missing'],
+  command: ['使用常用搜尋「{name}」', 'Run saved search “{name}”'],
+} as const
+
 export function layerDeviceSummary(node: ComponentNode, i18n?: I18n): string {
   const hiddenOn = node.hiddenOn
   if (!hiddenOn?.length) return ''
@@ -51,16 +118,36 @@ export function layerDeviceSummary(node: ComponentNode, i18n?: I18n): string {
 interface LayerSearchOptions {
   tree: HTMLElement
   i18n?: I18n
+  searchStorageKey?: string | false
+  searchViewport?: LayerSearchViewport
+  getDevice?: () => ResponsiveDevice
   labelForNode: (node: ComponentNode, root: boolean) => string
   richText?: Pick<RichTextResolver, 'supports'>
   onActivate: (id: string) => void
+  onRevealStateResult?: (id: string) => void
+  onRevealConstraintSource?: (id: string) => void
   onPreviewLayer?: LayersPanelOptions['onPreviewLayer']
   onShowTree?: () => void
   preserveSearchOnActivate?: () => boolean
   onSearchWithin?: (id: string) => boolean
+  canEditMatches?: () => boolean
+  canEditLinks?: boolean
+  canEditImageDescriptions?: boolean
+  canLockMatches?: boolean
+  getCanvasDocument?: LayersPanelOptions['getCanvasDocument']
+  acceptsImageAttribute?: LayersPanelOptions['acceptsImageAttribute']
   batch?: {
-    describe(ids: readonly string[]): { name: string; count: number } | undefined
-    select(ids: readonly string[], trigger: HTMLButtonElement): void
+    groups(
+      ids: readonly string[],
+      unlocking: boolean,
+    ): { groups: readonly LayerSearchGroup[]; preferred: string | undefined } | undefined
+    select(ids: readonly string[], key: string, trigger: HTMLButtonElement): void
+    unlock(
+      ids: readonly string[],
+      key: string,
+      trigger: HTMLButtonElement,
+      onApplied: (count: number) => void,
+    ): void
   }
 }
 
@@ -73,10 +160,19 @@ interface LayerMatch {
   excerpt: string
   href: string
   deviceVisibility: string
+  hidden: boolean
+  locked: boolean
+  source?: LayerConstraintSource
   section?: LayerSection
   sectionTerms: string[]
   group?: ResultGroup
 }
+
+type EditableMatch = { node: ComponentNode; path: string; link?: SelectedLink; imageId?: string }
+type MatchAction =
+  'rename' | 'visibility' | 'destination' | 'opening' | 'image-alt' | 'lock' | 'unlock'
+
+type LayerConstraintSource = { id: string; name: string; kind: 'locked' | 'hidden' }
 
 interface ResultGroup {
   count: number
@@ -113,15 +209,25 @@ function findLayers(
   root: ComponentNode,
   { sections, headingTitles }: ReturnType<typeof indexLayerSections>,
   terms: string[],
-  filter: KindFilter,
+  { kind: selectedKind, state }: { kind: KindFilter; state: StateFilter },
   limit: number,
   options: LayerSearchOptions,
-  within?: ComponentNode[],
+  area?: { path: readonly ComponentNode[]; members?: readonly ComponentNode[] },
+  targets?: ReadonlySet<string>,
 ) {
   const matches: LayerMatch[] = []
   const matchingIds: string[] = []
+  const editableMatches: EditableMatch[] = []
+  let lockedMatches = 0
+  const collectEditable = options.canEditMatches !== undefined
+  const collectNativeEdits = options.canEditLinks || options.canEditImageDescriptions
+  const unlocking = state === 'locked' && options.canLockMatches
   const counts = new Map<LayerKind, number>()
   const groups = new Map<string, ResultGroup>()
+  const sourceLabels = new Map<string, LayerConstraintSource>()
+  const device = options.getDevice?.() ?? 'desktop'
+  const checksVisibility = state === 'ancestorHidden'
+  const checksSource = checksVisibility || state === 'ancestorLocked'
   const foldedTitles = new Map<string, string>()
   function foldTitle(title: string): string {
     let folded = foldedTitles.get(title)
@@ -132,10 +238,58 @@ function findLayers(
     return folded
   }
   const inSection = createLayerSectionMatcher(foldTitle)
+  function blocksNativeDescendants(
+    node: ComponentNode,
+    managed = isOpaqueComponent(node, options),
+  ) {
+    const tag = documentTag(node)
+    return (
+      managed ||
+      tag.includes('-') ||
+      attribute(node, 'is') !== undefined ||
+      !hasDocumentChildren(tag)
+    )
+  }
+  function editableImageId(node: ComponentNode): string | undefined {
+    const tag = documentTag(node)
+    if (attribute(node, 'is') !== undefined) return
+    const image =
+      tag === 'picture' ? readPhotoImage(node, options) : tag === 'img' ? node : undefined
+    if (
+      image &&
+      !image.locked &&
+      !image.children?.length &&
+      attribute(image, 'is') === undefined &&
+      Object.keys(image.attributes ?? {}).filter((key) => key.toLowerCase() === 'alt').length <= 1
+    )
+      return image.id
+  }
   let total = 0
   let count = 0
-  function visit(node: ComponentNode, path: string, foldedPath: string): void {
+  function visit(
+    node: ComponentNode,
+    path: string,
+    foldedPath: string,
+    lockedParent?: ComponentNode,
+    ancestors: AncestorVisibility = {},
+    blockedNativeParent = false,
+  ): void {
+    const targeted = !targets || targets.has(node.id)
+    if (!targeted && !node.children?.length) return
     const name = options.labelForNode(node, node === root)
+    const effect =
+      checksVisibility && !ancestors.blocked ? visibilityEffect(node, device) : undefined
+    const sourceNode =
+      state === 'ancestorLocked' ? lockedParent : inheritedVisibilitySource(ancestors, effect)
+    let source = sourceNode && sourceLabels.get(sourceNode.id)
+    if (sourceNode && !source) {
+      source = {
+        id: sourceNode.id,
+        name: options.labelForNode(sourceNode, sourceNode === root),
+        kind: checksVisibility ? 'hidden' : 'locked',
+      }
+      sourceLabels.set(source.id, source)
+    }
     const managed = isOpaqueComponent(node, options)
     const kind = layerKind(node, options.richText)
     const kindLabel = layerResultKindLabel(node, kind, options.i18n)
@@ -162,12 +316,21 @@ function findLayers(
             htmlId,
             href,
             deviceVisibility,
+            source?.name,
             node.id,
           ].join(' '),
         )
       : ''
-    // At least one word must match the result itself. Paths and section titles can narrow it.
-    const matchesNode = !terms.length || terms.some((term) => searchable.includes(term))
+    // Paths and headings narrow matches to words found on the component or its source.
+    const matchesState =
+      state === 'all' ||
+      (state === 'device'
+        ? !!node.hiddenOn?.length
+        : state === 'ancestorLocked' || state === 'ancestorHidden'
+          ? !!source
+          : !!node[state])
+    const matchesNode =
+      targeted && matchesState && (!terms.length || terms.some((term) => searchable.includes(term)))
     const section = sections.get(node.id)
     const sectionTerms = matchesNode
       ? terms.filter((term) => !searchable.includes(term) && !foldedPath.includes(term))
@@ -175,10 +338,23 @@ function findLayers(
     if (matchesNode && sectionTerms.every((term) => inSection(section, term))) {
       total++
       counts.set(kind, (counts.get(kind) ?? 0) + 1)
-      const include = filter === 'all' || kind === filter
+      const include = selectedKind === 'all' || kind === selectedKind
       if (include) {
         count++
-        if (options.batch) matchingIds.push(node.id)
+        if (options.batch && !area?.members && !checksSource) matchingIds.push(node.id)
+        if (collectEditable && node !== root) {
+          if (lockedParent || (node.locked && !unlocking)) lockedMatches++
+          else {
+            const native = !unlocking && !managed && !blockedNativeParent
+            const link =
+              native && options.canEditLinks && kind === 'link' ? editableLink(node) : undefined
+            const imageId =
+              native && options.canEditImageDescriptions && kind === 'image'
+                ? editableImageId(node)
+                : undefined
+            editableMatches.push({ node, path, link, imageId })
+          }
+        }
       }
       const group =
         include && sections.size
@@ -212,25 +388,43 @@ function findLayers(
               : excerpt(snippet, terms),
           href: href === name ? '' : href,
           deviceVisibility,
+          hidden: !!node.hidden,
+          locked: !!node.locked,
+          source,
           section,
           sectionTerms,
           group,
         })
       }
     }
-    if (node.children?.length) {
+    if (!area?.members && node.children?.length) {
       const nextPath = path ? path + ' › ' + name : name
       const nextFoldedPath = foldedPath + ' ' + normalize(name)
-      for (const child of node.children) visit(child, nextPath, nextFoldedPath)
+      const nextLock =
+        lockedParent ??
+        (node.locked && (collectEditable || state === 'ancestorLocked') ? node : undefined)
+      const nextVisibility = visibilityForChildren(ancestors, node, effect)
+      const nextNativeBlock =
+        !!collectNativeEdits && (blockedNativeParent || blocksNativeDescendants(node, managed))
+      for (const child of node.children)
+        visit(child, nextPath, nextFoldedPath, nextLock, nextVisibility, nextNativeBlock)
     }
   }
-  if (within) {
-    const names = within.map((node) => options.labelForNode(node, node === root))
+  if (area) {
+    const names = area.path.map((node) => options.labelForNode(node, node === root))
     const path = names.join(' › ')
     const foldedPath = names.map(normalize).join(' ')
-    for (const child of within.at(-1)?.children ?? []) visit(child, path, foldedPath)
+    const locked =
+      collectEditable || state === 'ancestorLocked'
+        ? area.path.find((node) => node.locked)
+        : undefined
+    const ancestors = checksVisibility ? visibilityAlong(area.path, device) : undefined
+    const blockedNative =
+      !!collectNativeEdits && area.path.some((node) => blocksNativeDescendants(node))
+    for (const child of area.members ?? area.path.at(-1)?.children ?? [])
+      visit(child, path, foldedPath, locked, ancestors, blockedNative)
   } else visit(root, '', '')
-  return { matches, count, total, counts, matchingIds }
+  return { matches, count, total, counts, matchingIds, editableMatches, lockedMatches }
 }
 
 function resultSection(match: LayerMatch): string {
@@ -252,6 +446,8 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
   const controls = doc.createElement('div')
   controls.className = 'sigil-layer-search-controls'
   controls.style.display = 'flex'
+  const field = doc.createElement('div')
+  field.className = 'sigil-layer-search-field'
   const input = doc.createElement('input')
   input.type = 'search'
   input.className = 'sigil-input sigil-layer-search-input'
@@ -261,16 +457,48 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
   clear.className = 'sigil-layer-search-clear'
   clear.textContent = '×'
   clear.hidden = true
-  controls.append(input, clear)
+  field.append(input, clear)
+  const disclosure = doc.createElement('button')
+  disclosure.type = 'button'
+  disclosure.className = 'sigil-btn sigil-layer-search-disclosure'
+  disclosure.hidden = true
+  controls.append(field, disclosure)
 
-  const filterLabel = doc.createElement('label')
-  filterLabel.className = 'sigil-layer-search-filter'
-  const caption = doc.createElement('span')
-  caption.id = 'sigil-layer-kind-' + createId()
-  caption.className = 'sigil-layer-search-filter-label'
-  const filter = doc.createElement('select')
-  filter.setAttribute('aria-labelledby', caption.id)
-  filter.className = 'sigil-layer-search-kind-filter'
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-layer-search-filters'
+  function filterControl(key: 'kind' | 'state') {
+    const label = doc.createElement('label')
+    label.className = 'sigil-layer-search-filter'
+    const caption = doc.createElement('span')
+    caption.className = 'sigil-layer-search-filter-label'
+    caption.id = 'sigil-layer-' + key + '-' + createId()
+    const select = doc.createElement('select')
+    select.className = 'sigil-layer-search-' + key + '-filter'
+    select.setAttribute('aria-labelledby', caption.id)
+    label.append(caption, select)
+    filters.append(label)
+    return { caption, select }
+  }
+  const { caption, select: filter } = filterControl('kind')
+  const { caption: stateCaption, select: stateFilter } = filterControl('state')
+  const activeFilters = doc.createElement('div')
+  activeFilters.className = 'sigil-layer-active-filters'
+  activeFilters.hidden = true
+  function removableFilter() {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = 'sigil-btn'
+    button.hidden = true
+    const label = doc.createElement('span')
+    const remove = doc.createElement('span')
+    remove.textContent = '×'
+    remove.setAttribute('aria-hidden', 'true')
+    button.append(label, remove)
+    activeFilters.append(button)
+    return { button, label }
+  }
+  const activeKind = removableFilter()
+  const activeState = removableFilter()
   const kindOptions = new Map<KindFilter, HTMLOptionElement>()
   for (const kind of ['all', ...layerKinds] as const) {
     const option = doc.createElement('option')
@@ -278,7 +506,13 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     filter.append(option)
     kindOptions.set(kind, option)
   }
-  filterLabel.append(caption, filter)
+  const stateOptions = new Map<StateFilter, HTMLOptionElement>()
+  for (const state of Object.keys(stateLabels) as StateFilter[]) {
+    const option = doc.createElement('option')
+    option.value = state
+    stateFilter.append(option)
+    stateOptions.set(state, option)
+  }
 
   const scopeBar = doc.createElement('div')
   scopeBar.className = 'sigil-layer-search-scope'
@@ -294,36 +528,119 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
   entirePage.className = 'sigil-btn sigil-layer-search-page'
   scopeBar.append(scopeName, within, entirePage)
 
+  const savedPanel = doc.createElement('details')
+  savedPanel.className = 'sigil-layer-saved-searches'
+  const savedToggle = doc.createElement('summary')
+  const saveSearch = doc.createElement('button')
+  saveSearch.type = 'button'
+  saveSearch.className = 'sigil-btn'
+  const saveLayers = doc.createElement('button')
+  saveLayers.type = 'button'
+  saveLayers.className = 'sigil-btn'
+  saveLayers.hidden = true
+  const saveActions = doc.createElement('div')
+  saveActions.className = 'sigil-layer-save-actions'
+  saveActions.append(saveSearch, saveLayers)
+  const savedList = doc.createElement('ul')
+  savedList.className = 'sigil-layer-saved-list'
+  const savedEmpty = doc.createElement('p')
+  savedEmpty.hidden = true
+  const savedRename = doc.createElement('form')
+  savedRename.className = 'sigil-layer-saved-rename'
+  const savedNameLabel = doc.createElement('label')
+  const savedName = doc.createElement('input')
+  savedName.id = savedNameLabel.htmlFor = 'sigil-layer-saved-name-' + createId()
+  savedName.type = 'text'
+  savedName.className = 'sigil-input'
+  savedName.autocomplete = 'off'
+  savedName.maxLength = MAX_LAYER_SEARCH_NAME_LENGTH
+  const savedNameHint = doc.createElement('small')
+  savedNameHint.id = savedName.id + '-hint'
+  savedName.setAttribute('aria-describedby', savedNameHint.id)
+  const savedNameActions = doc.createElement('div')
+  const confirmName = doc.createElement('button')
+  confirmName.type = 'submit'
+  confirmName.className = 'sigil-btn'
+  const cancelName = doc.createElement('button')
+  cancelName.type = 'button'
+  cancelName.className = 'sigil-btn'
+  savedNameActions.append(confirmName, cancelName)
+  savedRename.append(savedNameLabel, savedName, savedNameHint, savedNameActions)
+  const savedNotice = doc.createElement('p')
+  savedNotice.setAttribute('role', 'status')
+  savedNotice.hidden = true
+  savedPanel.append(savedToggle, saveActions, savedNotice, savedList, savedEmpty)
+
   const results = doc.createElement('div')
   results.className = 'sigil-layer-search-results'
   results.id = 'sigil-layer-results-' + createId()
   input.setAttribute('aria-controls', results.id)
   filter.setAttribute('aria-controls', results.id)
+  stateFilter.setAttribute('aria-controls', results.id)
   results.hidden = true
   const status = doc.createElement('div')
   status.className = 'sigil-layer-search-status'
   status.setAttribute('role', 'status')
   status.setAttribute('aria-atomic', 'true')
+  const resultActions = doc.createElement('div')
+  resultActions.className = 'sigil-layer-search-actions'
+  resultActions.hidden = true
+  const reviewResults = doc.createElement('button')
+  reviewResults.type = 'button'
+  reviewResults.className = 'sigil-btn'
+  reviewResults.setAttribute('aria-haspopup', 'dialog')
+  reviewResults.hidden = true
+  const matchMenu = doc.createElement('button')
+  matchMenu.type = 'button'
+  matchMenu.className = 'sigil-btn sigil-layer-search-menu'
+  matchMenu.setAttribute('aria-haspopup', 'menu')
+  matchMenu.setAttribute('aria-expanded', 'false')
+  matchMenu.hidden = true
+  const excludedResult = doc.createElement('span')
+  excludedResult.id = results.id + '-batch-excluded'
+  excludedResult.hidden = true
+  resultActions.append(reviewResults, matchMenu, excludedResult)
   const batchBar = doc.createElement('div')
   batchBar.className = 'sigil-layer-search-batch'
   batchBar.hidden = true
   const batchScope = doc.createElement('span')
   batchScope.id = 'sigil-layer-search-batch-' + createId()
+  const groupMatch = doc.createElement('span')
+  groupMatch.id = batchScope.id + '-member'
+  groupMatch.hidden = true
+  const groupPicker = doc.createElement('label')
+  groupPicker.className = 'sigil-layer-search-group'
+  const groupCaption = doc.createElement('span')
+  const groupSelect = doc.createElement('select')
+  groupSelect.className = 'sigil-input'
+  groupPicker.append(groupCaption, groupSelect)
   const selectMatches = doc.createElement('button')
   selectMatches.type = 'button'
   selectMatches.className = 'sigil-btn'
   selectMatches.setAttribute('aria-describedby', batchScope.id)
-  batchBar.append(batchScope, selectMatches)
+  const groupOnly = doc.createElement('button')
+  groupOnly.type = 'button'
+  groupOnly.className = 'sigil-btn sigil-layer-search-group-only'
+  groupOnly.hidden = true
+  groupOnly.setAttribute('aria-pressed', 'false')
+  batchBar.append(groupPicker, batchScope, selectMatches, groupOnly, groupMatch)
   const list = doc.createElement('div')
   list.className = 'sigil-layer-search-list'
+  list.id = results.id + '-list'
+  groupOnly.setAttribute('aria-controls', list.id)
   const unavailable = doc.createElement('span')
   unavailable.className = 'sigil-layer-location-note'
   unavailable.id = 'sigil-layer-preview-note-' + createId()
   const more = doc.createElement('button')
   more.type = 'button'
   more.className = 'sigil-btn sigil-layer-search-more'
-  results.append(status, ...(opts.batch ? [batchBar] : []), list, more)
-  el.append(controls, filterLabel, scopeBar, results)
+  results.append(status, ...(opts.batch ? [batchBar] : []), resultActions, list, more)
+  const searchOptions = doc.createElement('div')
+  searchOptions.className = 'sigil-layer-search-options'
+  searchOptions.id = 'sigil-layer-search-options-' + createId()
+  disclosure.setAttribute('aria-controls', searchOptions.id)
+  searchOptions.append(filters, savedPanel)
+  el.append(controls, activeFilters, scopeBar, searchOptions, results)
 
   let composing = false
   let destroyed = false
@@ -334,7 +651,29 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     { root: ComponentNode; index: ReturnType<typeof indexLayerSections> } | undefined
   let buttons: HTMLButtonElement[] = []
   let matchingIds: readonly string[] = []
+  let matchSource:
+    | {
+        root: ComponentNode
+        matches: EditableMatch[]
+        selected: EditableMatch[]
+        excluded: ReadonlySet<string>
+        lockedCount: number
+      }
+    | undefined
+  let matchSelection: { rootId: string; query: string; retained: ReadonlySet<string> } | undefined
+  let lastMatchEdit:
+    { root: ComponentNode; query: string; count: number; action: MatchAction } | undefined
+  let closeMatchDialog: (() => void) | undefined
+  let closeMatchMenu: (() => void) | undefined
+  let matchActions: MenuActionItem[] = []
+  let pickedGroup: { key: string; unlocking: boolean } | undefined
+  let displayedGroups: { groups: readonly LayerSearchGroup[]; locale: string } | undefined
+  let activeGroup: LayerSearchGroup | undefined
+  let groupView: { key: string; rootId: string; limit: number } | undefined
   let selectedKind: KindFilter = 'all'
+  let compactSearch = false
+  let optionsOpen = false
+  let selectedState: StateFilter = 'all'
   let previewId: string | null = null
   let previewUnavailable = false
   let activating = false
@@ -349,9 +688,376 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     | undefined
   let displayedName: ReturnType<typeof describeLayerScope> | undefined
   let displayedTemplate = ''
+  let fixedScope:
+    | {
+        rootId: string
+        revision: string
+        label: string
+        criteria: SearchCriteria
+        ids: ReadonlySet<string>
+      }
+    | undefined
   let candidate: { id: string; root: ComponentNode; path: ComponentNode[] } | undefined
   const events = new AbortController()
   const { signal } = events
+  const localPresets = new Map<string, ReturnType<typeof createLayerSearchPresets>>()
+  let persistentPresets:
+    { rootId: string; store: ReturnType<typeof createLayerSearchPresets> } | undefined
+  let drawnPresetRoot: ComponentNode | undefined
+  let savedKeys: readonly string[] = []
+  let editingPreset: { rootId: string; key: string; savedAt: number } | undefined
+  let composingPresetName = false
+  const renameButtons = new Map<string, HTMLButtonElement>()
+  const savedControls = new WeakMap<
+    HTMLButtonElement | HTMLInputElement,
+    { key: string; action: 'apply' | 'rename' | 'remove' | 'viewport' }
+  >()
+
+  function savedText(key: keyof typeof savedSearchLabels) {
+    const locale =
+      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    return uiText(
+      opts.i18n,
+      'layers.saved_search_' + key,
+      savedSearchLabels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
+    )
+  }
+
+  function presetStore(rootId: string) {
+    const key = opts.searchStorageKey
+    if (key) {
+      if (persistentPresets?.rootId !== rootId) {
+        persistentPresets?.store.destroy()
+        persistentPresets = {
+          rootId,
+          store: createLayerSearchPresets(doc.defaultView, key, rootId, () =>
+            syncSavedSearches(true),
+          ),
+        }
+      }
+      return persistentPresets.store
+    }
+    let store = localPresets.get(rootId)
+    if (!store) {
+      store = createLayerSearchPresets(null, '', rootId, () => undefined)
+      localPresets.set(rootId, store)
+    }
+    return store
+  }
+
+  function searchCriteria(): SearchCriteria | undefined {
+    const query = input.value.trim()
+    if (scope && !scope.path.length) return
+    if (query || selectedKind !== 'all' || selectedState !== 'all' || scope)
+      return [query, selectedKind, selectedState, scope?.id ?? null]
+  }
+
+  function currentPreset(): string | undefined {
+    const criteria = !fixedScope && searchCriteria()
+    if (criteria) return JSON.stringify(criteria)
+  }
+
+  function fixedPreset(): string | undefined {
+    const criteria = fixedScope?.criteria ?? searchCriteria()
+    const source = matchSource
+    if (!criteria || !source?.selected.length || source.root !== engine.getTree()) return
+    return JSON.stringify([...criteria, source.selected.map(({ node }) => node.id).sort()])
+  }
+
+  function decodePreset(key: string): SearchPreset | undefined {
+    try {
+      const value: unknown = JSON.parse(key)
+      if (
+        Array.isArray(value) &&
+        (value.length === 4 || value.length === 5) &&
+        typeof value[0] === 'string' &&
+        kindOptions.has(value[1]) &&
+        stateOptions.has(value[2]) &&
+        (typeof value[3] === 'string' || value[3] === null)
+      ) {
+        const criteria: SearchCriteria = [value[0], value[1], value[2], value[3]]
+        if (value.length === 4) return criteria
+        const ids: unknown = value[4]
+        if (Array.isArray(ids) && ids.length && ids.every((id) => typeof id === 'string' && id))
+          return [...criteria, ids]
+      }
+    } catch {
+      // Ignore damaged browser entries.
+    }
+  }
+
+  function applyPreset(
+    preset: SearchPreset,
+    rootId: string,
+    viewport?: SelectionPinViewport,
+    name?: string,
+  ): boolean {
+    const [query, kind, state, container, targets] = preset
+    let root = engine.getTree()
+    const scopedContainer = targets ? null : container
+    let path = scopedContainer ? findComponentPath(root, scopedContainer) : []
+    if (root.id !== rootId || (scopedContainer && path.length < 2)) {
+      syncSavedSearches(true)
+      return false
+    }
+    preview(null)
+    const controls = opts.searchViewport
+    if (viewport && controls && !samePinViewport(controls.read(), viewport)) {
+      if (!controls.restore(viewport) || destroyed) return false
+      root = engine.getTree()
+      path = scopedContainer ? findComponentPath(root, scopedContainer) : []
+      if (root.id !== rootId || (scopedContainer && path.length < 2)) return false
+    }
+    const details = targets ? describePreset(preset, root) : undefined
+    fixedScope = targets
+      ? {
+          rootId,
+          revision: createId(),
+          label: name || details?.criteria || fixedCount(targets.length),
+          criteria: [query, kind, state, container],
+          ids: new Set(targets),
+        }
+      : undefined
+    matchSelection = undefined
+    input.value = targets ? '' : query
+    selectedKind = filter.value = targets ? 'all' : kind
+    selectedState = stateFilter.value = targets && state !== 'locked' ? 'all' : state
+    scope = scopedContainer
+      ? { id: scopedContainer, name: describeLayerScope(path, opts.labelForNode), root, path }
+      : undefined
+    groupView = undefined
+    limit = PAGE_SIZE
+    finishPresetRename(false)
+    savedPanel.open = false
+    refresh()
+    input.focus({ preventScroll: true })
+    return true
+  }
+
+  function describePreset(
+    preset: SearchPreset,
+    root: ComponentNode,
+    viewport?: SelectionPinViewport,
+  ) {
+    const [query, kind, state, container, targets] = preset
+    const path = container ? findComponentPath(root, container) : []
+    const criteria = [
+      query,
+      kind === 'all' ? '' : layerKindLabel(kind, opts.i18n),
+      state === 'all' ? '' : stateText(state, stateLabels[state]),
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    const disabled = !targets && !!container && path.length < 2
+    const area = container
+      ? disabled
+        ? savedText('missing')
+        : path.length > 1
+          ? describeLayerScope(path, opts.labelForNode).title
+          : ''
+      : ''
+    const size =
+      viewport && opts.searchViewport
+        ? [
+            deviceLabel(viewport.device, opts.i18n),
+            viewport.width === null ? '' : `${viewport.width} px`,
+          ]
+            .filter(Boolean)
+            .join(' ')
+        : ''
+    const members = targets ? fixedCount(targets.length) : ''
+    return { criteria, area, disabled, size, members }
+  }
+
+  function fixedCount(count: number): string {
+    return savedText('fixed_count').replace('{count}', String(count))
+  }
+
+  function recallPreset(preset: SearchPreset, rootId: string, key: string, savedAt: number) {
+    if (destroyed || engine.getTree().id !== rootId) return false
+    const entry = presetStore(rootId)
+      .list()
+      .find((item) => item.key === key && item.savedAt === savedAt)
+    return !!entry && applyPreset(preset, rootId, entry.viewport, entry.name)
+  }
+
+  function savedSearchCommands(): SavedLayerSearchCommand[] {
+    if (destroyed) return []
+    const root = engine.getTree()
+    return presetStore(root.id)
+      .list()
+      .flatMap(({ key, savedAt, name, viewport }) => {
+        const preset = decodePreset(key)
+        if (!preset) return []
+        const { criteria, area, disabled, size, members } = describePreset(preset, root, viewport)
+        const description = [criteria, area, size, members].filter(Boolean).join(' · ')
+        return [
+          {
+            id: 'saved-layer-search-' + createId(),
+            label: savedText('command').replace(
+              '{name}',
+              () => name || criteria || area || members,
+            ),
+            description,
+            keywords: ['常用搜尋 圖層', 'saved layer search', description],
+            searchOnly: true,
+            pinnable: false,
+            disabled,
+            apply() {
+              if (!recallPreset(preset, root.id, key, savedAt)) return false
+              input.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+              return true
+            },
+          },
+        ]
+      })
+  }
+
+  function finishPresetRename(restoreFocus = true) {
+    const edited = editingPreset
+    editingPreset = undefined
+    composingPresetName = false
+    savedRename.remove()
+    savedNotice.hidden = true
+    if (restoreFocus && edited) {
+      const button = renameButtons.get(edited.key) ?? savedToggle
+      button.focus({ preventScroll: true })
+    }
+  }
+
+  function syncSavedSearches(redraw = false) {
+    if (destroyed || !savedPanel.open) return
+    const root = engine.getTree()
+    if (redraw || drawnPresetRoot !== root) {
+      drawnPresetRoot = root
+      const entries = presetStore(root.id).list()
+      savedKeys = entries.map(({ key }) => key)
+      const focused = savedControls.get(doc.activeElement as HTMLButtonElement | HTMLInputElement)
+      let nextFocus: HTMLElement | undefined
+      renameButtons.clear()
+      const items = doc.createDocumentFragment()
+      for (const { key, savedAt, name, viewport } of entries) {
+        const preset = decodePreset(key)
+        if (!preset) continue
+        const { criteria, area, disabled, size, members } = describePreset(preset, root, viewport)
+        const item = doc.createElement('li')
+        const apply = doc.createElement('button')
+        apply.type = 'button'
+        apply.className = 'sigil-btn'
+        apply.textContent = name || criteria || area || members
+        apply.disabled = disabled
+        const contextLabel = [
+          name ? criteria : '',
+          (name || criteria) && area,
+          size,
+          (name || criteria || area) && members,
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        if (contextLabel) {
+          const context = doc.createElement('small')
+          context.textContent = contextLabel
+          apply.append(context)
+        }
+        apply.addEventListener('click', () => recallPreset(preset, root.id, key, savedAt))
+        const label = name || [criteria, area, members].filter(Boolean).join(' · ')
+        const rename = doc.createElement('button')
+        rename.type = 'button'
+        rename.className = 'sigil-btn'
+        rename.textContent = savedText('rename_short')
+        rename.setAttribute(
+          'aria-label',
+          savedText('rename').replace('{name}', () => label),
+        )
+        renameButtons.set(key, rename)
+        rename.addEventListener('click', () => {
+          editingPreset = { rootId: root.id, key, savedAt }
+          composingPresetName = false
+          savedNotice.hidden = true
+          if (!savedRename.parentElement) savedPanel.insertBefore(savedRename, savedNotice)
+          savedName.value = name ?? ''
+          savedName.focus()
+          savedName.select()
+        })
+        const remove = doc.createElement('button')
+        remove.type = 'button'
+        remove.className = 'sigil-btn'
+        remove.textContent = '×'
+        remove.setAttribute(
+          'aria-label',
+          savedText('remove').replace('{name}', () => label),
+        )
+        remove.addEventListener('click', () => {
+          if (editingPreset?.key === key) finishPresetRename(false)
+          presetStore(root.id).remove(key, savedAt)
+          syncSavedSearches(true)
+          ;(saveSearch.disabled ? savedToggle : saveSearch).focus({ preventScroll: true })
+        })
+        for (const [action, control] of [
+          ['apply', apply],
+          ['rename', rename],
+          ['remove', remove],
+        ] as const) {
+          savedControls.set(control, { key, action })
+          if (focused?.key === key && focused.action === action && !control.disabled)
+            nextFocus = control
+        }
+        item.append(apply, rename, remove)
+        const viewportControls = opts.searchViewport
+        if (viewportControls) {
+          const sizeLabel = doc.createElement('label')
+          sizeLabel.className = 'sigil-layer-saved-size'
+          const remember = doc.createElement('input')
+          remember.type = 'checkbox'
+          remember.checked = !!viewport
+          remember.setAttribute(
+            'aria-label',
+            savedText('remember_named_size').replace('{name}', () => label),
+          )
+          remember.addEventListener('change', () => {
+            const changed =
+              engine.getTree().id === root.id &&
+              presetStore(root.id).setViewport(
+                key,
+                savedAt,
+                remember.checked ? viewportControls.read() : undefined,
+              )
+            savedNotice.textContent = changed ? '' : savedText('size_unavailable')
+            savedNotice.hidden = changed
+            syncSavedSearches(true)
+          })
+          savedControls.set(remember, { key, action: 'viewport' })
+          if (focused?.key === key && focused.action === 'viewport') nextFocus = remember
+          sizeLabel.append(remember, doc.createTextNode(savedText('remember_size')))
+          item.append(sizeLabel)
+        }
+        items.append(item)
+      }
+      savedEmpty.hidden = items.childElementCount > 0
+      savedList.replaceChildren(items)
+      if (focused)
+        (nextFocus ?? renameButtons.get(focused.key) ?? savedToggle).focus({ preventScroll: true })
+      const edited = editingPreset
+      if (
+        edited &&
+        (root.id !== edited.rootId ||
+          !entries.some(({ key, savedAt }) => key === edited.key && savedAt === edited.savedAt))
+      ) {
+        const hadFocus = savedRename.contains(doc.activeElement)
+        finishPresetRename(hadFocus)
+        if (hadFocus) {
+          savedNotice.textContent = savedText('name_unavailable')
+          savedNotice.hidden = false
+        }
+      }
+    }
+    const current = currentPreset()
+    saveSearch.hidden = !!fixedScope
+    saveSearch.disabled = !current || savedKeys.includes(current)
+    const fixed = fixedPreset()
+    saveLayers.hidden = !fixed
+    saveLayers.disabled = !!fixed && savedKeys.includes(fixed)
+  }
 
   function candidatePath(id: string, root = engine.getTree()) {
     if (candidate?.root === root && candidate.id === id) return candidate.path
@@ -367,12 +1073,21 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     const id = opts.onSearchWithin ? engine.getSelection() : null
     const target = id && candidatePath(id, root).at(-1)
     within.hidden = !target || (target.id === scope?.id && !!scope.path.length)
-    entirePage.hidden = scopeName.hidden = !scope
-    scopeBar.hidden = !scope && within.hidden
+    entirePage.hidden = scopeName.hidden = !scope && !fixedScope
+    scopeBar.hidden = !scope && !fixedScope && within.hidden
+    entirePage.textContent = fixedScope
+      ? savedText('exit_fixed')
+      : uiText(opts.i18n, 'layers.search_page', '搜尋整頁')
     if (target && !within.hidden) {
       within.title = within.textContent + ' · ' + opts.labelForNode(target, false)
     }
-    if (scope) {
+    if (fixedScope) {
+      const { label } = fixedScope
+      const text = savedText('fixed_scope').replace('{name}', () => label)
+      if (scopeName.textContent !== text) scopeName.textContent = text
+      displayedName = undefined
+      input.setAttribute('aria-describedby', scopeName.id)
+    } else if (scope) {
       const template = uiText(opts.i18n, 'layers.search_scope', '搜尋範圍：{name}')
       if (displayedName !== scope.name || displayedTemplate !== template) {
         showLayerScopeName(scopeName, scope.name, template)
@@ -402,7 +1117,9 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     const node = path.at(-1)
     if (!node) return false
     preview(null)
+    fixedScope = undefined
     scope = { id: node.id, name: describeLayerScope(path, opts.labelForNode), root, path }
+    groupView = undefined
     limit = PAGE_SIZE
     refresh()
     input.focus({ preventScroll: true })
@@ -411,7 +1128,9 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
 
   function searchPage() {
     preview(null)
+    fixedScope = undefined
     scope = undefined
+    groupView = undefined
     limit = PAGE_SIZE
     refresh()
     input.focus({ preventScroll: true })
@@ -429,11 +1148,22 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     }
     const next = previewUnavailable ? button : null
     if (unavailable.parentElement === next) return
-    unavailable.parentElement?.removeAttribute('aria-describedby')
+    const previous = unavailable.parentElement
+    unavailable.remove()
     if (next) {
       next.firstElementChild?.after(unavailable)
-      next.setAttribute('aria-describedby', unavailable.id)
-    } else unavailable.remove()
+      describeResult(next)
+    }
+    if (previous) describeResult(previous)
+  }
+
+  function describeResult(button: Element): void {
+    const ids: string[] = []
+    if (button.hasAttribute('data-layer-group-match')) ids.push(groupMatch.id)
+    if (button.hasAttribute('data-layer-match-excluded')) ids.push(excludedResult.id)
+    if (unavailable.parentElement === button) ids.push(unavailable.id)
+    if (ids.length) button.setAttribute('aria-describedby', ids.join(' '))
+    else button.removeAttribute('aria-describedby')
   }
 
   function previewFocus(recheck = false): void {
@@ -442,6 +1172,12 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     const result =
       target && list.contains(target) && target.matches(':focus-visible') ? target : null
     preview(result, recheck ? 'recheck' : undefined)
+  }
+
+  function stateText(key: string, labels: readonly [string, string]) {
+    const locale =
+      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    return uiText(opts.i18n, 'layers.state_' + key, labels[/^en(?:-|$)/i.test(locale) ? 1 : 0])
   }
 
   function resultButton(match: LayerMatch, terms: string[]): HTMLButtonElement {
@@ -481,8 +1217,26 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       sectionLabel = caption.textContent + ' ' + section
       button.append(line)
     }
+    const source = match.source
+    const sourceLabel =
+      source &&
+      (source.kind === 'locked'
+        ? stateText('lock_source_note', ['由「{name}」鎖定', 'Locked by “{name}”'])
+        : stateText('hidden_source_note', [
+            '在{device}由「{name}」隱藏',
+            'Hidden on {device} by “{name}”',
+          ]).replace('{device}', currentDeviceLabel())
+      ).replace('{name}', () => source.name)
+    const state = [
+      match.hidden && stateText('hidden', stateLabels.hidden),
+      match.locked && stateText('locked', stateLabels.locked),
+      sourceLabel,
+    ]
+      .filter(Boolean)
+      .join(' · ')
     for (const [className, visible, full] of [
       ['path', match.path, match.path],
+      ['excerpt', state, state],
       ['excerpt', match.deviceVisibility, match.deviceVisibility],
       ['excerpt', match.excerpt, match.excerpt],
       ['excerpt', match.href ? excerpt(match.href, terms, true) : '', match.href],
@@ -501,6 +1255,7 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
         kindLabel,
         sectionLabel,
         match.path,
+        state,
         match.deviceVisibility,
         match.excerpt,
         match.href,
@@ -508,6 +1263,72 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
         .filter(Boolean)
         .join(' · '),
     )
+    if (matchSource?.excluded.has(match.id)) {
+      const badge = doc.createElement('small')
+      badge.className = 'sigil-layer-search-batch-excluded'
+      badge.textContent = excludedResult.textContent
+      button.dataset.layerMatchExcluded = ''
+      button.append(badge)
+      describeResult(button)
+    }
+    return button
+  }
+
+  function currentDeviceLabel(): string {
+    const device = opts.getDevice?.() ?? 'desktop'
+    const zh = { desktop: '桌面', tablet: '平板', mobile: '手機' }
+    const en = { desktop: 'Desktop', tablet: 'Tablet', mobile: 'Mobile' }
+    return uiText(
+      opts.i18n,
+      'device.' + device,
+      stateText('search_device_' + device, [zh[device], en[device]]),
+    )
+  }
+
+  function sourceControl(match: LayerMatch, source: LayerConstraintSource): HTMLButtonElement {
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.className = 'sigil-btn sigil-layer-search-source'
+    button.dataset.layerSourceFor = match.id
+    const locked = source.kind === 'locked'
+    button.textContent = locked
+      ? stateText('lock_source', ['鎖定來源', 'Lock source'])
+      : stateText('hidden_source', ['隱藏來源', 'Visibility source'])
+    button.setAttribute(
+      'aria-label',
+      (locked
+        ? stateText('locate_lock_source', [
+            '前往「{item}」的鎖定來源「{source}」',
+            'Go to “{source}”, the lock source for “{item}”',
+          ])
+        : stateText('locate_hidden_source', [
+            '前往「{item}」的隱藏來源「{source}」',
+            'Go to “{source}”, the visibility source for “{item}”',
+          ])
+      )
+        .replace('{item}', () => match.name)
+        .replace('{source}', () => source.name),
+    )
+    button.addEventListener('click', () => {
+      const path = findComponentPath(engine.getTree(), match.id)
+      const parents = path.slice(0, -1)
+      const device = opts.getDevice?.() ?? 'desktop'
+      const target = path.at(-1)
+      const current = locked
+        ? parents.find((node) => node.locked)
+        : target &&
+          inheritedVisibilitySource(
+            visibilityAlong(parents, device),
+            visibilityEffect(target, device),
+          )
+      if (current?.id !== source.id) {
+        refresh()
+        input.focus()
+        return
+      }
+      preview(null)
+      opts.onRevealConstraintSource?.(current.id)
+    })
     return button
   }
 
@@ -540,7 +1361,7 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     )
   }
 
-  function currentMatches(root: ComponentNode, terms: string[]) {
+  function currentMatches(root: ComponentNode, terms: string[], group?: LayerSearchGroup) {
     if (scope && !scope.path.at(-1)?.children?.length) {
       return {
         matches: [],
@@ -548,35 +1369,328 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
         counts: new Map<LayerKind, number>(),
         total: 0,
         matchingIds: [],
+        editableMatches: [],
+        lockedMatches: 0,
       }
     }
     if (sectionCache?.root !== root) {
       sectionCache = { root, index: indexLayerSections(root, opts.richText) }
     }
-    return findLayers(root, sectionCache.index, terms, selectedKind, limit, opts, scope?.path)
+    return findLayers(
+      root,
+      sectionCache.index,
+      terms,
+      { kind: selectedKind, state: selectedState },
+      group ? (groupView?.limit ?? PAGE_SIZE) : limit,
+      opts,
+      group ?? scope,
+      fixedScope?.ids,
+    )
+  }
+
+  function batchText(key: string, zh: string, en: string): string {
+    const locale =
+      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    return uiText(opts.i18n, 'layers.match_batch_' + key, /^en(?:-|$)/i.test(locale) ? en : zh)
+  }
+
+  function markGroupResults(): void {
+    const members = new Set(activeGroup?.members.map(({ id }) => id))
+    groupMatch.textContent = batchText(
+      'group_match',
+      '包含在目前範圍',
+      'Included in the current group',
+    )
+    for (const button of buttons) {
+      button.toggleAttribute('data-layer-group-match', members.has(button.dataset.layerResult!))
+      describeResult(button)
+    }
+  }
+
+  function renderGroupPicker(groups: readonly LayerSearchGroup[]): void {
+    const locale =
+      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    if (displayedGroups?.groups === groups && displayedGroups.locale === locale) return
+    displayedGroups = { groups, locale }
+    groupCaption.textContent = batchText('group', '選取範圍', 'Selection group')
+    const placeholder = doc.createElement('option')
+    placeholder.disabled = true
+    placeholder.value = ''
+    placeholder.textContent = batchText('choose_group', '選擇同層範圍', 'Choose a sibling group')
+    const root = engine.getTree()
+    const titles = groups.map(({ path }) => {
+      const nodes = path.length > 1 ? path.slice(1) : path
+      return nodes.map((node) => opts.labelForNode(node, node === root)).join(' › ')
+    })
+    const totals = new Map<string, number>()
+    for (const title of titles) totals.set(title, (totals.get(title) ?? 0) + 1)
+    const seen = new Map<string, number>()
+    const options = groups.map((group, index) => {
+      const title = titles[index]!
+      const total = totals.get(title)!
+      const position = (seen.get(title) ?? 0) + 1
+      seen.set(title, position)
+      const option = doc.createElement('option')
+      option.value = group.key
+      const name = total > 1 ? '(' + position + '/' + total + ') ' + title : title
+      option.textContent = name + ' · ' + group.members.length
+      return option
+    })
+    groupSelect.replaceChildren(placeholder, ...options)
+  }
+
+  function syncBatchControls(): void {
+    if (destroyed || !visible || suspended || !opts.batch) return
+    const unlocking = selectedState === 'locked'
+    const choices = opts.batch.groups(matchingIds, unlocking)
+    const groups = choices?.groups
+    const pickerFocused = doc.activeElement === groupSelect
+    const actionFocused = doc.activeElement === selectMatches
+    const viewFocused = doc.activeElement === groupOnly
+    const multiple = (groups?.length ?? 0) > 1
+    groupPicker.hidden = !multiple
+    batchScope.hidden = multiple
+    if (!multiple && displayedGroups) {
+      displayedGroups = undefined
+      groupSelect.replaceChildren()
+    }
+    batchBar.hidden = !groups?.length
+    activeGroup = undefined
+    if (!groups?.length) {
+      pickedGroup = undefined
+      groupView = undefined
+      groupOnly.hidden = true
+      groupOnly.setAttribute('aria-pressed', 'false')
+      if (actionFocused || pickerFocused || viewFocused) input.focus({ preventScroll: true })
+      return
+    }
+    if (pickedGroup?.unlocking === unlocking)
+      activeGroup = groups.find((group) => group.key === pickedGroup?.key)
+    if (!activeGroup) {
+      pickedGroup = undefined
+      activeGroup = multiple ? groups.find((group) => group.key === choices?.preferred) : groups[0]
+    }
+    if (multiple) {
+      renderGroupPicker(groups)
+      groupSelect.value = activeGroup?.key ?? ''
+    }
+    const parent = activeGroup?.path.at(-1)
+    const scope = batchText(
+      unlocking ? 'unlock_scope' : 'group_scope',
+      '位於「{name}」',
+      'In “{name}”',
+    )
+    batchScope.textContent = parent
+      ? scope.replace('{name}', () => opts.labelForNode(parent, parent === engine.getTree()))
+      : ''
+    const count = activeGroup?.members.length
+    if (
+      groupView &&
+      (groupView.key !== activeGroup?.key || groupView.rootId !== engine.getTree().id)
+    )
+      groupView = undefined
+    groupOnly.hidden = !count || (!groupView && count === matchingIds.length)
+    groupOnly.setAttribute('aria-pressed', String(!!groupView))
+    if (viewFocused && groupOnly.hidden) {
+      const next = activeGroup ? selectMatches : groupSelect
+      next.focus({ preventScroll: true })
+    }
+    const buttonText = unlocking
+      ? count
+        ? batchText('unlock', '解鎖同層相符（{count}）', 'Unlock matching siblings ({count})')
+        : batchText('unlock_pending', '解鎖同層相符', 'Unlock matching siblings')
+      : count
+        ? batchText('select', '選取同層相符（{count}）', 'Select matching siblings ({count})')
+        : batchText('select_pending', '選取同層相符', 'Select matching siblings')
+    selectMatches.textContent = count ? buttonText.replace('{count}', String(count)) : buttonText
+    selectMatches.disabled = !activeGroup
+    if (pickerFocused && !multiple) selectMatches.focus({ preventScroll: true })
+    if (actionFocused && !activeGroup) groupSelect.focus({ preventScroll: true })
+    if (unlocking) selectMatches.setAttribute('aria-haspopup', 'dialog')
+    else selectMatches.removeAttribute('aria-haspopup')
   }
 
   function refreshBatchSelection(): void {
-    if (destroyed || !visible || suspended || !opts.batch) return
-    const choice = matchingIds.length >= 2 ? opts.batch.describe(matchingIds) : undefined
-    batchBar.hidden = !choice
-    if (!choice) {
-      if (doc.activeElement === selectMatches) input.focus({ preventScroll: true })
-      return
+    const view = groupView
+    syncBatchControls()
+    if (view && !groupView) refresh()
+    else if (opts.batch && visible && !suspended) markGroupResults()
+  }
+
+  function syncFilterDisclosure(): void {
+    const kind = selectedKind === 'all' ? '' : layerKindLabel(selectedKind, opts.i18n)
+    const state =
+      selectedState === 'all' ? '' : stateText(selectedState, stateLabels[selectedState])
+    const names = [kind, state].filter(Boolean)
+    const label = stateText('search_options', ['篩選', 'Filters'])
+    disclosure.textContent = names.length ? `${label} (${names.length})` : label
+    disclosure.title = stateText('search_options_detail', [
+      '篩選與常用搜尋',
+      'Filters and saved searches',
+    ])
+    disclosure.setAttribute('aria-expanded', String(optionsOpen))
+    disclosure.toggleAttribute('data-active-filters', names.length > 0)
+    if (names.length) disclosure.setAttribute('aria-description', names.join(' · '))
+    else disclosure.removeAttribute('aria-description')
+    disclosure.hidden = !compactSearch
+    searchOptions.hidden = compactSearch && !optionsOpen
+    activeFilters.hidden = !searchOptions.hidden || !names.length
+    updateActiveFilter(activeKind, kind, 'kind')
+    updateActiveFilter(activeState, state, 'state')
+  }
+
+  function updateActiveFilter(control: typeof activeKind, value: string, filter: 'kind' | 'state') {
+    control.button.hidden = !value
+    if (!value) return
+    if (control.label.textContent !== value) control.label.textContent = value
+    const label =
+      filter === 'kind'
+        ? stateText('remove_kind_filter', [
+            '移除元件類型篩選「{name}」',
+            'Remove component type filter “{name}”',
+          ])
+        : stateText('remove_state_filter', [
+            '移除圖層狀態篩選「{name}」',
+            'Remove layer state filter “{name}”',
+          ])
+    control.button.setAttribute(
+      'aria-label',
+      label.replace('{name}', () => value),
+    )
+  }
+
+  function showFilterOptions(open: boolean): void {
+    const restore = (open ? activeFilters : searchOptions).contains(doc.activeElement)
+    optionsOpen = open
+    syncFilterDisclosure()
+    if (restore && compactSearch) disclosure.focus({ preventScroll: true })
+  }
+
+  function matchQuery(): string {
+    return JSON.stringify([
+      input.value,
+      selectedKind,
+      selectedState,
+      scope?.id,
+      groupView?.key,
+      selectedState === 'ancestorHidden' ? opts.getDevice?.() : undefined,
+      fixedScope?.revision,
+    ])
+  }
+
+  function showMatchActions(
+    root?: ComponentNode,
+    matches: EditableMatch[] = [],
+    lockedCount = 0,
+  ): void {
+    closeMatchMenu?.()
+    if (
+      matchSelection &&
+      (matchSelection.rootId !== root?.id || matchSelection.query !== matchQuery())
+    )
+      matchSelection = undefined
+    const excluded = new Set<string>()
+    const retained = matchSelection?.retained
+    if (retained) for (const { node } of matches) if (!retained.has(node.id)) excluded.add(node.id)
+    const selected = excluded.size ? matches.filter(({ node }) => !excluded.has(node.id)) : matches
+    matchSource =
+      root &&
+      matches.length > 0 &&
+      (matches.length > 1 || matchSelection || fixedScope) &&
+      opts.canEditMatches?.()
+        ? { root, matches, selected, excluded, lockedCount }
+        : undefined
+    const active = doc.activeElement
+    resultActions.hidden = !matchSource
+    reviewResults.hidden = !matchSource
+    matchActions = matchSource ? actionItems(matchSource) : []
+    matchMenu.hidden = !matchActions.length
+    matchMenu.textContent = batchText('actions', '批次操作', 'Batch actions')
+    reviewResults.textContent = batchText('review', '核對相符圖層', 'Review matches')
+    if (
+      (active === reviewResults && reviewResults.hidden) ||
+      (active === matchMenu && matchMenu.hidden)
+    )
+      input.focus({ preventScroll: true })
+  }
+
+  function actionItems(source: NonNullable<typeof matchSource>): MenuActionItem[] {
+    const items: MenuActionItem[] = []
+    const count = source.selected.length
+    if (!count) return items
+    const query = matchQuery()
+    function add(id: MatchAction, label: string, size = count) {
+      items.push({
+        id,
+        label: label.replace('{count}', String(size)),
+        opensDialog: true,
+        run() {
+          if (matchSource === source && source.root === engine.getTree() && query === matchQuery())
+            openMatchDialog(matchMenu, id)
+        },
+      })
     }
-    const locale =
-      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
-    const english = /^en(?:-|$)/i.test(locale)
-    batchScope.textContent = uiText(
-      opts.i18n,
-      'layers.match_batch_scope',
-      english ? 'Based on “{name}”' : '以「{name}」為基準',
-    ).replace('{name}', () => choice.name)
-    selectMatches.textContent = uiText(
-      opts.i18n,
-      'layers.match_batch_select',
-      english ? 'Select matching siblings ({count})' : '選取同層相符（{count}）',
-    ).replace('{count}', String(choice.count))
+    if (selectedState === 'locked') {
+      if (opts.canLockMatches)
+        add(
+          'unlock',
+          batchText('unlock_matches', '解鎖相符圖層（{count}）', 'Unlock matches ({count})'),
+        )
+      return items
+    }
+    if (engine.renameLayers)
+      add('rename', batchText('rename', '命名相符圖層（{count}）', 'Rename matches ({count})'))
+    if (engine.updateLayersVisibility)
+      add(
+        'visibility',
+        batchText(
+          'visibility',
+          '設定相符圖層的裝置顯示（{count}）',
+          'Set visibility for matches ({count})',
+        ),
+      )
+    const links = source.selected.filter(({ link }) => link).length
+    if (links && engine.updateLinkDestinations)
+      add(
+        'destination',
+        batchText('destination', '更換連結目的地（{count}）', 'Change link destination ({count})'),
+        links,
+      )
+    if (engine.updateLinkOpenings) {
+      const editable = source.selected.filter(
+        ({ node, link }) => link && readLinkOpening(node),
+      ).length
+      if (editable)
+        add(
+          'opening',
+          batchText('opening', '設定連結開啟方式（{count}）', 'Change link opening ({count})'),
+          editable,
+        )
+    }
+    if (opts.canEditImageDescriptions) {
+      const images = selectedImageIds(source).size
+      if (images)
+        add(
+          'image-alt',
+          batchText(
+            'image_alt',
+            '編輯圖片替代文字（{count}）',
+            'Edit image descriptions ({count})',
+          ),
+          images,
+        )
+    }
+    if (opts.canLockMatches)
+      add('lock', batchText('lock_matches', '鎖定相符圖層（{count}）', 'Lock matches ({count})'))
+    return items
+  }
+
+  function selectedImageIds(source: NonNullable<typeof matchSource>): ReadonlySet<string> {
+    const ids = new Set<string>()
+    for (const { imageId } of source.selected) {
+      if (imageId && !source.excluded.has(imageId)) ids.add(imageId)
+    }
+    return ids
   }
 
   function refresh(recheckPreview = false): void {
@@ -586,16 +1700,28 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       return
     }
     pendingRefresh = false
+    if (fixedScope && fixedScope.rootId !== engine.getTree().id) {
+      fixedScope = undefined
+      reset()
+      return
+    }
+    syncFilterDisclosure()
     const query = normalize(input.value)
-    const root = scope || query || selectedKind !== 'all' ? engine.getTree() : undefined
+    const filtered = selectedKind !== 'all' || selectedState !== 'all'
+    const root = scope || fixedScope || query || filtered ? engine.getTree() : undefined
     if (scope && root) syncScopePath(root)
     syncScopeControls(root)
-    if (!scope && !input.value && selectedKind === 'all' && results.hidden && clear.hidden) return
-    clear.hidden = !input.value && selectedKind === 'all'
+    if (!root && !input.value && results.hidden && clear.hidden) {
+      syncSavedSearches()
+      return
+    }
+    clear.hidden = !input.value && !filtered
     if (!root) {
       sectionCache = undefined
       matchingIds = []
-      refreshBatchSelection()
+      syncBatchControls()
+      showMatchActions()
+      syncSavedSearches()
       if (!results.hidden) {
         preview(null)
         updateOptions()
@@ -608,20 +1734,63 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       }
       return
     }
-    const focused = buttons.indexOf(doc.activeElement as HTMLButtonElement)
+    const focusedControl = doc.activeElement as HTMLButtonElement
+    const focused = buttons.indexOf(focusedControl)
     const focusedId = buttons[focused]?.dataset.layerResult
+    const focusedSourceFor = focusedControl?.dataset.layerSourceFor
     const moreFocused = doc.activeElement === more
     const terms = query ? [...new Set(query.split(' '))] : []
-    const { matches, count, counts, total, matchingIds: ids } = currentMatches(root, terms)
-    matchingIds = ids
-    updateOptions(counts, total)
-    buttons = matches.map((match) => resultButton(match, terms))
-    list.replaceChildren(...buttons)
+    const all = currentMatches(root, terms)
+    matchingIds = all.matchingIds
+    updateOptions(all.counts, all.total)
+    syncBatchControls()
+    const focusedGroup = groupView && activeGroup
+    const effective = focusedGroup ? currentMatches(root, terms, focusedGroup) : all
+    const { matches, count } = effective
+    showMatchActions(root, effective.editableMatches, effective.lockedMatches)
+    syncSavedSearches()
+    buttons = []
+    let nextSourceFocus: HTMLButtonElement | undefined
+    const rows = matches.map((match) => {
+      const result = resultButton(match, terms)
+      buttons.push(result)
+      if (!match.source || !opts.onRevealConstraintSource) return result
+      const row = doc.createElement('div')
+      row.className = 'sigil-layer-search-source-result'
+      const source = sourceControl(match, match.source)
+      if (focusedSourceFor === match.id) nextSourceFocus = source
+      row.append(result, source)
+      return row
+    })
+    list.replaceChildren(...rows)
     opts.tree.hidden = true
     results.hidden = false
-    const message = resultCount(count)
+    const summary = focusedGroup
+      ? batchText(
+          'group_results',
+          '此組有 {count} 個圖層，共 {total} 個符合搜尋。',
+          '{count} layers in this group, {total} matches in all.',
+        )
+          .replace('{count}', String(count))
+          .replace('{total}', String(all.count))
+      : resultCount(count)
+    let message =
+      selectedState === 'ancestorHidden' ? currentDeviceLabel() + ' · ' + summary : summary
+    if (matchSource && matchSelection) {
+      message +=
+        ' · ' +
+        batchText('review_scope', '批次範圍 {count}/{total}', 'Batch selection: {count} of {total}')
+          .replace('{count}', String(matchSource.selected.length))
+          .replace('{total}', String(matchSource.matches.length))
+    }
+    if (lastMatchEdit) {
+      if (lastMatchEdit.root === root && lastMatchEdit.query === matchQuery()) {
+        const change = matchEditNotice(lastMatchEdit.action)
+        message += ' · ' + change.replace('{count}', String(lastMatchEdit.count))
+      } else lastMatchEdit = undefined
+    }
     if (status.textContent !== message) status.textContent = message
-    refreshBatchSelection()
+    if (opts.batch) markGroupResults()
     more.hidden = count <= matches.length
     if (focused >= 0) {
       const next =
@@ -630,7 +1799,43 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
         input
       next.focus({ preventScroll: true })
       previewFocus(recheckPreview && next.dataset.layerResult === focusedId)
-    } else if (moreFocused && more.hidden) (buttons.at(-1) ?? input).focus({ preventScroll: true })
+    } else if (focusedSourceFor) (nextSourceFocus ?? input).focus({ preventScroll: true })
+    else if (moreFocused && more.hidden) (buttons.at(-1) ?? input).focus({ preventScroll: true })
+  }
+
+  function matchEditNotice(action: MatchAction): string {
+    switch (action) {
+      case 'rename':
+        return batchText('renamed', '已命名 {count} 個圖層', 'Renamed layers: {count}')
+      case 'visibility':
+        return batchText(
+          'visibility_updated',
+          '已更新 {count} 個圖層的顯示',
+          'Updated visibility for {count} layers',
+        )
+      case 'destination':
+        return batchText(
+          'destination_updated',
+          '已更新 {count} 個連結的目的地',
+          'Updated link destinations: {count}',
+        )
+      case 'opening':
+        return batchText(
+          'opening_updated',
+          '已更新 {count} 個連結的開啟方式',
+          'Updated link opening: {count}',
+        )
+      case 'image-alt':
+        return batchText(
+          'image_alt_updated',
+          '已更新 {count} 張圖片的替代文字',
+          'Updated image descriptions: {count}',
+        )
+      case 'lock':
+        return batchText('locked', '已鎖定 {count} 個圖層', 'Locked {count} layers')
+      case 'unlock':
+        return batchText('unlocked', '已解鎖 {count} 個圖層', 'Unlocked {count} layers')
+    }
   }
 
   function reset(): void {
@@ -638,12 +1843,18 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     input.value = ''
     selectedKind = 'all'
     filter.value = 'all'
+    selectedState = 'all'
+    stateFilter.value = 'all'
+    groupView = undefined
     limit = PAGE_SIZE
     refresh()
   }
 
   function suspendForTree() {
     suspended = true
+    closeMatchMenu?.()
+    closeMatchDialog?.()
+    finishPresetRename(false)
     preview(null)
     el.hidden = true
     el.style.display = 'none'
@@ -663,7 +1874,13 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     preview(null, 'commit')
     activating = true
     try {
-      if (scope || opts.preserveSearchOnActivate?.()) button.focus({ preventScroll: true })
+      if (selectedState !== 'all' && opts.onRevealStateResult) {
+        button.focus({ preventScroll: true })
+        opts.onRevealStateResult(id)
+        return
+      }
+      if (scope || fixedScope || opts.preserveSearchOnActivate?.())
+        button.focus({ preventScroll: true })
       else reset()
       opts.onActivate(id)
     } finally {
@@ -673,7 +1890,8 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
 
   function showMore(): void {
     const next = buttons.length
-    limit += PAGE_SIZE
+    if (groupView) groupView.limit += PAGE_SIZE
+    else limit += PAGE_SIZE
     refresh()
     buttons[next]?.focus()
   }
@@ -689,6 +1907,8 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       '此元件目前無法在畫布上顯示。按 Enter 可選取圖層。',
     )
     caption.textContent = uiText(opts.i18n, 'layers.kind_filter', '元件類型')
+    stateCaption.textContent = stateText('filter', ['圖層狀態', 'Layer state'])
+    for (const [key, option] of stateOptions) option.textContent = stateText(key, stateLabels[key])
     updateOptions()
     input.placeholder = label
     input.setAttribute('aria-label', label)
@@ -696,11 +1916,68 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     clear.title = clearLabel
     clear.setAttribute('aria-label', clearLabel)
     more.textContent = uiText(opts.i18n, 'layers.search_more', '顯示更多結果')
+    groupOnly.textContent = batchText('group_only', '只看這組', 'Only this group')
+    excludedResult.textContent = batchText(
+      'excluded',
+      '已從搜尋批次範圍排除',
+      'Excluded from search batch',
+    )
     within.textContent = uiText(opts.i18n, 'layers.search_within', '搜尋此容器')
-    entirePage.textContent = uiText(opts.i18n, 'layers.search_page', '搜尋整頁')
+    savedToggle.textContent = savedText('title')
+    saveSearch.textContent = savedText('save')
+    saveLayers.textContent = savedText('save_layers')
+    savedEmpty.textContent = savedText('empty')
+    savedNameLabel.textContent = savedText('name')
+    savedNameHint.textContent = savedText('name_hint')
+    confirmName.textContent = savedText('save_name')
+    cancelName.textContent = savedText('cancel')
+    syncSavedSearches(true)
     refresh()
   }
 
+  savedPanel.addEventListener(
+    'toggle',
+    () => {
+      if (savedPanel.open) syncSavedSearches(true)
+      else finishPresetRename(false)
+    },
+    { signal },
+  )
+  savedName.addEventListener('compositionstart', () => (composingPresetName = true), { signal })
+  savedName.addEventListener('compositionend', () => (composingPresetName = false), { signal })
+  savedRename.addEventListener(
+    'submit',
+    (event) => {
+      event.preventDefault()
+      const edited = editingPreset
+      if (!edited || composingPresetName) return
+      if (
+        engine.getTree().id === edited.rootId &&
+        presetStore(edited.rootId).rename(edited.key, edited.savedAt, savedName.value)
+      ) {
+        syncSavedSearches(true)
+        finishPresetRename()
+      } else {
+        syncSavedSearches(true)
+        savedNotice.textContent = savedText('name_unavailable')
+        savedNotice.hidden = false
+      }
+    },
+    { signal },
+  )
+  cancelName.addEventListener('click', () => finishPresetRename(), { signal })
+  function savePreset(fixed: boolean): void {
+    const root = engine.getTree()
+    if (scope) syncScopePath(root)
+    if (fixed && matchSource?.root !== root) refresh()
+    const key = fixed ? fixedPreset() : currentPreset()
+    if (!key || engine.getTree() !== root) return
+    presetStore(root.id).save(key)
+    syncSavedSearches(true)
+    savedList.querySelector('button')?.focus({ preventScroll: true })
+  }
+  saveSearch.addEventListener('click', () => savePreset(false), { signal })
+  saveLayers.addEventListener('click', () => savePreset(true), { signal })
   input.addEventListener(
     'compositionstart',
     () => {
@@ -708,14 +1985,37 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     },
     { signal },
   )
-  filter.addEventListener(
-    'change',
+  function applyKind(kind: KindFilter) {
+    if (!kindOptions.has(kind)) return
+    selectedKind = filter.value = kind
+    if (groupView) groupView.limit = PAGE_SIZE
+    limit = PAGE_SIZE
+    refresh()
+  }
+  function applyState(state: StateFilter) {
+    if (!stateOptions.has(state)) return
+    selectedState = stateFilter.value = state
+    groupView = undefined
+    limit = PAGE_SIZE
+    refresh()
+  }
+  filter.addEventListener('change', () => applyKind(filter.value as KindFilter), { signal })
+  stateFilter.addEventListener('change', () => applyState(stateFilter.value as StateFilter), {
+    signal,
+  })
+  activeKind.button.addEventListener(
+    'click',
     () => {
-      const kind = filter.value as KindFilter
-      if (!kindOptions.has(kind)) return
-      selectedKind = kind
-      limit = PAGE_SIZE
-      refresh()
+      ;(selectedState === 'all' ? disclosure : activeState.button).focus({ preventScroll: true })
+      applyKind('all')
+    },
+    { signal },
+  )
+  activeState.button.addEventListener(
+    'click',
+    () => {
+      ;(selectedKind === 'all' ? disclosure : activeKind.button).focus({ preventScroll: true })
+      applyState('all')
     },
     { signal },
   )
@@ -723,6 +2023,7 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     'compositionend',
     () => {
       composing = false
+      if (groupView) groupView.limit = PAGE_SIZE
       limit = PAGE_SIZE
       refresh()
     },
@@ -731,6 +2032,7 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
   input.addEventListener(
     'input',
     () => {
+      if (groupView) groupView.limit = PAGE_SIZE
       limit = PAGE_SIZE
       refresh()
     },
@@ -744,12 +2046,212 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     },
     { signal },
   )
+  disclosure.addEventListener('click', () => showFilterOptions(!optionsOpen), { signal })
   more.addEventListener('click', showMore, { signal })
+  groupSelect.addEventListener(
+    'change',
+    () => {
+      pickedGroup = { key: groupSelect.value, unlocking: selectedState === 'locked' }
+      if (groupView) {
+        groupView = { ...groupView, key: groupSelect.value, limit: PAGE_SIZE }
+        refresh()
+      } else refreshBatchSelection()
+    },
+    { signal },
+  )
+  groupOnly.addEventListener(
+    'click',
+    () => {
+      if (composing || !visible || suspended || groupOnly.hidden || !activeGroup) return
+      const { key } = activeGroup
+      pickedGroup = { key, unlocking: selectedState === 'locked' }
+      groupView = groupView ? undefined : { key, rootId: engine.getTree().id, limit: PAGE_SIZE }
+      refresh()
+    },
+    { signal },
+  )
   selectMatches.addEventListener(
     'click',
     () => {
-      if (!composing && visible && !suspended && !batchBar.hidden)
-        opts.batch?.select(matchingIds, selectMatches)
+      if (composing || !visible || suspended || batchBar.hidden || !activeGroup) return
+      if (selectedState === 'locked') {
+        opts.batch?.unlock(matchingIds, activeGroup.key, selectMatches, (count) => {
+          status.textContent = stateText('batch_unlocked', [
+            '已解鎖 {count} 個圖層',
+            'Unlocked {count} layers',
+          ]).replace('{count}', String(count))
+          input.focus({ preventScroll: true })
+        })
+      } else opts.batch?.select(matchingIds, activeGroup.key, selectMatches)
+    },
+    { signal },
+  )
+  function openMatchDialog(trigger: HTMLButtonElement, action: MatchAction | 'review'): void {
+    if (composing || !visible || suspended || closeMatchDialog || trigger.hidden) return
+    if (matchSource?.root !== engine.getTree()) refresh()
+    const source = matchSource
+    if (!source || trigger.hidden || !opts.canEditMatches?.()) return
+    const query = matchQuery()
+    preview(null)
+    if (source.root !== engine.getTree() || query !== matchQuery()) {
+      refresh()
+      return
+    }
+    const isCurrent = () =>
+      visible && !suspended && matchQuery() === query && opts.canEditMatches?.() === true
+    function onApplied(count: number) {
+      closeMatchDialog = undefined
+      if (!count || action === 'review') return
+      lastMatchEdit = { root: engine.getTree(), query: matchQuery(), count, action }
+      refresh()
+      if (trigger.hidden && visible && !suspended) input.focus({ preventScroll: true })
+    }
+    if (action === 'image-alt') {
+      const images = selectedImageIds(source)
+      const rows = collectPageImageAlts(source.root, {
+        i18n: opts.i18n,
+        richText: opts.richText,
+      }).filter((row) => images.has(row.id) && !row.locked)
+      if (source.root !== engine.getTree() || !rows.length || rows.length !== images.size) return
+      const frame = opts.getCanvasDocument?.()?.defaultView?.frameElement
+      closeMatchDialog = openLayerImageAltDialog({
+        engine,
+        expectedRoot: source.root,
+        trigger,
+        rows,
+        canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+        i18n: opts.i18n,
+        richText: opts.richText,
+        acceptsImageAttribute: opts.acceptsImageAttribute,
+        isCurrent,
+        onClose: onApplied,
+      })
+      return
+    }
+    if (action === 'destination' || action === 'opening') {
+      const links: SelectedLink[] = []
+      const paths = new Map<string, string>()
+      for (const { node, path, link } of source.selected) {
+        if (!link) continue
+        links.push(link)
+        paths.set(node.id, [path, opts.labelForNode(node, false)].filter(Boolean).join(' › '))
+      }
+      if (!links.length) return
+      const linkOptions = {
+        engine,
+        trigger,
+        i18n: opts.i18n,
+        richText: opts.richText,
+        links,
+        search: { paths, isCurrent },
+        onClose: onApplied,
+      }
+      closeMatchDialog =
+        action === 'opening'
+          ? openLayerLinkOpeningDialog(linkOptions)
+          : openLayerLinkDialog(linkOptions)
+      return
+    }
+    const matches = action === 'review' ? source.matches : source.selected
+    const members = matches.map(({ node }) => node)
+    const paths = new Map(matches.map(({ node, path }) => [node.id, path]))
+    if (action === 'review') {
+      closeMatchDialog = openLayerSelectionReview({
+        engine,
+        members,
+        trigger,
+        i18n: opts.i18n,
+        richText: opts.richText,
+        matches: {
+          paths,
+          isCurrent,
+          retained: matchSelection?.retained,
+          getPreview() {
+            const frame = opts.getCanvasDocument?.()?.defaultView?.frameElement
+            return {
+              device: opts.getDevice?.() ?? 'desktop',
+              canvasFrame: frame instanceof HTMLIFrameElement ? frame : undefined,
+            }
+          },
+        },
+        onClose(retained) {
+          closeMatchDialog = undefined
+          if (!retained) return
+          matchSelection =
+            retained.length === members.length
+              ? undefined
+              : { rootId: source.root.id, query, retained: new Set(retained) }
+          refresh()
+        },
+      })
+      return
+    }
+    if (action === 'lock' || action === 'unlock') {
+      closeMatchDialog = openLayerLockDialog({
+        engine,
+        members,
+        locked: action === 'lock',
+        trigger,
+        i18n: opts.i18n,
+        richText: opts.richText,
+        search: { paths, isCurrent },
+        onClose: onApplied,
+      })
+      return
+    }
+    const options = {
+      engine,
+      members,
+      trigger,
+      i18n: opts.i18n,
+      search: {
+        paths,
+        lockedCount: source.lockedCount,
+        isCurrent,
+      },
+      onClose: onApplied,
+    }
+    if (action === 'rename') {
+      closeMatchDialog = openLayerNamesDialog({ ...options, richText: opts.richText })
+    } else {
+      const frame = opts.getCanvasDocument?.()?.defaultView?.frameElement
+      closeMatchDialog = openLayerVisibilityDialog({
+        ...options,
+        preview:
+          frame instanceof HTMLIFrameElement
+            ? { canvasFrame: frame, device: opts.getDevice?.() ?? 'desktop' }
+            : undefined,
+      })
+    }
+  }
+  reviewResults.addEventListener('click', () => openMatchDialog(reviewResults, 'review'), {
+    signal,
+  })
+  function toggleMatchMenu() {
+    if (closeMatchMenu) return closeMatchMenu()
+    if (composing || !visible || suspended || closeMatchDialog || !matchActions.length) return
+    preview(null)
+    if (matchSource?.root !== engine.getTree()) refresh()
+    if (!matchActions.length) return
+    matchMenu.setAttribute('aria-expanded', 'true')
+    closeMatchMenu = openContextMenu({
+      items: matchActions,
+      anchor: matchMenu,
+      ariaLabel: matchMenu.textContent ?? undefined,
+      theme: matchMenu.closest('.sigil-theme-dark') ? 'dark' : 'light',
+      onClose() {
+        closeMatchMenu = undefined
+        matchMenu.setAttribute('aria-expanded', 'false')
+      },
+    })
+  }
+  matchMenu.addEventListener('click', toggleMatchMenu, { signal })
+  matchMenu.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key !== 'ArrowDown' || closeMatchMenu) return
+      event.preventDefault()
+      toggleMatchMenu()
     },
     { signal },
   )
@@ -797,14 +2299,45 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
         event.metaKey
       )
         return
-      if (event.target === filter) {
+      if (event.key === 'Escape' && savedPanel.open && savedPanel.contains(event.target as Node)) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (editingPreset) finishPresetRename()
+        else {
+          savedPanel.open = false
+          savedToggle.focus({ preventScroll: true })
+        }
+        return
+      }
+      if (event.target === filter || event.target === stateFilter || event.target === groupSelect) {
         if (event.key === 'Escape') event.stopPropagation()
         return
       }
-      if (event.key === 'Escape' && (input.value || selectedKind !== 'all' || scope)) {
+      if (
+        event.key === 'Escape' &&
+        compactSearch &&
+        optionsOpen &&
+        (event.target === disclosure || searchOptions.contains(event.target as Node))
+      ) {
         event.preventDefault()
         event.stopPropagation()
-        if (input.value || selectedKind !== 'all') reset()
+        showFilterOptions(false)
+        disclosure.focus({ preventScroll: true })
+        return
+      }
+      const filtered = input.value || selectedKind !== 'all' || selectedState !== 'all'
+      if (event.key === 'Escape' && groupView) {
+        event.preventDefault()
+        event.stopPropagation()
+        groupView = undefined
+        refresh()
+        ;(groupOnly.hidden ? input : groupOnly).focus()
+        return
+      }
+      if (event.key === 'Escape' && (filtered || scope || fixedScope)) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (filtered) reset()
         else searchPage()
         input.focus()
         return
@@ -855,6 +2388,20 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       refresh(true)
     },
     refreshLocale,
+    setCompact(next: boolean) {
+      if (compactSearch === next) return
+      const active = doc.activeElement
+      compactSearch = next
+      syncFilterDisclosure()
+      if (!next && (active === disclosure || activeFilters.contains(active)))
+        input.focus({ preventScroll: true })
+      else if (next && !optionsOpen && searchOptions.contains(active))
+        disclosure.focus({ preventScroll: true })
+    },
+    refreshDevice() {
+      if (selectedState === 'ancestorHidden') refresh(true)
+    },
+    savedSearchCommands,
     canSearchWithin,
     searchWithin,
     syncScopeControls,
@@ -881,7 +2428,10 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
       if (visible === next) return
       visible = next
       if (!visible) {
+        closeMatchMenu?.()
+        closeMatchDialog?.()
         sectionCache = undefined
+        finishPresetRename(false)
         preview(null)
       } else {
         if (pendingRefresh) refresh()
@@ -894,7 +2444,11 @@ export function createLayerSearch(engine: Engine, opts: LayerSearchOptions) {
     },
     destroy() {
       destroyed = true
+      closeMatchMenu?.()
+      closeMatchDialog?.()
       sectionCache = undefined
+      persistentPresets?.store.destroy()
+      localPresets.clear()
       preview(null)
       events.abort()
       opts.tree.hidden = false

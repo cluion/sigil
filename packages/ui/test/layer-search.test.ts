@@ -54,7 +54,7 @@ function mount(children: ComponentNode[]) {
     filter.value = kind
     filter.dispatchEvent(new Event('change', { bubbles: true }))
   }
-  const status = handle.el.querySelector('[role="status"]')!
+  const status = handle.el.querySelector('.sigil-layer-search-status[role="status"]')!
   const clear = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-clear')!
   const more = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-more')!
   const results = () => [...handle.el.querySelectorAll<HTMLButtonElement>('[data-layer-result]')]
@@ -89,6 +89,93 @@ function mount(children: ComponentNode[]) {
 }
 
 describe('圖層搜尋', () => {
+  it('窄版收合搜尋選項時保留篩選和結果，切回寬版後把焦點交還搜尋欄', () => {
+    const { handle, input, query, choose, results, key, clear } = mount([
+      {
+        id: 'link',
+        type: 'text',
+        tagName: 'a',
+        content: '預約名額',
+        attributes: { href: '#book' },
+      },
+      { id: 'copy', type: 'text', tagName: 'p', content: '預約名額' },
+    ])
+    const toggle = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-disclosure')!
+    const options = document.getElementById(toggle.getAttribute('aria-controls')!)!
+    expect(toggle.hidden).toBe(true)
+    expect(options.hidden).toBe(false)
+
+    handle.setCompact(true)
+    expect(options.hidden).toBe(true)
+    toggle.focus()
+    toggle.click()
+    expect(options.hidden).toBe(false)
+    query('預約')
+    choose('link')
+    expect(toggle.textContent).toBe('篩選 (1)')
+    expect(toggle.getAttribute('aria-description')).toBe('連結')
+    key(toggle, 'Escape')
+    expect(options.hidden).toBe(true)
+    expect(results().map((item) => item.dataset.layerResult)).toEqual(['link'])
+    expect(document.activeElement).toBe(toggle)
+
+    handle.setCompact(false)
+    expect(toggle.hidden).toBe(true)
+    expect(options.hidden).toBe(false)
+    expect(document.activeElement).toBe(input)
+    handle.setCompact(true)
+    clear.click()
+    expect(toggle.textContent).toBe('篩選')
+    expect(toggle.hasAttribute('aria-description')).toBe(false)
+    expect(input.value).toBe('')
+  })
+
+  it('可將直接設定的圖層狀態與搜尋詞及元件類型一起使用', () => {
+    const { handle, i18n, query, choose, results, key, input, tree } = mount([
+      {
+        id: 'hidden-group',
+        type: 'section',
+        name: '報名資料',
+        hidden: true,
+        children: [{ id: 'inherited', type: 'text', tagName: 'button', content: '報名' }],
+      },
+      {
+        id: 'hidden-button',
+        type: 'text',
+        tagName: 'button',
+        name: '報名按鈕',
+        hidden: true,
+        locked: true,
+      },
+      { id: 'mobile', type: 'text', name: '手機報名說明', hiddenOn: ['mobile'] },
+    ])
+    const state = handle.el.querySelector<HTMLSelectElement>('.sigil-layer-search-state-filter')!
+    const ids = () => results().map((button) => button.dataset.layerResult)
+    function select(value: string) {
+      state.value = value
+      state.dispatchEvent(new Event('change', { bubbles: true }))
+    }
+    select('hidden')
+    expect(ids()).toEqual(['hidden-group', 'hidden-button'])
+    choose('button')
+    query('報名')
+    expect(ids()).toEqual(['hidden-button'])
+    expect(results()[0]?.getAttribute('aria-label')).toContain('已隱藏 · 已鎖定')
+    select('locked')
+    expect(ids()).toEqual(['hidden-button'])
+    select('device')
+    expect(ids()).toEqual([])
+    choose('all')
+    expect(ids()).toEqual(['mobile'])
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    expect(state.selectedOptions[0]?.textContent).toBe('Hidden by device')
+    key(input, 'Escape')
+    expect(state.value).toBe('all')
+    expect(input.value).toBe('')
+    expect(tree.hidden).toBe(false)
+  })
+
   it('可選取尚未展開的同層相符結果，並依現在的鎖定界線重新計算', () => {
     const candidates: ComponentNode[] = Array.from({ length: 35 }, (_, i) => ({
       id: `match-${i}`,
@@ -140,9 +227,8 @@ describe('圖層搜尋', () => {
     engine.update('match-34', { locked: true })
     expect(action.textContent).toBe('選取同層相符（34）')
     engine.select('out-of-container')
-    expect(action.parentElement?.hidden).toBe(true)
-    engine.select('note')
     expect(action.parentElement?.hidden).toBe(false)
+    expect(box.querySelector('.sigil-layer-search-group')?.hasAttribute('hidden')).toBe(true)
     i18n.setLocale('en')
     expect(action.textContent).toBe('Select matching siblings (34)')
     const before = engine.getTree()

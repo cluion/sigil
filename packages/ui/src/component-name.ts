@@ -1,4 +1,10 @@
-import type { ComponentNode, I18n, ResponsiveDevice, RichTextResolver } from '@cluion/sigil-core'
+import {
+  readResponsiveImageSource,
+  type ComponentNode,
+  type I18n,
+  type ResponsiveDevice,
+  type RichTextResolver,
+} from '@cluion/sigil-core'
 import { hasDocumentChildren, pageDevices, visibleOnDevices } from './component-path.js'
 import { uiText } from './i18n.js'
 import { imageLinkLabel } from './image-link-label.js'
@@ -59,7 +65,10 @@ function shorten(clean: string): string | undefined {
   }
 }
 
-function inlineText(node: ComponentNode, options: ComponentDisplayNameOptions): string {
+export function componentContentExcerpt(
+  node: ComponentNode,
+  options: ComponentDisplayNameOptions = {},
+): string {
   let text = ''
   let shortened: string | undefined
   function add(value: string | undefined): void {
@@ -113,7 +122,7 @@ export function componentDisplayName(
     const image = tag === 'img' || (!tag && node.type === 'image')
     const alt = image ? attribute(node, 'alt')?.trim().replace(/\s+/gu, ' ') : undefined
     if (alt) return shorten(alt) ?? alt
-    const text = componentNameUsesChildren(node) ? inlineText(node, options) : ''
+    const text = componentNameUsesChildren(node) ? componentContentExcerpt(node, options) : ''
     if (text) return text
     const link = imageLinkLabel(node, options.i18n)
     if (link) return link
@@ -127,8 +136,11 @@ export function componentDisplayName(
   if (!rich && tag === 'picture' && node.attributes?.['data-mobile-picture'] === 'v1')
     return uiText(options.i18n, 'image.responsive_picture', '響應式圖片')
   if (!rich && tag === 'source' && node.attributes?.['data-mobile-image'] === 'v1')
-    return uiText(options.i18n, 'image.mobile_source', '手機圖源')
+    return readResponsiveImageSource(node)?.device === 'tablet'
+      ? uiText(options.i18n, 'image.tablet_source', '平板圖源')
+      : uiText(options.i18n, 'image.mobile_source', '手機圖源')
   if (tag === 'a') return uiText(options.i18n, 'component.link', '連結')
+  if (tag === 'hr') return uiText(options.i18n, 'component.divider', '分隔線')
   if (tag === 'button' || node.type === 'button')
     return uiText(options.i18n, 'component.button', '按鈕')
   if (tag === 'img' || node.type === 'image') return uiText(options.i18n, 'inspector.image', '圖片')

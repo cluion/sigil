@@ -1,6 +1,13 @@
-import type { ComponentNode, ResponsiveDevice, RichTextResolver } from '@cluion/sigil-core'
+import {
+  isHiddenOnDevice,
+  type ComponentNode,
+  type ResponsiveDevice,
+  type RichTextResolver,
+} from '@cluion/sigil-core'
+import { inlineTextTags, isOpaqueComponent } from './component-name.js'
 import { documentTag } from './component-path.js'
 import { visitHeadings } from './heading-level-review.js'
+import { matchRanges } from './search-excerpt.js'
 
 export interface PreviewSection {
   id: string
@@ -21,6 +28,25 @@ export interface ComparedHeadingText {
 
 export interface PreviewSectionSearchResult extends PreviewSection {
   previews?: readonly ComparedHeadingText[]
+  textHit?: { start: number; end: number; index: number; total: number }
+}
+
+export function sectionResultKey(entry: PreviewSectionSearchResult): string {
+  return JSON.stringify([entry.id, entry.textHit?.index])
+}
+
+export function expandPreviewTextHits<T extends PreviewSectionSearchResult>(
+  entry: T,
+  terms: readonly string[],
+): T[] {
+  if (!terms.length) return [entry]
+  const phrase = terms.join(' ')
+  const hits = matchRanges(entry.title, [phrase]).filter(
+    (match, index, all) =>
+      !index || match.start !== all[index - 1]!.start || match.end !== all[index - 1]!.end,
+  )
+  if (!hits.length) return [entry]
+  return hits.map((hit, index) => ({ ...entry, textHit: { ...hit, index, total: hits.length } }))
 }
 
 export function sectionTextVariants(entry: PreviewSectionSearchResult) {
@@ -49,6 +75,8 @@ export function normalizeSectionSearch(value: string): string {
   return value.normalize('NFKC').toLowerCase().trim()
 }
 
+export function sectionSearchTerms(query: string): string[]
+export function sectionSearchTerms(query: string, comparing?: boolean): (string | number)[]
 export function sectionSearchTerms(query: string, comparing = false): (string | number)[] {
   const value = normalizeSectionSearch(query)
   if (!comparing) return value.split(/\s+/).filter(Boolean)
@@ -82,6 +110,15 @@ export function matchesSectionSearch(key: SectionSearchKey, terms: readonly (str
   )
 }
 
+export function findPreviewTextMatches(entries: readonly PreviewSection[], query: string) {
+  const terms = sectionSearchTerms(query)
+  return entries.flatMap((entry) =>
+    sectionSearchKeys(entry).some((key) => matchesSectionSearch(key, terms))
+      ? expandPreviewTextHits(entry, terms)
+      : [],
+  )
+}
+
 export function indexPreviewSections(
   root: ComponentNode,
   device: ResponsiveDevice,
@@ -101,6 +138,128 @@ export function indexPreviewSections(
   return entries.flatMap(({ heading: { id, title, level }, section }) =>
     title ? [{ id, title, level, section }] : [],
   )
+}
+
+const textGroup =
+  'a,button,blockquote,caption,dt,dd,figcaption,h1,h2,h3,h4,h5,h6,label,legend,li,p,pre,summary'
+const nonPageText = 'head,template,script,style,datalist,canvas,audio,video,object,select,textarea'
+
+export interface PreviewTextMatch {
+  range: Range
+  anchor: HTMLElement
+}
+
+function renderedTextOffset(raw: string, offset: number): number {
+  const spaces = /\s{2,}/g
+  spaces.lastIndex = raw.length - raw.trimStart().length
+  let position = spaces.lastIndex + offset
+  for (const space of raw.matchAll(spaces)) {
+    if (space.index >= position) break
+    position += space[0].length - 1
+  }
+  return position
+}
+
+export function readPreviewText(
+  doc: Document,
+  root: ComponentNode,
+  device: ResponsiveDevice,
+  richText?: Pick<RichTextResolver, 'supports'>,
+) {
+  const native = new Map<string, ComponentNode>()
+  function visit(node: ComponentNode) {
+    if (isHiddenOnDevice(node, device) || isOpaqueComponent(node, { richText })) return
+    native.set(node.id, node)
+    node.children?.forEach(visit)
+  }
+  visit(root)
+  function skipChild(grouped: boolean) {
+    return (child: Element) => {
+      const childId = child.getAttribute('data-sigil-id')
+      return (
+        (childId !== null && !native.has(childId)) ||
+        child.matches(nonPageText) ||
+        (!inlineTextTags.has(child.localName) && (!grouped || child.matches(textGroup)))
+      )
+    }
+  }
+  function readMatchText(target: HTMLElement) {
+    const parts: string[] = []
+    const nodes: { node: Text; start: number; end: number }[] = []
+    let length = 0
+    visitPreviewText(
+      target,
+      (part, node) => {
+        if (node && part) nodes.push({ node, start: length, end: length + part.length })
+        parts.push(part)
+        length += part.length
+      },
+      skipChild(target.matches(textGroup)),
+    )
+    return { content: parts.join(''), nodes }
+  }
+  function locateMatch(
+    target: HTMLElement,
+    entry: PreviewSectionSearchResult,
+    query: string,
+  ): PreviewTextMatch | undefined {
+    const terms = sectionSearchTerms(query)
+    if (!terms.length) return
+    const { content, nodes } = readMatchText(target)
+    const hit = entry.textHit
+    const match =
+      hit && content.replace(/\s+/g, ' ').trim() === entry.title
+        ? {
+            start: renderedTextOffset(content, hit.start),
+            end: renderedTextOffset(content, hit.end),
+          }
+        : matchRanges(content, terms, true)[0]
+    if (!match) return
+    const start = nodes.find((part) => part.start <= match.start && match.start < part.end)
+    const end = nodes.find((part) => part.start < match.end && match.end <= part.end)
+    const anchor = start?.node.parentElement
+    if (!start || !end || !anchor) return
+    const range = doc.createRange()
+    range.setStart(start.node, match.start - start.start)
+    range.setEnd(end.node, match.end - end.start)
+    return { range, anchor }
+  }
+  function offsetsForRange(target: HTMLElement, range: Range) {
+    const { content, nodes } = readMatchText(target)
+    const start = nodes.find(({ node }) => node === range.startContainer)
+    const end = nodes.find(({ node }) => node === range.endContainer)
+    if (!start || !end) return
+    const normalizedOffset = (offset: number) =>
+      content.slice(0, offset).trimStart().replace(/\s+/g, ' ').length
+    return {
+      start: normalizedOffset(start.start + range.startOffset),
+      end: normalizedOffset(end.start + range.endOffset),
+    }
+  }
+  const concealed = new Map<Element, boolean>()
+  const entries: (PreviewSection & { editable: boolean })[] = []
+  for (const target of doc.querySelectorAll<HTMLElement>('[data-sigil-id]')) {
+    const id = target.dataset.sigilId!
+    const node = native.get(id)
+    const grouped = target.matches(textGroup)
+    if (
+      !node ||
+      target.closest(nonPageText) ||
+      (!grouped && (!node.content?.trim() || target.parentElement?.closest(textGroup))) ||
+      !previewSectionAvailable(target, concealed)
+    )
+      continue
+    const title = previewElementText(target, undefined, skipChild(grouped))
+    if (!title) continue
+    const level = /^h[1-6]$/.test(target.localName) ? Number(target.localName.slice(1)) : 0
+    entries.push({
+      id,
+      title,
+      level,
+      editable: !target.closest('[data-sigil-locked="1"]'),
+    })
+  }
+  return { entries, locateMatch, offsetsForRange }
 }
 
 export function previewSectionAvailable(
@@ -129,71 +288,132 @@ export function previewSectionAvailable(
   return !hidden(target)
 }
 
-export function previewElementText(target: Element, onText?: (node: Text) => void): string {
-  const parts: string[] = []
+function visitPreviewText(
+  target: Element,
+  append: (text: string, node?: Text) => void,
+  skip?: (child: Element) => boolean,
+): void {
   const win = target.ownerDocument.defaultView!
   function read(element: Element) {
-    if (element.matches('style,script,template,[hidden],[inert],[aria-hidden="true" i]')) return
+    if (
+      (element !== target && skip?.(element)) ||
+      element.matches('style,script,template,[hidden],[inert],[aria-hidden="true" i]')
+    )
+      return
     const style = win.getComputedStyle(element)
     if (style.display === 'none' || style.getPropertyValue('content-visibility') === 'hidden')
       return
     const visible = style.visibility !== 'hidden' && style.visibility !== 'collapse'
     if (element.localName === 'br') {
-      if (visible) parts.push(' ')
+      if (visible) append(' ')
       return
     }
     if (element.localName === 'img') {
-      if (visible) parts.push(element.getAttribute('alt') ?? '')
+      if (visible) append(element.getAttribute('alt') ?? '')
       return
     }
     for (const node of element.childNodes) {
       if (node.nodeType === Node.ELEMENT_NODE) read(node as Element)
-      else if (visible && node.nodeType === Node.TEXT_NODE) {
-        const content = node.textContent ?? ''
-        parts.push(content)
-        if (content.trim()) onText?.(node as Text)
-      }
+      else if (visible && node.nodeType === Node.TEXT_NODE)
+        append((node as Text).data, node as Text)
     }
   }
+  read(target)
+}
+
+export function previewElementText(
+  target: Element,
+  onText?: (node: Text) => void,
+  skip?: (child: Element) => boolean,
+): string {
   if (!onText && !target.firstElementChild)
     return target.textContent?.replace(/\s+/g, ' ').trim() ?? ''
-  read(target)
+  const parts: string[] = []
+  visitPreviewText(
+    target,
+    (part, node) => {
+      parts.push(part)
+      if (node && part.trim()) onText?.(node)
+    },
+    skip,
+  )
   return parts.join('').replace(/\s+/g, ' ').trim()
 }
 
-export function measurePreviewHeading(heading: Element, measureLines: boolean) {
-  if (!measureLines) return { text: previewElementText(heading) }
-  const doc = heading.ownerDocument
-  const style = doc.defaultView!.getComputedStyle(heading)
+export interface PreviewLineLayout {
+  inlineSize: number
+  lines: readonly { start: number; length: number }[]
+}
+
+function measurePreviewTextLines(target: Element, withLayout = false) {
+  const doc = target.ownerDocument
+  const style = doc.defaultView!.getComputedStyle(target)
   const vertical = /^(vertical|sideways)-/.test(style.writingMode)
   const lineHeight = parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.2 || 16
   const clipping = /^(hidden|clip)$/.test(vertical ? style.overflowX : style.overflowY)
-  const bounds = clipping ? heading.getBoundingClientRect() : undefined
+  const bounds = clipping || withLayout ? target.getBoundingClientRect() : undefined
   const range = doc.createRange()
-  const centers: number[] = []
-  const text = previewElementText(heading, (node) => {
+  const fragments: { center: number; start: number; end: number }[] = []
+  const text = previewElementText(target, (node) => {
     range.selectNodeContents(node)
     for (const rect of range.getClientRects()) {
       if (!rect.width || !rect.height) continue
       const center = vertical ? (rect.left + rect.right) / 2 : (rect.top + rect.bottom) / 2
       if (
+        clipping &&
         bounds &&
         (center < (vertical ? bounds.left : bounds.top) ||
           center > (vertical ? bounds.right : bounds.bottom))
       )
         continue
-      centers.push(center)
+      fragments.push({
+        center,
+        start: vertical ? rect.top : rect.left,
+        end: vertical ? rect.bottom : rect.right,
+      })
     }
   })
 
   // Inline fragments on one line can have different font sizes and baseline offsets.
-  centers.sort((a, b) => a - b)
-  let lineCenter = -Infinity
-  let lines = 0
-  for (const center of centers) {
-    if (center - lineCenter <= lineHeight * 0.45) continue
-    lineCenter = center
-    lines++
+  fragments.sort((a, b) => a.center - b.center)
+  const lines: typeof fragments = []
+  for (const fragment of fragments) {
+    const line = lines.at(-1)
+    if (!line || fragment.center - line.center > lineHeight * 0.45) lines.push(fragment)
+    else if (withLayout) {
+      line.start = Math.min(line.start, fragment.start)
+      line.end = Math.max(line.end, fragment.end)
+    }
   }
-  return { text, lines: lines || undefined }
+  if (!withLayout || !bounds || !lines.length) return { text, lines: lines.length || undefined }
+
+  const startInset = Number.parseFloat(vertical ? style.paddingTop : style.paddingLeft) || 0
+  const endInset = Number.parseFloat(vertical ? style.paddingBottom : style.paddingRight) || 0
+  const startBorder =
+    Number.parseFloat(vertical ? style.borderTopWidth : style.borderLeftWidth) || 0
+  const endBorder =
+    Number.parseFloat(vertical ? style.borderBottomWidth : style.borderRightWidth) || 0
+  const inlineSize =
+    (vertical ? bounds.height : bounds.width) - startInset - endInset - startBorder - endBorder
+  if (inlineSize <= 0) return { text, lines: lines.length }
+  const start = (vertical ? bounds.top : bounds.left) + startBorder + startInset
+  if (vertical && style.writingMode.endsWith('-rl')) lines.reverse()
+  const layout: PreviewLineLayout = {
+    inlineSize,
+    lines: lines.map((line) => ({ start: line.start - start, length: line.end - line.start })),
+  }
+  return { text, lines: lines.length, layout }
+}
+
+export function measurePreviewHeading(
+  heading: Element,
+  measureLines: boolean,
+): { text: string; lines?: number } {
+  if (!measureLines) return { text: previewElementText(heading) }
+  const { text, lines } = measurePreviewTextLines(heading)
+  return { text, lines }
+}
+
+export function readPreviewLineLayout(target: Element): PreviewLineLayout | undefined {
+  return measurePreviewTextLines(target, true).layout
 }

@@ -69,6 +69,10 @@ const marginLabels: Partial<Record<keyof typeof labels, readonly [string, string
     '套用後會清除此裝置的外距覆寫，沿用較寬裝置。',
     'Apply to clear margin overrides on this device and use the wider device styles.',
   ],
+  transformed: [
+    '此元件的畫面方向或位置已變更，請輸入數值調整外距。',
+    'Use the numeric field to adjust margin on this transformed component.',
+  ],
   protected: ['此邊外距由頁面樣式控制。', 'Page styles control the margin on this side.'],
   protected_group: [
     '所選方向包含由頁面樣式控制的外距。',
@@ -129,6 +133,12 @@ const css = `
   box-sizing:border-box;background:#fff;border:2px solid #047857;border-radius:6px;width:23px;height:8px;box-shadow:0 0 0 1px #fff;}
 .sigil-padding-handle[data-active=true]::after,.sigil-padding-handle:hover::after {background:#047857;}
 .sigil-padding-handle:is([data-padding-handle=left],[data-padding-handle=right])::after {width:8px;height:23px;}
+.sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-band {background:rgba(245,158,11,.24);}
+.sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-band[data-negative] {
+  background:repeating-linear-gradient(135deg,rgba(217,119,6,.35) 0 3px,rgba(245,158,11,.12) 3px 6px);
+}
+.sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-handle::after {border-color:#92400e;}
+.sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-handle:is([data-active=true],:hover)::after {background:#92400e;}
 @media(pointer:coarse),(max-width:760px) {
   .sigil-padding-controls :is(input,select,button) {block-size:44px;min-inline-size:44px;}
   .sigil-padding-controls input {font-size:16px;}
@@ -158,8 +168,8 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   let error: 'invalid' | 'failed' | 'inherit_failed' | undefined
   let closed = false
   let pending = 0
-  const outerNodes = margin ? [] : canvasAncestors(iframe)
-  const innerNodes = margin ? [] : canvasAncestors(target)
+  const outerNodes = canvasAncestors(iframe)
+  const innerNodes = canvasAncestors(target)
   let screenScale = { x: 1, y: 1 }
   let drag: { side: BoxSide; id: number; origin: number; value: number; scale: number } | undefined
   const style = doc.createElement('style')
@@ -227,6 +237,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   )
   const viewport = doc.createElement('div')
   viewport.className = 'sigil-padding-viewport'
+  if (margin) viewport.dataset.spacingProperty = 'margin'
   viewport.setAttribute('aria-hidden', 'true')
   const box = doc.createElement('div')
   box.className = 'sigil-padding-box'
@@ -237,7 +248,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     select.append(option)
     return { scope, option }
   })
-  const parts = (margin ? [] : boxSides).map((side) => {
+  const parts = boxSides.map((side) => {
     const band = doc.createElement('div')
     band.className = 'sigil-padding-band'
     band.dataset.side = side
@@ -278,7 +289,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     handle.addEventListener('lostpointercapture', abortDrag, { signal })
     return { side, band, handle }
   })
-  if (!margin) container.append(viewport)
+  container.append(viewport)
   mount.append(style, form)
 
   function text(key: keyof typeof labels) {
@@ -361,9 +372,11 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   function move(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return
     const { side, value, origin, scale } = drag
-    const sign = side === 'bottom' || side === 'right' ? -1 : 1
+    const inward = side === 'bottom' || side === 'right' ? -1 : 1
+    const sign = margin ? -inward : inward
     const distance = ((coordinate(side, event) - origin) * sign) / scale
-    const next = Math.max(0, value + Math.round(distance * 1000) / 1000)
+    const candidate = value + Math.round(distance * 1000) / 1000
+    const next = margin ? candidate : Math.max(0, candidate)
     if (draft.set(side, next)) {
       input.value = String(next)
       error = undefined
@@ -374,8 +387,15 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
 
   function abortDrag(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return
-    const { side, value } = drag
+    cancelDrag()
+  }
+
+  function cancelDrag() {
+    if (!drag) return
+    const { side, value, id } = drag
     drag = undefined
+    const handle = parts.find((part) => part.side === side)?.handle
+    if (handle?.hasPointerCapture(id)) handle.releasePointerCapture(id)
     draft.set(side, value)
     choose(side)
     schedule()
@@ -388,64 +408,78 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   }
 
   function position() {
-    if (margin) return
     const geometry = measureCanvasOverlay(container, iframe, target, outerNodes, innerNodes)
-    note.hidden = !!geometry || draft.inheriting()
-    if (!geometry) {
+    const transformedMargin =
+      margin &&
+      geometry &&
+      [
+        geometry.content.style.transform,
+        geometry.content.style.scale,
+        geometry.content.style.translate,
+      ].some((value) => value && value !== 'none')
+    note.hidden = (!!geometry && !transformedMargin) || draft.inheriting()
+    if (!geometry || transformedMargin || geometry.width <= 0 || geometry.height <= 0) {
       viewport.hidden = true
       return
     }
-    const {
-      host,
-      frame,
-      content,
-      rect,
-      left,
-      top,
-      right,
-      bottom,
-      width,
-      height,
-      frameX,
-      frameY,
-      fx,
-      fy,
-    } = geometry
+    const { host, frame, content, rect, clip, frameX, frameY, fx, fy } = geometry
+    const values = draft.values()
+    // Leave room for the grip beyond the border even when its margin is zero.
+    const gripX = 22 / frame.x
+    const gripY = 22 / frame.y
+    const left = margin
+      ? Math.max(clip.left, rect.left - Math.max(0, values.left) * content.x - gripX)
+      : geometry.left
+    const top = margin
+      ? Math.max(clip.top, rect.top - Math.max(0, values.top) * content.y - gripY)
+      : geometry.top
+    const right = margin
+      ? Math.min(clip.right, rect.right + Math.max(0, values.right) * content.x + gripX)
+      : geometry.right
+    const bottom = margin
+      ? Math.min(clip.bottom, rect.bottom + Math.max(0, values.bottom) * content.y + gripY)
+      : geometry.bottom
+    const width = (right - left) * fx
+    const height = (bottom - top) * fy
     screenScale = { x: frame.x * content.x, y: frame.y * content.y }
-    viewport.hidden = width <= 0 || height <= 0
-    if (viewport.hidden) return
+    viewport.hidden = false
     viewport.style.left = frameX + left * fx + 'px'
     viewport.style.top = frameY + top * fy + 'px'
     viewport.style.width = width + 'px'
     viewport.style.height = height + 'px'
-    const innerX = rect.left + target.clientLeft * content.x
-    const innerY = rect.top + target.clientTop * content.y
-    const innerRight = innerX + target.clientWidth * content.x
-    const innerBottom = innerY + target.clientHeight * content.y
-    box.style.left = (innerX - left) * fx + 'px'
-    box.style.top = (innerY - top) * fy + 'px'
-    box.style.width = (innerRight - innerX) * fx + 'px'
-    box.style.height = (innerBottom - innerY) * fy + 'px'
-    const values = draft.values()
+    const boxLeft = margin ? rect.left : rect.left + target.clientLeft * content.x
+    const boxTop = margin ? rect.top : rect.top + target.clientTop * content.y
+    const boxRight = margin ? rect.right : boxLeft + target.clientWidth * content.x
+    const boxBottom = margin ? rect.bottom : boxTop + target.clientHeight * content.y
+    box.style.left = (boxLeft - left) * fx + 'px'
+    box.style.top = (boxTop - top) * fy + 'px'
+    box.style.width = (boxRight - boxLeft) * fx + 'px'
+    box.style.height = (boxBottom - boxTop) * fy + 'px'
+    const middleX = (geometry.left + geometry.right) / 2
+    const middleY = (geometry.top + geometry.bottom) / 2
     for (const { side, band, handle } of parts) {
       const vertical = side === 'top' || side === 'bottom'
+      const isStart = side === 'top' || side === 'left'
+      const scale = vertical ? fy : fx
       const px = values[side] * (vertical ? content.y : content.x)
-      band.style[vertical ? 'height' : 'width'] = px * (vertical ? fy : fx) + 'px'
-      const edge =
-        side === 'top'
-          ? innerY + px
-          : side === 'bottom'
-            ? innerBottom - px
-            : side === 'left'
-              ? innerX + px
-              : innerRight - px
-      handle.hidden =
-        draft.inheriting() ||
-        draft.isProtected(side) ||
-        (vertical ? edge < top || edge > bottom : edge < left || edge > right)
+      const span = vertical ? boxBottom - boxTop : boxRight - boxLeft
+      const bandSize = px < 0 ? Math.min(-px, span) : px
+      band.style[vertical ? 'height' : 'width'] = bandSize * scale + 'px'
+      if (margin) {
+        band.toggleAttribute('data-negative', px < 0)
+        const shift = (isStart ? -1 : 1) * Math.max(0, px) * scale
+        band.style.transform = (vertical ? 'translateY(' : 'translateX(') + shift + 'px)'
+      }
+      const boundary = vertical ? (isStart ? boxTop : boxBottom) : isStart ? boxLeft : boxRight
+      const min = vertical ? top : left
+      const max = vertical ? bottom : right
+      const offset = margin ? -Math.max(0, px) : px
+      let edge = boundary + (isStart ? 1 : -1) * offset
+      if (margin && (edge < min || edge > max)) edge = boundary
+      handle.hidden = draft.inheriting() || draft.isProtected(side) || edge < min || edge > max
       if (handle.hidden) continue
-      const x = vertical ? width / 2 : (edge - left) * fx
-      const y = vertical ? (edge - top) * fy : height / 2
+      const x = ((vertical ? middleX : edge) - left) * fx
+      const y = ((vertical ? edge : middleY) - top) * fy
       const w = Math.min(44 / host.x, width)
       const h = Math.min(44 / host.y, height)
       const hx = clamp(x - w / 2, 0, width - w)
@@ -460,7 +494,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   }
 
   function schedule() {
-    if (margin || closed || pending) return
+    if (closed || pending) return
     pending = win.requestAnimationFrame(() => {
       pending = 0
       position()
@@ -497,7 +531,8 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     if (!drag && !form.contains(event.target as Node)) return
     event.preventDefault()
     event.stopPropagation()
-    close(false)
+    if (drag) cancelDrag()
+    else close(false)
   }
   doc.addEventListener('keydown', escape, { signal, capture: true })
   inherit.addEventListener(
@@ -556,8 +591,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   target.ownerDocument.addEventListener('scroll', schedule, scrollOptions)
   doc.addEventListener('scroll', schedule, scrollOptions)
   win.addEventListener('resize', schedule, { signal })
-  const observer =
-    margin || typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
+  const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)
   for (const el of [container, iframe, target]) observer?.observe(el)
   const transforms = new MutationObserver(schedule)
   for (const node of [...outerNodes, ...innerNodes])

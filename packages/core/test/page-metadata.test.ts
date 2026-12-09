@@ -3,6 +3,7 @@ import {
   createEngine,
   isPageLanguageTag,
   isPageMetadataText,
+  readPageMetadataUrl,
   type EngineEvent,
   type SigilDoc,
 } from '../src/index.js'
@@ -14,6 +15,62 @@ const doc: SigilDoc = {
 }
 
 describe('page metadata history', () => {
+  it('updates and restores publication metadata together, normalizing public URLs', () => {
+    const engine = createEngine({ doc })
+    const before = engine.toJSON().meta
+    expect(
+      engine.updatePageMetadata!(before, {
+        canonicalUrl: ' HTTPS://Example.COM:443/報名 ',
+        shareImageUrl: 'https://images.example.com/share.png',
+        shareImageAlt: ' 工作坊海報 ',
+      }),
+    ).toBe(true)
+    const shared = engine.toJSON().meta
+    expect(shared).toMatchObject({
+      canonicalUrl: 'https://example.com/%E5%A0%B1%E5%90%8D',
+      shareImageUrl: 'https://images.example.com/share.png',
+      shareImageAlt: '工作坊海報',
+    })
+    expect(engine.getTree()).toBe(doc.root)
+    expect(
+      engine.updatePageMetadata!(shared, {
+        canonicalUrl: 'https://example.com/new',
+        shareImageUrl: '/relative.png',
+      }),
+    ).toBe(false)
+    expect(engine.toJSON().meta).toBe(shared)
+    engine.undo()
+    expect(engine.toJSON().meta).toBe(before)
+    engine.redo()
+    expect(engine.toJSON().meta).toBe(shared)
+    expect(
+      engine.updatePageMetadata!(shared, {
+        canonicalUrl: '',
+        shareImageUrl: undefined,
+        shareImageAlt: '',
+      }),
+    ).toBe(true)
+    expect(engine.toJSON().meta).toEqual(before)
+  })
+
+  it('accepts only complete, bounded HTTP(S) publication URLs without credentials or fragments', () => {
+    expect(readPageMetadataUrl('https://example.com/path?a=1&b=$2')).toBe(
+      'https://example.com/path?a=1&b=$2',
+    )
+    for (const input of [
+      '//example.com',
+      'https:///example.com',
+      'https://@example.com',
+      'https://test:password@example.com',
+      'https://example.com/?p=%0a',
+      'https://example.com/#',
+      'data:image/png;base64,AA==',
+      'https://example.com/' + '%20'.repeat(700),
+    ]) {
+      expect(readPageMetadataUrl(input)).toBeUndefined()
+    }
+  })
+
   it('keeps language and direction undoable independently of the content tree', () => {
     const engine = createEngine({ doc })
     const before = engine.toJSON().meta

@@ -4,6 +4,7 @@ import { siblingText } from './move-source-picker.js'
 export const movePlacementPreviewStyles = `
 .sigil-move-placement-preview { display:grid; gap:4px; min-inline-size:0; padding:10px 12px; border:1px solid var(--move-border,var(--sigil-color-border-strong,#94a3b8)); border-radius:var(--sigil-radius-sm,6px); overflow-wrap:anywhere; }
 .sigil-move-placement-preview h3 { margin:0; font-size:inherit; }
+.sigil-move-placement-heading { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 8px; }
 .sigil-move-placement-preview p { color:var(--move-muted,var(--sigil-color-muted,#475569)); }
 .sigil-move-placement-preview ol { list-style:none; margin:3px 0 0; padding:0; }
 .sigil-move-placement-preview li { padding:3px 8px; border-inline-start:2px solid var(--move-border,var(--sigil-color-border-strong,#94a3b8)); }
@@ -20,7 +21,7 @@ interface Placement {
   mode: 'copy' | 'move'
 }
 
-export function createMovePlacementPreview(doc: Document, i18n?: I18n) {
+export function createMovePlacementPreview(doc: Document, i18n?: I18n, openLayout?: HTMLElement) {
   const element = doc.createElement('section')
   element.className = 'sigil-move-placement-preview'
   const title = doc.createElement('h3')
@@ -37,7 +38,13 @@ export function createMovePlacementPreview(doc: Document, i18n?: I18n) {
   const next = doc.createElement('li')
   next.dataset.placement = 'next'
   order.append(previous, incoming, next)
-  element.append(title, target, order)
+  if (openLayout) {
+    const heading = doc.createElement('div')
+    heading.className = 'sigil-move-placement-heading'
+    heading.append(title, openLayout)
+    element.append(heading)
+  } else element.append(title)
+  element.append(target, order)
   return {
     element,
     show(placement?: Placement) {

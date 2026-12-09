@@ -4,27 +4,45 @@ import {
   getEffectiveStyle,
   isHiddenOnDevice,
   mobileImageFallback,
-  mobileSourceUrl,
+  responsivePictureUrl,
   type ComponentNode,
   type I18n,
   type ReactiveI18n,
   type ResponsiveDevice,
+  type SigilDoc,
 } from '@cluion/sigil-core'
+import { compareImageSrcset, compareImageUrl } from './compare-image-sources.js'
+import { openCanvasDisclosures } from './canvas-visibility.js'
+import { createCompareReading, type DeviceCompareReading } from './device-compare-reading.js'
+import { createDeviceCompareScroll } from './device-compare-scroll.js'
 import { attribute } from './link-destination.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { applyPageReading } from './page-reading.js'
 import { recalledPreviewPhoto, rememberPreviewPhoto } from './preview-photo-memory.js'
 
 type Device = ResponsiveDevice
-const widths = { desktop: 960, tablet: 768, mobile: 375 }
+export const BLOCK_PREVIEW_DEVICE_WIDTHS = { desktop: 960, tablet: 768, mobile: 375 } as const
 const limit = 200
 const registry = createTypeRegistry()
 const tags = new Set(
-  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i small blockquote cite ul ol li dl dt dd a button img figure figcaption details summary hr br table caption thead tbody tfoot tr td th'.split(
+  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i u s mark small code blockquote cite ul ol li dl dt dd a button form fieldset legend label input textarea select optgroup option img figure figcaption details summary hr br table caption thead tbody tfoot tr td th'.split(
     ' ',
   ),
 )
+const previewInputTypes = new Set([
+  'text',
+  'email',
+  'tel',
+  'url',
+  'search',
+  'number',
+  'date',
+  'file',
+  'checkbox',
+  'radio',
+])
 const properties = new Set(
-  'box-sizing width min-width max-width height min-height max-height display flex flex-flow flex-direction flex-wrap flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid-template-columns grid-template-rows grid-column grid-row margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left overflow overflow-x overflow-y overflow-wrap color background background-color border border-width border-style border-color border-radius box-shadow font-family font-size font-weight font-style line-height letter-spacing text-align text-transform text-decoration white-space word-break list-style list-style-type appearance opacity transform rotate scale object-fit object-position aspect-ratio'.split(
+  'box-sizing width min-width max-width height min-height max-height display flex flex-flow flex-direction flex-wrap flex-grow flex-shrink flex-basis align-items align-self align-content justify-content justify-items justify-self gap row-gap column-gap grid-gap grid-row-gap grid-column-gap grid-template-columns grid-template-rows grid-auto-flow grid-column grid-row margin margin-top margin-right margin-bottom margin-left padding padding-top padding-right padding-bottom padding-left overflow overflow-x overflow-y overflow-wrap color accent-color background background-color border border-width border-style border-color border-radius box-shadow font-family font-size font-weight font-style line-height letter-spacing text-align text-transform text-decoration text-wrap text-wrap-mode text-wrap-style white-space word-break list-style list-style-type appearance opacity transform rotate scale object-fit object-position aspect-ratio'.split(
     ' ',
   ),
 )
@@ -48,8 +66,34 @@ const labels = {
     'The image for this device is unavailable in the preview.',
   ],
   limited: ['預覽只顯示前 {count} 個元件。', 'Showing the first {count} components.'],
+  page: ['頁面版面預覽', 'Page layout preview'],
+  incoming_hidden: ['有新增區塊在此預覽中未顯示。', 'A new block is hidden in this preview.'],
+  focus_hidden: [
+    '元件在此裝置的預覽中未顯示。',
+    'This component is hidden in the preview for this device.',
+  ],
+  placeholders: [
+    '部分圖片或動態內容以佔位呈現。',
+    'Some images or dynamic content are shown as placeholders.',
+  ],
 } as const
 type Caption = keyof typeof labels
+export type BlockPreviewPage = Pick<SigilDoc, 'meta' | 'stylesheets'> & {
+  viewportWidth?: number
+  viewportDevice?: Device
+  incoming?: readonly ComponentNode[]
+  focus?: {
+    node: ComponentNode
+    outline: boolean
+    others?: readonly ComponentNode[]
+    openDisclosures?: boolean
+  }
+}
+export interface BlockPreviewContext {
+  root: ComponentNode
+  page: BlockPreviewPage
+}
+type PageImages = { base: string; origin: string }
 
 // Use the static layout vocabulary of the native blocks. CSS resource functions,
 // custom properties, escapes and raw declarations never reach a live style sheet.
@@ -134,15 +178,52 @@ function projection(
   device: Device,
   label: (key: Caption) => string,
   imageFor: ReturnType<typeof canvasImages>,
+  page?: PageImages,
+  incoming?: ReadonlySet<ComponentNode>,
+  focus?: BlockPreviewPage['focus'],
+  blockIndexes?: ReadonlyMap<ComponentNode, number>,
+  preserveComponentIds = false,
 ) {
   let count = 0,
     limited = false,
     visible = false,
+    placeholders = false,
     pictureUnavailable = false
   const pictures = new Map<string, PreviewImage>()
-  function visit(source: ComponentNode, shown: boolean, pictureUrl?: string): ComponentNode {
-    const id = String(++count)
+  const maxNodes = page ? Infinity : limit
+  const focusNodes = focus && new Set([focus.node, ...(focus.others ?? [])])
+  const priority = /\s*!\s*important\s*$/i
+  function acceptsStyle(property: string, value: string) {
+    return staticStyle(
+      property,
+      page && typeof value === 'string' ? value.replace(priority, '') : value,
+    )
+  }
+  function visit(
+    source: ComponentNode,
+    shown: boolean,
+    pictureUrl?: string,
+    pictureHasSources = false,
+    inSample = false,
+  ): ComponentNode {
+    count++
+    const id = preserveComponentIds ? source.id : String(count)
     const attrs: Record<string, string> = {}
+    const isIncoming = incoming?.has(source) === true
+    if (isIncoming) attrs['data-sigil-incoming-block'] = ''
+    const blockIndex = blockIndexes?.get(source)
+    if (blockIndex !== undefined) attrs['data-sigil-batch-preview-block'] = String(blockIndex)
+    if (focus && focusNodes?.has(source))
+      attrs['data-sigil-preview-focus'] = focus.outline ? 'outlined' : ''
+    const sampleContent = inSample || isIncoming
+    const pageAssets = sampleContent ? undefined : page
+    if (page) {
+      for (const key of ['id', 'class', 'lang', 'dir']) {
+        const value = attribute(source, key)
+        if (value !== undefined) attrs[key] = value
+      }
+      if (source.className) attrs.class = source.className
+    }
     const raw = attribute(source, 'style') ?? ''
     const style: Record<string, string> = {}
     for (const entry of raw.split(';')) {
@@ -150,29 +231,48 @@ function projection(
       if (colon < 0) continue
       const key = entry.slice(0, colon).trim().toLowerCase(),
         value = entry.slice(colon + 1).trim()
-      if (staticStyle(key, value)) style[key] = value
+      if (acceptsStyle(key, value)) style[key] = value
     }
     for (const [key, value] of Object.entries(getEffectiveStyle(source, device))) {
-      if (!staticStyle(key, value)) continue
+      if (!acceptsStyle(key, value)) continue
       delete style[key]
       style[key] = value
     }
-    if (isHiddenOnDevice(source, device) || attribute(source, 'hidden') !== undefined)
-      style.display = 'none'
-    shown = shown && style.display?.trim().toLowerCase() !== 'none'
+    const hidden = isHiddenOnDevice(source, device) || attribute(source, 'hidden') !== undefined
+    if (hidden) style.display = page ? 'none !important' : 'none'
+    shown = shown && !hidden && style.display?.replace(priority, '').trim().toLowerCase() !== 'none'
     const native = registry.get(source.type)?.tagName
     let tag = source.tagName?.toLowerCase() ?? native ?? 'div'
+    const inputType = tag === 'input' ? (attribute(source, 'type') ?? 'text').toLowerCase() : ''
     let content = source.content ?? ''
     let children = source.children
     const aria = attribute(source, 'aria-label')
     if (aria) attrs['aria-label'] = aria
     const role = attribute(source, 'role')
     if (role && ['list', 'listitem', 'group', 'region', 'note'].includes(role)) attrs.role = role
-    const fallback = tag === 'picture' ? mobileImageFallback(source) : undefined
+    const fallback = !pageAssets && tag === 'picture' ? mobileImageFallback(source) : undefined
     if (fallback) {
       // Project the chosen source onto the fallback. An inactive URL never enters the frame.
       children = [fallback]
-    } else if (source.shortcode || !native || !tags.has(tag)) {
+    } else if (pageAssets && tag === 'source' && !source.shortcode) {
+      children = undefined
+      const srcset = compareImageSrcset(
+        attribute(source, 'srcset') ?? '',
+        pageAssets.base,
+        pageAssets.origin,
+      )
+      if (srcset) attrs.srcset = srcset
+      for (const key of ['media', 'type', 'sizes', 'width', 'height']) {
+        const value = attribute(source, key)
+        if (value !== undefined) attrs[key] = value
+      }
+    } else if (
+      source.shortcode ||
+      (!native && !(page && source.tagName)) ||
+      (tag === 'input' && !previewInputTypes.has(inputType)) ||
+      (!tags.has(tag) && !(page && tag === 'picture'))
+    ) {
+      if (shown) placeholders = true
       tag = 'div'
       content = [
         label('dynamic'),
@@ -185,12 +285,28 @@ function projection(
       const alt = attribute(source, 'alt')
       const src = pictureUrl ?? attribute(source, 'src') ?? ''
       const embedded = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/]+=*$/i.test(src)
-      const allowed = embedded ? { src } : imageFor(src, pictureUrl !== undefined)
-      if (allowed) {
-        pictures.set(id, allowed)
+      const pageSrc = pageAssets ? compareImageUrl(src, pageAssets.base, pageAssets.origin) : ''
+      const pageSet = pageAssets
+        ? compareImageSrcset(attribute(source, 'srcset') ?? '', pageAssets.base, pageAssets.origin)
+        : ''
+      const nativePicture = !!pageAssets && (pictureHasSources || !!pageSrc || !!pageSet)
+      const allowed = nativePicture
+        ? undefined
+        : embedded
+          ? { src }
+          : imageFor(src, pictureUrl !== undefined)
+      if (nativePicture || allowed) {
+        if (allowed) pictures.set(id, allowed)
+        else {
+          if (pageSrc) attrs.src = pageSrc
+          if (pageSet) attrs.srcset = pageSet
+          const sizes = attribute(source, 'sizes')
+          if (sizes) attrs.sizes = sizes
+        }
         attrs.alt = alt ?? source.name ?? label('image')
         attrs.referrerpolicy = 'no-referrer'
       } else {
+        if (shown) placeholders = true
         if (shown && pictureUrl !== undefined) pictureUnavailable = true
         tag = 'span'
         attrs['data-preview-placeholder'] = 'image'
@@ -212,6 +328,46 @@ function projection(
       attrs.type = 'button'
       attrs.tabindex = '-1'
       attrs['aria-disabled'] = 'true'
+    } else if (tag === 'input' || tag === 'textarea') {
+      attrs.disabled = ''
+      const placeholder = attribute(source, 'placeholder')
+      if (placeholder !== undefined) attrs.placeholder = placeholder
+      if (tag === 'input') {
+        attrs.type = inputType
+        if (inputType === 'file') {
+          if (attribute(source, 'multiple') !== undefined) attrs.multiple = ''
+        } else {
+          const value = attribute(source, 'value')
+          if (value !== undefined) attrs.value = value
+        }
+        if (inputType === 'number' || inputType === 'date') {
+          for (const key of ['min', 'max', 'step']) {
+            const value = attribute(source, key)
+            if (value !== undefined) attrs[key] = value
+          }
+        }
+        if (inputType === 'radio') {
+          const name = attribute(source, 'name')
+          if (name !== undefined) attrs.name = name
+        }
+        if (['checkbox', 'radio'].includes(inputType) && attribute(source, 'checked') !== undefined)
+          attrs.checked = ''
+        content = ''
+      } else {
+        const rows = attribute(source, 'rows')?.trim()
+        if (rows && /^[1-9]\d{0,3}$/.test(rows)) attrs.rows = rows
+      }
+      children = undefined
+    } else if (tag === 'select') {
+      attrs.disabled = ''
+      if (attribute(source, 'multiple') !== undefined) attrs.multiple = ''
+      const size = attribute(source, 'size')?.trim()
+      if (size && /^[1-9]\d{0,3}$/.test(size)) attrs.size = size
+    } else if (tag === 'option' || tag === 'optgroup') {
+      const name = attribute(source, 'label')
+      if (name !== undefined) attrs.label = name
+      if (attribute(source, 'disabled') !== undefined) attrs.disabled = ''
+      if (tag === 'option' && attribute(source, 'selected') !== undefined) attrs.selected = ''
     } else if (tag === 'a' && attribute(source, 'href') !== undefined) {
       attrs['data-preview-link'] = ''
       attrs.role = 'link'
@@ -220,6 +376,9 @@ function projection(
       attrs.tabindex = '-1'
     } else if (tag === 'details' && attribute(source, 'open') !== undefined) {
       attrs.open = ''
+    } else if (tag === 'ol') {
+      const start = attribute(source, 'start')?.trim()
+      if (start && /^-?\d+$/.test(start)) attrs.start = start
     }
     if (
       shown &&
@@ -227,6 +386,9 @@ function projection(
         tag === 'img' ||
         tag === 'hr' ||
         tag === 'button' ||
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
         Object.keys(style).some((key) => /^(?:background|border|height|min-height)/.test(key)))
     )
       visible = true
@@ -240,39 +402,85 @@ function projection(
     }
     if (children?.length && !['hr', 'br', 'img'].includes(tag)) {
       result.children = []
+      const hasSources =
+        !!pageAssets &&
+        tag === 'picture' &&
+        children.some(
+          (child) =>
+            child.tagName?.toLowerCase() === 'source' &&
+            compareImageSrcset(
+              attribute(child, 'srcset') ?? '',
+              pageAssets.base,
+              pageAssets.origin,
+            ),
+        )
       for (const child of children) {
-        if (count >= limit) {
+        if (count >= maxNodes) {
           limited = true
           break
         }
         const url = fallback
-          ? ((device === 'mobile' ? mobileSourceUrl(source.children?.[0]) : null) ??
-            attribute(fallback, 'src') ??
-            '')
+          ? (responsivePictureUrl(source, device) ?? attribute(fallback, 'src') ?? '')
           : undefined
-        result.children.push(visit(child, shown, url))
+        result.children.push(visit(child, shown, url, hasSources, sampleContent))
       }
     }
     return result
   }
   const root = visit(node, true)
-  return { root, limited, visible, pictures, pictureUnavailable }
+  return { root, count, limited, visible, pictures, pictureUnavailable, placeholders }
 }
 
 const frameStyle = `
 html { color-scheme:light; scrollbar-width:thin; background:#fff; }
+html[data-sigil-block-scroll-linked] { overflow:hidden; }
 body { margin:0; color:#172033; font:16px/1.5 system-ui,sans-serif; overflow-wrap:break-word; }
 [data-preview-link] { color:#3730a3; text-decoration:underline; }
 summary {pointer-events:none}
 [data-preview-placeholder] { box-sizing:border-box; border:1px dashed #94a3b8; border-radius:6px; color:#334155; background:#f1f5f9; padding:.6rem; }
 [data-preview-placeholder=image] { display:inline-grid; width:12rem; max-width:100%; min-height:4rem; aspect-ratio:2/1; place-items:center; vertical-align:middle; text-align:center; }
+:is([data-sigil-incoming-block],[data-sigil-preview-focus=outlined],[data-sigil-preview-current]) { outline:2px solid #4f46e5 !important; outline-offset:-2px !important; }
+[data-sigil-batch-preview-current] { outline:3px solid #312e81 !important; outline-offset:-3px !important; }
 `
+export interface BlockPreviewPosition {
+  top: number
+  left: number
+  anchor?: DeviceCompareReading
+}
+
 /** Read-only native block layout in a scaled, isolated viewport. */
 export function createBlockPreviewFrame(
   mount: HTMLElement,
   node: ComponentNode,
-  opts: { device: Device; i18n?: I18n; canvasFrame?: HTMLIFrameElement },
-): { setDevice(device: Device): void; destroy(): void } {
+  opts: {
+    device: Device
+    viewportWidth?: number
+    i18n?: I18n
+    canvasFrame?: HTMLIFrameElement
+    page?: BlockPreviewPage
+    batchBlocks?: readonly ComponentNode[]
+    batchLocation?: { openDisclosures?: boolean; onVisibility?(visible: boolean): void }
+    preserveComponentIds?: boolean
+    keepLocatedComponentInView?: boolean
+    onComponentVisibility?(visible: boolean): void
+    onReadingInteraction?(): void
+  },
+): {
+  viewport: HTMLElement
+  getViewportWidth(): number
+  fitViewport(): void
+  setDevice(device: Device, viewportWidth?: number): void
+  setNode(node: ComponentNode): void
+  setReadingLink(listener?: (anchor: DeviceCompareReading | undefined) => void): void
+  readAnchor(): DeviceCompareReading | undefined
+  followAnchor(anchor: DeviceCompareReading): boolean
+  readPosition(): BlockPreviewPosition | undefined
+  restorePosition(position: BlockPreviewPosition): void
+  locateComponent?(id: string): void
+  locateBatchBlock?(index: number, reveal?: boolean): boolean
+  readBatchBlockVisibility?(): ReadonlyMap<number, boolean>
+  destroy(): void
+} {
   const doc = mount.ownerDocument
   const root = doc.createElement('div')
   root.className = 'sigil-block-preview-frame'
@@ -281,7 +489,9 @@ export function createBlockPreviewFrame(
   view.tabIndex = 0
   view.setAttribute('role', 'region')
   view.style.cssText =
-    'position:relative;overflow:hidden;width:100%;height:var(--sigil-block-preview-height,clamp(135px,38dvh,380px));background:#e2e8f0;border-radius:4px'
+    'position:relative;overflow:hidden;overflow-anchor:none;overscroll-behavior:contain;width:100%;height:var(--sigil-block-preview-height,clamp(135px,38dvh,380px));background:#e2e8f0;border-radius:4px'
+  const stage = doc.createElement('div')
+  stage.style.cssText = 'position:sticky;top:0;overflow:hidden;height:100%'
   const frame = doc.createElement('iframe')
   frame.tabIndex = -1
   frame.setAttribute('sandbox', 'allow-same-origin')
@@ -291,14 +501,43 @@ export function createBlockPreviewFrame(
   const notice = doc.createElement('p')
   notice.setAttribute('role', 'status')
   notice.style.cssText = 'margin:.35rem 0 0;font:inherit;overflow-wrap:anywhere'
-  view.append(frame)
+  const surface = doc.createElement('div')
+  surface.setAttribute('aria-hidden', 'true')
+  surface.style.cssText = 'position:absolute;inset:0;z-index:1'
+  surface.hidden = true
+  stage.append(frame, surface)
+  view.append(stage)
   root.append(view, notice)
   let device = opts.device
+  let viewportWidth = opts.viewportWidth
   let rendered: Document | undefined
   let destroyed = false
   const renderer = createRenderer()
   const mountedImages = new Map<string, { element: HTMLImageElement; photo: PreviewImage }>()
   const imageFor = canvasImages(opts.canvasFrame)
+  const win = doc.defaultView
+  let scale = 1
+  let componentCount = 0
+  let scrolling: ReturnType<typeof createDeviceCompareScroll> | undefined
+  let reading: ReturnType<typeof createCompareReading> | undefined
+  let listener: ((anchor: DeviceCompareReading | undefined) => void) | undefined
+  let request: number | undefined
+  let readingPort: Element | undefined
+  const incoming = opts.page?.incoming?.length ? new Set(opts.page.incoming) : undefined
+  const blockIndexes =
+    opts.batchBlocks && new Map(opts.batchBlocks.map((block, index) => [block, index]))
+  let selectedBlock: number | undefined
+  let selectedComponent: string | undefined
+  let markedComponent: HTMLElement | undefined
+  let locatedScrollTop: number | undefined
+  const locationObserver =
+    opts.keepLocatedComponentInView && win?.ResizeObserver
+      ? new win.ResizeObserver(keepLocationInView)
+      : undefined
+  const pageImages = opts.page && {
+    base: opts.canvasFrame?.contentDocument?.baseURI ?? doc.baseURI,
+    origin: doc.location.origin,
+  }
   function label(key: Caption) {
     const locale =
       (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
@@ -308,17 +547,214 @@ export function createBlockPreviewFrame(
       labels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
     )
   }
+  function getViewportWidth() {
+    const initialWidth =
+      device === (opts.page?.viewportDevice ?? opts.device) ? opts.page?.viewportWidth : undefined
+    return (
+      viewportWidth ??
+      (initialWidth && initialWidth > 0 ? initialWidth : BLOCK_PREVIEW_DEVICE_WIDTHS[device])
+    )
+  }
   function size() {
-    const width = widths[device],
-      scale = Math.min(1, (view.clientWidth || width) / width)
+    const width = getViewportWidth()
+    scale = Math.min(1, (view.clientWidth || width) / width)
     frame.style.width = width + 'px'
     frame.style.height = Math.ceil((view.clientHeight || 200) / scale) + 'px'
     frame.style.left = Math.max(0, (view.clientWidth - width * scale) / 2) + 'px'
     frame.style.transform = 'scale(' + scale + ')'
+    scrolling?.fromFrame()
   }
+  function cancelReading() {
+    if (request !== undefined) win?.cancelAnimationFrame(request)
+    request = undefined
+    readingPort = undefined
+  }
+  function notifyReading(port?: Element) {
+    readingPort = port
+    if (!listener || !win || request !== undefined) return
+    request = win.requestAnimationFrame(() => {
+      request = undefined
+      listener?.(reading?.capture(readingPort))
+    })
+  }
+  function followAnchor(anchor: DeviceCompareReading): boolean {
+    cancelReading()
+    if (!reading?.apply(anchor)) return false
+    scrolling?.fromFrame()
+    return true
+  }
+  function createReading(moved: Set<Element>, requireScroll = false) {
+    return createCompareReading(
+      view,
+      frame,
+      {
+        get: (id) => frame.contentDocument?.querySelector(`[data-sigil-id="${CSS.escape(id)}"]`),
+        get size() {
+          return componentCount
+        },
+      },
+      moved,
+      () => scale,
+      opts.preserveComponentIds ? node.id : '1',
+      { requireScroll },
+    )
+  }
+  function readPosition(): BlockPreviewPosition | undefined {
+    const scroller = frame.contentDocument?.scrollingElement
+    if (!scroller) return
+    return {
+      top: scroller.scrollTop,
+      left: scroller.scrollLeft,
+      anchor: (reading ?? createReading(new Set(), true)).capture(readingPort),
+    }
+  }
+  function restorePosition(position: BlockPreviewPosition) {
+    const scroller = frame.contentDocument?.scrollingElement
+    if (!scroller) return
+    cancelReading()
+    scroller.scrollLeft = position.left
+    if (!position.anchor || !(reading ?? createReading(new Set())).apply(position.anchor))
+      scroller.scrollTop = position.top
+    scrolling?.fromFrame()
+  }
+  function setReadingLink(next?: (anchor: DeviceCompareReading | undefined) => void) {
+    listener = next
+    if (!!next === !!scrolling) return
+    view.style.overflowY = next ? 'auto' : 'hidden'
+    surface.hidden = !next
+    frame.style.pointerEvents = next ? 'none' : ''
+    // Route native wheel and touch scrolling through the outer pane while linked.
+    frame.contentDocument?.documentElement?.toggleAttribute(
+      'data-sigil-block-scroll-linked',
+      !!next,
+    )
+    if (next) {
+      scrolling = createDeviceCompareScroll(view, frame, () => scale, undefined, notifyReading)
+      reading = createReading(scrolling.moved)
+    } else {
+      cancelReading()
+      scrolling?.destroy()
+      scrolling = undefined
+      reading = undefined
+    }
+    size()
+  }
+  function visibleTarget(element: HTMLElement) {
+    return (
+      element.getClientRects().length > 0 &&
+      element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false
+    )
+  }
+
+  function revealTarget(target: HTMLElement) {
+    const inner = target.ownerDocument
+    const scroller = inner.scrollingElement
+    if (!scroller) return
+    for (
+      let parent = target.parentElement;
+      parent && parent !== scroller;
+      parent = parent.parentElement
+    ) {
+      if (
+        parent.scrollHeight > parent.clientHeight &&
+        /^(auto|scroll)$/.test(inner.defaultView?.getComputedStyle(parent).overflowY ?? '')
+      ) {
+        parent.scrollTop +=
+          target.getBoundingClientRect().top - parent.getBoundingClientRect().top - 16
+      }
+    }
+    scroller.scrollTop += target.getBoundingClientRect().top - 24
+  }
+
+  function locateBatchBlock(index: number, reveal = true): boolean {
+    selectedBlock = index
+    const inner = frame.contentDocument
+    const target = inner?.querySelector<HTMLElement>(`[data-sigil-batch-preview-block="${index}"]`)
+    inner
+      ?.querySelector('[data-sigil-batch-preview-current]')
+      ?.removeAttribute('data-sigil-batch-preview-current')
+    if (target && opts.batchLocation?.openDisclosures) openCanvasDisclosures(target)
+    if (!target || !visibleTarget(target)) {
+      opts.batchLocation?.onVisibility?.(false)
+      return false
+    }
+    target.setAttribute('data-sigil-batch-preview-current', '')
+    if (reveal) {
+      revealTarget(target)
+      scrolling?.fromFrame()
+    }
+    opts.batchLocation?.onVisibility?.(true)
+    return true
+  }
+
+  function keepLocationInView() {
+    const target = markedComponent
+    const inner = target?.ownerDocument
+    const scroller = inner?.scrollingElement
+    const height = inner?.defaultView?.innerHeight
+    if (!target?.isConnected || !scroller || !height || locatedScrollTop === undefined) return
+    if (Math.abs(scroller.scrollTop - locatedScrollTop) > 1) {
+      locatedScrollTop = undefined
+      locationObserver?.disconnect()
+      return
+    }
+    const box = target.getBoundingClientRect()
+    if (
+      box.top >= height ||
+      box.bottom <= 0 ||
+      (box.height <= height && (box.top < 0 || box.bottom > height))
+    ) {
+      revealTarget(target)
+      scrolling?.fromFrame()
+      locatedScrollTop = scroller.scrollTop
+    }
+  }
+
+  function locateComponent(id: string) {
+    if (destroyed) return
+    selectedComponent = id
+    locationObserver?.disconnect()
+    locatedScrollTop = undefined
+    markedComponent?.removeAttribute('data-sigil-preview-current')
+    const target = frame.contentDocument?.querySelector<HTMLElement>(
+      `[data-sigil-id="${CSS.escape(id)}"]`,
+    )
+    if (target) openCanvasDisclosures(target)
+    markedComponent = target && visibleTarget(target) ? target : undefined
+    if (markedComponent) {
+      markedComponent.setAttribute('data-sigil-preview-current', '')
+      revealTarget(markedComponent)
+      scrolling?.fromFrame()
+      if (locationObserver) {
+        locatedScrollTop = markedComponent.ownerDocument.scrollingElement?.scrollTop
+        locationObserver.observe(markedComponent)
+        locationObserver.observe(markedComponent.ownerDocument.body)
+        locationObserver.observe(view)
+      }
+    }
+    opts.onComponentVisibility?.(!!markedComponent)
+  }
+
+  function readBatchBlockVisibility() {
+    const result = new Map<number, boolean>()
+    for (const target of frame.contentDocument?.querySelectorAll<HTMLElement>(
+      '[data-sigil-batch-preview-block]',
+    ) ?? []) {
+      let visible = visibleTarget(target)
+      if (!visible) {
+        const style = target.ownerDocument.defaultView?.getComputedStyle(target)
+        if (style?.display === 'contents') continue
+        if (style?.visibility === 'hidden' && style.display !== 'none')
+          visible = Array.from(target.querySelectorAll<HTMLElement>('*')).some(visibleTarget)
+      }
+      result.set(Number(target.dataset.sigilBatchPreviewBlock), visible)
+    }
+    return result
+  }
+
   function render() {
     if (destroyed) return
-    frame.title = label(device)
+    frame.title = label(opts.page ? 'page' : device)
     view.setAttribute('aria-label', label('scroll'))
     const inner = frame.contentDocument
     if (!inner?.head || !inner.body) {
@@ -328,19 +764,35 @@ export function createBlockPreviewFrame(
     }
     inner.documentElement.lang =
       (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    if (opts.page) applyPageReading(inner.documentElement, opts.page.meta)
     if (inner !== rendered) {
       rendered = inner
+      inner.documentElement.toggleAttribute('data-sigil-block-scroll-linked', !!scrolling)
       const policy = inner.createElement('meta')
       policy.httpEquiv = 'Content-Security-Policy'
       // Firefox resolves a meta policy's 'self' against about:blank in this frame.
       const origin = doc.location.origin
       const imageOrigin = /^https?:\/\/[a-z\d.:[\]-]+$/i.test(origin) ? origin : "'self'"
-      policy.content = `default-src 'none'; img-src ${imageOrigin} data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`
+      policy.content = `default-src 'none'; img-src ${imageOrigin} data:${opts.page ? ' blob:' : ''}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`
       const sheet = inner.createElement('style')
       sheet.textContent = frameStyle
+      if (locationObserver) {
+        // Use the selected location as images acquire their intrinsic sizes.
+        inner.documentElement.style.overflowAnchor = 'none'
+        inner.body.style.overflowAnchor = 'none'
+      }
       inner.head.append(policy, sheet)
+      for (const { rules } of opts.page?.stylesheets ?? []) {
+        const pageStyle = inner.createElement('style')
+        pageStyle.textContent = rules
+        inner.head.append(pageStyle)
+      }
       // Keep native wheel, touch and keyboard scrolling while suppressing control activation.
       inner.addEventListener('click', (event) => event.preventDefault(), true)
+      if (opts.onReadingInteraction) {
+        inner.addEventListener('wheel', opts.onReadingInteraction, { passive: true })
+        inner.addEventListener('touchstart', opts.onReadingInteraction, { passive: true })
+      }
       inner.addEventListener('keydown', (event) => {
         if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return
         event.preventDefault()
@@ -349,13 +801,26 @@ export function createBlockPreviewFrame(
         )
       })
     }
-    const preview = projection(node, device, label, imageFor)
+    const focus = opts.page?.focus
+    const preview = projection(
+      node,
+      device,
+      label,
+      imageFor,
+      pageImages,
+      incoming,
+      focus,
+      blockIndexes,
+      opts.preserveComponentIds,
+    )
+    componentCount = preview.count
     renderer.mount(preview.root, inner.body)
     // Assign the source only after adoption into the restricted frame. Keep each
     // loaded native image when switching devices to preserve decoding and CSS cropping.
     for (const image of inner.body.querySelectorAll('img')) {
       const id = image.dataset.sigilId!
-      const photo = preview.pictures.get(id)!
+      const photo = preview.pictures.get(id)
+      if (!photo) continue
       const previous = mountedImages.get(id)
       if (
         previous?.element.ownerDocument === inner &&
@@ -376,17 +841,34 @@ export function createBlockPreviewFrame(
     const messages = []
     if (!preview.visible) messages.push(label('empty'))
     if (preview.pictureUnavailable) messages.push(label('picture_unavailable'))
+    if (opts.page && preview.placeholders) messages.push(label('placeholders'))
     if (preview.limited) messages.push(label('limited').replace('{count}', String(limit)))
+    size()
+    if (incoming || focus) {
+      const candidates = [
+        ...inner.querySelectorAll<HTMLElement>(
+          incoming ? '[data-sigil-incoming-block]' : '[data-sigil-preview-focus]',
+        ),
+      ]
+      if (!incoming && focus?.openDisclosures)
+        for (const target of candidates) openCanvasDisclosures(target)
+      const targets = candidates.filter(visibleTarget)
+      if (targets.length < (incoming?.size ?? 1 + (focus?.others?.length ?? 0)))
+        messages.push(label(incoming ? 'incoming_hidden' : 'focus_hidden'))
+      const target = targets[0]
+      if (target && selectedBlock === undefined) revealTarget(target)
+    }
+    if (selectedBlock !== undefined) locateBatchBlock(selectedBlock)
+    if (selectedComponent !== undefined) locateComponent(selectedComponent)
     notice.textContent = messages.join(' ')
     notice.hidden = !messages.length
-    size()
+    scrolling?.fromFrame()
   }
   function loaded() {
     if (frame.contentDocument !== rendered) render()
   }
   // Scriptless WebKit frames do not run even parent-installed key listeners.
   // Keep the keyboard in the dialog. Native touch and wheel still reach nested scrollers.
-  const win = doc.defaultView
   let focusTimer: number | undefined
   function reclaimFocus() {
     if (destroyed || doc.activeElement !== frame || !doc.hasFocus()) return
@@ -398,6 +880,7 @@ export function createBlockPreviewFrame(
     focusTimer = win?.setTimeout(reclaimFocus, 0)
   }
   win?.addEventListener('blur', frameFocus)
+  if (opts.onReadingInteraction) view.addEventListener('focus', opts.onReadingInteraction)
   view.addEventListener('keydown', (event) => {
     const target = frame.contentDocument?.scrollingElement
     if (!target || event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return
@@ -414,6 +897,10 @@ export function createBlockPreviewFrame(
     if (!Object.hasOwn(delta, event.key)) return
     event.preventDefault()
     target.scrollTop += delta[event.key]!
+    if (scrolling) {
+      scrolling.fromFrame()
+      notifyReading()
+    }
   })
   frame.addEventListener('load', loaded)
   mount.append(root)
@@ -424,8 +911,10 @@ export function createBlockPreviewFrame(
   function destroy() {
     if (destroyed) return
     destroyed = true
+    setReadingLink()
     frame.removeEventListener('load', loaded)
     observer?.disconnect()
+    locationObserver?.disconnect()
     win?.removeEventListener('blur', frameFocus)
     win?.clearTimeout(focusTimer)
     win?.removeEventListener('resize', size)
@@ -441,12 +930,114 @@ export function createBlockPreviewFrame(
     throw error
   }
   return {
-    setDevice(next) {
-      if (next === device || destroyed) return
+    viewport: view,
+    getViewportWidth,
+    fitViewport: size,
+    setReadingLink,
+    readAnchor: () => reading?.capture(readingPort),
+    followAnchor,
+    readPosition,
+    restorePosition,
+    ...(blockIndexes && { locateBatchBlock, readBatchBlockVisibility }),
+    ...(opts.preserveComponentIds && { locateComponent }),
+    setDevice(next, width) {
+      const deviceChanged = next !== device
+      if (destroyed || (!deviceChanged && width === viewportWidth)) return
+      const hasTarget =
+        incoming ||
+        opts.page?.focus ||
+        selectedBlock !== undefined ||
+        selectedComponent !== undefined
+      const position = hasTarget ? undefined : readPosition()
+      const anchor = hasTarget ? reading?.capture(readingPort) : undefined
       device = next
+      viewportWidth = width
+      if (deviceChanged) render()
+      else {
+        size()
+        if (opts.batchLocation && selectedBlock !== undefined) locateBatchBlock(selectedBlock)
+        if (selectedComponent !== undefined) locateComponent(selectedComponent)
+      }
+      if (position) restorePosition(position)
+      else if (anchor) followAnchor(anchor)
+    },
+    setNode(next) {
+      if (next === node || destroyed) return
+      const anchor = reading?.capture(readingPort)
+      node = next
       render()
-      frame.contentDocument?.scrollingElement?.scrollTo?.(0, 0)
+      if (anchor) followAnchor(anchor)
     },
     destroy,
+  }
+}
+
+export function createBlockPreviewReadingLink(onMatch: (matched: boolean) => void) {
+  type Frame = Pick<
+    ReturnType<typeof createBlockPreviewFrame>,
+    'setReadingLink' | 'readAnchor' | 'followAnchor'
+  >
+  type Side = 'primary' | 'secondary'
+  type Matches = Record<Side, ReadonlyMap<string, string>>
+  let pair: Record<Side, Frame> | undefined
+  let matches: Matches | undefined
+  let source: Side = 'primary'
+
+  function disconnect() {
+    pair?.primary.setReadingLink()
+    pair?.secondary.setReadingLink()
+    pair = undefined
+    matches = undefined
+    onMatch(true)
+  }
+
+  function syncFrom(side: Side, anchor?: DeviceCompareReading) {
+    if (!pair) return
+    source = side
+    const follower = side === 'primary' ? pair.secondary : pair.primary
+    if (matches && anchor) {
+      const ids = matches[side]
+      anchor = {
+        points: anchor.points.flatMap((point) => {
+          const id = ids.get(point.id)
+          if (id === undefined) return []
+          return [
+            {
+              ...point,
+              id,
+              ports: point.ports.flatMap((port) => {
+                if (port.owner === null) return [port]
+                const owner = ids.get(port.owner)
+                return owner === undefined ? [] : [{ ...port, owner }]
+              }),
+            },
+          ]
+        }),
+      }
+    }
+    onMatch(!!anchor && follower.followAnchor(anchor))
+  }
+
+  function align() {
+    if (pair) syncFrom(source, pair[source].readAnchor())
+  }
+
+  return {
+    setSource(side: Side) {
+      source = side
+    },
+    connect(primary?: Frame, secondary?: Frame, targetMatches?: Matches) {
+      if (!primary || !secondary) return disconnect()
+      if (pair?.primary === primary && pair.secondary === secondary && matches === targetMatches)
+        return
+      disconnect()
+      pair = { primary, secondary }
+      matches = targetMatches
+      primary.setReadingLink((anchor) => syncFrom('primary', anchor))
+      secondary.setReadingLink((anchor) => syncFrom('secondary', anchor))
+      align()
+    },
+    align,
+    disconnect,
   }
 }

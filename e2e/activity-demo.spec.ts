@@ -1,7 +1,10 @@
-import { readFile } from 'node:fs/promises'
+import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
 import { pathToFileURL } from 'node:url'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
+import { registrationCardPage } from './copy-destination'
 import { prepareDemo } from './demo-fixture'
 import { enforcedPolicy } from './security-policy'
 import { expectSessionLayout, workshopSessions } from './responsive-wrap'
@@ -35,6 +38,87 @@ const photoFile = {
     'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGO4oxEKQQxwFgBUGggXKr8ekwAAAABJRU5ErkJggg==',
     'base64',
   ),
+}
+
+type ClipboardFile = { name: string; type: string; bytes: string }
+
+async function pasteCanvasClipboard(
+  target: Locator,
+  clipboard?: { files?: ClipboardFile[]; text?: string },
+) {
+  return target.evaluate((element, clipboard) => {
+    const keyboard = { key: 'v', ctrlKey: true, bubbles: true, cancelable: true }
+    const down = new KeyboardEvent('keydown', keyboard)
+    element.dispatchEvent(down)
+    let prevented = down.defaultPrevented
+    if (!prevented && clipboard) {
+      const data = new DataTransfer()
+      for (const { name, type, bytes } of clipboard.files ?? []) {
+        const body = Uint8Array.from(atob(bytes), (char) => char.charCodeAt(0))
+        data.items.add(new File([body], name, { type }))
+      }
+      if (clipboard.text) data.setData('text/plain', clipboard.text)
+      const paste = new ClipboardEvent('paste', {
+        clipboardData: data,
+        bubbles: true,
+        cancelable: true,
+      })
+      if (paste.clipboardData !== data)
+        Object.defineProperty(paste, 'clipboardData', { value: data })
+      element.dispatchEvent(paste)
+      prevented = paste.defaultPrevented
+    }
+    element.dispatchEvent(new KeyboardEvent('keyup', keyboard))
+    return prevented
+  }, clipboard)
+}
+
+async function dragCanvasFiles(
+  target: Locator,
+  stage: 'hover' | 'drop',
+  side: 'before' | 'after',
+  files: ClipboardFile[],
+) {
+  if (stage === 'hover') await target.scrollIntoViewIfNeeded()
+  await target.evaluate(
+    (element, { stage, side, files }) => {
+      const rect = element.getBoundingClientRect()
+      const inset = Math.min(4, rect.height / 4)
+      const x = rect.left + rect.width / 2
+      const y = side === 'before' ? rect.top + inset : rect.bottom - inset
+      const frame = window.frameElement as HTMLIFrameElement
+      const box = frame.getBoundingClientRect()
+      const scaleX = box.width / frame.offsetWidth
+      const scaleY = box.height / frame.offsetHeight
+      const outerX = box.left + (frame.clientLeft + x) * scaleX
+      const outerY = box.top + (frame.clientTop + y) * scaleY
+      const outer = frame.ownerDocument.elementFromPoint(outerX, outerY)
+      if (!outer?.closest('.sigil-canvas-viewport'))
+        throw new Error('Canvas is not at the drag point')
+      const inFrame = outer === frame
+      const destination = inFrame ? element.ownerDocument.elementFromPoint(x, y) : outer
+      const view = destination?.ownerDocument.defaultView
+      if (!destination || !view) throw new Error('The drag point has no event target')
+      const data = new view.DataTransfer()
+      for (const { name, type, bytes } of files) {
+        const contents = Uint8Array.from(atob(bytes), (char) => char.charCodeAt(0))
+        data.items.add(new view.File([contents], name, { type }))
+      }
+      for (const type of stage === 'hover' ? ['dragenter', 'dragover'] : ['drop']) {
+        const event = new view.DragEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          dataTransfer: data,
+          clientX: inFrame ? x : outerX,
+          clientY: inFrame ? y : outerY,
+        })
+        if (event.dataTransfer !== data)
+          Object.defineProperty(event, 'dataTransfer', { value: data })
+        destination.dispatchEvent(event)
+      }
+    },
+    { stage, side, files },
+  )
 }
 
 async function coverCenter(page: Page): Promise<[number, number]> {
@@ -116,21 +200,24 @@ async function expectGridColumns(grid: Locator, columns: number) {
 }
 
 async function expectInfoTitlePlacement(grid: Locator, columns: number, full: boolean) {
-  const layout = await grid.evaluate((element) => {
-    const style = getComputedStyle(element)
-    const origin = element.getBoundingClientRect()
-    const tracks = style.gridTemplateColumns.split(/\s+/).map(parseFloat)
-    const children = Array.from(element.children, (child) => {
-      const rect = child.getBoundingClientRect()
-      const margin = getComputedStyle(child)
-      return {
-        x: rect.left - origin.left - parseFloat(margin.marginLeft),
-        y: rect.top - origin.top - parseFloat(margin.marginTop),
-        width: rect.width + parseFloat(margin.marginLeft) + parseFloat(margin.marginRight),
-      }
+  const measure = () =>
+    grid.evaluate((element) => {
+      const style = getComputedStyle(element)
+      const origin = element.getBoundingClientRect()
+      const tracks = style.gridTemplateColumns.split(/\s+/).map(parseFloat)
+      const children = Array.from(element.children, (child) => {
+        const rect = child.getBoundingClientRect()
+        const margin = getComputedStyle(child)
+        return {
+          x: rect.left - origin.left - parseFloat(margin.marginLeft),
+          y: rect.top - origin.top - parseFloat(margin.marginTop),
+          width: rect.width + parseFloat(margin.marginLeft) + parseFloat(margin.marginRight),
+        }
+      })
+      return { tracks, gap: parseFloat(style.columnGap), children }
     })
-    return { tracks, gap: parseFloat(style.columnGap), children }
-  })
+  await expect.poll(async () => (await measure()).tracks.length).toBe(columns)
+  const layout = await measure()
   expect(layout.tracks).toHaveLength(columns)
   expect(layout.children).toHaveLength(4)
   const title = layout.children[0]!
@@ -516,6 +603,28 @@ test('匯入 font 簡寫後套用文字排版，復原與離線 HTML 都保留�
   await expect(undo).toBeDisabled()
   await page.getByRole('button', { name: '重做', exact: true }).press('Enter')
   await expect.poll(() => readTypography(title)).toEqual(after)
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  const fontField = page.getByRole('combobox', { name: '字型', exact: true })
+  await fontField.selectOption({ label: '等寬' })
+  await expect(title).toHaveCSS('font-family', 'ui-monospace, monospace')
+  await expect(title).toHaveCSS('font-style', 'italic')
+  const fontReset = page.locator('[data-style-reset="font-family"]')
+  await fontReset.press('Enter')
+  await expect(title).toHaveCSS('font-family', family)
+  await expect(fontField).toBeFocused()
+  await fontField.selectOption('__sigil_custom__')
+  const customFamily = page.getByRole('textbox', { name: '自訂 CSS 值 · 字型', exact: true })
+  await expect(customFamily).toBeFocused()
+  await customFamily.fill('"Courier New", monospace')
+  await customFamily.press('Enter')
+  const mobileFamily = await title.evaluate((el) => getComputedStyle(el).fontFamily)
+  expect(mobileFamily).toMatch(/Courier New/i)
+  await undo.press('Enter')
+  await expect(title).toHaveCSS('font-family', family)
+  await page.getByRole('button', { name: '重做', exact: true }).press('Enter')
+  await expect(title).toHaveCSS('font-family', mobileFamily)
+  await page.getByRole('button', { name: '桌面', exact: true }).press('Enter')
+  await expect(title).toHaveCSS('font-family', family)
   await page.getByRole('button', { name: '匯出', exact: true }).press('Enter')
   const downloading = page.waitForEvent('download')
   await page.getByRole('dialog').getByRole('button', { name: '下載 .html' }).press('Enter')
@@ -534,6 +643,10 @@ test('匯入 font 簡寫後套用文字排版，復原與離線 HTML 都保留�
       body: JSON.stringify({ ...(await readTypography(h2)), family, fontStyle: 'italic' }),
       contentType: 'application/json',
     })
+    await exported.setViewportSize({ width: 390, height: 740 })
+    await expect(h2).toHaveCSS('font-family', mobileFamily)
+    await expect(h2).toHaveCSS('font-style', 'italic')
+    await expect.poll(() => readTypography(h2)).toEqual(after)
   } finally {
     await reader.close()
   }
@@ -917,7 +1030,13 @@ test('格線項目可用鍵盤將資訊標題橫跨整列，保留各裝置的�
   await action('存檔')
   await expect(tools.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()
   await page.reload()
+  await expect(tools.getByRole('button', { name: '手機', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  )
   await action('預覽')
+  await expectInfoTitlePlacement(info, 2, false)
+  await action('桌面')
   await expectInfoTitlePlacement(info, 3, true)
   await action('手機')
   await expectInfoTitlePlacement(info, 2, false)
@@ -963,6 +1082,18 @@ test('主視覺的格線欄數可保留自動排版、試填與取消自訂比�
   await expect(input).toHaveValue(original)
   expect(await rule()).toContain('auto-fit')
   await expect(undo).toBeDisabled()
+  const centered = panel.getByRole('button', { name: '欄寬比例 1:2:1', exact: true })
+  await centered.press('Enter')
+  await expect(centered).toHaveAttribute('aria-pressed', 'true')
+  const centeredTracks = await hero.evaluate((el) =>
+    getComputedStyle(el).gridTemplateColumns.split(/\s+/).map(parseFloat),
+  )
+  expect(centeredTracks).toHaveLength(3)
+  expect(centeredTracks[1]! / centeredTracks[0]!).toBeCloseTo(2, 1)
+  expect(centeredTracks[1]! / centeredTracks[2]!).toBeCloseTo(2, 1)
+  await undo.press('Enter')
+  await expect(input).toHaveValue(original)
+  await expect(centered).toHaveAttribute('aria-pressed', 'false')
   const saveShortcut = await page.evaluate(() =>
     /Mac/i.test(navigator.platform) ? 'Meta+s' : 'Control+s',
   )
@@ -1073,7 +1204,8 @@ test('移動元件可跨區段、同層排序並保存到草稿與離線頁面',
   await move.open.press('Enter')
   await move.destination.selectOption('activity-info')
   await move.position.selectOption('before')
-  await move.before.selectOption({ label: '活動地點' })
+  const locationOption = move.before.locator('option').filter({ hasText: /^活動地點(?: —|$)/ })
+  await move.before.selectOption((await locationOption.getAttribute('value'))!)
   await expect(move.dialog.getByRole('status')).toContainText('活動地點')
   if (testInfo.project.name === 'chromium')
     await page.screenshot({ path: testInfo.outputPath('move-desktop.png'), animations: 'disabled' })
@@ -1278,6 +1410,121 @@ for (const touch of [false, true]) {
       viewport: touch ? { width: 375, height: 812 } : { width: 1440, height: 900 },
     })
 
+    test('依裝置下載所有相符連結，並保留篩選進入畫布與整組修復', async ({ page }, info) => {
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      const errors = await prepareDemo(page)
+      const draft = {
+        version: 1,
+        root: {
+          id: 'review-page',
+          type: 'section',
+          name: 'Workshop',
+          children: [
+            ...Array.from({ length: 41 }, (_, index) => ({
+              id: 'exercise-' + index,
+              type: 'text',
+              tagName: 'a',
+              content: 'Exercise ' + index,
+              attributes: { href: '#shared' },
+            })),
+            {
+              id: 'mobile-missing',
+              type: 'text',
+              tagName: 'a',
+              content: 'Mobile archive',
+              attributes: { href: '#mobile-archive' },
+              hiddenOn: ['desktop', 'tablet'],
+            },
+            {
+              id: 'desktop-missing',
+              type: 'text',
+              tagName: 'a',
+              content: 'Desktop archive',
+              attributes: { href: '#desktop-archive' },
+              hiddenOn: ['tablet', 'mobile'],
+            },
+            {
+              id: 'shared',
+              type: 'section',
+              name: 'Old schedule',
+              attributes: { id: 'shared' },
+              hiddenOn: ['tablet', 'mobile'],
+            },
+            { id: 'arrivals', type: 'section', name: 'Arrivals', attributes: { id: 'arrivals' } },
+          ],
+        },
+      }
+      await page.addInitScript(
+        (draft) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(draft)),
+        draft,
+      )
+      await page.goto('/activity/')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const launch = page.getByRole('button', { name: '匯出', exact: true })
+      if (touch && !(await launch.isVisible()))
+        await page.getByRole('button', { name: '更多工具', exact: true }).tap()
+      await activate(launch)
+      const exp = page.getByRole('dialog', { name: '匯出 HTML', exact: true })
+      const details = exp.locator('details.sigil-page-links')
+      await activate(details.locator('summary'))
+      const device = details.getByRole('combobox', { name: '受影響裝置', exact: true })
+      const search = details.getByRole('searchbox', { name: '搜尋頁面連結', exact: true })
+      const rows = details.locator('[data-page-link-id]')
+      await device.selectOption('mobile')
+      await expect(rows).toHaveCount(40)
+      const downloading = page.waitForEvent('download')
+      await activate(details.getByRole('button', { name: '下載 TSV（42 筆）', exact: true }))
+      const report = await readFile(await (await downloading).path(), 'utf8')
+      expect(report.split('\r\n')).toHaveLength(43)
+      expect(report).toContain('Exercise 40\t""\t#shared')
+      expect(report).toContain('Mobile archive\t""\t#mobile-archive\t找不到頁內目標\t手機\t手機')
+      expect(report).not.toContain('#desktop-archive')
+
+      await search.fill('Exercise 40')
+      await expect(rows).toHaveAttribute('data-page-link-id', 'exercise-40')
+      await activate(rows)
+      await expect(page.getByRole('textbox', { name: '連結網址', exact: true })).toHaveValue(
+        '#shared',
+      )
+      await activate(page.getByRole('button', { name: '返回連結檢查', exact: true }))
+      await expect(details).toHaveJSProperty('open', true)
+      await expect(device).toHaveValue('mobile')
+      await expect(search).toHaveValue('Exercise 40')
+      await expect(rows).toBeFocused()
+      if (info.project.name === 'chromium' && touch) {
+        await info.attach('export-link-device-320', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+
+      const reviewButton = exp.getByRole('button', {
+        name: touch ? '檢查頁面' : '修復頁內連結',
+        exact: true,
+      })
+      const overview = page.getByRole('dialog', { name: '檢查頁面', exact: true })
+      await activate(reviewButton)
+      if (touch) await activate(overview.getByRole('button', { name: '頁內連結', exact: true }))
+      const repair = page.getByRole('dialog', { name: '修復頁內連結', exact: true })
+      await expect(repair.getByRole('combobox', { name: '受影響裝置' })).toHaveValue('mobile')
+      await expect(repair.getByRole('searchbox')).toHaveValue('Exercise 40')
+      const groups = repair.locator('[data-repair-fragment]')
+      await expect(groups).toHaveAttribute('data-repair-fragment', 'shared')
+      await activate(groups)
+      await activate(repair.locator('[data-repair-target=arrivals]'))
+      await expect(repair.locator('[data-repair-preview]')).toContainText('41 個連結')
+      await activate(repair.getByRole('button', { name: '套用修復', exact: true }))
+      await activate(repair.getByRole('button', { name: '關閉', exact: true }))
+      if (touch) await activate(overview.getByRole('button', { name: '關閉', exact: true }))
+      await expect(reviewButton).toBeFocused()
+      await expect(device).toHaveValue('mobile')
+      await expect(search).toHaveValue('Exercise 40')
+      await expect(rows).toHaveCount(0)
+      await search.press('Escape')
+      await expect(rows).toHaveAttribute('data-page-link-id', 'mobile-missing')
+      expect(errors).toEqual([])
+    })
+
     test('從匯出檢查頁面連結、修正目的地並實際走訪下載頁', async ({ page, browser }, testInfo) => {
       const errors = await prepareDemo(page)
       const external = 'https://studio.example.test/workshop'
@@ -1419,6 +1666,143 @@ for (const touch of [false, true]) {
     test.use({
       hasTouch: touch,
       viewport: touch ? { width: 375, height: 812 } : { width: 1440, height: 900 },
+    })
+
+    test('用原圖尺寸和方向區分同名素材，並能預覽舊照片', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      await page.goto('/activity/')
+      const frame = canvas(page)
+      const cover = frame.locator('[data-sigil-id="activity-image"]')
+      const dialog = page.getByRole('dialog')
+      const openLibrary = async () => {
+        await expect(cover).toHaveJSProperty('naturalWidth', 1200)
+        if (touch) {
+          await page.getByRole('button', { name: '更多工具', exact: true }).tap()
+          await page.getByRole('button', { name: '插入圖片至頁尾', exact: true }).tap()
+        } else {
+          await (await activityLayer(page, ['活動頁', '主視覺'], '活動圖片')).press('Enter')
+          await page
+            .getByRole('toolbar', { name: '元件操作' })
+            .getByRole('button', { name: '更換圖片', exact: true })
+            .press('Enter')
+        }
+        await expect(
+          dialog.getByRole('button', { name: '工作坊版畫照片', exact: true }),
+        ).toBeVisible()
+      }
+      const sources = await page.evaluate(() =>
+        [
+          [120, 240],
+          [240, 120],
+          [120, 120],
+        ].map(([width, height]) => {
+          const image = document.createElement('canvas')
+          image.width = width!
+          image.height = height!
+          image.getContext('2d')!.fillRect(0, 0, image.width, image.height)
+          return image.toDataURL('image/png')
+        }),
+      )
+      const name = '同名版畫.png'
+      await openLibrary()
+      const chooser = page.waitForEvent('filechooser')
+      await dialog.getByRole('button', { name: '加入裝置照片', exact: true }).click()
+      await (
+        await chooser
+      ).setFiles([
+        ...sources.map((url) => ({
+          name,
+          mimeType: 'image/png',
+          buffer: Buffer.from(url.split(',')[1]!, 'base64'),
+        })),
+        photoFile,
+      ])
+      const cards = dialog.locator('.sigil-media-card')
+      await expect(cards).toHaveCount(5)
+      await page.evaluate(
+        (name) =>
+          new Promise<void>((resolve, reject) => {
+            const opening = indexedDB.open('sigil-workshop-photos', 2)
+            opening.onerror = () => reject(opening.error)
+            opening.onsuccess = () => {
+              const db = opening.result
+              const tx = db.transaction('photos', 'readwrite')
+              const cursor = tx.objectStore('photos').openCursor()
+              cursor.onsuccess = () => {
+                const record = cursor.result
+                if (!record) return
+                if (record.value.name === name) {
+                  const { id, name, url, mimeType, size } = record.value
+                  record.update({ id, name, url, mimeType, size })
+                } else record.continue()
+              }
+              tx.oncomplete = () => {
+                db.close()
+                resolve()
+              }
+              tx.onabort = () => {
+                db.close()
+                reject(tx.error)
+              }
+            }
+          }),
+        photoFile.name,
+      )
+      await page.reload()
+      await openLibrary()
+      const orientation = dialog.getByRole('combobox', { name: '圖片方向' })
+      const usage = dialog.getByRole('combobox', { name: '本頁使用情況' })
+      const search = dialog.getByRole('searchbox', { name: '搜尋名稱、尺寸或位置' })
+      await expect(dialog.getByRole('button', { name, exact: true })).toHaveCount(3)
+      await expect(cards.filter({ hasText: '工作坊版畫照片' })).toHaveAccessibleDescription(
+        /1200 × 800 px.*本頁使用 1 次/,
+      )
+      if (touch) {
+        expect((await orientation.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        expect((await usage.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        const panel = dialog.locator('.sigil-media-panel')
+        expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      }
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('media-orientation.png'),
+          animations: 'disabled',
+        })
+      }
+      await orientation.selectOption('square')
+      await expect(cards).toHaveCount(1)
+      await expect(cards).toHaveAccessibleDescription('120 × 120 px')
+      await orientation.selectOption('unknown')
+      await expect(cards).toHaveCount(1)
+      await expect(cards).toHaveAccessibleName(photoFile.name)
+      await dialog.getByRole('button', { name: '查看大圖 ' + photoFile.name, exact: true }).click()
+      await expect(dialog.getByText('3 × 2 px', { exact: true })).toBeVisible()
+      await dialog.getByRole('button', { name: '返回搜尋結果', exact: true }).click()
+      await expect(orientation).toHaveValue('unknown')
+      await orientation.selectOption('portrait')
+      await usage.selectOption('used')
+      await search.fill('120x240')
+      await expect(cards).toHaveCount(0)
+      await dialog.getByRole('button', { name: '清除篩選', exact: true }).click()
+      await expect(search).toHaveValue('120x240')
+      await expect(usage).toHaveValue('all')
+      await expect(orientation).toHaveValue('all')
+      await expect(cards).toHaveCount(1)
+      await expect(cards).toHaveAccessibleName(name)
+      await expect(cards).toHaveAccessibleDescription('120 × 240 px')
+      await usage.selectOption('unused')
+      await orientation.selectOption('portrait')
+      await dialog.getByRole('button', { name: '查看大圖 ' + name, exact: true }).click()
+      const preview = dialog.locator('.sigil-media-preview')
+      await expect(preview.getByText('120 × 240 px', { exact: true })).toBeVisible()
+      await dialog.getByRole('button', { name: '使用這張圖片', exact: true }).click()
+      await expect(dialog).toHaveCount(0)
+      const inserted = touch
+        ? frame.locator('[data-sigil-id="activity-root"] > img:last-child')
+        : cover
+      await expect(inserted).toHaveJSProperty('currentSrc', sources[0])
+      expect(errors).toEqual([])
     })
 
     test('用頁面上不同位置的圖片說明搜尋，重用同一張照片', async ({ page }, testInfo) => {
@@ -1922,6 +2306,40 @@ test('連結目的地可修復失效錨點、定位畫布區段，下載頁實�
   } finally {
     await reader.close()
   }
+})
+
+test('活動頁重新整理後可繼續批次加入，取消後清除暫存', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const library = page.locator('.sigil-blocks-panel')
+  const dialog = page.locator('dialog.sigil-block-batch-dialog')
+  const open = page.getByRole('button', { name: '新增區塊', exact: true })
+  const start = library.getByRole('button', { name: '批次加入', exact: true })
+  const resume = library.getByRole('button', { name: '繼續批次加入（1）', exact: true })
+  const text = '記得帶水壺和雨具'
+  await open.press('Enter')
+  await start.press('Enter')
+  await dialog.getByRole('button', { name: '貼上文字', exact: true }).press('Enter')
+  await dialog.getByRole('textbox', { name: '要加入的文字' }).fill(text)
+  await dialog.getByRole('button', { name: '加入這批', exact: true }).press('Enter')
+  const position = dialog.getByRole('combobox', { name: '插入位置' })
+  await position.selectOption('first')
+  await dialog.getByRole('button', { name: '稍後繼續', exact: true }).press('Enter')
+  await expect(resume).toBeFocused()
+  await page.reload()
+  await open.press('Enter')
+  await resume.press('Enter')
+  await expect(dialog.getByRole('listitem')).toContainText(text)
+  await expect(position).toHaveValue('first')
+  await expect(canvas(page).getByText(text, { exact: true })).toHaveCount(0)
+  await dialog.getByRole('button', { name: '修改選取', exact: true }).press('Enter')
+  await dialog.getByRole('button', { name: '取消', exact: true }).press('Enter')
+  await expect(start).toBeFocused()
+  await page.reload()
+  await open.press('Enter')
+  await expect(start).toBeVisible()
+  await expect(resume).toHaveCount(0)
+  expect(errors).toEqual([])
 })
 
 test('區塊庫釘選可跨分頁、重開，搜尋後能用鍵盤插在標題下方', async ({
@@ -2562,6 +2980,447 @@ for (const unavailable of ['拒絕存取', '草稿格式損壞'] as const) {
   })
 }
 
+test('從畫布拖曳圖片可檢查落點、取消或確認插入', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    registrationCardPage,
+  )
+  await page.goto('/activity/')
+  const card = canvas(page).locator('#workshop-card')
+  const inserted = canvas(page).locator('img:has(+ #workshop-card)')
+  const files = [
+    { name: photoFile.name, type: photoFile.mimeType, bytes: photoFile.buffer.toString('base64') },
+    { name: 'notes.txt', type: 'text/plain', bytes: 'dGV4dA==' },
+  ]
+  const media = page.getByRole('dialog', { name: '在此插入圖片' })
+  const upload = media.getByRole('button', { name: '上傳所列圖片', exact: true })
+  const save = page.getByRole('button', { name: '存檔', exact: true })
+  const drop = async (capture = false) => {
+    await dragCanvasFiles(card, 'hover', 'before', files)
+    await expect(page.locator('.sigil-image-drop-line')).toBeVisible()
+    await expect(page.locator('.sigil-image-drop-label')).toHaveText('插入「報名卡」之前')
+    if (capture)
+      await info.attach('canvas-drop-marker', {
+        body: await page.screenshot(),
+        contentType: 'image/png',
+      })
+    await dragCanvasFiles(card, 'drop', 'before', files)
+    await expect(page.locator('.sigil-image-drop-line')).toBeHidden()
+    await expect(media.getByRole('combobox', { name: '插入位置' })).toHaveValue('before')
+    await expect(upload).toBeFocused()
+  }
+
+  await drop(true)
+  const review = media.getByRole('region', { name: '待上傳的圖片' })
+  await expect(review.getByText(photoFile.name, { exact: true })).toBeVisible()
+  await expect(review.getByText('已略過 1 個非圖片檔案。')).toBeVisible()
+  await expect(inserted).toHaveCount(0)
+  await expect(save).toBeDisabled()
+  await info.attach('canvas-drop-review', {
+    body: await page.screenshot(),
+    contentType: 'image/png',
+  })
+  await review.getByRole('button', { name: '移除 · ' + photoFile.name, exact: true }).click()
+  await expect(review.getByText('已移除所有待上傳的圖片。')).toBeVisible()
+  await expect(upload).toBeHidden()
+  await expect(media.getByRole('button', { name: '加入裝置照片', exact: true })).toBeFocused()
+  await media.getByRole('button', { name: '關閉', exact: true }).click()
+  await expect(media).toBeHidden()
+  await expect(save).toBeDisabled()
+
+  await drop()
+  await upload.click()
+  const row = media.locator('.sigil-media-batch-row').filter({ hasText: photoFile.name })
+  await expect(row).toHaveAttribute('data-upload-state', 'done')
+  await expect(inserted).toHaveCount(0)
+  await row.getByRole('button', { name: '查看大圖 ' + photoFile.name, exact: true }).click()
+  await media.getByRole('button', { name: '使用這張圖片', exact: true }).click()
+  await expect(inserted).toHaveJSProperty('naturalWidth', 3)
+  await expect(inserted).toHaveAttribute('data-sigil-selected', '1')
+  await page.getByRole('button', { name: '復原', exact: true }).click()
+  await expect(inserted).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 批次上傳' : '鍵盤批次上傳', () => {
+    test.use({ viewport: { width: touch ? 320 : 1280, height: 760 }, hasTouch: touch })
+
+    test('可一次重試失敗的素材，保留已上傳和需要換檔的結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?canvas-upload=retry')
+      const doc = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.select('heading')
+        return engine.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(page.getByRole('button', { name: 'Search commands', exact: true }))
+      const search = page.getByRole('combobox', { name: 'Search commands' })
+      await search.fill('Insert image here')
+      if (touch) await page.getByRole('option', { name: 'Insert image here', exact: true }).tap()
+      else await search.press('Enter')
+      const picker = page.getByRole('dialog', { name: 'Insert image here', exact: true })
+      const names = ['retry-morning.png', 'ready.png', 'retry-evening.png', 'unsupported.png']
+      await picker
+        .locator('input[type=file]')
+        .setInputFiles(names.map((name) => ({ ...photoFile, name })))
+      const batch = picker.locator('.sigil-media-batch')
+      const summary = batch.getByRole('status')
+      const retry = batch.getByRole('button', { name: 'Retry 2 failed uploads', exact: true })
+      await expect(summary).toHaveText('Uploaded 1 of 4 · 3 failed')
+      const rows = batch.locator('.sigil-media-batch-row')
+      const invalid = rows.filter({ hasText: 'unsupported.png' })
+      await expect(invalid).toContainText('Choose a supported image file.')
+      await expect(invalid.getByRole('button')).toHaveCount(0)
+      await expect(retry).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('retry-failed-uploads-320.png') })
+      await activate(retry)
+      await expect(retry).toBeHidden()
+      if (!touch) await expect(summary).toBeFocused()
+      await expect(summary).toHaveText('Uploaded 3 of 4 · 1 failed')
+      await expect(page.locator('html')).toHaveAttribute('data-canvas-uploads', '6')
+      await expect(batch.locator('.sigil-media-batch-name')).toHaveText(names)
+      await expect(invalid).toHaveAttribute('data-upload-state', 'failed')
+      await expect(
+        batch.getByRole('button', { name: 'View full image retry-morning.png' }),
+      ).toBeVisible()
+      await expect(
+        batch.getByRole('button', { name: 'View full image retry-evening.png' }),
+      ).toBeVisible()
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+        ),
+      ).toEqual(doc)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('canvas file drag reviews, removes and reorders photos before creating an album', async ({
+  page,
+}, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?canvas-upload')
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  const heading = frame.getByRole('heading', { name: 'Workshop agenda' })
+  const files = ['landscape.png', 'detail.png', 'corrupted.png'].map((name) => ({
+    name,
+    type: photoFile.mimeType,
+    bytes: name === 'corrupted.png' ? 'dGV4dA==' : photoFile.buffer.toString('base64'),
+  }))
+  const media = page.getByRole('dialog', { name: 'Insert image here' })
+  const drop = async () => {
+    await dragCanvasFiles(heading, 'hover', 'after', files)
+    await expect(page.locator('.sigil-image-drop-label')).toHaveText(
+      'Insert after “Workshop agenda”',
+    )
+    await dragCanvasFiles(heading, 'drop', 'after', files)
+    await expect(media.getByRole('combobox', { name: 'Insertion position' })).toHaveValue('after')
+  }
+  const host = page.locator('html')
+  await drop()
+  await media.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(media).toBeHidden()
+  await expect(host).not.toHaveAttribute('data-canvas-uploads')
+  await drop()
+  const review = media.getByRole('region', { name: 'Images to upload' })
+  const staged = review.getByRole('listitem')
+  const corrupted = staged.filter({ hasText: 'corrupted.png' })
+  await corrupted.scrollIntoViewIfNeeded()
+  await expect(corrupted.getByText('Preview unavailable')).toBeVisible()
+  await expect
+    .poll(() =>
+      staged
+        .locator('canvas')
+        .evaluateAll((canvases: HTMLCanvasElement[]) =>
+          canvases.map((canvas) => canvas.getContext('2d')!.getImageData(51, 43, 1, 1).data[3]),
+        ),
+    )
+    .toEqual([255, 255, 0])
+  await page.setViewportSize({ width: 390, height: 844 })
+  const earlier = review.getByRole('button', { name: 'Move earlier · detail.png', exact: true })
+  const later = review.getByRole('button', { name: 'Move later · detail.png', exact: true })
+  await earlier.press('Enter')
+  await expect(staged.locator('strong')).toHaveText([
+    'detail.png',
+    'landscape.png',
+    'corrupted.png',
+  ])
+  await expect(later).toBeFocused()
+  const remove = (name: string) =>
+    review.getByRole('button', { name: 'Remove · ' + name, exact: true })
+  await remove('corrupted.png').press('Enter')
+  await expect(remove('landscape.png')).toBeFocused()
+  await expect(staged.locator('strong')).toHaveText(['detail.png', 'landscape.png'])
+  await info.attach('review-on-narrow-viewport', {
+    body: await page.screenshot(),
+    contentType: 'image/png',
+  })
+  await expect(host).not.toHaveAttribute('data-canvas-uploads')
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await media.getByRole('button', { name: 'Upload listed images', exact: true }).click()
+  await expect(host).toHaveAttribute('data-canvas-uploads', '2')
+  await media
+    .getByRole('button', { name: 'Arrange uploaded photos in an album', exact: true })
+    .click()
+  const arrangement = page.getByRole('dialog')
+  await expect(arrangement.getByRole('listitem').locator('strong')).toHaveText([
+    '1. detail.png',
+    '2. landscape.png',
+  ])
+  await arrangement.getByRole('button', { name: 'Preview layout', exact: true }).click()
+  await arrangement.getByRole('button', { name: 'Insert album', exact: true }).click()
+  const album = frame.locator('[data-sigil-id="heading"] + section[aria-label="Photo album"]')
+  await expect(album).toHaveAttribute('data-sigil-selected', '1')
+  await expect(album.locator('figure')).toHaveCount(2)
+  await page.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  const command = page.getByRole('combobox', { name: 'Search commands' })
+  await command.fill('Undo')
+  await expect(page.getByRole('option', { name: 'Undo', exact: true })).toBeVisible()
+  await command.press('Enter')
+  await expect(album).toHaveCount(0)
+  await page.getByRole('button', { name: 'Preview', exact: true }).click()
+  await dragCanvasFiles(heading, 'hover', 'after', files)
+  await expect(page.locator('.sigil-image-drop-line')).toBeHidden()
+  await dragCanvasFiles(heading, 'drop', 'after', files)
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(host).toHaveAttribute('data-canvas-uploads', '2')
+  expect(errors).toEqual([])
+})
+
+test('a browser-delivered file drag resolves the insertion point on a zoomed canvas', async ({
+  page,
+  browserName,
+}, info) => {
+  test.skip(browserName !== 'chromium', 'Native drag input is driven through Chromium CDP.')
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?canvas-upload')
+  await page.getByRole('combobox', { name: 'Editing zoom' }).selectOption({ label: '125%' })
+  const heading = page
+    .frameLocator('iframe[title="Canvas"]')
+    .getByRole('heading', { name: 'Workshop agenda' })
+  await heading.scrollIntoViewIfNeeded()
+  const box = (await heading.boundingBox())!
+  const overlay = page.locator('.sigil-canvas-overlay')
+  await overlay.evaluate((element) => {
+    element.addEventListener(
+      'drop',
+      (event) => element.setAttribute('data-test-drop-trusted', String(event.isTrusted)),
+      { once: true },
+    )
+  })
+  const file = info.outputPath('canvas-photo.png')
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, photoFile.buffer)
+  const protocol = await page.context().newCDPSession(page)
+  try {
+    const drag = {
+      x: box.x + box.width / 2,
+      y: box.y + box.height - 4,
+      data: { items: [], files: [file], dragOperationsMask: 1 },
+    }
+    await protocol.send('Input.dispatchDragEvent', { type: 'dragEnter', ...drag })
+    await protocol.send('Input.dispatchDragEvent', { type: 'dragOver', ...drag })
+    const marker = page.locator('.sigil-image-drop-label')
+    await expect(marker).toHaveText('Insert after “Workshop agenda”')
+    await protocol.send('Input.dispatchDragEvent', { type: 'dragOver', ...drag, x: 4, y: 4 })
+    await expect(marker).toBeHidden()
+    await protocol.send('Input.dispatchDragEvent', { type: 'dragOver', ...drag })
+    await expect(marker).toHaveText('Insert after “Workshop agenda”')
+    await info.attach('trusted-drop-at-125-percent', {
+      body: await page.screenshot(),
+      contentType: 'image/png',
+    })
+    await protocol.send('Input.dispatchDragEvent', { type: 'drop', ...drag })
+    await expect(overlay).toHaveAttribute('data-test-drop-trusted', 'true')
+    const review = page.getByRole('region', { name: 'Images to upload' })
+    await expect(review.getByText('canvas-photo.png', { exact: true })).toBeVisible()
+    await expect(page.locator('html')).not.toHaveAttribute('data-canvas-uploads')
+    await page.getByRole('button', { name: 'Close', exact: true }).click()
+    await expect(review).toBeHidden()
+  } finally {
+    await protocol.detach()
+  }
+  expect(errors).toEqual([])
+})
+
+test('畫布貼上截圖先核對位置，仍可貼上已複製的元件', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    registrationCardPage,
+  )
+  await page.goto('/activity/')
+  const frame = canvas(page)
+  const title = frame.getByRole('heading', { name: '報名須知' })
+  const point = (await title.boundingBox())!
+  await page.mouse.click(point.x + 20, point.y + point.height / 2)
+  await expect(title).toHaveAttribute('data-sigil-selected', '1')
+  const overlay = page.locator('.sigil-canvas-overlay')
+  await overlay.press('ControlOrMeta+c')
+  const media = page.getByRole('dialog', { name: '在此插入圖片' })
+  const clipboard = {
+    files: [
+      {
+        name: photoFile.name,
+        type: photoFile.mimeType,
+        bytes: photoFile.buffer.toString('base64'),
+      },
+    ],
+    text: 'Screenshot',
+  }
+  expect(await pasteCanvasClipboard(overlay, clipboard)).toBe(true)
+  await expect(media.getByRole('combobox', { name: '插入位置' })).toHaveValue('after')
+  await expect(media.getByRole('region', { name: '待上傳的圖片' })).toContainText(photoFile.name)
+  await expect(title).toHaveCount(1)
+  await expect(frame.locator('#terms + img')).toHaveCount(0)
+  await info.attach('canvas-paste-review', {
+    body: await page.screenshot(),
+    contentType: 'image/png',
+  })
+  await media.getByRole('button', { name: '關閉', exact: true }).click()
+  await expect(overlay).toBeFocused()
+
+  expect(await pasteCanvasClipboard(overlay, { text: 'Ordinary clipboard text' })).toBe(true)
+  await expect(media).toBeHidden()
+  await expect(title).toHaveCount(2)
+  await page.getByRole('button', { name: '復原', exact: true }).click()
+  await expect(title).toHaveCount(1)
+  await overlay.focus()
+  await pasteCanvasClipboard(overlay)
+  await expect(title).toHaveCount(2)
+  await page.getByRole('button', { name: '復原', exact: true }).click()
+  await expect(title).toHaveCount(1)
+
+  await overlay.focus()
+  await pasteCanvasClipboard(overlay, clipboard)
+  await media.getByRole('button', { name: '上傳所列圖片', exact: true }).click()
+  await media
+    .locator('.sigil-media-batch')
+    .getByRole('button', { name: '查看大圖 ' + photoFile.name, exact: true })
+    .click()
+  await media.getByRole('button', { name: '使用這張圖片', exact: true }).click()
+  await expect(frame.locator('#terms + img')).toHaveJSProperty('naturalWidth', 3)
+  expect(errors).toEqual([])
+})
+
+test('canvas paste uses the end of the page without a selection and preserves text-field paste', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?canvas-upload')
+  const clipboard = {
+    files: [
+      {
+        name: 'screenshot.png',
+        type: photoFile.mimeType,
+        bytes: photoFile.buffer.toString('base64'),
+      },
+    ],
+    text: 'Ordinary clipboard text',
+  }
+  const overlay = page.locator('.sigil-canvas-overlay')
+  const media = page.getByRole('dialog', { name: 'Insert image here' })
+  const search = page.getByRole('searchbox', { name: 'Search layers' })
+  await search.focus()
+  expect(await pasteCanvasClipboard(search, clipboard)).toBe(false)
+  await expect(media).toBeHidden()
+  await overlay.focus()
+  expect(await pasteCanvasClipboard(overlay, clipboard)).toBe(true)
+  await expect(media.getByRole('combobox', { name: 'Insertion position' })).toHaveValue('last')
+  await expect(media.getByRole('region', { name: 'Images to upload' })).toContainText(
+    'screenshot.png',
+  )
+  const host = page.locator('html')
+  await expect(host).not.toHaveAttribute('data-canvas-uploads')
+  await media.getByRole('button', { name: 'Upload listed images', exact: true }).click()
+  await media
+    .locator('.sigil-media-batch')
+    .getByRole('button', { name: 'View full image screenshot.png', exact: true })
+    .click()
+  await media.getByRole('button', { name: 'Use image', exact: true }).click()
+  const frame = page.frameLocator('iframe[title="Canvas"]')
+  await expect(frame.locator('[data-sigil-id="heading"] + img:last-child')).toHaveAttribute(
+    'data-sigil-selected',
+    '1',
+  )
+  await expect(host).toHaveAttribute('data-canvas-uploads', '1')
+  expect(errors).toEqual([])
+})
+
+test('選圖視窗貼上照片可先查看大圖，確認後換圖並保留原替代文字', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const photo = canvas(page).getByRole('img')
+  await expect(photo).toHaveJSProperty('naturalWidth', 1200)
+  const original = (await photo.getAttribute('src'))!
+  const alt = (await photo.getAttribute('alt'))!
+  await page.mouse.click(...(await coverCenter(page)))
+  await page
+    .getByRole('toolbar', { name: '元件操作' })
+    .getByRole('button', { name: '更換圖片', exact: true })
+    .click()
+  const media = page.getByRole('dialog', { name: '媒體庫' })
+  const pageImages = media.getByRole('tab', { name: '本頁圖片', exact: true })
+  await pageImages.click()
+  await pageImages.evaluate(
+    (field, { name, bytes }) => {
+      const clipboard = new DataTransfer()
+      clipboard.items.add(
+        new File([Uint8Array.from(atob(bytes), (char) => char.charCodeAt(0))], name, {
+          type: 'image/png',
+        }),
+      )
+      const paste = new ClipboardEvent('paste', {
+        clipboardData: clipboard,
+        bubbles: true,
+        cancelable: true,
+      })
+      // Gecko omits the supplied DataTransfer on constructed clipboard events.
+      if (!paste.clipboardData?.files.length)
+        Object.defineProperty(paste, 'clipboardData', { value: clipboard })
+      field.dispatchEvent(paste)
+    },
+    { name: photoFile.name, bytes: photoFile.buffer.toString('base64') },
+  )
+  await expect(media.getByRole('tab', { name: '素材庫', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  const row = media.locator('.sigil-media-batch-row').filter({ hasText: photoFile.name })
+  await expect(row).toHaveAttribute('data-upload-state', 'done')
+  await expect(photo).toHaveAttribute('src', original)
+  await row.getByRole('button', { name: '查看大圖 ' + photoFile.name, exact: true }).click()
+  const apply = page.getByRole('dialog').getByRole('button', { name: '使用這張圖片', exact: true })
+  await expect(apply).toBeEnabled()
+  await expect(photo).toHaveAttribute('src', original)
+  await apply.click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(photo).toHaveJSProperty('naturalWidth', 3)
+  await expect(photo).toHaveAttribute('alt', alt)
+  const pasted = (await photo.getAttribute('src'))!
+  await page.getByRole('button', { name: '復原', exact: true }).click()
+  await expect(photo).toHaveAttribute('src', original)
+  await page.getByRole('button', { name: '重做', exact: true }).click()
+  await expect(photo).toHaveAttribute('src', pasted)
+  await page.getByRole('button', { name: '存檔', exact: true }).click()
+  await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
+    '活動頁已儲存到此瀏覽器。',
+  )
+  await page.reload()
+  await expect(photo).toHaveAttribute('src', pasted)
+  await expect(photo).toHaveAttribute('alt', alt)
+  expect(errors).toEqual([])
+})
+
 test('畫布更換照片可復原重做，重開草稿與離線下載檔都保留選圖及替代文字', async ({
   page,
   browser,
@@ -3035,8 +3894,12 @@ test.describe('本機活動頁觸控', () => {
     )
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.reload()
+    const mobile = page.getByRole('button', { name: '手機', exact: true })
+    await expect(mobile).toHaveAttribute('aria-pressed', 'true')
+    await expect(info).toHaveCSS('background-color', source)
+    await page.getByRole('button', { name: '桌面', exact: true }).tap()
     await expect(info).toHaveCSS('background-color', original)
-    await page.getByRole('button', { name: '手機', exact: true }).tap()
+    await mobile.tap()
     await expect(info).toHaveCSS('background-color', source)
     expect(errors).toEqual([])
     await testInfo.attach('page-colors-touch', {
@@ -3071,11 +3934,21 @@ test.describe('本機活動頁觸控', () => {
       }))
     await expect(layers).toHaveAttribute('aria-pressed', 'true')
     await expect(tabs).toBeHidden()
+    const filters = drawer.getByRole('button', { name: '篩選', exact: true })
+    const kind = drawer.getByRole('combobox', { name: '元件類型', exact: true })
+    await expect(filters).toHaveAttribute('aria-expanded', 'false')
+    await expect(kind).toBeHidden()
     const layerSize = await sizes()
     expect(layerSize.layers).toBeGreaterThan(layerSize.drawer * 0.8)
     expect(layerSize.tree).toBeGreaterThan(layerSize.drawer * 0.65)
     expect(layerSize.inspector).toBe(0)
     expect(layerSize.overflow).toBe(0)
+    await filters.press('Enter')
+    await expect(kind).toBeVisible()
+    await expect(drawer.getByText('常用搜尋', { exact: true })).toBeVisible()
+    await filters.press('Escape')
+    await expect(filters).toBeFocused()
+    await expect(kind).toBeHidden()
     const targets = []
     for (const button of [layers, settings, close]) {
       const box = (await button.boundingBox())!
@@ -3389,15 +4262,17 @@ test.describe('本機活動頁觸控', () => {
     const box = (await link.boundingBox())!
     await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
     const move = moveControls(page)
-    await expect(move.open).toBeInViewport({ ratio: 1 })
-    const openBounds = (await move.open.boundingBox())!
-    await move.open.tap()
+    const grip = move.toolbar.getByRole('button', { name: '拖曳移動元件', exact: true })
+    await expect(grip).toBeInViewport({ ratio: 1 })
+    const openBounds = (await grip.boundingBox())!
+    await grip.tap()
     await expect(move.dialog).toBeVisible()
     await move.search.tap()
     await move.search.fill('活動資訊')
     await move.destination.selectOption('activity-info')
     await move.position.selectOption('before')
-    await move.before.selectOption({ label: '活動地點' })
+    const locationOption = move.before.locator('option').filter({ hasText: /^活動地點(?: —|$)/ })
+    await move.before.selectOption((await locationOption.getAttribute('value'))!)
     const bounds: Record<string, typeof openBounds> = { open: openBounds }
     for (const [key, control] of Object.entries({
       search: move.search,
@@ -3425,7 +4300,7 @@ test.describe('本機活動頁觸控', () => {
     await move.cancel.tap()
     await expect(move.dialog).toBeHidden()
     await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()
-    await move.open.tap()
+    await grip.tap()
     await move.destination.selectOption('activity-info')
     await move.position.selectOption('first')
     await move.confirm.tap()
@@ -3458,6 +4333,23 @@ test.describe('本機活動頁觸控', () => {
     await expect(link).toHaveAttribute('data-sigil-selected', '1')
     await expect(move.toolbar).toBeFocused()
     await expect(move.toolbar).toBeInViewport({ ratio: 1 })
+
+    await page.getByRole('button', { name: '圖層／設定', exact: true }).tap()
+    await (await titleLayer(page)).press('Shift+F10')
+    await moveItem.press('Enter')
+    await expect(move.destination.locator('option:checked')).toContainText('活動簡介')
+    const last = move.dialog.getByRole('button', { name: /上次目的地.*活動資訊/ })
+    await expect(last).toBeVisible()
+    expect((await last.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await last.tap()
+    await expect(move.destination).toHaveValue('activity-info')
+    await expect(move.position).toBeFocused()
+    await expect(canvas(page).locator('#event-info [data-sigil-id="activity-title"]')).toHaveCount(
+      0,
+    )
+    await move.position.selectOption('first')
+    await move.confirm.tap()
+    await expect(canvas(page).locator('#event-info > :first-child')).toHaveText('秋日設計工作坊')
   })
 
   test('手機頁內錨點可觸控改名並在剪貼簿受限時手動複製', async ({ page }, testInfo) => {
@@ -3704,8 +4596,12 @@ test.describe('本機活動頁觸控', () => {
     await expect(photo).toHaveAttribute('src', src!)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.reload()
+    await expect(page.locator('.sigil-app')).toHaveAttribute('data-mode', 'preview')
+    await expect(photo).toHaveCSS('aspect-ratio', '3 / 4')
+    await page.getByRole('button', { name: '桌面', exact: true }).press('Enter')
     await expect(photo).toHaveCSS('aspect-ratio', '4 / 3')
     await expect(photo).toHaveCSS('object-position', '50% 50%')
+    await page.getByRole('button', { name: '編輯', exact: true }).press('Enter')
     await expect(save).toBeDisabled()
 
     await page.getByRole('button', { name: '匯出', exact: true }).click()

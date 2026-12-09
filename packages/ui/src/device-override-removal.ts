@@ -5,11 +5,15 @@ import {
   type I18n,
   type ReactiveI18n,
   type ResponsiveBreakpoint,
+  type ResponsiveDevice,
   type ResponsiveStyles,
 } from '@cluion/sigil-core'
+import { componentDisplayName } from './component-name.js'
 import { deviceDeclarations, ownDeviceStyle } from './device-declarations-dialog.js'
 import { uiText } from './i18n.js'
 import { deviceLabel } from './style-device.js'
+import { createStyleChangesPreviewPanel, previewCaptions } from './style-transfer-preview-panel.js'
+import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
 
 interface OverrideEntry {
   device: ResponsiveBreakpoint
@@ -21,13 +25,24 @@ const devices = ['tablet', 'mobile'] as const
 const captions = {
   title: ['批次移除裝置覆寫', 'Remove device overrides'],
   pick: ['勾選要移除的覆寫。', 'Select overrides to remove.'],
+  pickCompared: ['{scope} · 相符的裝置覆寫。', '{scope} · Matching overrides in this comparison.'],
   review: ['核對要移除的覆寫', 'Review overrides to remove'],
   reversible: ['整批可用一次復原取回。', 'Undo restores all selected overrides in one step.'],
   search: ['搜尋覆寫', 'Search overrides'],
   count: ['已選 {count} 項', '{count} selected'],
   empty: ['找不到符合的覆寫。', 'No matching overrides.'],
+  emptyCompared: [
+    '目前對照範圍沒有可移除的覆寫。',
+    'No stored overrides to remove in this comparison.',
+  ],
   back: ['返回對照', 'Back to comparison'],
   backToPick: ['修改勾選', 'Edit selection'],
+  preview: ['預覽版面', 'Preview layout'],
+  backToReview: ['返回核對', 'Back to review'],
+  before: ['移除前', 'Before removal'],
+  after: ['移除後', 'After removal'],
+  previewChanged: ['頁面已變更，請重新開啟預覽。', 'The page changed. Open the preview again.'],
+  previewFailed: ['目前無法顯示移除後的版面。', 'Could not preview the removal.'],
   remove: ['移除所選', 'Remove selected'],
   updated: [
     '已取消值有變動的勾選，請重新核對。',
@@ -53,12 +68,26 @@ export function createDeviceOverrideRemoval(options: {
   engine: Engine
   initial: ComponentNode
   editableNode: () => ComponentNode | undefined
+  canvasFrame?: HTMLIFrameElement
+  device: ResponsiveDevice
   query: string
+  scope?: { label: string; includes(node: ComponentNode, entry: OverrideEntry): boolean }
   fieldLabel: (property: string) => string | undefined
   onClose: (removed?: number) => void
   i18n?: I18n
 }) {
-  const { doc, engine, initial, editableNode, query, fieldLabel, onClose, i18n } = options
+  const {
+    doc,
+    engine,
+    initial,
+    editableNode,
+    canvasFrame,
+    query,
+    scope,
+    fieldLabel,
+    onClose,
+    i18n,
+  } = options
   const locale =
     (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
   const language = /^en(?:-|$)/i.test(locale) ? 1 : 0
@@ -85,29 +114,39 @@ export function createDeviceOverrideRemoval(options: {
   header.append(title, hint, label, notice)
   const list = doc.createElement('ul')
   list.setAttribute('role', 'list')
+  const previewMount = doc.createElement('div')
+  previewMount.className = 'sigil-style-target-preview sigil-override-removal-preview'
+  previewMount.hidden = true
   const footer = doc.createElement('footer')
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   const actions = doc.createElement('div')
   actions.className = 'sigil-comparison-actions'
   const back = doc.createElement('button')
+  const showPreview = doc.createElement('button')
   const next = doc.createElement('button')
-  back.type = next.type = 'button'
-  actions.append(back, next)
+  back.type = showPreview.type = next.type = 'button'
+  showPreview.textContent = text('preview')
+  actions.append(back, showPreview, next)
   footer.append(status, actions)
-  section.append(header, list, footer)
+  section.append(header, list, previewMount, footer)
 
   const checked = new Map<string, OverrideEntry>()
   let latest: ComponentNode | undefined = initial
   let selecting = true
   let applying = false
   let pickerScroll = 0
-  let feedback: 'updated' | 'failed' | undefined
+  let feedback: 'updated' | 'failed' | 'previewChanged' | 'previewFailed' | undefined
+  let preview: ReturnType<typeof createStyleChangesPreviewPanel> | undefined
+  let previewRoot: ComponentNode | undefined
+  let previewWidths: ReadonlyMap<ResponsiveDevice, number> | undefined
 
   function refreshFooter() {
     status.textContent = text('count').replace('{count}', String(checked.size))
     next.disabled = !checked.size || !latest || applying
-    back.textContent = text(selecting ? 'back' : 'backToPick')
+    back.textContent = text(preview ? 'backToReview' : selecting ? 'back' : 'backToPick')
+    showPreview.hidden = !canvasFrame || selecting || !!preview
+    showPreview.disabled = next.disabled
     next.textContent = text(selecting ? 'review' : 'remove')
     next.classList.toggle('sigil-override-remove-confirm', !selecting)
   }
@@ -159,6 +198,7 @@ export function createDeviceOverrideRemoval(options: {
               value,
             })),
           )
+          .filter((entry) => scope?.includes(snapshot, entry) ?? true)
           .filter(
             (entry) =>
               !term ||
@@ -171,7 +211,10 @@ export function createDeviceOverrideRemoval(options: {
           )
       : [...checked.values()]
     title.textContent = text(selecting ? 'title' : 'review')
-    hint.textContent = text(selecting ? 'pick' : 'reversible')
+    hint.textContent =
+      selecting && scope
+        ? text('pickCompared').replace('{scope}', () => scope.label)
+        : text(selecting ? 'pick' : 'reversible')
     label.hidden = !selecting
     const message = !latest ? text('unavailable') : feedback ? text(feedback) : ''
     if (notice.textContent !== message) notice.textContent = message
@@ -180,7 +223,7 @@ export function createDeviceOverrideRemoval(options: {
     const rows = entries.map((entry) => makeRow(entry, checked.has(entryKey(entry))))
     if (!rows.length) {
       const empty = doc.createElement('li')
-      empty.textContent = text('empty')
+      empty.textContent = text(selecting && scope && !term ? 'emptyCompared' : 'empty')
       rows.push(empty)
     }
     list.replaceChildren(...rows)
@@ -195,7 +238,8 @@ export function createDeviceOverrideRemoval(options: {
   }
 
   function cancel(): void {
-    if (selecting) onClose()
+    if (preview) stopPreview(true)
+    else if (selecting) onClose()
     else {
       selecting = true
       render()
@@ -205,15 +249,30 @@ export function createDeviceOverrideRemoval(options: {
     }
   }
 
-  function sync(): boolean {
+  function sync(metadataChanged = false): boolean {
     if (applying) return true
     const current = editableNode()
-    if (current === latest) return !!current
+    const previewChanged = !!preview && (metadataChanged || previewRoot !== engine.getTree())
+    if (previewChanged) {
+      stopPreview(false)
+      feedback = 'previewChanged'
+    }
+    if (current === latest) {
+      if (previewChanged) {
+        render()
+        ;(showPreview.disabled ? title : showPreview).focus({ preventScroll: true })
+      }
+      return !!current
+    }
     latest = current
     const wasReviewing = !selecting
     let changed = false
     for (const [key, entry] of checked) {
-      if (current && ownDeviceStyle(current, entry.device)?.[entry.property] === entry.value)
+      if (
+        current &&
+        ownDeviceStyle(current, entry.device)?.[entry.property] === entry.value &&
+        (scope?.includes(current, entry) ?? true)
+      )
         continue
       checked.delete(key)
       changed = true
@@ -224,10 +283,90 @@ export function createDeviceOverrideRemoval(options: {
     }
     render()
     if (changed && wasReviewing) title.focus({ preventScroll: true })
+    else if (previewChanged)
+      (showPreview.disabled ? title : showPreview).focus({ preventScroll: true })
     return !changed && !!current
   }
 
+  function removalStyles(): ResponsiveStyles {
+    const styles: ResponsiveStyles = {}
+    for (const device of devices) {
+      const entries = [...checked.values()].filter((entry) => entry.device === device)
+      if (entries.length)
+        styles[device] = Object.fromEntries(entries.map(({ property }) => [property, '']))
+    }
+    return styles
+  }
+
+  function setPreviewLayout(active: boolean) {
+    section.toggleAttribute('data-previewing', active)
+    list.hidden = active
+    previewMount.hidden = !active
+  }
+
+  function stopPreview(restoreFocus: boolean) {
+    if (preview) previewWidths = preview.getCustomWidths()
+    preview?.destroy()
+    preview = undefined
+    previewRoot = undefined
+    setPreviewLayout(false)
+    refreshFooter()
+    if (restoreFocus) showPreview.focus({ preventScroll: true })
+  }
+
+  function openPreview() {
+    if (!canvasFrame || preview || selecting || !sync() || !latest || !checked.size) return
+    const root = engine.getTree()
+    const { stylesheets } = engine.toJSON()
+    const responsiveStyles = removalStyles()
+    const device =
+      options.device === 'desktop'
+        ? responsiveStyles.tablet
+          ? 'tablet'
+          : 'mobile'
+        : options.device
+    previewRoot = root
+    feedback = undefined
+    setPreviewLayout(true)
+    try {
+      preview = createStyleChangesPreviewPanel(previewMount, {
+        canvasFrame,
+        root,
+        stylesheets,
+        device,
+        viewportWidth: options.device === device ? undefined : COMPARE_DEVICE_WIDTHS[device],
+        initialPreviewDevice: responsiveStyles[device]
+          ? device
+          : responsiveStyles.tablet
+            ? 'tablet'
+            : 'mobile',
+        previewDeviceLabel: (item) => deviceLabel(item, i18n),
+        applyingDevices: devices.filter((item) => responsiveStyles[item]),
+        widthControl: {
+          mount: section.closest('dialog') ?? section,
+          i18n,
+          initialWidths: previewWidths,
+        },
+        styleLayers: new Map([[initial.id, { responsiveStyles }]]),
+        targets: [{ id: initial.id, path: componentDisplayName(latest, { i18n }) }],
+        text: (key) => {
+          if (key === 'before' || key === 'after') return text(key)
+          return uiText(i18n, 'style.bulk_' + key, previewCaptions[key][language])
+        },
+        onEscape: () => stopPreview(true),
+      })
+      render()
+      preview.focus()
+    } catch {
+      previewMount.replaceChildren()
+      feedback = 'previewFailed'
+      stopPreview(true)
+      render()
+    }
+  }
+
   back.addEventListener('click', cancel)
+  showPreview.addEventListener('click', openPreview)
   function filter() {
     render()
     list.scrollTop = 0
@@ -253,12 +392,7 @@ export function createDeviceOverrideRemoval(options: {
       return
     }
     const reviewed = [...checked.values()]
-    const responsiveStyles: ResponsiveStyles = {}
-    for (const device of devices) {
-      const entries = reviewed.filter((entry) => entry.device === device)
-      if (entries.length)
-        responsiveStyles[device] = Object.fromEntries(entries.map(({ property }) => [property, '']))
-    }
+    const responsiveStyles = removalStyles()
     applying = true
     try {
       engine.update(initial.id, { responsiveStyles })
@@ -279,5 +413,5 @@ export function createDeviceOverrideRemoval(options: {
     }
   })
   render()
-  return { section, title, cancel, sync }
+  return { section, title, cancel, sync, destroy: () => stopPreview(false) }
 }

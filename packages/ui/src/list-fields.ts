@@ -2,12 +2,15 @@ import {
   createId,
   findNode,
   findParent,
+  updateNode,
   type ComponentNode,
+  type ComponentUpdate,
   type Engine,
   type I18n,
   type ReactiveI18n,
   type RichTextResolver,
 } from '@cluion/sigil-core'
+import { isOrderedListStart, orderedListStartRange } from './block-text-import.js'
 import {
   createEventAgendaFields,
   eventAgendaItemLabel,
@@ -31,6 +34,26 @@ const captions = {
   format: ['清單格式', 'List format'],
   ul: ['項目符號', 'Bulleted'],
   ol: ['編號', 'Numbered'],
+  numbering: ['清單編號', 'List numbering'],
+  item_numbering: ['項目編號', 'List item numbering'],
+  item_number: ['指定編號', 'Set item number'],
+  start: ['起始編號', 'Starting number'],
+  reversed: ['倒序編號', 'Reverse numbering'],
+  numbering_hint: [
+    '留空時，正序從 1 開始，倒序從項目數開始。',
+    'Leave blank to start at 1, or at the number of items for a reversed list.',
+  ],
+  item_numbering_hint: [
+    '留空時沿用清單編號。指定編號後，後續項目會從該號碼接續。',
+    'Leave blank to follow the list. Setting a number also changes where the following items continue.',
+  ],
+  numbering_invalid: [
+    '請輸入 -2147483648 至 2147483647 的整數，或留空。',
+    'Enter a whole number from -2147483648 to 2147483647, or leave it blank.',
+  ],
+  apply_numbering: ['套用編號', 'Apply numbering'],
+  numbering_saved: ['已更新清單編號。', 'List numbering updated.'],
+  item_numbering_saved: ['已更新項目編號。', 'List item number updated.'],
   draft: ['新增項目（每行一項）', 'New items (one per line)'],
   add: ['加入清單', 'Add to list'],
   items: ['清單項目', 'List items'],
@@ -75,6 +98,11 @@ const styles = `
 .sigil-list-fields :is(input,textarea,select,button):focus-visible { outline:2px solid var(--sigil-color-focus,#4f46e5); outline-offset:-2px; }
 .sigil-list-fields p { margin:0; }
 .sigil-list-fields p:empty { display:none; }
+.sigil-list-numbering { display:grid; gap:6px; }
+.sigil-list-fields .sigil-list-reversed { display:flex; align-items:center; gap:8px; min-block-size:44px; cursor:pointer; }
+.sigil-list-fields .sigil-list-reversed input { inline-size:1.15rem; min-block-size:1.15rem; margin:0; }
+.sigil-list-numbering > button { justify-self:start; }
+.sigil-list-numbering-error { color:var(--sigil-color-danger,#b91c1c); }
 .sigil-event-agenda-fields { padding-block-end:8px; border-block-end:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-event-agenda-primary-fields { display:grid; gap:8px;
   grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr)); }
@@ -82,6 +110,7 @@ const styles = `
 .sigil-event-agenda-actions > button { flex:1 1 auto; }
 @media(pointer:coarse),(max-width:900px) {
   .sigil-list-fields :is(input,textarea,select,button) { min-block-size:44px; }
+  .sigil-list-numbering input[type=number] { font-size:16px; }
   .sigil-event-agenda-fields :is(input,textarea) { font-size:16px; }
   .sigil-list-format { position:relative; }
   .sigil-list-format select { appearance:none; padding-inline-end:2rem; }
@@ -125,6 +154,156 @@ function button(doc: Document, run: () => void, signal: AbortSignal) {
   el.className = 'sigil-btn sigil-btn--ghost'
   el.addEventListener('click', run, { signal })
   return el
+}
+
+function makeNumbering(
+  doc: Document,
+  t: Translate,
+  signal: AbortSignal,
+  numberAttribute: 'start' | 'value',
+  commit: (patch: ComponentUpdate) => boolean,
+) {
+  const item = numberAttribute === 'value'
+  const el = doc.createElement('div')
+  el.className = 'sigil-list-numbering'
+  el.setAttribute('role', 'group')
+  el.hidden = true
+  const label = doc.createElement('label')
+  const numberCaption = doc.createElement('span')
+  const field = doc.createElement('input')
+  field.type = 'number'
+  field.step = '1'
+  field.min = String(orderedListStartRange.min)
+  field.max = String(orderedListStartRange.max)
+  field.className = 'sigil-input'
+  label.append(numberCaption, field)
+  const hint = doc.createElement('p')
+  hint.className = 'sigil-muted'
+  hint.id = `sigil-list-numbering-${createId()}`
+  const error = doc.createElement('p')
+  error.className = 'sigil-list-numbering-error'
+  error.id = hint.id + '-error'
+  error.setAttribute('aria-live', 'polite')
+  field.setAttribute('aria-describedby', `${hint.id} ${error.id}`)
+  el.append(label, hint, error)
+  const reverse = item ? undefined : doc.createElement('input')
+  const reverseCaption = reverse && doc.createElement('span')
+  if (reverse && reverseCaption) {
+    const reverseLabel = doc.createElement('label')
+    reverseLabel.className = 'sigil-list-reversed'
+    reverse.type = 'checkbox'
+    reverseLabel.append(reverse, reverseCaption)
+    el.append(reverseLabel)
+  }
+  const apply = button(doc, applyDraft, signal)
+  const status = doc.createElement('p')
+  status.setAttribute('role', 'status')
+  el.append(apply, status)
+
+  let saved: { number: string; reversed: boolean } | undefined
+  let notice: 'numbering_saved' | 'item_numbering_saved' | 'failed' | undefined
+  function draftNumber() {
+    return field.value ? String(field.valueAsNumber) : ''
+  }
+  function render() {
+    const invalid =
+      field.validity.badInput || (!!field.value && !isOrderedListStart(field.valueAsNumber))
+    if (invalid) field.setAttribute('aria-invalid', 'true')
+    else field.removeAttribute('aria-invalid')
+    error.textContent = invalid ? t('numbering_invalid') : ''
+    apply.disabled =
+      field.disabled ||
+      !saved ||
+      invalid ||
+      (saved.number === draftNumber() && saved.reversed === (reverse?.checked ?? false))
+    status.textContent = notice ? t(notice) : ''
+  }
+  function applyDraft() {
+    if (
+      !saved ||
+      apply.disabled ||
+      signal.aborted ||
+      !el.isConnected ||
+      el.closest('[hidden],[inert]')
+    )
+      return
+    const fromButton = doc.activeElement === apply
+    const attributes: Record<string, string> = {}
+    const removeAttributes: string[] = []
+    const next = draftNumber()
+    if (saved.number !== next) {
+      if (next) attributes[numberAttribute] = next
+      else removeAttributes.push(numberAttribute)
+    }
+    if (reverse && saved.reversed !== reverse.checked) {
+      if (reverse.checked) attributes.reversed = ''
+      else removeAttributes.push('reversed')
+    }
+    const applied = commit({
+      ...(Object.keys(attributes).length && { attributes }),
+      ...(removeAttributes.length && { removeAttributes }),
+    })
+    notice = applied ? (item ? 'item_numbering_saved' : 'numbering_saved') : 'failed'
+    render()
+    if (fromButton && apply.disabled && !el.hidden) field.focus({ preventScroll: true })
+  }
+  function change() {
+    notice = undefined
+    render()
+  }
+  field.addEventListener('input', change, { signal })
+  reverse?.addEventListener('change', change, { signal })
+  field.addEventListener(
+    'keydown',
+    (event) => {
+      if (
+        event.key !== 'Enter' ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey
+      )
+        return
+      event.preventDefault()
+      if (!event.repeat) applyDraft()
+    },
+    { signal },
+  )
+
+  return {
+    el,
+    sync(node: ComponentNode | undefined, pending = false) {
+      el.hidden = !node
+      field.disabled = !node || pending
+      if (reverse) reverse.disabled = field.disabled
+      if (!node) saved = notice = undefined
+      else {
+        const raw = attribute(node, numberAttribute)?.trim()
+        const value =
+          raw && /^[+-]?[0-9]+$/.test(raw) && isOrderedListStart(Number(raw))
+            ? String(Number(raw))
+            : ''
+        const reversed = !!reverse && attribute(node, 'reversed') !== undefined
+        if (!saved || saved.number !== value || saved.reversed !== reversed) {
+          saved = { number: value, reversed }
+          field.value = value
+          if (reverse) reverse.checked = reversed
+          notice = undefined
+        }
+      }
+      render()
+    },
+    translate() {
+      el.setAttribute('aria-label', t(item ? 'item_numbering' : 'numbering'))
+      numberCaption.textContent = t(item ? 'item_number' : 'start')
+      if (reverseCaption) reverseCaption.textContent = t('reversed')
+      hint.textContent = t(item ? 'item_numbering_hint' : 'numbering_hint')
+      apply.textContent = t('apply_numbering')
+      render()
+    },
+  }
 }
 
 function makeList(
@@ -183,6 +362,23 @@ function makeList(
   let pending: { node: ComponentNode; tag: 'ul' | 'ol' } | undefined
   const hint = doc.createElement('p')
   hint.className = 'sigil-muted'
+  const numbering = makeNumbering(doc, t, signal, 'start', (patch) => {
+    const node = current()
+    if (node?.tagName?.toLowerCase() !== 'ol' || agendaMode || pending) return false
+    try {
+      const next = updateNode(node, id, patch)
+      if (!accepts(node, next)) return false
+      engine.update(id, patch)
+      const latest = current()
+      return (
+        !!latest &&
+        attribute(latest, 'start') === attribute(next, 'start') &&
+        attribute(latest, 'reversed') === attribute(next, 'reversed')
+      )
+    } catch {
+      return false
+    }
+  })
   const draftLabel = doc.createElement('label')
   const draftCaption = doc.createElement('span')
   const draft = doc.createElement('textarea')
@@ -227,7 +423,7 @@ function makeList(
   pages.append(previous, range, next)
   group.className = 'sigil-list-fields'
   group.append(heading, search, rows, pages)
-  el.append(formatLabel, warning, hint, draftLabel, add, message, group)
+  el.append(formatLabel, warning, hint, numbering.el, draftLabel, add, message, group)
   let page = 0
   let list: ComponentNode | undefined
   let agenda: ReturnType<typeof createEventAgendaFields> | undefined
@@ -260,6 +456,13 @@ function makeList(
   }
   function available() {
     return el.isConnected && !el.closest('[inert],[hidden]')
+  }
+  function formatPatch(node: ComponentNode, tag: 'ul' | 'ol'): ComponentUpdate {
+    const removeAttributes =
+      tag === 'ul'
+        ? ['start', 'reversed'].filter((name) => attribute(node, name) !== undefined)
+        : []
+    return { tagName: tag, ...(removeAttributes.length && { removeAttributes }) }
   }
   function accepts(node: ComponentNode, next: ComponentNode) {
     const tree = engine.getTree()
@@ -396,7 +599,7 @@ function makeList(
       const tag = format.value
       if (!node || (tag !== 'ul' && tag !== 'ol') || tag === node.tagName?.toLowerCase()) return
       try {
-        if (!accepts(node, { ...node, tagName: tag })) {
+        if (!accepts(node, updateNode(node, id, formatPatch(node, tag)))) {
           sync()
           showFeedback('changed')
           return
@@ -417,7 +620,10 @@ function makeList(
     pending = undefined
     try {
       const node = current()
-      if (node && accepts(node, { ...node, tagName: tag })) engine.update(id, { tagName: tag })
+      if (node) {
+        const patch = formatPatch(node, tag)
+        if (accepts(node, updateNode(node, id, patch))) engine.update(id, patch)
+      }
       showFeedback(current()?.tagName?.toLowerCase() === tag ? undefined : 'changed')
     } catch {
       showFeedback('failed')
@@ -557,6 +763,10 @@ function makeList(
     list = node
     if (pending && pending.node !== node) pending = undefined
     warning.hidden = !pending
+    numbering.sync(
+      !agendaMode && node?.tagName?.toLowerCase() === 'ol' ? node : undefined,
+      !!pending,
+    )
     if (pending) confirm.textContent = t(pending.tag === 'ol' ? 'confirm_ol' : 'confirm_ul')
     el.hidden = !node && !exportList
     if (!node) {
@@ -576,6 +786,7 @@ function makeList(
     types[0]!.textContent = t('ul')
     types[1]!.textContent = t('ol')
     hint.textContent = t('markers')
+    numbering.translate()
     draftCaption.textContent = t('draft')
     add.textContent = t('add')
     heading.textContent = agendaMode
@@ -763,7 +974,7 @@ export function createListFields(
       const events = new AbortController()
       const el = doc.createElement('div')
       const parentId = parent.id
-      function selectedItem(value?: string) {
+      function selectedItem(patch?: ComponentUpdate) {
         if (engine.getSelection() !== node.id || events.signal.aborted || !el.isConnected) return
         const root = engine.getTree()
         const live = readNativeList(root, parentId, options?.richText)
@@ -781,9 +992,9 @@ export function createListFields(
           attribute(child, 'aria-hidden')?.trim().toLowerCase() === 'true' ||
           options?.richText?.supports(child)
         )
-          return false
-        if (value !== undefined && options?.richText) {
-          const updated = { ...child, content: value }
+          return
+        if (patch && options?.richText) {
+          const updated = updateNode(child, child.id, patch)
           if (
             options.richText.supports(updated) ||
             options.richText.supports({
@@ -791,20 +1002,34 @@ export function createListFields(
               children: live.children!.map((entry) => (entry.id === child.id ? updated : entry)),
             })
           )
-            return false
+            return
         }
-        return root === engine.getTree() && engine.getSelection() === node.id
+        if (root === engine.getTree() && engine.getSelection() === node.id)
+          return { list: live, item: child }
       }
       const content = createTextContent(
         engine,
         node,
         options?.i18n,
         () => t('item'),
-        (value) => !el.closest('[hidden],[inert]') && !!selectedItem(value),
+        (value) => !el.closest('[hidden],[inert]') && !!selectedItem({ content: value }),
       )
       const label = doc.createElement('label')
       label.append(content.caption, content.input)
       content.input.classList.add('sigil-input')
+      const numbering = makeNumbering(doc, t, events.signal, 'value', (patch) => {
+        if (el.closest('[hidden],[inert]')) return false
+        try {
+          const current = selectedItem(patch)
+          if (!current || current.list.tagName?.toLowerCase() !== 'ol') return false
+          const expected = updateNode(current.item, node.id, patch)
+          engine.update(node.id, patch)
+          const latest = selectedItem()?.item
+          return !!latest && attribute(latest, 'value') === attribute(expected, 'value')
+        } catch {
+          return false
+        }
+      })
       const back = button(
         doc,
         () => {
@@ -813,15 +1038,18 @@ export function createListFields(
         events.signal,
       )
       back.classList.add('sigil-list-back')
-      el.append(label, back)
+      el.append(label, numbering.el, back)
       item = {
         el,
         sync: () => {
-          content.input.disabled = !selectedItem()
+          const current = selectedItem()
+          content.input.disabled = !current
+          numbering.sync(current?.list.tagName?.toLowerCase() === 'ol' ? current.item : undefined)
         },
         translate: () => {
           back.textContent = t('back')
           content.refreshLocale()
+          numbering.translate()
         },
         destroy: () => {
           events.abort()

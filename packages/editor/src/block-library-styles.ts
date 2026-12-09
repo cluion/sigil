@@ -38,6 +38,7 @@ export const blockLibraryStyles = `
   display:flex;grid-column:1/-1;grid-row:3;align-items:center;gap:8px;min-height:44px;cursor:pointer;
 }
 .sigil-sdk-blocks .sigil-blocks-placement-repeat input {margin:0;accent-color:var(--library-accent);}
+.sigil-sdk-blocks .sigil-blocks-placement-image {grid-column:1/-1;justify-self:start;}
 .sigil-sdk-panels[data-compact][data-block-library-expanded] > .sigil-sdk-blocks {
   grid-column:1/-1;grid-row:2;scroll-padding-block-start:52px;
 }
@@ -54,6 +55,8 @@ export const blockLibraryStyles = `
 .sigil-sdk-blocks .sigil-blocks-pin-count {font-variant-numeric:tabular-nums;}
 .sigil-sdk-blocks .sigil-blocks-results {color:var(--library-muted);font-size:12px;}
 .sigil-sdk-blocks input[type=search] {width:100%;margin-block:6px;padding-inline:8px;font-size:16px;}
+.sigil-sdk-blocks input[type=search]::placeholder {color:var(--library-muted);opacity:1;}
+.sigil-sdk-blocks .sigil-block-search-help {color:var(--library-muted);font-size:12px;}
 .sigil-sdk-blocks .sigil-blocks-category {margin-block:10px 4px;font-size:12px;font-weight:600;color:var(--library-muted);}
 .sigil-sdk-blocks .sigil-block-row {
   display:grid;grid-auto-flow:column;grid-template-columns:minmax(0,1fr);grid-auto-columns:44px;

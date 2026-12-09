@@ -1,13 +1,15 @@
 import {
   createId,
   createTypeRegistry,
-  isEditableMobileSource,
+  findResponsivePictureSource,
+  isEditableResponsiveImageSource,
   isMobileImagePicture,
   isMobileImageUrl,
-  mobileSourceUrl,
-  RESPONSIVE_BREAKPOINT_WIDTHS,
+  readResponsiveImageSource,
+  responsiveImageSourceMedia,
   type ComponentNode,
   type Engine,
+  type ImageSourceDevice,
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
@@ -27,7 +29,6 @@ export interface MobileImageSourceState {
 
 const pictureMarker = 'data-mobile-picture'
 const sourceMarker = 'data-mobile-image'
-const media = '(max-width: ' + RESPONSIVE_BREAKPOINT_WIDTHS.mobile + 'px)'
 const defaults = createTypeRegistry()
 const restricted = new Set('svg math audio video object select optgroup option'.split(' '))
 const restrictedParents = new Set(
@@ -44,7 +45,12 @@ function tag(node: ComponentNode, options?: MobileImageOptions): string {
 
 export { isMobileImagePicture, isMobileImageUrl, mobileSourceUrl } from '@cluion/sigil-core'
 
-function inspect(root: ComponentNode, imageId: string, options?: MobileImageOptions) {
+function inspect(
+  root: ComponentNode,
+  imageId: string,
+  device: ImageSourceDevice,
+  options?: MobileImageOptions,
+) {
   const path = findComponentPath(root, imageId)
   const image = path.at(-1)
   const parent = path.at(-2)
@@ -76,6 +82,7 @@ function inspect(root: ComponentNode, imageId: string, options?: MobileImageOpti
   let canEdit = !path.some((node) => node.locked)
   const picture = tag(parent, options) === 'picture' ? parent : undefined
   let source: ComponentNode | undefined
+  let insertionIndex = 0
   if (picture) {
     const children = picture.children!
     if (
@@ -86,10 +93,19 @@ function inspect(root: ComponentNode, imageId: string, options?: MobileImageOpti
     const marked = children
       .slice(0, -1)
       .filter((child) => attribute(child, sourceMarker) !== undefined)
-    source = marked[0]
+    source = findResponsivePictureSource(picture, device)
+    if (device === 'tablet' && readResponsiveImageSource(children[0])?.device === 'mobile')
+      insertionIndex = 1
     if (
       children.some((child) => child.locked) ||
-      (source && (marked.length !== 1 || children[0] !== source || !isEditableMobileSource(source)))
+      marked.some((child) => {
+        const entry = readResponsiveImageSource(child)
+        return (
+          !entry ||
+          !isEditableResponsiveImageSource(child) ||
+          findResponsivePictureSource(picture, entry.device) !== child
+        )
+      })
     )
       canEdit = false
   }
@@ -98,9 +114,10 @@ function inspect(root: ComponentNode, imageId: string, options?: MobileImageOpti
     parent,
     picture,
     source,
+    insertionIndex,
     grandparent: path.at(-3),
     state: {
-      url: mobileSourceUrl(source),
+      url: readResponsiveImageSource(source)?.url ?? null,
       canEdit,
     },
   }
@@ -111,16 +128,26 @@ export function readMobileImageSource(
   imageId: string,
   options?: MobileImageOptions,
 ): MobileImageSourceState | null {
-  return inspect(root, imageId, options)?.state ?? null
+  return readResponsiveImageSourceState(root, imageId, 'mobile', options)
 }
 
-export function setMobileImageSource(
+export function readResponsiveImageSourceState(
+  root: ComponentNode,
+  imageId: string,
+  device: ImageSourceDevice,
+  options?: MobileImageOptions,
+): MobileImageSourceState | null {
+  return inspect(root, imageId, device, options)?.state ?? null
+}
+
+export function setResponsiveImageSource(
   engine: Engine,
   imageId: string,
+  device: ImageSourceDevice,
   url: string,
   options?: MobileImageOptions,
 ): boolean {
-  const current = inspect(engine.getTree(), imageId, options)
+  const current = inspect(engine.getTree(), imageId, device, options)
   if (
     !current?.state.canEdit ||
     !isMobileImageUrl(url) ||
@@ -136,10 +163,10 @@ export function setMobileImageSource(
     id: createId(),
     type: 'section',
     tagName: 'source',
-    attributes: { [sourceMarker]: 'v1', media, srcset: url },
+    attributes: { [sourceMarker]: 'v1', media: responsiveImageSourceMedia[device], srcset: url },
   }
   if (current.picture) {
-    engine.batch(() => engine.insert(current.picture!.id, source, 0))
+    engine.batch(() => engine.insert(current.picture!.id, source, current.insertionIndex))
   } else {
     const picture: ComponentNode = {
       id: createId(),
@@ -158,15 +185,25 @@ export function setMobileImageSource(
   return true
 }
 
-export function removeMobileImageSource(
+export function setMobileImageSource(
   engine: Engine,
   imageId: string,
+  url: string,
   options?: MobileImageOptions,
 ): boolean {
-  const current = inspect(engine.getTree(), imageId, options)
+  return setResponsiveImageSource(engine, imageId, 'mobile', url, options)
+}
+
+export function removeResponsiveImageSource(
+  engine: Engine,
+  imageId: string,
+  device: ImageSourceDevice,
+  options?: MobileImageOptions,
+): boolean {
+  const current = inspect(engine.getTree(), imageId, device, options)
   if (!current?.state.canEdit || !current.source || !current.picture) return false
   const { picture, source, grandparent, image } = current
-  if (grandparent && isMobileImagePicture(picture, image)) {
+  if (grandparent && picture.children?.length === 2 && isMobileImagePicture(picture, image)) {
     const index = grandparent.children!.indexOf(picture)
     engine.batch(() => {
       engine.move(imageId, grandparent.id, index)
@@ -176,4 +213,12 @@ export function removeMobileImageSource(
     engine.batch(() => engine.remove(source.id))
   }
   return true
+}
+
+export function removeMobileImageSource(
+  engine: Engine,
+  imageId: string,
+  options?: MobileImageOptions,
+): boolean {
+  return removeResponsiveImageSource(engine, imageId, 'mobile', options)
 }

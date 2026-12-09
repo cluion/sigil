@@ -85,6 +85,38 @@ async function focusAfternoon(page: Page) {
   await expect(result(page, 'afternoon-signup')).toBeFocused()
 }
 
+test('Studio 從鎖定篩選解鎖圖層，返回後可復原並找回原結果', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  const layer = page.getByRole('treeitem', { name: '上午梯次', exact: true })
+  await layer.getByRole('button', { name: '鎖定', exact: true }).click()
+  const state = page.getByRole('combobox', { name: '圖層狀態', exact: true })
+  await search(page).fill('上午')
+  await state.selectOption({ label: '已鎖定' })
+  const match = result(page, 'morning')
+  await expect(match).toContainText('已鎖定')
+  await expect(page.locator('[data-layer-result]')).toHaveCount(1)
+  await match.press('Enter')
+  await expect(layer).toBeFocused()
+  const unlock = layer.getByRole('button', { name: '解鎖', exact: true })
+  await expect(unlock).toHaveAttribute('aria-pressed', 'true')
+  const shackle = await unlock.evaluate((button) => getComputedStyle(button, '::after').transform)
+  await unlock.press('Space')
+  const lock = layer.getByRole('button', { name: '鎖定', exact: true })
+  await expect(lock).toHaveAttribute('aria-pressed', 'false')
+  expect(await lock.evaluate((button) => getComputedStyle(button, '::after').transform)).not.toBe(
+    shackle,
+  )
+  await page.getByRole('button', { name: '返回搜尋結果', exact: true }).press('Enter')
+  await expect(search(page)).toBeFocused()
+  await expect(state).toHaveValue('locked')
+  await expect(search(page)).toHaveValue('上午')
+  await expect(match).toHaveCount(0)
+  await page.getByRole('button', { name: '復原', exact: true }).press('Enter')
+  await expect(match).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('同名預約按鈕可依章節辨認，也能以場次與按鈕文字直接選取', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openSchedule(page)

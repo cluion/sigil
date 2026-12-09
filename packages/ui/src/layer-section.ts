@@ -1,6 +1,7 @@
 import {
   getEffectiveStyle,
   type ComponentNode,
+  type ResponsiveDevice,
   type RichTextResolver,
   type Style,
 } from '@cluion/sigil-core'
@@ -15,6 +16,7 @@ import { layerKind } from './layer-kind.js'
 import { attribute } from './link-destination.js'
 
 export interface LayerSection {
+  readonly id: string
   readonly level: number
   readonly title: string
   readonly parent?: LayerSection
@@ -69,6 +71,17 @@ export function startsSectionAtOrAbove(
   )
 }
 
+export function sectionEndIndex(
+  children: readonly ComponentNode[],
+  start: number,
+  level: number,
+  richText?: RichText,
+): number {
+  let end = start + 1
+  while (end < children.length && !startsSectionAtOrAbove(children[end]!, level, richText)) end++
+  return end
+}
+
 function hidesContent(style: Style): boolean {
   let display: string | undefined
   let contentVisibility: string | undefined
@@ -94,7 +107,17 @@ export function visibleSectionDevices(node: ComponentNode, inherited = pageDevic
   return visible.filter((device) => !hidesContent(getEffectiveStyle(node, device)))
 }
 
-export function indexLayerSections(root: ComponentNode, richText?: RichText) {
+export function indexLayerSections(
+  root: ComponentNode,
+  richText?: RichText,
+  {
+    devices = pageDevices,
+    includeHeading = false,
+  }: {
+    devices?: readonly ResponsiveDevice[]
+    includeHeading?: boolean
+  } = {},
+) {
   const sections = new Map<string, LayerSection>()
   const headingTitles = new Map<string, string>()
   const options = { richText }
@@ -122,21 +145,23 @@ export function indexLayerSections(root: ComponentNode, richText?: RichText) {
     node: ComponentNode,
     section?: LayerSection,
     inherited?: LayerSection,
-    devices = pageDevices,
+    inheritedDevices = devices,
   ): LayerSection | undefined {
-    const visible = sectionDevices(node, devices)
+    const visible = sectionDevices(node, inheritedDevices)
     const level = visible.length ? headingRank(node) : undefined
     if (level !== undefined) {
       while (section && section !== inherited && section.level >= level) section = section.parent
     }
-    if (section) sections.set(node.id, section)
+    const enclosing = section
     if (level !== undefined) {
       const title = titleOf(node, visible)
       if (title) {
         headingTitles.set(node.id, title)
-        section = { title, level, parent: section }
+        section = { id: node.id, title, level, parent: section }
       }
     }
+    const location = includeHeading ? section : enclosing
+    if (location) sections.set(node.id, location)
     // Children inherit this section. Headings inside a child container stay in that branch.
     let childSection = section
     for (const child of node.children ?? [])

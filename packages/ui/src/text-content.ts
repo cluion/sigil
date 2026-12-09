@@ -7,6 +7,7 @@ import {
 } from '@cluion/sigil-core'
 import { documentTag, hasDocumentChildren } from './component-path.js'
 import { uiText } from './i18n.js'
+import { supportsMultilineDraft } from './plain-text-editing.js'
 
 export function canEditPlainContent(node: ComponentNode, tag = documentTag(node)): boolean {
   return (
@@ -24,11 +25,38 @@ export function createTextContent(
   i18n: I18n | undefined,
   leafLabel: () => string,
   canWrite?: (value: string) => boolean,
+  canvasFrame?: HTMLIFrameElement,
 ) {
-  const input = document.createElement('input')
-  input.className = 'sigil-text-content'
-  const caption = document.createTextNode('')
+  const doc = canvasFrame?.ownerDocument ?? document
+  const caption = doc.createTextNode('')
   let leading = !!node.children?.length
+  let content = node.content ?? ''
+  let input = createControl(needsMultiline(true))
+  let compositionStart: string | null = null
+  let deferredContent = false
+  const events = new AbortController()
+  const { signal } = events
+
+  function needsMultiline(checkCanvas: boolean): boolean {
+    if (/[\r\n]/.test(content)) return true
+    if (!checkCanvas || leading) return false
+    const element = canvasFrame?.contentDocument?.querySelector<HTMLElement>(
+      `[data-sigil-id="${CSS.escape(node.id)}"]`,
+    )
+    if (!element) return false
+    const current = findNode(engine.getTree(), node.id)
+    return !!current && supportsMultilineDraft(element, current)
+  }
+
+  function createControl(multiline: boolean) {
+    if (multiline) {
+      const field = doc.createElement('textarea')
+      field.rows = 4
+      return field
+    }
+    return doc.createElement('input')
+  }
+
   function refreshLocale() {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
@@ -38,20 +66,32 @@ export function createTextContent(
       : leafLabel()
     input.toggleAttribute('data-leading-text', leading)
   }
+  input.className =
+    input.localName === 'textarea' ? 'sigil-text-content sigil-input' : 'sigil-text-content'
   refreshLocale()
-  let content = node.content ?? ''
   input.value = content
   input.disabled = !!node.locked
-  let compositionStart: string | null = null
-  let deferredContent = false
 
-  function sync() {
-    if (input.value === content) return
-    const focused = input.ownerDocument.activeElement === input
-    const start = input.selectionStart
-    const end = input.selectionEnd
-    const direction = input.selectionDirection
+  function sync(checkCanvas = false) {
+    const previous = input
+    const promote = previous.localName === 'input' && needsMultiline(checkCanvas)
+    if (!promote && previous.value === content) return
+    const focused = doc.activeElement === previous
+    const start = previous.selectionStart
+    const end = previous.selectionEnd
+    const direction = previous.selectionDirection
+    if (promote) {
+      input = createControl(true)
+      input.className = previous.className
+      input.classList.add('sigil-input')
+      input.id = previous.id
+      input.disabled = previous.disabled
+      input.toggleAttribute('data-leading-text', leading)
+      bind(input)
+      previous.replaceWith(input)
+    }
     input.value = content
+    if (promote && focused) input.focus({ preventScroll: true })
     if (focused && start !== null && end !== null)
       input.setSelectionRange(start, end, direction ?? undefined)
   }
@@ -64,25 +104,40 @@ export function createTextContent(
     }
     engine.update(node.id, { content: input.value })
   }
-  const events = new AbortController()
-  const { signal } = events
-  input.addEventListener('input', write, { signal })
-  input.addEventListener(
-    'compositionstart',
+  function bind(field: typeof input) {
+    field.addEventListener(
+      'input',
+      () => {
+        if (input === field) write()
+      },
+      { signal },
+    )
+    field.addEventListener(
+      'compositionstart',
+      () => {
+        if (input !== field) return
+        compositionStart = field.value
+        deferredContent = false
+      },
+      { signal },
+    )
+    field.addEventListener(
+      'compositionend',
+      () => {
+        if (input !== field || compositionStart === null) return
+        const cancelled = field.value === compositionStart
+        compositionStart = null
+        if (cancelled && deferredContent) sync(true)
+        else write()
+      },
+      { signal },
+    )
+  }
+  bind(input)
+  canvasFrame?.addEventListener(
+    'load',
     () => {
-      compositionStart = input.value
-      deferredContent = false
-    },
-    { signal },
-  )
-  input.addEventListener(
-    'compositionend',
-    () => {
-      if (compositionStart === null) return
-      const cancelled = input.value === compositionStart
-      compositionStart = null
-      if (cancelled && deferredContent) sync()
-      else write()
+      if (compositionStart === null) sync(true)
     },
     { signal },
   )
@@ -103,12 +158,15 @@ export function createTextContent(
       if (input.disabled) compositionStart = null
     }
     if (patch.content !== undefined) content = patch.content
-    if (patch.content === undefined && patch.locked === undefined) return
-    if (compositionStart === null) sync()
+    const styleChanged = !!(patch.style || patch.responsiveStyles || patch.className !== undefined)
+    if (patch.content === undefined && patch.locked === undefined && !styleChanged) return
+    if (compositionStart === null) sync(styleChanged)
     else if (input.value !== content) deferredContent = true
   })
   return {
-    input,
+    get input() {
+      return input
+    },
     caption,
     refreshLocale,
     destroy() {

@@ -1,17 +1,38 @@
 import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import type { InlineTextFormatAction, InlineTextMark } from './inline-text-mark.js'
+import type { ReturnToPageTextResults } from './page-text-dialog.js'
+import type { PlainEditingMode } from './plain-text-editing.js'
 
-type TextMark = 'strong' | 'em'
-export type InlineTextMarkStates = Record<TextMark, boolean | null>
+export type InlineTextMarkStates = Record<InlineTextMark, boolean | null> & { clear?: boolean }
 export type InlineEditError = 'commit' | 'join' | 'format'
+export type AdjacentTextDirection = 'previous' | 'next'
+export type AdjacentTextLabels = Partial<Record<AdjacentTextDirection, string>>
+
+export function handleAdjacentTextKey(
+  event: KeyboardEvent,
+  move: (direction: AdjacentTextDirection) => void,
+): boolean {
+  if (event.key !== 'Enter' || !event.altKey || event.ctrlKey || event.metaKey) return false
+  event.preventDefault()
+  event.stopPropagation()
+  if (!event.repeat) move(event.shiftKey ? 'previous' : 'next')
+  return true
+}
 
 export function handleSearchReturnKey(
   event: KeyboardEvent,
-  activate: () => void,
-  advance?: () => void,
+  actions: { return(): void; next?(): void; previous?(): void },
 ): boolean {
-  if (event.key !== 'F2' || event.altKey || event.ctrlKey || event.metaKey) return false
-  const run = event.shiftKey ? advance : activate
+  if (event.altKey || event.ctrlKey || event.metaKey) return false
+  const run =
+    event.key === 'F2'
+      ? event.shiftKey
+        ? actions.next
+        : actions.return
+      : event.key === 'F1' && event.shiftKey
+        ? actions.previous
+        : undefined
   if (!run) return false
   event.preventDefault()
   event.stopPropagation()
@@ -25,10 +46,12 @@ export interface InlineEditControlHandlers {
   leave(): void
   backToResults?(): void
   nextResult?(): void
+  previousResult?(): void
+  editAdjacentText?(direction: AdjacentTextDirection): void
   addNextItem?(): void
   joinPreviousItem?(): void
   addTextLink?(): void
-  toggleTextMark?(mark: TextMark): void
+  toggleTextMark?(action: InlineTextFormatAction): void
 }
 
 export function createInlineEditControls(
@@ -57,6 +80,9 @@ export function createInlineEditControls(
   shortcut.textContent = 'F2'
   back.setAttribute('aria-keyshortcuts', 'F2')
   back.append(backCaption, shortcut)
+  const previousResult = doc.createElement('button')
+  previousResult.dataset.previousTextMatch = ''
+  previousResult.setAttribute('aria-keyshortcuts', 'Shift+F1')
   const nextResult = doc.createElement('button')
   nextResult.dataset.nextTextMatch = ''
   nextResult.setAttribute('aria-keyshortcuts', 'Shift+F2')
@@ -64,19 +90,34 @@ export function createInlineEditControls(
   marks.className = 'sigil-inline-edit-marks'
   const actions = doc.createElement('div')
   actions.className = 'sigil-inline-edit-actions'
-  function markButton(mark: TextMark, key: string) {
+  const previousText = doc.createElement('button')
+  previousText.dataset.adjacentText = ''
+  const nextText = doc.createElement('button')
+  nextText.dataset.adjacentText = ''
+  previousText.setAttribute('aria-keyshortcuts', 'Alt+Shift+Enter')
+  nextText.setAttribute('aria-keyshortcuts', 'Alt+Enter')
+  function markButton(action: InlineTextFormatAction, caption: string, key?: string) {
     const button = doc.createElement('button')
-    button.dataset.inlineMark = mark
-    button.textContent = key.toUpperCase()
-    button.setAttribute('aria-keyshortcuts', `Control+${key} Meta+${key}`)
+    if (action === 'clear') button.dataset.clearInlineMarks = ''
+    else button.dataset.inlineMark = action
+    button.textContent = caption
+    if (key) button.setAttribute('aria-keyshortcuts', `Control+${key} Meta+${key}`)
     button.addEventListener('click', () => {
       if (button.parentNode === marks && !group.hidden && !button.disabled)
-        handlers.toggleTextMark?.(mark)
+        handlers.toggleTextMark?.(action)
     })
     return button
   }
-  const bold = markButton('strong', 'b')
-  const italic = markButton('em', 'i')
+  const bold = markButton('strong', 'B', 'b')
+  const italic = markButton('em', 'I', 'i')
+  const underline = markButton('u', 'U')
+  const strike = markButton('s', 'S')
+  const highlight = markButton('mark', '')
+  const highlightGlyph = doc.createElement('span')
+  highlightGlyph.textContent = 'A'
+  highlightGlyph.setAttribute('aria-hidden', 'true')
+  highlight.append(highlightGlyph)
+  const clear = markButton('clear', '')
   const addNext = doc.createElement('button')
   const joinPrevious = doc.createElement('button')
   joinPrevious.dataset.joinPrevious = ''
@@ -90,11 +131,18 @@ export function createInlineEditControls(
   for (const button of [
     finish,
     back,
+    previousResult,
     nextResult,
     bold,
     italic,
+    underline,
+    strike,
+    highlight,
+    clear,
     addNext,
     joinPrevious,
+    previousText,
+    nextText,
     link,
     cancel,
   ]) {
@@ -106,10 +154,16 @@ export function createInlineEditControls(
   back.addEventListener('click', () => {
     if (back.parentNode === actions && !group.hidden && !back.disabled) handlers.backToResults?.()
   })
+  previousResult.addEventListener('click', () => {
+    if (previousResult.parentNode === actions && !group.hidden && !previousResult.disabled)
+      handlers.previousResult?.()
+  })
   nextResult.addEventListener('click', () => {
     if (nextResult.parentNode === actions && !group.hidden && !nextResult.disabled)
       handlers.nextResult?.()
   })
+  previousText.addEventListener('click', () => handlers.editAdjacentText?.('previous'))
+  nextText.addEventListener('click', () => handlers.editAdjacentText?.('next'))
   addNext.addEventListener('click', () => handlers.addNextItem?.())
   joinPrevious.addEventListener('click', () => handlers.joinPreviousItem?.())
   link.addEventListener('click', () => handlers.addTextLink?.())
@@ -119,7 +173,9 @@ export function createInlineEditControls(
   dock.append(group)
 
   let pendingLeave: number | undefined
-  let listItem = false
+  let editingMode: PlainEditingMode = 'single'
+  let composing = false
+  let adjacent: AdjacentTextLabels = {}
   let errorKind: InlineEditError = 'commit'
   function cancelPendingLeave() {
     doc.defaultView?.clearTimeout(pendingLeave)
@@ -129,15 +185,25 @@ export function createInlineEditControls(
   group.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229 || event.defaultPrevented) return
     if (
+      !composing &&
+      previousText.parentNode === actions &&
+      handleAdjacentTextKey(event, (direction) => handlers.editAdjacentText?.(direction))
+    )
+      return
+    if (
       back.parentNode === actions &&
       !back.disabled &&
-      handleSearchReturnKey(
-        event,
-        () => back.click(),
-        nextResult.parentNode === actions && !nextResult.disabled
-          ? () => nextResult.click()
-          : undefined,
-      )
+      handleSearchReturnKey(event, {
+        return: () => back.click(),
+        next:
+          nextResult.parentNode === actions && !nextResult.disabled
+            ? () => nextResult.click()
+            : undefined,
+        previous:
+          previousResult.parentNode === actions && !previousResult.disabled
+            ? () => previousResult.click()
+            : undefined,
+      })
     )
       return
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey) {
@@ -186,8 +252,57 @@ export function createInlineEditControls(
   }
   function translateMode() {
     const editing = uiText(i18n, 'canvas.editing_text', '正在編輯文字')
-    mode.textContent = listItem ? uiText(i18n, 'canvas.enter_splits_item', 'Enter 可分項') : editing
+    mode.textContent =
+      editingMode === 'list'
+        ? uiText(i18n, 'canvas.enter_splits_item', 'Enter 可分項')
+        : editingMode === 'multiline'
+          ? uiText(i18n, 'canvas.enter_inserts_break', 'Enter 可換行')
+          : editing
     group.setAttribute('aria-label', editing)
+  }
+
+  function translateNeighbors(english: boolean) {
+    for (const [direction, button, zh, en, shortZh, shortEn, keys] of [
+      [
+        'previous',
+        previousText,
+        '套用並編輯上一段文字',
+        'Apply and edit previous text',
+        '套用並編輯上一段',
+        'Apply & previous',
+        'Alt+Shift+Enter',
+      ],
+      [
+        'next',
+        nextText,
+        '套用並編輯下一段文字',
+        'Apply and edit next text',
+        '套用並編輯下一段',
+        'Apply & next',
+        'Alt+Enter',
+      ],
+    ] as const) {
+      const action = uiText(i18n, 'canvas.edit_' + direction + '_text', english ? en : zh)
+      button.textContent = uiText(
+        i18n,
+        'canvas.' + direction + '_text_short',
+        english ? shortEn : shortZh,
+      )
+      button.setAttribute('aria-label', action)
+      const name = adjacent[direction]
+      button.title = name === undefined ? action : `${action} · ${name} (${keys})`
+    }
+  }
+
+  function syncNeighborButtons() {
+    previousText.disabled = composing || adjacent.previous === undefined
+    nextText.disabled = composing || adjacent.next === undefined
+  }
+
+  function isEnglish() {
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    return /^en(?:-|$)/i.test(locale)
   }
   return {
     translate() {
@@ -195,41 +310,76 @@ export function createInlineEditControls(
       finish.textContent = uiText(i18n, 'canvas.finish_editing', '完成編輯')
       backCaption.data = uiText(i18n, 'canvas.back_to_results', '返回搜尋結果')
       back.title = backCaption.data + ' (F2)'
-      const locale =
-        (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+      const english = isEnglish()
+      translateNeighbors(english)
+      previousResult.textContent = uiText(
+        i18n,
+        'canvas.previous_text_match',
+        english ? 'Previous match' : '上一處',
+      )
+      previousResult.title = previousResult.textContent + ' (Shift+F1)'
       nextResult.textContent = uiText(
         i18n,
         'canvas.next_text_match',
-        /^en(?:-|$)/i.test(locale) ? 'Next match' : '下一處',
+        english ? 'Next match' : '下一處',
       )
       nextResult.title = nextResult.textContent + ' (Shift+F2)'
       const boldLabel = uiText(i18n, 'canvas.bold', '粗體')
       const italicLabel = uiText(i18n, 'canvas.italic', '斜體')
+      const underlineLabel = uiText(i18n, 'canvas.underline', english ? 'Underline' : '底線')
+      const strikeLabel = uiText(i18n, 'canvas.strikethrough', english ? 'Strikethrough' : '刪除線')
+      const highlightLabel = uiText(
+        i18n,
+        'canvas.highlight_text',
+        english ? 'Highlight text' : '標示重點',
+      )
+      const clearLabel = uiText(
+        i18n,
+        'canvas.clear_text_format',
+        english ? 'Clear formatting' : '清除格式',
+      )
       bold.setAttribute('aria-label', boldLabel)
       italic.setAttribute('aria-label', italicLabel)
+      underline.setAttribute('aria-label', underlineLabel)
+      strike.setAttribute('aria-label', strikeLabel)
+      highlight.setAttribute('aria-label', highlightLabel)
+      clear.setAttribute('aria-label', clearLabel)
+      clear.textContent = uiText(
+        i18n,
+        'canvas.clear_text_format_short',
+        english ? 'Clear' : '清除格式',
+      )
+      clear.title = clearLabel
       bold.title = boldLabel + ' (Ctrl/⌘+B)'
       italic.title = italicLabel + ' (Ctrl/⌘+I)'
+      underline.title = underlineLabel
+      strike.title = strikeLabel
+      highlight.title = highlightLabel
       addNext.textContent = uiText(i18n, 'canvas.add_next_list_item', '新增下一項')
       joinPrevious.textContent = uiText(i18n, 'canvas.join_previous_item', '併入上一項')
       link.textContent = uiText(i18n, 'link.add', '加入連結')
       cancel.textContent = uiText(i18n, 'canvas.cancel_editing', '取消編輯')
       if (status.textContent) showError(errorKind)
     },
-    show(name: string, editingItem: boolean, canReturn = false, canAdvance = false) {
+    show(name: string, nextMode: PlainEditingMode, search?: ReturnToPageTextResults) {
       cancelPendingLeave()
-      listItem = editingItem
+      editingMode = nextMode
+      const listItem = editingMode === 'list'
       group.classList.toggle('sigil-inline-edit-controls--list', listItem)
       translateMode()
       label.textContent = name
       label.title = name
       status.textContent = ''
-      if (canReturn && handlers.backToResults) actions.prepend(back)
+      if (search && handlers.backToResults) actions.prepend(back)
       else back.remove()
-      if (canAdvance && handlers.nextResult) back.after(nextResult)
+      if (search?.next && handlers.nextResult) back.after(nextResult)
       else nextResult.remove()
+      if (search?.previous && handlers.previousResult) back.after(previousResult)
+      else previousResult.remove()
       if (listItem && handlers.addNextItem) cancel.before(addNext)
       else addNext.remove()
-      if (listItem) finish.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter')
+      if (editingMode !== 'single')
+        finish.setAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter')
       else finish.removeAttribute('aria-keyshortcuts')
       group.hidden = false
     },
@@ -238,27 +388,58 @@ export function createInlineEditControls(
       group.hidden = true
       back.remove()
       nextResult.remove()
+      previousResult.remove()
+      adjacent = {}
+      previousText.remove()
+      nextText.remove()
       marks.replaceChildren()
       joinPrevious.remove()
       link.remove()
     },
     setJoinPrevious(available: boolean) {
-      if (available && listItem && handlers.joinPreviousItem && !group.hidden) {
+      if (available && editingMode === 'list' && handlers.joinPreviousItem && !group.hidden) {
         if (!joinPrevious.parentNode) cancel.before(joinPrevious)
       } else if (joinPrevious.parentNode) {
         if (doc.activeElement === joinPrevious) finish.focus({ preventScroll: true })
         joinPrevious.remove()
       }
     },
-    setComposing(composing: boolean) {
+    setAdjacentText(labels: AdjacentTextLabels) {
+      if (adjacent.previous === labels.previous && adjacent.next === labels.next) return
+      if (
+        (labels.previous === undefined && doc.activeElement === previousText) ||
+        (labels.next === undefined && doc.activeElement === nextText)
+      )
+        finish.focus({ preventScroll: true })
+      adjacent = labels
+      if (
+        handlers.editAdjacentText &&
+        (adjacent.previous !== undefined || adjacent.next !== undefined)
+      ) {
+        if (!previousText.parentNode) cancel.before(previousText, nextText)
+        translateNeighbors(isEnglish())
+      } else {
+        previousText.remove()
+        nextText.remove()
+      }
+      syncNeighborButtons()
+    },
+    setComposing(active: boolean) {
+      composing = active
+      syncNeighborButtons()
       finish.disabled = composing
       back.disabled = composing
       nextResult.disabled = composing
+      previousResult.disabled = composing
       addNext.disabled = composing
       joinPrevious.disabled = composing
       link.disabled = composing
       bold.disabled = composing
       italic.disabled = composing
+      underline.disabled = composing
+      strike.disabled = composing
+      highlight.disabled = composing
+      clear.disabled = composing
       cancel.disabled = composing
     },
     setTextLink(available: boolean) {
@@ -270,22 +451,30 @@ export function createInlineEditControls(
       }
     },
     setTextMarks(states: InlineTextMarkStates) {
+      let next = clear.parentNode === marks ? clear : null
       for (const [mark, button] of [
-        ['strong', bold],
+        ['mark', highlight],
+        ['s', strike],
+        ['u', underline],
         ['em', italic],
+        ['strong', bold],
       ] as const) {
         const state = states[mark]
         if (state !== null && handlers.toggleTextMark && !group.hidden) {
-          if (!button.parentNode) {
-            if (button === bold) marks.prepend(button)
-            else marks.append(button)
-          }
+          if (!button.parentNode) marks.insertBefore(button, next)
+          next = button
           if (button.getAttribute('aria-pressed') !== String(state))
             button.setAttribute('aria-pressed', String(state))
         } else if (button.parentNode) {
           if (doc.activeElement === button) finish.focus({ preventScroll: true })
           button.remove()
         }
+      }
+      if (states.clear && handlers.toggleTextMark && !group.hidden) {
+        if (!clear.parentNode) marks.append(clear)
+      } else if (clear.parentNode) {
+        if (doc.activeElement === clear) finish.focus({ preventScroll: true })
+        clear.remove()
       }
     },
     focus() {

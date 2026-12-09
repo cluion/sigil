@@ -8,6 +8,17 @@ export interface ProjectStore {
   save(doc: SigilDoc): void | Promise<void>
 }
 
+/** 可供作者連結的頁面與已存在的 HTML 錨點。 */
+export interface LinkPage {
+  title: string
+  url: string
+  sections?: readonly { anchor: string; title: string }[]
+}
+
+export interface PageLinkCatalog {
+  list(signal: AbortSignal): readonly LinkPage[] | Promise<readonly LinkPage[]>
+}
+
 /**
  * 媒體資產
  */
@@ -17,6 +28,9 @@ export interface AssetItem {
   name?: string
   mimeType?: string
   thumbUrl?: string
+  /** Original image dimensions in pixels, when known to the store. */
+  width?: number
+  height?: number
 }
 
 /**

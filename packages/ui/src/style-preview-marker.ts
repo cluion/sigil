@@ -3,8 +3,45 @@ export interface StylePreviewText {
   highlightMatch: boolean
 }
 
+export function previewMarkerClip(target: Element, includeTarget: boolean, fitViewport: boolean) {
+  const doc = target.ownerDocument
+  const win = doc.defaultView
+  if (!win) return
+  let top = fitViewport ? 0 : -Infinity
+  let left = top
+  let bottom = fitViewport ? win.innerHeight : Infinity
+  let right = fitViewport ? win.innerWidth : Infinity
+  for (
+    let port = includeTarget ? target : target.parentElement;
+    port && port !== doc.scrollingElement;
+    port = port.parentElement
+  ) {
+    const style = win.getComputedStyle(port)
+    const clipX = /^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowX)
+    const clipY = /^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowY)
+    if (!clipX && !clipY) continue
+    const bounds = port.getBoundingClientRect()
+    if (clipX) {
+      left = Math.max(left, bounds.left + port.clientLeft)
+      right = Math.min(right, bounds.left + port.clientLeft + port.clientWidth)
+    }
+    if (clipY) {
+      top = Math.max(top, bounds.top + port.clientTop)
+      bottom = Math.min(bottom, bounds.top + port.clientTop + port.clientHeight)
+    }
+  }
+  return { top, left, bottom, right }
+}
+
 /** Draw outside the snapshot so authored outlines, shadows and inline styles remain visible. */
-export function createStylePreviewMarker(stage: HTMLElement, getScale: () => number) {
+export function createStylePreviewMarker(
+  stage: HTMLElement,
+  getScale: () => number,
+  attribute:
+    | 'data-sigil-style-preview-target'
+    | 'data-sigil-layout-issue-target'
+    | 'data-sigil-layout-overlap-partner' = 'data-sigil-style-preview-target',
+) {
   const win = stage.ownerDocument.defaultView
   const marks: HTMLElement[] = []
   let target: Element | undefined
@@ -16,45 +53,23 @@ export function createStylePreviewMarker(stage: HTMLElement, getScale: () => num
     mark.setAttribute('aria-hidden', 'true')
     mark.style.cssText =
       'position:absolute;box-sizing:border-box;pointer-events:none;z-index:2;border:2px dashed #4338ca;box-shadow:inset 0 0 0 1px white'
+    if (attribute === 'data-sigil-layout-overlap-partner') mark.style.borderStyle = 'solid'
     stage.append(mark)
     marks.push(mark)
     return mark
   }
   function draw() {
     request = undefined
-    const frameWindow = target?.ownerDocument.defaultView
-    if (!target?.isConnected || !frameWindow) {
+    const split = !!text?.highlightMatch
+    const clipBounds = target?.isConnected && previewMarkerClip(target, !!text, split)
+    if (!clipBounds || !target) {
       for (const mark of marks.splice(0)) mark.remove()
       return
     }
-    const split = !!text?.highlightMatch
     const boxes = split
       ? text!.range.getClientRects()
       : [(text?.range ?? target).getBoundingClientRect()]
-    let top = split ? 0 : -Infinity
-    let left = top
-    let bottom = split ? frameWindow.innerHeight : Infinity
-    let right = split ? frameWindow.innerWidth : Infinity
-    const doc = target.ownerDocument
-    for (
-      let port = text ? target : target.parentElement;
-      port && port !== doc.scrollingElement;
-      port = port.parentElement
-    ) {
-      const style = frameWindow.getComputedStyle(port)
-      const clipX = /^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowX)
-      const clipY = /^(auto|scroll|overlay|hidden|clip)$/.test(style.overflowY)
-      if (!clipX && !clipY) continue
-      const bounds = port.getBoundingClientRect()
-      if (clipX) {
-        left = Math.max(left, bounds.left + port.clientLeft)
-        right = Math.min(right, bounds.left + port.clientLeft + port.clientWidth)
-      }
-      if (clipY) {
-        top = Math.max(top, bounds.top + port.clientTop)
-        bottom = Math.min(bottom, bounds.top + port.clientTop + port.clientHeight)
-      }
-    }
+    const { top, left, bottom, right } = clipBounds
     const scale = getScale()
     const gap = 3
     let used = 0
@@ -82,11 +97,11 @@ export function createStylePreviewMarker(stage: HTMLElement, getScale: () => num
   function show(next?: Element, reading?: StylePreviewText) {
     text = reading
     if (target !== next) {
-      target?.removeAttribute('data-sigil-style-preview-target')
+      target?.removeAttribute(attribute)
       observer?.disconnect()
       target = next
       if (target) {
-        target.setAttribute('data-sigil-style-preview-target', '')
+        target.toggleAttribute(attribute, true)
         observer?.observe(target)
       }
     }

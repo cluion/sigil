@@ -1,11 +1,14 @@
 import { blockLibraryStyles } from './block-library-styles.js'
 import { createCompactBlockLibrary } from './compact-block-library.js'
 import { createCompactPanelExpansion } from './compact-panel-expansion.js'
+import { createCompactWorkspaceResize } from './compact-workspace-resize.js'
+import { settingsPanelStyles } from './settings-panel-styles.js'
 import {
   createEngine,
   createId,
   createDefaultPolicy,
   toHTML,
+  toHTMLParts,
   createEventBus,
   createStore,
   findNode,
@@ -25,10 +28,12 @@ import {
   type SanitizeFn,
   type HtmlMode,
   type ComponentNode,
+  type ResponsiveDevice,
   type Locale,
   type MessageCatalog,
   type MessageOverrides,
   type ProjectStore,
+  type PageLinkCatalog,
   type TemplateStore,
   type CommandDefinition,
   type CommandContext,
@@ -36,31 +41,52 @@ import {
 } from '@cluion/sigil-core'
 import {
   createCanvas,
+  cycleWorkspaceFocus,
+  isWorkspaceFocusKey,
+  createImageInsertion,
+  createEmptyCanvasGuide,
   createWorkspacePanelResize,
   createPropsPanel,
+  hasDeviceDeclarations,
   createBlocksPanel,
   createLayersPanel,
+  createLayerClipboard,
   type LayerClipboard,
   type LayerSelection,
   createSelectionPath,
+  type SelectionPathOptions,
   createTemplateLibraryController,
   applyTheme,
   openContextMenu,
   createCommandRecents,
   createCommandPins,
+  createColorPins,
   openCommandPalette,
+  openShortcutReference,
   createDeviceCompareControl,
   openHistoryDialog,
   openPageChangeReview,
   openSaveTemplateDialog,
-  getTemplateSource,
+  canSaveTemplateSource,
   openPageTextDialog,
+  createPageTextNavigation,
   type PageTextResumePoint,
   createPageColorAction,
   openPageImageAltDialog,
   openPageQualityDialog,
+  type PageQualityDialogOptions,
   openPageMetadataDialog,
   openHeadingLevelDialog,
+  createHeadingReviewVisit,
+  createImageReviewVisit,
+  createContrastReviewVisit,
+  createIdReferenceReviewVisit,
+  createLinkNameReviewVisit,
+  formFieldSettingsButton,
+  createPageTextReviewVisit,
+  type PageTextContrastReviewResume,
+  type HeadingLevelReviewResume,
+  type PageImageAltReviewResume,
   openContentsHealthDialog,
   openTableOfContentsDialog,
   openTableOfContentsUpdateDialog,
@@ -72,6 +98,7 @@ import {
   canEditDataTable,
   openDataTableDialog,
   openSectionLinkDialog,
+  openComponentExportDialog,
   canShareSectionLink,
   openLinkRepairDialog,
   type BlocksInput,
@@ -79,7 +106,10 @@ import {
   type ThemeChoice,
   type PropsPanelOptions,
   type MenuItem,
+  type ContextMenuOptions,
+  type CanvasOverlapMenu,
   type CommandPaletteItem,
+  type CommandPaletteSearch,
   type RichTextAdapter,
 } from '@cluion/sigil-ui'
 import { JsonProjectStore } from '@cluion/sigil-store-json'
@@ -92,6 +122,7 @@ import {
   blockContactDetail,
   blockEventAgendaItem,
   blockFAQItem,
+  blockImage,
   blockQuotation,
   templateToBlockDef,
 } from '@cluion/sigil-blocks'
@@ -99,7 +130,10 @@ import {
 const i18nMessages = {
   zh: {
     'command_palette.search': '搜尋指令',
+    'command_palette.pinned_shortcut': '固定指令',
+    'shortcut_reference.title': '快捷鍵',
     'editor.commands_short': '指令',
+    'editor.pinned_short': '固定',
     'editor.history_short': '歷程',
     'editor.workspace_actions': '工作區操作',
     'editor.undo': '復原',
@@ -109,22 +143,30 @@ const i18nMessages = {
     'page_changes.title': '檢查未儲存的修改',
     'history.kind.reorder': '排列子元件',
     'page_text.title': '尋找與取代',
+    'page_text.return': '返回文字搜尋',
     'page_image_alt.title': '圖片替代文字',
+    'page_image_alt.return': '返回圖片檢查',
+    'page_text_contrast.return': '返回文字對比檢查',
+    'page_id_references.return': '返回參照檢查',
+    'link_name.return': '返回連結名稱檢查',
     'page_metadata.title': '頁面標題與摘要',
-    'page_metadata.applied': '已套用頁面標題與摘要',
+    'page_metadata.applied': '已套用頁面設定',
     'page_metadata.readingTitle': '頁面語言與閱讀方向',
     'page_metadata.reading_applied': '已套用頁面語言與閱讀方向',
     'link_repair.title': '修復頁內連結',
     'page_quality.title': '檢查頁面',
     'heading_review.title': '檢查標題層級',
+    'heading_review.return': '回到標題檢查',
     'toc.title': '插入頁面目錄',
     'toc.review': '檢查頁面目錄',
     'toc.update': '更新頁面目錄',
     'data_table.edit': '編輯資料表格',
     'blocks.table_placement': '請在資料表格外插入區塊。',
+    'blocks.replacement_title': '用範本替換',
     'anchor.return_references': '返回錨點參照',
     'anchor.inspect_references': '查看錨點參照',
     'section_link.title': '複製區段連結',
+    'component_export.title': '匯出元件 HTML',
     'page_color.title': '全頁換色',
     'page_color.applied': '已更新所選位置的顏色。',
     'page_image_alt.no_source': '未提供圖片來源',
@@ -135,8 +177,47 @@ const i18nMessages = {
     'canvas.edit': '返回編輯',
     'canvas.preview': '預覽',
     'canvas.compare_devices': '比較裝置',
+    'canvas.fit_workspace': '符合工作區',
+    'canvas.fit_workspace_short': '符合',
+    'canvas.reset_preview_zoom': '還原預覽倍率',
+    'viewport_width.editing_zoom': '編輯倍率',
     'canvas.preview_sections': '跳至章節',
+    'canvas.preview_sections_search_text': '搜尋頁面文字',
+    'canvas.preview_search_short': '搜尋',
+    'canvas.preview_bookmarks': '閱讀書籤',
+    'canvas.preview_bookmarks_short': '書籤',
+    'preview_focus.title': '鍵盤焦點檢查',
+    'preview_focus.short': '焦點',
+    'preview_focus.markers': '標示焦點',
+    'preview_focus.markers_hint': '切換焦點標示（Shift+F8）',
+    'focus_ring.label': '鍵盤焦點外框',
+    'focus_ring.inherit': '沿用頁面樣式',
+    'focus_ring.blue': '藍色外框',
+    'focus_ring.yellow': '黃色外框',
+    'focus_ring.dark': '深灰色外框',
+    'preview_focus.instructions': '按 Tab 前進，按 Shift+Tab 返回。',
+    'preview_focus.restart': '從頁首重來',
+    'preview_focus.close': '關閉檢查',
+    'preview_focus.history': '最近的焦點紀錄',
+    'preview_focus.download': '下載焦點紀錄',
+    'preview_focus.download_limit': '以下為最近 {shown} 筆，共 {total} 次焦點移動。',
+    'preview_focus.download_failed': '無法下載焦點紀錄，請再試一次。',
+    'preview_focus.resumed': '從此處繼續',
+    'preview_focus.unavailable': '這個元件目前無法前往。你可以選擇其他紀錄。',
+    'preview_focus.edit': '編輯元件',
+    'preview_focus.edit_short': '編輯',
+    'preview_focus.return': '返回鍵盤焦點檢查',
+    'preview_focus.restarted': '原元件目前無法取得焦點。按 Tab 從頁首開始。',
     'canvas.edit_sections_title': '尋找章節',
+    'page_map.title': '頁面地圖',
+    'page_map.short': '地圖',
+    'page_map.scroll': '捲動頁面',
+    'page_map.chapters': '搜尋地圖章節',
+    'page_map.sections': '章節',
+    'page_map.start': '頁首',
+    'page_map.fits': '全頁',
+    'page_map.return_to_position': '返回跳轉前的位置',
+    'page_map.close': '關閉頁面地圖',
     'canvas.preview_sections_short': '章節',
     'canvas.preview_back': '返回預覽上一處',
     'canvas.preview_forward': '前往預覽下一處',
@@ -145,6 +226,7 @@ const i18nMessages = {
     'device_compare.finish_edit': '請先完成或取消目前的文字編輯，再返回裝置比較。',
     'component.text': '文字',
     'component.link': '連結',
+    'component.divider': '分隔線',
     'component.button': '按鈕',
     'component.rich_text': '富文字',
     'canvas.pick_component': '選取元件來編輯',
@@ -153,6 +235,8 @@ const i18nMessages = {
     'canvas.empty_container': '拖入元件',
     'blocks.search_placeholder': '搜尋區塊…',
     'blocks.search_label': '搜尋區塊',
+    'blocks.search_preview_first': '按 Enter 預覽第一筆',
+    'blocks.search_focus_first': '按 Enter 前往第一筆',
     'blocks.insert': '插入',
     'blocks.preview': '預覽 {name}',
     'blocks.insert_after_target': '插入於「{name}」下方',
@@ -162,10 +246,13 @@ const i18nMessages = {
     'blocks.position_after': '同層之後',
     'blocks.position_first': '容器內開頭',
     'blocks.position_last': '容器內結尾',
+    'blocks.position_section_end': '章節結尾',
     'blocks.insert_before_target': '插入於「{name}」之前',
     'blocks.insert_after_selection': '插入於「{name}」之後',
     'blocks.insert_first_target': '插入「{name}」的開頭',
     'blocks.insert_last_target': '插入「{name}」的結尾',
+    'blocks.insert_section_end_target': '插入「{name}」章節的結尾',
+    'blocks.insert_before_submit_target': '插入「{name}」的送出按鈕之前',
     'blocks.cancel_insert': '取消',
     'blocks.default_category': '一般',
     'blocks.invalid_list_placement': '請將清單項目放在清單內，其他區塊放在清單外。',
@@ -179,7 +266,7 @@ const i18nMessages = {
     'blocks.gallery_search': '搜尋範本名稱或內容',
     'blocks.gallery_placeholder': '搜尋名稱或內容',
     'blocks.gallery_more': '顯示更多範本',
-    'blocks.gallery_no_match': '找不到符合的範本。請試試其他名稱或內容。',
+    'blocks.gallery_no_match': '找不到符合的範本。請調整搜尋詞或分類。',
     'blocks.gallery_empty': '尚無範本。選取畫布元件後可將它存為範本。',
     'blocks.no_thumbnail': '無縮圖',
     'blocks.gallery_desktop': '桌面',
@@ -199,6 +286,8 @@ const i18nMessages = {
     'blocks.pins_session_only': '釘選變更僅保留於目前工作階段。',
     'blocks.actions': '範本操作',
     'blocks.rename': '重新命名',
+    'blocks.edit_template_details': '編輯範本資料',
+    'blocks.duplicate_template': '複製範本',
     'blocks.rename_prompt': '範本名稱',
     'blocks.remove': '刪除',
     'blocks.remove_confirm_before': '確定刪除範本「',
@@ -214,13 +303,25 @@ const i18nMessages = {
     'layers.title': '圖層',
     'path.title': '元件路徑',
     'path.recent': '最近選取',
+    'path.pinned': '已固定的元件',
+    'path.search_pinned': '搜尋已固定的元件',
+    'path.unpin_current_selection': '取消固定目前元件',
     'path.search_recent': '搜尋最近選取',
     'path.no_recent_matches': '找不到符合的元件',
     'path.no_recent_selections': '尚無最近選取的元件',
     'path.pin_current_selection': '固定目前元件',
     'path.pinned_selection': '已固定',
+    'path.only_pinned': '只看已固定',
+    'path.no_pinned_selections': '尚無已固定的元件',
+    'path.pins_session_only': '瀏覽器無法儲存固定變更，本次開啟期間仍可使用。',
     'path.manage_pins': '管理固定',
     'path.finish_pins': '完成管理',
+    'path.arrange_pins': '調整順序',
+    'path.finish_pin_order': '完成排序',
+    'path.pin_move_up': '上移',
+    'path.pin_move_down': '下移',
+    'path.pin_order_help': '選取元件後，可按 Alt 加上方向鍵調整順序。',
+    'path.pin_moved': '「{name}」已移到第 {position} 位。',
     'path.pin_manage_help': '選擇元件可固定或取消固定。',
     'path.pin_selection': '固定',
     'path.unpin_selection': '取消固定',
@@ -273,6 +374,14 @@ const i18nMessages = {
     'layers.all': '所有圖層',
     'layers.outline': '標題大綱',
     'layers.outline_search': '搜尋標題或區段',
+    'layers.outline_search_hint': '搜尋標題、區段或 #錨點',
+    'layers.outline_search_link': '也可貼上含錨點的頁面網址。',
+    'layers.outline_device': '大綱裝置',
+    'layers.outline_levels': '顯示層級',
+    'layers.outline_all_levels': '所有層級',
+    'layers.outline_all_devices': '所有裝置',
+    'layers.outline_device_empty': '此裝置沒有可見標題',
+    'layers.outline_available_devices': '顯示於{devices}',
     'layers.outline_occurrence': '第 {count} 處',
     'layers.outline_count': '共 {count} 個標題',
     'layers.outline_empty': '這個頁面還沒有標題',
@@ -292,15 +401,25 @@ const i18nMessages = {
     'section_levels.applied': '已更新章節層級',
     'reorder.album_title': '排列相簿照片',
     'media.album.add_after': '在此照片後加入',
+    'media.album.edit_layout': '調整相簿版面',
     'media.album.added_after': '照片已加入相簿。',
     'ungroup.title': '解除容器',
     'canvas.adjust_padding': '調整內距',
     'canvas.adjust_radius': '調整圓角',
     'canvas.adjust_shadow': '調整陰影',
     'canvas.adjust_border': '調整邊框',
+    'canvas.adjust_background_color': '調整背景顏色',
     'canvas.adjust_gradient': '調整漸層',
     'canvas.adjust_opacity': '調整不透明度',
     'canvas.adjust_orientation': '旋轉與翻轉',
+    'canvas.adjust_font_size': '調整字級',
+    'canvas.adjust_text_spacing': '調整文字間距',
+    'canvas.adjust_text_wrap': '調整文字換行',
+    'canvas.adjust_grid_flow': '格線填入順序',
+    'canvas.adjust_text_alignment': '調整文字對齊',
+    'canvas.adjust_text_color': '調整文字顏色',
+    'canvas.adjust_min_height': '調整區段最小高度',
+    'canvas.adjust_max_width': '調整區段最大寬度',
     'canvas.adjust_margin': '調整外距',
     'layout_guides.item': '調整跨欄',
     'layout_guides.flex_item': '調整 Flex 項目',
@@ -309,12 +428,22 @@ const i18nMessages = {
     'layout_guides.columns': '調整格線欄數',
     'layout_guides.title': '版面輔助線',
     'canvas.focus_toggle': '切換專注畫布',
+    'canvas.zoom_selection': '縮放至選取元件',
+    'canvas.zoom_keys': '在畫布按 +、− 縮放，按 0 回到 100%',
+    'canvas.return_from_selection_zoom': '返回縮放前位置',
     'canvas.focus_enter': '專注畫布',
     'canvas.focus_exit': '顯示編輯面板',
     'canvas.focus_exit_short': '面板',
     'workspace.resize_library': '調整區塊庫寬度',
     'workspace.resize_inspector': '調整元件設定寬度',
     'workspace.resize_reset': '按 Enter 或點兩下還原預設寬度',
+    'workspace.resize_compact': '調整畫布與面板高度',
+    'workspace.resize_compact_reset': '按 Enter 或點兩下還原原本的比例',
+    'workspace.space': '畫面空間',
+    'workspace.space_balanced': '平衡',
+    'workspace.space_canvas': '畫布優先',
+    'workspace.space_panels': '面板優先',
+    'workspace.space_custom': '自訂',
     'canvas.resize_image': '調整圖片寬度',
     'canvas.image_width_unavailable': '目前無法量測這張圖片可調整的寬度。',
     'move.title': '移動元件',
@@ -330,7 +459,9 @@ const i18nMessages = {
     'move.column': '欄',
     'move.source': '目前位置：{path}',
     'move.search': '搜尋目的地',
+    'move.search_keys': '↓ 看結果 · Enter 繼續',
     'move.destination': '目的地',
+    'move.last_destination': '上次目的地',
     'move.position': '插入位置',
     'move.before_label': '放在這個元件之前',
     'move.after_label': '放在這個元件之後',
@@ -352,6 +483,10 @@ const i18nMessages = {
     'layers.expand': '展開子圖層',
     'layers.collapse': '收合子圖層',
     'layers.collapse_other_branches': '收合其他分支',
+    'layers.focus_branch': '只看此容器的圖層',
+    'layers.canvas_scope': '畫布圖層範圍',
+    'layers.canvas_scope_name': '容器 · {name}',
+    'layers.canvas_scope_exit': '結束聚焦',
     'layers.restore_expansion': '還原圖層展開',
     'canvas.component_actions': '元件操作',
     'canvas.locate_selection': '在畫布定位',
@@ -361,11 +496,17 @@ const i18nMessages = {
     'canvas.back_to_results': '返回搜尋結果',
     'canvas.bold': '粗體',
     'canvas.italic': '斜體',
+    'canvas.underline': '底線',
+    'canvas.strikethrough': '刪除線',
+    'canvas.highlight_text': '標示重點',
+    'canvas.clear_text_format': '清除格式',
+    'canvas.clear_text_format_short': '清除格式',
     'canvas.text_format_failed': '無法在這段文字套用格式。',
     'canvas.add_next_list_item': '新增下一項',
     'canvas.join_previous_item': '併入上一項',
     'canvas.cannot_join_items': '此處沒有可合併的相鄰項目。',
     'canvas.enter_splits_item': 'Enter 可分項',
+    'canvas.enter_inserts_break': 'Enter 可換行',
     'canvas.list_item': '清單項目',
     'canvas.cancel_editing': '取消編輯',
     'canvas.editing_text': '正在編輯文字',
@@ -392,6 +533,9 @@ const i18nMessages = {
     'layers.rename_prompt': '圖層名稱',
     'layers.rename': '重新命名圖層',
     'media.title': '媒體庫',
+    'media.insert_here': '在此插入圖片',
+    'media.album.name': '相簿',
+    'media.insert_unavailable': '目前無法在這個位置插入圖片。',
     'media.search': '搜尋圖片名稱',
     'media.sources': '圖片來源',
     'media.library': '素材庫',
@@ -408,6 +552,9 @@ const i18nMessages = {
     'media.upload': '上傳圖片',
     'media.pick_and_stop': '使用圖片並停止待傳檔案',
     'media.drop_files': '可拖放圖片，或按「上傳圖片」選取多張。',
+    'media.drop_images_only': '請拖入圖片檔案。',
+    'media.drop_position_unavailable': '請將圖片拖到畫布上有插入線的位置。',
+    'media.paste_position_unavailable': '目前的位置無法插入圖片，請選擇其他元件再貼上。',
     'media.empty': '尚無媒體',
     'media.loading': '正在載入媒體…',
     'media.load_failed': '媒體載入失敗',
@@ -425,8 +572,15 @@ const i18nMessages = {
     'inspector.tab_content': '內容',
     'inspector.tab_style': '樣式',
     'style.search': '尋找樣式欄位',
+    'style.declaration_comparison_title': '裝置宣告對照',
     'style.search_empty': '找不到符合的欄位，試試「內距」或「padding」。',
+    'style.search_count': '找到 {count} 個欄位',
     'style.search_recent': '最近定位',
+    'style.search_pinned': '已釘選欄位（{count}）',
+    'style.search_pinned_list': '已釘選的樣式欄位',
+    'style.search_pin': '釘選「{name}」',
+    'style.search_unpin': '取消釘選「{name}」',
+    'style.search_pin_unavailable': '目前無法使用此欄位',
     'style.declarations_base': '{device}樣式宣告',
     'style.declarations_overrides': '{device}覆寫',
     'style.declarations_empty': '這個元件在此層沒有樣式宣告。',
@@ -447,8 +601,21 @@ const i18nMessages = {
     'image.mobile_choose': '選擇手機圖片',
     'image.mobile_change': '更換手機圖片',
     'image.mobile_reset': '沿用預設圖片',
+    'image.mobile_inherits_tablet': '480 px 以下沿用平板圖片。',
+    'image.mobile_use_tablet': '沿用平板圖片',
+    'image.tablet_title': '平板版圖片',
+    'image.tablet_source': '平板圖源',
+    'image.tablet_inherited': '平板沿用預設圖片。',
+    'image.tablet_custom': '768 px 以下使用這張圖片，手機圖源優先。',
+    'image.tablet_choose': '選擇平板圖片',
+    'image.tablet_change': '更換平板圖片',
+    'image.tablet_reset': '沿用預設圖片',
     'media.use_image': '使用這張圖片',
+    'media.insert_image': '插入圖片',
+    'media.alt_hint': '裝飾用圖片可留白。',
     'media.replace_matching': '批次替換相同圖源',
+    'media.review_replacement_crop': '核對換圖裁切',
+    'media.review_replacement_layout': '預覽換圖後的版面',
     'media.image_loaded': '圖片已載入',
     'media.failed_image': '圖片無法載入。請確認網址可直接開啟圖片，再試一次。',
     'media.loading_image': '正在載入圖片…',
@@ -466,6 +633,13 @@ const i18nMessages = {
     'framing.pan': '拖曳調整裁切',
     'framing.pan_hint': '拖曳照片調整構圖，也可使用方向鍵微調。',
     'framing.ratio': '裁切比例',
+    'framing.custom_ratio': '自訂比例',
+    'framing.ratio_width': '比例寬',
+    'framing.ratio_height': '比例高',
+    'framing.ratio_preview': '比例預覽',
+    'framing.invalid_ratio': '請輸入大於 0 的寬和高。',
+    'framing.cancel_ratio': '取消',
+    'framing.apply_ratio': '套用比例',
     'framing.fit': '圖片適應方式',
     'framing.original': '原有尺寸',
     'framing.cover': '填滿裁切',
@@ -533,11 +707,14 @@ const i18nMessages = {
     'link.reveal': '在畫布定位區段',
     'link.reveal_on_device': '切到{device}並定位區段',
     'link.hidden_destination': '目前沒有可定位這個目的地的裝置。',
+    'link.draft_target_hidden': '新目的地在{devices}隱藏。',
+    'link.saved_target_hidden': '這個頁內目標在{devices}隱藏。',
     'link.missing_section': '找不到這個頁內區段，請重新選擇。',
     'link.duplicate_section': '這個錨點有多個區段使用，請重新選擇。',
     'link.unavailable_section': '這個目標無法在畫布定位。',
     'link.address': '連結網址',
     'link.apply': '套用',
+    'link.replace_same_address': '更換相同網址',
     'link.choose': '選擇區段…',
     'link.invalid': '請輸入有效的網址或選擇頁內區段。',
     'inspector.layout': '版面',
@@ -582,6 +759,7 @@ const i18nMessages = {
     'grid.item_custom': '自訂配置（{value}）',
     'grid.one': '1 欄',
     'grid.count': '{count} 欄',
+    'grid.ratios': '欄寬比例',
     'grid.custom': '自訂欄寬',
     'grid.inherit': '沿用上層欄寬',
     'grid.invalid': '請輸入有效的 CSS 欄寬。',
@@ -602,6 +780,7 @@ const i18nMessages = {
     'style.property.line-height': '行高',
     'style.property.letter-spacing': '字距',
     'style.property.font-size': '字級',
+    'style.property.font-family': '字型',
     'style.property.font-weight': '字重',
     'text_format.label': '文字格式',
     'text_format.paragraph': '段落',
@@ -637,11 +816,15 @@ const i18nMessages = {
     'style.brush': '在畫布刷樣式',
     'canvas.more_actions_short': '更多',
     'canvas.more_actions': '更多元件操作',
+    'canvas.search_actions': '搜尋元件操作',
+    'canvas.no_matching_actions': '沒有符合的元件操作。',
     'canvas.back_actions_short': '返回',
     'canvas.back_actions': '返回元件操作',
     'style.brush_component': '以此元件刷樣式',
     'style.brush_unavailable': '目前無法在畫布刷樣式。',
     'style.apply': '套用樣式',
+    'style.preview_one_open': '預覽套用效果',
+    'style.open_preview_failed': '無法開啟樣式預覽。',
     'style.apply_multiple': '套用至多個元件',
     'style.applied_one': '已將{device}樣式套用至 1 個元件。',
     'style.applied_multiple': '已將{device}樣式套用至 {count} 個元件。',
@@ -659,6 +842,7 @@ const i18nMessages = {
     'style.already_matches': '樣式已相同',
     'style.no_styles': '目前裝置沒有可複製的樣式',
     'device.desktop': '桌面',
+    'visibility.title': '裝置顯示',
     'device.tablet': '平板',
     'device.mobile': '手機',
     'style.inherit_desktop': '未覆寫時沿用桌面樣式',
@@ -680,12 +864,17 @@ const i18nMessages = {
     'editor.paste': '貼上',
     'editor.move_up': '上移',
     'editor.move_down': '下移',
+    'canvas.move_earlier': '同層往前移',
+    'canvas.move_later': '同層往後移',
     'editor.delete': '刪除',
     'editor.context_menu': '節點操作',
   },
   en: {
     'command_palette.search': 'Search commands',
+    'command_palette.pinned_shortcut': 'Pinned commands',
+    'shortcut_reference.title': 'Keyboard shortcuts',
     'editor.commands_short': 'Commands',
+    'editor.pinned_short': 'Pinned',
     'editor.history_short': 'History',
     'editor.workspace_actions': 'Workspace actions',
     'editor.undo': 'Undo',
@@ -695,22 +884,30 @@ const i18nMessages = {
     'page_changes.title': 'Review unsaved changes',
     'history.kind.reorder': 'Reordered children',
     'page_text.title': 'Find and replace',
+    'page_text.return': 'Return to text search',
     'page_image_alt.title': 'Image alternative text',
+    'page_image_alt.return': 'Back to image review',
+    'page_text_contrast.return': 'Return to contrast review',
+    'page_id_references.return': 'Return to reference review',
+    'link_name.return': 'Return to link name review',
     'page_metadata.title': 'Page title and description',
-    'page_metadata.applied': 'Page title and description updated',
+    'page_metadata.applied': 'Page settings updated',
     'page_metadata.readingTitle': 'Page language and reading direction',
     'page_metadata.reading_applied': 'Page language and reading direction updated',
     'link_repair.title': 'Repair page links',
     'page_quality.title': 'Review page',
     'heading_review.title': 'Review heading levels',
+    'heading_review.return': 'Back to heading review',
     'toc.title': 'Insert table of contents',
     'toc.review': 'Review page contents',
     'toc.update': 'Update table of contents',
     'data_table.edit': 'Edit data table',
     'blocks.table_placement': 'Insert blocks outside the data table.',
+    'blocks.replacement_title': 'Replace with a template',
     'anchor.return_references': 'Return to anchor references',
     'anchor.inspect_references': 'Show anchor references',
     'section_link.title': 'Copy section link',
+    'component_export.title': 'Export component HTML',
     'page_color.title': 'Replace page color',
     'page_color.applied': 'Updated colors at the selected locations.',
     'page_image_alt.no_source': 'No image source',
@@ -721,8 +918,47 @@ const i18nMessages = {
     'canvas.edit': 'Back to editing',
     'canvas.preview': 'Preview',
     'canvas.compare_devices': 'Compare devices',
+    'canvas.fit_workspace': 'Fit to workspace',
+    'canvas.fit_workspace_short': 'Fit',
+    'canvas.reset_preview_zoom': 'Reset preview zoom',
+    'viewport_width.editing_zoom': 'Editing zoom',
     'canvas.preview_sections': 'Jump to section',
+    'canvas.preview_sections_search_text': 'Search page text',
+    'canvas.preview_search_short': 'Find',
+    'canvas.preview_bookmarks': 'Reading bookmarks',
+    'canvas.preview_bookmarks_short': 'Bookmarks',
+    'preview_focus.title': 'Keyboard focus audit',
+    'preview_focus.download': 'Download focus history',
+    'preview_focus.download_limit': 'Showing the last {shown} of {total} focus moves.',
+    'preview_focus.download_failed': 'Could not download focus history. Try again.',
+    'preview_focus.short': 'Tab order',
+    'preview_focus.markers': 'Mark focus',
+    'preview_focus.markers_hint': 'Toggle the focus marker (Shift+F8)',
+    'focus_ring.label': 'Keyboard focus outline',
+    'focus_ring.inherit': 'Use page styling',
+    'focus_ring.blue': 'Blue outline',
+    'focus_ring.yellow': 'Yellow outline',
+    'focus_ring.dark': 'Dark gray outline',
+    'preview_focus.instructions': 'Press Tab to move forward or Shift+Tab to go back.',
+    'preview_focus.restart': 'Restart at the top',
+    'preview_focus.close': 'Close audit',
+    'preview_focus.history': 'Recent focus steps',
+    'preview_focus.resumed': 'Continue from here',
+    'preview_focus.unavailable': 'This control is no longer available. Choose another step.',
+    'preview_focus.edit': 'Edit component',
+    'preview_focus.edit_short': 'Edit',
+    'preview_focus.return': 'Return to keyboard focus audit',
+    'preview_focus.restarted': 'The original control cannot receive focus. Press Tab from the top.',
     'canvas.edit_sections_title': 'Find section',
+    'page_map.title': 'Page map',
+    'page_map.short': 'Map',
+    'page_map.scroll': 'Scroll through page',
+    'page_map.chapters': 'Search map sections',
+    'page_map.sections': 'Sections',
+    'page_map.start': 'Top of page',
+    'page_map.fits': 'Full page',
+    'page_map.return_to_position': 'Return to position before jump',
+    'page_map.close': 'Close page map',
     'canvas.preview_sections_short': 'Sections',
     'canvas.preview_back': 'Back to previous position',
     'canvas.preview_forward': 'Forward to next position',
@@ -732,6 +968,7 @@ const i18nMessages = {
       'Finish or cancel the current text edit to return to the comparison.',
     'component.text': 'Text',
     'component.link': 'Link',
+    'component.divider': 'Divider',
     'component.button': 'Button',
     'component.rich_text': 'Rich text',
     'canvas.pick_component': 'Pick a component to edit',
@@ -741,6 +978,8 @@ const i18nMessages = {
     'canvas.empty_container': 'Drop components here',
     'blocks.search_placeholder': 'Search blocks…',
     'blocks.search_label': 'Search blocks',
+    'blocks.search_preview_first': 'Enter previews the first result',
+    'blocks.search_focus_first': 'Enter focuses the first result',
     'blocks.insert': 'Insert',
     'blocks.preview': 'Preview {name}',
     'blocks.insert_after_target': 'Insert after {name}',
@@ -751,10 +990,13 @@ const i18nMessages = {
     'blocks.position_after': 'After selection',
     'blocks.position_first': 'First in container',
     'blocks.position_last': 'Last in container',
+    'blocks.position_section_end': 'End of section',
     'blocks.insert_before_target': 'Insert before {name}',
     'blocks.insert_after_selection': 'Insert after {name}',
     'blocks.insert_first_target': 'Insert at the start of {name}',
     'blocks.insert_last_target': 'Insert at the end of {name}',
+    'blocks.insert_section_end_target': 'Insert at the end of the {name} section',
+    'blocks.insert_before_submit_target': 'Insert before the submit button in “{name}”',
     'blocks.cancel_insert': 'Cancel',
     'blocks.default_category': 'General',
     'blocks.invalid_list_placement': 'Place list items inside a list and other blocks outside it.',
@@ -768,8 +1010,7 @@ const i18nMessages = {
     'blocks.gallery_search': 'Search template names or content',
     'blocks.gallery_placeholder': 'Search name or content',
     'blocks.gallery_more': 'Show more templates',
-    'blocks.gallery_no_match':
-      'No matching templates. Try another name or some text from the template.',
+    'blocks.gallery_no_match': 'No matching templates. Try another search term or category.',
     'blocks.gallery_empty':
       'No templates yet. Select a component on the canvas to save it as a template.',
     'blocks.no_thumbnail': 'No thumbnail',
@@ -790,6 +1031,8 @@ const i18nMessages = {
     'blocks.pins_session_only': 'Pin changes will last for this session only.',
     'blocks.actions': 'Template actions',
     'blocks.rename': 'Rename',
+    'blocks.edit_template_details': 'Edit template details',
+    'blocks.duplicate_template': 'Duplicate template',
     'blocks.rename_prompt': 'Template name',
     'blocks.remove': 'Delete',
     'blocks.remove_confirm_before': 'Delete template “',
@@ -805,13 +1048,25 @@ const i18nMessages = {
     'layers.title': 'Layers',
     'path.title': 'Component path',
     'path.recent': 'Recent selections',
+    'path.pinned': 'Pinned components',
+    'path.search_pinned': 'Search pinned components',
+    'path.unpin_current_selection': 'Unpin current component',
     'path.search_recent': 'Search recent selections',
     'path.no_recent_matches': 'No matching components',
     'path.no_recent_selections': 'No recent selections yet',
     'path.pin_current_selection': 'Pin current component',
     'path.pinned_selection': 'Pinned',
+    'path.only_pinned': 'Only pinned',
+    'path.no_pinned_selections': 'No pinned components',
+    'path.pins_session_only': 'Pin changes are available until you close this editor.',
     'path.manage_pins': 'Manage pins',
     'path.finish_pins': 'Done pinning',
+    'path.arrange_pins': 'Arrange pins',
+    'path.finish_pin_order': 'Done arranging',
+    'path.pin_move_up': 'Move up',
+    'path.pin_move_down': 'Move down',
+    'path.pin_order_help': 'Select a component, then use Alt with the arrow keys to move it.',
+    'path.pin_moved': '{name} moved to position {position}.',
     'path.pin_manage_help': 'Choose a component to pin or unpin it.',
     'path.pin_selection': 'Pin',
     'path.unpin_selection': 'Unpin',
@@ -866,6 +1121,14 @@ const i18nMessages = {
     'layers.all': 'All layers',
     'layers.outline': 'Heading outline',
     'layers.outline_search': 'Search headings or sections',
+    'layers.outline_search_hint': 'Heading, section or #anchor',
+    'layers.outline_search_link': 'You can also paste a page URL with a fragment.',
+    'layers.outline_device': 'Outline device',
+    'layers.outline_levels': 'Heading levels',
+    'layers.outline_all_levels': 'All levels',
+    'layers.outline_all_devices': 'All devices',
+    'layers.outline_device_empty': 'No visible headings on this device',
+    'layers.outline_available_devices': 'Visible on {devices}',
     'layers.outline_occurrence': 'Occurrence {count}',
     'layers.outline_count': 'Headings ({count})',
     'layers.outline_empty': 'This page has no headings yet',
@@ -885,15 +1148,25 @@ const i18nMessages = {
     'section_levels.applied': 'Section heading levels updated',
     'reorder.album_title': 'Arrange album photos',
     'media.album.add_after': 'Add photos after this photo',
+    'media.album.edit_layout': 'Adjust album layout',
     'media.album.added_after': 'Photos added to the album.',
     'ungroup.title': 'Ungroup container',
     'canvas.adjust_padding': 'Adjust padding',
     'canvas.adjust_radius': 'Adjust corner radius',
     'canvas.adjust_shadow': 'Adjust shadow',
     'canvas.adjust_border': 'Adjust border',
+    'canvas.adjust_background_color': 'Adjust background color',
     'canvas.adjust_gradient': 'Adjust gradient',
     'canvas.adjust_opacity': 'Adjust opacity',
     'canvas.adjust_orientation': 'Rotate and flip',
+    'canvas.adjust_font_size': 'Adjust font size',
+    'canvas.adjust_text_spacing': 'Adjust text spacing',
+    'canvas.adjust_text_wrap': 'Adjust text wrapping',
+    'canvas.adjust_grid_flow': 'Grid fill order',
+    'canvas.adjust_text_alignment': 'Adjust text alignment',
+    'canvas.adjust_text_color': 'Adjust text color',
+    'canvas.adjust_min_height': 'Adjust section minimum height',
+    'canvas.adjust_max_width': 'Adjust section maximum width',
     'canvas.adjust_margin': 'Adjust margin',
     'layout_guides.item': 'Adjust column span',
     'layout_guides.flex_item': 'Adjust flex item',
@@ -902,12 +1175,22 @@ const i18nMessages = {
     'layout_guides.columns': 'Adjust grid columns',
     'layout_guides.title': 'Layout guides',
     'canvas.focus_toggle': 'Toggle canvas focus',
+    'canvas.zoom_selection': 'Zoom to selection',
+    'canvas.zoom_keys': 'On the canvas, press + or − to zoom, or 0 for 100%',
+    'canvas.return_from_selection_zoom': 'Return to pre-zoom position',
     'canvas.focus_enter': 'Focus canvas',
     'canvas.focus_exit': 'Show editing panels',
     'canvas.focus_exit_short': 'Panels',
     'workspace.resize_library': 'Resize block library',
     'workspace.resize_inspector': 'Resize component settings',
     'workspace.resize_reset': 'Press Enter or double-click to reset the width',
+    'workspace.resize_compact': 'Resize canvas and panels',
+    'workspace.resize_compact_reset': 'Press Enter or double-click to reset the split',
+    'workspace.space': 'Workspace space',
+    'workspace.space_balanced': 'Balanced',
+    'workspace.space_canvas': 'Canvas',
+    'workspace.space_panels': 'Panels',
+    'workspace.space_custom': 'Custom',
     'canvas.resize_image': 'Resize image',
     'canvas.image_width_unavailable': 'The available width for this image could not be measured.',
     'move.title': 'Move component',
@@ -923,7 +1206,9 @@ const i18nMessages = {
     'move.column': 'Column',
     'move.source': 'Current location: {path}',
     'move.search': 'Search destinations',
+    'move.search_keys': '↓ Results · Enter to continue',
     'move.destination': 'Destination',
+    'move.last_destination': 'Last destination',
     'move.position': 'Placement',
     'move.before_label': 'Place before this component',
     'move.after_label': 'Place after this component',
@@ -945,6 +1230,10 @@ const i18nMessages = {
     'layers.expand': 'Expand children',
     'layers.collapse': 'Collapse children',
     'layers.collapse_other_branches': 'Collapse other branches',
+    'layers.focus_branch': 'Focus container layers',
+    'layers.canvas_scope': 'Canvas layer scope',
+    'layers.canvas_scope_name': 'Container · {name}',
+    'layers.canvas_scope_exit': 'Exit layer focus',
     'layers.restore_expansion': 'Restore layer expansion',
     'canvas.component_actions': 'Component actions',
     'canvas.locate_selection': 'Locate on canvas',
@@ -954,11 +1243,17 @@ const i18nMessages = {
     'canvas.back_to_results': 'Back to results',
     'canvas.bold': 'Bold',
     'canvas.italic': 'Italic',
+    'canvas.underline': 'Underline',
+    'canvas.strikethrough': 'Strikethrough',
+    'canvas.highlight_text': 'Highlight text',
+    'canvas.clear_text_format': 'Clear formatting',
+    'canvas.clear_text_format_short': 'Clear',
     'canvas.text_format_failed': 'Formatting is unavailable for this text.',
     'canvas.add_next_list_item': 'Add next item',
     'canvas.join_previous_item': 'Merge with previous',
     'canvas.cannot_join_items': 'There is no adjacent item that can be merged here.',
     'canvas.enter_splits_item': 'Enter to split',
+    'canvas.enter_inserts_break': 'Enter for line break',
     'canvas.list_item': 'List item',
     'canvas.cancel_editing': 'Cancel editing',
     'canvas.editing_text': 'Editing text',
@@ -985,6 +1280,9 @@ const i18nMessages = {
     'layers.rename_prompt': 'Layer name',
     'layers.rename': 'Rename layer',
     'media.title': 'Media library',
+    'media.insert_here': 'Insert image here',
+    'media.album.name': 'Photo album',
+    'media.insert_unavailable': 'Could not insert the image at this location.',
     'media.search': 'Search images by name',
     'media.sources': 'Image sources',
     'media.library': 'Asset library',
@@ -1001,6 +1299,9 @@ const i18nMessages = {
     'media.upload': 'Upload image',
     'media.pick_and_stop': 'Use image and stop queued uploads',
     'media.drop_files': 'Drop images here or select multiple files with Upload image.',
+    'media.drop_images_only': 'Drop image files to continue.',
+    'media.drop_position_unavailable': 'Drop the images at a marked insertion point on the canvas.',
+    'media.paste_position_unavailable': 'Choose another component before pasting an image here.',
     'media.empty': 'No media yet',
     'media.loading': 'Loading media…',
     'media.load_failed': 'Failed to load media',
@@ -1018,8 +1319,15 @@ const i18nMessages = {
     'inspector.tab_content': 'Content',
     'inspector.tab_style': 'Style',
     'style.search': 'Find style fields',
+    'style.declaration_comparison_title': 'Compare device declarations',
     'style.search_empty': 'No matching fields. Try “padding” or “color”.',
+    'style.search_count': 'Matching fields: {count}',
     'style.search_recent': 'Recently located',
+    'style.search_pinned': 'Pinned fields ({count})',
+    'style.search_pinned_list': 'Pinned style fields',
+    'style.search_pin': 'Pin {name}',
+    'style.search_unpin': 'Unpin {name}',
+    'style.search_pin_unavailable': 'Unavailable for the current layout',
     'style.declarations_base': '{device} declarations',
     'style.declarations_overrides': '{device} overrides',
     'style.declarations_empty': 'No declarations are stored at this level for this component.',
@@ -1041,8 +1349,21 @@ const i18nMessages = {
     'image.mobile_choose': 'Choose mobile image',
     'image.mobile_change': 'Change mobile image',
     'image.mobile_reset': 'Use default image',
+    'image.mobile_inherits_tablet': 'Uses the tablet image at 480 px and below.',
+    'image.mobile_use_tablet': 'Use tablet image',
+    'image.tablet_title': 'Tablet image',
+    'image.tablet_source': 'Tablet source',
+    'image.tablet_inherited': 'Tablets use the default image.',
+    'image.tablet_custom': 'Shown at 768 px and below unless a mobile image is set.',
+    'image.tablet_choose': 'Choose tablet image',
+    'image.tablet_change': 'Change tablet image',
+    'image.tablet_reset': 'Use default image',
     'media.use_image': 'Use image',
+    'media.insert_image': 'Insert image',
+    'media.alt_hint': 'Leave blank for a decorative image.',
     'media.replace_matching': 'Replace matching image sources',
+    'media.review_replacement_crop': 'Review replacement crop',
+    'media.review_replacement_layout': 'Preview replacement layout',
     'media.image_loaded': 'Image loaded',
     'media.failed_image':
       'Could not load the image. Check that the address opens an image, then try again.',
@@ -1061,6 +1382,13 @@ const i18nMessages = {
     'framing.pan': 'Pan crop',
     'framing.pan_hint': 'Drag the photo to reframe it, or use the arrow keys to fine-tune.',
     'framing.ratio': 'Frame ratio',
+    'framing.custom_ratio': 'Custom ratio',
+    'framing.ratio_width': 'Ratio width',
+    'framing.ratio_height': 'Ratio height',
+    'framing.ratio_preview': 'Ratio preview',
+    'framing.invalid_ratio': 'Enter a width and height greater than zero.',
+    'framing.cancel_ratio': 'Cancel',
+    'framing.apply_ratio': 'Apply ratio',
     'framing.fit': 'Image fit',
     'framing.original': 'Existing dimensions',
     'framing.cover': 'Cover',
@@ -1130,11 +1458,14 @@ const i18nMessages = {
     'link.reveal': 'Show section on canvas',
     'link.reveal_on_device': 'Switch to {device} and show section',
     'link.hidden_destination': 'This destination is hidden on all devices.',
+    'link.draft_target_hidden': 'The new destination is hidden on {devices}.',
+    'link.saved_target_hidden': 'This destination is hidden on {devices}.',
     'link.missing_section': 'Section not found. Choose another section on this page.',
     'link.duplicate_section': 'Multiple sections use this anchor. Choose another section.',
     'link.unavailable_section': 'This target cannot be shown on the canvas.',
     'link.address': 'Link address',
     'link.apply': 'Apply',
+    'link.replace_same_address': 'Replace matching addresses',
     'link.choose': 'Choose a section…',
     'link.invalid': 'Enter a valid address or choose a section on this page.',
     'inspector.layout': 'Layout',
@@ -1179,6 +1510,7 @@ const i18nMessages = {
     'grid.item_custom': 'Custom placement ({value})',
     'grid.one': '1 column',
     'grid.count': '{count} columns',
+    'grid.ratios': 'Column ratio',
     'grid.custom': 'Custom column tracks',
     'grid.inherit': 'Inherit column tracks',
     'grid.invalid': 'Enter a valid CSS grid track list.',
@@ -1199,6 +1531,7 @@ const i18nMessages = {
     'style.property.line-height': 'Line height',
     'style.property.letter-spacing': 'Letter spacing',
     'style.property.font-size': 'Font size',
+    'style.property.font-family': 'Font family',
     'style.property.font-weight': 'Font weight',
     'text_format.label': 'Text format',
     'text_format.paragraph': 'Paragraph',
@@ -1234,11 +1567,15 @@ const i18nMessages = {
     'style.brush': 'Paint styles on canvas',
     'canvas.more_actions_short': 'More',
     'canvas.more_actions': 'More component actions',
+    'canvas.search_actions': 'Search component actions',
+    'canvas.no_matching_actions': 'No matching actions.',
     'canvas.back_actions_short': 'Back',
     'canvas.back_actions': 'Back to component actions',
     'style.brush_component': 'Paint with this component’s styles',
     'style.brush_unavailable': 'The canvas is unavailable for painting styles.',
     'style.apply': 'Apply styles',
+    'style.preview_one_open': 'Preview styles',
+    'style.open_preview_failed': 'Could not open the style preview.',
     'style.apply_multiple': 'Apply to multiple components',
     'style.applied_one': 'Applied {device} styles to 1 component.',
     'style.applied_multiple': 'Applied {device} styles to {count} components.',
@@ -1256,6 +1593,7 @@ const i18nMessages = {
     'style.already_matches': 'Styles already match',
     'style.no_styles': 'No styles to copy for this device',
     'device.desktop': 'Desktop',
+    'visibility.title': 'Device visibility',
     'device.tablet': 'Tablet',
     'device.mobile': 'Mobile',
     'style.inherit_desktop': 'Inherits Desktop when not overridden',
@@ -1277,14 +1615,20 @@ const i18nMessages = {
     'editor.paste': 'Paste',
     'editor.move_up': 'Move Up',
     'editor.move_down': 'Move Down',
+    'canvas.move_earlier': 'Move earlier among siblings',
+    'canvas.move_later': 'Move later among siblings',
     'editor.delete': 'Delete',
     'editor.context_menu': 'Node actions',
   },
 } satisfies MessageCatalog
 
 const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
+  ['command-palette', 'command_palette.search'],
+  ['open-pinned-commands', 'command_palette.pinned_shortcut'],
+  ['keyboard-shortcuts', 'shortcut_reference.title'],
   ['find-replace', 'page_text.title'],
   ['find-style-field', 'style.search'],
+  ['compare-device-declarations', 'style.declaration_comparison_title'],
   ['edit-history', 'history.title'],
   ['review-page-changes', 'page_changes.title'],
   ['review-page-quality', 'page_quality.title'],
@@ -1298,6 +1642,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['update-table-of-contents', 'toc.update'],
   ['edit-data-table', 'data_table.edit'],
   ['copy-section-link', 'section_link.title'],
+  ['export-component-html', 'component_export.title'],
   ['show-anchor-references', 'anchor.inspect_references'],
   ['page-color-replace', 'page_color.title'],
   ['select-parent', 'canvas.select_parent'],
@@ -1309,6 +1654,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['copy', 'editor.copy'],
   ['paste', 'editor.paste'],
   ['move-to', 'move.title'],
+  ['edit-device-visibility', 'visibility.title'],
   ['copy-to', 'move.copy_title'],
   ['group-components', 'group.title'],
   ['reorder-children', 'reorder.title'],
@@ -1316,25 +1662,39 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['adjust-section-levels', 'section_levels.title'],
   ['reorder-album-photos', 'reorder.album_title'],
   ['add-album-photos', 'media.album.add_after'],
+  ['adjust-album-layout', 'media.album.edit_layout'],
+  ['insert-image-here', 'media.insert_here'],
   ['ungroup-components', 'ungroup.title'],
   ['adjust-padding', 'canvas.adjust_padding'],
   ['adjust-radius', 'canvas.adjust_radius'],
   ['adjust-shadow', 'canvas.adjust_shadow'],
   ['adjust-border', 'canvas.adjust_border'],
+  ['adjust-background-color', 'canvas.adjust_background_color'],
   ['adjust-gradient', 'canvas.adjust_gradient'],
   ['adjust-opacity', 'canvas.adjust_opacity'],
   ['adjust-orientation', 'canvas.adjust_orientation'],
+  ['adjust-font-size', 'canvas.adjust_font_size'],
+  ['adjust-text-spacing', 'canvas.adjust_text_spacing'],
+  ['adjust-text-wrap', 'canvas.adjust_text_wrap'],
+  ['adjust-text-alignment', 'canvas.adjust_text_alignment'],
+  ['adjust-text-color', 'canvas.adjust_text_color'],
+  ['adjust-min-height', 'canvas.adjust_min_height'],
+  ['adjust-max-width', 'canvas.adjust_max_width'],
   ['adjust-margin', 'canvas.adjust_margin'],
   ['adjust-grid-span', 'layout_guides.item'],
   ['adjust-flex-item', 'layout_guides.flex_item'],
   ['adjust-flex-layout', 'layout_guides.arrange_flex'],
   ['equalize-flex-widths', 'layout_guides.equalize'],
   ['adjust-grid-columns', 'layout_guides.columns'],
+  ['adjust-grid-flow', 'canvas.adjust_grid_flow'],
   ['layout-guides', 'layout_guides.title'],
   ['canvas-focus', 'canvas.focus_toggle'],
+  ['zoom-to-selection', 'canvas.zoom_selection'],
+  ['return-from-selection-zoom', 'canvas.return_from_selection_zoom'],
   ['resize-image', 'canvas.resize_image'],
   ['recent-selections', 'path.recent'],
   ['find-section', 'canvas.edit_sections_title'],
+  ['toggle-page-map', 'page_map.title'],
   ['selection-back', 'path.previous'],
   ['selection-forward', 'path.next'],
   ['select-previous-sibling', 'path.previous_sibling'],
@@ -1345,6 +1705,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['reveal-layer', 'layers.reveal'],
   ['reveal-outline-section', 'layers.outline_reveal'],
   ['collapse-other-layer-branches', 'layers.collapse_other_branches'],
+  ['focus-layer-branch', 'layers.focus_branch'],
   ['restore-layer-expansion', 'layers.restore_expansion'],
   ['select-sibling-kind', 'layers.select_sibling_kind'],
   ['select-section-content', 'layers.select_section_content'],
@@ -1355,6 +1716,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['delete', 'editor.delete'],
   ['save', 'editor.save'],
   ['save-as-template', 'editor.save_as_template'],
+  ['replace-with-template', 'blocks.replacement_title'],
 ])
 
 export interface EditorOptions {
@@ -1362,6 +1724,8 @@ export interface EditorOptions {
   doc?: SigilDoc
   /** 讀者可以開啟的頁面網址，用於複製區段連結。 */
   publicPageUrl?: string
+  /** 提供連結選擇器可使用的讀者頁面。 */
+  linkPages?: PageLinkCatalog
   /** 檢查插入或更新目錄後的文件是否可儲存。 */
   validateTableOfContentsDocument?: (doc: SigilDoc) => string | undefined
   /** Check the proposed document before applying edits from the data table dialog. */
@@ -1373,16 +1737,24 @@ export interface EditorOptions {
   blocks?: BlocksInput
   /** 釘選區塊的本機儲存命名空間；false 僅在本次面板保留。 */
   blockPinStorageKey?: string | false
-  /** Optional clipboard shared by the host's editor instances. */
-  layerClipboard?: LayerClipboard
+  /** Share a host clipboard or use false to disable the default session clipboard. */
+  layerClipboard?: LayerClipboard | false
   /** 最近插入紀錄的本機命名空間。預設跟隨釘選設定，false 只保留至面板卸載。 */
   blockRecentStorageKey?: string | false
   /** 最近使用與固定指令的本機儲存範圍。未設定範圍或使用 false 時僅保留在目前編輯器。 */
   commandPaletteStorageKey?: string | false
+  /** 固定元件、閱讀書籤與常用圖層搜尋的本機儲存範圍。 */
+  selectionPinStorageKey?: string | false
   /** 樣式預設的本機儲存範圍。預設沿用釘選範圍，false 僅保留在目前編輯器。 */
   stylePresetStorageKey?: string | false
+  /** Share pinned colors within a browser scope. Set false to keep them in this editor. */
+  colorPinStorageKey?: string | false
   /** 常用畫布寬度的本機儲存範圍。false 僅在目前編輯器保留。 */
   viewportWidthPinStorageKey?: string | false
+  /** 工作區面板的尺寸偏好。預設沿用區塊釘選範圍，false 僅保留在目前編輯器。 */
+  workspacePanelStorageKey?: string | false
+  /** 依文件識別碼在同一瀏覽器分頁中保留畫布位置與暫存的區塊批次。 */
+  workspaceSessionStorageKey?: string | false
   /** 在套用自訂格線欄寬前檢查宿主的樣式限制。 */
   acceptsCustomGridTracks?: (value: string) => boolean
   /** 在套用文字或背景色前檢查宿主可儲存的色值。 */
@@ -1453,6 +1825,12 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   const mountEl =
     typeof opts.mount === 'string' ? document.querySelector<HTMLElement>(opts.mount) : opts.mount
   if (!mountEl) throw new Error('createEditor：mount 目標不存在')
+  const layerClipboard =
+    opts.layerClipboard === false ? undefined : (opts.layerClipboard ?? createLayerClipboard())
+  const colorPins = createColorPins(
+    mountEl.ownerDocument.defaultView!,
+    opts.colorPinStorageKey ?? opts.blockPinStorageKey ?? false,
+  )
 
   const engine = createEngine({ doc: opts.doc })
   const store = opts.store ?? new JsonProjectStore()
@@ -1503,6 +1881,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   let imageAltDialog: ReturnType<typeof openPageImageAltDialog> | undefined
   let pageReviewDialog: { close(): void; notifyChange?(): void } | undefined
   let palette: ReturnType<typeof openCommandPalette> | undefined
+  let shortcutReference: ReturnType<typeof openShortcutReference>
   const commandPaletteScope = opts.commandPaletteStorageKey ?? opts.blockPinStorageKey ?? false
   const commandRecents = createCommandRecents(
     mountEl.ownerDocument.defaultView,
@@ -1512,10 +1891,14 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   const commandPins = createCommandPins(
     mountEl.ownerDocument.defaultView,
     commandPaletteScope,
-    () => palette?.refresh(),
+    () => {
+      palette?.refresh()
+      refreshPinnedShortcut()
+    },
   )
   let searchQuery = ''
   let matchCase = false
+  let wholeWord = false
   let previewing = false
   let canvasFocused = false
   let compactLibrary: ReturnType<typeof createCompactBlockLibrary> | undefined
@@ -1538,50 +1921,166 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 
   const commandMap = new Map<string, CommandDefinition>()
   for (const c of createDefaultEditingCommands()) commandMap.set(c.id, c)
+  for (const [id, direction] of [
+    ['move-up', -1],
+    ['move-down', 1],
+  ] as const) {
+    commandMap.set(id, {
+      id,
+      shortcut: direction === -1 ? 'alt+arrowup' : 'alt+arrowdown',
+      when: () => !!canvas.canStepSelection?.(direction),
+      run: () => canvas.stepSelection?.(direction) ?? false,
+    })
+  }
+  function canOpenPalette(): boolean {
+    if (palette || !canOpenEditorDialog()) return false
+    const dialog = layout.ownerDocument.activeElement?.closest(
+      'dialog[open], [role="dialog"][aria-modal="true"]',
+    )
+    return !dialog || dialog.contains(layout)
+  }
+  function openWorkspacePalette(
+    trigger: HTMLElement,
+    initialScope?: 'pinned',
+    resume?: { query: string; resultId: string; scope?: CommandPaletteSearch['scope'] },
+  ) {
+    if (!canOpenPalette()) return
+    closeMenu?.()
+    const documentId = engine.getTree().id
+    const savedSearches = layers.savedSearchCommands()
+    let closedSearch: CommandPaletteSearch | undefined
+    const blockPreviews = () =>
+      engine.getTree().id === documentId
+        ? (blocksPanel?.previewCommands?.() ?? []).filter(({ id }) => !commandMap.has(id))
+        : []
+    palette = openCommandPalette({
+      mount: layout,
+      i18n,
+      trigger,
+      initialScope: resume?.scope ?? initialScope,
+      initialQuery: resume?.query,
+      initialResultId: resume?.resultId,
+      getCommands: () => [
+        ...paletteItems(),
+        ...(engine.getTree().id === documentId ? savedSearches : []),
+        ...blockPreviews(),
+      ],
+      getPinnedBlockIds: () =>
+        engine.getTree().id === documentId
+          ? (blocksPanel?.pinnedPreviewCommandIds?.() ?? []).filter((id) => !commandMap.has(id))
+          : [],
+      layerSearch: {
+        items: () => (engine.getTree().id === documentId ? layers.paletteLayers() : []),
+        previewFrame: canvas.iframe,
+        preview: (id, options) => {
+          if (id !== null && engine.getTree().id !== documentId) return false
+          return canvas.previewLayer?.(id, options) ?? false
+        },
+        select(id) {
+          if (
+            !canOpenEditorDialog() ||
+            !finishEditingForNavigation() ||
+            !canOpenEditorDialog() ||
+            engine.getTree().id !== documentId ||
+            !findNode(engine.getTree(), id)
+          )
+            return
+          engine.select(id)
+          canvas.revealSelection?.({ focusToolbar: true, openDisclosures: true, afterLayout: true })
+        },
+      },
+      approximateSearch: true,
+      getRecentCommands: commandRecents.ids,
+      commandPins,
+      getPinnedCommandLabel(id) {
+        const command = commandMap.get(id)
+        return command && commandLabel(command)
+      },
+      run(id) {
+        if (!canOpenEditorDialog()) return
+        const availableBlocks = new Set(blockPreviews().map((item) => item.id))
+        if (availableBlocks.has(id)) {
+          const selection = engine.getSelection()
+          if (
+            !finishEditingForNavigation() ||
+            !canOpenEditorDialog() ||
+            engine.getTree().id !== documentId ||
+            engine.getSelection() !== selection
+          )
+            return
+          const search = closedSearch
+          if (
+            !blocksPanel?.previewCommand?.(
+              id,
+              trigger,
+              search && {
+                resultIds: search.resultIds.filter((resultId) => availableBlocks.has(resultId)),
+                pinnedQuery: search.scope === 'pinned-blocks' ? search.query : undefined,
+                onReturn(resultId) {
+                  if (engine.getTree().id !== documentId) return
+                  openWorkspacePalette(paletteTrigger(), undefined, {
+                    query: search.query,
+                    resultId,
+                    scope: search.scope,
+                  })
+                },
+              },
+            )
+          )
+            showCommandStatus()
+          return
+        }
+        const saved = savedSearches.find((item) => item.id === id)
+        if (saved) {
+          if (
+            !finishEditingForNavigation() ||
+            !canOpenEditorDialog() ||
+            engine.getTree().id !== documentId
+          )
+            return
+          restoreEditingPanels()
+          compactLibrary?.collapse()
+          setPropertiesView(false)
+          if (!saved.apply()) showCommandStatus()
+          return
+        }
+        const run =
+          !commandMap.has(id) && props.stylePresetCommands?.matches(id)
+            ? runStylePresetCommand(id)
+            : commands.run(id, makeCtx())
+        void run
+          .then((ran) => {
+            if (ran) {
+              commandRecents.record(id)
+              palette?.refresh()
+            }
+          })
+          .catch(() => showCommandStatus())
+      },
+      onClose() {
+        closedSearch = palette?.readSearch()
+        palette = undefined
+        refreshPinnedShortcut()
+      },
+    })
+  }
+  function paletteTrigger() {
+    const focused = layout.ownerDocument.activeElement
+    return focused instanceof HTMLElement &&
+      layout.contains(focused) &&
+      !focused.closest('[hidden],[inert]')
+      ? focused
+      : paletteButton
+  }
   commandMap.set('command-palette', {
     id: 'command-palette',
     shortcut: 'mod+k',
-    when() {
-      if (palette || !canOpenEditorDialog()) return false
-      const dialog = mountEl.ownerDocument.activeElement?.closest(
-        'dialog[open], [role="dialog"][aria-modal="true"]',
-      )
-      return !dialog || dialog.contains(layout)
-    },
-    run() {
-      if (palette) return
-      closeMenu?.()
-      const focused = layout.ownerDocument.activeElement
-      palette = openCommandPalette({
-        mount: layout,
-        i18n,
-        trigger:
-          focused instanceof HTMLElement && layout.contains(focused) ? focused : paletteButton,
-        getCommands: paletteItems,
-        getRecentCommands: commandRecents.ids,
-        commandPins,
-        run(id) {
-          if (!canOpenEditorDialog()) return
-          const run =
-            !commandMap.has(id) && props.stylePresetCommands?.matches(id)
-              ? runStylePresetCommand(id)
-              : commands.run(id, makeCtx())
-          void run
-            .then((ran) => {
-              if (ran) {
-                commandRecents.record(id)
-                palette?.refresh()
-              }
-            })
-            .catch(() => {
-              showCommandStatus()
-            })
-        },
-        onClose() {
-          palette = undefined
-        },
-      })
-    },
+    when: canOpenPalette,
+    run: () => openWorkspacePalette(paletteTrigger()),
+  })
+  commandMap.set('keyboard-shortcuts', {
+    id: 'keyboard-shortcuts',
+    run: () => showKeyboardShortcuts(),
   })
   commandMap.set('edit-history', {
     id: 'edit-history',
@@ -1594,7 +2093,13 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
         engine,
         mount: layout,
         i18n,
+        richText: opts.richText?.resolver,
         trigger: historyButton,
+        preview: {
+          canvasFrame: canvas.iframe,
+          device: canvas.getDevice(),
+          viewportWidth: canvas.iframe.clientWidth,
+        },
         savedId: persistence.getSavedHistoryId(),
         onReviewChanges: canReviewPageChanges() ? reviewPageChanges : undefined,
         onClose: () => {
@@ -1622,6 +2127,11 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       richText: opts.richText?.resolver,
       getSavedDocument: persistence.getSavedDocument,
       getSavedDocumentVersion: persistence.getSavedDocumentVersion,
+      preview: {
+        canvasFrame: canvas.iframe,
+        device: canvas.getDevice(),
+        viewportWidth: canvas.iframe.clientWidth,
+      },
       trigger: focused instanceof HTMLElement && layout.contains(focused) ? focused : paletteButton,
       onReveal(id) {
         engine.select(id)
@@ -1646,12 +2156,43 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   commandMap.set('find-style-field', {
     id: 'find-style-field',
     when: canOpenComponentProperties,
-    run: () => openComponentProperties('.sigil-style-search input'),
+    run() {
+      openComponentProperties('.sigil-style-search input')
+    },
+  })
+  commandMap.set('compare-device-declarations', {
+    id: 'compare-device-declarations',
+    when: () => {
+      const id = engine.getSelection()
+      return !!id && canOpenEditorDialog() && hasDeviceDeclarations(findNode(engine.getTree(), id))
+    },
+    run() {
+      if (openComponentProperties()) props.openDeclarationComparison?.(paletteButton)
+    },
+  })
+  commandMap.set('replace-with-template', {
+    id: 'replace-with-template',
+    when() {
+      const id = engine.getSelection()
+      return !!id && canOpenEditorDialog() && !!blocksPanel?.canBeginReplacement?.(id)
+    },
+    run() {
+      const id = engine.getSelection()
+      if (!id || !finishEditingForNavigation()) return
+      const active = layout.ownerDocument.activeElement
+      const trigger =
+        active instanceof HTMLElement && layout.contains(active) ? active : paletteButton
+      blocksPanel?.beginReplacement?.(id, trigger, () =>
+        canvas.revealSelection?.({ focusToolbar: true }),
+      )
+    },
   })
   commandMap.set('open-component-properties', {
     id: 'open-component-properties',
     when: canOpenComponentProperties,
-    run: () => openComponentProperties(),
+    run() {
+      openComponentProperties()
+    },
   })
   const pageColorAction = createPageColorAction(() => {
     canvas.commitEditing({ forSave: true })
@@ -1661,6 +2202,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       device: canvas.getDevice(),
       canvasFrame: canvas.iframe,
       i18n,
+      colorPins,
       richText: opts.richText?.resolver,
       acceptsColorValue: opts.acceptsColorValue,
       acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
@@ -1685,48 +2227,158 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       canvas.commitEditing({ forSave: true })
       if (!canReviewPage() || canvas.getEditingId()) return
       const focused = mountEl.ownerDocument.activeElement
-      pageReviewDialog = openPageQualityDialog({
-        mount: layout,
-        engine,
-        i18n,
-        canvasFrame: canvas.iframe,
-        getDevice: canvas.getDevice,
-        richText: opts.richText?.resolver,
-        acceptsImageAttribute: opts.acceptsImageAttribute,
-        trigger:
-          focused instanceof HTMLElement && layout.contains(focused) ? focused : paletteButton,
-        onClose() {
-          pageReviewDialog = undefined
-        },
-        onReveal(id) {
+      const trigger =
+        focused instanceof HTMLElement && layout.contains(focused) ? focused : paletteButton
+      let reviewDevice: PageQualityDialogOptions['initialReviewDevice']
+      let hideClearChecks = false
+      openQuality()
+      function openQuality(
+        resume: Pick<
+          PageQualityDialogOptions,
+          | 'headingResume'
+          | 'imageResume'
+          | 'contrastResume'
+          | 'linkNameResume'
+          | 'idReferenceResume'
+          | 'focusLayoutReview'
+        > = {},
+      ) {
+        pageReviewDialog = openPageQualityDialog({
+          mount: layout,
+          engine,
+          i18n,
+          canvasFrame: canvas.iframe,
+          getDevice: canvas.getDevice,
+          richText: opts.richText?.resolver,
+          acceptsImageAttribute: opts.acceptsImageAttribute,
+          ...resume,
+          initialReviewDevice: reviewDevice,
+          onReviewDeviceChange(device) {
+            reviewDevice = device
+          },
+          initialHideClearChecks: hideClearChecks,
+          onHideClearChecksChange(hide) {
+            hideClearChecks = hide
+          },
+          getViewportWidth: canvas.getViewportWidth,
+          onReviewTouchTargets(widths) {
+            reviewLayout(widths, 'touch')
+          },
+          onReviewLayout(widths) {
+            reviewLayout(widths, 'overflow')
+          },
+          takeImageResume: imageReviewVisit.take,
+          takeLinkNameResume: linkNameReviewVisit.take,
+          onVisit(id, point) {
+            imageReviewVisit.visit(id, point, (imageResume) => openQuality({ imageResume }))
+          },
+          onEditSource(id, source, point) {
+            imageReviewVisit.visit(id, point, (imageResume) => openQuality({ imageResume }), source)
+          },
+          onRevealHeading(id, device, headingResume) {
+            headingReviewVisit.visit(id, device, () => openQuality({ headingResume }))
+          },
+          onVisitLinkName(id, device, point) {
+            linkNameReviewVisit.visit(id, device, point, (linkNameResume) =>
+              openQuality({ linkNameResume }),
+            )
+          },
+          onVisitIdReference(id, device, point) {
+            idReferenceReviewVisit.visit(
+              id,
+              point,
+              (idReferenceResume) => openQuality({ idReferenceResume }),
+              () => revealComponent(id, device),
+            )
+          },
+          onRevealContrast: visitContrast,
+          onEditContrastColor(id, device, width, resume) {
+            visitContrast(id, device, width, resume, true)
+          },
+          trigger,
+          onClose() {
+            pageReviewDialog = undefined
+          },
+        })
+
+        function reviewLayout(widths: readonly [number, number], check: 'overflow' | 'touch') {
+          function back() {
+            if (canReviewPage()) openQuality({ focusLayoutReview: check })
+          }
+          if (!compareControl.openLayoutReview(trigger, widths, check, back)) back()
+        }
+
+        function visitContrast(
+          id: string,
+          device: ReturnType<typeof canvas.getDevice>,
+          width: number | undefined,
+          resume: PageTextContrastReviewResume,
+          editColor = false,
+        ) {
+          contrastReviewVisit.visit(
+            id,
+            resume,
+            (contrastResume) => openQuality({ contrastResume }),
+            () => revealComponent(id, device, width, editColor),
+          )
+        }
+
+        function revealComponent(
+          id: string,
+          device: ReturnType<typeof canvas.getDevice>,
+          width?: number,
+          editColor = false,
+        ) {
+          if (!canOpenEditorDialog() || !findNode(engine.getTree(), id)) return
+          const switching =
+            device !== canvas.getDevice() ||
+            (width !== undefined && width !== canvas.getViewportWidth())
+          if (width !== undefined && switching) canvas.setViewportWidth(width)
+          else if (switching) canvas.setDevice(device)
           engine.select(id)
-          canvas.revealSelection?.({ focusToolbar: true })
-        },
-      })
+          canvas.revealSelection?.({
+            focusToolbar: !editColor,
+            openDisclosures: true,
+            afterLayout: switching,
+          })
+          if (editColor && engine.getSelection() === id) {
+            if (canvas.adjustTextColor?.()) return
+            revealComponentProperties()
+            props.revealStyleField?.('color')
+          }
+        }
+      }
     },
   })
   commandMap.set('page-image-alt', {
     id: 'page-image-alt',
-    when: () => !destroyed && !previewing && !mountEl.closest('[inert]'),
+    when: canReviewPage,
     run() {
-      if (imageAltDialog) return
+      if (!canReviewPage()) return
       canvas.commitEditing({ forSave: true })
+      if (!canReviewPage() || canvas.getEditingId()) return
       commandError.textContent = ''
-      imageAltDialog = openPageImageAltDialog({
-        mount: layout,
-        engine,
-        i18n,
-        trigger: imageReviewButton,
-        richText: opts.richText?.resolver,
-        acceptsImageAttribute: opts.acceptsImageAttribute,
-        onClose() {
-          imageAltDialog = undefined
-        },
-        onReveal(id) {
-          engine.select(id)
-          canvas.revealSelection?.({ focusToolbar: true })
-        },
-      })
+      openImages()
+      function openImages(resume?: PageImageAltReviewResume) {
+        imageAltDialog = openPageImageAltDialog({
+          mount: layout,
+          engine,
+          i18n,
+          trigger: imageReviewButton,
+          richText: opts.richText?.resolver,
+          acceptsImageAttribute: opts.acceptsImageAttribute,
+          resume: resume ?? imageReviewVisit.take(),
+          onClose() {
+            imageAltDialog = undefined
+          },
+          onVisit(id, point) {
+            imageReviewVisit.visit(id, point, openImages)
+          },
+          onEditSource(id, source, point) {
+            imageReviewVisit.visit(id, point, openImages, source)
+          },
+        })
+      }
     },
   })
   for (const [id, section] of [
@@ -1748,6 +2400,8 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           mount: layout,
           engine,
           i18n,
+          assets: opts.assets,
+          richText: opts.richText?.resolver,
           section,
           trigger: paletteButton,
           onClose(_reason, applied) {
@@ -1819,6 +2473,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
             ...options,
             nodeId: selected,
             validateDocument: opts.validateDataTableDocument,
+            workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
             canEdit: canOpenEditorDialog,
             onApplied(tableId) {
               const current = engine.getSelection()
@@ -1845,15 +2500,24 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
             validateDocument: opts.validateTableOfContentsDocument,
             onInserted: revealComponent,
           })
+        } else if (id === 'review-heading-levels') {
+          openHeadings()
+          function openHeadings(resume?: HeadingLevelReviewResume) {
+            pageReviewDialog = openHeadingLevelDialog({
+              ...options,
+              device: canvas.getDevice(),
+              resume,
+              onReveal(id, device, point) {
+                headingReviewVisit.visit(id, device, () => openHeadings(point))
+              },
+            })
+          }
         } else {
-          pageReviewDialog =
-            id === 'review-heading-levels'
-              ? openHeadingLevelDialog({ ...options, device: canvas.getDevice() })
-              : openLinkRepairDialog({
-                  ...options,
-                  canvasFrame: canvas.iframe,
-                  getDevice: canvas.getDevice,
-                })
+          pageReviewDialog = openLinkRepairDialog({
+            ...options,
+            canvasFrame: canvas.iframe,
+            getDevice: canvas.getDevice,
+          })
         }
       },
     })
@@ -1875,7 +2539,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
         )
     },
   })
-  if (opts.layerClipboard) {
+  if (layerClipboard) {
     const canCopy = (id: string) =>
       !!layerSelection?.canCopyLayer?.(id) && canOpenEditorDialog() && !canvas.getEditingId()
     commandMap.set('copy-layer-to-clipboard', {
@@ -1947,6 +2611,44 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       })
     },
   })
+  commandMap.set('export-component-html', {
+    id: 'export-component-html',
+    when() {
+      const id = engine.getSelection()
+      return !!id && id !== engine.getTree().id && canOpenEditorDialog()
+    },
+    run() {
+      const id = engine.getSelection()
+      if (!id || pageReviewDialog || imageAltDialog || !canOpenEditorDialog()) return
+      if (!finishEditingForNavigation() || engine.getSelection() !== id) return
+      const snapshot = engine.toJSON()
+      if (id === snapshot.root.id) return
+      const node = findNode(snapshot.root, id)
+      if (!node) return
+      const focused = mountEl.ownerDocument.activeElement
+      pageReviewDialog = openComponentExportDialog({
+        mount: layout,
+        document: snapshot,
+        node,
+        canvasFrame: canvas.iframe,
+        initialDevice: canvas.getDevice(),
+        initialViewportWidth: canvas.getViewportWidth(),
+        i18n,
+        richText: opts.richText?.resolver,
+        trigger:
+          focused instanceof HTMLElement && mountEl.contains(focused) ? focused : paletteButton,
+        serialize: (snapshot) =>
+          toHTMLParts(snapshot, {
+            shortcodeResolver,
+            richTextResolver: opts.richText?.resolver,
+            sanitize: opts.sanitize,
+          }),
+        onClose() {
+          pageReviewDialog = undefined
+        },
+      })
+    },
+  })
   commandMap.set('recent-selections', {
     id: 'recent-selections',
     when: () => canOpenEditorDialog() && selectionPath.canOpenRecent(),
@@ -1968,6 +2670,12 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
         focused instanceof HTMLElement && mountEl.contains(focused) ? focused : paletteButton,
       )
     },
+  })
+  commandMap.set('toggle-page-map', {
+    id: 'toggle-page-map',
+    when: () => canOpenEditorDialog() && canvas.canTogglePageMap(),
+    run: () =>
+      canOpenEditorDialog() && finishEditingForNavigation() && canvas.togglePageMap(paletteButton),
   })
   for (const direction of ['back', 'forward'] as const) {
     const id = 'selection-' + direction
@@ -1999,6 +2707,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     'reveal-layer': () => layers.revealSelection(),
     'reveal-outline-section': (id: string) => layers.revealOutlineSection(id),
     'collapse-other-layer-branches': () => layers.collapseOtherBranches(),
+    'focus-layer-branch': () => layers.focusBranch(),
     'restore-layer-expansion': () => layers.restoreBranchExpansion(),
     'rename-layer': (id: string) => layers.startRenaming(id),
     'search-within-container': (id: string) => layers.searchWithin(id),
@@ -2007,6 +2716,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     if (action === 'reveal-outline-section') return !!canvas.getCurrentSection()
     if (action === 'search-within-container') return layers.canSearchWithin(id)
     if (action === 'collapse-other-layer-branches') return layers.canCollapseOtherBranches()
+    if (action === 'focus-layer-branch') return layers.canFocusBranch()
     if (action === 'restore-layer-expansion') return layers.canRestoreBranchExpansion()
     return action !== 'reveal-layer' || layers.canRevealSelection()
   }
@@ -2063,28 +2773,59 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       props.addAlbumPhotos?.(trigger ?? undefined)
     },
   })
+  const imageInsertion = createImageInsertion(engine, {
+    assets: opts.assets,
+    i18n,
+    richText: opts.richText?.resolver,
+    acceptsImageAttribute: opts.acceptsImageAttribute,
+    acceptsGalleryCaption: opts.acceptsGalleryCaption,
+    validateGalleryDocument: opts.validateGalleryDocument,
+    albumName: () => i18n.t('media.album.name'),
+    preparePageImageLocation: (location, url) => canvas.preparePageImageLocation?.(location, url),
+    createImage: blockImage,
+    available: canOpenEditorDialog,
+    beforeOpen: finishEditingForNavigation,
+    onInserted: () => canvas.revealSelection?.({ focusToolbar: true, afterLayout: true }),
+    onFailure: () => showCommandStatus('media.insert_unavailable'),
+  })
+  commandMap.set('insert-image-here', {
+    id: 'insert-image-here',
+    when: imageInsertion.canOpen,
+    run: () => imageInsertion.open(),
+  })
   for (const [id, available, open] of [
     ['move-to', 'canMoveSelection', 'moveSelection'],
+    ['edit-device-visibility', 'canEditSelectionVisibility', 'editSelectionVisibility'],
     ['copy-to', 'canMoveSelection', 'copySelectionTo'],
     ['group-components', 'canGroupSelection', 'groupSelection'],
     ['reorder-children', 'canReorderChildren', 'reorderChildren'],
     ['reorder-sections', 'canReorderSections', 'reorderSections'],
     ['adjust-section-levels', 'canAdjustSectionLevels', 'adjustSectionLevels'],
     ['reorder-album-photos', 'canReorderAlbumPhotos', 'reorderAlbumPhotos'],
+    ['adjust-album-layout', 'canAdjustAlbumLayout', 'adjustAlbumLayout'],
     ['ungroup-components', 'canUngroupSelection', 'ungroupSelection'],
     ['adjust-padding', 'canAdjustPadding', 'adjustPadding'],
     ['adjust-radius', 'canAdjustRadius', 'adjustRadius'],
     ['adjust-shadow', 'canAdjustShadow', 'adjustShadow'],
     ['adjust-border', 'canAdjustBorder', 'adjustBorder'],
+    ['adjust-background-color', 'canAdjustBackgroundColor', 'adjustBackgroundColor'],
     ['adjust-gradient', 'canAdjustGradient', 'adjustGradient'],
     ['adjust-opacity', 'canAdjustOpacity', 'adjustOpacity'],
     ['adjust-orientation', 'canAdjustOrientation', 'adjustOrientation'],
+    ['adjust-font-size', 'canAdjustFontSize', 'adjustFontSize'],
+    ['adjust-text-spacing', 'canAdjustTextSpacing', 'adjustTextSpacing'],
+    ['adjust-text-wrap', 'canAdjustTextWrap', 'adjustTextWrap'],
+    ['adjust-text-alignment', 'canAdjustTextAlignment', 'adjustTextAlignment'],
+    ['adjust-text-color', 'canAdjustTextColor', 'adjustTextColor'],
+    ['adjust-min-height', 'canAdjustMinHeight', 'adjustMinHeight'],
+    ['adjust-max-width', 'canAdjustMaxWidth', 'adjustMaxWidth'],
     ['adjust-margin', 'canAdjustMargin', 'adjustMargin'],
     ['adjust-grid-span', 'canAdjustGridSpan', 'adjustGridSpan'],
     ['adjust-flex-item', 'canAdjustFlexItem', 'adjustFlexItem'],
     ['adjust-flex-layout', 'canAdjustFlexLayout', 'adjustFlexLayout'],
     ['equalize-flex-widths', 'canEqualizeFlexWidths', 'equalizeFlexWidths'],
     ['adjust-grid-columns', 'canAdjustGridColumns', 'adjustGridColumns'],
+    ['adjust-grid-flow', 'canAdjustGridFlow', 'adjustGridFlow'],
     ['resize-image', 'canResizeImage', 'resizeImage'],
   ] as const) {
     commandMap.set(id, {
@@ -2108,6 +2849,24 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     when: () => canOpenEditorDialog(),
     run: () => toggleCanvasFocus(),
   })
+  commandMap.set('zoom-to-selection', {
+    id: 'zoom-to-selection',
+    when: () => canOpenEditorDialog() && canvas.canZoomToSelection(),
+    run() {
+      if (!finishEditingForNavigation()) return false
+      compactLibrary?.collapse()
+      return canvas.zoomToSelection()
+    },
+  })
+  commandMap.set('return-from-selection-zoom', {
+    id: 'return-from-selection-zoom',
+    when: () => canOpenEditorDialog() && canvas.canReturnFromSelectionZoom(),
+    run() {
+      if (!finishEditingForNavigation()) return false
+      compactLibrary?.collapse()
+      return canvas.returnFromSelectionZoom()
+    },
+  })
   // 範本：另存為範本命令
   if (opts.templates) {
     commandMap.set(
@@ -2120,7 +2879,12 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           return (
             canOpenEditorDialog() &&
             !templateDialog &&
-            !!getTemplateSource(c.engine.getTree(), id, opts.richText?.resolver)
+            canSaveTemplateSource(
+              c.engine.getTree(),
+              id,
+              opts.richText?.resolver,
+              layerSelection?.selectedBatch?.(),
+            )
           )
         },
         run: async (c) => {
@@ -2131,15 +2895,22 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
             !canOpenEditorDialog() ||
             templateDialog ||
             c.engine.getSelection() !== id ||
-            !getTemplateSource(c.engine.getTree(), id, opts.richText?.resolver)
+            !canSaveTemplateSource(
+              c.engine.getTree(),
+              id,
+              opts.richText?.resolver,
+              layerSelection?.selectedBatch?.(),
+            )
           )
             return
           const focused = layout.ownerDocument.activeElement
           commandError.textContent = ''
+          let closed = false
           const dialog = openSaveTemplateDialog({
             mount: layout,
             engine,
             library: templateLibrary,
+            layerSelection: layerSelection ?? undefined,
             canvasFrame: canvas.iframe,
             richText: opts.richText?.resolver,
             device: canvas.getDevice(),
@@ -2149,6 +2920,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
                 ? focused
                 : saveTemplateButton,
             onClose() {
+              closed = true
               templateDialog = undefined
               refreshTemplateButton()
             },
@@ -2160,7 +2932,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
               }
             },
           })
-          templateDialog = dialog
+          if (!closed) templateDialog = dialog
           await dialog.settled
         },
       }),
@@ -2180,6 +2952,14 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       commandMap.set(command.id, command)
     }
   }
+  if (!commandMap.has('open-pinned-commands')) {
+    commandMap.set('open-pinned-commands', {
+      id: 'open-pinned-commands',
+      shortcut: 'mod+alt+k',
+      when: () => !hostLabels.has('command-palette') && commandPins.hasPins() && canOpenPalette(),
+      run: () => openWorkspacePalette(paletteTrigger(), 'pinned'),
+    })
+  }
   const commands = createCommandRegistry([...commandMap.values()])
   const pageTools = [
     'find-replace',
@@ -2196,7 +2976,14 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   ]
   const paletteCommands = [
     ...pageTools.map((id) => commandMap.get(id)!),
-    ...commands.list().filter((cmd) => cmd.id !== 'command-palette' && !pageTools.includes(cmd.id)),
+    ...commands
+      .list()
+      .filter(
+        (cmd) =>
+          cmd.id !== 'command-palette' &&
+          cmd.id !== 'open-pinned-commands' &&
+          !pageTools.includes(cmd.id),
+      ),
   ]
 
   function makeCtx(): CommandContext {
@@ -2220,9 +3007,35 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     return hostLabels.get(cmd.id) ?? (key ? i18n.t(key) : (cmd.label ?? cmd.id))
   }
 
-  function openTextSearch(resume?: PageTextResumePoint): void {
+  function showKeyboardShortcuts(): boolean {
+    if (destroyed || shortcutReference || !layout.isConnected || layout.closest('[hidden],[inert]'))
+      return false
+    const active = layout.ownerDocument.activeElement
+    if (active?.closest('dialog[open], [role="dialog"][aria-modal="true"]')) return false
+    shortcutReference = openShortcutReference({
+      mount: layout,
+      trigger: active instanceof HTMLElement && layout.contains(active) ? active : paletteButton,
+      i18n,
+      initialScope: previewing ? 'preview' : 'all',
+      commands: () =>
+        commands
+          .list()
+          .flatMap((command) =>
+            command.shortcut
+              ? [{ id: command.id, label: commandLabel(command), shortcut: command.shortcut }]
+              : [],
+          ),
+      onClose() {
+        shortcutReference = undefined
+      },
+    })
+    return !!shortcutReference
+  }
+
+  function openTextSearch(resume?: PageTextResumePoint, previewQuery?: string): void {
     if (pageTextDialog || (resume && !canOpenEditorDialog())) return
     canvas.commitEditing({ forSave: true })
+    pageTextReviewVisit.take()
     commandError.textContent = ''
     pageTextDialog = openPageTextDialog({
       mount: layout,
@@ -2231,22 +3044,26 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       i18n,
       device: canvas.getDevice(),
       richText: opts.richText?.resolver,
-      canEditMatch: canvas.canEditTextMatch,
-      onEditMatch: canvas.editTextMatch,
-      onResume: openTextSearch,
+      ...createPageTextNavigation({
+        canvas,
+        engine,
+        reviewVisit: pageTextReviewVisit,
+        canResume: canOpenEditorDialog,
+        reopen: openTextSearch,
+      }),
       resume,
-      initialQuery: searchQuery,
-      initialMatchCase: matchCase,
+      initialQuery: previewQuery ?? searchQuery,
+      initialMatchCase: previewQuery === undefined && matchCase,
+      initialWholeWord: previewQuery === undefined && wholeWord,
       onQueryChange(query, caseSensitive) {
         searchQuery = query
         matchCase = caseSensitive
       },
+      onWholeWordChange(enabled) {
+        wholeWord = enabled
+      },
       onClose: () => {
         pageTextDialog = undefined
-      },
-      onReveal(id) {
-        engine.select(id)
-        canvas.revealSelection?.({ focusToolbar: true })
       },
     })
   }
@@ -2308,7 +3125,37 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   layout.style.maxHeight = '100dvh'
   const shellStyles = document.createElement('style')
   shellStyles.textContent = `
-.sigil-sdk-panels { grid-template-columns:minmax(0,1fr) minmax(0,2fr); grid-template-rows:minmax(0,2fr) minmax(0,1fr); }
+.sigil-sdk-panels {
+  gap:12px;
+  grid-template-columns:minmax(0,1fr) minmax(0,2fr);
+  grid-template-rows:
+    var(--sdk-custom-canvas-row,var(--sdk-canvas-row,var(--sdk-default-canvas-row,minmax(0,2fr))))
+    var(--sdk-middle-row,)
+    var(--sdk-custom-panels-row,var(--sdk-panels-row,var(--sdk-default-panels-row,minmax(0,1fr))));
+}
+.sigil-sdk-panels[data-compact] {row-gap:24px;}
+.sigil-sdk-compact-divider:not([hidden]) {
+  position:absolute;inset-inline:0;margin-inline:auto;transform:translateY(-50%);z-index:6;
+  width:72px;height:24px;display:grid;place-items:center;border-radius:5px;
+  color:var(--chrome-muted);cursor:ns-resize;touch-action:none;user-select:none;
+}
+.sigil-sdk-compact-divider::before {
+  content:'';width:28px;height:4px;border-radius:2px;background:currentColor;
+}
+.sigil-sdk-compact-divider:is(:hover,:focus-visible,[data-dragging]) {
+  background:var(--chrome-tint);color:var(--chrome-accent);
+}
+.sigil-sdk-compact-divider:focus-visible {
+  outline:2px solid var(--chrome-accent);outline-offset:-2px;
+}
+.sigil-sdk-panels[data-compact][data-workspace-space=canvas] {
+  --sdk-canvas-row:minmax(0,3fr);
+  --sdk-panels-row:minmax(min(140px,40%),1fr);
+}
+.sigil-sdk-panels[data-compact][data-workspace-space=panels] {
+  --sdk-canvas-row:minmax(min(190px,40%),1fr);
+  --sdk-panels-row:minmax(0,1.75fr);
+}
 .sigil-sdk-settings:not([hidden]) { display:flex; overflow-y:auto; }
 .sigil-sdk-panels[data-compact] > .sigil-sdk-blocks:empty {display:none;}
 .sigil-sdk-panels[data-compact]:has(> .sigil-sdk-blocks:empty) {grid-template-columns:minmax(0,1fr);}
@@ -2347,9 +3194,22 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   display:grid;justify-items:start;gap:2px;width:100%;min-height:44px;padding:4px 8px;border:0;
   border-radius:4px;background:transparent;color:inherit;font:inherit;text-align:start;cursor:pointer;
 }
-.sigil-sdk .sigil-style-search button:hover {background:var(--style-search-hover);}
-.sigil-sdk .sigil-style-search :is(input,button):focus-visible {
+.sigil-sdk .sigil-style-search button:enabled:hover {background:var(--style-search-hover);}
+.sigil-sdk .sigil-style-search button:disabled {color:var(--style-search-muted);cursor:default;}
+.sigil-sdk .sigil-style-search :is(input,button,summary):focus-visible {
   outline:2px solid var(--sigil-color-focus,Highlight);outline-offset:-2px;
+}
+.sigil-sdk .sigil-style-field-actions {display:grid;grid-template-columns:minmax(0,1fr) 44px;}
+.sigil-sdk .sigil-style-field-actions > button {min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-sdk .sigil-style-search .sigil-style-field-pin {place-items:center;padding:0;font-size:1.125rem;}
+.sigil-sdk :is(.sigil-style-field-pin[aria-pressed=true],.sigil-style-pinned .sigil-style-field-pin) {
+  color:var(--sigil-color-focus,Highlight);
+}
+.sigil-sdk .sigil-style-pinned {margin-block-start:8px;}
+.sigil-sdk .sigil-style-pinned .sigil-style-field-actions > :first-child {align-content:center;}
+.sigil-sdk .sigil-style-pinned summary {
+  box-sizing:border-box;min-block-size:44px;padding:12px 8px;
+  border:1px solid var(--style-search-line);border-radius:5px;cursor:pointer;
 }
 .sigil-sdk .sigil-style-search small {overflow-wrap:anywhere;}
 .sigil-sdk .sigil-style-search :is(small,.sigil-style-search-status) {color:var(--style-search-muted);}
@@ -2400,9 +3260,10 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 .sigil-sdk .sigil-device-declarations-remove {
   grid-area:1 / 2 / span 2;min-height:44px;min-width:44px;
 }
-.sigil-sdk .sigil-device-declarations-value {
-  grid-column:1;color:var(--style-search-muted);overflow-wrap:anywhere;
+.sigil-sdk .sigil-device-declarations button.sigil-device-declarations-value {
+  grid-column:1;justify-self:start;max-inline-size:100%;padding-inline:0;text-align:start;overflow-wrap:anywhere;
 }
+.sigil-sdk .sigil-device-declarations-value code {text-decoration:underline;text-underline-offset:.18em;}
 .sigil-sdk .sigil-device-declarations-empty {margin:0;padding:8px;color:var(--style-search-muted);}
 .sigil-sdk-panels[data-compact] .sigil-device-declarations :is(summary,button) {min-height:44px;}
 :where(.sigil-sdk-settings) .sigil-img-preview {
@@ -2414,15 +3275,15 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   > button {min-height:44px;max-width:100%;}
 }
 .sigil-sdk-canvas-column { grid-area:1 / 1 / 2 / -1; }
-.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source):not([hidden]) {
+.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
   box-sizing:border-box;min-height:44px;padding:6px 12px;border:1px solid var(--sigil-color-border,#cbd5e1);
   border-radius:5px;background:var(--sigil-color-accent-soft,#eef2ff);color:var(--sigil-color-accent-hover,#4338ca);
   font:600 13px/1.3 var(--sigil-font-sans,system-ui,sans-serif);cursor:pointer;
 }
-.sigil-sdk.sigil-theme-dark :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source):not([hidden]) {
+.sigil-sdk.sigil-theme-dark :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
   background:var(--sigil-color-accent-soft,#343d61);color:var(--sigil-color-accent-hover,#c7d2fe);
 }
-.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source):focus-visible {
+.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):focus-visible {
   outline:2px solid currentColor;outline-offset:-3px;
 }
 .sigil-sdk .sigil-return-declaration-comparison:not([hidden]) {
@@ -2435,18 +3296,28 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 .sigil-sdk:not(:has(.sigil-sdk-panels[data-compact])) .sigil-canvas-select-toggle { display:none; }
 .sigil-sdk {
   --chrome-surface:var(--sigil-color-surface,#fff);--chrome-text:var(--sigil-color-text,#172033);
+  --chrome-muted:var(--sigil-color-muted,#475569);
+  background:var(--sigil-color-bg,#f1f5f9);
   --chrome-line:var(--sigil-color-border,#cbd5e1);--chrome-tint:var(--sigil-color-accent-soft,#e8eaff);
   --chrome-accent:var(--sigil-color-accent,#4338ca);--chrome-on-accent:#fff;
 }
 .sigil-sdk.sigil-theme-dark {
   --chrome-surface:var(--sigil-color-surface,#1e293b);--chrome-text:var(--sigil-color-text,#f1f5f9);
+  --chrome-muted:var(--sigil-color-muted,#cbd5e1);
+  background:var(--sigil-color-bg,#101827);
   --chrome-line:var(--sigil-color-border,#475569);--chrome-tint:var(--sigil-color-accent-soft,#343d61);
   --chrome-accent:var(--sigil-color-accent,#a5b4fc);--chrome-on-accent:#10182a;
 }
-.sigil-sdk[data-preview] { background:var(--sigil-color-bg,#f1f5f9);color:var(--chrome-text); }
-.sigil-sdk.sigil-theme-dark[data-preview] { background:var(--sigil-color-bg,#101827); }
+.sigil-sdk[data-preview] { color:var(--chrome-text); }
 :is(.sigil-sdk[data-preview],.sigil-sdk[data-canvas-focus]) > .sigil-sdk-panels > .sigil-sdk-canvas-column { grid-row:1 / -1; }
-:is(.sigil-sdk[data-preview],.sigil-sdk-panels[data-compact]) {
+.sigil-sdk-panels[data-compact]:has(.sigil-canvas-overlap-picker),
+.sigil-sdk:has(.sigil-return-device-compare:not([hidden])) > .sigil-sdk-panels[data-compact]:has(
+  .sigil-appearance-controls:is([data-appearance-tool=radius],[data-appearance-tool=opacity])
+) {
+  > .sigil-sdk-canvas-column {grid-row:1 / -1;}
+  > :is(.sigil-sdk-settings,.sigil-sdk-blocks,.sigil-sdk-compact-divider) {display:none;}
+}
+.sigil-sdk {
   .sigil-canvas-host {display:flex;flex-direction:column;container:sigil-sdk-canvas / inline-size;}
   .sigil-canvas-host > .sigil-canvas-viewport {flex:1;min-height:0;}
   .sigil-canvas-chrome {
@@ -2463,18 +3334,40 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 }
 .sigil-sdk-footer-path {flex:1;min-width:0;max-width:100%;}
 .sigil-sdk-footer-path:not(:has(.sigil-selection-path:not([hidden]))) {display:none;}
+.sigil-sdk .sigil-sdk-footer-path .sigil-path-trail button {color:var(--chrome-muted);}
+.sigil-sdk .sigil-sdk-footer-path .sigil-selection-path button:hover:not(:disabled) {
+  background:var(--chrome-tint);
+}
+.sigil-sdk .sigil-sdk-footer-path .sigil-selection-path :is(button,[aria-current]):focus-visible {
+  outline-color:var(--sigil-color-focus,var(--chrome-accent));
+}
 .sigil-sdk-edit-tools {display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-inline-start:auto;max-width:100%;}
 .sigil-sdk[data-canvas-focus] .sigil-canvas-focus {
   background:var(--chrome-tint);color:var(--chrome-accent);
 }
 .sigil-sdk-footer-status {flex-basis:100%;min-width:0;overflow-wrap:anywhere;}
 .sigil-sdk-footer-status:empty {position:absolute;}
-:is(.sigil-sdk[data-preview],.sigil-sdk[data-compact-footer]) .sigil-sdk-footer {
+.sigil-sdk .sigil-sdk-footer {
   background:var(--chrome-surface);border-top:1px solid var(--chrome-line);padding:2px 4px;
+  color:var(--chrome-text);font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
+}
+.sigil-sdk :is(.sigil-sdk-edit-tools > button,.sigil-sdk-workspace-space) {
+  box-sizing:border-box;padding:4px 8px;border:1px solid var(--chrome-line);border-radius:5px;
+  background:var(--chrome-surface);color:var(--chrome-text);font:500 13px/1.3 var(--sigil-font-sans,system-ui,sans-serif);
+  overflow-wrap:anywhere;white-space:normal;cursor:pointer;
+}
+.sigil-sdk .sigil-sdk-workspace-space {min-height:44px;max-width:100%;font-size:16px;}
+.sigil-sdk .sigil-sdk-workspace-space:focus-visible {outline:2px solid var(--chrome-accent);outline-offset:-2px;}
+.sigil-sdk.sigil-theme-dark .sigil-sdk-workspace-space {color-scheme:dark;}
+.sigil-sdk .sigil-sdk-edit-tools > button:hover:not(:disabled) {background:var(--chrome-tint);}
+.sigil-sdk .sigil-sdk-edit-tools > button:disabled {opacity:.55;cursor:default;}
+.sigil-sdk .sigil-sdk-edit-tools > button[aria-pressed=true] {
+  background:var(--chrome-tint);color:var(--chrome-accent);border-color:var(--chrome-accent);
 }
 .sigil-sdk[data-compact-footer]:not([data-preview]) .sigil-sdk-footer {
   color:var(--chrome-text);padding:4px;
   .sigil-sdk-footer-path {flex:1 0 auto;}
+  .sigil-sdk-workspace-space {margin-inline-start:auto;}
   :is(.sigil-sdk-edit-tools > button,.sigil-selection-path-trigger) {
     box-sizing:border-box;min-height:44px;min-width:44px;max-width:100%;padding:4px 6px;
     border:1px solid var(--chrome-line);border-radius:5px;background:var(--chrome-surface);
@@ -2488,28 +3381,42 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     outline:2px solid var(--chrome-accent);outline-offset:-2px;
   }
 }
-:is(.sigil-sdk[data-preview],.sigil-sdk-panels[data-compact]) .sigil-canvas-chrome button,
+.sigil-sdk .sigil-canvas-chrome :is(button, select),
 .sigil-sdk[data-preview] .sigil-sdk-footer button {
-  box-sizing:border-box;min-height:44px;min-width:44px;border:1px solid transparent;border-radius:5px;
+  box-sizing:border-box;min-height:32px;min-width:32px;border:1px solid transparent;border-radius:5px;
   background:transparent;color:var(--chrome-text);font:500 13px/1.3 var(--sigil-font-sans,system-ui,sans-serif);
   cursor:pointer;
 }
-.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-pick,.sigil-compare-devices,.sigil-preview-sections,.sigil-preview-back,.sigil-preview-forward) {
+.sigil-sdk .sigil-canvas-chrome .sigil-canvas-editing-zoom {border-color:var(--chrome-line);padding-inline-start:6px;}
+.sigil-sdk.sigil-theme-dark .sigil-canvas-editing-zoom {color-scheme:dark;}
+:is(.sigil-sdk[data-preview],.sigil-sdk-panels[data-compact]) .sigil-canvas-chrome :is(button, select),
+.sigil-sdk[data-preview] .sigil-sdk-footer button {min-height:44px;min-width:44px;}
+@media (pointer:coarse) {
+  .sigil-sdk .sigil-canvas-chrome :is(button, select) {min-height:44px;min-width:44px;}
+}
+.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-pick,.sigil-compare-devices,.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks,.sigil-preview-focus,.sigil-preview-color-vision,.sigil-preview-back,.sigil-preview-forward,.sigil-canvas-fit) {
   border-color:var(--chrome-line);padding-inline:10px;
+}
+.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks) {
+  padding-inline:6px;
+}
+.sigil-sdk[data-preview] .sigil-sdk-footer .sigil-preview-color-vision {
+  inline-size:7.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
 }
 .sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-back,.sigil-preview-forward) {
   font-size:1rem;line-height:1;
 }
 .sigil-sdk[data-preview] :is(.sigil-preview-back,.sigil-preview-forward):disabled { opacity:.5;cursor:default; }
-.sigil-sdk[data-preview] .sigil-preview-pick[aria-pressed=true] {
+.sigil-sdk[data-preview] :is(.sigil-preview-pick[aria-pressed=true],.sigil-preview-focus[aria-expanded=true],.sigil-preview-color-vision:is([aria-expanded=true],[data-active]),.sigil-page-map-trigger[aria-expanded=true],.sigil-canvas-fit[aria-pressed=true]) {
   background:var(--chrome-tint);color:var(--chrome-accent);border-color:var(--chrome-accent);
 }
-:is(.sigil-sdk[data-preview],.sigil-sdk-panels[data-compact]) .sigil-canvas-chrome button:focus-visible,
+.sigil-sdk :is(.sigil-canvas-chrome,.sigil-sdk-edit-tools) :is(button, select):focus-visible,
 .sigil-sdk[data-preview] .sigil-sdk-footer button:focus-visible {
   outline:2px solid var(--chrome-accent);outline-offset:1px;
 }
 @container sigil-sdk-canvas (max-width:420px) {
-  :is(.sigil-sdk[data-preview],.sigil-sdk-panels[data-compact]) .sigil-canvas-chrome {
+  .sigil-sdk .sigil-canvas-chrome {
+    --sigil-canvas-tool-gap:2px;
     button[data-device] {position:relative;display:grid;place-content:center;width:44px;font-size:0;}
     button[data-device]::before {
       content:'';display:block;width:17px;height:12px;border:1.5px solid currentColor;border-radius:2px;
@@ -2519,12 +3426,12 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     }
     button[data-device=tablet]::before {width:13px;height:17px;}
     button[data-device=mobile]::before {width:9px;height:16px;}
-    button.sigil-canvas-mode-btn {padding-inline:6px;font-size:12px;}
+    button:is(.sigil-canvas-mode-btn,.sigil-viewport-width-trigger) {padding-inline:3px;font-size:12px;}
+    .sigil-canvas-editing-zoom {padding-inline-start:3px;font-size:12px;}
   }
 }
 ${blockLibraryStyles}
-.sigil-sdk-layer-head { display:flex;justify-content:space-between; }
-.sigil-sdk-layers { height:200px;border:1px solid #eee; }
+${settingsPanelStyles}
 .sigil-sdk-panels[data-compact] > .sigil-sdk-settings {
   box-sizing:border-box;min-width:0;min-height:0;padding:6px 8px;
   border-block-start:1px solid var(--chrome-line);background:var(--chrome-surface);
@@ -2556,7 +3463,6 @@ ${blockLibraryStyles}
     :is(.sigil-typography-fields,.sigil-link-fields,.sigil-image-framing) select {height:44px;}
   }
 }
-.sigil-sdk.sigil-theme-dark .sigil-sdk-panels[data-compact] > .sigil-sdk-settings {color-scheme:dark;}
 .sigil-sdk-panels[data-compact] {
   .sigil-sdk-layer-head h4, .sigil-sdk-props-title {margin:0;font-size:14px;}
   .sigil-sdk-layer-head {justify-content:start;}
@@ -2570,7 +3476,7 @@ ${blockLibraryStyles}
   background:var(--chrome-surface);color:var(--chrome-text);
   font:500 12px/1.3 var(--sigil-font-sans,system-ui,sans-serif);overflow-wrap:anywhere;
 }
-.sigil-sdk-panels[data-compact] .sigil-sdk-layer-head > .sigil-sdk-settings-toggle[aria-expanded=true] {
+.sigil-sdk .sigil-sdk-layer-head > :is(.sigil-sdk-settings-toggle,.sigil-page-map-trigger)[aria-expanded=true] {
   border-color:var(--chrome-accent);background:var(--chrome-tint);color:var(--chrome-accent);
 }
 .sigil-sdk-panels[data-compact]:is([data-settings-expanded],:has(> .sigil-sdk-blocks:empty)) {
@@ -2582,6 +3488,7 @@ ${blockLibraryStyles}
   }
   .sigil-layer-row .sigil-layer-actions {display:flex;flex:none;gap:2px;}
   .sigil-layer-row [data-layer-action] {padding-inline:4px;border-color:transparent;}
+  .sigil-layer-row :is([data-layer-action=visibility],[data-layer-action=lock]) {font-size:0;}
   .sigil-layer-row [data-layer-action][aria-pressed=true] {
     border-color:var(--chrome-accent);background:var(--chrome-tint);color:var(--chrome-accent);
   }
@@ -2589,11 +3496,9 @@ ${blockLibraryStyles}
     outline:2px solid var(--chrome-accent);outline-offset:-2px;
   }
 }
-.sigil-sdk-panels[data-compact] :is(.sigil-sdk-layer-head,.sigil-sdk-props-head) > :is(button,.sigil-sdk-props-title):focus-visible {
+.sigil-sdk :is(.sigil-canvas-overlay,.sigil-sdk-layer-head h4,.sigil-sdk-props-title):focus-visible,
+.sigil-sdk-panels[data-compact] :is(.sigil-sdk-layer-head,.sigil-sdk-props-head) > button:focus-visible {
   outline:2px solid var(--chrome-accent);outline-offset:-2px;
-}
-.sigil-sdk-panels:not([data-compact]) .sigil-sdk-layers:has(.sigil-layer-tree-view:not([hidden]) .sigil-layer-search-section) {
-  height:clamp(200px,42%,360px);
 }
 .sigil-sdk-layers:has(.sigil-layer-search) {
   --layer-surface:var(--sigil-color-surface,#fff);--layer-muted:var(--sigil-color-muted,#475569);
@@ -2611,11 +3516,11 @@ ${blockLibraryStyles}
   display:grid;grid-template-columns:minmax(0,1fr);gap:6px;padding:6px;
   font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
 }
-.sigil-sdk .sigil-layer-search-filter:not([hidden]), .sigil-sdk .sigil-layer-search-heading {
+.sigil-sdk .sigil-layer-search-heading {
   display:grid;align-items:baseline;gap:6px;
 }
 .sigil-sdk .sigil-layer-search-filter:not([hidden]) {
-  display:flex;flex-wrap:wrap;align-items:center;color:var(--layer-muted);
+  color:var(--layer-muted);
 }
 .sigil-sdk .sigil-layer-search-heading {grid-template-columns:minmax(0,1fr) fit-content(44%);}
 .sigil-sdk .sigil-layer-search-controls {gap:4px;}
@@ -2625,7 +3530,7 @@ ${blockLibraryStyles}
 }
 .sigil-sdk .sigil-layer-search :is(input,select) {padding-inline:6px;}
 .sigil-sdk .sigil-layer-search-input::-webkit-search-cancel-button {appearance:none;}
-.sigil-sdk .sigil-layer-search select {flex:1 1 7rem;max-width:100%;height:32px;}
+.sigil-sdk .sigil-layer-search select {max-width:100%;height:32px;}
 .sigil-sdk .sigil-layer-search :is(button,select) {cursor:pointer;}
 .sigil-sdk .sigil-layer-search :is(input,select,button):focus-visible {
   outline:2px solid var(--layer-focus);outline-offset:-2px;
@@ -2661,7 +3566,7 @@ ${blockLibraryStyles}
   .sigil-sdk .sigil-layer-search-clear {min-width:44px;}
 }
 .sigil-sdk-panels[data-compact]:where(:has(> .sigil-sdk-settings:not([hidden]) .sigil-layer-tree-view:not([hidden]) .sigil-layer-search)) {
-  grid-template-rows:minmax(0,1.2fr) minmax(0,1fr);
+  --sdk-default-canvas-row:minmax(0,1.2fr);
 }
 .sigil-sdk .sigil-style-transfer { font:14px/1.4 system-ui,sans-serif; }
 .sigil-sdk .sigil-text-link-remove {display:block;max-width:100%;min-height:32px;margin-block:4px;white-space:normal;}
@@ -2696,25 +3601,31 @@ ${blockLibraryStyles}
 .sigil-sdk .sigil-faq-item-actions > button {flex:1 1 auto;}
 .sigil-sdk .sigil-faq-fields [data-faq-position-status]:empty {display:none;}
 .sigil-sdk-panels[data-compact]:not([data-block-library-expanded]):has(.sigil-faq-fields, .sigil-figure-caption:not([hidden]) [data-caption-fields]:not([hidden])) {
-  grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(0,1.7fr);
+  grid-template-columns:minmax(0,1fr);
+  --sdk-default-canvas-row:minmax(0,1fr);
+  --sdk-default-panels-row:minmax(0,1.7fr);
   > .sigil-sdk-blocks:empty {display:none;}
   > .sigil-sdk-settings {grid-column:1;grid-row:2;min-height:0;}
 }
 .sigil-sdk-panels[data-compact]:not([data-block-library-expanded],[data-settings-expanded],[data-settings-properties]):has(.sigil-faq-fields, .sigil-figure-caption:not([hidden]) [data-caption-fields]:not([hidden])):has(> .sigil-sdk-blocks:not(:empty)) {
-  grid-template-rows:minmax(0,1fr) minmax(44px,3.5rem) minmax(0,1.7fr);
+  --sdk-middle-row:minmax(44px,3.5rem);
   > .sigil-sdk-settings {grid-row:3;}
 }
 .sigil-sdk .sigil-style-transfer-feedback p { margin:4px 0; overflow-wrap:anywhere; }
 .sigil-sdk .sigil-style-transfer-actions { display:flex; flex-wrap:wrap; gap:4px; }
 .sigil-sdk-panels[data-compact]:has(.sigil-sdk-layers .sigil-layer-rename-form, .sigil-style-transfer-toggle[aria-expanded=true], .sigil-blocks-placement) {
-  grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(0,1fr) minmax(0,1.55fr);
+  grid-template-columns:minmax(0,1fr);
+  --sdk-default-canvas-row:minmax(0,1fr);
+  --sdk-default-panels-row:minmax(0,1.55fr);
 }
 .sigil-sdk-panels[data-compact]:has(.sigil-sdk-layers .sigil-layer-rename-form, .sigil-style-transfer-toggle[aria-expanded=true]) > .sigil-sdk-blocks:not(:has(.sigil-blocks-placement)),
 .sigil-sdk-panels[data-compact]:not([data-settings-properties]) .sigil-sdk-settings:has(.sigil-sdk-layers .sigil-layer-rename-form) > :not(.sigil-sdk-layers) { display:none; }
 .sigil-sdk-panels[data-compact] .sigil-sdk-settings:has(.sigil-sdk-layers .sigil-layer-rename-form) { min-height:0; overflow:hidden; }
 .sigil-sdk-panels[data-compact] .sigil-sdk-layers:has(.sigil-layer-rename-form) { flex:1; height:auto; min-height:0; }
 .sigil-sdk-panels[data-compact]:has(.sigil-heading-outline:not([hidden]), .sigil-layer-tree-view:not([hidden]) :is(.sigil-layer-search-results:not([hidden]),.sigil-layer-reveal-back:not([hidden]),[data-layer-revealed])) {
-  grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr) minmax(0,1.55fr);
+  grid-template-columns:minmax(0,1fr);
+  --sdk-default-canvas-row:minmax(0,1fr);
+  --sdk-default-panels-row:minmax(0,1.55fr);
   > .sigil-sdk-blocks:not(:has(.sigil-blocks-placement)) {display:none;}
 }
 .sigil-sdk-panels[data-compact]:not([data-settings-properties]):has(.sigil-layer-tree-view:not([hidden]) :is(.sigil-layer-search-results,.sigil-layer-reveal-back):not([hidden])) {
@@ -2747,8 +3658,8 @@ ${blockLibraryStyles}
   .sigil-heading-outline-result {display:flex;align-items:center;gap:6px;text-align:start;padding-inline:8px;overflow-wrap:anywhere;}
   .sigil-heading-outline-level,.sigil-heading-outline-status {color:var(--layer-muted);font-size:12px;}
   .sigil-heading-outline-status {padding-block:4px;}
-  .sigil-heading-outline-summary {display:flex;flex:none;align-items:center;justify-content:space-between;gap:4px 8px;flex-wrap:wrap;}
-  .sigil-heading-outline-summary button {min-height:32px;}
+  .sigil-heading-outline-summary:not([hidden]) {display:flex;flex:none;align-items:center;gap:4px 8px;flex-wrap:wrap;}
+  .sigil-heading-outline-summary button {flex:1 1 7em;width:auto;min-height:32px;}
   @media (pointer:coarse),(max-width:600px) { .sigil-heading-outline-summary button {min-height:44px;} }
 }
 .sigil-sdk .sigil-heading-outline button.sigil-heading-outline-result[aria-current] {
@@ -2758,8 +3669,28 @@ ${blockLibraryStyles}
   .sigil-sdk .sigil-heading-outline-result[aria-current] {text-decoration:underline;}
 }
 .sigil-sdk-panels[data-compact]:has(.sigil-blocks-placement) > .sigil-sdk-settings { display:none; }
-.sigil-sdk-panels[data-compact]:has(.sigil-style-brush) > .sigil-sdk-canvas-column {grid-area:1 / 1 / -1 / -1;}
-.sigil-sdk-panels[data-compact]:has(.sigil-style-brush) > :not(.sigil-sdk-canvas-column) {display:none;}
+.sigil-sdk-panels[data-compact]:has(
+  > .sigil-sdk-canvas-column .sigil-inline-edit-controls:not([hidden]),
+  .sigil-style-brush,:is([data-appearance-tool=min-height],[data-appearance-tool=max-width],[data-appearance-tool=background-color],[data-appearance-tool=font-size],[data-appearance-tool=text-spacing],[data-appearance-tool=text-wrap],[data-appearance-tool=text-align],[data-appearance-tool=text-color],[data-appearance-tool=grid-flow]),
+  [data-sigil-measured-gap-edit],
+  .sigil-layout-guides:not([hidden]) :is(.sigil-guide-item-form,.sigil-grid-track-size[open]:not([hidden]),.sigil-guide-row-template[open])
+) {
+  > .sigil-sdk-canvas-column {grid-area:1 / 1 / -1 / -1;}
+  > :not(.sigil-sdk-canvas-column) {display:none;}
+}
+.sigil-sdk:has(> .sigil-sdk-panels[data-compact] :is(.sigil-inline-edit-controls:not([hidden]),[data-appearance-tool=max-width],[data-appearance-tool=text-color],[data-appearance-tool=text-spacing],[data-appearance-tool=text-wrap],[data-appearance-tool=grid-flow]))
+  > .sigil-sdk-footer .sigil-sdk-workspace-space {display:none;}
+.sigil-sdk [data-sigil-measured-gap-edit] .sigil-layout-guides {
+  color:var(--chrome-text);background:var(--chrome-surface);
+  border-block-color:var(--chrome-line);border-inline-end-color:var(--chrome-line);
+  :is(button,input) {
+    box-sizing:border-box;padding-inline:8px;border:1px solid var(--chrome-line);border-radius:5px;
+    background:var(--chrome-surface);color:var(--chrome-text);font-family:inherit;
+  }
+  button[aria-pressed=true] {background:var(--chrome-tint);color:var(--chrome-accent);}
+  button.sigil-btn--primary:not(:disabled) {background:var(--chrome-accent);color:var(--chrome-on-accent);}
+  :is(button,input):focus-visible {outline:2px solid var(--chrome-accent);outline-offset:-2px;}
+}
 .sigil-sdk-panels[data-compact] .sigil-blocks-placement {
   display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 8px;
   padding-block-end:6px;overflow-wrap:anywhere;
@@ -2774,16 +3705,20 @@ ${blockLibraryStyles}
   panels.style.flex = '1'
   panels.style.minHeight = '0'
   panels.style.display = 'flex'
-  panels.style.gap = '12px'
   const blocksBox = document.createElement('div')
   blocksBox.className = 'sigil-sdk-blocks'
   blocksBox.id = `sigil-sdk-blocks-${panelId}`
   blocksBox.style.overflowY = 'auto'
   const canvasColumn = document.createElement('div')
   canvasColumn.className = 'sigil-sdk-canvas-column'
+  canvasColumn.id = `sigil-sdk-canvas-${panelId}`
   canvasColumn.style.cssText = 'flex:1;min-width:0;display:flex;flex-direction:column'
   const canvasBox = document.createElement('div')
   canvasBox.style.cssText = 'flex:1 1 420px;min-width:0;min-height:0'
+  const controls: {
+    emptyGuide?: ReturnType<typeof createEmptyCanvasGuide>
+    setCompactLayerSearch?: (compact: boolean) => void
+  } = {}
   const canvasActions = document.createElement('div')
   canvasActions.className = 'sigil-canvas-actions'
   canvasActions.style.cssText = 'flex:none;min-width:0'
@@ -2839,7 +3774,6 @@ ${blockLibraryStyles}
   layersTitle.tabIndex = -1
   const layersHeader = document.createElement('div')
   layersHeader.className = 'sigil-sdk-layer-head'
-  layersHeader.style.cssText = 'align-items:center;flex-wrap:wrap;gap:4px'
   function dialogButton(command: string, label: string): HTMLButtonElement {
     const button = document.createElement('button')
     button.type = 'button'
@@ -2859,6 +3793,13 @@ ${blockLibraryStyles}
   }
   const findButton = dialogButton('find-replace', 'page_text.title')
   const imageReviewButton = dialogButton('page-image-alt', 'page_image_alt.title')
+  const editPageMapButton = document.createElement('button')
+  editPageMapButton.type = 'button'
+  editPageMapButton.className = 'sigil-btn sigil-btn--ghost sigil-page-map-trigger'
+  editPageMapButton.addEventListener('click', () => {
+    if (canOpenEditorDialog() && finishEditingForNavigation())
+      canvas.togglePageMap(editPageMapButton)
+  })
   const openPropertiesButton = document.createElement('button')
   openPropertiesButton.type = 'button'
   openPropertiesButton.className = 'sigil-btn'
@@ -2880,7 +3821,13 @@ ${blockLibraryStyles}
     saveTemplateButton.hidden = !available
     if (cmd) saveTemplateButton.textContent = commandLabel(cmd)
   }
-  layersHeader.append(layersTitle, openPropertiesButton, findButton, imageReviewButton)
+  layersHeader.append(
+    layersTitle,
+    openPropertiesButton,
+    findButton,
+    editPageMapButton,
+    imageReviewButton,
+  )
   const layersBox = document.createElement('div')
   layersBox.className = 'sigil-sdk-layers'
   layersBox.style.flexShrink = '0'
@@ -2922,11 +3869,85 @@ ${blockLibraryStyles}
   const footer = document.createElement('div')
   footer.className = 'sigil-sdk-footer'
   footer.style.cssText = 'display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0'
+  const previewFitSlot = document.createElement('div')
+  previewFitSlot.style.display = 'contents'
   const paletteButton = dialogButton('command-palette', 'command_palette.search')
   if (commands.get('command-palette')?.shortcut === 'mod+k') {
     paletteButton.setAttribute('aria-keyshortcuts', 'Control+K Meta+K')
   }
+  const pinnedCommandsButton = document.createElement('button')
+  pinnedCommandsButton.type = 'button'
+  pinnedCommandsButton.className = 'sigil-btn sigil-btn--ghost'
+  pinnedCommandsButton.setAttribute('aria-haspopup', 'dialog')
+  const hasDefaultPinnedShortcut = commands.get('open-pinned-commands')?.shortcut === 'mod+alt+k'
+  if (hasDefaultPinnedShortcut)
+    pinnedCommandsButton.setAttribute('aria-keyshortcuts', 'Control+Alt+K Meta+Alt+K')
+  pinnedCommandsButton.hidden = true
+  pinnedCommandsButton.addEventListener('click', () => {
+    if (pinnedCommandsButton.hidden) return
+    try {
+      openWorkspacePalette(pinnedCommandsButton, 'pinned')
+    } catch {
+      showCommandStatus()
+    }
+  })
+  function refreshPinnedShortcut() {
+    const hidden = previewing || hostLabels.has('command-palette') || !commandPins.hasPins()
+    const wasFocused = layout.ownerDocument.activeElement === pinnedCommandsButton
+    pinnedCommandsButton.hidden = hidden
+    if (hidden && wasFocused && !previewing) paletteButton.focus({ preventScroll: true })
+  }
   const historyButton = dialogButton('edit-history', 'history.title')
+  const workspacePanelKey = opts.workspacePanelStorageKey ?? opts.blockPinStorageKey ?? 'default'
+  const spaceKey =
+    workspacePanelKey === false
+      ? undefined
+      : 'sigil:workspace-panel:' + JSON.stringify('editor:' + workspacePanelKey) + ':compact-space'
+  const workspaceSpaces = ['balanced', 'canvas', 'panels'] as const
+  const workspaceSpace = document.createElement('select')
+  workspaceSpace.className = 'sigil-sdk-workspace-space'
+  workspaceSpace.hidden = true
+  for (const space of workspaceSpaces) {
+    const option = document.createElement('option')
+    option.value = space
+    workspaceSpace.append(option)
+  }
+  const customSpace = document.createElement('option')
+  customSpace.value = 'custom'
+  customSpace.hidden = customSpace.disabled = true
+  workspaceSpace.append(customSpace)
+  let savedSpace: string | null | undefined
+  try {
+    if (spaceKey) savedSpace = layout.ownerDocument.defaultView?.localStorage.getItem(spaceKey)
+  } catch {
+    // Use the default layout when storage is blocked.
+  }
+  workspaceSpace.value = workspaceSpaces.find((space) => space === savedSpace) ?? 'balanced'
+  panels.dataset.workspaceSpace = workspaceSpace.value
+  workspaceSpace.addEventListener('change', () => {
+    const next = workspaceSpaces.find((space) => space === workspaceSpace.value)
+    if (
+      !next ||
+      workspaceSpace.hidden ||
+      (customSpace.hidden && next === panels.dataset.workspaceSpace)
+    )
+      return
+    const restore = canvas.captureWorkspacePosition()
+    panels.dataset.workspaceSpace = next
+    compactResize.reset()
+    try {
+      if (spaceKey) layout.ownerDocument.defaultView?.localStorage.setItem(spaceKey, next)
+    } catch {
+      // Keep the chosen layout for this editor.
+    }
+    restore?.()
+  })
+  function refreshWorkspaceSpace(): void {
+    const hide = previewing || canvasFocused || !panels.hasAttribute('data-compact')
+    const hadFocus = workspaceSpace === layout.ownerDocument.activeElement
+    workspaceSpace.hidden = hide
+    if (hide && hadFocus && !previewing) paletteButton.focus({ preventScroll: true })
+  }
   const canvasFocusButton = document.createElement('button')
   canvasFocusButton.type = 'button'
   canvasFocusButton.className = 'sigil-btn sigil-btn--ghost sigil-canvas-focus'
@@ -2935,7 +3956,7 @@ ${blockLibraryStyles}
   const editTools = document.createElement('div')
   editTools.className = 'sigil-sdk-edit-tools'
   editTools.setAttribute('role', 'group')
-  editTools.append(paletteButton, historyButton, canvasFocusButton)
+  editTools.append(paletteButton, pinnedCommandsButton, historyButton, canvasFocusButton)
   function translateFooterActions(): void {
     const compact = !previewing && layout.hasAttribute('data-compact-footer')
     const focusWasActive = canvasFocusButton === layout.ownerDocument.activeElement
@@ -2943,9 +3964,15 @@ ${blockLibraryStyles}
     if (canvasFocusButton.hidden && !previewing && focusWasActive)
       paletteButton.focus({ preventScroll: true })
     const overrides = opts.messages?.[i18n.getLocale()]
+    workspaceSpace.title = i18n.t('workspace.space')
+    workspaceSpace.setAttribute('aria-label', workspaceSpace.title)
+    for (const option of workspaceSpace.options)
+      option.textContent = i18n.t('workspace.space_' + option.value)
     editTools.setAttribute('aria-label', i18n.t('editor.workspace_actions'))
+    refreshPinnedShortcut()
     for (const [button, label, shortLabel] of [
       [paletteButton, 'command_palette.search', 'editor.commands_short'],
+      [pinnedCommandsButton, 'command_palette.pinned_shortcut', 'editor.pinned_short'],
       [historyButton, 'history.title', 'editor.history_short'],
       [
         canvasFocusButton,
@@ -2958,6 +3985,10 @@ ${blockLibraryStyles}
       button.setAttribute('aria-label', full)
       button.title = full
     }
+    if (hasDefaultPinnedShortcut) {
+      const keys = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘⌥K' : 'Ctrl+Alt+K'
+      pinnedCommandsButton.title += ` · ${keys}`
+    }
   }
 
   function refreshWorkspacePanels(): void {
@@ -2965,7 +3996,9 @@ ${blockLibraryStyles}
     layout.toggleAttribute('data-canvas-focus', canvasFocused)
     blocksBox.hidden = blocksBox.inert = rightBox.hidden = rightBox.inert = hidePanels
     translateFooterActions()
+    refreshWorkspaceSpace()
     panelResize.refresh()
+    compactResize.refresh()
   }
 
   function toggleCanvasFocus(): void {
@@ -3011,8 +4044,43 @@ ${blockLibraryStyles}
   previewSectionsButton.setAttribute('aria-haspopup', 'dialog')
   previewSectionsButton.hidden = true
   previewSectionsButton.addEventListener('click', () =>
-    canvas.openPreviewSections(previewSectionsButton),
+    canvas.openPreviewSections(previewSectionsButton, { scope: 'headings' }),
   )
+  const pageMapButton = document.createElement('button')
+  pageMapButton.type = 'button'
+  pageMapButton.className = 'sigil-btn sigil-page-map-trigger'
+  pageMapButton.hidden = true
+  const pageMapButtons = [pageMapButton, editPageMapButton]
+  for (const button of pageMapButtons) button.setAttribute('aria-expanded', 'false')
+  pageMapButton.addEventListener('click', () => canvas.togglePageMap(pageMapButton))
+  const previewSearchButton = document.createElement('button')
+  previewSearchButton.type = 'button'
+  previewSearchButton.className = 'sigil-btn sigil-preview-search-trigger'
+  previewSearchButton.setAttribute('aria-haspopup', 'dialog')
+  previewSearchButton.setAttribute('aria-keyshortcuts', 'Control+Shift+F Meta+Shift+F')
+  previewSearchButton.hidden = true
+  previewSearchButton.addEventListener('click', () =>
+    canvas.openPreviewSections(previewSearchButton, { scope: 'page-text' }),
+  )
+  const previewBookmarksButton = document.createElement('button')
+  previewBookmarksButton.type = 'button'
+  previewBookmarksButton.className = 'sigil-btn sigil-preview-bookmarks'
+  previewBookmarksButton.setAttribute('aria-haspopup', 'dialog')
+  previewBookmarksButton.hidden = true
+  previewBookmarksButton.addEventListener('click', () =>
+    canvas.openPreviewBookmarks(previewBookmarksButton),
+  )
+  const previewFocusButton = document.createElement('button')
+  previewFocusButton.type = 'button'
+  previewFocusButton.className = 'sigil-btn sigil-preview-focus'
+  previewFocusButton.hidden = true
+  previewFocusButton.setAttribute('aria-expanded', 'false')
+  previewFocusButton.addEventListener('click', () =>
+    canvas.togglePreviewFocusAudit(previewFocusButton),
+  )
+  const previewVisionButton = document.createElement('button')
+  previewVisionButton.type = 'button'
+  previewVisionButton.className = 'sigil-btn sigil-preview-color-vision'
   const previewBackButton = document.createElement('button')
   previewBackButton.type = 'button'
   previewBackButton.className = 'sigil-btn sigil-preview-back'
@@ -3028,6 +4096,20 @@ ${blockLibraryStyles}
   function translatePreviewNavigation(): void {
     previewSectionsButton.textContent = i18n.t('canvas.preview_sections_short')
     previewSectionsButton.setAttribute('aria-label', i18n.t('canvas.preview_sections'))
+    for (const button of pageMapButtons) {
+      button.textContent = i18n.t('page_map.short')
+      button.title = i18n.t('page_map.title')
+      button.setAttribute('aria-label', button.title)
+    }
+    previewSearchButton.textContent = i18n.t('canvas.preview_search_short')
+    previewSearchButton.setAttribute('aria-label', i18n.t('canvas.preview_sections_search_text'))
+    previewSearchButton.title = `${i18n.t('canvas.preview_sections_search_text')} · ⌘⇧F / Ctrl+Shift+F`
+    previewBookmarksButton.textContent = i18n.t('canvas.preview_bookmarks_short')
+    previewBookmarksButton.title = i18n.t('canvas.preview_bookmarks')
+    previewBookmarksButton.setAttribute('aria-label', previewBookmarksButton.title)
+    previewFocusButton.textContent = i18n.t('preview_focus.short')
+    previewFocusButton.title = i18n.t('preview_focus.title')
+    previewFocusButton.setAttribute('aria-label', previewFocusButton.title)
     previewBackButton.title = i18n.t('canvas.preview_back')
     previewBackButton.setAttribute('aria-label', previewBackButton.title)
     previewForwardButton.title = i18n.t('canvas.preview_forward')
@@ -3045,10 +4127,17 @@ ${blockLibraryStyles}
     previewBackButton,
     previewForwardButton,
     previewSectionsButton,
+    previewSearchButton,
+    previewBookmarksButton,
+    pageMapButton,
+    previewFocusButton,
+    previewVisionButton,
+    previewFitSlot,
     pickButton,
     compareButton,
     pathBox,
     editTools,
+    workspaceSpace,
     commandError,
   )
   layout.append(panels, footer, shellStyles)
@@ -3063,6 +4152,7 @@ ${blockLibraryStyles}
   const panelResize = createWorkspacePanelResize({
     row: panels,
     canvas: canvasColumn,
+    storageKey: workspacePanelKey === false ? false : 'editor:' + workspacePanelKey,
     enabled: () => !panels.hasAttribute('data-compact') && !previewing && !canvasFocused,
     resetHint: () => i18n.t('workspace.resize_reset'),
     captureCanvasPosition: () => canvas.captureWorkspacePosition(),
@@ -3071,6 +4161,7 @@ ${blockLibraryStyles}
         ? [
             {
               panel: blocksBox,
+              preferenceId: 'library',
               minimum: 160,
               label: () => i18n.t('workspace.resize_library'),
               focusFallback: focusResizeFallback,
@@ -3079,11 +4170,28 @@ ${blockLibraryStyles}
         : []),
       {
         panel: rightBox,
+        preferenceId: 'inspector',
         minimum: 220,
         label: () => i18n.t('workspace.resize_inspector'),
         focusFallback: focusResizeFallback,
       },
     ],
+  })
+  const compactResize = createCompactWorkspaceResize({
+    panels,
+    canvas: canvasColumn,
+    storageKey: spaceKey && spaceKey + ':ratio',
+    enabled: () => panels.hasAttribute('data-compact') && !previewing && !canvasFocused,
+    label: () => i18n.t('workspace.resize_compact'),
+    resetHint: () => i18n.t('workspace.resize_compact_reset'),
+    focusFallback: focusResizeFallback,
+    captureCanvasPosition: () => canvas.captureWorkspacePosition(),
+    onCustomChange(active) {
+      customSpace.hidden = !active
+      workspaceSpace.value = active
+        ? customSpace.value
+        : (panels.dataset.workspaceSpace ?? 'balanced')
+    },
   })
   refreshWorkspacePanels()
 
@@ -3103,8 +4211,17 @@ ${blockLibraryStyles}
       return false
     }
   }
+  const pinViewport = {
+    read: () => ({ device: canvas.getDevice(), width: canvas.getViewportWidth?.() ?? null }),
+    restore({ device, width }) {
+      if (width === null) canvas.setDevice(device)
+      else canvas.setViewportWidth?.(width)
+    },
+  } satisfies NonNullable<SelectionPathOptions['pinViewport']>
   const selectionPath = createSelectionPath(engine, pathBox, {
     i18n,
+    selectionPinStorageKey: opts.selectionPinStorageKey,
+    pinViewport,
     richText: opts.richText?.resolver,
     beforeNavigate: finishEditingForNavigation,
     getAdjacentHeading: (direction) => canvas.getAdjacentHeading(direction),
@@ -3112,7 +4229,8 @@ ${blockLibraryStyles}
       if (commandError.dataset.messageKey === 'path.finish_editing') commandError.textContent = ''
       compactLibrary?.collapse()
       if (heading) canvas.revealSelectedHeading(id, heading.focusToolbar)
-      else canvas.revealSelection?.()
+      else
+        canvas.revealSelection?.({ afterLayout: true, openDisclosures: true, revealEntire: true })
     },
     onActivate: () => canvas.revealSelection?.({ focusToolbar: true }),
   })
@@ -3135,6 +4253,8 @@ ${blockLibraryStyles}
       setPropertiesView(false)
     }
     panels.toggleAttribute('data-compact', compact)
+    controls.setCompactLayerSearch?.(compact)
+    refreshWorkspaceSpace()
     refreshPropertiesEntry()
     panels.style.display = compact ? 'grid' : 'flex'
     blocksBox.style.width = compact
@@ -3142,6 +4262,7 @@ ${blockLibraryStyles}
       : 'var(--sigil-workspace-panel-width,var(--library-width,140px))'
     rightBox.style.width = compact ? 'auto' : 'var(--sigil-workspace-panel-width,260px)'
     panelResize.refresh()
+    compactResize.refresh()
     if (!compact && (active === backToLayers || active === openPropertiesButton)) {
       focusSettingsElement(propsTitle)
     }
@@ -3159,7 +4280,7 @@ ${blockLibraryStyles}
 
   // 依命令狀態組裝右鍵選單
   let closeMenu: (() => void) | null = null
-  function openSelectionMenu(x: number, y: number): void {
+  function openSelectionMenu(x: number, y: number, overlap?: CanvasOverlapMenu): void {
     closeMenu?.()
     const ctx = makeCtx()
     const groups = [
@@ -3167,18 +4288,24 @@ ${blockLibraryStyles}
         'copy',
         'copy-layer-to-clipboard',
         'copy-section-link',
+        'export-component-html',
         'paste',
         'paste-layer-from-clipboard',
         'copy-to',
         ...(opts.templates ? ['save-as-template'] : []),
+        'replace-with-template',
       ],
       [
         'open-component-properties',
+        'zoom-to-selection',
+        'return-from-selection-zoom',
         'reveal-layer',
         'reveal-outline-section',
+        'toggle-component-pin',
         'select-previous-sibling',
         'select-next-sibling',
         'collapse-other-layer-branches',
+        'focus-layer-branch',
         'search-within-container',
         'select-sibling-kind',
         'select-section-content',
@@ -3189,15 +4316,24 @@ ${blockLibraryStyles}
         'adjust-radius',
         'adjust-shadow',
         'adjust-border',
+        'adjust-background-color',
         'adjust-gradient',
         'adjust-opacity',
         'adjust-orientation',
+        'adjust-font-size',
+        'adjust-text-spacing',
+        'adjust-text-wrap',
+        'adjust-text-alignment',
+        'adjust-text-color',
+        'adjust-min-height',
+        'adjust-max-width',
         'adjust-margin',
         'adjust-grid-span',
         'adjust-flex-item',
         'adjust-flex-layout',
         'equalize-flex-widths',
         'adjust-grid-columns',
+        'adjust-grid-flow',
         'layout-guides',
         'resize-image',
         'group-components',
@@ -3207,6 +4343,8 @@ ${blockLibraryStyles}
         'adjust-section-levels',
         'reorder-album-photos',
         'add-album-photos',
+        'adjust-album-layout',
+        'insert-image-here',
         'move-to',
         'move-up',
         'move-down',
@@ -3217,6 +4355,11 @@ ${blockLibraryStyles}
     for (const group of groups) {
       const actions: MenuItem[] = []
       for (const id of group) {
+        if (id === 'toggle-component-pin') {
+          const pin = selectionPath.pinAction()
+          if (pin) actions.push(pin)
+          continue
+        }
         const cmd = commands.get(id)
         if (!cmd) continue
         if (cmd.when && !cmd.when(ctx)) continue
@@ -3232,15 +4375,37 @@ ${blockLibraryStyles}
       if (items.length) items.push({ separator: true })
       items.push(...actions)
     }
-    if (!items.length) return
-    closeMenu = openContextMenu({
-      items,
-      x,
-      y,
-      theme: layout.classList.contains('sigil-theme-dark') ? 'dark' : 'light',
-      ariaLabel: i18n.t('editor.context_menu'),
-      onClose: () => (closeMenu = null),
-    })
+    const selectionMenuLabel = i18n.t('editor.context_menu')
+    function showMenu(
+      menu: MenuItem[],
+      ariaLabel: string,
+      options?: Pick<ContextMenuOptions, 'focusCurrentItem' | 'onBack' | 'onPreviewItem'>,
+    ) {
+      closeMenu = openContextMenu({
+        items: menu,
+        x,
+        y,
+        theme: layout.classList.contains('sigil-theme-dark') ? 'dark' : 'light',
+        ariaLabel,
+        ...options,
+        onClose: () => (closeMenu = null),
+      })
+    }
+    if (overlap) {
+      if (items.length) items.unshift({ separator: true })
+      items.unshift({
+        id: 'select-overlapping-layer',
+        label: overlap.label,
+        opensMenu: true,
+        run: () =>
+          showMenu(overlap.items, overlap.label, {
+            focusCurrentItem: true,
+            onBack: () => showMenu(items, selectionMenuLabel),
+            onPreviewItem: overlap.previewItem,
+          }),
+      })
+    }
+    if (items.length) showMenu(items, selectionMenuLabel)
   }
 
   let dismissBlockPlacement: (() => void) | undefined
@@ -3248,10 +4413,12 @@ ${blockLibraryStyles}
     id: string,
     trigger: HTMLElement,
     position?: BlockPlacementPosition,
+    fromEmptyCanvas = false,
   ): (() => void) | undefined {
     if (!blocksPanel?.beginInsertAt || !canOpenEditorDialog()) return
     restoreEditingPanels()
     dismissBlockPlacement?.()
+    if (fromEmptyCanvas) compactLibrary?.expand()
     function dismiss(): void {
       if (dismissBlockPlacement !== dismiss) return
       dismissBlockPlacement = undefined
@@ -3263,12 +4430,13 @@ ${blockLibraryStyles}
       (inserted) => {
         if (dismissBlockPlacement !== dismiss || destroyed) return
         dismissBlockPlacement = undefined
+        if (fromEmptyCanvas) compactLibrary?.collapse()
         if (inserted && position) {
           canvas.revealSelection?.({ focusToolbar: true })
           return
         }
         if (inserted) canvas.revealSelection?.()
-        if (inserted || engine.getSelection() === id) {
+        if (inserted || fromEmptyCanvas || engine.getSelection() === id) {
           if (
             trigger.isConnected &&
             !trigger.closest('[hidden], [inert]') &&
@@ -3295,8 +4463,21 @@ ${blockLibraryStyles}
     const offset = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top
     scroller.scrollTop += offset - scroller.clientTop - 4
   }
+  function openPreviewFormSettings(
+    id: string,
+    settings: 'field' | 'submission' | 'submit-button',
+  ): boolean {
+    if (engine.getSelection() !== id || !openComponentProperties()) return false
+    const control = formFieldSettingsButton(propsBox, settings)
+    if (!control) return false
+    focusSettingsElement(control)
+    control.click()
+    return true
+  }
   function propertyScroller(): HTMLElement {
-    return panels.hasAttribute('data-settings-properties') ? propsBox : rightBox
+    return !panels.hasAttribute('data-compact') || panels.hasAttribute('data-settings-properties')
+      ? propsBox
+      : rightBox
   }
   function translatePropertyNavigation(): void {
     openPropertiesButton.textContent = i18n.t('props.title')
@@ -3326,17 +4507,18 @@ ${blockLibraryStyles}
     if (target === propsTitle) propsBox.scrollTop = 0
     focusSettingsElement(target)
   }
-  function openComponentProperties(selector?: string): void {
-    if (!canOpenComponentProperties()) return
+  function openComponentProperties(selector?: string): boolean {
+    if (!canOpenComponentProperties()) return false
     const id = engine.getSelection()
     if (composingField) {
       showCommandStatus('path.finish_editing')
-      return
+      return false
     }
     canvas.commitEditing({ forSave: true })
-    if (engine.getSelection() !== id) return
+    if (engine.getSelection() !== id) return false
     if (selector) focusProperty(selector)
     else revealComponentProperties()
+    return true
   }
   async function runStylePresetCommand(id: string): Promise<boolean> {
     const selection = engine.getSelection()
@@ -3354,26 +4536,55 @@ ${blockLibraryStyles}
     }
   }
   const canvas = createCanvas(engine, canvasBox, {
+    linkPages: opts.linkPages,
+    colorPins,
+    workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
+    toolbarActionPinStorageKey: workspacePanelKey,
+    previewFitContainer: previewFitSlot,
+    previewSearchBefore: footer,
+    previewColorVision: { trigger: previewVisionButton },
+    previewTextShortcut: { workspace: layout, trigger: previewSearchButton },
+    onFindAndReplaceFromPreview: (query) => openTextSearch(undefined, query),
+    beforeReturnToPreviewSearch: finishEditingForNavigation,
+    beforeResumePreview: finishEditingForNavigation,
     beforeRevealPageImage: () => compactLibrary?.collapse(),
     viewportWidthPinStorageKey: opts.viewportWidthPinStorageKey ?? opts.blockPinStorageKey,
+    readingBookmarkStorageKey: opts.selectionPinStorageKey,
     acceptsSpacingValue: opts.acceptsSpacingValue,
+    acceptsColorValue: opts.acceptsColorValue,
+    acceptsTypographyValue: opts.acceptsTypographyValue,
     acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
     acceptsCustomGridTracks: opts.acceptsCustomGridTracks,
     selectionToolbarContainer: canvasActions,
+    onPageMapChange(open) {
+      for (const button of pageMapButtons) button.setAttribute('aria-expanded', String(open))
+    },
     layerSelectionToggleContainer: editTools,
     onOpenLayerActions() {
       void commands.run('reveal-layer', makeCtx()).catch(() => showCommandStatus())
     },
     onModeChange(mode) {
+      shortcutReference?.close(false)
+      if (mode === 'preview') imageInsertion.close()
       previewing = mode === 'preview'
+      controls.emptyGuide?.setEditing(!previewing)
       if (previewing) compactLibrary?.setCompact(false)
       else measureLayout()
       layout.toggleAttribute('data-preview', previewing)
       refreshWorkspacePanels()
       pickButton.hidden = !previewing
       previewSectionsButton.hidden = !previewing
+      pageMapButton.hidden = !previewing
+      previewSearchButton.hidden = !previewing
+      previewBookmarksButton.hidden = !previewing
+      previewFocusButton.hidden = !previewing
       previewBackButton.hidden = !previewing
       previewForwardButton.hidden = !previewing
+      imageReviewVisit.setEditing(!previewing)
+      contrastReviewVisit.setEditing(!previewing)
+      linkNameReviewVisit.setEditing(!previewing)
+      idReferenceReviewVisit.setEditing(!previewing)
+      pageTextReviewVisit.setEditing(!previewing)
       compareButton.hidden = !previewing
       compareControl.setMode(mode)
       layers.setSearchVisible(!previewing)
@@ -3385,6 +4596,7 @@ ${blockLibraryStyles}
       if (previewing) {
         anchorReferences.clear()
         linkTargetVisit.clear()
+        headingReviewVisit.clear()
         blocksPanel?.cancelInsertion?.()
         blocksPanel?.closePreview?.()
         templateDialog?.close()
@@ -3406,23 +4618,67 @@ ${blockLibraryStyles}
     onPreviewPick() {
       revealComponentProperties()
     },
+    onEditPreviewFormField: (id) => openPreviewFormSettings(id, 'field'),
+    onEditPreviewFormSubmission: (id) => openPreviewFormSettings(id, 'submission'),
+    onEditPreviewSubmitButton: (id) => openPreviewFormSettings(id, 'submit-button'),
+    previewFocusAuditReturn: { before: propsBox, prepare: finishEditingForNavigation },
     selectionCommands: { registry: commands, context: makeCtx },
+    acceptsImageAttribute: opts.acceptsImageAttribute,
     onReplaceImage: (id, trigger) => props.replaceImage?.(id, trigger),
     onReplaceMobileImage: (id, trigger) => props.replaceImage?.(id, trigger, 'mobile'),
+    onReplaceTabletImage: (id, trigger) => props.replaceImage?.(id, trigger, 'tablet'),
     onFrameImage: () => focusProperty('.sigil-image-framing'),
     onEditImageLink: () => focusProperty('input[data-image-link-address]'),
-    onEditLink: () => focusProperty('[data-link-kind]'),
+    onEditLink(_id, _trigger, focus) {
+      const address =
+        focus === 'address' &&
+        propsBox.querySelector<HTMLElement>('.sigil-link-address:not([hidden]) input:enabled')
+      if (address) revealComponentProperties(address)
+      else focusProperty('[data-link-kind]')
+    },
     onEditLeadingText: () => focusProperty('input[data-leading-text]:enabled'),
     onEditTypography: () => focusProperty('[data-typography-preset]'),
     onInsertBlock: openCanvasBlocks,
     onInsertAt: openCanvasBlocks,
+    imageFileDrop: opts.assets?.upload
+      ? {
+          available: imageInsertion.canDrop,
+          open: imageInsertion.openDropped,
+          onPasteFailure: () => showCommandStatus('media.paste_position_unavailable'),
+          onFailure: (reason) =>
+            showCommandStatus(
+              reason === 'files' ? 'media.drop_images_only' : 'media.drop_position_unavailable',
+            ),
+        }
+      : undefined,
     rendererOptions: { shortcodeResolver, htmlPolicy: policy },
     richText: opts.richText,
     i18n,
     onEditingDirtyChange(dirty) {
       pendingCanvasEdit = dirty
     },
-    onContextMenu: (_id, x, y) => openSelectionMenu(x, y),
+    onContextMenu: (_id, x, y, overlap) => openSelectionMenu(x, y, overlap),
+  })
+  controls.emptyGuide = createEmptyCanvasGuide(canvas.iframe.parentElement ?? canvasBox, engine, {
+    i18n,
+    richText: opts.richText?.resolver,
+    starter: hasBlockLibrary
+      ? {
+          canvasFrame: canvas.iframe,
+          getDevice: canvas.getDevice,
+          getViewportWidth: canvas.getViewportWidth,
+          onInserted: () => canvas.revealSelection?.({ focusToolbar: true }),
+        }
+      : undefined,
+    addBlock: hasBlockLibrary
+      ? (trigger) => {
+          openBlockPlacement(engine.getTree().id, trigger, 'last', true)
+        }
+      : undefined,
+    addImage() {
+      if (!imageInsertion.openAt(engine.getTree().id, 'last'))
+        showCommandStatus('media.insert_unavailable')
+    },
   })
   const stopPreviewBack = canvas.subscribePreviewBack((available) => {
     previewBackButton.disabled = !available
@@ -3458,6 +4714,68 @@ ${blockLibraryStyles}
     },
   })
   canvasActions.prepend(anchorReferences.returnButton)
+  const headingReviewVisit = createHeadingReviewVisit({
+    mount: canvasActions,
+    engine,
+    canvas,
+    i18n,
+    canVisit: canReviewPage,
+    prepareReturn: finishEditingForNavigation,
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
+  function revealImageSource(_id: string, device: ResponsiveDevice) {
+    const source = device === 'desktop' ? 'default' : device
+    revealComponentProperties(
+      propsBox.querySelector<HTMLElement>(`[data-responsive-image-pick="${source}"]:enabled`) ??
+        propsTitle,
+    )
+  }
+  const imageReviewVisit = createImageReviewVisit({
+    mount: canvasActions,
+    engine,
+    canvas,
+    i18n,
+    canReturn: canReviewPage,
+    prepareReturn: finishEditingForNavigation,
+    revealSource: revealImageSource,
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
+  const contrastReviewVisit = createContrastReviewVisit({
+    mount: canvasActions,
+    engine,
+    i18n,
+    canReturn: canReviewPage,
+    prepareReturn() {
+      if (!finishEditingForNavigation()) return false
+      canvas.cancelTextColorPreview?.()
+      return true
+    },
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
+  const idReferenceReviewVisit = createIdReferenceReviewVisit({
+    mount: canvasActions,
+    engine,
+    i18n,
+    canReturn: canReviewPage,
+    prepareReturn: finishEditingForNavigation,
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
+  const linkNameReviewVisit = createLinkNameReviewVisit({
+    mount: canvasActions,
+    engine,
+    canvas,
+    i18n,
+    canReturn: canReviewPage,
+    prepareReturn: finishEditingForNavigation,
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
+  const pageTextReviewVisit = createPageTextReviewVisit({
+    mount: canvasActions,
+    engine,
+    i18n,
+    canReturn: () => canReviewPage() && !pageTextDialog,
+    prepareReturn: finishEditingForNavigation,
+  })
   const linkTargetVisit = createLinkTargetVisitControl({
     mount: canvasActions,
     engine,
@@ -3480,12 +4798,16 @@ ${blockLibraryStyles}
   canvas.iframe.style.minHeight = '0'
   canvas.iframe.style.boxSizing = 'border-box'
   const props = createPropsPanel(engine, propsBox, {
+    linkPages: opts.linkPages,
+    colorPins,
     preparePageImageLocation: canvas.preparePageImageLocation,
     onStyleDeviceRequest: canvas.setDevice,
     stylePresetStorageKey: opts.stylePresetStorageKey ?? opts.blockPinStorageKey,
     onStylePresetsChange: () => palette?.refresh(),
     onAlbumPhotosAdded: () => showCommandStatus('media.album.added_after'),
     canvasFrame: canvas.iframe,
+    previewForm: canvas.previewForm,
+    previewInteractionFeedback: canvas.previewInteractionFeedback,
     acceptsImageAttribute: opts.acceptsImageAttribute,
     acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
     acceptsGalleryCaption: opts.acceptsGalleryCaption,
@@ -3519,11 +4841,17 @@ ${blockLibraryStyles}
     widthPairStorageKey: opts.viewportWidthPinStorageKey ?? opts.blockPinStorageKey ?? 'default',
     i18n,
     richText: opts.richText?.resolver,
-    onEdit(_id, styleProperty) {
+    acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
+    onEditImageSource: revealImageSource,
+    onEditImageFraming() {
+      focusProperty('.sigil-image-framing')
+    },
+    onEdit(_id, styleProperty, intent) {
       revealComponentProperties(
         propsBox.querySelector<HTMLElement>('.sigil-props-style-heading') ?? propsTitle,
       )
-      if (styleProperty) props.revealStyleField?.(styleProperty)
+      if (intent === 'visibility') props.revealDeviceVisibility?.()
+      else if (styleProperty) props.revealStyleField?.(styleProperty)
     },
     onError: (reason) =>
       showCommandStatus(
@@ -3536,11 +4864,56 @@ ${blockLibraryStyles}
     props.setDevice(device)
   })
   const layers = createLayersPanel(engine, layersBox, {
-    layerClipboard: opts.layerClipboard,
+    layerClipboard,
+    colorPins,
+    saveSelectionAsTemplate: opts.templates
+      ? () => void commands.run('save-as-template', makeCtx()).catch(() => showCommandStatus())
+      : undefined,
     startMove: canvas.startLayerMove,
+    stepLayer(id, direction, event) {
+      if (!canOpenEditorDialog()) return false
+      const commandId = direction === -1 ? 'move-up' : 'move-down'
+      try {
+        if (opts.commands?.length) {
+          const match = commands.match(event, makeCtx())
+          if ((match && match.id !== commandId) || opts.commands.some((c) => c.id === commandId))
+            return false
+        }
+        return canvas.stepSelection?.(direction, id) ?? false
+      } catch {
+        showCommandStatus('canvas.command_failed')
+        return false
+      }
+    },
     getCanvasDocument: () => canvas.iframe.contentDocument,
+    getDevice: canvas.getDevice,
+    subscribeDevice: canvas.subscribeDevice,
+    acceptsTypographyValue: opts.acceptsTypographyValue,
+    acceptsSpacingValue: opts.acceptsSpacingValue,
+    acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
+    acceptsImageAttribute: opts.acceptsImageAttribute,
     searchable: true,
     headingOutline: true,
+    searchStorageKey: opts.selectionPinStorageKey,
+    searchViewport: {
+      read: pinViewport.read,
+      restore(viewport) {
+        if (!canOpenEditorDialog() || !finishEditingForNavigation() || !canOpenEditorDialog())
+          return false
+        pinViewport.restore(viewport)
+        return true
+      },
+    },
+    onActivateHeading(id, device) {
+      const rootId = engine.getTree().id
+      if (!canOpenEditorDialog() || !finishEditingForNavigation() || !canOpenEditorDialog()) return
+      const tree = engine.getTree()
+      if (tree.id !== rootId || !findNode(tree, id)) return
+      if (canvas.getDevice() !== device) canvas.setDevice(device)
+      engine.select(id)
+      if (engine.getSelection() !== id) return
+      canvas.revealSelection?.({ afterLayout: true, openDisclosures: true, revealEntire: true })
+    },
     onReviewHeadingLevels: () => {
       void commands.run('review-heading-levels', makeCtx()).catch(() => showCommandStatus())
     },
@@ -3549,6 +4922,7 @@ ${blockLibraryStyles}
     },
     richText: opts.richText?.resolver,
     i18n,
+    onFocusedBranch: canvas.setFocusedLayerBranch,
     onPreviewLayer: canvas.previewLayer,
     onActivate: () => canvas.revealSelection?.(),
     onContextMenu: (_id, x, y) => {
@@ -3556,6 +4930,8 @@ ${blockLibraryStyles}
     },
   })
   canvas.setLayerDropTarget(layers.dropTarget)
+  controls.setCompactLayerSearch = layers.setCompactSearch
+  layers.setCompactSearch(panels.hasAttribute('data-compact'))
   layerSelection = layers.canvasSelection ?? null
   canvas.setLayerSelection(layers.canvasSelection)
   // 合併靜態區塊與範本；有任一來源即建立面板
@@ -3572,11 +4948,14 @@ ${blockLibraryStyles}
   const blocksPanel = mergedBlocks
     ? createBlocksPanel(engine, blocksBox, canvas.iframe, mergedBlocks, {
         i18n,
+        imageInsertion,
         layerDropTarget: layers.dropTarget,
         showLayersDuringDrag: layers.showTreeDuringDrop,
         previewMount: layout,
         blockPinStorageKey: opts.blockPinStorageKey,
+        onPreviewCatalogChange: () => palette?.refresh(),
         blockRecentStorageKey: opts.blockRecentStorageKey,
+        workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
         richText: opts.richText?.resolver,
         onInsertedBatch(ids) {
           if (!canOpenEditorDialog() || !canvas.selectPlacedLayers) return false
@@ -3600,6 +4979,15 @@ ${blockLibraryStyles}
             ?.focus({ preventScroll: true })
         },
         itemActions: (block) => templateLibrary?.itemActions(block),
+        importTemplate: templateStore
+          ? (file, context) => templateLibrary?.importFile?.(file, context)
+          : undefined,
+        importTemplates: templateStore
+          ? (files, context) => templateLibrary?.importFiles?.(files, context)
+          : undefined,
+        exportTemplates: templateStore
+          ? (templates, context) => templateLibrary?.exportTemplates?.(templates, context)
+          : undefined,
       })
     : null
 
@@ -3673,14 +5061,60 @@ ${blockLibraryStyles}
   propsBox.addEventListener('focusout', onFieldComposition)
 
   function onKeyDown(e: KeyboardEvent): void {
-    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || layout.closest('[inert]'))
-      return
+    if (e.defaultPrevented || layout.closest('[inert]')) return
+    const composingKey = e.isComposing || e.keyCode === 229
     const t = e.target as HTMLElement | null
     const dialogOrMenu =
       t instanceof Element && t.closest('dialog, [role="dialog"], [role="menu"], [inert]')
     if (dialogOrMenu && !dialogOrMenu.contains(layout)) return
     const owner = t instanceof Element ? t.closest('.sigil-sdk, .sigil-app') : null
     if (owner && owner !== layout) return
+    if (
+      t &&
+      owner === layout &&
+      isWorkspaceFocusKey(e) &&
+      canOpenEditorDialog() &&
+      !t.closest('[popover],.sigil-style-brush,[data-sigil-brushing]') &&
+      (composingKey || !commands.match(e, makeCtx()))
+    ) {
+      if (composingKey || composingField || canvas.getEditingId()) {
+        e.preventDefault()
+        return
+      }
+      cycleWorkspaceFocus(e, t, [
+        {
+          contains: (target) => canvasColumn.contains(target),
+          focus() {
+            compactLibrary?.collapse()
+            compactSettings?.collapse()
+            setPropertiesView(false)
+            canvas.focusEditingSurface()
+          },
+        },
+        {
+          contains: (target) => layersHeader.contains(target) || layersBox.contains(target),
+          focus() {
+            restoreEditingPanels()
+            compactLibrary?.collapse()
+            setPropertiesView(false)
+            layers.focus()
+            if (!layersBox.contains(layout.ownerDocument.activeElement))
+              focusSettingsElement(layersTitle)
+          },
+        },
+        ...(engine.getSelection()
+          ? [
+              {
+                contains: (target: Element) =>
+                  propsHeader.contains(target) || propsBox.contains(target),
+                focus: () => revealComponentProperties(),
+              },
+            ]
+          : []),
+      ])
+      return
+    }
+    if (composingKey) return
     const field =
       t instanceof HTMLElement &&
       (t.matches('input, textarea, select') ||
@@ -3718,25 +5152,45 @@ ${blockLibraryStyles}
     }
     const cmd = commands.match(e, makeCtx())
     if (!cmd || (field && cmd.id !== 'save')) return
+    if (
+      (cmd.id === 'move-up' || cmd.id === 'move-down') &&
+      (owner !== layout ||
+        !t?.matches(
+          '.sigil-canvas-viewport,.sigil-canvas-overlay,.sigil-selection-toolbar,.sigil-selection-toolbar *',
+        )) &&
+      !opts.commands?.some((command) => command.id === cmd.id)
+    )
+      return
     if (t instanceof Element && t.closest('.sigil-style-brush,[data-sigil-brushing]')) {
       e.preventDefault()
       return
     }
     if (previewing && !hostLabels.has(cmd.id) && cmd.id !== 'save' && cmd.id !== 'edit-history')
       return
-    if ((cmd.id === 'find-replace' || cmd.id === 'command-palette') && owner !== layout) return
+    const paletteCommand = cmd.id === 'command-palette' || cmd.id === 'open-pinned-commands'
+    if (cmd.id === 'open-pinned-commands' && e.repeat) return
+    if ((cmd.id === 'find-replace' || paletteCommand) && owner !== layout) return
     if (
-      cmd.id !== 'command-palette' &&
+      !paletteCommand &&
       t instanceof Element &&
       t.closest(
         '.sigil-layer-search, .sigil-layer-views, .sigil-heading-outline, .sigil-block-pin, .sigil-block-preview, .sigil-blocks-filter-row, .sigil-sdk-block-library-toggle, .sigil-preset-library',
       )
     )
       return
+    const run = () => {
+      void commands.run(cmd.id, makeCtx()).catch(() => {
+        showCommandStatus()
+      })
+    }
+    if (
+      cmd.id === 'paste' &&
+      !opts.commands?.some((command) => command.id === 'paste') &&
+      canvas.deferComponentPaste(e, run)
+    )
+      return
     e.preventDefault()
-    void commands.run(cmd.id, makeCtx()).catch(() => {
-      showCommandStatus()
-    })
+    run()
   }
   document.addEventListener('keydown', onKeyDown)
 
@@ -3754,6 +5208,7 @@ ${blockLibraryStyles}
     translatePreviewNavigation()
     translateFooterActions()
     panelResize.translate()
+    compactResize.translate()
     findButton.textContent = i18n.t('page_text.title')
     imageReviewButton.textContent = i18n.t('page_image_alt.title')
     refreshTemplateButton()
@@ -3794,11 +5249,18 @@ ${blockLibraryStyles}
       destroyed = true
       anchorReferences.destroy()
       linkTargetVisit.destroy()
+      headingReviewVisit.destroy()
+      imageReviewVisit.destroy()
+      contrastReviewVisit.destroy()
+      linkNameReviewVisit.destroy()
+      idReferenceReviewVisit.destroy()
+      pageTextReviewVisit.destroy()
       compareControl.destroy()
       templateDialog?.close()
       if (saveTemplateButton) saveTemplateButton.hidden = true
       paletteButton.disabled = true
       palette?.close()
+      shortcutReference?.close(false)
       commandRecents.destroy()
       commandPins.destroy()
       persistence.destroy()
@@ -3822,10 +5284,13 @@ ${blockLibraryStyles}
       templateLibrary?.destroy()
       compactSettings?.destroy()
       panelResize.destroy()
+      compactResize.destroy()
       compactLibrary?.destroy()
       blocksPanel?.destroy()
       layers.destroy()
       props.destroy()
+      imageInsertion.close()
+      controls.emptyGuide?.destroy()
       stopPreviewBack()
       stopPreviewForward()
       canvas.destroy()

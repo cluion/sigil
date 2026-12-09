@@ -46,7 +46,7 @@ function validValue(value: unknown): value is string {
   return typeof CSS === 'undefined' || CSS.supports('--sigil-preset', declaration)
 }
 
-function decode(raw: unknown): StylePreset | undefined {
+export function decodeStylePreset(raw: unknown): StylePreset | undefined {
   if (!raw || typeof raw !== 'object') return
   const { id, name, device, values, pinned } = raw as Partial<StylePreset>
   if (
@@ -117,7 +117,7 @@ function readEntries(db: IDBDatabase, scope: string): Promise<StylePreset[]> {
     transaction.oncomplete = () => {
       const items: StylePreset[] = []
       for (const raw of request.result) {
-        const preset = decode(raw)
+        const preset = decodeStylePreset(raw)
         if (preset && raw.nameKey === nameKey(preset.name)) items.push(preset)
       }
       resolve(items)
@@ -143,7 +143,7 @@ function commit(db: IDBDatabase, scope: string, change: Mutation): Promise<Style
     }
     const request = store.get([scope, id])
     request.onsuccess = () => {
-      const current = decode(request.result)
+      const current = decodeStylePreset(request.result)
       if (!current) result = { ok: false, reason: 'missing' }
       else if (
         change.type !== 'pin' &&
@@ -359,7 +359,7 @@ export function createStylePresets(
     },
     async add(name: string, device: ResponsiveDevice, values: Style): Promise<StylePresetResult> {
       if (!validName(name)) return { ok: false, reason: 'invalid-name' }
-      const preset = decode({ id: createId(), name, device, values })
+      const preset = decodeStylePreset({ id: createId(), name, device, values })
       return preset ? write({ type: 'add', preset }) : { ok: false, reason: 'invalid-style' }
     },
     async rename(id: string, name: string, expectedName?: string): Promise<StylePresetResult> {

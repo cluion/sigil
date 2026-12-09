@@ -471,9 +471,9 @@ describe('createApp', () => {
     const remove = vi.fn((id: string) => {
       templates = templates.filter((value) => value.id !== id)
     })
-    const prompt = vi.spyOn(window, 'prompt').mockReturnValue('Hero 新版')
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true)
     const mount = document.createElement('div')
+    document.body.append(mount)
     const app = createApp({
       mount,
       doc: emptyDoc(),
@@ -484,17 +484,23 @@ describe('createApp', () => {
     await vi.waitFor(() =>
       expect(mount.querySelector('[aria-label="Hero 範本操作"]')).toBeInstanceOf(HTMLButtonElement),
     )
+    mount.querySelector<HTMLButtonElement>('.sigil-workspace-rail [aria-label="新增區塊"]')!.click()
     expect(mount.querySelector('[aria-label="插入 Text"]')).toBeTruthy()
-    const search = mount.querySelector('.sigil-blocks-panel input') as HTMLInputElement
+    const search = mount.querySelector('.sigil-blocks-panel input[type=search]') as HTMLInputElement
     search.value = 'hero'
     search.dispatchEvent(new Event('input'))
 
     ;(mount.querySelector('[aria-label="Hero 範本操作"]') as HTMLButtonElement).click()
-    ;(document.querySelector('[data-menu-item-id="rename"]') as HTMLButtonElement).click()
+    ;(document.querySelector('[data-menu-item-id="edit-details"]') as HTMLButtonElement).click()
+    const details = document.querySelector<HTMLDialogElement>('.sigil-template-details-dialog')!
+    const name = details.querySelector<HTMLInputElement>('input[required]')!
+    expect(name.value).toBe('Hero')
+    name.value = 'Hero 新版'
+    name.dispatchEvent(new Event('input', { bubbles: true }))
+    details.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
     await vi.waitFor(() =>
       expect(mount.querySelector('[aria-label="Hero 新版 範本操作"]')).toBeTruthy(),
     )
-    expect(prompt).toHaveBeenCalledWith('範本名稱', 'Hero')
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ id: 'hero', label: 'Hero 新版' }))
     expect(search.value).toBe('hero')
 
@@ -506,9 +512,9 @@ describe('createApp', () => {
     expect(confirm).toHaveBeenCalledWith('確定刪除範本「Hero 新版」？')
     expect(remove).toHaveBeenCalledWith('hero')
 
-    prompt.mockRestore()
     confirm.mockRestore()
     app.destroy()
+    mount.remove()
   })
 
   it('畫布換圖沿用素材庫、保留替代文字與 Inspector 分頁，取消和復原維持原圖', async () => {
@@ -584,6 +590,7 @@ describe('createApp', () => {
 
   it('英文 locale 套用 Blocks、Layers 與 Media 主要互動字串', async () => {
     const mount = document.createElement('div')
+    document.body.append(mount)
     const app = createApp({
       mount,
       locale: 'en',
@@ -601,7 +608,7 @@ describe('createApp', () => {
       assets: { list: () => [] },
     })
 
-    const search = mount.querySelector('.sigil-blocks-panel input') as HTMLInputElement
+    const search = mount.querySelector('.sigil-blocks-panel input[type=search]') as HTMLInputElement
     expect(search.placeholder).toBe('Search blocks…')
     expect(search.getAttribute('aria-label')).toBe('Search blocks')
     expect(mount.querySelector('.sigil-block-item')?.getAttribute('aria-label')).toBe('Insert Text')
@@ -613,18 +620,22 @@ describe('createApp', () => {
     expect(rootActions[1]?.getAttribute('aria-label')).toBe('Lock')
     const help = mount.querySelector('button[data-command-id="help"]') as HTMLButtonElement
     help.click()
-    expect(
-      [...mount.querySelectorAll('.sigil-help-panel li')].map((item) => item.textContent),
-    ).toEqual([
-      'Delete / Backspace — Delete',
-      'Ctrl/Cmd+Z — Undo',
-      'Ctrl/Cmd+Shift+Z / Y — Redo',
-      'Ctrl/Cmd+Shift+F — Find and replace',
-      'Ctrl/Cmd+K — Search commands',
-      'Ctrl/Cmd+C / V — Copy / Paste',
-      'Ctrl/Cmd+S — Save',
-    ])
-    help.click()
+    const shortcuts = mount.querySelector<HTMLDialogElement>('.sigil-shortcut-dialog')!
+    expect(shortcuts.open).toBe(true)
+    expect(shortcuts.querySelector('h2')?.textContent).toBe('Keyboard shortcuts')
+    expect([...shortcuts.querySelectorAll('dt')].map((item) => item.textContent)).toEqual(
+      expect.arrayContaining([
+        'Delete',
+        'Undo',
+        'Redo',
+        'Find and replace',
+        'Search commands',
+        'Copy',
+        'Paste',
+        'Save',
+      ]),
+    )
+    shortcuts.dispatchEvent(new Event('cancel', { cancelable: true }))
 
     app.engine.select('image')
     expect([...mount.querySelectorAll('.sigil-tab')].map((tab) => tab.textContent)).toEqual([
@@ -854,7 +865,8 @@ describe('createApp', () => {
     const guide = mount.querySelector('.sigil-empty-canvas') as HTMLElement
     expect(guide).toBeTruthy()
     expect(guide.hidden).toBe(false)
-    expect(guide.textContent).toMatch(/拖|Drag/i)
+    expect(guide.querySelector('h2')?.textContent).toBe('開始編排頁面')
+    expect(guide.querySelector('button')?.textContent).toBe('加入第一張圖片')
 
     app.engine.insert('r', { id: 't1', type: 'text', content: 'hello' })
     expect(guide.hidden).toBe(true)
@@ -1041,9 +1053,10 @@ describe('createApp', () => {
     app.destroy()
   })
 
-  it('圖層右鍵選單套用暗色主題並執行上移', () => {
+  it('圖層右鍵選單套用暗色主題並執行上移', async () => {
     const onSelect = vi.fn()
     const mount = document.createElement('div')
+    document.body.append(mount)
     const app = createApp({
       mount,
       theme: 'dark',
@@ -1060,6 +1073,11 @@ describe('createApp', () => {
       },
       hooks: { onSelect },
     })
+    await vi.waitFor(() =>
+      expect(
+        mount.querySelector('iframe')?.contentDocument?.querySelector('[data-sigil-id="b"]'),
+      ).toBeTruthy(),
+    )
     const row = mount.querySelector('.sigil-layer-row[data-layer-id="b"]') as HTMLElement
 
     row.dispatchEvent(
@@ -1076,6 +1094,7 @@ describe('createApp', () => {
     expect(app.engine.getTree().children?.map((node) => node.id)).toEqual(['b', 'a'])
     expect(document.querySelector('.sigil-context-menu')).toBeNull()
     app.destroy()
+    mount.remove()
   })
 
   it('theme 初始值套 class，切換鈕循環三態（auto→light→dark→auto）', () => {
@@ -1139,7 +1158,7 @@ describe('createApp', () => {
       const structure = rail.querySelector<HTMLButtonElement>('[aria-label="頁面結構"]')!
       const add = rail.querySelector<HTMLButtonElement>('[aria-label="新增區塊"]')!
       const library = left.querySelector<HTMLElement>('.sigil-block-library')!
-      const search = library.querySelector<HTMLInputElement>('input')!
+      const search = library.querySelector<HTMLInputElement>('input[type=search]')!
       expect(left.querySelector('[role="tree"]')).toBeTruthy()
       expect(left.contains(navigation)).toBe(true)
       expect(right.querySelector('[role="tree"]')).toBeNull()
@@ -1147,7 +1166,10 @@ describe('createApp', () => {
       expect(library.hidden).toBe(true)
       structure.click()
       expect(left.hidden).toBe(true)
-      mount.querySelector<HTMLButtonElement>('.sigil-empty-canvas button')!.click()
+      const addFirst = [
+        ...mount.querySelectorAll<HTMLButtonElement>('.sigil-empty-canvas button'),
+      ].find((button) => button.textContent === '加入第一個區塊')!
+      addFirst.click()
       expect(left.hidden).toBe(false)
       expect(library.hidden).toBe(false)
       expect(document.activeElement).toBe(search)
@@ -1160,9 +1182,7 @@ describe('createApp', () => {
       expect(right.querySelector<HTMLInputElement>('.sigil-inspector-body input')?.value).toBe(
         'hello',
       )
-      search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
       expect(library.hidden).toBe(true)
-      expect(document.activeElement).toBe(add)
       expect(left.querySelector('[role="treeitem"][aria-selected="true"]')).toBeTruthy()
       add.click()
       expect(search.value).toBe('text')
@@ -1632,10 +1652,14 @@ describe('createApp', () => {
       expect(app.engine.getHistory()).toEqual(history)
       expect(app.toJSON().root.children?.[0]?.content).toBe('秋季展覽')
       button('快捷鍵').click()
-      edit.dispatchEvent(
-        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
-      )
-      expect(mount.querySelector<HTMLElement>('.sigil-help-panel')!.hidden).toBe(true)
+      const shortcuts = mount.querySelector<HTMLDialogElement>('.sigil-shortcut-dialog')!
+      expect(shortcuts.open).toBe(true)
+      shortcuts
+        .querySelector('input')!
+        .dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        )
+      expect(shortcuts.isConnected).toBe(false)
       expect(mount.querySelector('.sigil-app')?.getAttribute('data-mode')).toBe('preview')
       edit.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),

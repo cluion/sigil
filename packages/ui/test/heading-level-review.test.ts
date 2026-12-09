@@ -8,8 +8,11 @@ import { describe, expect, it } from 'vitest'
 import {
   applyHeadingLevel,
   createHeadingLevelPreview,
+  createHeadingOutlinePreview,
+  createSelectedHeadingPreview,
   createSectionHeadingPreview,
   inspectHeadingLevels,
+  readSelectedHeadingLevels,
   readSectionHeadingLevels,
   sameHeadingLevelIssue,
 } from '../src/heading-level-review.js'
@@ -32,6 +35,40 @@ const ids = (tree: ComponentNode, device: ResponsiveDevice = 'desktop') =>
   inspectHeadingLevels(tree, device).issues.map((i) => i.id)
 
 describe('標題層級校稿', () => {
+  it('大綱依裝置預覽父層與縮排，並在宿主管理的內容處結束', () => {
+    const tree = root(
+      text('title', 'h1'),
+      { ...text('wide', 'h2'), hiddenOn: ['mobile'] },
+      text('selected', 'h4'),
+      text('later', 'h5'),
+      { ...box('host'), shortcode: { name: 'programme', props: {} } },
+      text('after-host', 'h4'),
+    )
+    const desktop = createHeadingOutlinePreview(tree, 'desktop', 'selected')!
+    const mobile = createHeadingOutlinePreview(tree, 'mobile', 'selected')!
+    expect(desktop()).toMatchObject({
+      parent: { id: 'wide' },
+      rows: [
+        { id: 'title', depth: 0 },
+        { id: 'wide', depth: 1 },
+        { id: 'selected', level: 4, depth: 2, current: true },
+        { id: 'later', depth: 3 },
+      ],
+    })
+    expect(desktop(2)).toMatchObject({
+      parent: { id: 'title' },
+      rows: [
+        { id: 'title', depth: 0 },
+        { id: 'wide', depth: 1 },
+        { id: 'selected', level: 2, depth: 1, current: true },
+        { id: 'later', depth: 2 },
+      ],
+    })
+    expect(mobile().parent?.id).toBe('title')
+    expect(createHeadingOutlinePreview(tree, 'mobile', 'wide')).toBeUndefined()
+    expect(createHeadingOutlinePreview(tree, 'desktop', 'after-host')!().parent).toBeUndefined()
+  })
+
   it('預覽整節標題相對層級，指出只在手機新增跳級的章節', () => {
     const tree = root(
       text('top', 'h1'),
@@ -59,6 +96,39 @@ describe('標題層級校稿', () => {
     }
     expect(createSectionHeadingPreview(scope, resolver)(3)).toBeUndefined()
     expect(readSectionHeadingLevels(tree, 'workshop', 'next')).toBeUndefined()
+  })
+
+  it('只預覽所選的原生標題，略過已是目標層級的項目並找出新增跳級', () => {
+    const engine = engineFor(
+      text('top', 'h1'),
+      { ...text('wide', 'h2'), hiddenOn: ['mobile'] },
+      { ...text('morning', 'h2'), children: [text('emphasis', 'em')] },
+      text('note', 'p'),
+      text('evening', 'h3'),
+      { ...text('locked', 'h2'), locked: true },
+      { ...text('custom', 'h2'), attributes: { 'aria-level': '4' } },
+    )
+    const tree = engine.getTree()
+    const scope = readSelectedHeadingLevels(tree, tree.id, ['evening', 'morning'])!
+    expect(scope.headings.map(({ node }) => node.id)).toEqual(['morning', 'evening'])
+    const preview = createSelectedHeadingPreview(scope)
+    expect(preview(7)).toBeUndefined()
+    const plan = preview(3)!
+    expect(plan).toEqual({
+      updates: new Map([['morning', 3]]),
+      impacts: [{ id: 'morning', title: 'morningemphasis', level: 3, devices: ['mobile'] }],
+    })
+    expect(engine.getTree()).toBe(tree)
+    for (const id of ['note', 'locked', 'custom', 'missing'])
+      expect(readSelectedHeadingLevels(tree, tree.id, ['morning', id])).toBeUndefined()
+    expect(engine.updateHeadingLevels?.(tree, plan.updates)).toBe(true)
+    const changed = engine.getTree()
+    expect(findNode(changed, 'morning')?.tagName).toBe('h3')
+    expect(findNode(changed, 'emphasis')).toBe(findNode(tree, 'emphasis'))
+    expect(findNode(changed, 'note')).toBe(findNode(tree, 'note'))
+    expect(engine.updateHeadingLevels?.(tree, plan.updates)).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toEqual(tree)
   })
 
   it('逐裝置核對相鄰標題，忽略返回上層及同層章節', () => {
@@ -231,7 +301,7 @@ describe('標題層級校稿', () => {
     expect(findNode(engine.getTree(), 'notes')?.content).toBe('新增說明')
   })
 
-  it('依下一標題分組預告新跳級的裝置，保留既有文件與歷史', () => {
+  it('預覽本標題跨裝置結果，以及下一標題新出現或擴大的跳級', () => {
     const engine = engineFor(
       text('page-title', 'h1'),
       { ...text('wide-section', 'h2'), hiddenOn: ['mobile'] },
@@ -250,13 +320,30 @@ describe('標題層級校稿', () => {
       },
     })
     expect(checks).toBe(0)
-    expect(preview('edited', 2)).toEqual([
+    const proposal = preview('edited', 2)
+    expect(proposal.outcomes).toEqual([
+      { device: 'desktop', status: 'continuous' },
+      { device: 'tablet', status: 'continuous' },
+      { device: 'mobile', status: 'resolved' },
+    ])
+    expect(proposal.impacts).toEqual([
       { id: 'next-wide', title: '版畫示範', level: 4, devices: ['desktop', 'tablet'] },
+      { id: 'next-mobile', title: '交通資訊', level: 5, devices: ['mobile'], worsened: true },
     ])
     const visited = checks
     expect(visited).toBeGreaterThan(0)
-    expect(preview('edited', 3)).toEqual([])
-    expect(preview('edited', 5)).toEqual([])
+    expect(preview('edited', 3).impacts).toEqual([])
+    const tooDeep = preview('edited', 5)
+    expect(tooDeep.impacts).toEqual([])
+    expect(tooDeep.outcomes).toEqual([
+      { device: 'desktop', status: 'introduced', suggestedLevel: 3 },
+      { device: 'tablet', status: 'introduced', suggestedLevel: 3 },
+      { device: 'mobile', status: 'remaining', suggestedLevel: 2 },
+    ])
+    expect(preview('next-wide', 3).outcomes).toContainEqual({
+      device: 'mobile',
+      status: 'notVisible',
+    })
     expect(checks).toBe(visited)
     expect(engine.getTree()).toBe(tree)
     expect(engine.canUndo()).toBe(false)
@@ -265,7 +352,7 @@ describe('標題層級校稿', () => {
     expect(ids(engine.getTree(), 'mobile')).toEqual(['next-mobile'])
   })
 
-  it('未知輸出會截斷預覽，回到上層與原來就有的跳級不會重複提示', () => {
+  it('未知輸出會截斷預覽，回到上層不會提示跳級', () => {
     const unknown = {
       ...box('host'),
       type: 'rich-text',
@@ -280,11 +367,24 @@ describe('標題層級校稿', () => {
       text('old', 'h6'),
     )
     const preview = createHeadingLevelPreview(tree)
-    expect(preview('sub', 1)).toEqual([
+    expect(preview('sub', 1).impacts).toEqual([
       { id: 'detail', title: 'detail', level: 4, devices: ['mobile'] },
     ])
-    expect(preview('same', 1)).toEqual([])
-    expect(preview('return', 1)).toEqual([])
+    expect(preview('detail', 6).outcomes).toEqual([
+      { device: 'desktop', status: 'unknown' },
+      { device: 'tablet', status: 'unknown' },
+      { device: 'mobile', status: 'introduced', suggestedLevel: 4 },
+    ])
+    expect(preview('same', 1).impacts).toEqual([])
+    expect(preview('return', 1).impacts).toEqual([
+      {
+        id: 'old',
+        title: 'old',
+        level: 6,
+        devices: ['desktop', 'tablet', 'mobile'],
+        worsened: true,
+      },
+    ])
   })
 
   it('同一個下一標題在不同裝置內文不同時可辨認各版本', () => {
@@ -295,7 +395,7 @@ describe('標題層級校稿', () => {
       ],
     }
     const preview = createHeadingLevelPreview(root(text('main', 'h1'), text('edit', 'h3'), next))
-    expect(preview('edit', 2)).toEqual([
+    expect(preview('edit', 2).impacts).toEqual([
       { id: 'shared', title: '場次與報名', level: 4, devices: ['desktop', 'tablet'] },
       { id: 'shared', title: '場次', level: 4, devices: ['mobile'] },
     ])

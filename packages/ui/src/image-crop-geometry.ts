@@ -1,3 +1,17 @@
+import type { Style } from '@cluion/sigil-core'
+
+export const imageFramingRatios = ['1 / 1', '4 / 3', '16 / 9', '3 / 4'] as const
+
+export function heightLimitOverrides(style: Style): Style {
+  const overrides: Style = {}
+  const min = style['min-height']?.trim().toLowerCase()
+  const max = style['max-height']?.trim().toLowerCase()
+  if (min && !['auto', 'initial', 'unset'].includes(min) && !/^0+(?:\.0+)?(?:[a-z]+|%)?$/.test(min))
+    overrides['min-height'] = '0'
+  if (max && !['none', 'initial', 'unset'].includes(max)) overrides['max-height'] = 'none'
+  return overrides
+}
+
 export interface ImageSize {
   width: number
   height: number
@@ -72,6 +86,29 @@ export function getImageCrop(
   }
 }
 
+/** Visible fraction of an image for a supported object-fit and percentage position. */
+export function getImageObjectCrop(
+  source: ImageSize,
+  frame: ImageSize,
+  fit: string,
+  position: string,
+): ImageCrop | undefined {
+  const focus = parseImageFocus(position)
+  if (!focus || !validSize(source) || !validSize(frame)) return
+  const full = { left: 0, top: 0, width: 1, height: 1 }
+  if (fit === 'cover') return getImageCrop(source, frame, fit, focus) ?? full
+  if (fit === 'contain' || fit === 'fill' || fit === 'scale-down') return full
+  if (fit !== 'none') return
+  const width = Math.min(1, frame.width / source.width)
+  const height = Math.min(1, frame.height / source.height)
+  return {
+    left: (1 - width) * (focus.x / 100),
+    top: (1 - height) * (focus.y / 100),
+    width,
+    height,
+  }
+}
+
 function panAxis(visible: number, frame: number, position: number, delta: number): number {
   if (visible === 1 || delta === 0) return position
   // CSS aligns the object by a percentage of the unused space, which is negative for cover.
@@ -92,5 +129,21 @@ export function panImageCrop(
   return {
     x: panAxis(crop.width, preview.width, start.x, dx),
     y: panAxis(crop.height, preview.height, start.y, dy),
+  }
+}
+
+/** Convert a crop window's top-left position on the source thumbnail to object-position. */
+export function focusFromCropOrigin(
+  crop: ImageCrop,
+  current: FocusPoint,
+  origin: FocusPoint,
+): FocusPoint {
+  function align(offset: number, visible: number, position: number) {
+    if (visible >= 0.9995) return position
+    return Math.round(Math.max(0, Math.min(1, offset / (1 - visible))) * 1000) / 10
+  }
+  return {
+    x: align(origin.x, crop.width, current.x),
+    y: align(origin.y, crop.height, current.y),
   }
 }

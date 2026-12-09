@@ -21,6 +21,95 @@ const section: ComponentNode = {
 }
 
 describe('device visibility', () => {
+  it('updates matching ancestors and descendants across branches in one reversible edit', () => {
+    const child: ComponentNode = { id: 'inner', type: 'text', hiddenOn: ['mobile', 'tablet'] }
+    const root: ComponentNode = {
+      id: 'page',
+      type: 'section',
+      children: [
+        { id: 'outer', type: 'section', hiddenOn: ['mobile'], children: [child] },
+        { id: 'other', type: 'section', children: [{ id: 'peer', type: 'text', hidden: true }] },
+        {
+          id: 'locked',
+          type: 'section',
+          locked: true,
+          children: [{ id: 'locked-child', type: 'text' }],
+        },
+      ],
+    }
+    const engine = createEngine({ doc: { version: 1, root } })
+    const ids = ['inner', 'peer', 'outer']
+    const apply = engine.updateLayersVisibility!
+    for (const invalid of ['locked-child', 'missing', 'page', 'inner']) {
+      expect(apply(root, [...ids, invalid], { devices: { mobile: true } })).toBe(0)
+      expect(engine.getTree()).toBe(root)
+    }
+    const patches: string[][] = []
+    engine.subscribe((event) => {
+      if (event.type === 'tree' && event.visibilityChanges)
+        patches.push(event.visibilityChanges.patches.map(({ id }) => id))
+    })
+    engine.select('inner')
+    expect(apply(root, ids, { devices: { mobile: true } })).toBe(3)
+    const changed = engine.getTree()
+    expect(changed.children?.[0]?.hiddenOn).toBeUndefined()
+    expect(changed.children?.[0]?.children?.[0]?.hiddenOn).toEqual(['tablet'])
+    expect(changed.children?.[1]?.children?.[0]?.hiddenOn).toEqual(['desktop', 'tablet'])
+    expect(changed.children?.[2]).toBe(root.children?.[2])
+    expect(engine.getSelection()).toBe('inner')
+    expect(engine.getHistory().entries).toHaveLength(2)
+    expect(apply(root, ids, { hidden: true })).toBe(0)
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+    engine.redo()
+    expect(engine.getTree()).toBe(changed)
+    expect(patches).toEqual(Array.from({ length: 3 }, () => ['outer', 'inner', 'peer']))
+    engine.destroy()
+  })
+
+  it('preserves individual device settings while setting and clearing the overall override', () => {
+    const tabletHidden: ComponentNode = { id: 'tablet', type: 'text', hiddenOn: ['tablet'] }
+    const mobileHidden: ComponentNode = { id: 'mobile', type: 'text', hiddenOn: ['mobile'] }
+    const root: ComponentNode = {
+      id: 'page',
+      type: 'section',
+      children: [tabletHidden, mobileHidden, { ...section, locked: true }],
+    }
+    const engine = createEngine({ doc: { version: 1, root } })
+    const apply = engine.updateLayerVisibility!
+    const ids = [tabletHidden.id, mobileHidden.id]
+    expect(apply(root, 'page', [...ids, section.id], { hidden: true })).toBe(0)
+    expect(engine.getTree()).toBe(root)
+    expect(apply(root, 'page', ids, { hidden: true })).toBe(2)
+    const hidden = engine.getTree()
+    expect(hidden.children?.slice(0, 2)).toEqual([
+      { ...tabletHidden, hidden: true },
+      { ...mobileHidden, hidden: true },
+    ])
+    expect(apply(hidden, 'page', ids, { hidden: true })).toBe(0)
+    expect(apply(root, 'page', ids, { hidden: false })).toBe(0)
+    expect(apply(hidden, 'page', ids, { hidden: false, devices: { desktop: false } })).toBe(2)
+    const restored = engine.getTree()
+    expect(restored.children?.slice(0, 2)).toEqual([
+      { ...tabletHidden, hiddenOn: ['desktop', 'tablet'] },
+      { ...mobileHidden, hiddenOn: ['desktop', 'mobile'] },
+    ])
+    expect(restored.children?.[2]).toBe(root.children?.[2])
+    expect(engine.getHistory().entries.map((entry) => entry.kind)).toEqual([
+      'initial',
+      'visibility',
+      'visibility',
+    ])
+    engine.undo()
+    expect(engine.getTree()).toBe(hidden)
+    engine.undo()
+    expect(engine.getTree()).toBe(root)
+    engine.redo()
+    engine.redo()
+    expect(engine.getTree()).toBe(restored)
+    engine.destroy()
+  })
+
   it('applies independent device choices to siblings and updates mounted elements through undo and redo', () => {
     const hidden: ComponentNode = { id: 'link', type: 'text', hidden: true }
     const note: ComponentNode = { id: 'note', type: 'text' }

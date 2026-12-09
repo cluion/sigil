@@ -77,7 +77,7 @@ it('applies reviewed sources atomically and restores their attributes in one his
   expect(engine.getTree()).toBe(updated)
 })
 
-it('saves a focus override on the edited image with its mobile source in one undo step', () => {
+it('saves alternative text and focus on the edited image with its mobile source in one undo step', () => {
   const root: ComponentNode = {
     id: 'picture',
     type: 'section',
@@ -118,17 +118,35 @@ it('saves a focus override on the edited image with its mobile source in one und
     expect(engine.getTree()).toBe(root)
     expect(engine.canUndo()).toBe(false)
   }
+  for (const alt of [
+    { imageId: 'phone', value: 'An unrelated description' },
+    { imageId: 'photo', value: '   ' },
+  ]) {
+    expect(
+      engine.replaceImageSourceWithAlt!(root, '/old.webp', '/new.webp', ['phone', 'srcset'], alt),
+    ).toBe(false)
+    expect(engine.getTree()).toBe(root)
+    expect(engine.canUndo()).toBe(false)
+  }
 
   const events: EngineEvent[] = []
   engine.subscribe((event) => events.push(event))
   expect(
-    engine.replaceImageSources!(root, '/old.webp', '/new.webp', targets, {
-      device: 'mobile',
-      positions: new Map([['photo', { x: 25, y: 80 }]]),
-    }),
+    engine.replaceImageSourceWithAlt!(
+      root,
+      '/old.webp',
+      '/new.webp',
+      ['phone', 'srcset'],
+      { imageId: 'photo', value: 'A tabletop printmaking press' },
+      { device: 'mobile', positions: new Map([['photo', { x: 25, y: 80 }]]) },
+    ),
   ).toBe(true)
   const edited = engine.getTree()
   const updated = findNode(edited, 'photo')!
+  expect(updated.attributes).toEqual({
+    src: '/wide.webp',
+    alt: 'A tabletop printmaking press',
+  })
   expect(updated.style).toBe(root.children![1]!.style)
   expect(updated.responsiveStyles?.mobile).toEqual({ width: '100%', 'object-position': '25% 80%' })
   expect(findNode(edited, 'phone')?.attributes?.srcset).toBe('/new.webp')
@@ -139,6 +157,7 @@ it('saves a focus override on the edited image with its mobile source in one und
         from: root,
         patches: [
           { type: 'update', id: 'phone', attrs: { srcset: '/new.webp' } },
+          { type: 'update', id: 'photo', attrs: { alt: 'A tabletop printmaking press' } },
           expect.objectContaining({ id: 'photo', responsiveStyles: updated.responsiveStyles }),
         ],
       }),
@@ -148,5 +167,20 @@ it('saves a focus override on the edited image with its mobile source in one und
   expect(engine.getTree()).toBe(root)
   expect(engine.canUndo()).toBe(false)
   engine.redo()
+  expect(engine.getTree()).toBe(edited)
+  expect(
+    engine.replaceImageSourceWithAlt!(
+      edited,
+      '/new.webp',
+      '/decorative.webp',
+      ['phone', 'srcset'],
+      {
+        imageId: 'photo',
+        value: '',
+      },
+    ),
+  ).toBe(true)
+  expect(findNode(engine.getTree(), 'photo')?.attributes?.alt).toBe('')
+  engine.undo()
   expect(engine.getTree()).toBe(edited)
 })

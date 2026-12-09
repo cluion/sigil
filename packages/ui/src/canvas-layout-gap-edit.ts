@@ -5,6 +5,7 @@ import {
   type ReactiveI18n,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
+import { createCanvasGapHandles, gapHandleCss } from './canvas-gap-handles.js'
 import {
   createLayoutStylePreview,
   keepLayoutPreviewInFrame,
@@ -12,16 +13,24 @@ import {
 } from './canvas-layout-preview.js'
 import { findComponentPath } from './component-path.js'
 import { uiText } from './i18n.js'
-import { createLayoutGapPatch, isLayoutGapValue, layoutGapAxes } from './layout-gap.js'
+import {
+  createLayoutGapPatch,
+  isLayoutGapValue,
+  layoutGapAxes,
+  layoutGapDirection,
+} from './layout-gap.js'
 
 export const gapEditorCss = `
+${gapHandleCss}
 .sigil-guide-gap-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; pointer-events:auto; }
 .sigil-guide-gap-form > :is(p,footer,fieldset) { grid-column:1/-1; }
 .sigil-guide-gap-form p { color:var(--sigil-color-muted,#475569); }
 .sigil-guide-gap-presets { min-inline-size:0; border:0; margin:0; padding:0; }
-.sigil-guide-gap-presets legend { margin-block-end:4px; padding:0; }
+.sigil-guide-gap-presets legend { position:absolute; inline-size:1px; block-size:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.sigil-guide-gap-preset-scope { display:flex; align-items:center; gap:8px; margin-block-end:4px; }
+.sigil-guide-gap-preset-scope select { flex:1; min-inline-size:0; max-inline-size:11rem; min-block-size:32px; margin-inline-start:auto; }
 .sigil-guide-gap-preset-row { display:flex; flex-wrap:wrap; gap:4px; }
-.sigil-guide-gap-preset-row button { flex:1 0 36px; padding-inline:4px; }
+.sigil-guide-gap-preset-row button { flex:1 0 36px; padding-inline:4px; white-space:nowrap; }
 .sigil-guide-gap-preset-row button[aria-pressed=true] {
   color:var(--sigil-color-accent,#4f46e5); border-color:currentColor;
   background:var(--sigil-color-accent-soft,#eef2ff);
@@ -35,15 +44,24 @@ export const gapEditorCss = `
 .sigil-guide-gap-form [hidden] { display:none; }
 @media (pointer:coarse),(max-width:520px) {
   .sigil-guide-gap-preset-row button { flex-basis:44px; }
-  .sigil-guide-gap-form input { min-height:44px; font-size:16px; }
+  .sigil-guide-gap-form input,.sigil-guide-gap-preset-scope select { min-height:44px; font-size:16px; }
 }
 `
 
 const copy = {
   title: ['調整間距', 'Adjust gaps'],
-  presets: ['等距預設（px）', 'Equal gap presets (px)'],
+  presets: ['間距預設（px）', 'Gap presets (px)'],
+  preset_scope: ['預設套用至', 'Apply presets to'],
+  preset_both: ['列距與欄距', 'Both gaps'],
+  preset_single: ['{axis}預設', '{axis} presets'],
   row: ['列間距', 'Row gap'],
   column: ['欄間距', 'Column gap'],
+  drag_row: ['畫布列間距', 'Row gap on canvas'],
+  drag_column: ['畫布欄間距', 'Column gap on canvas'],
+  drag_hint: [
+    '拖曳或按方向鍵微調。按住 Shift 時，每次按鍵調整 10 px。',
+    'Drag or use the arrow keys. Hold Shift to adjust by 10 px.',
+  ],
   apply: ['套用間距', 'Apply gaps'],
   cancel: ['取消', 'Cancel'],
   inherit: ['預覽沿用上層', 'Preview inherited gaps'],
@@ -86,7 +104,11 @@ export function editableLayoutContainer(
   )
 }
 
-export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
+export function openCanvasGapEditor(
+  options: CanvasLayoutEditorOptions,
+  iframe: HTMLIFrameElement,
+  measuredDirection?: 'x' | 'y',
+) {
   const { engine, mount, element, device, i18n } = options
   const id = element.dataset.sigilId
   if (!id || !editableLayoutContainer(engine, id, device)) return
@@ -112,6 +134,7 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
   form.setAttribute('aria-label', t('title'))
   let closed = false
   let inheriting = false
+  const controls: { handles?: ReturnType<typeof createCanvasGapHandles> } = {}
   const fields = layoutGapAxes.map((axis) => {
     const property = `${axis}-gap` as const
     const field = doc.createElement('div')
@@ -136,25 +159,54 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
     form.append(field)
     return { field, axis, property, initial, input, error }
   })
+  const editable = fields.filter(({ input }) => !input.disabled)
+  const writingMode =
+    measuredDirection && element.ownerDocument.defaultView?.getComputedStyle(element).writingMode
+  const measuredField = writingMode
+    ? editable.find(({ axis }) => layoutGapDirection(axis, writingMode) === measuredDirection)
+    : undefined
   const presets = doc.createElement('fieldset')
   presets.className = 'sigil-guide-gap-presets'
   const presetLabel = doc.createElement('legend')
   presetLabel.textContent = t('presets')
+  const scopeLabel = doc.createElement('div')
+  scopeLabel.className = 'sigil-guide-gap-preset-scope'
+  const scope = editable.length > 1 ? doc.createElement('select') : undefined
+  if (scope) {
+    const label = doc.createElement('label')
+    scope.id = label.htmlFor = 'sigil-gap-preset-scope-' + createId()
+    scope.className = 'sigil-input'
+    label.textContent = t('preset_scope')
+    const both = doc.createElement('option')
+    both.value = 'both'
+    both.textContent = t('preset_both')
+    scope.append(both)
+    for (const { axis } of editable) {
+      const option = doc.createElement('option')
+      option.value = axis
+      option.textContent = t(axis)
+      scope.append(option)
+    }
+    scope.value = measuredField?.axis ?? 'both'
+    scope.addEventListener('change', syncPresets)
+    scopeLabel.append(label, scope)
+  } else if (editable[0]) {
+    scopeLabel.textContent = t('preset_single').replace('{axis}', t(editable[0].axis))
+  }
   const presetRow = doc.createElement('div')
   presetRow.className = 'sigil-guide-gap-preset-row'
-  presets.append(presetLabel, presetRow)
+  presets.append(presetLabel, scopeLabel, presetRow)
   const presetButtons: { button: HTMLButtonElement; value: string }[] = []
-  if (fields.every(({ input }) => !input.disabled)) {
+  if (editable.length) {
     for (const size of [0, 8, 16, 24, 32]) {
       const value = size + 'px'
       if (!supported(value)) continue
       const button = doc.createElement('button')
       button.type = 'button'
       button.className = 'sigil-btn sigil-btn--ghost'
-      button.textContent = String(size)
-      button.setAttribute('aria-label', size + ' px')
+      button.textContent = size + ' px'
       button.addEventListener('click', () => {
-        for (const { input } of fields) input.value = value
+        for (const { input } of presetFields()) input.value = value
         update()
       })
       presetRow.append(button)
@@ -191,6 +243,7 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
   function close(restoreFocus = false) {
     if (closed) return
     closed = true
+    controls.handles?.destroy()
     draft?.destroy()
     form.remove()
     options.onClose(restoreFocus)
@@ -226,6 +279,19 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
     }
     return { gaps, invalid }
   }
+  function presetFields() {
+    return !scope || scope.value === 'both'
+      ? editable
+      : editable.filter(({ axis }) => axis === scope.value)
+  }
+  function syncPresets() {
+    const targets = presetFields()
+    for (const { button, value } of presetButtons) {
+      const selected =
+        targets.length > 0 && targets.every(({ input }) => input.value.trim() === value)
+      button.setAttribute('aria-pressed', String(selected))
+    }
+  }
   function update(error?: 'failed' | 'protected') {
     if (!draft?.valid()) return close()
     for (const { field } of fields) field.hidden = inheriting
@@ -243,17 +309,17 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
       apply.disabled = false
     } else {
       const { gaps, invalid } = values()
-      for (const { button, value } of presetButtons) {
-        const selected = fields.every(({ input }) => input.value.trim() === value)
-        button.setAttribute('aria-pressed', String(!invalid && selected))
-      }
+      syncPresets()
       draft.show(gaps)
       apply.disabled = invalid || Object.keys(gaps).length === 0
     }
     keepLayoutPreviewInFrame(element)
+    controls.handles?.schedule()
     options.onPreview()
   }
-  form.addEventListener('input', () => update())
+  form.addEventListener('input', (event) => {
+    if (event.target !== scope) update()
+  })
   inherit.addEventListener('click', () => {
     if (!draft.valid()) return close()
     if (inheriting) {
@@ -295,15 +361,31 @@ export function openCanvasGapEditor(options: CanvasLayoutEditorOptions) {
 
   update()
   mount.append(form)
+  controls.handles = createCanvasGapHandles({
+    iframe,
+    element,
+    form,
+    panel: mount,
+    fields: fields.map(({ axis, input }) => ({ axis, input, name: t(`drag_${axis}`) })),
+    hint: t('drag_hint'),
+    canInteract: () =>
+      !closed &&
+      !inheriting &&
+      !draft.comparison.showingOriginal &&
+      !mount.hidden &&
+      !mount.hasAttribute('data-guide-switching') &&
+      draft.valid(),
+    acceptsValue: supported,
+    onChange: update,
+    onClose: () => close(true),
+  })
   keepLayoutPreviewInFrame(element)
   const compact = doc.defaultView?.matchMedia?.('(pointer:coarse),(max-width:520px)').matches
   const firstPreset =
     presetButtons.find(({ button }) => button.getAttribute('aria-pressed') === 'true')?.button ??
     presetButtons[0]?.button
   const first =
-    (compact ? firstPreset : undefined) ??
-    fields.find(({ input }) => !input.disabled)?.input ??
-    cancel
+    measuredField?.input ?? (compact ? firstPreset : undefined) ?? editable[0]?.input ?? cancel
   first.focus({ preventScroll: true })
   return {
     form,

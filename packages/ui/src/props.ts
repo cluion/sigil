@@ -2,21 +2,34 @@ import type {
   AssetStore,
   Engine,
   I18n,
+  PageLinkCatalog,
   PropSchema,
   ResponsiveDevice,
   RichTextResolver,
 } from '@cluion/sigil-core'
 import { findNode, type ComponentNode } from '@cluion/sigil-core'
 import { createComponentHeading } from './component-heading.js'
+import type { CanvasHandle } from './canvas.js'
 import { createListFields } from './list-fields.js'
+import { createSelectOptionsButton } from './select-option-editor.js'
+import { createFormSubmissionButton } from './form-submission-settings.js'
+import { createNativeInputSettingsButton } from './native-input-settings.js'
+import { createRadioGroupSettingsButton } from './radio-group-settings.js'
+import { createNavigationSettingsButton } from './navigation-settings.js'
 import type { CreateEventAgendaItem } from './event-agenda-fields.js'
 import type { CreateContactDetail } from './contact-fields.js'
 import type { CreateQuotation } from './quotation-fields.js'
 import { createFAQFields, createFAQTools, type FAQEditingOptions } from './faq-fields.js'
 import { createColorField, type PageColorFieldAction } from './color-field.js'
+import type { ColorPins } from './color-pins.js'
 import { createTypographyFields, preserveTypographyFocus } from './typography-fields.js'
 import { createSizeFields, preserveSizeFocus } from './size-fields.js'
-import { createDeviceVisibilityField, preserveDeviceVisibilityFocus } from './device-visibility.js'
+import { createAuthoredVisibilityFields, createDisplayStyleField } from './display-style-field.js'
+import {
+  createDeviceVisibilityField,
+  focusDeviceVisibility,
+  preserveDeviceVisibilityFocus,
+} from './device-visibility.js'
 import type { AcceptsTypographyValue } from './typography.js'
 import {
   bindBoxShorthand,
@@ -36,6 +49,14 @@ import { createAlbumPhotoActions } from './album-order-dialog.js'
 import type { FigureCaptionOptions } from './figure-caption.js'
 import { createImageLinkField } from './image-link-field.js'
 import { createLinkFields, supportsLinkSettings } from './link-fields.js'
+import {
+  createKeyboardFocusRingField,
+  preserveKeyboardFocusRingField,
+} from './keyboard-focus-ring-field.js'
+import {
+  createInteractionFeedbackField,
+  preserveInteractionFeedbackFocus,
+} from './interaction-feedback-field.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import type { LinkTargetViewport } from './link-target-reveal.js'
 import { createPropForm, type PropFormHandle } from './form.js'
@@ -48,11 +69,14 @@ import {
   type PrepareStyleBrush,
   type StylePresetCommands,
 } from './style-transfer.js'
-import { mountStyleSearch, type StyleSearchField } from './style-search.js'
+import {
+  mountStyleSearch,
+  type StyleSearchField,
+  type StyleSearchPreferences,
+} from './style-search.js'
 import type { DeclarationComparisonSession } from './device-declaration-comparison.js'
 import { mountDeviceStyleDeclarations } from './device-style-declarations.js'
 import {
-  clearDeviceStyles,
   decorateStyleControl,
   deviceLabel,
   getDeviceStyleValue,
@@ -69,6 +93,8 @@ export interface PropsPanelOptions {
   preparePageImageLocation?: PreparePageImageLocation
   /** 同一引擎的編輯畫布，供預覽批次變更或直接刷樣式。 */
   canvasFrame?: HTMLIFrameElement
+  previewForm?: CanvasHandle['previewForm']
+  previewInteractionFeedback?: CanvasHandle['previewInteractionFeedback']
   acceptsStyleDeclaration?(property: string, value: string): boolean
   /** 開始刷樣式前暫時收起面板，可回傳在確認或取消後還原面板的函式。 */
   prepareStyleBrush?: PrepareStyleBrush
@@ -82,10 +108,12 @@ export interface PropsPanelOptions {
   /** 檢查色值是否可在宿主儲存。 */
   acceptsColorValue?: (value: string) => boolean
   pageColorAction?: PageColorFieldAction
+  colorPins?: ColorPins
   /** 檢查通過瀏覽器語法驗證的自訂欄寬是否可在宿主儲存。 */
   acceptsCustomGridTracks?: (value: string) => boolean
   onRevealLinkTarget?: (visit: LinkTargetVisit) => void
   linkTargetViewport?: LinkTargetViewport
+  linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
   mayReloadListFrames?: (listId: string) => boolean
@@ -125,6 +153,8 @@ export interface PropsPanelHandle {
   addAlbumPhotos?: (trigger?: HTMLElement) => void
   /** Reveal a CSS property in the currently displayed device styles. */
   revealStyleField?: (property: string) => void
+  openDeclarationComparison?: (trigger: HTMLButtonElement) => void
+  revealDeviceVisibility?: () => void
   destroy(): void
 }
 
@@ -153,16 +183,25 @@ export function createPropsPanel(
   let framing: ReturnType<typeof createImageFraming> | undefined
   let styles: ReturnType<typeof appendStyleField> | undefined
   const expandedSpacing = new Set<string>()
-  const recentStyleFields: string[] = []
+  const styleSearchPreferences: StyleSearchPreferences = {
+    recent: [],
+    pinned: new Set(),
+    pinnedExpanded: true,
+  }
   const gridControls: LayoutControl[] = []
   let link: ReturnType<typeof createLinkFields> | undefined
+  let focusRing: ReturnType<typeof createKeyboardFocusRingField>
+  let interaction: ReturnType<typeof createInteractionFeedbackField>
   let anchor: ReturnType<typeof createAnchorField> | undefined
+  let formControl: ReturnType<typeof createFormSubmissionButton>
   const transfer = createStyleTransfer(engine, opts, render)
 
   function render(keepMedia = false): void {
     const refocusCaption = figureCaption.preserveFocus()
     const refocusFAQ = faqTools.review.preserveFocus(container)
     const refocusStyle =
+      preserveInteractionFeedbackFocus(container, engine.getSelection()) ??
+      preserveKeyboardFocusRingField(container, engine.getSelection()) ??
       preserveTypographyFocus(container, engine.getSelection()) ??
       preserveSizeFocus(container, engine.getSelection()) ??
       preserveBoxSpacingFocus(container, engine.getSelection()) ??
@@ -176,6 +215,8 @@ export function createPropsPanel(
       container.contains(active) &&
       active.dataset.textFormat === engine.getSelection()
     list.detach()
+    formControl?.destroy()
+    formControl = undefined
     format?.destroy()
     format = undefined
     disposeText?.()
@@ -187,6 +228,10 @@ export function createPropsPanel(
     anchor = undefined
     link?.destroy()
     link = undefined
+    focusRing?.destroy()
+    focusRing = undefined
+    interaction?.destroy()
+    interaction = undefined
     framing?.destroy()
     framing = undefined
     faq?.destroy()
@@ -218,9 +263,31 @@ export function createPropsPanel(
     container.appendChild(title)
 
     const richText = opts?.richText?.supports(node) ? opts.richText : undefined
+    if (!richText)
+      formControl =
+        createFormSubmissionButton(
+          engine,
+          node,
+          container,
+          opts?.i18n,
+          opts?.canvasFrame,
+          opts?.richText,
+          opts?.previewForm,
+        ) ??
+        createSelectOptionsButton(engine, node, container, opts?.i18n) ??
+        createRadioGroupSettingsButton(engine, node, container, opts?.i18n) ??
+        createNavigationSettingsButton(engine, node, container, opts) ??
+        createNativeInputSettingsButton(engine, node, container, opts?.i18n)
     if (!richText) faq = createFAQFields(container, engine, node, faqTools, opts?.faq, opts?.i18n)
     if (!faq && !list.mount(container, node)) {
-      disposeText = appendContentField(container, engine, node, richText, opts?.i18n)
+      disposeText = appendContentField(
+        container,
+        engine,
+        node,
+        richText,
+        opts?.i18n,
+        opts?.canvasFrame,
+      )
       format = mountTextFormat(container, engine, node, opts?.richText, opts?.i18n)
       if (restoreFormat)
         container
@@ -231,6 +298,16 @@ export function createPropsPanel(
       link = createLinkFields(engine, node, opts)
       container.append(link.el)
     }
+    focusRing = createKeyboardFocusRingField(engine, node, container.ownerDocument, opts?.i18n)
+    if (focusRing) container.append(focusRing.el)
+    interaction = createInteractionFeedbackField(
+      engine,
+      node,
+      container.ownerDocument,
+      opts?.i18n,
+      opts?.previewInteractionFeedback,
+    )
+    if (interaction) container.append(interaction.el)
     if (supportsImageFraming(node) && !richText) {
       imageFields ??= createImageFields(engine, node, imageReplacement.replaceImage, opts, [
         figureCaption.el,
@@ -278,10 +355,9 @@ export function createPropsPanel(
       node,
       device,
       transfer,
-      render,
       gridControls,
       expandedSpacing,
-      recentStyleFields,
+      styleSearchPreferences,
       declarationComparison,
       opts,
       opts?.onStyleDeviceRequest &&
@@ -306,7 +382,21 @@ export function createPropsPanel(
         ev.patch.type === 'update' &&
         ev.patch.id === selection &&
         ev.patch.tagName &&
-        (link || ev.patch.tagName.toLowerCase() === 'a')
+        (link ||
+          interaction ||
+          formControl ||
+          [
+            'a',
+            'button',
+            'fieldset',
+            'form',
+            'input',
+            'label',
+            'legend',
+            'select',
+            'span',
+            'textarea',
+          ].includes(ev.patch.tagName.toLowerCase()))
       )
         render()
       else heading.refresh(ev.patch)
@@ -320,6 +410,8 @@ export function createPropsPanel(
     canAddAlbumPhotos: albumActions.canAdd,
     addAlbumPhotos: albumActions.addPhotos,
     revealStyleField: (property) => styles?.reveal(property),
+    openDeclarationComparison: (trigger) => styles?.openComparison(trigger),
+    revealDeviceVisibility: () => focusDeviceVisibility(container, device),
     setDevice(next) {
       if (device === next) return
       device = next
@@ -328,12 +420,15 @@ export function createPropsPanel(
     destroy() {
       faqTools.destroy()
       list.destroy()
+      formControl?.destroy()
       disposeText?.()
       format?.destroy()
       styles?.destroy()
       for (const control of gridControls.splice(0)) control.destroy()
       anchor?.destroy()
       link?.destroy()
+      focusRing?.destroy()
+      interaction?.destroy()
       framing?.destroy()
       faq?.destroy()
       transfer.destroy()
@@ -358,6 +453,7 @@ function appendContentField(
   node: ComponentNode,
   richText?: RichTextResolver,
   i18n?: I18n,
+  canvasFrame?: HTMLIFrameElement,
 ): (() => void) | undefined {
   if (richText) {
     const wrap = document.createElement('div')
@@ -382,6 +478,8 @@ function appendContentField(
     node,
     i18n,
     () => uiText(i18n, 'props.content', '內容') + uiText(i18n, 'form.label_separator', '：'),
+    undefined,
+    canvasFrame,
   )
   label.append(content.caption, content.input)
   container.appendChild(label)
@@ -475,10 +573,9 @@ function appendStyleField(
   node: ComponentNode,
   device: ResponsiveDevice,
   transfer: ReturnType<typeof createStyleTransfer>,
-  rerender: () => void,
   gridControls: LayoutControl[],
   expandedSpacing: Set<string>,
-  recentStyleFields: string[],
+  styleSearchPreferences: StyleSearchPreferences,
   declarationComparison: DeclarationComparisonSession,
   options?: PropsPanelOptions,
   onRevealDeclaration?: (device: ResponsiveDevice, property: string) => void,
@@ -504,6 +601,27 @@ function appendStyleField(
   container.appendChild(visibility.el)
   transfer.mount(container, node, device)
   container.append(...gridControls.map((control) => control.el))
+  const display = createDisplayStyleField(
+    engine,
+    node,
+    device,
+    signal,
+    i18n,
+    options?.acceptsStyleDeclaration,
+  )
+  container.append(display.el)
+  refreshers.push(display.refresh)
+  for (const field of createAuthoredVisibilityFields(
+    engine,
+    node,
+    device,
+    signal,
+    i18n,
+    options?.acceptsStyleDeclaration,
+  )) {
+    container.append(field.el)
+    refreshers.push(field.refresh)
+  }
   const sizes = createSizeFields({
     engine,
     node,
@@ -601,6 +719,7 @@ function appendStyleField(
       i18n,
       acceptsColorValue,
       pageColorAction,
+      options?.colorPins,
     )
   })
   container.append(...colors.map((color) => color.el))
@@ -640,7 +759,7 @@ function appendStyleField(
     context,
     new Map([[container, heading]]),
     [...gridControls, ...fields, sizes].flatMap((field) => field.searchFields ?? []),
-    recentStyleFields,
+    styleSearchPreferences,
     signal,
     i18n,
   )
@@ -651,22 +770,19 @@ function appendStyleField(
     device,
     expandedSpacing,
     styleSearch.findField,
-    { signal, i18n, onReveal: onRevealDeclaration, comparison: declarationComparison },
+    {
+      signal,
+      i18n,
+      canvasFrame: options?.canvasFrame,
+      onReveal: onRevealDeclaration,
+      comparison: declarationComparison,
+      acceptsStyleDeclaration: options?.acceptsStyleDeclaration,
+    },
   )
   declarations.refresh(node)
   refreshers.push(declarations.refresh)
 
-  const reset = document.createElement('button')
-  reset.type = 'button'
-  reset.textContent =
-    device === 'desktop'
-      ? uiText(i18n, 'style.clear_desktop', '清除桌面樣式')
-      : `${uiText(i18n, 'style.clear', '清除')} ${deviceLabel(device, i18n)} ${uiText(i18n, 'style.override', '覆寫')}`
-  reset.addEventListener('click', () => {
-    clearDeviceStyles(engine, node.id, device)
-    rerender()
-  })
-  container.appendChild(reset)
+  container.appendChild(declarations.clearStyles)
   const unsubscribe = engine.subscribe((event) => {
     if (event.type !== 'patch' || event.patch.type !== 'update' || event.patch.id !== node.id)
       return
@@ -678,6 +794,7 @@ function appendStyleField(
   })
   return {
     reveal: declarations.reveal,
+    openComparison: declarations.openComparison,
     destroy() {
       events.abort()
       visibility.destroy()

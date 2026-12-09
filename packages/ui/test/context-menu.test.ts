@@ -106,6 +106,94 @@ describe('openContextMenu', () => {
     expect(menu.getAttribute('aria-label')).toBe('節點操作')
   })
 
+  it('搜尋可比對關鍵字、略過停用項目並在執行後還原焦點', () => {
+    const trigger = document.createElement('button')
+    document.body.append(trigger)
+    const disabled = vi.fn()
+    const appearance = vi.fn()
+    const close = openContextMenu({
+      anchor: trigger,
+      ariaLabel: 'Selected layer actions',
+      items: [
+        { id: 'move', label: 'Move selected', run: vi.fn() },
+        { separator: true },
+        {
+          id: 'disabled',
+          label: 'Opacity is unavailable',
+          disabled: true,
+          run: disabled,
+        },
+        {
+          id: 'appearance',
+          label: 'Adjust appearance',
+          keywords: ['opacity'],
+          run: appearance,
+        },
+      ],
+      search: { label: 'Search selection actions', empty: 'No matching actions.' },
+    })
+    try {
+      const search = document.querySelector<HTMLInputElement>('.sigil-context-menu-search')!
+      const visible = () =>
+        [...document.querySelectorAll<HTMLButtonElement>('[role=menuitem]:not([hidden])')].map(
+          (button) => button.dataset.menuItemId,
+        )
+      const press = (key: string, init: KeyboardEventInit = {}) =>
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+        )
+      expect(document.querySelector('[role=menu]')?.contains(search)).toBe(false)
+      press('o')
+      expect(document.activeElement).toBe(search)
+      expect(search.value).toBe('o')
+      search.value = 'ＱＱＱ'
+      search.dispatchEvent(new Event('input'))
+      expect(visible()).toEqual([])
+      expect(document.querySelector<HTMLElement>('[role=status]')?.hidden).toBe(false)
+      press('Escape')
+      expect(search.value).toBe('')
+      expect(visible()).toEqual(['move', 'disabled', 'appearance'])
+      search.value = 'e'
+      search.dispatchEvent(new Event('input'))
+      press('Enter')
+      expect((document.activeElement as HTMLElement).dataset.menuItemId).toBe('move')
+      press('ArrowUp')
+      expect(document.activeElement).toBe(search)
+      search.value = 'ＯＰＡＣＩＴＹ'
+      search.dispatchEvent(new Event('input'))
+      expect(visible()).toEqual(['disabled', 'appearance'])
+      expect(document.querySelector<HTMLElement>('[role=separator]')?.hidden).toBe(true)
+      press('Enter', { isComposing: true })
+      expect(appearance).not.toHaveBeenCalled()
+      press('Enter')
+      expect(appearance).toHaveBeenCalledOnce()
+      expect(disabled).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(trigger)
+    } finally {
+      close()
+    }
+  })
+
+  it('可預覽焦點項目，且焦點移到選單外時清除預覽', () => {
+    const outside = document.createElement('button')
+    document.body.append(outside)
+    const onPreviewItem = vi.fn()
+    openContextMenu({
+      items: [
+        { id: 'front', label: '上層', run: vi.fn() },
+        { id: 'back', label: '下層', run: vi.fn() },
+      ],
+      x: 100,
+      y: 100,
+      onPreviewItem,
+    })
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown' }))
+    outside.focus()
+    expect(onPreviewItem.mock.calls).toEqual([['front'], ['back'], [null]])
+    expect(document.querySelector('.sigil-context-menu')).toBeNull()
+    expect(document.activeElement).toBe(outside)
+  })
+
   it('close 可重複呼叫且只通知一次', () => {
     const onClose = vi.fn()
     const close = openContextMenu({

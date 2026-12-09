@@ -1,5 +1,6 @@
 import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import { canvasViewportScale } from './canvas-visibility.js'
 import { watchDrag } from './pointer-drag.js'
 import { MAX_VIEWPORT_WIDTH, MIN_VIEWPORT_WIDTH } from './viewport-width.js'
 
@@ -10,7 +11,7 @@ interface ViewportResizeOptions {
   i18n?: I18n
   enabled(): boolean
   change(width: number): void
-  begin(): { change(width: number): void; restore(): void }
+  begin(): { change(width: number): void; restore(): void; complete(): void }
 }
 
 const handleWidth = 28
@@ -59,7 +60,8 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
   function maxWidth() {
     return Math.min(
       MAX_VIEWPORT_WIDTH,
-      viewport.clientWidth - (frame.offsetWidth - frame.clientWidth),
+      Math.floor(viewport.clientWidth / canvasViewportScale(viewport)) -
+        (frame.offsetWidth - frame.clientWidth),
     )
   }
 
@@ -68,10 +70,14 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
   }
 
   function refresh() {
+    if (!options.enabled()) {
+      handle.hidden = true
+      drag?.finish(true)
+      return
+    }
     const current = width()
     const max = maxWidth()
     const visible =
-      options.enabled() &&
       viewport.clientWidth >= minWorkspaceWidth &&
       current >= MIN_VIEWPORT_WIDTH &&
       current <= max &&
@@ -81,7 +87,11 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
       drag?.finish(true)
       return
     }
-    const edge = viewport.offsetLeft + frame.offsetLeft + frame.offsetWidth - viewport.scrollLeft
+    const edge =
+      viewport.offsetLeft +
+      frame.offsetLeft +
+      frame.offsetWidth * canvasViewportScale(viewport) -
+      viewport.scrollLeft
     handle.style.left = Math.min(host.clientWidth - handleWidth, edge - handleWidth / 2) + 'px'
     handle.style.top = viewport.offsetTop + viewport.clientHeight / 2 + 'px'
     handle.setAttribute('aria-valuemax', String(max))
@@ -106,6 +116,7 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
     const pointerId = event.pointerId
     const startX = event.clientX
     const initial = width()
+    const scale = canvasViewportScale(viewport)
     const session = options.begin()
     let pendingX = startX
     let applied = initial
@@ -115,7 +126,7 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
       const delta = clientX - startX
       if (applied === initial && Math.abs(delta) < 2) return
       // A centered frame moves each edge by half of its width change.
-      const next = clamp(initial + Math.round(delta * 2))
+      const next = clamp(initial + Math.round((delta * 2) / scale))
       if (next === applied) return
       applied = next
       if (next === initial) session.restore()
@@ -135,6 +146,7 @@ export function createCanvasViewportResize(options: ViewportResizeOptions) {
       if (event.pointerId !== pointerId) return
       apply(event.clientX)
       finish(false)
+      session.complete()
     }
 
     function finish(restore: boolean) {

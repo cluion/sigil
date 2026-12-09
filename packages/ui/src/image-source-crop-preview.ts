@@ -1,6 +1,13 @@
 import { createId } from '@cluion/sigil-core'
 import type { CanvasImageFrame } from './image-framing-preview.js'
-import { getImageCrop, parseImageFocus, type FocusPoint } from './image-crop-geometry.js'
+import {
+  getImageCrop,
+  panImageCrop,
+  parseImageFocus,
+  type FocusPoint,
+  type ImageCrop,
+  type ImageSize,
+} from './image-crop-geometry.js'
 
 interface Labels {
   current: string
@@ -12,6 +19,11 @@ interface Labels {
   device: string
   reset: string
   rejected: string
+  comparison: string
+  sideBySide: string
+  overlay: string
+  divider: string
+  panHint: string
 }
 
 interface FocusDraft {
@@ -19,7 +31,7 @@ interface FocusDraft {
   change(point?: FocusPoint): boolean
 }
 
-function hasFramedSize({ element, frame, source }: CanvasImageFrame): boolean {
+export function hasFramedSize({ element, frame, source }: CanvasImageFrame): boolean {
   const aspect = element.ownerDocument.defaultView?.getComputedStyle(element).aspectRatio
   if (aspect && !aspect.includes('auto')) return true
   if (/^\d*\.?\d+(?:px|rem|em|vh|vw|%)$/.test(element.style.height)) return true
@@ -43,6 +55,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     surface.className = 'sigil-image-source-crop-surface'
     stage.append(surface)
     const caption = doc.createElement('figcaption')
+    caption.dir = 'auto'
     const name = doc.createElement('strong')
     const status = doc.createElement('span')
     status.setAttribute('role', 'status')
@@ -53,6 +66,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
       kind,
       stage,
       surface,
+      caption,
       name,
       status,
       image: undefined as HTMLImageElement | undefined,
@@ -61,6 +75,37 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
   })
   type Slot = (typeof slots)[number]
   const replacement = slots[1]!
+  const panHint = doc.createElement('span')
+  panHint.className = 'sigil-image-source-pan-hint'
+  panHint.hidden = true
+  replacement.caption.append(panHint)
+  const modes = doc.createElement('div')
+  modes.className = 'sigil-image-source-compare-modes'
+  modes.setAttribute('role', 'group')
+  const sideBySide = doc.createElement('button')
+  const overlay = doc.createElement('button')
+  sideBySide.type = overlay.type = 'button'
+  modes.append(sideBySide, overlay)
+  const wipe = doc.createElement('div')
+  wipe.className = 'sigil-image-source-wipe'
+  wipe.hidden = true
+  const wipeLabel = doc.createElement('label')
+  const wipeRange = doc.createElement('input')
+  wipeRange.id = 'sigil-image-source-divider-' + createId()
+  wipeRange.type = 'range'
+  wipeRange.min = '0'
+  wipeRange.max = '100'
+  wipeRange.value = '50'
+  wipeLabel.htmlFor = wipeRange.id
+  wipe.append(wipeLabel, wipeRange)
+  const wipeGuide = doc.createElement('div')
+  wipeGuide.className = 'sigil-image-source-wipe-guide'
+  wipeGuide.setAttribute('aria-hidden', 'true')
+  const wipeSurface = doc.createElement('span')
+  const wipeLine = doc.createElement('span')
+  wipeSurface.append(wipeLine)
+  wipeGuide.append(wipeSurface)
+  photos.append(wipeGuide)
   const controls = doc.createElement('div')
   controls.className = 'sigil-image-source-focus'
   controls.hidden = true
@@ -82,40 +127,99 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
   status.setAttribute('role', 'status')
   status.hidden = true
   controls.append(heading, slider, reset, status)
-  el.append(photos, controls)
+  el.append(modes, photos, wipe, controls)
 
   let draft: FocusDraft | undefined
   let initial: FocusPoint | undefined
+  let crop: ImageCrop | undefined
   let axis: keyof FocusPoint | undefined
+  let prefersOverlay = false
+  let pan:
+    | {
+        pointerId: number
+        start: FocusPoint
+        point: FocusPoint
+        size: ImageSize
+        x: number
+        y: number
+      }
+    | undefined
+
+  function updateWipe() {
+    const percent = wipeRange.valueAsNumber
+    photos.style.setProperty('--sigil-wipe-position', percent + '%')
+    wipeLine.hidden = percent === 0 || percent === 100
+    if (labels)
+      wipeRange.setAttribute(
+        'aria-valuetext',
+        `${labels.current} ${percent}% · ${labels.replacement} ${100 - percent}%`,
+      )
+  }
+
+  function updateComparison() {
+    const canOverlay = slots.every(({ state }) => state === 'ready')
+    const showingOverlay = canOverlay && prefersOverlay
+    if (!showingOverlay && doc.activeElement === wipeRange) sideBySide.focus()
+    overlay.disabled = !canOverlay
+    sideBySide.setAttribute('aria-pressed', String(!showingOverlay))
+    overlay.setAttribute('aria-pressed', String(showingOverlay))
+    photos.toggleAttribute('data-wipe', showingOverlay)
+    wipe.hidden = wipeGuide.hidden = !showingOverlay
+    paint()
+  }
+  sideBySide.addEventListener('click', () => {
+    cancelPan()
+    prefersOverlay = false
+    updateComparison()
+  })
+  overlay.addEventListener('click', () => {
+    cancelPan()
+    prefersOverlay = true
+    updateComparison()
+  })
+  wipeRange.addEventListener('input', () => {
+    cancelPan()
+    updateWipe()
+  })
 
   function syncFocus() {
     if (!axis || !initial || !draft || !measured || !replacement.image || !labels) {
       controls.hidden = true
+      panHint.hidden = true
+      delete replacement.surface.dataset.cropPan
       return
     }
     controls.hidden = false
-    const point = draft.point ?? initial
+    panHint.hidden = false
+    replacement.surface.dataset.cropPan = axis
+    const override = pan?.point ?? draft.point
+    const point = override ?? initial
     label.textContent = (axis === 'x' ? labels.horizontal : labels.vertical) + ' · ' + labels.device
     value.textContent = `${point[axis]}%`
     slider.value = String(point[axis])
     slider.setAttribute('aria-valuetext', value.textContent)
     reset.textContent = labels.reset
-    reset.disabled = !draft.point
-    replacement.image.style.objectPosition = draft.point
+    reset.disabled = !draft.point || !!pan
+    replacement.image.style.objectPosition = override
       ? `${point.x}% ${point.y}%`
       : measured.position
   }
 
-  slider.addEventListener('input', () => {
-    if (!axis || !initial || !draft) return
-    const number = slider.valueAsNumber
-    const next = { ...(draft.point ?? initial), [axis]: number }
+  function stageFocus(next: FocusPoint) {
+    if (!initial || !draft) return
     const point = next.x === initial.x && next.y === initial.y ? undefined : next
     const accepted = draft.change(point)
     if (accepted) draft.point = point
     status.textContent = accepted ? '' : (labels?.rejected ?? '')
     status.hidden = accepted
     syncFocus()
+  }
+
+  slider.addEventListener('input', () => {
+    if (!axis || !initial || !draft) return
+    const number = slider.valueAsNumber
+    cancelPan()
+    stageFocus({ ...(draft.point ?? initial), [axis]: number })
   })
 
   reset.addEventListener('click', () => {
@@ -125,6 +229,77 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     slider.focus()
     syncFocus()
   })
+
+  const surface = replacement.surface
+  function endPan() {
+    if (!pan) return false
+    const { pointerId } = pan
+    pan = undefined
+    surface.removeAttribute('data-panning')
+    if (surface.hasPointerCapture(pointerId)) surface.releasePointerCapture(pointerId)
+    return true
+  }
+  function cancelPan() {
+    if (!endPan()) return false
+    syncFocus()
+    return true
+  }
+  function pointAt(event: PointerEvent): FocusPoint | undefined {
+    if (!pan || !crop || !axis) return
+    const { width, height } = surface.getBoundingClientRect()
+    if (width !== pan.size.width || height !== pan.size.height) return
+    const point = panImageCrop(
+      crop,
+      pan.start,
+      pan.size,
+      event.clientX - pan.x,
+      event.clientY - pan.y,
+    )
+    if (!point) return
+    return point[axis] === pan.start[axis]
+      ? pan.start
+      : { ...pan.start, [axis]: Math.round(point[axis] * 10) / 10 }
+  }
+  surface.addEventListener('pointerdown', (event) => {
+    if (pan || event.button !== 0 || !event.isPrimary || !axis || !crop || !initial || !draft)
+      return
+    const { width, height } = surface.getBoundingClientRect()
+    if (!width || !height) return
+    const start = draft.point ?? initial
+    event.preventDefault()
+    surface.setPointerCapture(event.pointerId)
+    pan = {
+      pointerId: event.pointerId,
+      start,
+      point: start,
+      size: { width, height },
+      x: event.clientX,
+      y: event.clientY,
+    }
+    surface.setAttribute('data-panning', '')
+    syncFocus()
+  })
+  surface.addEventListener('pointermove', (event) => {
+    if (pan?.pointerId !== event.pointerId) return
+    const point = pointAt(event)
+    if (point) {
+      pan.point = point
+      syncFocus()
+    } else cancelPan()
+  })
+  surface.addEventListener('pointerup', (event) => {
+    if (pan?.pointerId !== event.pointerId) return
+    const point = pointAt(event)
+    const start = pan.start
+    endPan()
+    if (point && (point.x !== start.x || point.y !== start.y)) stageFocus(point)
+    else syncFocus()
+  })
+  function interruptPan(event: PointerEvent) {
+    if (pan?.pointerId === event.pointerId) cancelPan()
+  }
+  surface.addEventListener('pointercancel', interruptPan)
+  surface.addEventListener('lostpointercapture', interruptPan)
 
   function announce(slot: Slot) {
     if (!labels) return
@@ -150,21 +325,33 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
       surface.style.height = height * scale + 'px'
       if (image) image.style.transform = `scale(${scale})`
     }
+    wipeSurface.style.width = width * scale + 'px'
+    wipeSurface.style.height = height * scale + 'px'
+    if (pan) {
+      const box = surface.getBoundingClientRect()
+      if (box.width !== pan.size.width || box.height !== pan.size.height) cancelPan()
+    }
   }
 
   const win = doc.defaultView
   const resize = win?.ResizeObserver ? new win.ResizeObserver(paint) : undefined
   for (const { stage } of slots) resize?.observe(stage)
   win?.addEventListener('resize', paint)
+  win?.addEventListener('blur', cancelPan)
 
   function clear() {
+    endPan()
     measured = undefined
     draft = undefined
     initial = undefined
     axis = undefined
+    crop = undefined
+    panHint.hidden = true
+    delete surface.dataset.cropPan
     controls.hidden = true
     status.hidden = true
     for (const slot of slots) {
+      slot.state = 'loading'
       if (slot.image) {
         slot.image.onload = slot.image.onerror = null
         slot.image.removeAttribute('src')
@@ -172,6 +359,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
         slot.image = undefined
       }
     }
+    updateComparison()
   }
 
   return {
@@ -179,11 +367,16 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     show(frame: CanvasImageFrame, focus?: FocusDraft) {
       clear()
       measured = frame
+      photos.style.setProperty(
+        '--sigil-frame-ratio',
+        String(frame.frame.width / frame.frame.height),
+      )
       draft = focus
       initial = focus && hasFramedSize(frame) ? parseImageFocus(frame.position) : undefined
       for (const slot of slots) {
         const image = doc.createElement('img')
         image.alt = ''
+        image.draggable = false
         image.hidden = true
         image.style.width = frame.frame.width + 'px'
         image.style.height = frame.frame.height + 'px'
@@ -196,8 +389,9 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
           slot.state = loaded && image.naturalWidth > 0 ? 'ready' : 'unavailable'
           image.hidden = slot.state !== 'ready'
           announce(slot)
+          updateComparison()
           if (slot === replacement && slot.state === 'ready') {
-            const crop = getImageCrop(
+            crop = getImageCrop(
               { width: image.naturalWidth, height: image.naturalHeight },
               frame.frame,
               frame.fit,
@@ -217,14 +411,23 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     },
     translate(next: Labels) {
       labels = next
+      modes.setAttribute('aria-label', labels.comparison)
+      sideBySide.textContent = labels.sideBySide
+      overlay.textContent = labels.overlay
+      wipeLabel.textContent = labels.divider
+      panHint.textContent = labels.panHint
+      updateWipe()
+      updateComparison()
       for (const slot of slots) announce(slot)
       if (!status.hidden) status.textContent = labels.rejected
       syncFocus()
     },
     clear,
+    cancelPan,
     destroy() {
       resize?.disconnect()
       win?.removeEventListener('resize', paint)
+      win?.removeEventListener('blur', cancelPan)
       clear()
     },
   }

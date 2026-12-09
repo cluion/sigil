@@ -3,7 +3,12 @@ import type { ComponentNode } from './types.js'
 
 const pictureMarker = 'data-mobile-picture'
 const sourceMarker = 'data-mobile-image'
-const media = '(max-width: ' + RESPONSIVE_BREAKPOINT_WIDTHS.mobile + 'px)'
+export type ImageSourceDevice = 'mobile' | 'tablet'
+
+export const responsiveImageSourceMedia = {
+  mobile: `(max-width: ${RESPONSIVE_BREAKPOINT_WIDTHS.mobile}px)`,
+  tablet: `(max-width: ${RESPONSIVE_BREAKPOINT_WIDTHS.tablet}px)`,
+} as const
 
 function attribute(node: ComponentNode, name: string): string | undefined {
   const attrs = node.attributes
@@ -28,23 +33,63 @@ export function isMobileImageUrl(value: string | undefined): value is string {
 }
 
 // The same immutable source is inspected by the fields, image tools and layer tree.
-const checkedSources = new WeakMap<ComponentNode, string | null>()
-export function mobileSourceUrl(node: ComponentNode | undefined): string | null {
+const checkedSources = new WeakMap<
+  ComponentNode,
+  { device: ImageSourceDevice; url: string } | null
+>()
+export function readResponsiveImageSource(
+  node: ComponentNode | undefined,
+): Readonly<{ device: ImageSourceDevice; url: string }> | null {
   if (
     !node ||
     node.type !== 'section' ||
     node.tagName !== 'source' ||
     node.shortcode ||
-    attribute(node, sourceMarker) !== 'v1' ||
-    attribute(node, 'media') !== media
+    attribute(node, sourceMarker) !== 'v1'
   )
     return null
   const known = checkedSources.get(node)
   if (known !== undefined) return known
+  const media = attribute(node, 'media')
+  const device: ImageSourceDevice | undefined =
+    media === responsiveImageSourceMedia.mobile
+      ? 'mobile'
+      : media === responsiveImageSourceMedia.tablet
+        ? 'tablet'
+        : undefined
   const url = attribute(node, 'srcset')
-  const valid = isMobileImageUrl(url) ? url : null
+  const valid = device && isMobileImageUrl(url) ? { device, url } : null
   checkedSources.set(node, valid)
   return valid
+}
+
+export function mobileSourceUrl(node: ComponentNode | undefined): string | null {
+  const source = readResponsiveImageSource(node)
+  return source?.device === 'mobile' ? source.url : null
+}
+
+/** Authored sources precede any host-provided candidates in narrow-to-wide order. */
+export function findResponsivePictureSource(
+  picture: ComponentNode,
+  device: ImageSourceDevice,
+): ComponentNode | undefined {
+  const [first, second] = picture.children ?? []
+  const leading = readResponsiveImageSource(first)
+  if (leading?.device === device) return first
+  if (leading?.device === 'mobile' && readResponsiveImageSource(second)?.device === device)
+    return second
+}
+
+/** Read the authored override, allowing the mobile viewport to inherit tablet artwork. */
+export function responsivePictureUrl(
+  picture: ComponentNode,
+  device: 'desktop' | ImageSourceDevice,
+): string | null {
+  if (device === 'desktop') return null
+  const source = findResponsivePictureSource(picture, device)
+  const fallback =
+    device === 'mobile' && !source ? findResponsivePictureSource(picture, 'tablet') : undefined
+  return readResponsiveImageSource(source ?? fallback)?.url ?? null
 }
 
 function undecorated(node: ComponentNode): boolean {
@@ -59,9 +104,9 @@ function undecorated(node: ComponentNode): boolean {
   )
 }
 
-export function isManagedMobileSource(node: ComponentNode): boolean {
+export function isManagedResponsiveImageSource(node: ComponentNode): boolean {
   return (
-    mobileSourceUrl(node) !== null &&
+    readResponsiveImageSource(node) !== null &&
     Object.keys(node.attributes!).length === 3 &&
     !node.children?.length &&
     !Object.keys(node.style ?? {}).length &&
@@ -69,22 +114,29 @@ export function isManagedMobileSource(node: ComponentNode): boolean {
   )
 }
 
+export function isEditableResponsiveImageSource(node: ComponentNode): boolean {
+  return !node.locked && isManagedResponsiveImageSource(node)
+}
+
 export function isEditableMobileSource(node: ComponentNode): boolean {
-  return !node.locked && isManagedMobileSource(node)
+  return mobileSourceUrl(node) !== null && isEditableResponsiveImageSource(node)
 }
 
 function isPictureShape(picture: ComponentNode, image: ComponentNode): boolean {
-  const [source, fallback] = picture.children ?? []
+  if (picture.type !== 'section' || picture.tagName !== 'picture') return false
+  const children = picture.children ?? []
+  const fallback = children.at(-1)
+  const sources = children.slice(0, -1)
   return (
-    picture.type === 'section' &&
-    picture.tagName === 'picture' &&
     picture.attributes?.[pictureMarker] === 'v1' &&
     Object.keys(picture.attributes).length === 1 &&
     picture.style?.display === 'contents' &&
     Object.keys(picture.style).length === 1 &&
-    picture.children?.length === 2 &&
-    !!source &&
-    isManagedMobileSource(source) &&
+    (sources.length === 1 || sources.length === 2) &&
+    sources.every(isManagedResponsiveImageSource) &&
+    (sources.length === 1 ||
+      (readResponsiveImageSource(sources[0])?.device === 'mobile' &&
+        readResponsiveImageSource(sources[1])?.device === 'tablet')) &&
     fallback?.id === image.id &&
     image.type === 'image' &&
     (image.tagName ?? 'img').toLowerCase() === 'img' &&
@@ -95,7 +147,11 @@ function isPictureShape(picture: ComponentNode, image: ComponentNode): boolean {
 
 /** This wrapper may move with its fallback image, or disappear when the override is cleared. */
 export function isMobileImagePicture(picture: ComponentNode, image: ComponentNode): boolean {
-  return !picture.locked && !picture.children?.[0]?.locked && isPictureShape(picture, image)
+  return (
+    !picture.locked &&
+    isPictureShape(picture, image) &&
+    !picture.children?.some((child) => child.id !== image.id && child.locked)
+  )
 }
 
 function isLayoutBox(link: ComponentNode): boolean {
@@ -143,6 +199,6 @@ function isPlainImageLink(link: ComponentNode): boolean {
 export function mobileImageFallback(node: ComponentNode): ComponentNode | undefined {
   const picture = isLayoutBox(node) || isPlainImageLink(node) ? node.children![0]! : node
   if (picture.tagName !== 'picture') return
-  const image = picture.children?.[1]
+  const image = picture.children?.at(-1)
   if (image && isPictureShape(picture, image)) return image
 }

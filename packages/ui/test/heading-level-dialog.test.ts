@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, createI18n, findNode, type ComponentNode } from '@cluion/sigil-core'
-import { openHeadingLevelDialog } from '../src/heading-level-dialog.js'
+import {
+  openHeadingLevelDialog,
+  type HeadingLevelDialogOptions,
+} from '../src/heading-level-dialog.js'
 
 const h = (
   id: string,
@@ -28,7 +31,10 @@ const cleanups: (() => void)[] = []
 afterEach(() => {
   for (const close of cleanups.splice(0)) close()
 })
-function setup(children: ComponentNode[] = standard) {
+function setup(
+  children: ComponentNode[] = standard,
+  onReveal?: HeadingLevelDialogOptions['onReveal'],
+) {
   const engine = createEngine({
     doc: { version: 1, root: { id: 'page', type: 'section', children } },
   })
@@ -40,7 +46,7 @@ function setup(children: ComponentNode[] = standard) {
   const initial = engine.getTree(),
     onClose = vi.fn(),
     i18n = createI18n({ en: {}, zh: {} }, 'en')
-  const handle = openHeadingLevelDialog({ mount, engine, i18n, trigger, onClose })
+  const handle = openHeadingLevelDialog({ mount, engine, i18n, trigger, onClose, onReveal })
   const dialog = mount.querySelector<HTMLDialogElement>('dialog')!
   const action = (key: string) =>
     dialog.querySelector<HTMLButtonElement>('[data-heading-review-action="' + key + '"]')!
@@ -81,6 +87,7 @@ function setup(children: ComponentNode[] = standard) {
     context,
     status,
     dialog,
+    mount,
     i18n,
     trigger,
     onClose,
@@ -89,6 +96,78 @@ function setup(children: ComponentNode[] = standard) {
 }
 
 describe('從大綱檢查標題層級', () => {
+  it('keeps the review open if the host hides the heading after applying', () => {
+    const onReveal = vi.fn()
+    const { engine, item, device, choose, action, onClose, status, dialog } = setup(
+      standard,
+      onReveal,
+    )
+    choose(device, 'mobile')
+    item('session')!.click()
+    action('apply').click()
+    engine.update('session', { hiddenOn: ['mobile'] })
+    action('reveal').click()
+    expect(status.textContent).toBe('This heading cannot be located on this device.')
+    expect(onClose).not.toHaveBeenCalled()
+    expect(onReveal).not.toHaveBeenCalled()
+    expect(dialog.isConnected).toBe(true)
+
+    engine.update('session', { hiddenOn: [] })
+    action('reveal').click()
+    expect(dialog.isConnected).toBe(false)
+    expect(onClose).toHaveBeenCalledExactlyOnceWith('reveal')
+    expect(onReveal).toHaveBeenCalledExactlyOnceWith(
+      'session',
+      'mobile',
+      expect.objectContaining({ applied: expect.any(Object) }),
+    )
+  })
+
+  it('checks the live heading context before restoring an unapplied level', () => {
+    const onReveal = vi.fn<NonNullable<HeadingLevelDialogOptions['onReveal']>>()
+    const { engine, mount, i18n, item, action, device, level, choose } = setup(standard, onReveal)
+    choose(device, 'mobile')
+    item('session')!.click()
+    choose(level, '1')
+    action('reveal').click()
+    const resume = onReveal.mock.lastCall![2]
+
+    engine.update('title', { content: 'New workshop heading' })
+    const handle = openHeadingLevelDialog({ engine, mount, i18n, resume })
+    cleanups.unshift(handle.close)
+    const reopened = mount.querySelector('dialog')!
+    expect(reopened.querySelector('[data-heading-review-context]')?.textContent).toContain(
+      'New workshop heading',
+    )
+    expect(reopened.querySelector<HTMLSelectElement>('[data-heading-review-level]')?.value).toBe(
+      '2',
+    )
+    expect(reopened.querySelector('[role=status]')?.textContent).toBe(
+      'The heading or its context changed. Review the current level suggestion.',
+    )
+    expect(findNode(engine.getTree(), 'session')?.tagName).toBe('h3')
+  })
+
+  it('retains the editable context when the other devices no longer report the heading', async () => {
+    const { engine, item, device, level, choose, dialog, action } = setup()
+    choose(device, 'all')
+    item('break')!.click()
+    const context = [...dialog.querySelectorAll<HTMLSelectElement>('select')].find((el) =>
+      el.parentElement?.textContent?.startsWith('Heading context device'),
+    )!
+    choose(context, 'mobile')
+    expect(document.activeElement).toBe(context)
+    engine.update('break', { hiddenOn: ['desktop', 'tablet'] })
+    await Promise.resolve()
+    expect(context.parentElement?.hidden).toBe(true)
+    expect(document.activeElement).toBe(level)
+    expect(action('apply').disabled).toBe(false)
+    action('back').click()
+    expect(device.value).toBe('all')
+    expect(item('break')!.textContent).toContain('Mobile · Suggested H3')
+    expect(item('break')!.textContent).not.toContain('Desktop')
+  })
+
   it('依裝置找出跳級、預覽相鄰的完整文字，套用和復原各一次', () => {
     const { engine, initial, action, item, device, level, choose, context, trigger, onClose } =
       setup()
@@ -210,6 +289,36 @@ describe('從大綱檢查標題層級', () => {
     keys(search, 'Escape')
     expect(document.activeElement).toBe(trigger)
   })
+  it('逐筆核對可跨過首批結果，返回時聚焦該筆並捨棄前文已變更的選擇', async () => {
+    const sections = Array.from({ length: 34 }, (_, i) => [
+      h('track-' + i, 2, 'Track ' + i),
+      h('session-' + i, 5, 'Workshop ' + i),
+    ]).flat()
+    const { item, search, query, context, action, level, choose, engine, dialog } = setup([
+      h('title', 1, 'Festival'),
+      ...sections,
+    ])
+    query('workshop')
+    item('session-31')!.click()
+    choose(level, '2')
+    expect(item('session-32')).toBeNull()
+    action('nextIssue').click()
+    expect(context.textContent).toContain('H5 Workshop 32')
+    expect(dialog.querySelector('.sigil-heading-review-position')?.textContent).toBe(
+      'Issue 33 of 34',
+    )
+    expect(document.activeElement).toBe(action('nextIssue'))
+    action('back').click()
+    expect(search.value).toBe('workshop')
+    expect(document.activeElement).toBe(item('session-32'))
+    engine.update('track-31', { tagName: 'h3' })
+    await Promise.resolve()
+    item('session-32')!.click()
+    action('previousIssue').click()
+    expect(context.textContent).toContain('H3 Track 31')
+    expect(level.value).toBe('4')
+    expect(findNode(engine.getTree(), 'session-31')?.tagName).toBe('h5')
+  })
   it('用會場名辨認前一標題也完全同名的項目', () => {
     const venues = ['Oak room', 'Birch room'].map((name, i): ComponentNode => ({
       id: 'v' + i,
@@ -236,12 +345,16 @@ describe('從大綱檢查標題層級', () => {
     choose(device, 'mobile')
     item('sample')!.click()
     const impact = dialog.querySelector<HTMLElement>('[data-heading-review-impact]')!
+    const outcomes = dialog.querySelector<HTMLElement>('[data-heading-review-outcomes]')!
     expect(impact.hidden).toBe(false)
     expect(impact.textContent).toContain('Desktop / Tablet · H4 Materials')
     expect(impact.textContent).not.toContain('Mobile')
     expect(dialog.querySelector('h3')?.textContent).toContain('Mobile')
+    expect(outcomes.textContent).toContain('Desktop / Tablet · Level sequence remains continuous')
+    expect(outcomes.textContent).toContain('Mobile · Level gap would be resolved')
     choose(level, '4')
     expect(impact.hidden).toBe(true)
+    expect(outcomes.textContent).toContain('Desktop / Tablet · New level gap · Suggested H3')
     choose(level, '2')
     expect(impact.hidden).toBe(false)
     expect(action('apply').disabled).toBe(false)

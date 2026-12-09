@@ -5,6 +5,7 @@ import {
 } from './canvas-appearance-controls.js'
 import { createLayoutStylePreview } from './canvas-layout-preview.js'
 import { createShadowFields } from './canvas-shadow-fields.js'
+import type { CanvasColorPaletteOptions } from './canvas-color-palette.js'
 
 const boxShadow = 'box-shadow'
 
@@ -120,7 +121,7 @@ const labels = {
 } as const
 
 export function createCanvasShadowControls(
-  options: AppearanceControlsOptions<typeof boxShadow> & { pageColors(): readonly string[] },
+  options: AppearanceControlsOptions<typeof boxShadow> & CanvasColorPaletteOptions,
 ) {
   return createCanvasAppearanceControls({
     ...options,

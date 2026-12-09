@@ -25,6 +25,7 @@ const captions = {
   stop: ['停止等候中的上傳', 'Stop queued uploads'],
   closeNotice: ['關閉視窗會停止等候中的檔案。', 'Closing this dialog stops queued uploads.'],
   retry: ['重試', 'Retry'],
+  retryFailed: ['重試 {count} 個失敗檔案', 'Retry {count} failed uploads'],
   preview: ['查看大圖', 'View full image'],
 } as const
 
@@ -54,6 +55,7 @@ export function createMediaUploadBatch(opts: BatchOptions) {
   const events = new AbortController()
   const rows: UploadRow[] = []
   const pending: UploadRow[] = []
+  const retryable = new Set<UploadRow>()
   const uploadedById = new Map<string, UploadRow[]>()
   let next = 0
   let running = false
@@ -84,8 +86,11 @@ export function createMediaUploadBatch(opts: BatchOptions) {
   list.className = 'sigil-media-batch-list'
   const notice = doc.createElement('p')
   notice.className = 'sigil-media-batch-notice'
+  const retryFailed = doc.createElement('button')
+  retryFailed.type = 'button'
+  retryFailed.className = 'sigil-btn sigil-media-batch-retry-failed'
   head.append(title, summary, stop)
-  el.append(head, notice, list)
+  el.append(head, notice, retryFailed, list)
 
   function updateSummary() {
     const parts = [
@@ -98,7 +103,17 @@ export function createMediaUploadBatch(opts: BatchOptions) {
     const text = parts.join(' · ')
     if (summary.textContent !== text) summary.textContent = text
     const waiting = counts.queued > 0
-    if (!waiting && doc.activeElement === stop) summary.focus({ preventScroll: true })
+    const showRetry = retryable.size > 1
+    if (showRetry) {
+      const label = t('retryFailed').replace('{count}', String(retryable.size))
+      if (retryFailed.textContent !== label) retryFailed.textContent = label
+    }
+    if (
+      (!waiting && doc.activeElement === stop) ||
+      (!showRetry && doc.activeElement === retryFailed)
+    )
+      summary.focus({ preventScroll: true })
+    retryFailed.hidden = !showRetry
     stop.hidden = notice.hidden = !waiting
     if (!destroyed && previouslyWaiting !== waiting) {
       previouslyWaiting = waiting
@@ -124,8 +139,21 @@ export function createMediaUploadBatch(opts: BatchOptions) {
   function transition(row: UploadRow, state: UploadState) {
     counts[row.state]--
     counts[state]++
+    if (row.state === 'failed') retryable.delete(row)
+    if (state === 'failed' && row.file) retryable.add(row)
     row.state = state
     updateRow(row)
+  }
+
+  function retryRows(failed: readonly UploadRow[]) {
+    if (destroyed || !failed.length) return
+    for (const row of failed) {
+      row.error = undefined
+      transition(row, 'queued')
+      pending.push(row)
+    }
+    updateSummary()
+    void drain()
   }
 
   function createRow(file: File) {
@@ -152,13 +180,7 @@ export function createMediaUploadBatch(opts: BatchOptions) {
         if (row.item) {
           lastPreviewed = row
           opts.onPreview(row.item, action)
-        } else if (row.state === 'failed' && row.file) {
-          row.error = undefined
-          transition(row, 'queued')
-          pending.push(row)
-          updateSummary()
-          void drain()
-        }
+        } else if (retryable.has(row)) retryRows([row])
       },
       { signal: events.signal },
     )
@@ -215,6 +237,13 @@ export function createMediaUploadBatch(opts: BatchOptions) {
     }
   }
 
+  retryFailed.addEventListener(
+    'click',
+    () => {
+      if (retryable.size > 1) retryRows(rows.filter((row) => retryable.has(row)))
+    },
+    { signal: events.signal },
+  )
   stop.addEventListener(
     'click',
     () => {
@@ -255,6 +284,7 @@ export function createMediaUploadBatch(opts: BatchOptions) {
     },
     busy: () => running && !destroyed,
     hasWaiting: () => !destroyed && counts.queued > 0,
+    focusSummary: () => summary.focus(),
     previewEntries: () =>
       rows.flatMap((row) => (row.item ? [{ item: row.item, trigger: row.action }] : [])),
     focusPreview(item: AssetItem) {
@@ -277,6 +307,7 @@ export function createMediaUploadBatch(opts: BatchOptions) {
       }
       lastPreviewed = undefined
       rows.length = pending.length = 0
+      retryable.clear()
       uploadedById.clear()
       el.remove()
       list.replaceChildren()

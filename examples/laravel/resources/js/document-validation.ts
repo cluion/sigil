@@ -2,7 +2,9 @@ import {
   isPageDirection,
   isPageLanguageTag,
   readPageIcon,
+  responsiveImageSourceMedia,
   isPageMetadataText,
+  readPageMetadataUrl,
   type SigilDoc,
 } from '@cluion/sigil-core'
 
@@ -27,6 +29,9 @@ const tags = new Set([
   'h6',
   'strong',
   'em',
+  'u',
+  's',
+  'mark',
   'b',
   'i',
   'small',
@@ -104,9 +109,11 @@ const styleProperties = new Set([
   'grid-column-gap',
   'grid-template-columns',
   'grid-template-rows',
+  'grid-auto-flow',
   'grid-column',
   'grid-row',
   'margin',
+  'margin-inline',
   'margin-top',
   'margin-right',
   'margin-bottom',
@@ -148,6 +155,7 @@ const styleProperties = new Set([
   'text-transform',
   'text-decoration',
   'white-space',
+  'text-wrap-style',
   'word-break',
   'list-style',
   'list-style-type',
@@ -201,6 +209,9 @@ const attributeNames = new Set([
   'loading',
   'scope',
   'tabindex',
+  'start',
+  'reversed',
+  'value',
 ])
 const encoder = new TextEncoder()
 export const maxDocumentDepth = 32
@@ -362,14 +373,15 @@ export function acceptsImageAttribute(name: 'src' | 'alt', value: string): boole
   )
 }
 
-function assertMobileSource(node: Record<string, unknown>, inPicture: boolean): void {
+function assertResponsiveImageSource(node: Record<string, unknown>, inPicture: boolean): void {
   const attributes = node.attributes
   if (node.type !== 'section' || !inPicture) invalid('node.tagName')
   assertRecord(attributes, 'source.attributes')
   assertFields(attributes, ['data-mobile-image', 'media', 'srcset'], 'source.attributes')
   if (
     attributes['data-mobile-image'] !== 'v1' ||
-    attributes.media !== '(max-width: 480px)' ||
+    (attributes.media !== responsiveImageSourceMedia.mobile &&
+      attributes.media !== responsiveImageSourceMedia.tablet) ||
     typeof attributes.srcset !== 'string' ||
     attributes.srcset.endsWith(',') ||
     /[\s\p{Cc}]/u.test(attributes.srcset) ||
@@ -403,6 +415,21 @@ function assertAttributes(value: unknown, path: string, tag: unknown): void {
     if (name === 'loading' && !['lazy', 'eager'].includes(attribute)) invalid(path)
     if (['width', 'height'].includes(name) && !matchesEntire(attribute, /^[1-9][0-9]{0,4}$/))
       invalid(path)
+    if (name === 'start' || name === 'value') {
+      const number = Number(attribute)
+      if (
+        tag !== (name === 'start' ? 'ol' : 'li') ||
+        !matchesEntire(attribute, /^[+-]?[0-9]{1,10}$/) ||
+        number < -2147483648 ||
+        number > 2147483647
+      )
+        invalid(`${path}.${name}`)
+    }
+    if (
+      name === 'reversed' &&
+      (tag !== 'ol' || (attribute !== '' && attribute.toLowerCase() !== 'reversed'))
+    )
+      invalid(`${path}.${name}`)
   }
 }
 
@@ -423,6 +450,11 @@ function isAcceptedCssValue(value: unknown, property: string): boolean {
     !matchesEntire(value.trim(), /^(?:none|(?:repeating-)?(?:linear|radial)-gradient\(.*\))$/i)
   )
     return false
+  if (property === 'grid-auto-flow')
+    return matchesEntire(
+      value.trim(),
+      /^(?:row|column|dense|(?:row|column) +dense|dense +(?:row|column)|initial|inherit|unset|revert(?:-layer)?)$/i,
+    )
   for (const match of value.matchAll(/([A-Za-z][A-Za-z0-9-]*)\s*\(/g)) {
     if (!styleFunctions.has(match[1]!.toLowerCase())) return false
   }
@@ -466,12 +498,27 @@ function assertMeta(value: unknown): void {
   assertRecord(value, 'meta')
   assertFields(
     value,
-    ['title', 'seoTitle', 'description', 'icon', 'language', 'direction', 'device', 'updatedAt'],
+    [
+      'title',
+      'seoTitle',
+      'description',
+      'canonicalUrl',
+      'shareImageUrl',
+      'shareImageAlt',
+      'icon',
+      'language',
+      'direction',
+      'device',
+      'updatedAt',
+    ],
     'meta',
   )
   if ('title' in value) assertText(value.title, 1000, 'meta.title')
-  for (const field of ['seoTitle', 'description'] as const) {
+  for (const field of ['seoTitle', 'description', 'shareImageAlt'] as const) {
     if (field in value && !isPageMetadataText(field, value[field])) invalid(`meta.${field}`)
+  }
+  for (const field of ['canonicalUrl', 'shareImageUrl'] as const) {
+    if (field in value && !readPageMetadataUrl(value[field])) invalid(`meta.${field}`)
   }
   if ('icon' in value && !readPageIcon(value.icon)) invalid('meta.icon')
   if ('language' in value && !isPageLanguageTag(value.language)) invalid('meta.language')
@@ -626,7 +673,7 @@ export function assertDocument(value: unknown, maxBytes = 1048576): asserts valu
         node.attributes['data-mobile-picture'] !== 'v1')
     )
       invalid('picture.attributes')
-    if (node.tagName === 'source') assertMobileSource(node, inPicture)
+    if (node.tagName === 'source') assertResponsiveImageSource(node, inPicture)
     else if ('attributes' in node)
       assertAttributes(node.attributes, 'node.attributes', node.tagName)
     if ('style' in node) assertStyle(node.style, 'node.style')

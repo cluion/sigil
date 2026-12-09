@@ -8,11 +8,25 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import type { CanvasAppearanceTool } from './canvas-appearance-controls.js'
+import {
+  createCanvasBackgroundColorControls,
+  createCanvasBackgroundColorDraft,
+  createCanvasTextColorControls,
+  createCanvasTextColorDraft,
+} from './canvas-color-edit.js'
 import { createCanvasBorderControls, createCanvasBorderDraft } from './canvas-border-edit.js'
+import { createCanvasFontSizeControls, createCanvasFontSizeDraft } from './canvas-font-size-edit.js'
 import { createCanvasGradientControls, createCanvasGradientDraft } from './canvas-gradient-edit.js'
+import { createCanvasGridFlowControls, createCanvasGridFlowDraft } from './canvas-grid-flow-edit.js'
+import { isGrid } from './grid-columns.js'
 import { createCanvasImageWidthControls } from './canvas-image-width-controls.js'
 import { canEditCanvasImageWidth, createCanvasImageWidthDraft } from './canvas-image-width-draft.js'
 import { keepLayoutPreviewInFrame } from './canvas-layout-preview.js'
+import { createCanvasMaxWidthControls, createCanvasMaxWidthDraft } from './canvas-max-width-edit.js'
+import {
+  createCanvasMinHeightControls,
+  createCanvasMinHeightDraft,
+} from './canvas-min-height-edit.js'
 import { createCanvasOpacityControls, createCanvasOpacityDraft } from './canvas-opacity-edit.js'
 import {
   createCanvasOrientationControls,
@@ -26,43 +40,76 @@ import {
   createCanvasSpacingDraft,
   hasCanvasSpacingBox,
 } from './canvas-padding-draft.js'
+import {
+  createCanvasTextAlignmentControls,
+  createCanvasTextAlignmentDraft,
+} from './canvas-text-alignment-edit.js'
+import {
+  createCanvasTextSpacingControls,
+  createCanvasTextSpacingDraft,
+} from './canvas-text-spacing-edit.js'
+import {
+  createCanvasTextWrapControls,
+  createCanvasTextWrapDraft,
+  type CanvasTextWrapScope,
+} from './canvas-text-wrap-edit.js'
 import type { BoxProperty } from './box-spacing.js'
 import { supportsImageFraming } from './image-framing.js'
 import { acceptsFlowComponents } from './flow-container.js'
 import { collectPageColors } from './page-colors.js'
+import type { ColorPins } from './color-pins.js'
+import type { AcceptsTypographyValue } from './typography.js'
 
-const appearanceDrafts = {
+const formDrafts = {
   'adjust-radius': createCanvasRadiusDraft,
   'adjust-shadow': createCanvasShadowDraft,
   'adjust-border': createCanvasBorderDraft,
+  'adjust-background-color': createCanvasBackgroundColorDraft,
+  'adjust-text-color': createCanvasTextColorDraft,
   'adjust-gradient': createCanvasGradientDraft,
+  'adjust-grid-flow': createCanvasGridFlowDraft,
   'adjust-opacity': createCanvasOpacityDraft,
   'adjust-orientation': createCanvasOrientationDraft,
+  'adjust-min-height': createCanvasMinHeightDraft,
+  'adjust-max-width': createCanvasMaxWidthDraft,
+  'adjust-font-size': createCanvasFontSizeDraft,
+  'adjust-text-spacing': createCanvasTextSpacingDraft,
+  'adjust-text-wrap': createCanvasTextWrapDraft,
+  'adjust-text-alignment': createCanvasTextAlignmentDraft,
 }
 
-type AppearanceAction = keyof typeof appearanceDrafts
-export type LayoutAction = 'adjust-padding' | 'adjust-margin' | 'resize-image' | AppearanceAction
+type FormAction = keyof typeof formDrafts
+type AppearanceAction = Exclude<
+  FormAction,
+  | 'adjust-min-height'
+  | 'adjust-max-width'
+  | 'adjust-font-size'
+  | 'adjust-text-spacing'
+  | 'adjust-text-wrap'
+  | 'adjust-text-alignment'
+  | 'adjust-text-color'
+  | 'adjust-grid-flow'
+>
+export type LayoutAction = 'adjust-padding' | 'adjust-margin' | 'resize-image' | FormAction
 
 const appearanceActions: Record<CanvasAppearanceTool, AppearanceAction> = {
   border: 'adjust-border',
   radius: 'adjust-radius',
   shadow: 'adjust-shadow',
+  'background-color': 'adjust-background-color',
   gradient: 'adjust-gradient',
   opacity: 'adjust-opacity',
   orientation: 'adjust-orientation',
 }
 const appearanceTools = Object.keys(appearanceActions) as CanvasAppearanceTool[]
 
-function isAppearanceAction(id: string): id is AppearanceAction {
-  return Object.hasOwn(appearanceDrafts, id)
+function isFormAction(id: string): id is FormAction {
+  return Object.hasOwn(formDrafts, id)
 }
 
 export function isLayoutAction(id: string): id is LayoutAction {
   return (
-    id === 'adjust-padding' ||
-    id === 'adjust-margin' ||
-    id === 'resize-image' ||
-    isAppearanceAction(id)
+    id === 'adjust-padding' || id === 'adjust-margin' || id === 'resize-image' || isFormAction(id)
   )
 }
 
@@ -74,6 +121,9 @@ interface Options {
   registry: TypeRegistry
   richText?: Pick<RichTextResolver, 'supports'>
   acceptsSpacingValue?: (value: string) => boolean
+  acceptsColorValue?: (value: string) => boolean
+  colorPins?: ColorPins
+  acceptsTypographyValue?: AcceptsTypographyValue
   acceptsStyleDeclaration?: (property: string, value: string) => boolean
   device(): ResponsiveDevice
   editable(): boolean
@@ -90,6 +140,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     action: LayoutAction
     draft: { valid(): boolean; destroy(): void }
     controls?: { destroy(): void }
+    onStop?: () => void
   }
   let session: Session | undefined
   let applying = false
@@ -101,12 +152,52 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
 
   function available(action: LayoutAction, node: ComponentNode, target: Element) {
     const device = options.device()
-    if (isAppearanceAction(action))
+    if (action === 'adjust-grid-flow') {
+      return (
+        !!node.children?.length &&
+        isGrid(target.ownerDocument.defaultView?.getComputedStyle(target).display) &&
+        acceptsFlowComponents(node, richText, registry) &&
+        canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
+        hasCanvasSpacingBox(target as HTMLElement)
+      )
+    }
+    if (
+      action === 'adjust-font-size' ||
+      action === 'adjust-text-spacing' ||
+      action === 'adjust-text-wrap' ||
+      action === 'adjust-text-alignment' ||
+      action === 'adjust-text-color'
+    ) {
+      const text =
+        node.type === 'text' ||
+        node.type === 'button' ||
+        target.matches('h1,h2,h3,h4,h5,h6,p,a,button,label,li,summary,figcaption,legend,dt,dd') ||
+        ((action === 'adjust-text-alignment' || action === 'adjust-text-color') &&
+          acceptsFlowComponents(node, richText, registry))
+      return (
+        text &&
+        !!target.textContent?.trim() &&
+        canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
+        hasCanvasSpacingBox(target as HTMLElement)
+      )
+    }
+    if (action === 'adjust-min-height' || action === 'adjust-max-width') {
+      const root = engine.getTree()
+      return (
+        node.id !== root.id &&
+        acceptsFlowComponents(node, richText, registry) &&
+        canEditCanvasSpacing(root, node.id, richText, registry, device, 'margin') &&
+        hasCanvasSpacingBox(target as HTMLElement, 'margin')
+      )
+    }
+    if (isFormAction(action))
       return (
         (node.type === 'button' ||
-          (action === 'adjust-opacity' && node.type === 'text') ||
+          ((action === 'adjust-opacity' || action === 'adjust-background-color') &&
+            node.type === 'text') ||
           (action !== 'adjust-gradient' && target.localName === 'img') ||
           target.localName === 'button' ||
+          target.localName === 'hr' ||
           acceptsFlowComponents(node, richText, registry)) &&
         canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
         hasCanvasSpacingBox(target as HTMLElement)
@@ -137,9 +228,14 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     session = undefined
     current?.controls?.destroy()
     current?.draft.destroy()
+    current?.onStop?.()
   }
 
-  function open(action: LayoutAction, trigger?: HTMLElement, returnTo = action): boolean {
+  function open(
+    action: LayoutAction,
+    trigger?: HTMLElement,
+    context?: { returnTo?: LayoutAction; wrapScope?: CanvasTextWrapScope; onStop?: () => void },
+  ): boolean {
     const id = engine.getSelection()
     if (!id || !canOpen(action) || !interactive() || trigger?.closest('[inert]')) return false
     const target = options.target(id)
@@ -154,14 +250,14 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       device === options.device() &&
       id === engine.getSelection() &&
       target === options.target(id)
-    const draft = isAppearanceAction(action)
-      ? appearanceDrafts[action](
-          engine,
-          target,
-          device,
-          canContinue,
-          options.acceptsStyleDeclaration,
-        )
+    const acceptsDeclaration = (name: string, value: string) =>
+      options.acceptsStyleDeclaration?.(name, value) !== false &&
+      ((action !== 'adjust-background-color' && action !== 'adjust-text-color') ||
+        options.acceptsColorValue?.(value) !== false) &&
+      ((name !== 'font-size' && name !== 'line-height' && name !== 'letter-spacing') ||
+        options.acceptsTypographyValue?.(name, value) !== false)
+    const draft = isFormAction(action)
+      ? formDrafts[action](engine, target, device, canContinue, acceptsDeclaration)
       : action === 'resize-image'
         ? createCanvasImageWidthDraft(engine, id, device, target as HTMLImageElement, {
             richText,
@@ -177,7 +273,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       options.unavailable(action)
       return false
     }
-    const current: Session = { action, draft }
+    const current: Session = { action, draft, onStop: context?.onStop }
     session = current
     const usable = () => session === current && options.editable() && interactive()
     const apply = () => {
@@ -198,7 +294,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
         !trigger.matches(':disabled')
       )
         trigger.focus({ preventScroll: true })
-      else options.focusAction(returnTo)
+      else options.focusAction(context?.returnTo ?? action)
     }
     const onClose = () => {
       if (session !== current) return
@@ -209,7 +305,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     function onSwitch(tool: CanvasAppearanceTool) {
       if (!usable()) return
       stop()
-      if (!open(appearanceActions[tool], trigger, returnTo)) {
+      if (!open(appearanceActions[tool], trigger, { returnTo: context?.returnTo ?? action })) {
         options.repaint()
         restoreFocus()
       }
@@ -218,6 +314,8 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     const pageColors = () => collectPageColors(engine.getTree(), device)
     const appearance = {
       ...shared,
+      colorPins: options.colorPins,
+      acceptsColorValue: options.acceptsColorValue,
       onSwitch,
       revealPreview: () => keepLayoutPreviewInFrame(target),
       availableTools: appearanceTools.filter((tool) =>
@@ -230,6 +328,57 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
         let controls: NonNullable<Session['controls']>
         if ('kind' in draft) {
           switch (draft.kind) {
+            case 'background-color':
+              controls = createCanvasBackgroundColorControls({
+                ...appearance,
+                acceptsColorValue: draft.accepts,
+                pageColors: () => collectPageColors(engine.getTree(), device, draft.accepts),
+                draft: { ...draft, apply },
+              })
+              break
+            case 'color':
+              controls = createCanvasTextColorControls({
+                ...appearance,
+                acceptsColorValue: draft.accepts,
+                pageColors: () => collectPageColors(engine.getTree(), device, draft.accepts),
+                contrast: {
+                  mount,
+                  iframe,
+                  device,
+                  i18n,
+                  id,
+                  root: engine.getTree(),
+                  stylesheets: engine.toJSON().stylesheets,
+                  projectedColor: draft.projectedColor,
+                },
+                draft: { ...draft, apply },
+              })
+              break
+            case 'font-size':
+              controls = createCanvasFontSizeControls({ ...appearance, draft: { ...draft, apply } })
+              break
+            case 'grid-flow':
+              controls = createCanvasGridFlowControls({ ...appearance, draft: { ...draft, apply } })
+              break
+            case 'text-spacing':
+              controls = createCanvasTextSpacingControls({
+                ...appearance,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'text-wrap':
+              controls = createCanvasTextWrapControls({
+                ...appearance,
+                trialScope: context?.wrapScope,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'text-align':
+              controls = createCanvasTextAlignmentControls({
+                ...appearance,
+                draft: { ...draft, apply },
+              })
+              break
             case 'gradient':
               controls = createCanvasGradientControls({
                 ...appearance,
@@ -260,6 +409,20 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
               controls = createCanvasOrientationControls({
                 ...appearance,
                 editable: draft.editable,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'min-height':
+              controls = createCanvasMinHeightControls({
+                ...appearance,
+                target,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'max-width':
+              controls = createCanvasMaxWidthControls({
+                ...appearance,
+                target,
                 draft: { ...draft, apply },
               })
               break
@@ -295,7 +458,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
         }
         if (session === current) current.controls = controls
         else controls.destroy()
-        if (session === current && isAppearanceAction(action)) appearance.revealPreview()
+        if (session === current && isFormAction(action)) appearance.revealPreview()
       }
     } finally {
       if (session === current && (!current.controls || !usable() || !draft.valid())) {

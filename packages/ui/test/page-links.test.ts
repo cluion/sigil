@@ -363,8 +363,12 @@ describe('匯出快照的頁面連結', () => {
     const lines = (await payload.text()).replace(/^\uFEFF/u, '').split('\r\n')
     expect(lines).toHaveLength(42)
     expect(lines[0]).toBe('連結文字\t所在容器\t目的地\t狀態\t連結顯示裝置\t受影響裝置')
-    expect(lines[1]).toBe('項目 1\t手作區\t#缺少-1\t找不到頁內目標\t桌面、平板、手機\t""')
-    expect(lines.at(-1)).toBe('\'=2+2\t手作區\t#缺少-41\t找不到頁內目標\t桌面、平板、手機\t""')
+    expect(lines[1]).toBe(
+      '項目 1\t手作區\t#缺少-1\t找不到頁內目標\t桌面、平板、手機\t桌面、平板、手機',
+    )
+    expect(lines.at(-1)).toBe(
+      "'=2+2\t手作區\t#缺少-41\t找不到頁內目標\t桌面、平板、手機\t桌面、平板、手機",
+    )
     expect(notice.textContent).toBe('已開始下載連結清單。')
 
     createUrl.mockImplementationOnce(() => {
@@ -450,5 +454,32 @@ describe('匯出快照的頁面連結', () => {
       '受影響裝置 · 手機',
     )
     expect(panel.hasSource(doc, 'source-hidden')).toBe(false)
+  })
+
+  it('受影響裝置會沿用到編輯定位及返回清單', () => {
+    const doc = root([
+      link('shared', '#details'),
+      { ...link('desktop-missing', '#old'), hiddenOn: ['tablet', 'mobile'] },
+      { ...link('mobile-missing', '#old'), hiddenOn: ['desktop', 'tablet'] },
+      { ...link('desktop-working', '#details'), hiddenOn: ['tablet', 'mobile'] },
+      { ...target('details', 'details'), hiddenOn: ['tablet', 'mobile'] },
+    ])
+    const original = mount(doc, { onEdit: vi.fn() })
+    original.open()
+    const devices = original.panel.el.querySelector('select')!
+    devices.value = 'mobile'
+    devices.dispatchEvent(new Event('change'))
+    expect(original.rows().map((row) => row.dataset.pageLinkId)).toEqual([
+      'shared',
+      'mobile-missing',
+    ])
+    expect(original.panel.editDevice(doc, 'shared', 'tablet')).toBe('mobile')
+    const view = original.panel.view()
+    original.panel.destroy()
+    const restored = mount(doc, { view, onEdit: vi.fn() })
+    const restoredDevice = restored.panel.el.querySelector('select')!
+    expect(restoredDevice.value).toBe('mobile')
+    restored.panel.focusSource('desktop-missing')
+    expect(document.activeElement).toBe(restoredDevice)
   })
 })

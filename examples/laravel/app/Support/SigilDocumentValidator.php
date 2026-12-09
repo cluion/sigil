@@ -19,7 +19,7 @@ final class SigilDocumentValidator
 
     public const TAGS = [
         'section', 'div', 'article', 'header', 'footer', 'main', 'nav', 'aside',
-        'p', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'b', 'i',
+        'p', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'u', 's', 'mark', 'b', 'i',
         'small', 'blockquote', 'cite', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'a', 'button',
         'table', 'caption', 'thead', 'tbody', 'tr', 'th', 'td',
         'img', 'picture', 'source', 'figure', 'figcaption', 'details', 'summary', 'hr', 'br',
@@ -30,8 +30,8 @@ final class SigilDocumentValidator
         'display', 'flex', 'flex-flow', 'flex-direction', 'flex-wrap', 'flex-grow', 'flex-shrink', 'flex-basis',
         'align-items', 'align-self', 'align-content', 'justify-content', 'justify-items',
         'justify-self', 'gap', 'row-gap', 'column-gap', 'grid-gap', 'grid-row-gap', 'grid-column-gap',
-        'grid-template-columns', 'grid-template-rows',
-        'grid-column', 'grid-row', 'margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
+        'grid-template-columns', 'grid-template-rows', 'grid-auto-flow',
+        'grid-column', 'grid-row', 'margin', 'margin-inline', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left',
         'padding', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left',
         'overflow', 'overflow-x', 'overflow-y', 'overflow-wrap', 'color', 'background', 'background-color', 'background-image',
         'border', 'border-width', 'border-style', 'border-color', 'border-radius',
@@ -39,7 +39,7 @@ final class SigilDocumentValidator
         'border-top-left-radius', 'border-top-right-radius', 'border-bottom-right-radius', 'border-bottom-left-radius',
         'box-shadow',
         'font-family', 'font-size', 'font-weight', 'font-style', 'line-height', 'letter-spacing',
-        'text-align', 'text-transform', 'text-decoration', 'white-space', 'word-break',
+        'text-align', 'text-transform', 'text-decoration', 'white-space', 'word-break', 'text-wrap-style',
         'list-style', 'list-style-type', 'appearance', 'cursor', 'opacity', 'transform', 'rotate', 'scale',
         'object-fit', 'object-position', 'aspect-ratio',
     ];
@@ -143,7 +143,7 @@ final class SigilDocumentValidator
             $this->fail("$path.attributes", 'must identify a mobile picture');
         }
         if (($node->tagName ?? null) === 'source') {
-            $this->mobileSource($node, $path, $inPicture);
+            $this->responsiveImageSource($node, $path, $inPicture);
         } elseif (property_exists($node, 'attributes')) {
             $this->attributes($node->attributes, "$path.attributes", $node->tagName ?? null);
         }
@@ -193,16 +193,16 @@ final class SigilDocumentValidator
         }
     }
 
-    private function mobileSource(object $node, string $path, bool $inPicture): void
+    private function responsiveImageSource(object $node, string $path, bool $inPicture): void
     {
         if ($node->type !== 'section' || ! $inPicture) {
-            $this->fail("$path.tagName", 'must be a source inside a mobile picture');
+            $this->fail("$path.tagName", 'must be a source inside a responsive picture');
         }
         $attributes = $node->attributes ?? null;
         $this->object($attributes, "$path.attributes");
         $this->fields($attributes, ['data-mobile-image', 'media', 'srcset'], "$path.attributes");
-        if (($attributes->{'data-mobile-image'} ?? null) !== 'v1' || ($attributes->media ?? null) !== '(max-width: 480px)') {
-            $this->fail("$path.attributes", 'must identify the mobile breakpoint');
+        if (($attributes->{'data-mobile-image'} ?? null) !== 'v1' || ! in_array($attributes->media ?? null, ['(max-width: 480px)', '(max-width: 768px)'], true)) {
+            $this->fail("$path.attributes", 'must identify a responsive image breakpoint');
         }
         $src = $attributes->srcset ?? null;
         $this->text($src, "$path.attributes.srcset", 2048);
@@ -216,7 +216,10 @@ final class SigilDocumentValidator
     {
         $this->object($attributes, $path);
         foreach ($attributes as $name => $value) {
-            $known = in_array($name, ['id', 'class', 'title', 'role', 'alt', 'src', 'href', 'target', 'rel', 'type', 'width', 'height', 'loading', 'scope', 'tabindex'], true);
+            $known = in_array($name, [
+                'id', 'class', 'title', 'role', 'alt', 'src', 'href', 'target', 'rel',
+                'type', 'width', 'height', 'loading', 'scope', 'tabindex', 'start', 'reversed', 'value',
+            ], true);
             if ((!$known && !preg_match('/\A(?:aria|data)-[a-z][a-z0-9-]*\z/D', (string) $name)) || str_starts_with((string) $name, 'data-sigil')) {
                 $this->fail("$path.$name", 'is not an allowed HTML attribute');
             }
@@ -241,6 +244,16 @@ final class SigilDocumentValidator
             }
             if (in_array($name, ['width', 'height'], true) && !preg_match('/\A[1-9][0-9]{0,4}\z/D', $value)) {
                 $this->fail("$path.$name", 'must be a bounded positive dimension');
+            }
+            if (($name === 'start' || $name === 'value') && (
+                $tag !== ($name === 'start' ? 'ol' : 'li') ||
+                !preg_match('/\A[+-]?[0-9]{1,10}\z/D', $value) ||
+                (float) $value < -2147483648 || (float) $value > 2147483647
+            )) {
+                $this->fail("$path.$name", 'must be a signed 32-bit integer on the corresponding list element');
+            }
+            if ($name === 'reversed' && ($tag !== 'ol' || ($value !== '' && strtolower($value) !== 'reversed'))) {
+                $this->fail("$path.$name", 'must be a boolean attribute on an ordered list');
             }
         }
     }
@@ -306,6 +319,9 @@ final class SigilDocumentValidator
         if ($property === 'background-image' && !preg_match('/\A(?:none|(?:repeating-)?(?:linear|radial)-gradient\(.*\))\z/iD', trim($value))) {
             $this->fail($path, 'must be none or a CSS gradient');
         }
+        if ($property === 'grid-auto-flow' && !preg_match('/\A(?:row|column|dense|(?:row|column) +dense|dense +(?:row|column)|initial|inherit|unset|revert(?:-layer)?)\z/iD', trim($value))) {
+            $this->fail($path, 'must be a grid auto-placement keyword');
+        }
         preg_match_all('/([A-Za-z][A-Za-z0-9-]*)\s*\(/', $value, $functions);
         foreach ($functions[1] as $function) {
             if (!in_array(strtolower($function), self::STYLE_FUNCTIONS, true)) {
@@ -329,11 +345,11 @@ final class SigilDocumentValidator
     private function meta(mixed $meta): void
     {
         $this->object($meta, 'doc.meta');
-        $this->fields($meta, ['title', 'seoTitle', 'description', 'icon', 'language', 'direction', 'device', 'updatedAt'], 'doc.meta');
+        $this->fields($meta, ['title', 'seoTitle', 'description', 'canonicalUrl', 'shareImageUrl', 'shareImageAlt', 'icon', 'language', 'direction', 'device', 'updatedAt'], 'doc.meta');
         if (property_exists($meta, 'title')) {
             $this->text($meta->title, 'doc.meta.title', 1000);
         }
-        foreach (['seoTitle' => 120, 'description' => 320] as $field => $limit) {
+        foreach (['seoTitle' => 120, 'description' => 320, 'shareImageAlt' => 320] as $field => $limit) {
             if (!property_exists($meta, $field)) {
                 continue;
             }
@@ -343,6 +359,18 @@ final class SigilDocumentValidator
             if (mb_strlen($value, 'UTF-8') > $limit || preg_match('/[\x{0080}-\x{009f}]/u', $value)) {
                 $this->fail($path, 'must be within the page metadata character limit');
             }
+        }
+        foreach (['canonicalUrl', 'shareImageUrl'] as $field) {
+            if (!property_exists($meta, $field)) {
+                continue;
+            }
+            $value = $meta->{$field};
+            $path = 'doc.meta.'.$field;
+            $this->text($value, $path, 2048);
+            if (!preg_match('~\Ahttps?://[^@/?\#]+(?:[/?]|\z)~iD', $value) || str_contains($value, '#')) {
+                $this->fail($path, 'must be an absolute HTTP(S) URL without a fragment');
+            }
+            $this->url($value, $path, false);
         }
         if (property_exists($meta, 'icon') && ! $this->isPageIcon($meta->icon)) {
             $this->fail('doc.meta.icon', 'must be an embedded 32 by 32 PNG icon');

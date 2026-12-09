@@ -2,14 +2,24 @@ import {
   createId,
   findComponentPath,
   findNode,
+  getEffectiveStyle,
   updateNode,
   type ComponentNode,
   type Engine,
 } from '@cluion/sigil-core'
-import { readAlbumPhoto, type AlbumPhotoTarget } from './album-order.js'
+import { readAlbumPhoto, readReorderPhoto, type AlbumPhotoTarget } from './album-order.js'
 import type { FigureCaptionOptions } from './figure-caption.js'
 import { acceptsFlowComponents } from './flow-container.js'
+import { imageFramingRatios } from './image-crop-geometry.js'
 import type { MediaAlbumPhoto } from './media-album.js'
+import {
+  albumDevices,
+  albumImageStyle,
+  photoAlbumLayout,
+  photoCaptionStyle,
+  photoFigureStyle,
+  type MediaAlbumLayout,
+} from './photo-album-layout.js'
 
 type AlbumInsertionOptions = Pick<
   FigureCaptionOptions,
@@ -19,13 +29,36 @@ type AlbumInsertionOptions = Pick<
   canInsert?(): boolean
 }
 
-function photoFigure(src: string, alt: string, caption: string): ComponentNode {
+interface AlbumPlacement {
+  parentId: string
+  index: number
+}
+
+interface AlbumDestination {
+  name: string
+  placement?: AlbumPlacement
+  layout?: MediaAlbumLayout
+}
+
+type NewAlbumOptions = AlbumInsertionOptions &
+  Pick<AlbumDestination, 'name' | 'layout'> & {
+    canInsert(): boolean
+  }
+
+type AlbumInsertionResult = { albumId?: string } | false | string
+
+function photoFigure(
+  src: string,
+  alt: string,
+  caption: string,
+  ratio?: MediaAlbumLayout['photoRatio'],
+): ComponentNode {
   const children: ComponentNode[] = [
     {
       id: createId(),
       type: 'image',
       attributes: { src, alt },
-      style: { display: 'block', width: '100%', height: 'auto' },
+      style: albumImageStyle(ratio),
     },
   ]
   if (caption.trim())
@@ -34,52 +67,64 @@ function photoFigure(src: string, alt: string, caption: string): ComponentNode {
       type: 'text',
       tagName: 'figcaption',
       content: caption,
-      style: { 'margin-top': '0.5rem', 'white-space': 'pre-wrap', 'overflow-wrap': 'anywhere' },
+      style: { ...photoCaptionStyle },
     })
   return {
     id: createId(),
     type: 'section',
     tagName: 'figure',
-    style: { margin: '0', 'min-width': '0' },
+    style: { ...photoFigureStyle },
     children,
   }
 }
 
-function columns(count: number): string {
-  return count === 1 ? 'minmax(0, 1fr)' : `repeat(${count}, minmax(0, 1fr))`
+function uniformPhotoRatio(
+  album: ComponentNode,
+  opts: AlbumInsertionOptions,
+): MediaAlbumLayout['photoRatio'] {
+  const figures = album.children
+  const first = figures?.[0] && readReorderPhoto(figures[0], opts)?.image
+  const ratio = imageFramingRatios.find((preset) => first?.style?.['aspect-ratio'] === preset)
+  if (!ratio || !figures) return
+  const matches = figures.every((figure) => {
+    const photo = readReorderPhoto(figure, opts)?.image
+    return (
+      photo &&
+      albumDevices.every((device) => {
+        const style = getEffectiveStyle(photo, device)
+        return (
+          style['aspect-ratio'] === ratio &&
+          style['object-fit'] === 'cover' &&
+          style.width === '100%' &&
+          style.height === 'auto' &&
+          !style['min-height'] &&
+          !style['max-height']
+        )
+      })
+    )
+  })
+  if (matches) return ratio
 }
 
-function photoAlbum(figures: ComponentNode[], name: string): ComponentNode {
-  const count = Math.min(figures.length, 3)
-  const album: ComponentNode = {
+function photoAlbum(figures: ComponentNode[], { name, layout }: AlbumDestination): ComponentNode {
+  return {
     id: createId(),
     type: 'section',
     name,
     attributes: { 'aria-label': name },
-    style: {
-      display: 'grid',
-      'grid-template-columns': columns(count),
-      gap: '1rem',
-      'align-items': 'start',
-    },
+    ...photoAlbumLayout(figures.length, layout),
     children: figures,
   }
-  if (count > 1)
-    album.responsiveStyles = {
-      ...(count === 3 ? { tablet: { 'grid-template-columns': columns(2) } } : {}),
-      mobile: { 'grid-template-columns': columns(1) },
-    }
-  return album
 }
 
 function insertPhotos(
   engine: Engine,
-  destination: string | AlbumPhotoTarget,
+  destination: AlbumDestination | AlbumPhotoTarget,
   photos: readonly MediaAlbumPhoto[],
   opts: AlbumInsertionOptions,
-): boolean | string {
+): AlbumInsertionResult {
   const root = engine.getTree()
-  const target = typeof destination === 'string' ? undefined : destination
+  const target = 'imageId' in destination ? destination : undefined
   const live = () =>
     opts.canInsert?.() !== false &&
     root === engine.getTree() &&
@@ -99,6 +144,20 @@ function insertPhotos(
         return false
       parent = findNode(root, current.albumId)!
       index = parent.children!.findIndex((child) => child.id === current.figureId) + 1
+    } else if ('placement' in destination && destination.placement) {
+      const point = destination.placement
+      const path = findComponentPath(root, point.parentId)
+      const container = path.at(-1)
+      if (
+        !container ||
+        path.some((node) => !acceptsFlowComponents(node, opts.richText, opts.registry)) ||
+        !Number.isInteger(point.index) ||
+        point.index < 0 ||
+        point.index > (container.children?.length ?? 0)
+      )
+        return false
+      parent = container
+      index = point.index
     } else if (
       !['section', 'column'].includes(root.type) ||
       !acceptsFlowComponents(root, opts.richText)
@@ -106,6 +165,8 @@ function insertPhotos(
       return false
     }
 
+    const ratio =
+      'name' in destination ? destination.layout?.photoRatio : uniformPhotoRatio(parent, opts)
     const figures: ComponentNode[] = []
     for (const {
       item: { url },
@@ -119,9 +180,9 @@ function insertPhotos(
         opts.acceptsGalleryCaption?.(caption) === false
       )
         return false
-      figures.push(photoFigure(url, alt, caption))
+      figures.push(photoFigure(url, alt, caption, ratio))
     }
-    const album = typeof destination === 'string' ? photoAlbum(figures, destination) : null
+    const album = 'name' in destination ? photoAlbum(figures, destination) : null
     const additions = album ? [album] : figures
     if (opts.validateGalleryDocument || opts.richText) {
       const siblings = parent.children ?? []
@@ -147,7 +208,7 @@ function insertPhotos(
     // A host callback can change the selected photo, document or edit mode during admission.
     if (!live() || !engine.insertChildren(parent.id, additions, index)) return false
     if (album) engine.select(album.id)
-    return true
+    return { albumId: album?.id }
   } catch {
     return false
   }
@@ -160,14 +221,30 @@ export function insertAlbumPhotos(
   photos: readonly MediaAlbumPhoto[],
   options: AlbumInsertionOptions = {},
 ): boolean | string {
-  return insertPhotos(engine, target, photos, options)
+  const result = insertPhotos(engine, target, photos, options)
+  return typeof result === 'object' ? true : result
 }
 
 /** Append a native photo album to the page and select it for further editing. */
 export function insertPhotoAlbum(
   engine: Engine,
   photos: readonly MediaAlbumPhoto[],
-  options: AlbumInsertionOptions & { name: string; canInsert(): boolean },
+  options: NewAlbumOptions,
 ): boolean | string {
-  return insertPhotos(engine, options.name, photos, options)
+  const result = insertPhotos(
+    engine,
+    { name: options.name, layout: options.layout },
+    photos,
+    options,
+  )
+  return typeof result === 'object' ? true : result
+}
+
+export function insertPhotoAlbumAt(
+  engine: Engine,
+  photos: readonly MediaAlbumPhoto[],
+  options: NewAlbumOptions & { placement: AlbumPlacement },
+): AlbumInsertionResult {
+  const { name, placement, layout } = options
+  return insertPhotos(engine, { name, placement, layout }, photos, options)
 }

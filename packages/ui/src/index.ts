@@ -1,4 +1,7 @@
 export { createCanvas } from './canvas.js'
+export { readAuthoredPageTexts } from './page-text-search.js'
+export { normalizeSearchText, searchExcerpt, highlightSearchText } from './search-excerpt.js'
+export { downloadFile, downloadFilename } from './download-file.js'
 export { componentDisplayName, type ComponentDisplayNameOptions } from './component-name.js'
 export { createWorkspacePanelResize } from './workspace-panel-resize.js'
 export type {
@@ -23,15 +26,22 @@ export type { FAQEditingOptions } from './faq-fields.js'
 export type { CreateEventAgendaItem } from './event-agenda-fields.js'
 export { createInspector } from './inspector.js'
 export type { InspectorHandle, InspectorOptions, InspectorTab } from './inspector.js'
+export { hasDeviceDeclarations } from './device-declarations-dialog.js'
 export { openMediaPicker } from './media-picker.js'
+export { createImageInsertion } from './image-insertion.js'
+export { createEmptyCanvasGuide } from './empty-canvas-guide.js'
+export { createColorPins, type ColorPins } from './color-pins.js'
+export { openShortcutReference } from './shortcut-reference.js'
 export {
   createCommandRecents,
   createCommandPins,
   openCommandPalette,
   type CommandPaletteItem,
   type CommandPaletteOptions,
+  type CommandPaletteSearch,
 } from './command-palette.js'
 export {
+  canSaveTemplateSource,
   getTemplateSource,
   openSaveTemplateDialog,
   type SaveTemplateDialogOptions,
@@ -53,14 +63,30 @@ export {
   type ReturnToPageTextResults,
 } from './page-text-dialog.js'
 export type { PageTextMatch } from './page-text-search.js'
+export { createPageTextNavigation } from './page-text-navigation.js'
 export { openPageColorDialog, type PageColorDialogOptions } from './page-color-dialog.js'
-export { openPageChangeReview, type PageChangeReviewOptions } from './page-change-review.js'
+export {
+  openDraftComparisonReview,
+  openPageChangeReview,
+  type DraftComparisonReviewOptions,
+  type DraftComparisonReviewState,
+  type PageChangeReviewOptions,
+} from './page-change-review.js'
+export {
+  createPagePreviewReadingLink,
+  createReadOnlyPagePreview,
+} from './read-only-page-preview.js'
 export { createPageColorAction } from './page-color-action.js'
-export { openPageImageAltDialog, type PageImageAltDialogOptions } from './page-image-alt-dialog.js'
+export {
+  openPageImageAltDialog,
+  type PageImageAltDialogOptions,
+  type PageImageAltReviewResume,
+} from './page-image-alt-dialog.js'
 export { openPageQualityDialog, type PageQualityDialogOptions } from './page-quality-dialog.js'
 export { openPageMetadataDialog, type PageMetadataDialogOptions } from './page-metadata-dialog.js'
 export type { MediaPickerOptions } from './media-picker.js'
 export type { MediaAlbumPhoto } from './media-album.js'
+export type { MediaAlbumLayout } from './photo-album-layout.js'
 export { insertPhotoAlbum } from './album-insertion.js'
 export { collectPageImages, type PageImage } from './page-images.js'
 export { createPropForm } from './form.js'
@@ -69,9 +95,26 @@ export { createBlocksPanel } from './blocks-panel.js'
 export type { BlockPlacementPosition } from './block-placement.js'
 export { createLayersPanel } from './layers.js'
 export type { LayerSelection, LayerSelectionState } from './layer-batch.js'
-export type { LayerClipboard, LayerClipboardSnapshot } from './layer-clipboard.js'
+export {
+  createLayerClipboard,
+  type LayerClipboard,
+  type LayerClipboardSnapshot,
+} from './layer-clipboard.js'
 export { createPageLinksPanel, type PageLinksPanelOptions } from './page-links.js'
-export { openHeadingLevelDialog, type HeadingLevelDialogOptions } from './heading-level-dialog.js'
+export {
+  openHeadingLevelDialog,
+  type HeadingLevelDialogOptions,
+  type HeadingLevelReviewResume,
+} from './heading-level-dialog.js'
+export { createHeadingReviewVisit } from './heading-review-visit.js'
+export { createImageReviewVisit } from './image-review-visit.js'
+export {
+  createContrastReviewVisit,
+  createIdReferenceReviewVisit,
+  createLinkNameReviewVisit,
+  createPageTextReviewVisit,
+} from './page-review-visit.js'
+export type { PageTextContrastReviewResume } from './page-text-contrast-dialog.js'
 export {
   openTableOfContentsDialog,
   type TableOfContentsDialogOptions,
@@ -113,6 +156,7 @@ export {
   type AnchorReferencesResume,
 } from './anchor-references-dialog.js'
 export { openSectionLinkDialog, type SectionLinkDialogOptions } from './section-link-dialog.js'
+export { openComponentExportDialog } from './component-export-dialog.js'
 export type {
   BlockFactory,
   BlockDef,
@@ -146,9 +190,12 @@ export type { Rect, AlignLine, GapHint } from './alignment.js'
 export { applyTheme, effectiveTheme, nextTheme } from './theme.js'
 export type { ThemeChoice } from './theme.js'
 export { openContextMenu } from './context-menu.js'
+export { cycleWorkspaceFocus, isWorkspaceFocusKey } from './workspace-focus.js'
+export type { CanvasOverlapMenu } from './canvas-overlap-menu.js'
 export type {
   MenuActionItem,
   MenuSeparatorItem,
   MenuItem,
   ContextMenuOptions,
 } from './context-menu.js'
+export { formFieldSettingsButton } from './form-field-settings-action.js'

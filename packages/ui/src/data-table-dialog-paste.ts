@@ -1,4 +1,5 @@
 import type { DataTableDraft } from './data-table-model.js'
+import type { SpreadsheetFormat } from './spreadsheet-tsv.js'
 
 type PasteError =
   | { reason: 'empty' | 'body' }
@@ -10,17 +11,31 @@ type RejectedPaste = { ok: false; error: PasteError }
 export type TablePaste = { ok: true; headers: string[]; rows: string[][] } | RejectedPaste
 export type RangePaste = { ok: true; rows: string[][] } | RejectedPaste
 
-/** Decode spreadsheet text, preserving empty cells and quoted tabs or line breaks. */
-function readSpreadsheet(source: string, includesHeaders: boolean): RangePaste {
+export function decodeSpreadsheetFile(bytes: Uint8Array): string {
+  const utf16le = bytes[0] === 0xff && bytes[1] === 0xfe
+  const utf16be = bytes[0] === 0xfe && bytes[1] === 0xff
+  return new TextDecoder(utf16le ? 'utf-16le' : utf16be ? 'utf-16be' : 'utf-8', {
+    fatal: true,
+  }).decode(bytes)
+}
+
+/** Decode spreadsheet text, preserving source line numbers and explicit empty cells. */
+export function readSpreadsheetRows(
+  source: string,
+  format: SpreadsheetFormat = 'tsv',
+  { includesHeaders = false, requireRectangular = false } = {},
+): { ok: true; rows: { line: number; cells: string[] }[] } | RejectedPaste {
   const text = source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n')
   if (!text) return { ok: false, error: { reason: 'empty' } }
-  const plain = /([^\t\n]*)(\t|\n|$)/y
-  const quoted = /"((?:[^"]|"")*)"([\t\n]|$)/y
+  const csv = format === 'csv'
+  const delimiter = csv ? ',' : '\t'
+  const plain = csv ? /([^,\n]*)(,|\n|$)/y : /([^\t\n]*)(\t|\n|$)/y
+  const quoted = csv ? /"((?:[^"]|"")*)"([,\n]|$)/y : /"((?:[^"]|"")*)"([\t\n]|$)/y
   let cursor = 0
   let line = 1
   let start = 1
   let width: number | undefined
-  const rows: string[][] = []
+  const rows: { line: number; cells: string[] }[] = []
   let cells: string[] = []
   while (true) {
     const reader = text[cursor] === '"' ? quoted : plain
@@ -31,7 +46,7 @@ function readSpreadsheet(source: string, includesHeaders: boolean): RangePaste {
     cells.push(reader === quoted ? value.replaceAll('""', '"') : value)
     if (reader === quoted) line += value.split('\n').length - 1
     cursor = reader.lastIndex
-    if (match[2] === '\t') continue
+    if (match[2] === delimiter) continue
     if (width === undefined) {
       if (includesHeaders) {
         const blank = cells.findIndex((header) => !header.trim())
@@ -39,12 +54,12 @@ function readSpreadsheet(source: string, includesHeaders: boolean): RangePaste {
       }
       width = cells.length
     }
-    if (cells.length !== width)
+    if (requireRectangular && cells.length !== width)
       return {
         ok: false,
         error: { reason: 'width', line: start, expected: width, actual: cells.length },
       }
-    rows.push(cells)
+    rows.push({ line: start, cells })
     if (match[2] !== '\n' || cursor === text.length) break
     cells = []
     start = ++line
@@ -52,17 +67,43 @@ function readSpreadsheet(source: string, includesHeaders: boolean): RangePaste {
   return { ok: true, rows }
 }
 
-export function readTablePaste(source: string): TablePaste {
-  const parsed = readSpreadsheet(source, true)
+function readSpreadsheet(
+  source: string,
+  includesHeaders: boolean,
+  format: SpreadsheetFormat,
+): RangePaste {
+  const parsed = readSpreadsheetRows(source, format, { includesHeaders, requireRectangular: true })
+  return parsed.ok ? { ok: true, rows: parsed.rows.map(({ cells }) => cells) } : parsed
+}
+
+function swapRowsAndColumns(rows: string[][]): string[][] {
+  return rows[0]!.map((_, column) => rows.map((row) => row[column]!))
+}
+
+export function readTablePaste(
+  source: string,
+  format: SpreadsheetFormat = 'tsv',
+  transpose = false,
+): TablePaste {
+  const parsed = readSpreadsheet(source, !transpose, format)
   if (!parsed.ok) return parsed
-  const [headers, ...rows] = parsed.rows
+  const [headers, ...rows] = transpose ? swapRowsAndColumns(parsed.rows) : parsed.rows
+  if (transpose) {
+    const blank = headers!.findIndex((header) => !header.trim())
+    if (blank !== -1) return { ok: false, error: { reason: 'header', column: blank + 1 } }
+  }
   return rows.length
     ? { ok: true, headers: headers!, rows }
     : { ok: false, error: { reason: 'body' } }
 }
 
-export function readRangePaste(source: string): RangePaste {
-  return readSpreadsheet(source, false)
+export function readRangePaste(
+  source: string,
+  format: SpreadsheetFormat = 'tsv',
+  transpose = false,
+): RangePaste {
+  const parsed = readSpreadsheet(source, false, format)
+  return transpose && parsed.ok ? { ok: true, rows: swapRowsAndColumns(parsed.rows) } : parsed
 }
 
 export interface PasteOrigin {
@@ -119,7 +160,7 @@ export function useTablePaste(
 ): DataTableDraft {
   return {
     caption: draft.caption,
-    headers: pasted.headers.map((text, i) => ({ id: draft.headers[i]?.id, text })),
-    rows: pasted.rows.map((cells, i) => ({ id: draft.rows[i]?.id, cells })),
+    headers: pasted.headers.map((text, i) => ({ ...draft.headers[i], text })),
+    rows: pasted.rows.map((cells, i) => ({ ...draft.rows[i], cells })),
   }
 }

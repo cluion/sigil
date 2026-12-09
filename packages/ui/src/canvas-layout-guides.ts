@@ -21,6 +21,7 @@ import {
 } from './canvas-flex-equalize.js'
 import { columnsEditorCss, openCanvasGridColumnsEditor } from './canvas-grid-columns-edit.js'
 import { gridItemEditorCss, openCanvasGridItemEditor } from './canvas-grid-item-edit.js'
+import { gridPlacementOverlapFrameCss } from './canvas-grid-placement-overlap.js'
 import {
   editableLayoutContainer,
   gapEditorCss,
@@ -32,7 +33,12 @@ import {
   type CanvasLayoutEditorOptions,
 } from './canvas-layout-preview.js'
 import { findComponentPath } from './component-path.js'
-import { isGrid, renderedGridColumnWidths, supportsGridColumns } from './grid-columns.js'
+import {
+  gridRowsProperty,
+  isGrid,
+  renderedGridColumnWidths,
+  supportsGridColumns,
+} from './grid-columns.js'
 import { gridItemTarget } from './grid-item-target.js'
 import { uiText } from './i18n.js'
 import { deviceLabel } from './style-device.js'
@@ -40,14 +46,15 @@ import { deviceLabel } from './style-device.js'
 export const layoutGuideFrameCss = `
   ${equalWidthFrameCss}
   [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]),
-  [data-sigil-layout-guides] > picture[data-mobile-picture="v1"] > img[data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]),
-  [data-sigil-layout-guides] > [data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]) {
+  [data-sigil-layout-guides] > picture[data-mobile-picture="v1"] > img[data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-grid-placement-overlap="preview"]),
+  [data-sigil-layout-guides] > [data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-grid-placement-overlap="preview"]) {
     outline: 1px dashed #0369a1 !important;
     outline-offset: -1px !important;
   }
   [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]) {
     outline-width: 2px !important;
   }
+  ${gridPlacementOverlapFrameCss}
 `
 
 const panelCss = `
@@ -68,6 +75,12 @@ const panelCss = `
 .sigil-layout-guides p { margin:0; overflow-wrap:anywhere; }
 .sigil-layout-guide-metrics { flex:1; min-width:0; display:flex; flex-wrap:wrap; align-items:center; gap:0 6px; }
 .sigil-layout-guide-metrics p { flex:1 1 8rem; min-width:0; }
+.sigil-layout-guide-readout[hidden] { display:none; }
+.sigil-layout-guide-readout dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin:0; }
+.sigil-layout-guide-readout dl > div { min-inline-size:0; padding:3px 6px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:5px; }
+.sigil-layout-guide-readout dl > div[aria-current=true] { border-color:var(--sigil-color-accent,#4338ca); background:var(--sigil-color-accent-soft,#eef2ff); }
+.sigil-layout-guide-readout dt { color:var(--sigil-color-muted,#475569); font-size:12px; }
+.sigil-layout-guide-readout dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
 .sigil-layout-guides button { pointer-events:auto; flex:none; min-width:36px; min-height:36px; }
 .sigil-layout-guides button[hidden] { display:none; }
 .sigil-layout-guide-widths { display:flex; flex-wrap:wrap; gap:4px; max-block-size:6rem; overflow:auto; overscroll-behavior:contain; margin:0; padding:4px 2px; list-style:none; pointer-events:auto; }
@@ -129,6 +142,10 @@ const copy = {
   grid_column_widths: ['欄寬明細', 'Column widths'],
   grid_column_index: ['第 {n} 欄', 'Column {n}'],
   gaps: ['列距 {row} · 欄距 {column}', 'Row gap {row} · Column gap {column}'],
+  measured_spacing: ['外框量測', 'Measured spacing'],
+  measured_original: ['原版面', 'Original'],
+  measured_preview: ['試排', 'Preview'],
+  measured_pending: ['等待量測', 'Waiting for measurement'],
   normal: ['預設', 'default'],
   show_original: ['查看原版面', 'View original'],
   resume_preview: ['回到試排', 'Back to preview'],
@@ -160,6 +177,19 @@ export type CanvasContainerLayout = 'columns' | 'flex'
 type ItemEdit = 'item' | 'flex-item'
 type ContainerEdit = 'gaps' | CanvasContainerLayout
 type ShortcutEdit = Exclude<GuideEdit, 'gaps'>
+interface MeasuredGapTarget {
+  element: HTMLElement
+  direction?: 'x' | 'y'
+  initialReading: string
+  canContinue(): boolean
+  onPreview(): void
+  onClose(restoreFocus: boolean): void
+}
+interface LayoutShortcut {
+  trigger?: HTMLElement
+  temporary: boolean
+  measured?: MeasuredGapTarget
+}
 
 function isItemEdit(kind: GuideEdit): kind is ItemEdit {
   return kind === 'item' || kind === 'flex-item'
@@ -232,6 +262,20 @@ export function createCanvasLayoutGuides(
   metrics.className = 'sigil-layout-guide-metrics'
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
+  const readout = doc.createElement('div')
+  readout.className = 'sigil-layout-guide-readout'
+  readout.setAttribute('role', 'status')
+  readout.hidden = true
+  const readings = doc.createElement('dl')
+  const readoutFields = (['original', 'preview'] as const).map((key) => {
+    const field = doc.createElement('div')
+    const label = doc.createElement('dt')
+    const value = doc.createElement('dd')
+    field.append(label, value)
+    readings.append(field)
+    return { key, field, label, value }
+  })
+  readout.append(readings)
   const widthsButton = doc.createElement('button')
   widthsButton.type = 'button'
   widthsButton.className = 'sigil-btn sigil-btn--ghost'
@@ -297,7 +341,7 @@ export function createCanvasLayoutGuides(
   const discardAndSwitch = switchButton()
   const applyAndSwitch = switchButton(true)
   confirm.append(switchMessage, switchActions)
-  panel.append(bar, widthsList, confirm)
+  panel.append(bar, readout, widthsList, confirm)
   host.prepend(styles, panel)
 
   let enabled = false
@@ -315,8 +359,9 @@ export function createCanvasLayoutGuides(
     | {
         kind: GuideEdit
         guide: Element
-        fromShortcut: boolean
+        shortcut?: LayoutShortcut
         editor: CanvasLayoutEditor
+        measurements?: { original: string; preview: string }
       }
     | undefined
   const observer = view?.ResizeObserver
@@ -381,7 +426,7 @@ export function createCanvasLayoutGuides(
     return t(kind === 'gaps' ? 'adjust' : kind === 'flex' ? 'arrange_flex' : 'columns')
   }
   function alternateTool(): ContainerEdit | undefined {
-    if (!draft?.editor.changes || isItemEdit(draft.kind)) return
+    if (!draft?.editor.changes || draft.shortcut?.measured || isItemEdit(draft.kind)) return
     if (draft.kind !== 'gaps') return 'gaps'
     const id = draft.guide.getAttribute('data-sigil-id')
     if (id && canArrange(id)) return arrangementKind(readLayout(draft.guide))
@@ -514,12 +559,14 @@ export function createCanvasLayoutGuides(
             .replace('{row}', () => gap(layout.rowGap))
             .replace('{column}', () => gap(layout.columnGap))
         : t('instruction')
-    const text = columns
-      ? summary +
-        ' · ' +
-        t(columns === 1 ? 'grid_one_column' : 'grid_column_count').replace('{n}', String(columns))
-      : summary
+    const caption = [summary]
+    if (columns)
+      caption.push(
+        t(columns === 1 ? 'grid_one_column' : 'grid_column_count').replace('{n}', String(columns)),
+      )
+    const text = caption.join(' · ')
     if (status.textContent !== text) status.textContent = text
+    paintReadout(showingOriginal)
     const viewport = iframe.parentElement
     if (fitPreview) {
       fitPreview = false
@@ -527,8 +574,27 @@ export function createCanvasLayoutGuides(
         fitDockedLayoutPreview(viewport, iframe, draft.guide, selected)
     }
   }
+  function paintReadout(showingOriginal: boolean) {
+    const values = draft?.measurements
+    const visible = !!values
+    if (readout.hidden === visible) {
+      readout.hidden = !visible
+      if (visible) status.removeAttribute('role')
+      else status.setAttribute('role', 'status')
+    }
+    if (!values) return
+    const current = showingOriginal ? 'original' : 'preview'
+    for (const { key, field, value } of readoutFields) {
+      const text = (values[key] || t('measured_pending')).replace(/(\d) px\b/g, '$1 px')
+      if (value.textContent !== text) value.textContent = text
+      if (key === current) {
+        if (!field.hasAttribute('aria-current')) field.setAttribute('aria-current', 'true')
+      } else if (field.hasAttribute('aria-current')) field.removeAttribute('aria-current')
+    }
+  }
   function refreshPreview() {
-    fitPreview = !options.chrome && !!draft
+    fitPreview = panel.classList.contains('sigil-layout-guides--docked') && !!draft
+    draft?.shortcut?.measured?.onPreview()
     refresh()
   }
   function refresh() {
@@ -536,9 +602,18 @@ export function createCanvasLayoutGuides(
     if (view?.requestAnimationFrame) request = view.requestAnimationFrame(paint)
     else paint()
   }
+  function syncDock() {
+    const docked =
+      !options.chrome ||
+      draft?.kind === 'gaps' ||
+      draft?.kind === 'columns' ||
+      draft?.kind === 'item'
+    panel.classList.toggle('sigil-layout-guides--docked', docked)
+    host.toggleAttribute('data-sigil-guide-dock', docked && !panel.hidden)
+  }
   function sync() {
     panel.hidden = !enabled || !editing
-    host.toggleAttribute('data-sigil-guide-dock', !options.chrome && !panel.hidden)
+    syncDock()
     if (panel.hidden) {
       draft?.editor.close()
       if (request !== undefined) view?.cancelAnimationFrame(request)
@@ -553,7 +628,7 @@ export function createCanvasLayoutGuides(
     }
   }
   function hide() {
-    const fromShortcut = draft?.fromShortcut
+    const fromShortcut = !!draft?.shortcut
     enabled = false
     if (fromShortcut) draft?.editor.close(true)
     sync()
@@ -659,10 +734,10 @@ export function createCanvasLayoutGuides(
     const kind = arrangementKind(readLayout(element))
     if (kind && canEdit(id)) return kind
   }
-  function openEdit(kind: GuideEdit, shortcut?: { trigger?: HTMLElement; temporary: boolean }) {
+  function openEdit(kind: GuideEdit, shortcut?: LayoutShortcut) {
     if (draft || panel.hidden) return
     const readSelectionLayout = () =>
-      shortcut ? readLayout(options.selection()) : selectedLayout()
+      shortcut ? readLayout(shortcut.measured?.element ?? options.selection()) : selectedLayout()
     const layout = isItemEdit(kind) || kind === 'equalize' ? undefined : readSelectionLayout()
     const layoutItem = isItemEdit(kind) ? findLayoutItem(options.selection(), kind) : undefined
     const guide =
@@ -671,7 +746,9 @@ export function createCanvasLayoutGuides(
     if (!target || !('style' in target) || !guide) return
     const element = target as HTMLElement
     const id = guide.getAttribute('data-sigil-id')
-    if (!id || !canEdit(id)) return
+    const canContinue = () => shortcut?.measured?.canContinue() ?? options.canEditLayout()
+    if (!id || !canContinue() || !editableLayoutContainer(options.engine, id, options.device()))
+      return
     if (
       (kind === 'columns' || kind === 'flex') &&
       (arrangementKind(layout) !== kind || !canArrange(id))
@@ -681,13 +758,24 @@ export function createCanvasLayoutGuides(
     const selection = options.engine.getSelection()
     options.beforeEdit?.()
     const open = {
-      gaps: openCanvasGapEditor,
-      columns: openCanvasGridColumnsEditor,
+      gaps: (editorOptions: CanvasLayoutEditorOptions) =>
+        openCanvasGapEditor(editorOptions, iframe, shortcut?.measured?.direction),
+      columns: (editorOptions: CanvasLayoutEditorOptions) =>
+        openCanvasGridColumnsEditor(
+          editorOptions,
+          iframe,
+          (value) => options.acceptsStyleDeclaration?.(gridRowsProperty, value) ?? true,
+        ),
       flex: openCanvasFlexEditor,
       equalize: (editorOptions: CanvasLayoutEditorOptions) =>
         openCanvasFlexEqualize(editorOptions, options.acceptsStyleDeclaration),
       item: (editorOptions: CanvasLayoutEditorOptions) =>
-        layoutItem && openCanvasGridItemEditor(editorOptions, layoutItem.container),
+        layoutItem &&
+        openCanvasGridItemEditor(
+          editorOptions,
+          layoutItem.container,
+          options.acceptsStyleDeclaration,
+        ),
       'flex-item': (editorOptions: CanvasLayoutEditorOptions) =>
         layoutItem &&
         openCanvasFlexItemEditor(
@@ -713,7 +801,7 @@ export function createCanvasLayoutGuides(
         if (
           device !== options.device() ||
           selection !== options.engine.getSelection() ||
-          !options.canEditLayout()
+          !canContinue()
         )
           return false
         if (kind === 'equalize') return equalizeTarget() === guide
@@ -728,6 +816,7 @@ export function createCanvasLayoutGuides(
       },
       onClose(restoreFocus) {
         draft = undefined
+        syncDock()
         closeSwitchPrompt()
         panel.removeAttribute('data-guide-original')
         bar.removeAttribute('data-guide-multiple-tools')
@@ -741,6 +830,7 @@ export function createCanvasLayoutGuides(
           enabled = false
           sync()
         }
+        shortcut?.measured?.onClose(restoreFocus)
         if (restoreFocus && shortcut) {
           const trigger = shortcut.trigger
           if (
@@ -767,7 +857,10 @@ export function createCanvasLayoutGuides(
       onPreview: refreshPreview,
     })
     if (editor) {
-      draft = { kind, guide, editor, fromShortcut: !!shortcut }
+      const value = shortcut?.measured?.initialReading
+      const measurements = value === undefined ? undefined : { original: value, preview: value }
+      draft = { kind, guide, editor, shortcut, measurements }
+      syncDock()
       adjust.hidden = true
       arrange.hidden = true
       equalize.hidden = true
@@ -779,6 +872,13 @@ export function createCanvasLayoutGuides(
   function canAdjustItem(kind: ItemEdit, element?: Element) {
     return editing && !!findLayoutItem(element, kind)
   }
+  function canAdjustMeasuredGaps(element: Element | null): element is HTMLElement {
+    if (!editing || draft || !element || !('style' in element)) return false
+    const id = element.getAttribute('data-sigil-id')
+    return (
+      !!id && !!readLayout(element) && editableLayoutContainer(options.engine, id, options.device())
+    )
+  }
   function openShortcut(kind: ShortcutEdit, trigger?: HTMLElement) {
     if (draft) return false
     const available =
@@ -788,12 +888,15 @@ export function createCanvasLayoutGuides(
           ? canAdjustItem(kind)
           : containerLayout() === kind
     if (!available) return false
+    return startShortcut(kind, trigger)
+  }
+  function startShortcut(kind: GuideEdit, trigger?: HTMLElement, measured?: MeasuredGapTarget) {
     const temporary = !enabled
     if (temporary) {
       enabled = true
       sync()
     }
-    const opened = openEdit(kind, { trigger, temporary })
+    const opened = openEdit(kind, { trigger, temporary, measured })
     if (!opened && temporary) {
       enabled = false
       sync()
@@ -837,6 +940,8 @@ export function createCanvasLayoutGuides(
   function translate() {
     draft?.editor.close()
     panel.setAttribute('aria-label', t('title'))
+    readout.setAttribute('aria-label', t('measured_spacing'))
+    for (const { key, label } of readoutFields) label.textContent = t(`measured_${key}`)
     widthsButton.textContent = t('grid_column_widths')
     widthsList.setAttribute('aria-label', t('grid_column_widths'))
     displayedWidths = undefined
@@ -854,6 +959,17 @@ export function createCanvasLayoutGuides(
   translate()
   return {
     canAdjustItem,
+    canAdjustMeasuredGaps,
+    reportMeasuredSpacing(value: string) {
+      if (!draft?.measurements) return
+      const key = draft.editor.comparison.showingOriginal ? 'original' : 'preview'
+      if (draft.measurements[key] === value) return
+      draft.measurements[key] = value
+      refresh()
+    },
+    openMeasuredGaps(target: MeasuredGapTarget, trigger: HTMLElement) {
+      return canAdjustMeasuredGaps(target.element) && startShortcut('gaps', trigger, target)
+    },
     canEqualizeSelection: () => !draft && !!equalizeTarget(),
     containerLayout,
     openShortcut,

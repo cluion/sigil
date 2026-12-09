@@ -344,4 +344,49 @@ describe('selective style transfer', () => {
     h.engine.undo()
     expect(h.engine.getTree()).toBe(before)
   })
+
+  it('derives mixed groups from exact declarations and keeps the property focus after a device change', () => {
+    const h = fixture([
+      {
+        id: 'source',
+        type: 'section',
+        style: { 'background-color': 'navy', 'border-radius': '8px' },
+      },
+      {
+        id: 'target',
+        type: 'section',
+        style: { 'background-color': 'orange', 'border-radius': '20px' },
+      },
+    ])
+    h.button('copy').click()
+    h.engine.select('target')
+    h.button('scope').click()
+    const details = h.container.querySelector<HTMLDetailsElement>(
+      '.sigil-style-transfer-declarations',
+    )!
+    details.open = true
+    details.dispatchEvent(new Event('toggle'))
+    const radius = () =>
+      h.container.querySelector<HTMLInputElement>('[data-style-declaration="border-radius"]')!
+    const spacing = () =>
+      h.container.querySelector<HTMLInputElement>('[data-style-declaration="background-color"]')!
+    expect(radius().closest('label')?.textContent).toContain('目前 20px')
+    radius().focus()
+    radius().click()
+    expect(h.list()[0]!.indeterminate).toBe(true)
+    h.inspector.setDevice('mobile')
+    expect(document.activeElement).toBe(radius())
+    expect(radius().checked).toBe(false)
+    spacing().click()
+    expect(h.button('apply').disabled).toBe(true)
+    expect(h.button('batch').disabled).toBe(true)
+    spacing().click()
+    h.button('apply').click()
+    expect(h.engine.getTree().children![1]!.responsiveStyles).toEqual({
+      mobile: { 'background-color': 'navy' },
+    })
+    h.list()[0]!.click()
+    expect(radius().checked).toBe(true)
+    expect(h.list()[0]!.indeterminate).toBe(false)
+  })
 })

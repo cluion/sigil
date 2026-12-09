@@ -13,7 +13,7 @@ import { editingPickers } from './preview-picker.js'
 import { createStyleBrushModel } from './style-brush-model.js'
 import { deviceLabel } from './style-device.js'
 import type { StyleTransferSnapshot } from './style-transfer-targets.js'
-import { styleTransferGroupLabels, type StyleTransferGroup } from './style-transfer-values.js'
+import { styleTransferGroupLabels } from './style-transfer-values.js'
 
 interface StyleBrushOptions extends ComponentDisplayNameOptions {
   frame: HTMLIFrameElement
@@ -50,7 +50,6 @@ const words = {
   cancel: ['取消', 'Cancel'],
   scope: ['樣式範圍', 'Style scope'],
   all: ['全部樣式', 'All styles'],
-  originalScope: ['原本範圍', 'Original scope'],
   preview: ['預覽效果', 'Preview styles'],
   previewUnavailable: ['{n} 個元件暫時無法預覽', '{n} could not be previewed'],
   locked: ['已鎖定', 'Locked'],
@@ -67,15 +66,21 @@ const css = `
 .sigil-style-brush .sigil-brush-choice {min-width:0;flex:1 1 10rem;}
 .sigil-style-brush .sigil-preview-pick-hint {position:static!important;color:inherit!important;background:none!important;border:0!important;padding:0!important;max-inline-size:100%!important;}
 .sigil-style-brush .sigil-preview-pick-hint span {font-weight:400;}
-.sigil-style-brush .sigil-brush-actions {display:flex;gap:6px;flex-wrap:wrap;}
-.sigil-style-brush :is(button,select) {box-sizing:border-box;min-block-size:44px;max-inline-size:100%;padding:4px 10px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:5px;background:var(--sigil-color-surface,#fff);color:inherit;font:inherit;cursor:pointer;}
+.sigil-style-brush :is(.sigil-brush-options,.sigil-brush-actions) {display:flex;gap:6px;flex-wrap:wrap;}
+.sigil-style-brush button {box-sizing:border-box;min-block-size:44px;max-inline-size:100%;padding:4px 10px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:5px;background:var(--sigil-color-surface,#fff);color:inherit;font:inherit;cursor:pointer;}
 .sigil-style-brush [hidden] {display:none;}
 .sigil-style-brush .sigil-brush-apply {background:var(--sigil-color-accent,#4338ca);border-color:transparent;color:#fff;font-weight:600;}
 .sigil-style-brush button[aria-pressed=true] {background:var(--sigil-color-accent-soft,#eef2ff);color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
-.sigil-style-brush button:disabled {opacity:.55;cursor:default;}
-.sigil-style-brush :is(button,select):focus-visible {outline:2px solid currentColor;outline-offset:-4px;}
+.sigil-style-brush button:is(:disabled,[aria-disabled=true]) {opacity:.55;cursor:default;}
+.sigil-style-brush :is(button:focus-visible,label:has(input:focus-visible)) {outline:2px solid currentColor;outline-offset:-4px;}
 .sigil-style-brush button[aria-expanded]::after {content:'';display:inline-block;inline-size:.42em;block-size:.42em;margin-inline-start:.6em;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-.16em) rotate(45deg);}
 .sigil-style-brush button[aria-expanded=true]::after {transform:rotate(225deg);}
+.sigil-style-brush .sigil-brush-scope {display:flex;flex:1 0 100%;flex-wrap:wrap;align-items:center;gap:4px 8px;box-sizing:border-box;min-inline-size:0;margin:0;padding:4px;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
+.sigil-style-brush .sigil-brush-scope[hidden] {display:none;}
+.sigil-style-brush .sigil-brush-scope label {display:flex;align-items:center;gap:6px;box-sizing:border-box;min-block-size:44px;max-inline-size:100%;padding:4px 6px;border-radius:5px;cursor:pointer;overflow-wrap:anywhere;}
+.sigil-style-brush .sigil-brush-scope label:has(:disabled) {cursor:default;}
+.sigil-style-brush .sigil-brush-scope input {flex:none;margin:0;accent-color:var(--sigil-color-accent,#4338ca);}
+.sigil-style-brush .sigil-brush-scope-count {margin-inline-start:.4em;color:var(--sigil-color-muted,#64748b);font-variant-numeric:tabular-nums;}
 .sigil-style-brush .sigil-brush-review {flex:1 0 100%;box-sizing:border-box;max-block-size:min(25dvh,12rem);min-inline-size:0;padding:6px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
 .sigil-style-brush .sigil-brush-review ul {display:grid;gap:4px;list-style:none;margin:0;padding:0;}
 .sigil-style-brush .sigil-brush-review li {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;}
@@ -139,6 +144,35 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   meta.append(title, source, count)
   const choice = doc.createElement('div')
   choice.className = 'sigil-brush-choice'
+  const scopeToggle = doc.createElement('button')
+  scopeToggle.type = 'button'
+  scopeToggle.hidden = model.groups.length < 2
+  const scopeText = doc.createTextNode('')
+  const scopeCount = doc.createElement('span')
+  scopeCount.className = 'sigil-brush-scope-count'
+  scopeToggle.append(scopeText, scopeCount)
+  const scope = doc.createElement('fieldset')
+  scope.id = 'sigil-brush-scope-' + createId()
+  scope.className = 'sigil-brush-scope'
+  scope.hidden = true
+  scopeToggle.setAttribute('aria-controls', scope.id)
+  scopeToggle.setAttribute('aria-expanded', 'false')
+  scopeCount.id = scope.id + '-count'
+  scopeToggle.setAttribute('aria-describedby', scopeCount.id)
+  scopeCount.setAttribute('aria-hidden', 'true')
+  const scopeGroups = model.groups.map((group) => {
+    const label = doc.createElement('label')
+    const input = doc.createElement('input')
+    input.type = 'checkbox'
+    input.checked = snapshot.selected.has(group)
+    const text = doc.createElement('span')
+    label.append(input, text)
+    scope.append(label)
+    return { group, input, text }
+  })
+  const selectAll = doc.createElement('button')
+  selectAll.type = 'button'
+  scope.append(selectAll)
   const reviewToggle = doc.createElement('button')
   reviewToggle.type = 'button'
   const review = doc.createElement('div')
@@ -163,7 +197,6 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   review.append(locateStatus, empty, list, reviewActions)
   const actions = doc.createElement('div')
   actions.className = 'sigil-brush-actions'
-  const scope = doc.createElement('select')
   const preview = doc.createElement('button')
   preview.type = 'button'
   preview.setAttribute('aria-pressed', 'false')
@@ -172,8 +205,11 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   apply.className = 'sigil-brush-apply'
   const cancel = doc.createElement('button')
   cancel.type = 'button'
-  actions.append(scope, preview, apply, cancel)
-  bar.append(meta, choice, reviewToggle, review, actions)
+  actions.append(preview, apply, cancel)
+  const toggles = doc.createElement('div')
+  toggles.className = 'sigil-brush-options'
+  toggles.append(reviewToggle, scopeToggle)
+  bar.append(meta, choice, toggles, scope, review, actions)
   const style = doc.createElement('style')
   style.textContent = css
   const marks = inside.createElement('style')
@@ -189,26 +225,6 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   let previewing = false
   let closed = false
   let writing = false
-  const groupChoices = new Map<string, readonly StyleTransferGroup[]>([
-    ['all', model.groups],
-    ...model.groups.map((group) => [group, [group]] as const),
-  ])
-  const originalGroups = model.groups.filter((group) => snapshot.selected.has(group))
-  const initialScope =
-    originalGroups.length === model.groups.length
-      ? 'all'
-      : originalGroups.length === 1
-        ? originalGroups[0]!
-        : 'original'
-  if (initialScope === 'original') groupChoices.set('original', originalGroups)
-  for (const key of groupChoices.keys()) {
-    const option = doc.createElement('option')
-    option.value = key
-    scope.append(option)
-  }
-  scope.hidden = model.groups.length < 2
-  scope.value = initialScope
-
   function language(): 0 | 1 {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
@@ -261,11 +277,38 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
       locateStatus.textContent = t('locateFailed')
     }
   }
-  function closeReview() {
+  function closeReview(returnFocus = true) {
     review.hidden = true
     reviewToggle.setAttribute('aria-expanded', 'false')
     clearLocation()
-    reviewToggle.focus({ preventScroll: true })
+    if (returnFocus) reviewToggle.focus({ preventScroll: true })
+  }
+  function setScopeOpen(open: boolean) {
+    scope.hidden = !open
+    scopeToggle.setAttribute('aria-expanded', String(open))
+  }
+  function refreshScope() {
+    const selected = scopeGroups.filter(({ input }) => input.checked).length
+    scopeText.data = t('scope')
+    scopeCount.textContent = selected + '/' + scopeGroups.length
+    scope.setAttribute('aria-label', t('scope'))
+    selectAll.textContent = t('all')
+    selectAll.setAttribute('aria-disabled', String(selected === scopeGroups.length))
+    for (const { group, input, text } of scopeGroups) {
+      text.textContent = uiText(
+        i18n,
+        'style.transfer_group.' + group,
+        styleTransferGroupLabels[group][language()],
+      )
+      input.disabled = selected === 1 && input.checked
+    }
+  }
+  function updateScope() {
+    if (writing || !current()) return
+    clearLocation()
+    restorePreviews()
+    model.setGroups(scopeGroups.filter(({ input }) => input.checked).map(({ group }) => group))
+    refresh()
   }
   function refreshReview() {
     reviewToggle.textContent = t('review')
@@ -424,20 +467,7 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     count.textContent = missing
       ? t('count', n) + ' · ' + t('previewUnavailable', missing)
       : t('count', n)
-    scope.setAttribute('aria-label', t('scope'))
-    for (const option of Array.from(scope.options)) {
-      const key = option.value
-      option.textContent =
-        key === 'all'
-          ? t('all')
-          : key === 'original'
-            ? t('originalScope')
-            : uiText(
-                i18n,
-                'style.transfer_group.' + key,
-                styleTransferGroupLabels[key as StyleTransferGroup][language()],
-              )
-    }
+    refreshScope()
     preview.textContent = t('preview')
     preview.setAttribute('aria-pressed', String(previewing))
     preview.disabled = !previewing && !n
@@ -495,6 +525,7 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     'click',
     () => {
       if (!review.hidden) return closeReview()
+      setScopeOpen(false)
       review.hidden = false
       reviewToggle.setAttribute('aria-expanded', 'true')
       refreshReview()
@@ -520,15 +551,21 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     },
     { signal },
   )
-  scope.addEventListener(
-    'change',
+  scopeToggle.addEventListener(
+    'click',
     () => {
-      const groups = groupChoices.get(scope.value)
-      if (!groups || writing || !current()) return
-      clearLocation()
-      restorePreviews()
-      model.setGroups(groups)
-      refresh()
+      if (scope.hidden) closeReview(false)
+      setScopeOpen(scope.hidden)
+    },
+    { signal },
+  )
+  scope.addEventListener('change', updateScope, { signal })
+  selectAll.addEventListener(
+    'click',
+    () => {
+      if (selectAll.getAttribute('aria-disabled') === 'true') return
+      for (const { input } of scopeGroups) input.checked = true
+      updateScope()
     },
     { signal },
   )
@@ -579,6 +616,11 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     event.stopPropagation()
     if (!review.hidden && (event.target === reviewToggle || review.contains(event.target as Node)))
       return closeReview()
+    if (!scope.hidden && (event.target === scopeToggle || scope.contains(event.target as Node))) {
+      setScopeOpen(false)
+      scopeToggle.focus({ preventScroll: true })
+      return
+    }
     finish(0, true)
   }
   doc.addEventListener('keydown', onKey, { capture: true, signal })

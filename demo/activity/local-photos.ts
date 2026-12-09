@@ -3,6 +3,7 @@ import { isRecord } from '../../examples/laravel/resources/js/document-validatio
 
 const MiB = 1024 * 1024
 const mimeTypes = ['image/png', 'image/jpeg', 'image/webp']
+const maxDimension = 4096
 const invalidPhoto = '無法讀取這張照片。請重新選擇有效的 PNG、JPEG 或 WebP。'
 const storageError = '無法使用本機照片庫。請確認瀏覽器允許網站儲存資料後再試。'
 
@@ -17,7 +18,7 @@ export class PhotoError extends Error {
 
 export class MissingPhotoError extends PhotoError {}
 
-interface Photo extends AssetItem {
+export interface Photo extends AssetItem {
   size: number
   name: string
   mimeType: string
@@ -55,8 +56,26 @@ function checkedPhotos(records: unknown[]): Photo[] {
     const header = atob(encoded.slice(0, 16))
     if (headerType(header) !== item.mimeType)
       throw new PhotoError('本機照片資料無法讀取，原有資料已保留。')
-    return { id: item.id, name: item.name, mimeType: item.mimeType, url: item.url, size: item.size }
+    const photo: Photo = {
+      id: item.id,
+      name: item.name,
+      mimeType: item.mimeType,
+      url: item.url,
+      size: item.size,
+    }
+    const { width, height } = item
+    if (validDimension(width) && validDimension(height)) {
+      photo.width = width
+      photo.height = height
+    }
+    return photo
   })
+}
+
+function validDimension(value: unknown): value is number {
+  return (
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maxDimension
+  )
 }
 
 function openLibrary(): Promise<IDBDatabase> {
@@ -142,24 +161,25 @@ async function readPhoto(file: File): Promise<Photo> {
     reader.onerror = reader.onabort = () => reject(new PhotoError(invalidPhoto))
     reader.readAsDataURL(file.slice(0, file.size, mimeType))
   })
-  await verifyPixels(url)
-  return { id: createId(), name: file.name, mimeType, size: file.size, url }
+  const dimensions = await verifyPixels(url)
+  return { id: createId(), name: file.name, mimeType, size: file.size, url, ...dimensions }
 }
 
-async function verifyPixels(url: string): Promise<void> {
+async function verifyPixels(url: string): Promise<{ width: number; height: number }> {
   const image = new Image()
   await new Promise<void>((resolve, reject) => {
     image.onload = () => resolve()
     image.onerror = () => reject(new PhotoError(invalidPhoto))
     image.src = url
   })
-  if (image.naturalWidth > 4096 || image.naturalHeight > 4096)
+  if (image.naturalWidth > maxDimension || image.naturalHeight > maxDimension)
     throw new PhotoError('照片的寬與高各最多 4096 像素，請縮小後再加入。')
   try {
     await image.decode()
   } catch {
     throw new PhotoError(invalidPhoto)
   }
+  return { width: image.naturalWidth, height: image.naturalHeight }
 }
 
 export function listPhotos(): Promise<Photo[]> {
@@ -217,8 +237,54 @@ export async function addPhoto(file: File): Promise<Photo> {
     // Duplicate lookup and insertion share a write transaction across tabs.
     const photos = checkedPhotos(await query(store.index('size').getAll(photo.size)))
     const duplicate = photos.find((item) => item.url === photo.url)
-    if (duplicate) return duplicate
+    if (duplicate) {
+      const { width, height } = photo
+      if (duplicate.width === width && duplicate.height === height) return duplicate
+      const updated = { ...duplicate, width, height }
+      await query(store.put(updated))
+      return updated
+    }
     await query(store.add(photo))
     return photo
+  })
+}
+
+export async function readBackupPhotos(records: unknown[], signal: AbortSignal): Promise<Photo[]> {
+  const photos = checkedPhotos(records)
+  for (const photo of photos) {
+    signal.throwIfAborted()
+    const decoded = atob(photo.url.slice(photo.url.indexOf(',') + 1))
+    const bytes = Uint8Array.from(decoded, (value) => value.charCodeAt(0))
+    if (bytes.length !== photo.size || imageType(bytes) !== photo.mimeType)
+      throw new PhotoError(invalidPhoto)
+    Object.assign(photo, await verifyPixels(photo.url))
+  }
+  return photos
+}
+
+export async function installBackupPhotos(photos: readonly Photo[]): Promise<Map<string, string>> {
+  const remapped = new Map<string, string>()
+  if (!photos.length) return remapped
+  return withPhotos('readwrite', async (store) => {
+    const sizes = new Set(photos.map((photo) => photo.size))
+    const records = await Promise.all(
+      Array.from(sizes, (size) => query(store.index('size').getAll(size))),
+    )
+    const byUrl = new Map(checkedPhotos(records.flat()).map((photo) => [photo.url, photo]))
+    const writes = []
+    for (const photo of photos) {
+      let local = byUrl.get(photo.url)
+      if (!local) {
+        local = { ...photo, id: createId() }
+        writes.push(query(store.add(local)))
+      } else if (local.width !== photo.width || local.height !== photo.height) {
+        local = { ...local, width: photo.width, height: photo.height }
+        writes.push(query(store.put(local)))
+      }
+      byUrl.set(photo.url, local)
+      remapped.set(photo.id, local.id)
+    }
+    await Promise.all(writes)
+    return remapped
   })
 }

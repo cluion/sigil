@@ -9,6 +9,189 @@ const pick = (page: Page) => button(page, '選取元件來編輯')
 const candidate = (page: Page) => content(page).locator('[data-sigil-preview-candidate]')
 const selected = (page: Page) => content(page).locator('[data-sigil-selected="1"]')
 
+function previewTextHighlight(page: Page) {
+  return content(page)
+    .locator('html')
+    .evaluate((html) => {
+      const highlight = html.ownerDocument.defaultView?.CSS.highlights?.get(
+        'sigil-preview-text-match',
+      )
+      return Array.from(highlight ?? [], (range) => ({
+        text: range.toString(),
+        id: range.startContainer.parentElement
+          ?.closest('[data-sigil-id]')
+          ?.getAttribute('data-sigil-id'),
+      }))
+    })
+}
+
+for (const width of [1440, 320]) {
+  test.describe(`Studio 預覽跳轉紀錄 ${width}px`, () => {
+    const touch = width === 320
+    test.use({ viewport: { width, height: touch ? 740 : 900 }, hasTouch: touch })
+    test('一次跳過兩個位置，前進與返回都能恢復原本的閱讀狀態', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const doc: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'history-page',
+          type: 'section',
+          children: [
+            { id: 'title', type: 'text', tagName: 'h1', content: '版畫工坊' },
+            {
+              id: 'see-tools',
+              type: 'text',
+              tagName: 'a',
+              attributes: { href: '#tools' },
+              content: '前往器材清單',
+            },
+            {
+              id: 'gap1',
+              type: 'section',
+              style: { 'min-height': '125vh' },
+              responsiveStyles: { mobile: { 'min-height': '230vh' } },
+            },
+            {
+              id: 'supplies',
+              type: 'section',
+              tagName: 'details',
+              children: [
+                { id: 'expand', type: 'text', tagName: 'summary', content: '器材資訊' },
+                {
+                  id: 'tools-title',
+                  type: 'text',
+                  tagName: 'h2',
+                  attributes: { id: 'tools' },
+                  content: '器材清單',
+                },
+                {
+                  id: 'see-checkin',
+                  type: 'text',
+                  tagName: 'a',
+                  attributes: { href: '#checkin' },
+                  content: '前往報到說明',
+                },
+              ],
+            },
+            { id: 'gap2', type: 'section', style: { 'min-height': '135vh' } },
+            {
+              id: 'arrival-title',
+              type: 'text',
+              tagName: 'h2',
+              attributes: { id: 'checkin' },
+              content: '報到說明',
+            },
+            { id: 'gap3', type: 'section', style: { 'min-height': '125vh' } },
+          ],
+        },
+      }
+      await page.addInitScript(
+        (draft) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(draft)),
+        doc,
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/activity/')
+      await use(button(page, '預覽'))
+      const chapter = button(page, '跳至章節')
+      const panel = page.getByRole('dialog', { name: '跳至章節', exact: true })
+      const history = panel.locator('.sigil-preview-sections-history')
+      const expand = history.locator('summary')
+      const supplies = content(page).locator('details')
+      const tools = content(page).getByRole('link', { name: '前往器材清單' })
+      const checkin = content(page).getByRole('link', { name: '前往報到說明' })
+      const arrival = content(page).getByRole('heading', { name: '報到說明' })
+      const position = () => arrival.evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+      await use(chapter)
+      await expect(history).toBeHidden()
+      await use(panel.getByRole('button', { name: '關閉' }))
+      await expect(chapter).toBeFocused()
+      await expect(supplies).toHaveJSProperty('open', false)
+      const before = await position()
+      await use(tools)
+      await expect(supplies).toHaveJSProperty('open', true)
+      await use(checkin)
+      await expect(arrival).toBeInViewport()
+      await expect(arrival).toBeFocused()
+      const after = await position()
+      expect(after).toBeGreaterThan(before)
+
+      // Firefox may drop emulated taps in the host after a touch jump inside the iframe.
+      const useHistory = (control: Locator) =>
+        touch && info.project.name === 'firefox' ? control.press('Enter') : use(control)
+      await useHistory(chapter)
+      await useHistory(expand)
+      await expect(history.getByRole('button', { name: /^前往報到說明/ })).toBeVisible()
+      const first = history.getByRole('button', { name: /^前往器材清單/ })
+      const hit = (await first.boundingBox())!
+      if (touch) expect(hit.height).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium') {
+        await info.attach(`preview-jump-history-${width}`, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await useHistory(first)
+      await expect(panel).toBeHidden()
+      await expect(tools).toBeFocused()
+      await expect(supplies).toHaveJSProperty('open', false)
+      await expect.poll(position).toBe(before)
+      await expect(button(page, '返回預覽上一處')).toBeDisabled()
+
+      await useHistory(chapter)
+      await useHistory(expand)
+      await useHistory(history.getByRole('button', { name: /^報到說明/ }))
+      await expect(panel).toBeHidden()
+      await expect(arrival).toBeFocused()
+      await expect(supplies).toHaveJSProperty('open', true)
+      await expect.poll(position).toBe(after)
+      await expect(button(page, '前往預覽下一處')).toBeDisabled()
+
+      const viewport = page.locator('.sigil-viewport-width-trigger')
+      const back = button(page, '返回預覽上一處')
+      const forward = button(page, '前往預覽下一處')
+      const gapHeight = () =>
+        content(page)
+          .locator('[data-sigil-id="gap1"]')
+          .evaluate((element) => element.getBoundingClientRect().height)
+      const originalHeight = await gapHeight()
+      for (const px of [420, 460]) {
+        await useHistory(viewport)
+        const viewportDialog = page.getByRole('dialog', { name: '畫布寬度', exact: true })
+        const input = viewportDialog.getByRole('spinbutton')
+        await input.fill(String(px))
+        await input.press('Enter')
+        await expect(viewport).toHaveText(px + ' px')
+        await expect(back).toBeEnabled()
+      }
+      await expect.poll(gapHeight).not.toBe(originalHeight)
+      await expect(arrival).toBeInViewport()
+      await useHistory(back)
+      await expect(checkin).toBeInViewport()
+      await expect(supplies).toHaveJSProperty('open', true)
+      await useHistory(back)
+      await expect(tools).toBeInViewport()
+      await expect(supplies).toHaveJSProperty('open', false)
+      await expect(back).toBeDisabled()
+      await useHistory(forward)
+      await expect(checkin).toBeInViewport()
+      await expect(supplies).toHaveJSProperty('open', true)
+      await useHistory(forward)
+      await expect(arrival).toBeInViewport()
+      await expect(forward).toBeDisabled()
+      await expect(viewport).toHaveText('460 px')
+      await useHistory(chapter)
+      await useHistory(expand)
+      await expect(history.getByRole('button', { name: /^前往報到說明/ })).toBeVisible()
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(`preview-history-reflow-${width}.png`),
+          animations: 'disabled',
+        })
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('Studio 從指令搜尋跳到章節編輯，取消時保留選取與查詢', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)
@@ -134,10 +317,11 @@ test('Studio 從任一元件跳至相鄰標題，略過隱藏標題且到末尾�
   await expect(details).toHaveJSProperty('open', false)
   const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
   const query = palette.getByRole('combobox')
+  const commandEntry = button(page, '搜尋指令')
   const previous = '上一個標題'
   const next = '下一個標題'
   async function searchCommand(name: string) {
-    await button(page, '搜尋指令').press('Enter')
+    await commandEntry.press('Enter')
     await query.fill(name)
     return palette.getByRole('option', { name, exact: true })
   }
@@ -146,9 +330,33 @@ test('Studio 從任一元件跳至相鄰標題，略過隱藏標題且到末尾�
     await query.press('Enter')
     await expect(palette).toBeHidden()
   }
-  await step(previous)
+  await expect(await searchCommand(previous)).toBeVisible()
+  await commandEntry.evaluate((trigger) => {
+    const frame = trigger.ownerDocument.querySelector<HTMLIFrameElement>('.sigil-canvas-iframe')!
+    const opening = frame.contentDocument!.querySelector('[data-sigil-id="opening"]')!
+    const focusNextAction = new MutationObserver(() => {
+      if (opening.getAttribute('data-sigil-selected') !== '1') return
+      focusNextAction.disconnect()
+      trigger.focus({ preventScroll: true })
+    })
+    focusNextAction.observe(opening, { attributes: true, attributeFilter: ['data-sigil-selected'] })
+  })
+  await query.press('Enter')
+  await expect(palette).toBeHidden()
   await expect(selected(page)).toHaveAttribute('data-sigil-id', 'opening')
-  await expect(await searchCommand(previous)).toHaveCount(0)
+  await content(page)
+    .locator('[data-sigil-id="opening"]')
+    .evaluate((heading) => {
+      const frame = heading.ownerDocument.defaultView!
+      return new Promise<void>((resolve) =>
+        frame.requestAnimationFrame(() => frame.requestAnimationFrame(() => resolve())),
+      )
+    })
+  await expect(commandEntry).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(query).toBeFocused()
+  await query.fill(previous)
+  await expect(palette.getByRole('option', { name: previous, exact: true })).toHaveCount(0)
   await query.press('Escape')
   await step(next)
   await expect(selected(page)).toHaveAttribute('data-sigil-id', 'materials-heading')
@@ -322,6 +530,76 @@ test('Studio 可從預覽的章節清單直接編輯指定標題，鎖定章節�
   expect(errors).toEqual([])
 })
 
+test('Studio 預覽標題導覽支援鍵盤、裝置切換與回到清單', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1360, height: 850 })
+  const errors = await prepareDemo(page)
+  const draft: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'heading-navigation-page',
+      type: 'section',
+      children: ['課程簡介', '桌面補充資料', '報到方式'].map((title, index) => ({
+        id: 'chapter-' + index,
+        type: 'section',
+        style: { 'min-height': '95vh' },
+        children: [
+          {
+            id: 'heading-' + index,
+            type: 'text',
+            tagName: index === 0 ? 'h1' : 'h2',
+            content: title,
+            ...(index === 1 && { hiddenOn: ['mobile'] }),
+          },
+        ],
+      })),
+    },
+  }
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    draft,
+  )
+  await page.goto('/activity/')
+  await button(page, '預覽').press('Enter')
+  const jump = button(page, '跳至章節')
+  const finder = page.getByRole('dialog', { name: '跳至章節', exact: true })
+  const nav = page.getByRole('group', { name: '預覽標題導覽' })
+  const first = content(page).getByRole('heading', { name: '課程簡介', exact: true })
+  const desktop = content(page).getByRole('heading', { name: '桌面補充資料', exact: true })
+  const last = content(page).getByRole('heading', { name: '報到方式', exact: true })
+  await expect(nav).toBeHidden()
+  await jump.press('Enter')
+  await finder.getByRole('button', { name: /^H2 桌面補充資料/ }).press('Enter')
+  await expect(desktop).toBeFocused()
+  await expect(nav.getByRole('status')).toHaveText(/桌面補充資料.*第 2 個標題，共 3 個/)
+  await desktop.press('Alt+ArrowDown')
+  await expect(last).toBeFocused()
+  await expect(nav.getByRole('button', { name: '下一個標題' })).toHaveAttribute(
+    'aria-disabled',
+    'true',
+  )
+  if (info.project.name === 'chromium')
+    await info.attach('preview-heading-navigation-desktop', {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+  await button(page, '手機').press('Enter')
+  await expect(desktop).toBeHidden()
+  await expect(last).toBeInViewport()
+  await expect(nav.getByRole('status')).toHaveText(/報到方式.*第 2 個標題，共 2 個/)
+  await nav.getByRole('button', { name: '上一個標題' }).press('Enter')
+  await expect(first).toBeInViewport()
+  await expect(nav.getByRole('status')).toHaveText(/課程簡介.*第 1 個標題，共 2 個/)
+  const reopen = nav.getByRole('button', { name: /開啟標題清單.*課程簡介/ })
+  await reopen.press('Enter')
+  await expect(finder.locator('button[aria-current="location"]')).toHaveAccessibleName(/課程簡介/)
+  await finder.getByRole('button', { name: '關閉', exact: true }).press('Enter')
+  await expect(reopen).toBeFocused()
+  await nav.getByRole('button', { name: '收起標題導覽' }).press('Enter')
+  await expect(nav).toBeHidden()
+  await expect(jump).toBeFocused()
+  expect(errors).toEqual([])
+})
+
 test('embedded preview searches every heading and limits rendered rows', async ({ page }, info) => {
   await page.setViewportSize({ width: 320, height: 740 })
   const errors = await prepareDemo(page)
@@ -379,6 +657,1063 @@ test('embedded preview searches every heading and limits rendered rows', async (
   expect(errors).toEqual([])
 })
 
+for (const studio of [true, false]) {
+  test.describe(studio ? 'Studio 320 px 觸控' : 'SDK 桌面鍵盤', () => {
+    test.use({
+      hasTouch: studio,
+      viewport: { width: studio ? 320 : 1360, height: studio ? 740 : 850 },
+    })
+    test(`從預覽搜尋批次取代後回到原閱讀位置（${studio ? 'Studio 觸控' : 'SDK 鍵盤'}）`, async ({
+      page,
+    }) => {
+      const errors = await prepareDemo(page)
+      const draft: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'pass-page',
+          type: 'section',
+          children: [
+            { id: 'pass-first', type: 'text', tagName: 'p', content: 'Desk pass for arrival' },
+            { id: 'pass-spacer', type: 'section', style: { 'min-height': '140vh' } },
+            {
+              id: 'pass-last',
+              type: 'text',
+              tagName: 'p',
+              content: 'Desk pass for departure',
+            },
+            { id: 'pass-tail', type: 'section', style: { 'min-height': '140vh' } },
+          ],
+        },
+      }
+      if (studio) {
+        await page.addInitScript((doc) => {
+          localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+        }, draft)
+        await page.goto('/activity/')
+      } else {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate((children) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children })
+        }, draft.root.children!)
+      }
+
+      const act = (control: Locator) => (studio ? control.tap() : control.press('Enter'))
+      const word = (zh: string, en: string) => (studio ? zh : en)
+      const toggle = button(page, word('預覽', 'Preview'))
+      const search = button(page, word('搜尋頁面文字', 'Search page text'))
+      const preview = page.getByRole('dialog', { name: word('在預覽中搜尋', 'Find in preview') })
+      const query = preview.getByRole('searchbox')
+      const replaceLabel = word('尋找與取代', 'Find and replace')
+      const transfer = preview.getByRole('button', { name: replaceLabel, exact: true })
+      const find = page.getByRole('dialog', { name: replaceLabel, exact: true })
+      const first = content(page).locator('[data-sigil-id="pass-first"]')
+      const last = content(page).locator('[data-sigil-id="pass-last"]')
+
+      await act(toggle)
+      const viewport = page.locator('.sigil-viewport-width-trigger')
+      const px = studio ? '260' : '740'
+      await act(viewport)
+      const customWidth = page.getByRole('dialog', { name: word('畫布寬度', 'Canvas width') })
+      await customWidth.getByRole('spinbutton').fill(px)
+      await customWidth.getByRole('spinbutton').press('Enter')
+      await expect(viewport).toHaveText(px + ' px')
+      await act(search)
+      await expect(transfer).toBeHidden()
+      await query.fill('Desk pass')
+      await act(preview.locator('button[data-section-id="pass-last"]'))
+      await expect(last).toBeFocused()
+      await last.evaluate((el) => {
+        el.ownerDocument.defaultView?.scrollBy(0, el.getBoundingClientRect().top - 120)
+      })
+      await expect(last).toBeInViewport()
+      const scroll = () => last.evaluate((el) => el.ownerDocument.scrollingElement?.scrollTop ?? 0)
+      await expect.poll(scroll).toBeGreaterThan(300)
+      const previousScroll = await scroll()
+
+      await act(search)
+      await expect(query).toHaveValue('Desk pass')
+      await act(transfer)
+      await expect(preview).toBeHidden()
+      await expect(
+        find.getByRole('searchbox', { name: word('尋找文字', 'Find text') }),
+      ).toHaveValue('Desk pass')
+      await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(2)
+      await find.getByRole('textbox', { name: word('取代為', 'Replace with') }).fill('Entry ticket')
+      await act(find.getByRole('button', { name: word('全部取代', 'Replace all'), exact: true }))
+      await expect(first).toHaveText('Desk pass for arrival')
+      await act(find.getByRole('button', { name: word('確認取代 2 處', 'Confirm 2 replacements') }))
+      await expect(first).toHaveText('Entry ticket for arrival')
+      await expect(last).toHaveText('Entry ticket for departure')
+      await page.keyboard.press('Escape')
+      await expect(find).toBeHidden()
+      await act(button(page, word('返回預覽搜尋', 'Return to preview search')))
+      await expect(query).toHaveValue('Desk pass')
+      await expect(preview.getByRole('status')).toHaveText(
+        word('找不到符合的頁面文字。', 'No matching page text.'),
+      )
+      await expect(transfer).toBeVisible()
+      await act(preview.getByRole('button', { name: word('關閉', 'Close'), exact: true }))
+      await expect(
+        page.getByRole('group', { name: word('頁面文字搜尋結果', 'Page text search results') }),
+      ).toContainText(word('無結果', 'No matches'))
+      await expect(last).toBeInViewport()
+      await expect.poll(async () => Math.abs((await scroll()) - previousScroll)).toBeLessThan(32)
+      await expect(viewport).toHaveText(px + ' px')
+
+      await act(search)
+      await act(transfer)
+      await expect(find).toBeVisible()
+      await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(0)
+      await find
+        .getByRole('combobox', { name: word('搜尋裝置', 'Search device') })
+        .selectOption('all')
+      await page.keyboard.press('Escape')
+      await expect(find).toBeHidden()
+      await act(button(page, word('返回預覽搜尋', 'Return to preview search')))
+      await expect(query).toHaveValue('Desk pass')
+      expect(errors).toEqual([])
+    })
+  })
+
+  test(`${studio ? 'Studio' : 'SDK'} opens preview text search from its keyboard shortcut`, async ({
+    page,
+  }) => {
+    const errors = await prepareDemo(page)
+    const draft: SigilDoc = {
+      version: 1,
+      root: {
+        id: 'search-shortcut',
+        type: 'section',
+        children: [
+          {
+            id: 'reading-link',
+            type: 'text',
+            tagName: 'a',
+            content: 'Workshop guide',
+            attributes: { href: '#workshop-notes' },
+          },
+          {
+            id: 'workshop-notes',
+            type: 'text',
+            tagName: 'p',
+            content: 'Collect the printed guide after sunset.',
+            attributes: { id: 'workshop-notes' },
+          },
+        ],
+      },
+    }
+    if (studio) {
+      await page.addInitScript((value) => {
+        localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(value))
+      }, draft)
+      await page.goto('/activity/')
+    } else {
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate((children) => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, { children })
+      }, draft.root.children!)
+    }
+
+    const shortcut = 'ControlOrMeta+Shift+F'
+    const toggle = button(page, studio ? '預覽' : 'Preview')
+    const backToEdit = button(page, studio ? '編輯' : 'Back to editing')
+    const editSearch = page.getByRole('dialog', {
+      name: studio ? '尋找與取代' : 'Find and replace',
+    })
+    await toggle.press(shortcut)
+    await expect(editSearch).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(editSearch).toBeHidden()
+    await toggle.press('Enter')
+
+    const finder = page.getByRole('dialog', {
+      name: studio ? '在預覽中搜尋' : 'Find in preview',
+      exact: true,
+    })
+    const searchName = studio ? '搜尋頁面文字' : 'Search page text'
+    const query = finder.getByRole('searchbox', { name: searchName })
+    const searchButton = button(page, searchName)
+    const frame = page.locator('.sigil-canvas-iframe')
+    const link = content(page).getByRole('link', { name: 'Workshop guide' })
+    await link.evaluate((element) => {
+      const field = element.ownerDocument.createElement('input')
+      field.setAttribute('aria-label', 'Email address')
+      element.after(field)
+    })
+    const field = content(page).getByRole('textbox', { name: 'Email address' })
+    await expect(searchButton).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+F Meta+Shift+F')
+    await field.press(shortcut)
+    await expect(finder).toBeHidden()
+    await expect(field).toBeFocused()
+
+    await link.press(shortcut)
+    await expect(query).toBeFocused()
+    await expect(
+      finder.getByRole('button', { name: studio ? '頁面文字' : 'Page text' }),
+    ).toHaveAttribute('aria-pressed', 'true')
+    await query.fill('after sunset')
+    await expect(finder.locator('[data-section-id="workshop-notes"] mark')).toHaveText([
+      'after',
+      'sunset',
+    ])
+    await query.press('Escape')
+    await expect(finder).toBeHidden()
+    await expect(frame).toBeFocused()
+    await expect(link).toBeFocused()
+
+    await backToEdit.press(shortcut)
+    await expect(query).toBeFocused()
+    await expect(query).toHaveValue('after sunset')
+    await query.press('Escape')
+    await expect(backToEdit).toBeFocused()
+
+    await link.press(shortcut)
+    await query.press('Enter')
+    await expect(finder).toBeHidden()
+    await expect(content(page).locator('#workshop-notes')).toBeFocused()
+    expect(errors).toEqual([])
+  })
+}
+
+test('SDK searches visible page text, opens a disclosure and restores the reading position', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'title', type: 'text', tagName: 'h1', content: 'Workshop' },
+        { id: 'space', type: 'section', style: { 'min-height': '150vh' } },
+        {
+          id: 'details',
+          type: 'section',
+          tagName: 'details',
+          children: [
+            { id: 'summary', type: 'text', tagName: 'summary', content: 'Pick-up details' },
+            {
+              id: 'notes',
+              type: 'text',
+              tagName: 'p',
+              content: 'Print collection: ',
+              children: [
+                { id: 'time', type: 'text', tagName: 'strong', content: 'after sunset' },
+                {
+                  id: 'concealed',
+                  type: 'text',
+                  tagName: 'span',
+                  content: ' internal reference',
+                  style: { display: 'none' },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'collection-link',
+          type: 'text',
+          tagName: 'a',
+          content: 'Collection map',
+          attributes: { href: '#notes' },
+          locked: true,
+        },
+        {
+          id: 'collection-button',
+          type: 'button',
+          content: 'Collection times',
+        },
+        {
+          id: 'desktop-note',
+          type: 'text',
+          tagName: 'p',
+          content: 'Collection for desktop',
+          hiddenOn: ['mobile'],
+        },
+        {
+          id: 'concealed-branch',
+          type: 'section',
+          attributes: { 'aria-hidden': 'true' },
+          children: [
+            { id: 'concealed-notes', type: 'text', tagName: 'p', content: 'Collection for staff' },
+          ],
+        },
+      ],
+    })
+  })
+  await button(page, 'Mobile').press('Enter')
+  await button(page, 'Preview').press('Enter')
+  const title = content(page).getByRole('heading', { name: 'Workshop' })
+  const scroll = () => title.evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+  const origin = await scroll()
+  const jump = button(page, 'Jump to section')
+  await jump.press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Jump to section' })
+  await finder.getByRole('searchbox', { name: 'Search headings or sections' }).fill('collection')
+  await expect(finder.getByRole('listitem')).toHaveCount(0)
+  const scope = finder.getByRole('button', { name: 'Page text', exact: true })
+  expect((await scope.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+  await scope.press('Enter')
+  await expect(scope).toHaveAttribute('aria-pressed', 'true')
+  const query = finder.getByRole('searchbox', { name: 'Search page text' })
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('collection')
+  await expect(finder.getByRole('status')).toHaveText('3 text results')
+  await expect(finder.getByRole('button', { name: /Edit text.*Collection map/ })).toHaveCount(0)
+  await expect(finder.getByRole('button', { name: /Edit text.*Collection times/ })).toBeVisible()
+  await expect(finder.locator('[data-section-id="notes"]')).toHaveText(
+    'Print collection: after sunset',
+  )
+  await expect(finder.locator('[data-section-id="notes"] mark')).toHaveText('collection')
+  expect(await finder.evaluate((dialog) => dialog.scrollWidth)).toBeLessThanOrEqual(320)
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('preview-page-text-320.png') })
+  await query.fill('after sunset')
+  await query.press('ArrowDown')
+  await expect(finder.locator('[data-section-id="notes"]')).toBeFocused()
+  await page.keyboard.press('Enter')
+  await expect(finder).toBeHidden()
+  const notes = content(page).locator('[data-sigil-id="notes"]')
+  const disclosure = content(page).locator('details')
+  await expect(disclosure).toHaveJSProperty('open', true)
+  await expect(notes).toBeInViewport()
+  await expect(notes).toBeFocused()
+  await page.getByRole('button', { name: 'Back to previous position', exact: true }).press('Enter')
+  await expect(disclosure).toHaveJSProperty('open', false)
+  await expect.poll(scroll).toBe(origin)
+  const textFinder = page.getByRole('dialog', { name: 'Find in preview', exact: true })
+  await button(page, 'Search page text').press('Enter')
+  await expect(textFinder.getByRole('searchbox', { name: 'Search page text' })).toHaveValue(
+    'after sunset',
+  )
+  await textFinder.getByRole('button', { name: 'Close' }).press('Enter')
+  await jump.press('Enter')
+  await expect(finder.getByRole('searchbox', { name: 'Search headings or sections' })).toHaveValue(
+    'after sunset',
+  )
+  await expect(finder.getByRole('listitem')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
+
+test('preview text excerpts jump to the matching line inside a scrolling paragraph', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'title', type: 'text', tagName: 'h1', content: 'Workshop' },
+        { id: 'space', type: 'section', style: { 'min-height': '140vh' } },
+        {
+          id: 'schedule',
+          type: 'text',
+          tagName: 'p',
+          style: { height: '132px', 'overflow-y': 'auto', 'line-height': '24px' },
+          content: 'Read the introductory notes before the workshop. '.repeat(90),
+          children: [
+            { id: 'match', type: 'text', tagName: 'strong', content: 'ﬁnal Ｋ２' },
+            {
+              id: 'next-line',
+              type: 'text',
+              tagName: 'span',
+              content: ' Bring your printed pass to the gate.',
+            },
+          ],
+        },
+      ],
+    })
+  })
+  await button(page, 'Mobile').press('Enter')
+  await button(page, 'Preview').press('Enter')
+  const paragraph = content(page).locator('[data-sigil-id="schedule"]')
+  const target = paragraph.locator('strong')
+  const scrollPosition = () =>
+    paragraph.evaluate((el) => {
+      const view = el.ownerDocument.defaultView!
+      return [view.scrollY, el.scrollTop, view.frameElement!.parentElement!.scrollLeft]
+    })
+  const before = await scrollPosition()
+  await button(page, 'Jump to section').press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Jump to section' })
+  await finder.getByRole('button', { name: 'Page text', exact: true }).press('Enter')
+  const query = finder.getByRole('searchbox', { name: 'Search page text' })
+  await query.fill('FINAL k2')
+  await expect(finder.getByRole('status')).toHaveText('1 text result')
+  const result = finder.locator('button[data-section-id="schedule"]')
+  await expect(result.locator('mark')).toHaveText(['ﬁnal', 'Ｋ２'])
+  await expect(result).toHaveText('…workshop. ﬁnal Ｋ２ Bring your printed pass to the gate.')
+  await expect(result).toBeInViewport({ ratio: 1 })
+  await expect(finder.locator('[data-edit-section-id="schedule"]')).toHaveAccessibleName(
+    /^Edit text “….{0,84}ﬁnal Ｋ２.*”$/,
+  )
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('preview-text-match-320.png') })
+  await query.press('Enter')
+  await expect(finder).toBeHidden()
+  await expect(paragraph).toBeFocused()
+  await expect
+    .poll(() =>
+      target.evaluate((el) => {
+        const textPort = el.parentElement!.getBoundingClientRect()
+        const match = el.getBoundingClientRect()
+        const frame = el.ownerDocument.defaultView!.frameElement!
+        const viewport = frame.parentElement!
+        const frameLeft = frame.getBoundingClientRect().left + frame.clientLeft
+        const viewportLeft = viewport.getBoundingClientRect().left + viewport.clientLeft
+        return (
+          match.top >= Math.max(0, textPort.top) &&
+          match.bottom <=
+            Math.min(textPort.bottom, el.ownerDocument.documentElement.clientHeight) &&
+          frameLeft + match.left >= viewportLeft - 1 &&
+          frameLeft + match.right <= viewportLeft + viewport.clientWidth + 1
+        )
+      }),
+    )
+    .toBe(true)
+  const after = await scrollPosition()
+  expect(after[1]).toBeGreaterThan(before[1]!)
+  const highlight = [{ id: 'match', text: 'ﬁnal Ｋ２' }]
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlight)
+  await expect(paragraph.locator('mark')).toHaveCount(0)
+  const navigator = page.getByRole('group', { name: 'Page text search results' })
+  await expect(navigator.getByRole('status')).toHaveText('Result 1 of 1')
+  await expect(navigator.getByRole('button', { name: 'Next search result' })).toBeHidden()
+  await info.attach('active-preview-text-highlight', {
+    contentType: 'image/png',
+    body: await page.screenshot({ animations: 'disabled' }),
+  })
+  await button(page, 'Back to previous position').press('Enter')
+  await expect.poll(scrollPosition).toEqual(before)
+  await expect.poll(() => previewTextHighlight(page)).toEqual([])
+  await expect(navigator).toBeHidden()
+  await button(page, 'Forward to next position').press('Enter')
+  await expect.poll(scrollPosition).toEqual(after)
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlight)
+  await navigator.getByRole('button', { name: 'Close search results' }).press('Enter')
+  await expect(navigator).toBeHidden()
+  await expect.poll(() => previewTextHighlight(page)).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('Studio 編輯預覽搜尋結果後以最新文字、原寬度與閱讀位置返回', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  const draft: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'workshop',
+      type: 'section',
+      children: [
+        { id: 'title', type: 'text', tagName: 'h1', content: '版畫工作坊' },
+        { id: 'gap', type: 'section', style: { 'min-height': '140vh' } },
+        {
+          id: 'equipment',
+          type: 'section',
+          tagName: 'details',
+          children: [
+            { id: 'summary', type: 'text', tagName: 'summary', content: '查看器材' },
+            { id: 'notes', type: 'text', tagName: 'p', content: '請攜帶圍裙與手套。' },
+            { id: 'extra', type: 'text', tagName: 'p', content: '工作臺有備用手套。' },
+            { id: 'end', type: 'section', style: { 'min-height': '125vh' } },
+          ],
+        },
+      ],
+    },
+  }
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    draft,
+  )
+  await page.goto('/activity/')
+  const width = page.locator('.sigil-viewport-width-trigger')
+  await width.press('Enter')
+  const field = page.getByRole('dialog', { name: '畫布寬度' }).getByRole('spinbutton')
+  await field.fill('640')
+  await field.press('Enter')
+  await button(page, '預覽').press('Enter')
+  await expect(width).toHaveText('640 px')
+  const notes = content(page).locator('[data-sigil-id="notes"]')
+  const details = content(page).locator('details')
+  await details.locator('summary').click()
+  await expect(details).toHaveJSProperty('open', true)
+  await notes.evaluate((element) => {
+    const view = element.ownerDocument.defaultView!
+    view.scrollTo(0, view.scrollY + element.getBoundingClientRect().top - 120)
+  })
+  const readScroll = () => notes.evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+  const reading = await readScroll()
+  expect(reading).toBeGreaterThan(0)
+  await button(page, '跳至章節').press('Enter')
+  const chapters = page.getByRole('dialog', { name: '跳至章節' })
+  await chapters.getByRole('button', { name: /^H1 版畫工作坊/ }).press('Enter')
+  const back = button(page, '返回預覽上一處')
+  const forward = button(page, '前往預覽下一處')
+  await back.press('Enter')
+  await expect(forward).toBeEnabled()
+  await expect.poll(readScroll).toBe(reading)
+  const searchButton = button(page, '搜尋頁面文字')
+  await searchButton.press('Enter')
+  const finder = page.getByRole('dialog', { name: '在預覽中搜尋', exact: true })
+  const query = finder.getByRole('searchbox', { name: '搜尋頁面文字' })
+  await query.fill('手套')
+  await expect(finder.locator('[data-section-id="notes"] mark')).toHaveText('手套')
+  await query.press('ArrowDown')
+  await page.keyboard.press('Tab')
+  const edit = finder.getByRole('button', { name: '編輯文字「請攜帶圍裙與手套。」' })
+  await expect(edit).toBeFocused()
+  await edit.press('Enter')
+  await expect(finder).toBeHidden()
+  await expect(searchButton).toBeHidden()
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'notes')
+  await expect(width).toHaveText('640 px')
+  const returnToSearch = button(page, '返回預覽搜尋')
+  await expect(returnToSearch).toBeInViewport({ ratio: 1 })
+  await page.getByRole('textbox', { name: '內容', exact: true }).fill('請攜帶圍裙與毛巾。')
+  await button(page, '手機').press('Enter')
+  await returnToSearch.press('Enter')
+  await expect(returnToSearch).toBeHidden()
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('手套')
+  await expect(finder.getByRole('status')).toHaveText('找到 1 處文字')
+  await expect(finder.locator('[data-section-id="notes"]')).toHaveCount(0)
+  await expect(finder.getByRole('button', { name: '在清單中定位' })).toHaveAccessibleDescription(
+    /剛才編輯.*請攜帶圍裙與毛巾。/,
+  )
+  await expect(width).toHaveText('640 px')
+  await expect(details).toHaveJSProperty('open', true)
+  await query.press('Escape')
+  await expect(searchButton).toBeFocused()
+  await expect(notes).toHaveText('請攜帶圍裙與毛巾。')
+  await expect(notes).toBeInViewport()
+  await expect.poll(readScroll).toBe(reading)
+  await expect(forward).toBeEnabled()
+  await forward.press('Enter')
+  await expect(content(page).getByRole('heading', { name: '版畫工作坊' })).toBeFocused()
+  await back.press('Enter')
+  await expect.poll(readScroll).toBe(reading)
+  expect(errors).toEqual([])
+})
+
+test('preview lists each repeated phrase and restores the exact hit within one paragraph', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 620 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    const separators = ' Advance through the workshop notes and safety information. '.repeat(48)
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'program',
+          type: 'text',
+          tagName: 'p',
+          content: 'At arrival, collect the ',
+          style: { height: '142px', 'overflow-y': 'auto', 'line-height': '24px' },
+          children: [
+            { id: 'arrival', type: 'text', tagName: 'strong', content: 'print  pass' },
+            { id: 'break-1', type: 'text', content: separators + ' Midday: show the ' },
+            { id: 'midday', type: 'text', tagName: 'strong', content: 'ＰＲＩＮＴ pass' },
+            { id: 'break-2', type: 'text', content: separators + ' Closing: return the ' },
+            {
+              id: 'closing',
+              type: 'text',
+              tagName: 'strong',
+              content: 'Print pass before leaving.',
+            },
+          ],
+        },
+      ],
+    })
+  })
+  await button(page, 'Preview').press('Enter')
+  const trigger = button(page, 'Search page text')
+  await trigger.press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Find in preview' })
+  const query = finder.getByRole('searchbox', { name: 'Search page text' })
+  const hits = finder.locator('button[data-section-id="program"]')
+  await query.fill('print pass')
+  await expect(finder.getByRole('status')).toHaveText('3 text results')
+  await expect(hits).toHaveCount(3)
+  await expect(hits.nth(1)).toContainText('Match 2 in this text')
+  await expect(hits.nth(1).locator('mark')).toHaveText('ＰＲＩＮＴ pass')
+  await expect(hits.nth(2)).toContainText('Closing: return the')
+  if (info.project.name === 'chromium')
+    await info.attach('repeated-preview-text-results', {
+      contentType: 'image/png',
+      body: await page.screenshot({ animations: 'disabled' }),
+    })
+  await hits.nth(1).press('Enter')
+
+  const navigator = page.getByRole('group', { name: 'Page text search results' })
+  const status = navigator.getByRole('status')
+  const paragraph = content(page).locator('[data-sigil-id="program"]')
+  await expect(paragraph).toBeFocused()
+  await expect(status).toHaveText('Result 2 of 3')
+  const highlight = () => previewTextHighlight(page)
+  const middle = [{ id: 'midday', text: 'ＰＲＩＮＴ pass' }]
+  const last = [{ id: 'closing', text: 'Print pass' }]
+  await expect.poll(highlight).toEqual(middle)
+  const scroll = () => paragraph.evaluate((el) => el.scrollTop)
+  const middleScroll = await scroll()
+  await page.keyboard.press('Alt+ArrowDown')
+  await expect(status).toHaveText('Result 3 of 3')
+  await expect.poll(highlight).toEqual(last)
+  expect(await scroll()).toBeGreaterThan(middleScroll + 1000)
+
+  await button(page, 'Back to previous position').press('Enter')
+  await expect(status).toHaveText('Result 2 of 3')
+  await expect.poll(highlight).toEqual(middle)
+  await expect.poll(scroll).toBe(middleScroll)
+  await button(page, 'Forward to next position').press('Enter')
+  await expect(status).toHaveText('Result 3 of 3')
+  await expect.poll(highlight).toEqual(last)
+
+  await navigator.getByRole('button', { name: /Change search/ }).press('Enter')
+  await expect(hits.nth(2)).toHaveAttribute('aria-current', 'location')
+  await expect(finder.locator('button[aria-current="location"]')).toHaveCount(1)
+  await finder.getByRole('button', { name: 'Show in list' }).press('Enter')
+  await expect(hits.nth(2)).toBeFocused()
+  await expect(query).toHaveValue('print pass')
+
+  await finder.locator('button[data-edit-section-id="program"]').nth(1).press('Enter')
+  await button(page, 'Return to preview search').press('Enter')
+  await expect(hits.nth(1)).toHaveAttribute('aria-current', 'location')
+  await expect(finder.locator('button[aria-current="location"]')).toHaveCount(1)
+  await expect.poll(highlight).toEqual(last)
+
+  await query.fill('closing arrival')
+  await expect(finder.getByRole('status')).toHaveText('1 text result')
+  await expect(hits).toHaveCount(1)
+  await query.fill('print pass')
+  await hits.nth(2).press('Enter')
+  const exactEdit = navigator.getByRole('button', { name: 'Edit match', exact: true })
+  await expect(exactEdit).toBeInViewport({ ratio: 1 })
+  const bounds = (await exactEdit.boundingBox())!
+  expect(Math.min(bounds.width, bounds.height) + 0.001).toBeGreaterThanOrEqual(44)
+  if (info.project.name === 'chromium')
+    await info.attach('preview-edit-match-action', {
+      contentType: 'image/png',
+      body: await page.screenshot({ animations: 'disabled' }),
+    })
+  await exactEdit.press('Enter')
+  const closing = content(page).locator('[data-sigil-id="closing"][role="textbox"]')
+  await expect(closing).toBeFocused()
+  await expect
+    .poll(() => closing.evaluate((el) => el.ownerDocument.getSelection()?.toString()))
+    .toBe('Print pass')
+  if (info.project.name === 'chromium')
+    await info.attach('preview-edit-selected-text', {
+      contentType: 'image/png',
+      body: await page.screenshot({ animations: 'disabled' }),
+    })
+  await page.keyboard.insertText('Entry ticket')
+  await expect(closing).toHaveText('Entry ticket before leaving.')
+  await page.keyboard.press('ControlOrMeta+z')
+  await expect(closing).toHaveText('Print pass before leaving.')
+  await page.keyboard.press('ControlOrMeta+Shift+z')
+  await expect(closing).toHaveText('Entry ticket before leaving.')
+  await page.keyboard.press('F2')
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('print pass')
+  await expect(finder.getByRole('status')).toHaveText('2 text results')
+  await expect(content(page).locator('[data-sigil-id="closing"]')).toHaveText(
+    'Entry ticket before leaving.',
+  )
+  expect(errors).toEqual([])
+})
+
+test('F2 edits selectable preview text and leaves a phrase crossing two text components in preview', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'line', type: 'text', tagName: 'p', content: 'Bring the travel permit to the desk.' },
+        {
+          id: 'crossing',
+          type: 'text',
+          tagName: 'p',
+          content: 'Bring the print',
+          children: [{ id: 'suffix', type: 'text', tagName: 'strong', content: ' pass' }],
+        },
+      ],
+    })
+  })
+  await button(page, 'Preview').press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Find in preview' })
+  const query = finder.getByRole('searchbox', { name: 'Search page text' })
+  const search = button(page, 'Search page text')
+  await search.press('Enter')
+  await query.fill('print pass')
+  await query.press('Enter')
+  await expect(content(page).locator('[data-sigil-id="crossing"]')).toBeFocused()
+  await expect(button(page, 'Edit match')).toBeHidden()
+  await page.keyboard.press('F2')
+  await expect(button(page, 'Back to editing')).toBeVisible()
+
+  await search.press('Enter')
+  await query.fill('travel permit')
+  await query.press('Enter')
+  const line = content(page).locator('[data-sigil-id="line"]')
+  await expect(line).toBeFocused()
+  await page.keyboard.press('F2')
+  await expect(line).toHaveAttribute('role', 'textbox')
+  await expect
+    .poll(() => line.evaluate((el) => el.ownerDocument.getSelection()?.toString()))
+    .toBe('travel permit')
+  await page.keyboard.press('Escape')
+  await expect(line).not.toHaveAttribute('role', 'textbox')
+  await expect(line).toHaveText('Bring the travel permit to the desk.')
+  await expect(button(page, 'Return to preview search')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('preview steps across all text search results and can reopen the current result', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 568 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: Array.from({ length: 26 }, (_, index) => ({
+        id: 'result-' + (index + 1),
+        type: 'text',
+        tagName: 'p',
+        content: 'Workshop session ' + (index + 1),
+        style: { 'margin-block-end': '90vh' },
+      })),
+    })
+  })
+  await button(page, 'Mobile').press('Enter')
+  await button(page, 'Preview').press('Enter')
+  const searchButton = button(page, 'Search page text')
+  await searchButton.press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Find in preview', exact: true })
+  const query = finder.getByRole('searchbox', { name: 'Search page text' })
+  await query.fill('Workshop session')
+  await expect(finder.getByRole('listitem')).toHaveCount(24)
+  await finder.getByRole('button', { name: 'Workshop session 24', exact: true }).press('Enter')
+  await expect(finder).toBeHidden()
+  const paragraph = (index: number) => content(page).locator(`[data-sigil-id="result-${index}"]`)
+  await expect(paragraph(24)).toBeFocused()
+  const navigator = page.getByRole('group', { name: 'Page text search results', exact: true })
+  const status = navigator.getByRole('status')
+  await expect(status).toHaveText('Result 24 of 26')
+  const highlightAt = (index: number) => [{ id: `result-${index}`, text: 'Workshop session' }]
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlightAt(24))
+  await page.keyboard.press('Alt+ArrowDown')
+  await expect(paragraph(25)).toBeFocused()
+  await expect(paragraph(25)).toBeInViewport()
+  await expect(status).toHaveText('Result 25 of 26')
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlightAt(25))
+  const next = navigator.getByRole('button', { name: 'Next search result' })
+  const previous = navigator.getByRole('button', { name: 'Previous search result' })
+  await expect(next).toBeInViewport({ ratio: 1 })
+  const rect = (await next.boundingBox())!
+  expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(44)
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('preview-text-navigation-320.png') })
+  await next.press('Enter')
+  await expect(paragraph(26)).toBeInViewport()
+  await expect(next).toHaveAttribute('aria-disabled', 'true')
+  await expect(next).toBeFocused()
+  await expect(status).toHaveText('Result 26 of 26')
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlightAt(26))
+  await next.press('Enter')
+  await expect(status).toHaveText('Result 26 of 26')
+  await button(page, 'Back to previous position').press('Enter')
+  await expect(paragraph(25)).toBeInViewport()
+  await expect(status).toHaveText('Result 25 of 26')
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlightAt(25))
+
+  const reopen = navigator.getByRole('button', { name: /Change search.*Workshop session/ })
+  await reopen.press('Enter')
+  await expect(query).toHaveValue('Workshop session')
+  await expect(finder.locator('[data-section-id="result-25"]')).toHaveAttribute(
+    'aria-current',
+    'location',
+  )
+  await query.press('Escape')
+  await expect(reopen).toBeFocused()
+  const readScroll = () => paragraph(25).evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+  const reading = await readScroll()
+  await reopen.press('Enter')
+  await finder.getByRole('button', { name: 'Edit text “Workshop session 25”' }).press('Enter')
+  await expect(finder).toBeHidden()
+  await expect.poll(() => previewTextHighlight(page)).toEqual([])
+  const returnToSearch = button(page, 'Return to preview search')
+  await expect(returnToSearch).toBeInViewport({ ratio: 1 })
+  const toolbar = page.getByRole('toolbar', { name: 'Component actions' })
+  await toolbar.getByRole('button', { name: 'Edit text', exact: true }).press('Enter')
+  const surface = content(page).locator('[data-sigil-id="result-25"][role="textbox"]')
+  await expect(surface).toBeFocused()
+  await surface.fill('Workshop session 25 updated')
+  await returnToSearch.press('Enter')
+  await expect(query).toHaveValue('Workshop session')
+  await expect(finder.locator('[data-section-id="result-25"]')).toHaveText(
+    'Workshop session 25 updated',
+  )
+  await expect(finder.locator('[data-section-id="result-25"]')).toHaveAttribute(
+    'aria-current',
+    'location',
+  )
+  const rowMark = finder.locator('[data-section-id="result-25"] mark').first()
+  const markBackground = await rowMark.evaluate((mark) => getComputedStyle(mark).backgroundColor)
+  await expect(finder.locator('.sigil-preview-sections-current mark').first()).toHaveCSS(
+    'background-color',
+    markBackground,
+  )
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('preview-edit-return-320.png') })
+  await query.press('Escape')
+  await expect(status).toHaveText('Result 25 of 26')
+  await expect.poll(() => previewTextHighlight(page)).toEqual(highlightAt(25))
+  await expect.poll(readScroll).toBe(reading)
+  await previous.press('Enter')
+  await expect(paragraph(24)).toBeInViewport()
+  await expect(status).toHaveText('Result 24 of 26')
+  await navigator.getByRole('button', { name: 'Close search results' }).press('Enter')
+  await expect(navigator).toBeHidden()
+  await expect.poll(() => previewTextHighlight(page)).toEqual([])
+  await expect(searchButton).toBeFocused()
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+  expect(errors).toEqual([])
+})
+
+for (const width of [1440, 320]) {
+  test.describe(`Studio 預覽搜尋接續 ${width}px`, () => {
+    const touch = width === 320
+    test.use({ viewport: { width, height: touch ? 740 : 900 }, hasTouch: touch })
+
+    test('切換裝置與寬度後繼續逐筆搜尋', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const notes = '場地提供工具與紙材，請依工作人員的指示操作。'.repeat(85)
+      const draft: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'print-study',
+          type: 'section',
+          children: [
+            {
+              id: 'program',
+              type: 'text',
+              tagName: 'p',
+              hiddenOn: ['tablet'],
+              style: { 'max-height': '140px', 'overflow-y': 'auto' },
+              children: [
+                {
+                  id: 'morning',
+                  type: 'text',
+                  tagName: 'strong',
+                  content: '銅版 上午場。 ',
+                  hiddenOn: ['mobile'],
+                },
+                { id: 'setup-notes', type: 'text', tagName: 'span', content: notes },
+                { id: 'afternoon', type: 'text', tagName: 'strong', content: '銅版 下午場。 ' },
+                { id: 'finish-notes', type: 'text', tagName: 'span', content: notes },
+                { id: 'closing', type: 'text', tagName: 'strong', content: '銅版 閉幕場。 ' },
+              ],
+            },
+            {
+              id: 'mobile-registration',
+              type: 'text',
+              tagName: 'p',
+              content: '銅版 手機報名',
+              hiddenOn: ['desktop', 'tablet'],
+              style: { 'margin-top': '112vh' },
+            },
+          ],
+        },
+      }
+      await page.addInitScript(
+        (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+        draft,
+      )
+      await page.goto('/activity/')
+      await button(page, '預覽').press('Enter')
+      const viewport = page.locator('.sigil-viewport-width-trigger')
+      async function setWidth(px: number) {
+        if (touch) await viewport.tap()
+        else await viewport.press('Enter')
+        const input = page
+          .getByRole('dialog', { name: '畫布寬度', exact: true })
+          .getByRole('spinbutton')
+        await input.fill(String(px))
+        await input.press('Enter')
+        await expect(viewport).toHaveText(px + ' px')
+      }
+
+      if (touch) await setWidth(1024)
+      await button(page, '搜尋頁面文字').press('Enter')
+      const finder = page.getByRole('dialog', { name: '在預覽中搜尋', exact: true })
+      const query = finder.getByRole('searchbox', { name: '搜尋頁面文字' })
+      await query.fill('銅版')
+      const program = finder.locator('button[data-section-id="program"]')
+      await expect(program).toHaveCount(3)
+      await program.first().press('Enter')
+      const navigator = page.getByRole('group', { name: '頁面文字搜尋結果' })
+      const status = navigator.getByRole('status')
+      const next = navigator.getByRole('button', { name: '下一筆搜尋結果' })
+      const previous = navigator.getByRole('button', { name: '上一筆搜尋結果' })
+      const back = button(page, '返回預覽上一處')
+      const forward = button(page, '前往預覽下一處')
+      const reopen = navigator.getByRole('button', { name: /^修改搜尋「銅版」/ })
+      const registration = content(page).getByText('銅版 手機報名', { exact: true })
+      const highlight = (id: string) =>
+        expect.poll(() => previewTextHighlight(page)).toEqual([{ id, text: '銅版' }])
+      await highlight('morning')
+      await next.press('Enter')
+      await expect(status).toHaveText('第 2 筆，共 3 筆')
+      await highlight('afternoon')
+      await next.press('Enter')
+      await highlight('closing')
+
+      if (touch) await setWidth(420)
+      else await button(page, '手機').press('Enter')
+      await expect(status).toHaveText('第 2 筆，共 3 筆')
+      await highlight('closing')
+      await back.press('Enter')
+      await expect(status).toHaveText('第 1 筆，共 3 筆')
+      await highlight('afternoon')
+      await expect(content(page).getByText('銅版 下午場。')).toBeInViewport()
+      await expect(previous).toBeDisabled()
+      await back.press('Enter')
+      await expect(navigator).toBeHidden()
+      await expect.poll(() => previewTextHighlight(page)).toEqual([])
+      await forward.press('Enter')
+      await highlight('afternoon')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, '跳至章節'))
+      const chapters = page.getByRole('dialog', { name: '跳至章節', exact: true })
+      const history = chapters.locator('.sigil-preview-sections-history')
+      await activate(history.locator('summary'))
+      await expect(history.getByRole('button', { name: /銅版 上午場/ })).toBeVisible()
+      const closingVisit = history.getByRole('button', { name: /銅版 閉幕場/ })
+      await expect(closingVisit).toBeVisible()
+      if (touch) expect((await closingVisit.boundingBox())!.height).toBeLessThan(100)
+      if (info.project.name === 'chromium') {
+        await closingVisit.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath(`preview-search-history-${width}.png`) })
+      }
+      await activate(closingVisit)
+      await highlight('closing')
+      await expect(content(page).getByText('銅版 閉幕場。')).toBeInViewport()
+      await next.press('Enter')
+      await expect(status).toHaveText('第 3 筆，共 3 筆')
+      await expect(registration).toBeInViewport()
+      await highlight('mobile-registration')
+
+      if (touch) await setWidth(768)
+      else await button(page, '平板').press('Enter')
+      await expect(status).toHaveText('目前裝置沒有相符文字')
+      await expect(next).toBeHidden()
+      await expect(navigator.getByRole('button', { name: '編輯這處' })).toBeHidden()
+      await expect.poll(() => previewTextHighlight(page)).toEqual([])
+      if (info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath(`preview-search-empty-${width}.png`) })
+      await reopen.press('Enter')
+      await expect(query).toHaveValue('銅版')
+      await query.press('Escape')
+      await expect(reopen).toBeFocused()
+
+      if (touch) await setWidth(420)
+      else {
+        const handle = page.getByRole('slider', { name: '調整預覽寬度', exact: true })
+        await handle.hover()
+        const start = await handle.boundingBox()
+        expect(start).not.toBeNull()
+        const x = start!.x + start!.width / 2
+        const y = start!.y + start!.height / 2
+        await page.mouse.move(x, y)
+        await page.mouse.down()
+        await page.mouse.move(x - 174, y, { steps: 5 })
+        await page.mouse.up()
+        await expect(viewport).toHaveText('420 px')
+      }
+      await expect(status).toHaveText('第 3 筆，共 3 筆')
+      await expect(registration).toBeInViewport()
+      await highlight('mobile-registration')
+      await setWidth(460)
+      await expect(status).toHaveText('第 3 筆，共 3 筆')
+      await highlight('mobile-registration')
+      await setWidth(1024)
+      await expect(status).toHaveText('第 3 筆，共 3 筆')
+      await expect(registration).toBeHidden()
+      await highlight('closing')
+      if (info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath(`preview-search-reflow-${width}.png`) })
+      await previous.press('Enter')
+      await highlight('afternoon')
+      await navigator.getByRole('button', { name: '編輯這處' }).press('Enter')
+      const editing = content(page).locator('[data-sigil-id="afternoon"][role="textbox"]')
+      await expect(editing).toBeFocused()
+      await expect
+        .poll(() => editing.evaluate((element) => element.ownerDocument.getSelection()?.toString()))
+        .toBe('銅版')
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('SDK preview search updates when CSS hides a match at another width on the same device', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&compare-heading-visibility')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'short',
+          type: 'text',
+          tagName: 'p',
+          className: 'short-trip',
+          content: 'Trip by bus',
+        },
+        { id: 'long', type: 'text', tagName: 'p', className: 'long-trip', content: 'Trip by rail' },
+        { id: 'both', type: 'text', tagName: 'p', content: 'Trip details' },
+      ],
+    })
+  })
+  await button(page, 'Preview').press('Enter')
+  async function setWidth(px: number) {
+    await page.locator('.sigil-viewport-width-trigger').press('Enter')
+    const width = page
+      .getByRole('dialog', { name: 'Canvas width', exact: true })
+      .getByRole('spinbutton')
+    await width.fill(String(px))
+    await width.press('Enter')
+  }
+  await setWidth(390)
+  await button(page, 'Search page text').press('Enter')
+  const finder = page.getByRole('dialog', { name: 'Find in preview', exact: true })
+  await finder.getByRole('searchbox').fill('Trip')
+  await expect(finder.locator('[data-section-id="short"]')).toBeVisible()
+  await finder.locator('[data-section-id="short"]').press('Enter')
+  await expect.poll(() => previewTextHighlight(page)).toEqual([{ id: 'short', text: 'Trip' }])
+  await setWidth(420)
+  await expect.poll(() => previewTextHighlight(page)).toEqual([{ id: 'long', text: 'Trip' }])
+  const results = page.getByRole('group', { name: 'Page text search results' })
+  await expect(results.getByRole('status')).toHaveText('Result 1 of 2')
+  await results.getByRole('button', { name: 'Next search result' }).press('Enter')
+  await expect.poll(() => previewTextHighlight(page)).toEqual([{ id: 'both', text: 'Trip' }])
+  expect(errors).toEqual([])
+})
+
 async function visibleCenter(page: Page, target: Locator) {
   await expect(target).toBeInViewport()
   const item = (await target.boundingBox())!
@@ -428,6 +1763,101 @@ test('從預覽指向活動圖片並編輯，沿用原樣式分頁且不產生�
   expect(errors).toEqual([])
 })
 
+test('從挑選元件回到剛才的預覽，還原裝置寬度、展開區段和內外捲動位置', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  const draft: SigilDoc = {
+    version: 1,
+    root: {
+      id: 'workshop',
+      type: 'section',
+      children: [
+        { id: 'start', type: 'section', style: { 'min-height': '145vh' } },
+        {
+          id: 'equipment',
+          type: 'section',
+          tagName: 'details',
+          children: [
+            { id: 'summary', type: 'text', tagName: 'summary', content: '查看工作坊場次' },
+            {
+              id: 'schedule',
+              type: 'section',
+              style: { height: '210px', 'overflow-y': 'auto' },
+              children: Array.from({ length: 10 }, (_, i) => ({
+                id: 'station-' + i,
+                type: 'text',
+                tagName: 'p',
+                content: '工作坊場次 ' + (i + 1),
+                style: { height: '80px', margin: '0' },
+              })),
+            },
+          ],
+        },
+        { id: 'end', type: 'section', style: { 'min-height': '135vh' } },
+      ],
+    },
+  }
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    draft,
+  )
+  await page.goto('/activity/')
+  const width = page.locator('.sigil-viewport-width-trigger')
+  await width.press('Enter')
+  const field = page.getByRole('dialog', { name: '畫布寬度' }).getByRole('spinbutton')
+  await field.fill('640')
+  await field.press('Enter')
+  await button(page, '預覽').press('Enter')
+  const details = content(page).locator('details')
+  await details.locator('summary').click()
+  await expect(details).toHaveJSProperty('open', true)
+  const list = content(page).locator('[data-sigil-id="schedule"]')
+  const target = list.locator('[data-sigil-id="station-5"]')
+  await list.evaluate((el) => {
+    const view = el.ownerDocument.defaultView!
+    view.scrollTo(0, view.scrollY + el.getBoundingClientRect().top - 160)
+    el.scrollTop = 383
+  })
+  await pick(page).click()
+  const point = await visibleCenter(page, target)
+  await page.mouse.move(point.x, point.y)
+  await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'station-5')
+  const read = () =>
+    list.evaluate((el) => ({ page: el.ownerDocument.defaultView!.scrollY, list: el.scrollTop }))
+  const previous = await read()
+  expect(previous.page).toBeGreaterThan(500)
+  expect(previous.list).toBeGreaterThan(300)
+  await page.mouse.click(point.x, point.y)
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'station-5')
+  const resume = button(page, '返回剛才的預覽')
+  await expect(resume).toBeInViewport({ ratio: 1 })
+  await page.getByRole('textbox', { name: '內容', exact: true }).fill('加開的第六場工作坊')
+  await button(page, '桌面').press('Enter')
+  await expect(width).not.toHaveText('640 px')
+  await list.evaluate((el) => {
+    el.scrollTop = 0
+    el.ownerDocument.defaultView!.scrollTo(0, 0)
+  })
+  await resume.press('Enter')
+  await expect(resume).toBeHidden()
+  await expect(pick(page)).toBeVisible()
+  await expect(width).toHaveText('640 px')
+  await expect(details).toHaveJSProperty('open', true)
+  await expect(target).toBeFocused()
+  await expect(target).toHaveText('加開的第六場工作坊')
+  await expect
+    .poll(async () => {
+      const current = await read()
+      return Math.max(
+        Math.abs(current.page - previous.page),
+        Math.abs(current.list - previous.list),
+      )
+    })
+    .toBeLessThan(2)
+  await expect(button(page, '存檔')).toBeEnabled()
+  expect(errors).toEqual([])
+})
+
 test('鍵盤瀏覽元件可取消後試用頁內連結，再次挑選能直接編輯另一個元件', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)
@@ -474,6 +1904,74 @@ test('鍵盤瀏覽元件可取消後試用頁內連結，再次挑選能直接�
 
 test.describe('320px 手機', () => {
   test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+
+  for (const studio of [true, false]) {
+    test(`${studio ? 'Studio' : 'SDK'} 在 320px 預覽可觸控搜尋文字，章節仍有獨立入口`, async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(studio ? '/activity/' : '/fixtures/viewport-sdk.html?sections')
+      const searchName = studio ? '搜尋頁面文字' : 'Search page text'
+      const sectionName = studio ? '跳至章節' : 'Jump to section'
+      const searchButton = button(page, searchName)
+      const sectionsButton = button(page, sectionName)
+      await expect(searchButton).toBeHidden()
+      await button(page, studio ? '預覽' : 'Preview').tap()
+
+      const primaryButtons = [
+        button(page, studio ? '返回預覽上一處' : 'Back to previous position'),
+        button(page, studio ? '前往預覽下一處' : 'Forward to next position'),
+        sectionsButton,
+        searchButton,
+        button(page, studio ? '閱讀書籤' : 'Reading bookmarks'),
+      ]
+      const centers = []
+      for (const control of primaryButtons) {
+        await expect(control).toBeInViewport({ ratio: 1 })
+        const box = (await control.boundingBox())!
+        expect(Math.min(box.width, box.height) + 0.001).toBeGreaterThanOrEqual(44)
+        centers.push(box.y + box.height / 2)
+      }
+      expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(2)
+      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+      if (info.project.name === 'chromium')
+        await info.attach(studio ? 'studio-preview-find-footer' : 'sdk-preview-find-footer', {
+          contentType: 'image/png',
+          body: await page.screenshot({ animations: 'disabled' }),
+        })
+
+      await searchButton.tap()
+      const finder = page.getByRole('dialog', {
+        name: studio ? '在預覽中搜尋' : 'Find in preview',
+      })
+      const query = finder.getByRole('searchbox', { name: searchName })
+      await expect(query).toBeFocused()
+      const term = studio ? '親手完成' : 'Reserve'
+      await query.fill(term)
+      await expect(finder.locator('mark').first()).toHaveText(term)
+      const closeName = studio ? '關閉' : 'Close'
+      await finder.getByRole('button', { name: closeName }).tap()
+      await expect(searchButton).toBeFocused()
+
+      await sectionsButton.tap()
+      const outline = page.getByRole('dialog', { name: sectionName })
+      await expect(
+        outline.getByRole('button', { name: studio ? '標題' : 'Headings' }),
+      ).toHaveAttribute('aria-pressed', 'true')
+      await outline.getByRole('button', { name: closeName }).tap()
+      await searchButton.tap()
+      await expect(query).toHaveValue(term)
+      await finder.locator('button[data-section-id]').first().tap()
+      await expect(finder).toBeHidden()
+      await expect(
+        studio
+          ? content(page).getByText('用紙張、色塊與油墨，親手完成一張屬於你的海報。')
+          : content(page).locator('[data-sigil-id="reserve-0"]'),
+      ).toBeFocused()
+      expect(errors).toEqual([])
+    })
+  }
+
   test('SDK 預覽從實際閱讀位置顯示目前章節，觸控可接著跳轉', async ({ page }, info) => {
     await page.setViewportSize({ width: 320, height: 568 })
     const errors = await prepareDemo(page)
@@ -527,12 +2025,30 @@ test.describe('320px 手機', () => {
       })
       engine.select('title-1')
     })
-    await button(page, 'Preview').tap()
     const notes = content(page).locator('[data-sigil-id="description-58"]')
+    const preview = button(page, 'Preview')
+    await preview.evaluate((toggle) => {
+      toggle.addEventListener(
+        'click',
+        () => {
+          const canvas =
+            toggle.ownerDocument.querySelector<HTMLIFrameElement>('.sigil-canvas-iframe')!
+          const doc = canvas.contentDocument!
+          const notes = doc.querySelector('[data-sigil-id="description-58"]')!
+          const frame = doc.defaultView!
+          const top =
+            notes.getBoundingClientRect().top - doc.documentElement.clientHeight * 0.35 + 4
+          frame.scrollBy({ top, behavior: 'instant' })
+        },
+        { once: true },
+      )
+    })
+    await preview.tap()
     await notes.evaluate((element) => {
       const frame = element.ownerDocument.defaultView!
-      const height = element.ownerDocument.documentElement.clientHeight
-      frame.scrollTo(0, frame.scrollY + element.getBoundingClientRect().top - height * 0.35 + 4)
+      return new Promise<void>((resolve) =>
+        frame.requestAnimationFrame(() => frame.requestAnimationFrame(() => resolve())),
+      )
     })
     await expect(notes).toBeInViewport()
     await expect(content(page).locator('details')).toHaveJSProperty('open', false)
@@ -567,6 +2083,27 @@ test.describe('320px 手機', () => {
     await expect(destination).toBeInViewport()
     await expect(destination).toBeFocused()
     await expect(destination).not.toHaveAttribute('data-sigil-selected')
+    const headingNavigation = page.getByRole('group', { name: 'Preview heading navigation' })
+    const previousHeading = headingNavigation.getByRole('button', { name: 'Previous heading' })
+    await expect(previousHeading).toBeInViewport({ ratio: 1 })
+    expect((await previousHeading.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await previousHeading.tap()
+    const resources = content(page).getByRole('heading', { name: 'Hidden resources' })
+    await expect(resources).toBeInViewport()
+    await expect(destination).not.toBeFocused()
+    await expect(content(page).locator('details')).toHaveJSProperty('open', true)
+    await expect(headingNavigation.getByRole('status')).toHaveText(
+      /Hidden resources.*Heading 59 of 75/,
+    )
+    if (info.project.name === 'chromium')
+      await info.attach('preview-heading-navigation-320', {
+        body: await page.screenshot({ animations: 'disabled' }),
+        contentType: 'image/png',
+      })
+    await button(page, 'Back to previous position').press('Enter')
+    await expect(destination).toBeInViewport()
+    await expect(content(page).locator('details')).toHaveJSProperty('open', false)
+    await expect(headingNavigation.getByRole('status')).toHaveText(/Session 59.*Heading 60 of 75/)
     const width = page.locator('.sigil-viewport-width-trigger')
     const before = await width.innerText()
     // Firefox touch emulation can omit click when moving from iframe focus to the host toolbar.
@@ -922,8 +2459,14 @@ test('窄版英文 SDK 可從子元件用鍵盤挑選父層，焦點移入屬性
   await expect(button(page, 'Cancel picking')).toHaveAttribute('aria-keyshortcuts', 'Escape')
   await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
   await page.keyboard.press('ArrowLeft')
+  await page.mouse.move(point.x, point.y)
   await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'agenda')
   await page.keyboard.press('ArrowRight')
+  await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
+  await page.keyboard.press('ArrowLeft')
+  const headingPoint = await visibleCenter(page, heading)
+  const pointerX = Math.abs(headingPoint.x - point.x) < 1 ? headingPoint.x + 2 : headingPoint.x
+  await page.mouse.move(pointerX, headingPoint.y)
   await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
   await page.keyboard.press('ArrowLeft')
   if (info.project.name === 'chromium') {
@@ -947,6 +2490,24 @@ test('窄版英文 SDK 可從子元件用鍵盤挑選父層，焦點移入屬性
   await button(page, 'Edit history').click()
   const history = page.getByRole('dialog', { name: 'Edit history' })
   await expect(history.getByRole('option')).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  const resume = button(page, 'Resume preview')
+  await expect(resume).toBeInViewport({ ratio: 1 })
+  await resume.press('Enter')
+  await expect(resume).toBeHidden()
+  await expect(trigger).toBeVisible()
+  await trigger.press('Enter')
+  await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'agenda')
+  await page.keyboard.press('ArrowRight')
+  await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
+  await page.keyboard.press('Enter')
+  await expect(resume).toBeVisible()
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.remove('heading'),
+  )
+  await expect(heading).toHaveCount(0)
+  await resume.press('Enter')
+  await expect(trigger).toBeFocused()
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
   expect(errors).toEqual([])
 })

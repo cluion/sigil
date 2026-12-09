@@ -222,8 +222,457 @@ test('Studio 可從指令和右鍵選單切換同層元件，並沿選取歷程�
   expect(errors).toEqual([])
 })
 
+test('從路徑搜尋長容器的子元件，以鍵盤定位並沿選取歷程返回', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  const doc = structuredClone(schedule)
+  doc.root.children!.splice(
+    -1,
+    0,
+    ...Array.from({ length: 26 }, (_, i) => ({
+      id: 'extra-' + i,
+      type: 'text',
+      tagName: 'p',
+      content: '延伸練習 ' + (i + 1),
+    })),
+  )
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    doc,
+  )
+  await page.goto('/activity/')
+  await select(page, 'morning-title')
+  const trail = path(page)
+  await button(trail, '週末版畫工作室').press('Enter')
+  const opener = button(trail, '瀏覽子元件')
+  await opener.press('Enter')
+  const picker = page.getByRole('dialog', { name: '瀏覽子元件' })
+  const search = picker.getByRole('searchbox', { name: '搜尋子元件' })
+  await expect(search).toBeFocused()
+  await expect(picker.getByRole('listitem')).toHaveCount(30)
+  await button(picker, '顯示更多').press('Enter')
+  await expect(picker.getByRole('listitem')).toHaveCount(38)
+  await expect(picker.getByRole('listitem').nth(30).getByRole('button')).toBeFocused()
+  await search.fill('雙色油墨')
+  await expect(picker.getByRole('listitem')).toHaveCount(1)
+  const evening = picker.getByRole('button', { name: /傍晚套色場.*雙色油墨/ })
+  await search.press('ArrowDown')
+  await expect(evening).toBeFocused()
+  await screenshot(page, info, 'desktop-children-filter')
+  await evening.press('Enter')
+  await expect(picker).toBeHidden()
+  await expectLocated(page, 'evening')
+  await expect(opener).toBeFocused()
+  await opener.press('Enter')
+  await search.fill('預約')
+  await search.press('Enter')
+  await expectLocated(page, 'evening-signup')
+  await expect(trail.locator('.sigil-path-trail [aria-current]')).toBeFocused()
+  await button(trail, '上一個選取').press('Enter')
+  await expectLocated(page, 'evening')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('Studio 從父容器搜尋深層同名元件，依路徑選取並返回', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  await select(page, 'morning-title')
+  const trail = path(page)
+  await button(trail, '週末版畫工作室').press('Enter')
+  await button(trail, '瀏覽子元件').press('Enter')
+  const picker = page.getByRole('dialog', { name: '瀏覽子元件' })
+  const search = picker.getByRole('searchbox', { name: '搜尋子元件' })
+  const nested = picker.getByRole('checkbox', { name: '包含下層元件' })
+  await expect(nested).not.toBeChecked()
+  await search.fill('evening-signup')
+  await expect(picker.getByRole('listitem')).toHaveCount(0)
+  await nested.press('Space')
+  await expect(search).toHaveValue('evening-signup')
+  await expect(picker.getByRole('listitem')).toHaveCount(1)
+  await search.fill('預約名額')
+  const matches = picker.getByRole('listitem')
+  await expect(matches).toHaveCount(2)
+  await expect(matches.first()).toHaveText(/預約名額.*上午木刻場/)
+  await expect(matches.last()).toHaveText(/預約名額.*傍晚套色場/)
+  await screenshot(page, info, 'desktop-nested-children')
+  await search.fill('傍晚套色場 預約名額')
+  await expect(matches).toHaveCount(1)
+  await search.press('ArrowDown')
+  const evening = picker.getByRole('button', { name: /預約名額.*傍晚套色場/ })
+  await expect(evening).toBeFocused()
+  await evening.press('Enter')
+  await expect(picker).toBeHidden()
+  await expectLocated(page, 'evening-signup')
+  await button(trail, '上一個選取').press('Enter')
+  await expect(node(page, 'workshop')).toHaveAttribute('data-sigil-selected', '1')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+async function openOverlapFixture(
+  page: Page,
+  url: string,
+  options: { partial?: boolean; extraCovers?: number } = {},
+) {
+  await page.goto(url)
+  await page.waitForFunction(() => !!(window as unknown as { __sigil?: SigilEditor }).__sigil)
+  return page.evaluate((options) => {
+    const { partial = false, extraCovers = 0 } = options
+    const { engine } = (window as unknown as { __sigil: SigilEditor | SigilApp }).__sigil
+    const position = { position: 'absolute', inset: '0', margin: '0', padding: '8px' }
+    engine.update(engine.getTree().id, {
+      children: [
+        { id: 'plain-heading', type: 'text', tagName: 'h2', content: 'Workshop' },
+        {
+          id: 'overlap-frame',
+          type: 'section',
+          name: 'Workshop card',
+          style: { position: 'relative', width: '200px', height: '64px', padding: '0' },
+          children: [
+            {
+              id: 'link-slot',
+              type: 'section',
+              name: 'Registration',
+              style: partial ? { ...position, inset: '0 0 0 120px' } : position,
+              children: [
+                {
+                  id: 'covered-link',
+                  type: 'text',
+                  tagName: 'a',
+                  name: 'Reserve',
+                  content: 'Reserve now',
+                  attributes: { href: '#registration' },
+                  style: { ...position, display: 'block', background: '#fef3c7' },
+                },
+              ],
+            },
+            ...Array.from({ length: extraCovers }, (_, index): ComponentNode => ({
+              id: 'extra-cover-' + index,
+              type: 'text',
+              tagName: 'p',
+              name: 'Banner ' + (index + 1),
+              content: 'Workshop banner',
+              style: { ...position, 'z-index': '1', background: '#eee' },
+            })),
+            {
+              id: 'decoration-slot',
+              type: 'section',
+              name: 'Decoration',
+              style: { ...position, 'z-index': '2', background: '#dbeafe' },
+              children: [
+                {
+                  id: 'cover',
+                  type: 'text',
+                  tagName: 'p',
+                  name: 'Reserve',
+                  content: 'Workshop offer',
+                  style: { ...position, background: '#dbeafe' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    return engine.toJSON()
+  }, options)
+}
+
+for (const fixture of [
+  { name: 'Studio', url: '/', actions: '節點操作', overlap: '選取重疊元件' },
+  {
+    name: 'SDK',
+    url: '/fixtures/viewport-sdk.html?sections',
+    actions: 'Node actions',
+    overlap: 'Select overlapping layer',
+  },
+]) {
+  test(`${fixture.name} 可先看見被遮住的連結，再確認選取`, async ({ page }, info) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const errors = await prepareDemo(page)
+    const saved = await openOverlapFixture(page, fixture.url)
+    async function rightClick(id: string) {
+      const item = node(page, id)
+      await expect(item).toBeVisible()
+      const box = (await item.boundingBox())!
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2, { button: 'right' })
+    }
+
+    const actions = page.getByRole('menu', { name: fixture.actions, exact: true })
+    const show = actions.getByRole('menuitem', { name: fixture.overlap, exact: true })
+    await rightClick('plain-heading')
+    await expect(actions).toBeVisible()
+    await expect(show).toHaveCount(0)
+    await actions.getByRole('menuitem').first().press('Escape')
+    await expect(actions).toBeHidden()
+
+    await rightClick('cover')
+    await expect(node(page, 'cover')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(show).toBeFocused()
+    await expect(show).toHaveAttribute('aria-haspopup', 'menu')
+    await show.press('ArrowRight')
+    const overlap = page.getByRole('menu', { name: fixture.overlap, exact: true })
+    const front = overlap.getByRole('menuitem', { name: /Decoration › Reserve$/ })
+    const back = overlap.getByRole('menuitem', { name: /Registration › Reserve$/ })
+    const cover = node(page, 'cover')
+    const coverBranch = node(page, 'decoration-slot')
+    const coveredLink = node(page, 'covered-link')
+    await expect(overlap.getByRole('menuitem')).toHaveCount(2)
+    await expect(front).toBeFocused()
+    await expect(front).toHaveAttribute('aria-current', 'true')
+    await expect(front).toHaveCSS('outline-style', 'solid')
+    const frontBox = (await front.boundingBox())!
+    const backBox = (await back.boundingBox())!
+    expect(backBox.y).toBeGreaterThan(frontBox.y)
+    await page.mouse.move(backBox.x + backBox.width / 2, backBox.y + backBox.height / 2)
+    await expect(coverBranch).toHaveCSS('opacity', '0.15')
+    await expect(coveredLink).toHaveCSS('outline-style', 'dashed')
+    await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+    await expect(front).toBeFocused()
+    await page.mouse.move(frontBox.x + frontBox.width / 2, frontBox.y + frontBox.height / 2)
+    await expect(coverBranch).toHaveCSS('opacity', '1')
+    await front.press('ArrowDown')
+    await expect(back).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '0.15')
+    await screenshot(page, info, fixture.name.toLowerCase() + '-overlapping-layer-preview')
+    await back.press('Escape')
+    await expect(show).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '1')
+    await expect(coveredLink).not.toHaveAttribute('data-sigil-overlap-target', '')
+    await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+    await show.press('Escape')
+    await expect(actions).toBeHidden()
+
+    await select(page, 'cover')
+    await page.keyboard.press('Shift+F10')
+    await expect(show).toBeFocused()
+    await show.press('ArrowRight')
+    await front.press('ArrowDown')
+    await expect(back).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '0.15')
+    await back.press('Enter')
+    await expect(overlap).toBeHidden()
+    await expect(coveredLink).toHaveAttribute('data-sigil-selected', '1')
+    await expect(cover).not.toHaveAttribute('data-sigil-selected', '1')
+    await expect(coverBranch).toHaveCSS('opacity', '1')
+
+    await page.locator('.sigil-canvas-overlay').focus()
+    await page.keyboard.press('Shift+F10')
+    await show.press('Enter')
+    await expect(back).toHaveAttribute('aria-current', 'true')
+    await expect(back).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '0.15')
+    await page.keyboard.press('ArrowUp')
+    await expect(front).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '1')
+    await page.keyboard.press('ArrowDown')
+    await expect(back).toBeFocused()
+    await expect(coverBranch).toHaveCSS('opacity', '0.15')
+    await back.press('Tab')
+    await expect(overlap).toBeHidden()
+    await expect(coverBranch).toHaveCSS('opacity', '1')
+    await expect(coveredLink).toHaveAttribute('data-sigil-selected', '1')
+    expect(
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+      ),
+    ).toEqual(saved)
+    expect(errors).toEqual([])
+  })
+
+  test.describe(`${fixture.name} 320px 觸控重疊圖層`, () => {
+    test.use({ viewport: { width: 320, height: 720 }, hasTouch: true })
+
+    test('點到重疊處才出現入口，核對下層後可取消或確認', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const saved = await openOverlapFixture(page, fixture.url, { partial: true })
+      const cover = node(page, 'cover')
+      const coverBranch = node(page, 'decoration-slot')
+      const coveredLink = node(page, 'covered-link')
+      const show = button(page, fixture.overlap)
+      const panel = page.getByRole('group', { name: fixture.overlap, exact: true })
+      const confirm = button(panel, fixture.name === 'Studio' ? '選取此元件' : 'Select this layer')
+      const cancel = button(panel, fixture.name === 'Studio' ? '取消' : 'Cancel')
+      const sdkSettings = page.locator('.sigil-sdk-settings')
+      const front = panel.getByRole('radio', { name: /Decoration › Reserve$/ })
+      const back = panel.getByRole('radio', { name: /Registration › Reserve$/ })
+
+      async function tapCover(x: number) {
+        await expect(cover).toBeVisible()
+        const box = (await cover.boundingBox())!
+        await page.touchscreen.tap(box.x + box.width * x, box.y + box.height / 2)
+        await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+      }
+
+      await tapCover(0.35)
+      await expect(show).toHaveCount(0)
+      await tapCover(0.82)
+      await expect(show).toBeVisible()
+      expect(
+        await show.evaluate((button) => parseFloat(getComputedStyle(button).height)),
+      ).toBeGreaterThanOrEqual(44)
+      if (fixture.name === 'SDK') await expect(sdkSettings).toBeVisible()
+      await show.tap()
+      if (fixture.name === 'SDK') {
+        await expect(sdkSettings).toBeHidden()
+        await expect(panel).toHaveCSS('color-scheme', 'dark')
+      }
+      await expect(front).toBeChecked()
+      await expect(confirm).toBeDisabled()
+      await panel.getByText(/Registration › Reserve$/).tap()
+      await expect(back).toBeChecked()
+      await expect(coverBranch).toHaveCSS('opacity', '0.15')
+      await expect(coveredLink).toHaveCSS('outline-style', 'dashed')
+      await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+      await screenshot(page, info, fixture.name.toLowerCase() + '-overlapping-layers-touch')
+      await cancel.tap()
+      await expect(panel).toBeHidden()
+      if (fixture.name === 'SDK') await expect(sdkSettings).toBeVisible()
+      await expect(show).toBeFocused()
+      await expect(coverBranch).toHaveCSS('opacity', '1')
+      await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+
+      await show.tap()
+      await panel.getByText(/Registration › Reserve$/).tap()
+      await confirm.tap()
+      await expect(panel).toBeHidden()
+      await expect(coverBranch).toHaveCSS('opacity', '1')
+      await expect(coveredLink).toHaveAttribute('data-sigil-selected', '1')
+      await expect(show).toBeVisible()
+      await show.tap()
+      await expect(back).toBeChecked()
+      await expect(confirm).toBeDisabled()
+      await panel.getByText(/Decoration › Reserve$/).tap()
+      await expect(front).toBeChecked()
+      await expect(coveredLink).toHaveAttribute('data-sigil-selected', '1')
+      await confirm.tap()
+      await expect(panel).toBeHidden()
+      await expect(cover).toHaveAttribute('data-sigil-selected', '1')
+      // The cover's centre is outside the overlap. The keyboard uses its remembered point.
+      await page.locator('.sigil-canvas-overlay').focus()
+      await page.keyboard.press('Shift+F10')
+      const actions = page.getByRole('menu', { name: fixture.actions, exact: true })
+      const overlapping = actions.getByRole('menuitem', { name: fixture.overlap, exact: true })
+      await expect(overlapping).toBeVisible()
+      await overlapping.press('Escape')
+      await expect(actions).toBeHidden()
+      await expect(show).toBeVisible()
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+        ),
+      ).toEqual(saved)
+      await tapCover(0.35)
+      await expect(show).toHaveCount(0)
+      expect(errors).toEqual([])
+    })
+
+    test('重新開啟長清單時看得見目前選取的底層元件', async ({ page }) => {
+      const errors = await prepareDemo(page)
+      await openOverlapFixture(page, fixture.url, { extraCovers: 3 })
+      const cover = node(page, 'cover')
+      await expect(cover).toBeVisible()
+      const box = (await cover.boundingBox())!
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+
+      const show = button(page, fixture.overlap)
+      const panel = page.getByRole('group', { name: fixture.overlap, exact: true })
+      const list = panel.getByRole('radiogroup')
+      const top = list.getByRole('radio', { name: /Decoration › Reserve$/ })
+      const bottom = list.getByRole('radio', { name: /Registration › Reserve$/ })
+      const bottomRow = bottom.locator('..')
+      const confirm = button(panel, fixture.name === 'Studio' ? '選取此元件' : 'Select this layer')
+
+      await show.tap()
+      await expect(list.getByRole('radio')).toHaveCount(5)
+      await expect(top).toBeChecked()
+      await expect(bottomRow).not.toBeInViewport()
+      await bottomRow.tap()
+      await confirm.tap()
+      const covered = node(page, 'covered-link')
+      await expect(covered).toHaveAttribute('data-sigil-selected', '1')
+
+      await show.tap()
+      await expect(bottom).toBeChecked()
+      await expect(bottom).toBeFocused()
+      await expect(bottomRow).toBeInViewport({ ratio: 0.98 })
+      await expect(confirm).toBeDisabled()
+      await page.keyboard.press('ArrowUp')
+      const adjacent = list.getByRole('radio', { name: 'Banner 1', exact: true })
+      await expect(adjacent).toBeFocused()
+      await expect(adjacent.locator('..')).toBeInViewport({ ratio: 0.98 })
+      await expect(covered).toHaveAttribute('data-sigil-selected', '1')
+      await page.keyboard.press('Escape')
+      await expect(show).toBeFocused()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
+
+  test('英文 SDK 可從元件路徑觸控選下層元件，取消時返回原路徑', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const saved = await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: [
+          {
+            id: 'schedule',
+            name: 'Workshop sessions',
+            type: 'section',
+            children: ['Woodcut cards', 'Colour printing'].map((content, index) => ({
+              id: 'slot-' + index,
+              name: 'Session',
+              type: 'section',
+              children: [{ id: 'title-' + index, type: 'text', tagName: 'h2', content }],
+            })),
+          },
+        ],
+      })
+      engine.select('schedule')
+      return engine.toJSON()
+    })
+    const route = button(page.locator('.sigil-sdk-footer'), 'Component path')
+    const routeDialog = page.getByRole('dialog', { name: 'Component path' })
+    const open = button(routeDialog, 'Browse child components')
+    await route.tap()
+    await open.tap()
+    const picker = page.getByRole('dialog', { name: 'Browse child components' })
+    await expect(routeDialog).toBeHidden()
+    await expect(picker).toHaveAccessibleDescription('Workshop sessions')
+    await button(picker, 'Back to component path').tap()
+    await expect(open).toBeFocused()
+    await expect(node(page, 'schedule')).toHaveAttribute('data-sigil-selected', '1')
+    await open.tap()
+    const scope = picker.getByText('Include nested components', { exact: true })
+    const checkbox = picker.getByRole('checkbox', { name: 'Include nested components' })
+    await expect(checkbox).not.toBeChecked()
+    await scope.tap()
+    await expect(checkbox).toBeChecked()
+    const heading = picker.getByRole('button', { name: /Colour printing.*Session/ })
+    const hit = await geometry(heading)
+    expect(hit.hit && hit.visible).toBe(true)
+    expect(Math.min(hit.width, hit.height)).toBeGreaterThanOrEqual(44)
+    await screenshot(page, info, 'sdk-320-children')
+    await heading.tap()
+    await expect(picker).toBeHidden()
+    await expect(routeDialog).toBeHidden()
+    await expect(route).toBeFocused()
+    await expectLocated(page, 'title-1')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+      ),
+    ).toEqual(saved)
+    expect(errors).toEqual([])
+  })
 
   test('英文 SDK 在元件路徑切換同層同名元件，於邊界保留反向操作', async ({ page }, info) => {
     const errors = await prepareDemo(page)

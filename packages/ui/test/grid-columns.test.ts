@@ -8,9 +8,11 @@ import {
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import {
+  adjustableGridTracks,
   automaticGridMinimum,
   createGridColumns,
   renderedGridColumnWidths,
+  resizedGridTracks,
   supportsGridColumns,
 } from '../src/grid-columns.js'
 
@@ -63,6 +65,35 @@ function setup(
 }
 
 describe('格線欄數', () => {
+  it('拖曳時重新分配相鄰欄的比例，其他欄位保留原寬度比例', () => {
+    expect(adjustableGridTracks('repeat(3, minmax(0px, 1fr))')?.map(({ value }) => value)).toEqual([
+      1, 1, 1,
+    ])
+    const original = adjustableGridTracks('minmax(0, 1fr) minmax(0, 2fr) minmax(0px, 3fr)')!
+    expect(resizedGridTracks(original, [50, 100, 150], 0, 100)).toBe(
+      'minmax(0, 2fr) minmax(0, 1fr) minmax(0px, 3fr)',
+    )
+    expect(original[0]?.value).toBe(1)
+    expect(adjustableGridTracks('repeat(auto-fit, minmax(120px, 1fr))')).toBeUndefined()
+    expect(adjustableGridTracks('[main] minmax(0, 1fr) minmax(0, 2fr)')).toBeUndefined()
+    expect(adjustableGridTracks('120pxminmax(0, 1fr)')).toBeUndefined()
+    expect(resizedGridTracks(original, [50, 100, 150], 0, 0)).toBeUndefined()
+  })
+
+  it('調整固定欄和彈性欄時，保留其餘欄位的定義及寬度', () => {
+    const fixed = adjustableGridTracks('repeat(3, 100px)')!
+    expect(resizedGridTracks(fixed, [100, 100, 100], 0, 120)).toBe('120px 80px 100px')
+    const mixed = adjustableGridTracks('repeat(2, 120px minmax(0, 1fr))')!
+    expect(resizedGridTracks(mixed, [120, 120, 120, 120], 0, 150)).toBe(
+      '150px minmax(0, 0.75fr) 120px minmax(0, 1fr)',
+    )
+    expect(resizedGridTracks(mixed, [120, 120, 120, 120], 1, 150)).toBe(
+      '120px minmax(0, 1.25fr) 90px minmax(0, 1fr)',
+    )
+    const soleFlex = adjustableGridTracks('120px minmax(0px, 1fr)')!
+    expect(resizedGridTracks(soleFlex, [120, 240], 0, 150)).toBe('150px minmax(0px, 1fr)')
+  })
+
   it('讀取實際欄寬，略過具名線及零寬欄，保留欄位順序', () => {
     expect(renderedGridColumnWidths('[left lead] 92.5px [empty] 0px [last] 170px')).toEqual([
       { index: 1, width: 92.5 },
@@ -82,17 +113,24 @@ describe('格線欄數', () => {
     expect(automaticGridMinimum('repeat(auto-fit, minmax(min(100%, 16rem), 1fr))')).toEqual({
       amount: 16,
       unit: 'rem',
+      mode: 'auto-fit',
     })
     expect(automaticGridMinimum('REPEAT(auto-fit, minmax(125.5px, 1fr))')).toEqual({
       amount: 125.5,
       unit: 'px',
+      mode: 'auto-fit',
     })
-    expect(automaticGridMinimum('repeat(auto-fit, minmax(min(12em, 100%), 1fr))')).toEqual({
+    expect(automaticGridMinimum('repeat(auto-fill, minmax(min(12em, 100%), 1fr))')).toEqual({
       amount: 12,
       unit: 'em',
+      mode: 'auto-fill',
+    })
+    expect(automaticGridMinimum('repeat(auto-fill, minmax(160px, 1fr))')).toEqual({
+      amount: 160,
+      unit: 'px',
+      mode: 'auto-fill',
     })
     for (const value of [
-      'repeat(auto-fill, minmax(160px, 1fr))',
       'repeat(auto-fit, minmax(var(--card-width), 1fr))',
       'repeat(auto-fit, minmax(0px, 1fr))',
       'repeat(auto-fit, minmax(160px, 2fr))',
@@ -183,6 +221,39 @@ describe('格線欄數', () => {
     h.reset?.click()
     expect(h.read().responsiveStyles).toEqual({ tablet: { display: 'grid' } })
     expect(h.preset(3).getAttribute('aria-pressed')).toBe('true')
+  })
+
+  it('比例預設辨識繼承欄寬，且檢查宿主限制再寫入目前裝置', () => {
+    const inherited = 'minmax(0px, 2fr) minmax(0, 1fr)'
+    const reversed = 'minmax(0, 1fr) minmax(0, 2fr)'
+    const centered = 'minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1fr)'
+    const accept = vi.fn((value: string) => value !== reversed)
+    const h = setup(
+      {
+        style: { display: 'grid', [property]: inherited },
+        responsiveStyles: { mobile: { gap: '1em' } },
+      },
+      'mobile',
+      undefined,
+      accept,
+    )
+    const ratio = (value: string) =>
+      h.panel.el.querySelector<HTMLButtonElement>(`button[aria-label="欄寬比例 ${value}"]`)!
+    expect(ratio('2:1').getAttribute('aria-pressed')).toBe('true')
+    ratio('2:1').click()
+    expect(accept).not.toHaveBeenCalled()
+    expect(h.engine.canUndo()).toBe(false)
+    ratio('1:2').click()
+    expect(accept).toHaveBeenCalledExactlyOnceWith(reversed)
+    expect(h.input.getAttribute('aria-invalid')).toBe('true')
+    expect(h.engine.canUndo()).toBe(false)
+    ratio('1:2:1').click()
+    expect(ratio('1:2:1').getAttribute('aria-pressed')).toBe('true')
+    expect(h.read().style?.[property]).toBe(inherited)
+    expect(h.read().responsiveStyles?.mobile).toEqual({ gap: '1em', [property]: centered })
+    h.engine.undo()
+    expect(h.read().responsiveStyles?.mobile).toEqual({ gap: '1em' })
+    expect(ratio('2:1').getAttribute('aria-pressed')).toBe('true')
   })
 
   it('只在送出時套用有效自訂欄軌；錯誤可見且保留輸入，Escape 可捨棄', () => {

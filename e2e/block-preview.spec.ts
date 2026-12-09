@@ -1,11 +1,625 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilApp } from '@cluion/sigil-app'
+import type { SigilDoc } from '@cluion/sigil-core'
+import type { SigilEditor } from '@cluion/sigil'
 import { registrationCardPage } from './copy-destination'
 import { prepareDemo } from './demo-fixture'
 
 const pricing = 'Pricing 方案價格'
+// Playwright can initialize its script in the script-free preview frame.
+const sandboxDenial =
+  "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px insertion history' : 'Desktop insertion history', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1360, height: touch ? 680 : 840 },
+      hasTouch: touch,
+    })
+
+    test('finds same-name insertion containers by their visible page copy', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+      const original = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const root = engine.getTree()
+        engine.insert(root.id, {
+          id: 'tracks',
+          type: 'section',
+          name: 'Workshop tracks',
+          children: [
+            {
+              id: 'track-a',
+              type: 'section',
+              name: 'Session card',
+              children: [
+                {
+                  id: 'title-a',
+                  type: 'text',
+                  name: 'Title',
+                  tagName: 'h3',
+                  content: 'Ink painting',
+                },
+              ],
+            },
+            {
+              id: 'track-b',
+              type: 'section',
+              name: 'Session card',
+              children: [
+                {
+                  id: 'title-b',
+                  type: 'text',
+                  name: 'Title',
+                  tagName: 'h3',
+                  content: 'Paper collage',
+                },
+                {
+                  id: 'detail-b',
+                  type: 'text',
+                  name: 'Details',
+                  tagName: 'p',
+                  content: 'Bring your own scissors',
+                },
+              ],
+            },
+            {
+              id: 'track-hidden',
+              type: 'section',
+              name: 'Session card',
+              style: { display: 'none' },
+              children: [
+                {
+                  id: 'hidden-title',
+                  type: 'text',
+                  name: 'Title',
+                  tagName: 'h3',
+                  content: 'Ink painting',
+                },
+              ],
+            },
+          ],
+        })
+        return engine.getTree()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const preview = page.locator('dialog.sigil-block-preview-dialog')
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+
+      async function chooseByCopy(dialog: Locator, copy: string, target: string) {
+        await use(button(dialog, 'Choose insertion target'))
+        const search = dialog.getByRole('searchbox', { name: 'Search layers' })
+        const results = dialog.getByLabel('Matching insertion targets')
+        await expect(search).toBeFocused()
+        await dialog.getByRole('checkbox', { name: 'Containers only' }).press('Space')
+        await search.fill(copy)
+        await expect(results.getByRole('option')).toHaveCount(1)
+        await expect(results.getByRole('option')).toContainText(copy)
+        await expect(results.getByRole('option')).toContainText('Workshop tracks › Session card')
+        await expect(results).toHaveValue(target)
+        await expect(
+          dialog.getByText(/Inside Page › Workshop tracks › Session card/),
+        ).toBeInViewport()
+        if (touch && target === 'track-a' && info.project.name === 'chromium') {
+          await page.screenshot({ path: info.outputPath('insertion-target-by-heading.png') })
+        }
+        await use(button(dialog, 'Use this target'))
+        await expect(dialog.getByRole('combobox', { name: 'Insertion position' })).toHaveValue(
+          'last',
+        )
+      }
+
+      await use(button(page, 'Preview Note'))
+      await chooseByCopy(preview, 'Ink painting', 'track-a')
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+        ),
+      ).toEqual(original)
+      await use(button(preview, 'Insert block'))
+      await expect(canvas.locator('[data-sigil-id=track-a] > :last-child')).toContainText(
+        'Bring a notebook',
+      )
+      await expect(canvas.locator('[data-sigil-id=track-b] > :last-child')).toHaveText(
+        'Bring your own scissors',
+      )
+
+      await use(button(page, 'Add in batch'))
+      await batch.getByRole('checkbox', { name: 'Reminder', exact: true }).press('Space')
+      await use(button(batch, 'Review block order'))
+      await chooseByCopy(batch, 'Bring your own scissors', 'track-b')
+      await use(button(batch, 'Insert together'))
+      await expect(canvas.locator('[data-sigil-id=track-b] > :last-child')).toContainText(
+        'Arrive early',
+      )
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('reuses successful positions across single and batch insertion', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const state = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+        )
+      const preview = page.locator('dialog.sigil-block-preview-dialog')
+      const batch = page.locator('dialog.sigil-block-batch-dialog')
+      const note = button(page, 'Preview Note')
+      const position = (dialog: Locator) =>
+        dialog.getByRole('combobox', { name: 'Insertion position', exact: true })
+      const choose = (dialog: Locator) => button(dialog, 'Choose insertion target')
+      const recent = (dialog: Locator) => dialog.locator('.sigil-block-recent-targets')
+      const disclosure = (dialog: Locator) => recent(dialog).locator('summary')
+      const beforeSession = /^Insert before .*Evening session/
+      const afterSession = /^Insert after .*Evening session/
+
+      await use(note)
+      await use(choose(preview))
+      await expect(recent(preview)).toBeHidden()
+      await preview.getByRole('searchbox', { name: 'Search layers' }).fill('Evening session')
+      const placement = preview.locator('.sigil-block-target-details')
+      const beforeInsert = await state()
+      await expect(position(placement)).toHaveValue('after')
+      await expect(placement).toContainText('Evening session → New content')
+      if (!touch) {
+        const results = preview.getByLabel('Matching insertion targets')
+        await results.press('Tab')
+        await expect(position(placement)).toBeFocused()
+      }
+      await position(placement).selectOption('before')
+      await expect(placement).toContainText('New content → Evening session')
+      if (touch && info.project.name === 'chromium') {
+        await info.attach('insertion-target-order-320', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await use(button(preview, 'Use this target'))
+      await expect(position(preview)).toHaveValue('before')
+      expect(await state()).toEqual(beforeInsert)
+      await use(button(preview, 'Insert block'))
+      const evening = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="session-1"]')
+      await expect
+        .poll(() => evening.evaluate((el) => el.previousElementSibling?.textContent))
+        .toContain('Bring a notebook')
+
+      await use(button(page, 'Add in batch'))
+      await batch.getByRole('checkbox', { name: 'Reminder', exact: true }).press('Space')
+      await use(button(batch, 'Review block order'))
+      const beforeBatch = await state()
+      await use(choose(batch))
+      await use(disclosure(batch))
+      await use(recent(batch).getByRole('button', { name: beforeSession }))
+      await expect(position(batch)).toHaveValue('before')
+      await expect(position(batch)).toBeFocused()
+      expect(await state()).toEqual(beforeBatch)
+      await position(batch).selectOption('after')
+      await use(button(batch, 'Insert together'))
+      await expect
+        .poll(() => evening.evaluate((el) => el.nextElementSibling?.textContent))
+        .toContain('Arrive early')
+
+      await use(note)
+      await use(choose(preview))
+      await use(disclosure(preview))
+      const entries = recent(preview).getByRole('button')
+      await expect(entries).toHaveText([afterSession, beforeSession])
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('recent-insertion-positions.png') })
+      }
+      await entries.first().press('Escape')
+      await expect(recent(preview)).not.toHaveAttribute('open', '')
+      await expect(disclosure(preview)).toBeFocused()
+      await use(disclosure(preview))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', { name: 'Late session' })
+      })
+      await expect(entries.first()).toContainText('Late session')
+      await entries.first().focus()
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert(engine.getTree().id, { id: 'new-container', type: 'section', children: [] })
+        engine.move('session-1', 'new-container')
+      })
+      await expect(
+        page
+          .frameLocator('.sigil-canvas-iframe')
+          .locator('[data-sigil-id="new-container"] > [data-sigil-id="session-1"]'),
+      ).toHaveCount(1)
+      await expect(recent(preview)).toBeHidden()
+      await expect(preview.getByRole('searchbox', { name: 'Search layers' })).toBeFocused()
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('keeps an insertion draft pending until a moved target is chosen again', async ({
+      page,
+    }, info) => {
+      await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const state = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+        )
+      const preview = page.locator('dialog.sigil-block-preview-dialog')
+      await use(button(page, 'Preview Note'))
+      await use(button(preview, 'Choose insertion target'))
+      const search = preview.getByRole('searchbox', { name: 'Search layers' })
+      const results = preview.getByLabel('Matching insertion targets')
+      const details = preview.locator('.sigil-block-target-details')
+      const direction = details.getByRole('combobox', { name: 'Insertion position' })
+      const confirm = button(preview, 'Use this target')
+      await search.fill('session')
+      await results.selectOption('session-1')
+      await direction.selectOption('before')
+      await expect(details).toContainText('New content → Evening session')
+      await confirm.focus()
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert('agenda', {
+          id: 'late-track',
+          type: 'section',
+          name: 'Late track',
+        })
+      })
+      await expect(confirm).toBeEnabled()
+      await expect(direction).toHaveValue('before')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.move('session-1', 'late-track')
+      })
+      const moved = await state()
+      const warning = preview.getByRole('status').filter({ hasText: /Evening session.*changed/ })
+      await expect(warning).toBeVisible()
+      await expect(search).toHaveValue('session')
+      await expect(confirm).toBeDisabled()
+      await expect(results).toHaveValue('')
+      await expect(results).toBeFocused()
+
+      await search.fill('Evening session')
+      await expect(results.locator('option')).toHaveText([
+        'Page › Late track › Evening session',
+        'Evening session — Page › Late track',
+      ])
+      await expect(warning).toBeVisible()
+      await expect(confirm).toBeDisabled()
+      if (touch && info.project.name === 'chromium') {
+        await info.attach('insertion-target-needs-reselection-320', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await results.selectOption('session-1')
+      await expect(warning).toBeHidden()
+      await expect(confirm).toBeEnabled()
+      await expect(direction).toHaveValue('before')
+      await expect(details).toContainText('Inside Page › Late track')
+      await use(confirm)
+      expect(await state()).toEqual(moved)
+      await use(button(preview, 'Insert block'))
+      const inserted = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id=late-track] > :first-child')
+      await expect(inserted).toContainText('Bring a notebook')
+      await expect(inserted.locator('xpath=following-sibling::*[1]')).toHaveAttribute(
+        'data-sigil-id',
+        'session-1',
+      )
+    })
+  })
+}
+
+test('the SDK can find a new insertion target from the normal block preview', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 390, height: 812 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+  const state = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const before = await state()
+  const open = button(page, 'Preview Note')
+  await open.press('Enter')
+  const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+  const picker = page.getByRole('dialog', { name: 'Choose insertion target', exact: true })
+  const search = picker.getByRole('searchbox', { name: 'Search layers' })
+  const containersOnly = picker.getByRole('checkbox', { name: 'Containers only' })
+  const targets = picker.getByLabel('Matching insertion targets')
+  const change = button(preview, 'Choose insertion target')
+  const confirm = button(picker, 'Use this target')
+  const fromSelection = button(picker, 'Use selection')
+  const pageEnd = button(picker, 'Use page end')
+  const position = preview.getByRole('combobox', { name: 'Insertion position' })
+  const insert = button(preview, 'Insert block')
+  await expect(preview.getByText('Insert at the end of Page', { exact: true })).toBeVisible()
+  await expect(button(preview, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
+
+  await change.press('Enter')
+  await expect(search).toBeFocused()
+  await search.fill('no matching destination')
+  await expect(confirm).toBeDisabled()
+  await expect(picker.getByRole('status')).toContainText('No matching layers')
+  await expect(fromSelection).toBeHidden()
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('session-0'),
+  )
+  await expect(fromSelection).toHaveAccessibleDescription(/Morning session/)
+  await fromSelection.press('Enter')
+  await expect(position).toBeFocused()
+  await expect(position).toHaveValue('after')
+  await expect(preview.locator('[data-block-order="previous"]')).toContainText('Morning session')
+  await change.press('Enter')
+  await expect(search).toHaveValue('no matching destination')
+  await pageEnd.press('Enter')
+  await expect(position).toHaveValue('last')
+  await expect(preview.getByText('Insert at the end of Page', { exact: true })).toBeVisible()
+  await change.press('Enter')
+  await search.press('Escape')
+  await expect(change).toBeFocused()
+  await expect(preview.getByText('Insert at the end of Page', { exact: true })).toBeVisible()
+
+  await change.press('Enter')
+  await search.fill('Evening session')
+  await expect(targets).toHaveValue('session-1')
+  await containersOnly.press('Space')
+  await expect(containersOnly).toBeChecked()
+  await expect(confirm).toBeDisabled()
+  await expect(picker.getByRole('status')).toContainText('No matching containers')
+  await containersOnly.press('Space')
+  await expect(search).toHaveValue('Evening session')
+  await expect(targets).toHaveValue('session-1')
+  if (info.project.name === 'chromium') {
+    await page.setViewportSize({ width: 320, height: 680 })
+    await expect(containersOnly.locator('..')).toBeInViewport({ ratio: 1 })
+    await page.screenshot({
+      path: info.outputPath('block-preview-target-picker.png'),
+      animations: 'disabled',
+    })
+    await page.setViewportSize({ width: 390, height: 812 })
+  }
+  await search.press('Enter')
+  await expect(confirm).toBeFocused()
+  await confirm.press('Enter')
+  await expect(position).toBeFocused()
+  await expect(position).toHaveValue('after')
+  await expect(preview.locator('[data-block-order="previous"]')).toContainText('Evening session')
+  await button(preview, 'Preview in page').press('Enter')
+  const tablet = button(preview, 'Tablet')
+  await tablet.press('Enter')
+  const comparison = preview.getByRole('group', { name: 'Before and after insertion' })
+  const beforeInsert = button(comparison, 'Before insertion')
+  const afterInsert = button(comparison, 'After insertion')
+  await expect(afterInsert).toHaveAttribute('aria-pressed', 'true')
+  const context = preview.frameLocator('iframe')
+  const proposed = context.locator('[data-sigil-incoming-block]')
+  const heading = context.getByRole('heading', { name: 'Workshop agenda' })
+  await expect(proposed.getByText('Notebook sample', { exact: true })).toBeVisible()
+  await expect(proposed.locator('xpath=preceding-sibling::*[1]')).toHaveText('Evening session')
+  await expect(preview.locator('iframe')).toHaveCSS('width', '768px')
+  await expect(heading).toHaveCSS('font-size', '24px')
+  const compareDevices = button(preview, 'Compare devices')
+  await compareDevices.press('Enter')
+  const tabletPreview = preview.getByRole('region', { name: 'Tablet', exact: true })
+  const mobilePreview = preview.getByRole('region', { name: 'Mobile', exact: true })
+  const incoming = '[data-sigil-incoming-block]'
+  await expect(compareDevices).toHaveAttribute('aria-pressed', 'true')
+  await expect(tabletPreview.frameLocator('iframe').locator(incoming)).toContainText(
+    'Notebook sample',
+  )
+  await expect(mobilePreview.frameLocator('iframe').locator(incoming)).toContainText(
+    'Notebook sample',
+  )
+  await beforeInsert.press('Enter')
+  await expect(tabletPreview.frameLocator('iframe').locator(incoming)).toHaveCount(0)
+  await expect(mobilePreview.frameLocator('iframe').locator(incoming)).toHaveCount(0)
+  await expect(
+    mobilePreview.frameLocator('iframe').locator('[data-sigil-preview-focus]'),
+  ).toHaveText('Evening session')
+  await afterInsert.press('Enter')
+  await compareDevices.press('Enter')
+  await expect(preview.locator('iframe')).toHaveCount(1)
+  await beforeInsert.press('Enter')
+  await expect(beforeInsert).toHaveAttribute('aria-pressed', 'true')
+  await expect(beforeInsert).toBeFocused()
+  await expect(context.locator('[data-sigil-preview-focus]')).toHaveText('Evening session')
+  await expect(proposed).toHaveCount(0)
+  await expect(heading).toHaveCSS('font-size', '24px')
+  await afterInsert.press('Enter')
+  await expect(proposed.getByText('Notebook sample', { exact: true })).toBeVisible()
+  await expect(tablet).toHaveAttribute('aria-pressed', 'true')
+  expect((await state()).root).toEqual(before.root)
+
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.remove('session-1'),
+  )
+  await expect(insert).toBeDisabled()
+  await expect(preview.getByRole('status')).toContainText(
+    'This insertion position is no longer available.',
+  )
+  await expect(change).toBeFocused()
+  const withoutAnchor = await state()
+  await change.press('Enter')
+  await search.fill('Morning session')
+  await expect(targets).toHaveValue('session-0')
+  await confirm.press('Enter')
+  await position.selectOption('before')
+  await expect(preview.locator('[data-block-order="next"]')).toContainText('Morning session')
+  await insert.press('Enter')
+  const canvas = page.frameLocator('iframe[title="Canvas"]')
+  const inserted = canvas
+    .locator('[data-sigil-selected="1"]')
+    .filter({ hasText: 'Bring a notebook' })
+  await expect(inserted).toBeVisible()
+  await expect(inserted.locator('xpath=following-sibling::*[1]')).toHaveText('Morning session')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  await expect(canvas.getByText('Bring a notebook', { exact: true })).toHaveCount(0)
+  expect((await state()).root).toEqual(withoutAnchor.root)
+  expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+})
+
 function button(page: Page | Locator, name: string) {
   return page.getByRole('button', { name, exact: true })
+}
+
+for (const batch of [false, true]) {
+  test(`${batch ? '批次' : '單一'}區塊預覽依相同內容同步捲動，且可回到獨立閱讀`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const errors = await prepareDemo(page)
+    const doc: SigilDoc = {
+      version: 1,
+      root: {
+        id: 'long-programme',
+        type: 'section',
+        children: [
+          ...Array.from({ length: 9 }, (_, i) => ({
+            id: 'station-' + i,
+            type: 'text',
+            tagName: 'h2',
+            content: '工作站 ' + (i + 1),
+            style: { height: '410px', margin: '0', background: i % 2 ? '#eef3f9' : '#f7f2e8' },
+            responsiveStyles: { mobile: { height: '680px' } },
+          })),
+          {
+            id: 'mobile-directions',
+            type: 'text',
+            tagName: 'h2',
+            content: '手機專用路線',
+            hiddenOn: ['desktop', 'tablet'],
+            style: { margin: '0', height: '1700px' },
+          },
+        ],
+      },
+    }
+    await page.addInitScript(
+      (data) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(data)),
+      doc,
+    )
+    await page.goto('/activity/')
+    await button(page, '新增區塊').click()
+    const library = page.locator('.sigil-blocks-panel')
+    await library.getByRole('searchbox', { name: '搜尋區塊' }).fill('活動流程')
+    const dialog = page.locator(
+      batch ? 'dialog.sigil-block-batch-dialog' : 'dialog.sigil-block-preview-dialog',
+    )
+    if (batch) {
+      await button(library, '批次加入').click()
+      await dialog.getByRole('checkbox', { name: /^活動流程/ }).check()
+      await button(dialog, '核對區塊順序').click()
+      await button(dialog, '預覽版面').click()
+    } else await button(library, '預覽 活動流程').click()
+    await button(dialog, '在頁面預覽').click()
+    await button(dialog, '插入前').click()
+    await button(dialog, '比較裝置').click()
+    const viewport = (device: string) =>
+      dialog
+        .getByRole('region', { name: batch ? device + '預覽' : device, exact: true })
+        .getByRole('region', { name: '捲動預覽內容', exact: true })
+    const desktop = viewport('桌面')
+    const mobile = viewport('手機')
+    const sync = button(dialog, '同步捲動')
+    function reading(pane: Locator) {
+      return pane.evaluate((el) => {
+        const frame = el.querySelector('iframe')!
+        const inner = frame.contentDocument!
+        const line = frame.clientHeight / 4
+        const section = inner.elementFromPoint(frame.clientWidth / 2, line)?.closest('h2')
+        const rect = section?.getBoundingClientRect()
+        return {
+          text: section?.textContent,
+          fraction: rect ? (line - rect.top) / rect.height : 0,
+          top: inner.scrollingElement!.scrollTop,
+        }
+      })
+    }
+    async function matches() {
+      const [left, right] = await Promise.all([reading(desktop), reading(mobile)])
+      return (
+        !!left.text && left.text === right.text && Math.abs(left.fraction - right.fraction) < 0.04
+      )
+    }
+    await expect(sync).toHaveAttribute('aria-pressed', 'false')
+    await desktop.press('Home')
+    await mobile.press('Home')
+    for (let i = 0; i < 3; i++) await mobile.press('PageDown')
+    expect((await reading(desktop)).top).toBe(0)
+    expect((await reading(mobile)).top).toBeGreaterThan(400)
+    await sync.press('Enter')
+    await expect(sync).toHaveAttribute('aria-pressed', 'true')
+    await expect.poll(matches).toBe(true)
+    const aligned = await reading(mobile)
+    await desktop.press('PageDown')
+    await expect.poll(async () => (await reading(mobile)).top).toBeGreaterThan(aligned.top + 40)
+    await expect.poll(matches).toBe(true)
+    const beforeWheel = await reading(desktop)
+    const mobileBeforeWheel = await reading(mobile)
+    const bounds = (await mobile.boundingBox())!
+    await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2)
+    await page.mouse.wheel(0, -190)
+    await expect
+      .poll(async () => (await reading(mobile)).top)
+      .toBeLessThan(mobileBeforeWheel.top - 40)
+    await expect.poll(async () => (await reading(desktop)).top).toBeLessThan(beforeWheel.top - 40)
+    await expect.poll(matches).toBe(true)
+
+    if (batch) {
+      const comparison = dialog.getByRole('combobox', { name: '對照裝置' })
+      const before = await reading(desktop)
+      await comparison.selectOption('tablet')
+      await expect.poll(async () => (await reading(viewport('平板'))).text).toBe(before.text)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await comparison.selectOption('mobile')
+      await expect.poll(matches).toBe(true)
+      await button(dialog, '對照寬度').press('Enter')
+      const width = page.getByRole('dialog', { name: '對照寬度', exact: true })
+      await width.getByRole('spinbutton', { name: '寬度（px）' }).fill('420')
+      await button(width, '套用').press('Enter')
+      await expect(mobile.locator('iframe')).toHaveCSS('width', '420px')
+      await expect.poll(matches).toBe(true)
+    }
+
+    const desktopBeforeHidden = await reading(desktop)
+    await mobile.evaluate((el) => {
+      const frame = el.querySelector('iframe')!
+      const scale = frame.getBoundingClientRect().width / frame.offsetWidth
+      const target = Array.from(frame.contentDocument!.querySelectorAll('h2')).find(
+        (heading) => heading.textContent === '手機專用路線',
+      )!
+      el.scrollTop += (target.getBoundingClientRect().top + 280) * scale
+    })
+    await expect.poll(async () => (await reading(mobile)).text).toBe('手機專用路線')
+    await expect(dialog.getByText('目前沒有可對齊的內容。')).toBeVisible()
+    expect((await reading(desktop)).top).toBe(desktopBeforeHidden.top)
+    await desktop.press('PageDown')
+    await expect.poll(matches).toBe(true)
+    await expect(dialog.getByText('目前沒有可對齊的內容。')).toBeHidden()
+    await sync.press('Enter')
+    const independent = await reading(desktop)
+    await mobile.press('PageDown')
+    await expect(sync).toHaveAttribute('aria-pressed', 'false')
+    expect((await reading(desktop)).top).toBe(independent.top)
+    if (batch) {
+      await button(dialog, '返回區塊順序').click()
+      await button(dialog, '修改選取').click()
+    }
+    await button(dialog, batch ? '取消' : '關閉').click()
+    await expect(dialog).toBeHidden()
+    await expect(canvas(page).getByRole('heading', { name: '工作站 9' })).toHaveCount(1)
+    await expect(canvas(page).getByRole('heading', { name: '活動流程', exact: true })).toHaveCount(
+      0,
+    )
+    expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+  })
 }
 function canvas(page: Page) {
   return page.frameLocator('iframe[title="編輯畫布"]')
@@ -92,6 +706,182 @@ for (const width of [1440, 375]) {
   test.describe(width + 'px 區塊預覽', () => {
     test.use({ viewport: { width, height: touch ? 812 : 900 }, hasTouch: touch })
 
+    test('以分隔線區隔章節，可點留白選取與更換線條顏色', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const doc: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'divider-page',
+          type: 'section',
+          children: [
+            { id: 'morning', type: 'text', tagName: 'h2', content: '上午場' },
+            { id: 'afternoon', type: 'text', tagName: 'h2', content: '下午場' },
+          ],
+        },
+      }
+      await page.addInitScript(
+        (data) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(data)),
+        doc,
+      )
+      await page.goto('/activity/')
+      await activate(button(page, touch ? '區塊' : '新增區塊'), touch)
+      const library = page.locator('.sigil-blocks-panel')
+      await library.getByRole('searchbox', { name: '搜尋區塊' }).fill('horizontal rule')
+      await activate(button(library, '預覽 分隔線'), touch)
+      const dialog = page.getByRole('dialog', { name: '區塊預覽', exact: true })
+      const sample = dialog.frameLocator('iframe').getByRole('separator')
+      const divider = canvas(page).getByRole('separator')
+      await expect(sample).toBeVisible()
+      await expect(sample).toHaveCSS('background-clip', 'content-box')
+      expect(await sample.evaluate((el) => el.getBoundingClientRect().height)).toBe(44)
+      await expect(divider).toHaveCount(0)
+      await activate(button(dialog, '選擇插入目標'), touch)
+      const picker = page.getByRole('dialog', { name: '選擇插入目標' })
+      await picker.getByRole('searchbox', { name: '搜尋圖層' }).fill('上午場')
+      const results = picker.getByLabel('符合的插入目標')
+      const filter = picker.getByRole('checkbox', { name: '只看可插入的容器' })
+      await expect(button(picker, '選擇頁尾')).toBeVisible()
+      const switchFilter = () => (touch ? filter.locator('..').tap() : filter.press('Space'))
+      await switchFilter()
+      await expect(button(picker, '使用此目標')).toBeDisabled()
+      await expect(picker.getByRole('status')).toContainText('找不到符合的容器')
+      await switchFilter()
+      await expect(results).toHaveValue('morning')
+      await activate(button(picker, '使用此目標'), touch)
+      await dialog.getByRole('combobox', { name: '插入位置' }).selectOption('after')
+      await activate(button(dialog, '插入區塊'), touch)
+      await expect(divider).toBeVisible()
+      await expect(canvas(page).locator('[data-sigil-id="divider-page"] > *')).toHaveText([
+        '上午場',
+        '',
+        '下午場',
+      ])
+
+      const morning = canvas(page).getByRole('heading', { name: '上午場' })
+      if (touch) await button(page.locator('[data-compact-panel="blocks"]'), '關閉面板').tap()
+      const headingBox = (await morning.boundingBox())!
+      const box = (await divider.boundingBox())!
+      if (touch) {
+        await page.touchscreen.tap(headingBox.x + 8, headingBox.y + 8)
+        await expect(morning).toHaveAttribute('data-sigil-selected', '1')
+        await page.touchscreen.tap(box.x + box.width / 2, box.y + 8)
+      } else {
+        await page.mouse.click(headingBox.x + 8, headingBox.y + 8)
+        await expect(morning).toHaveAttribute('data-sigil-selected', '1')
+        await page.mouse.click(box.x + box.width / 2, box.y + 8)
+      }
+      await expect(divider).toHaveAttribute('data-sigil-selected', '1')
+      const toolbar = page.getByRole('toolbar', { name: '元件操作', exact: true })
+      const openColor = button(toolbar, '調整背景顏色')
+      if (!(await openColor.isVisible())) {
+        const more = button(toolbar, '更多元件操作')
+        await expect(more).toBeVisible()
+        await activate(more, touch)
+      }
+      await activate(openColor, touch)
+      const panel = page.getByRole('group', { name: '調整背景顏色', exact: true })
+      await panel.getByRole('textbox', { name: '背景顏色', exact: true }).fill('#334155')
+      await activate(button(panel, '套用背景顏色'), touch)
+      await expect(divider).toHaveCSS('background-color', 'rgb(51, 65, 85)')
+      await expect(divider).toHaveCSS('background-clip', 'content-box')
+      if (info.project.name === 'chromium') {
+        await info.attach(`divider-${width}`, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      if (!touch) {
+        await activate(button(page, '匯出'))
+        const exported = page.getByRole('dialog', { name: '匯出 HTML', exact: true })
+        await expect(exported.locator('textarea')).toHaveValue(
+          /<hr\b[^>]*background-color:\s*#334155/,
+        )
+        await page.keyboard.press('Escape')
+        await activate(button(page, '復原'))
+        await expect(divider).toHaveCSS('background-color', 'rgb(148, 163, 184)')
+        await activate(button(page, '復原'))
+        await expect(divider).toHaveCount(0)
+      }
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('重點提示可預覽後插在章節之間，並直接修改提示文字', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const doc: SigilDoc = {
+        version: 1,
+        root: {
+          id: 'callout-page',
+          type: 'section',
+          children: [
+            { id: 'morning', type: 'text', tagName: 'h2', content: '上午場' },
+            { id: 'afternoon', type: 'text', tagName: 'h2', content: '下午場' },
+          ],
+        },
+      }
+      await page.addInitScript(
+        (data) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(data)),
+        doc,
+      )
+      await page.goto('/activity/')
+      await activate(button(page, touch ? '區塊' : '新增區塊'), touch)
+      const library = page.locator('.sigil-blocks-panel')
+      await library.getByRole('searchbox', { name: '搜尋區塊' }).fill('注意事項')
+      await activate(button(library, '預覽 重點提示'), touch)
+      const dialog = page.getByRole('dialog', { name: '區塊預覽', exact: true })
+      const sample = dialog.frameLocator('iframe').getByRole('note')
+      const callout = canvas(page).getByRole('note')
+      await expect(sample).toContainText('活動提醒')
+      await expect(sample).toHaveCSS('border-top-width', '4px')
+      await expect(callout).toHaveCount(0)
+      await activate(button(dialog, '選擇插入目標'), touch)
+      const picker = page.getByRole('dialog', { name: '選擇插入目標' })
+      await picker.getByRole('searchbox', { name: '搜尋圖層' }).fill('上午場')
+      await expect(picker.getByLabel('符合的插入目標')).toHaveValue('morning')
+      await activate(button(picker, '使用此目標'), touch)
+      await dialog.getByRole('combobox', { name: '插入位置' }).selectOption('after')
+      await activate(button(dialog, '插入區塊'), touch)
+      await expect(canvas(page).locator('[data-sigil-id="morning"] + aside + h2')).toHaveText(
+        '下午場',
+      )
+      await expect(callout).toBeVisible()
+      if (touch) await button(page.locator('[data-compact-panel="blocks"]'), '關閉面板').tap()
+
+      const body = callout.locator('p')
+      await body.evaluate((el) => el.scrollIntoView({ block: 'center' }))
+      const box = (await body.boundingBox())!
+      const x = box.x + box.width / 2
+      const y = box.y + box.height / 2
+      if (touch) await page.touchscreen.tap(x, y)
+      else await page.mouse.click(x, y)
+      const toolbar = page.getByRole('toolbar', { name: '元件操作', exact: true })
+      await activate(button(toolbar, '編輯文字'), touch)
+      await expect(body).toBeFocused()
+      const updated = '請帶報名確認信，從東側入口報到。'
+      await page.keyboard.press('ControlOrMeta+a')
+      await page.keyboard.insertText(updated)
+      await activate(button(page.getByRole('group', { name: '正在編輯文字' }), '完成編輯'), touch)
+      await expect(body).toHaveText(updated)
+      await expect(callout.locator('strong')).toHaveText('活動提醒')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('callout-mobile.png'),
+          animations: 'disabled',
+        })
+      if (!touch) {
+        await activate(button(page, '匯出'))
+        const output = page.getByRole('dialog', { name: '匯出 HTML', exact: true })
+        await expect(output.locator('textarea')).toHaveValue(
+          /<aside\b[^>]*role="note"[\s\S]*東側入口報到。/,
+        )
+        await page.keyboard.press('Escape')
+        await activate(button(page, '復原'))
+        await expect(body).toContainText('十分鐘')
+        await activate(button(page, '復原'))
+        await expect(callout).toHaveCount(0)
+      }
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
     test('活動流程可搜尋並預覽寬窄版面，確認後插入三個場次', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/activity/')
@@ -100,6 +890,34 @@ for (const width of [1440, 375]) {
       await library.getByRole('searchbox', { name: '搜尋區塊' }).fill('event schedule')
       await activate(button(library, '預覽 活動流程'), touch)
       const dialog = page.getByRole('dialog', { name: '區塊預覽', exact: true })
+      const compare = button(dialog, '比較裝置')
+      await activate(compare, touch)
+      const desktop = dialog.getByRole('region', { name: '桌面', exact: true })
+      const mobile = dialog.getByRole('region', { name: '手機', exact: true })
+      await expect(desktop.locator('iframe')).toHaveCSS('width', '960px')
+      await expect(mobile.locator('iframe')).toHaveCSS('width', '375px')
+      const desktopBox = (await desktop.boundingBox())!
+      const mobileBox = (await mobile.boundingBox())!
+      if (touch) {
+        expect(desktopBox.x).toBe(mobileBox.x)
+        expect(desktopBox.y).toBeGreaterThan(mobileBox.y)
+      } else {
+        expect(desktopBox.y).toBe(mobileBox.y)
+        expect(desktopBox.x).toBeLessThan(mobileBox.x)
+      }
+      const reference = dialog.getByRole('combobox', { name: '對照裝置' })
+      await reference.selectOption('tablet')
+      await expect(dialog.locator('iframe[title="平板版面預覽"]')).toHaveCSS('width', '768px')
+      await activate(button(dialog, '平板'), touch)
+      await expect(reference).toHaveValue(touch ? 'mobile' : 'desktop')
+      await expect(compare).toHaveAttribute('aria-pressed', 'true')
+      if (info.project.name === 'chromium')
+        await info.attach('agenda-device-comparison-' + width, {
+          body: await page.screenshot({ animations: 'disabled', caret: 'hide' }),
+          contentType: 'image/png',
+        })
+      await activate(compare, touch)
+      await expect(dialog.locator('iframe')).toHaveCount(1)
       for (const [mode, stacked] of [
         ['桌面', false],
         ['手機', true],
@@ -136,13 +954,10 @@ for (const width of [1440, 375]) {
       await expect(heading).toBeVisible()
       const inserted = heading.locator('..')
       await expect(inserted.getByRole('listitem')).toHaveCount(3)
-      // Playwright can attempt to initialize its script in the script-free preview frame.
-      const sandboxDenial =
-        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
       expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
     })
 
-    test('預覽定價的兩種版面，關閉後保留文件、搜尋、釘選和焦點', async ({ page }, info) => {
+    test('預覽定價的三種版面，關閉後保留文件、搜尋、釘選和焦點', async ({ page }, info) => {
       await page.goto('/activity/')
       const root = canvas(page).locator('[data-sigil-id="activity-root"]')
       const before = await root.innerHTML()
@@ -167,6 +982,7 @@ for (const width of [1440, 375]) {
       const measurements = []
       for (const [mode, pixels, columns] of [
         ['桌面', 960, 3],
+        ['平板', 768, 2],
         ['手機', 375, 1],
       ] as const) {
         const modeButton = button(dialog, mode)
@@ -181,6 +997,9 @@ for (const width of [1440, 375]) {
         if (columns === 1) {
           expect(cards[1]!.y).toBeGreaterThan(cards[0]!.bottom)
           expect(cards[2]!.y).toBeGreaterThan(cards[1]!.bottom)
+        } else if (columns === 2) {
+          expect(cards[1]!.y).toBe(cards[0]!.y)
+          expect(cards[2]!.y).toBeGreaterThan(Math.max(cards[0]!.bottom, cards[1]!.bottom))
         } else {
           expect(Math.min(...cards.map((card) => card.bottom))).toBeGreaterThan(
             Math.max(...cards.map((card) => card.y)),
@@ -204,6 +1023,7 @@ for (const width of [1440, 375]) {
       if (touch) {
         for (const control of [
           button(dialog, '手機'),
+          button(dialog, '平板'),
           button(dialog, '桌面'),
           button(dialog, '插入區塊'),
           button(dialog, '關閉'),
@@ -215,6 +1035,8 @@ for (const width of [1440, 375]) {
         }
         await button(dialog, '關閉').tap()
       } else {
+        await page.keyboard.press('Tab')
+        await expect(button(dialog, '比較裝置')).toBeFocused()
         await page.keyboard.press('Tab')
         await expect(dialog.getByRole('region', { name: '捲動預覽內容' })).toBeFocused()
         const preview = dialog.frameLocator('iframe[title="手機版面預覽"]')
@@ -266,7 +1088,9 @@ for (const width of [1440, 375]) {
       await activate(button(form, '完成'), touch)
       await page.reload()
       await selectCard(page, touch)
-      await activate(button(page, '在此新增區塊'), touch)
+      const addHere = button(page, '在此新增區塊')
+      if (touch && !(await addHere.isVisible())) await button(page, '更多元件操作').tap()
+      await activate(addHere, touch)
       const library = page.locator('.sigil-blocks-panel')
       await expect(library).toContainText('插入於「報名卡」之後')
       const search = library.getByRole('searchbox', { name: '搜尋區塊' })

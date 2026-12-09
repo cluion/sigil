@@ -1,16 +1,19 @@
-import type { AssetItem, I18n, ReactiveI18n } from '@cluion/sigil-core'
+import { createId, type AssetItem, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import type { MediaPreviewResult } from './media-results.js'
 import { createMediaUsageList } from './media-usage-list.js'
 import type { PreparePageImageLocation } from './page-images.js'
-import { openImageSourceReview, type ImageSourceReview } from './image-source-replacement-dialog.js'
+import {
+  openImageSourceReview,
+  type PrepareImageSourceReview,
+} from './image-source-replacement-dialog.js'
 
 interface MediaPreviewOptions {
   doc: Document
   i18n?: I18n
   currentUrl?: string
   preparePageImageLocation?: PreparePageImageLocation
-  prepareSourceReview?: (item: AssetItem) => ImageSourceReview | undefined
+  prepareSourceReview?: PrepareImageSourceReview
   pickLabel?: () => string | undefined
   onStep(delta: -1 | 1): void
   onBack(): void
@@ -23,10 +26,22 @@ const captions = {
   next: ['下一張', 'Next image'],
   position: ['第 {n} 張，共 {total} 張', 'Image {n} of {total}'],
   compare: ['與使用中的圖片比較', 'Compare with current image'],
+  set_reference: ['設為比較基準', 'Set as comparison reference'],
+  clear_reference: ['清除比較基準', 'Clear comparison reference'],
+  clear_reference_short: ['清除基準', 'Clear reference'],
+  reference_photo: ['比較基準 · {name}', 'Comparison reference · {name}'],
+  compare_reference: ['與基準圖片比較', 'Compare with reference image'],
+  compare_reference_short: ['比較基準圖', 'Compare reference'],
   current_photo: ['使用中的圖片', 'Current image'],
   candidate_photo: ['正在檢視的圖片', 'Preview image'],
   actual_size: ['原始大小', 'Actual size'],
   fit: ['符合視窗', 'Fit to view'],
+  zoom: ['預覽倍率', 'Preview zoom'],
+  sync_pan: ['同步平移', 'Sync panning'],
+  flip_comparison: ['同位置切換', 'Flip view'],
+  show_reference: ['顯示基準圖', 'Show reference'],
+  show_current: ['顯示現用圖', 'Show current'],
+  show_candidate: ['顯示候選圖', 'Show candidate'],
   use_image: ['使用這張圖片', 'Use image'],
   loading_image: ['正在載入圖片…', 'Loading image…'],
   original_failed: ['無法載入原圖。', 'Could not load the full image.'],
@@ -35,11 +50,23 @@ const captions = {
   view_usage: ['查看 {count} 個使用位置', 'View {count} image locations'],
   back_to_photo: ['返回大圖', 'Back to image'],
   replace_matching: ['批次替換相同圖源', 'Replace matching image sources'],
+  review_replacement_crop: ['核對換圖裁切', 'Review replacement crop'],
+  review_replacement_layout: ['預覽換圖後的版面', 'Preview replacement layout'],
   rejected_url: [
     '此網站無法儲存這個圖片網址，請更換網址。',
     'This site cannot save that image URL. Use a different address.',
   ],
 } as const
+
+const zoomChoices = ['fit', 0.5, 1, 1.5, 2, 3] as const
+type PhotoZoom = (typeof zoomChoices)[number]
+type Comparison = 'current' | 'reference'
+interface PhotoCenter {
+  x: number
+  y: number
+}
+const imageCenter: PhotoCenter = { x: 0.5, y: 0.5 }
+const fraction = (value: number) => Math.max(0, Math.min(1, value))
 
 const css = `
 .sigil-media-preview {--mp-fg:var(--sigil-color-text,#172033);--mp-muted:var(--sigil-color-muted,#475569);--mp-edge:var(--sigil-color-border-strong,#94a3b8);--mp-rule:var(--sigil-color-border,#d3dae6);--mp-paper:var(--sigil-color-surface,#fff);--mp-well:var(--sigil-color-surface-2,#f1f4f8);--mp-accent:var(--sigil-color-accent,#4f46e5);--mp-on:#fff;display:grid;gap:10px;min-width:0;color:var(--mp-fg);font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);}
@@ -56,6 +83,15 @@ const css = `
 .sigil-media-preview h4 {font-size:1rem;overflow-wrap:anywhere;}
 .sigil-media-preview-overview {display:flex;flex-wrap:wrap;align-items:center;gap:8px;}
 .sigil-media-preview-overview > div {flex:1 1 10rem;min-width:0;}
+.sigil-media-preview-reference {display:flex;align-items:center;flex-wrap:wrap;gap:6px;}
+.sigil-media-preview-reference p {flex:1 1 10rem;min-width:0;overflow-wrap:anywhere;color:var(--mp-muted);}
+.sigil-media-preview-zoom,.sigil-media-preview-layout {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;}
+.sigil-media-preview-layout [role=status] {position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);}
+.sigil-media-preview-zoom label:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;gap:6px;}
+.sigil-media-preview-zoom select {box-sizing:border-box;min-height:44px;padding:5px 9px;
+  border:1px solid var(--mp-edge);border-radius:6px;background:var(--mp-paper);color:var(--mp-fg);
+  font:inherit;font-size:16px;}
+.sigil-media-preview-zoom select:focus-visible {outline:2px solid var(--mp-accent);outline-offset:1px;}
 .sigil-media-usage {display:grid;gap:8px;min-width:0;}
 .sigil-media-usage input {box-sizing:border-box;min-height:44px;width:100%;padding:6px 10px;border:1px solid var(--mp-edge);
   border-radius:6px;background:var(--mp-paper);color:var(--mp-fg);font:inherit;font-size:max(1em,16px);}
@@ -66,7 +102,15 @@ const css = `
 .sigil-media-usage li {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,auto);align-items:baseline;gap:2px 8px;padding:8px 10px;overflow-wrap:anywhere;}
 .sigil-media-usage li + li {border-block-start:1px solid var(--mp-rule);}
 .sigil-media-usage li p {grid-column:1/-1;color:var(--mp-muted);}
-.sigil-media-usage li button {grid-column:1/-1;justify-self:start;margin-block-start:5px;}
+.sigil-media-location-actions {display:flex;flex-wrap:wrap;gap:6px;}
+.sigil-media-usage li .sigil-media-location-actions {grid-column:1/-1;margin-block-start:5px;}
+.sigil-media-location-preview:not([hidden]) {display:grid;min-inline-size:0;gap:8px;}
+.sigil-media-location-preview [aria-disabled=true] {opacity:.55;cursor:default;}
+.sigil-media-location-heading {font-weight:600;overflow-wrap:anywhere;}
+.sigil-media-location-detail {color:var(--mp-muted);font-variant-numeric:tabular-nums;}
+.sigil-media-location-frame {min-inline-size:0;--sigil-block-preview-height:clamp(145px,42dvh,430px);}
+.sigil-media-preview:has(.sigil-media-location-preview:not([hidden])) > header,
+.sigil-media-preview:has(.sigil-media-location-preview:not([hidden])) [data-media-preview-action=usage] {display:none;}
 .sigil-media-usage-variant {max-inline-size:11em;color:var(--mp-muted);font-size:.875em;text-align:end;}
 .sigil-media-usage-pages {display:flex;justify-content:flex-end;gap:8px;}
 .sigil-media-preview-info,.sigil-media-preview-count,.sigil-media-preview figcaption {color:var(--mp-muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere;}
@@ -75,9 +119,13 @@ const css = `
 .sigil-media-preview figure {display:grid;align-content:start;gap:4px;min-width:0;}
 .sigil-media-preview .sigil-media-preview-stage {position:relative;display:block;height:clamp(100px,36dvh,330px);overflow:hidden;background:var(--mp-well);border:1px solid var(--mp-rule);border-radius:6px;box-sizing:border-box;}
 .sigil-media-preview .sigil-media-preview-feedback:not([hidden]) {position:absolute;inset:0;display:grid;align-content:center;justify-items:center;gap:6px;text-align:center;padding:6px;}
-.sigil-media-preview .sigil-media-preview-stage img {display:block;width:100%;height:100%;object-fit:contain;}
-.sigil-media-preview [data-actual-size] {overflow:auto;overscroll-behavior:contain;}
-.sigil-media-preview [data-actual-size] img {width:auto;height:auto;max-width:none;max-height:none;}
+.sigil-media-preview-image {display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr);place-items:center;width:100%;height:100%;}
+.sigil-media-preview-image img {display:block;width:100%;height:100%;min-width:0;min-height:0;object-fit:contain;}
+.sigil-media-preview [data-media-zoomed] {direction:ltr;overflow:auto;overscroll-behavior:contain;}
+.sigil-media-preview [data-media-zoomed] .sigil-media-preview-image {
+  width:max(100%,var(--mp-image-width));height:max(100%,var(--mp-image-height));
+}
+.sigil-media-preview [data-media-zoomed] img {width:var(--mp-image-width);height:var(--mp-image-height);max-width:none;max-height:none;}
 .sigil-media-preview figcaption {display:flex;flex-wrap:wrap;gap:4px 8px;align-items:baseline;}
 .sigil-media-preview figcaption strong {color:var(--mp-fg);}
 .sigil-media-preview footer {justify-content:flex-end;}
@@ -89,8 +137,14 @@ const css = `
   .sigil-media-preview .sigil-media-preview-paging {gap:2px;}
   .sigil-media-preview[data-comparing] .sigil-media-preview-photos {grid-template-columns:minmax(0,1fr);}
   .sigil-media-preview[data-comparing] .sigil-media-preview-stage {height:clamp(88px,21dvh,165px);}
+  .sigil-media-preview[data-comparing] .sigil-media-preview-zoom label {flex:1 1 8rem;flex-wrap:nowrap;}
+  .sigil-media-preview[data-comparing] .sigil-media-preview-zoom select {flex:1;min-inline-size:0;}
   .sigil-media-preview[data-comparing] footer {display:grid;grid-template-columns:minmax(0,1fr) auto;}
 }
+.sigil-media-preview[data-comparison-flip] .sigil-media-preview-photos {grid-template-columns:minmax(0,1fr);}
+.sigil-media-preview[data-comparison-flip] .sigil-media-preview-photos > figure {grid-area:1/1;}
+.sigil-media-preview[data-comparison-flip] :is(figure,button)[inert] {visibility:hidden;pointer-events:none;}
+.sigil-media-preview[data-comparison-flip] .sigil-media-preview-stage {height:clamp(100px,36dvh,330px);}
 `
 
 export function createMediaPreview(opts: MediaPreviewOptions) {
@@ -98,8 +152,13 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   const events = new AbortController()
   const { signal } = events
   let result: MediaPreviewResult | undefined
-  let compare = false
-  let zoom = false
+  let compare: Comparison | undefined
+  let flipLayout = false
+  let showBaseline = false
+  let reference: { url: string; name: string } | undefined
+  let zoom: PhotoZoom = 'fit'
+  let syncPan = true
+  let panSource: 'candidate' | 'current' = 'candidate'
   let rejected = false
   let sourceReview: ReturnType<typeof openImageSourceReview> | undefined
   const t = (key: keyof typeof captions) => {
@@ -158,14 +217,38 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   usageButton.setAttribute('aria-controls', usage.el.id)
   const overview = doc.createElement('div')
   overview.className = 'sigil-media-preview-overview'
-  overview.append(summary, usageButton)
+  const setReference = button('set-reference', () => {
+    if (!result || !candidate.ready || reference) return
+    const label = result.item.name || result.filename || result.item.id
+    const name =
+      result.filename && result.filename !== label ? label + ' · ' + result.filename : label
+    reference = { url: result.item.url, name }
+    setComparison('reference')
+    clearReferenceButton.focus({ preventScroll: true })
+  })
+  overview.append(summary, usageButton, setReference)
+  const referenceTools = doc.createElement('div')
+  referenceTools.className = 'sigil-media-preview-reference'
+  const referenceName = doc.createElement('p')
+  referenceName.setAttribute('role', 'status')
+  const compareReference = button('compare-reference', () =>
+    setComparison(compare === 'reference' ? undefined : 'reference'),
+  )
+  const clearReferenceButton = button('clear-reference', () => {
+    clearReference()
+    ;(setReference.disabled ? back : setReference).focus({ preventScroll: true })
+  })
+  referenceTools.append(referenceName, compareReference, clearReferenceButton)
   const photos = doc.createElement('div')
   photos.className = 'sigil-media-preview-photos'
+  photos.id = 'sigil-media-photos-' + createId()
   function photo(kind: 'candidate' | 'current') {
     const figure = doc.createElement('figure')
     figure.dataset.mediaPreviewPhoto = kind
     const stage = doc.createElement('div')
     stage.className = 'sigil-media-preview-stage'
+    const imageBox = doc.createElement('div')
+    imageBox.className = 'sigil-media-preview-image'
     const caption = doc.createElement('figcaption')
     const label = doc.createElement('strong')
     const status = doc.createElement('span')
@@ -179,7 +262,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       load(url, description)
     })
     feedback.append(message, retry)
-    stage.append(feedback)
+    stage.append(imageBox, feedback)
     caption.append(label, status)
     figure.append(stage, caption)
     let url: string | undefined
@@ -204,6 +287,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       description = alt
       const img = doc.createElement('img')
       img.alt = alt
+      img.draggable = false
       active = img
       function finish(loaded: boolean) {
         if (active !== img || !result || signal.aborted) return
@@ -211,16 +295,24 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
         state = loaded && img.naturalWidth > 0 && img.naturalHeight > 0 ? 'ready' : 'failed'
         if (state === 'failed') img.remove()
         refreshLocale()
+        if (state === 'ready' && zoom !== 'fit') {
+          const target = kind === 'current' ? current : candidate
+          const other = kind === 'current' ? candidate : current
+          moveTo(
+            target,
+            syncPan && other.ready && !other.figure.hidden ? other.center() : imageCenter,
+          )
+        }
       }
       img.onload = () => finish(true)
       img.onerror = () => finish(false)
-      stage.prepend(img)
+      imageBox.append(img)
       if (src) img.src = src
       else finish(false)
       refreshLocale()
     }
     function update(comparing: boolean) {
-      label.textContent = t(kind === 'candidate' ? 'candidate_photo' : 'current_photo')
+      label.textContent = kind === 'candidate' ? t('candidate_photo') : comparisonCaption()
       if (active && kind === 'current') active.alt = label.textContent
       label.hidden = !comparing
       status.textContent =
@@ -234,6 +326,19 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       retry.textContent = t('retry_image')
       retry.hidden = state !== 'failed'
       stage.setAttribute('aria-busy', String(state === 'loading'))
+      const zoomed = zoom !== 'fit' && state === 'ready' && !!active
+      stage.toggleAttribute('data-media-zoomed', zoomed)
+      if (zoom !== 'fit' && active && zoomed) {
+        stage.style.setProperty('--mp-image-width', active.naturalWidth * zoom + 'px')
+        stage.style.setProperty('--mp-image-height', active.naturalHeight * zoom + 'px')
+        stage.tabIndex = 0
+        stage.setAttribute('role', 'region')
+        stage.setAttribute('aria-label', label.textContent)
+      } else {
+        stage.removeAttribute('tabindex')
+        stage.removeAttribute('role')
+        stage.removeAttribute('aria-label')
+      }
     }
     return {
       figure,
@@ -241,66 +346,215 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       clear,
       load,
       update,
+      center(): PhotoCenter {
+        if (zoom === 'fit' || !active?.offsetWidth || !active.offsetHeight) return imageCenter
+        return {
+          x: fraction(
+            (stage.scrollLeft + stage.clientWidth / 2 - active.offsetLeft) / active.offsetWidth,
+          ),
+          y: fraction(
+            (stage.scrollTop + stage.clientHeight / 2 - active.offsetTop) / active.offsetHeight,
+          ),
+        }
+      },
+      panTo(center: PhotoCenter) {
+        if (zoom === 'fit' || !active || state !== 'ready') return
+        stage.scrollLeft = active.offsetLeft + active.offsetWidth * center.x - stage.clientWidth / 2
+        stage.scrollTop = active.offsetTop + active.offsetHeight * center.y - stage.clientHeight / 2
+      },
       get url() {
         return url
       },
       get ready() {
         return state === 'ready'
       },
+      get loadedImage() {
+        return state === 'ready' ? active : undefined
+      },
     }
   }
   const current = photo('current')
   const candidate = photo('candidate')
+  const programmatic = new WeakMap<HTMLElement, { left: number; top: number }>()
   photos.append(current.figure, candidate.figure)
-  const footer = doc.createElement('footer')
-  const comparison = button('compare', () => {
-    compare = !compare
-    zoom = false
-    refreshComparison()
+  const zoomTools = doc.createElement('div')
+  zoomTools.className = 'sigil-media-preview-zoom'
+  const zoomField = doc.createElement('label')
+  const zoomCaption = doc.createElement('span')
+  const zoomSelect = doc.createElement('select')
+  const zoomOptions = zoomChoices.map((scale) => {
+    const option = doc.createElement('option')
+    option.value = String(scale)
+    zoomSelect.append(option)
+    return { scale, option }
   })
-  const actual = button('zoom', () => {
-    if (!candidate.ready || !current.figure.hidden) return
-    zoom = !zoom
+  zoomField.append(zoomCaption, zoomSelect)
+  zoomSelect.addEventListener(
+    'change',
+    () => {
+      const scale = zoomChoices.find((value) => String(value) === zoomSelect.value)
+      if (scale !== undefined && result && !zoomTools.hidden) setZoom(scale)
+    },
+    { signal },
+  )
+  const sync = button('sync-pan', () => {
+    syncPan = !syncPan
+    if (syncPan) {
+      const source = panSource === 'current' ? current : candidate
+      moveTo(source === current ? candidate : current, source.center())
+    }
     refreshLocale()
-    if (zoom) candidate.stage.focus({ preventScroll: true })
   })
+  const layout = doc.createElement('div')
+  layout.className = 'sigil-media-preview-layout'
+  const flip = button('flip-comparison', toggleFlipLayout)
+  const swap = button('swap-photo', () => {
+    if (swap.hidden || layout.hidden) return
+    const outgoing = showBaseline ? current : candidate
+    const focused = doc.activeElement
+    if (
+      outgoing.figure.contains(focused) ||
+      focused === pick ||
+      focused === crop ||
+      focused === batch ||
+      focused === setReference
+    )
+      swap.focus({ preventScroll: true })
+    showBaseline = !showBaseline
+    refreshLocale()
+  })
+  flip.setAttribute('aria-controls', photos.id)
+  swap.setAttribute('aria-controls', photos.id)
+  const visiblePhoto = doc.createElement('span')
+  visiblePhoto.setAttribute('role', 'status')
+  layout.append(flip, swap, visiblePhoto)
+  zoomTools.append(zoomField, layout, sync)
+  const footer = doc.createElement('footer')
+  const comparison = button('compare', () =>
+    setComparison(compare === 'current' ? undefined : 'current'),
+  )
   const pick = button('pick', () => {
-    if (result && candidate.ready && !rejected) opts.onPick(result.item)
+    if (result && candidate.ready && !candidate.figure.inert && !rejected) opts.onPick(result.item)
   })
-  const batch = button('replace-matching', () => {
-    if (!result || !candidate.ready || rejected) return
-    const review = opts.prepareSourceReview?.(result.item)
-    if (!review) return
+  function openReview(trigger: HTMLButtonElement, scope?: 'current') {
+    if (!result || !candidate.ready || candidate.figure.inert || rejected) return
+    const review = opts.prepareSourceReview?.(result.item, scope, candidate.loadedImage)
+    if (!review || (scope === 'current' && !review.singleFrame && !review.singleLayout)) return
     sourceReview?.close()
     sourceReview = openImageSourceReview({
-      trigger: batch,
+      trigger,
       i18n: opts.i18n,
       replacement: result.item,
       review,
     })
-  })
+  }
+  const crop = button('review-replacement-crop', () => openReview(crop, 'current'))
+  const batch = button('replace-matching', () => openReview(batch))
+  crop.setAttribute('aria-haspopup', 'dialog')
   batch.setAttribute('aria-haspopup', 'dialog')
   const issue = doc.createElement('p')
   issue.setAttribute('role', 'alert')
-  footer.append(comparison, actual, batch, pick)
-  el.append(style, head, overview, photos, usage.el, issue, footer)
+  footer.append(comparison, crop, batch, pick)
+  el.append(style, head, overview, referenceTools, zoomTools, photos, usage.el, issue, footer)
+
+  function referenceCaption() {
+    const name = reference?.name
+    return name === undefined ? '' : t('reference_photo').replace('{name}', () => name)
+  }
+  function comparisonCaption() {
+    return compare === 'reference' ? referenceCaption() : t('current_photo')
+  }
+  function clearReference() {
+    reference = undefined
+    if (compare === 'reference') setComparison(undefined)
+    else refreshLocale()
+  }
+  function setComparison(mode: Comparison | undefined) {
+    const center = candidate.center()
+    compare = mode
+    showBaseline = false
+    refreshComparison()
+    panSource = 'candidate'
+    moveTo(candidate, center)
+  }
+
+  function moveTo(photo: typeof candidate, center: PhotoCenter) {
+    const { stage } = photo
+    const { scrollLeft, scrollTop } = stage
+    photo.panTo(center)
+    if (stage.scrollLeft !== scrollLeft || stage.scrollTop !== scrollTop)
+      programmatic.set(stage, { left: stage.scrollLeft, top: stage.scrollTop })
+  }
+
+  function toggleFlipLayout() {
+    if (layout.hidden) return
+    const candidateCenter = candidate.center()
+    const currentCenter = current.center()
+    const shared = panSource === 'current' ? currentCenter : candidateCenter
+    if (doc.activeElement === swap) flip.focus({ preventScroll: true })
+    flipLayout = !flipLayout
+    showBaseline = false
+    refreshLocale()
+    moveTo(candidate, syncPan ? shared : candidateCenter)
+    moveTo(current, syncPan ? shared : currentCenter)
+  }
+
+  function setZoom(scale: PhotoZoom) {
+    if (zoom === scale) return
+    const candidateCenter = candidate.center()
+    const currentCenter = current.center()
+    const shared =
+      panSource === 'current' && !current.figure.hidden ? currentCenter : candidateCenter
+    zoom = scale
+    refreshLocale()
+    if (!current.figure.hidden && syncPan) {
+      moveTo(current, shared)
+      moveTo(candidate, shared)
+    } else {
+      moveTo(current, currentCenter)
+      moveTo(candidate, candidateCenter)
+    }
+  }
+
+  for (const [kind, source, target] of [
+    ['candidate', candidate, current],
+    ['current', current, candidate],
+  ] as const) {
+    const { stage } = source
+    stage.addEventListener(
+      'scroll',
+      () => {
+        const expected = programmatic.get(stage)
+        programmatic.delete(stage)
+        if (expected?.left === stage.scrollLeft && expected.top === stage.scrollTop) return
+        if (zoom === 'fit' || !result || !usage.el.hidden || !source.ready || source.figure.hidden)
+          return
+        panSource = kind
+        if (syncPan && target.ready && !target.figure.hidden) {
+          const center = source.center()
+          const retained = target.center()
+          moveTo(target, {
+            x: stage.scrollWidth > stage.clientWidth ? center.x : retained.x,
+            y: stage.scrollHeight > stage.clientHeight ? center.y : retained.y,
+          })
+        }
+      },
+      { passive: true, signal },
+    )
+  }
   function showUsage(open: boolean) {
+    if (!open) usage.closePreview(false)
     usage.el.hidden = !open
     usage.refresh()
     refreshLocale()
   }
   function refreshComparison() {
-    const showCurrent = !!(
-      result &&
-      opts.currentUrl &&
-      result.item.url !== opts.currentUrl &&
-      compare
-    )
-    current.figure.hidden = !showCurrent
-    el.toggleAttribute('data-comparing', showCurrent)
-    if (showCurrent && opts.currentUrl && !current.url)
-      current.load(opts.currentUrl, t('current_photo'))
-    else if (!showCurrent && current.url) current.clear()
+    const url = compare === 'reference' ? reference?.url : compare && opts.currentUrl
+    const baseline = url && result && result.item.url !== url ? url : undefined
+    current.figure.hidden = !baseline
+    el.toggleAttribute('data-comparing', !!baseline)
+    if (baseline && current.url !== baseline) current.load(baseline, comparisonCaption())
+    else if (!baseline && current.url) current.clear()
     refreshLocale()
   }
   function refreshLocale() {
@@ -333,27 +587,69 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       : t('view_usage').replace('{count}', String(result.locations?.length ?? 0))
     photos.hidden = showingLocations
     const comparing = !current.figure.hidden
+    const flipping = comparing && flipLayout
+    const baselineOnly = flipping && showBaseline
+    el.toggleAttribute('data-comparison-flip', flipping)
+    current.figure.inert = flipping && !showBaseline
+    candidate.figure.inert = baselineOnly
+    layout.hidden = showingLocations || !comparing
+    flip.textContent = t('flip_comparison')
+    flip.setAttribute('aria-pressed', String(flipping))
+    swap.hidden = !flipping
+    swap.textContent = t(
+      baselineOnly ? 'show_candidate' : compare === 'reference' ? 'show_reference' : 'show_current',
+    )
+    const visibleCaption =
+      flipping && !showingLocations
+        ? baselineOnly
+          ? comparisonCaption()
+          : t('candidate_photo')
+        : ''
+    if (visiblePhoto.textContent !== visibleCaption) visiblePhoto.textContent = visibleCaption
     candidate.update(comparing)
     if (comparing) current.update(true)
     comparison.textContent = t('compare')
     comparison.hidden = showingLocations || !opts.currentUrl || result.item.url === opts.currentUrl
-    comparison.setAttribute('aria-pressed', String(comparing))
-    actual.textContent = t(zoom ? 'fit' : 'actual_size')
-    actual.hidden = showingLocations || !candidate.ready || comparing
-    candidate.stage.toggleAttribute('data-actual-size', zoom)
-    candidate.stage.tabIndex = zoom ? 0 : -1
-    if (zoom) {
-      candidate.stage.setAttribute('role', 'region')
-      candidate.stage.setAttribute('aria-label', name.textContent)
-    } else {
-      candidate.stage.removeAttribute('tabindex')
-      candidate.stage.removeAttribute('role')
-      candidate.stage.removeAttribute('aria-label')
+    comparison.setAttribute('aria-pressed', String(comparing && compare === 'current'))
+    setReference.hidden = showingLocations || !!reference
+    setReference.inert = baselineOnly
+    setReference.disabled = !candidate.ready || baselineOnly
+    setReference.textContent = t('set_reference')
+    referenceTools.hidden = showingLocations || !reference
+    const caption = referenceCaption()
+    referenceName.hidden = comparing && compare === 'reference'
+    if (referenceName.textContent !== caption) referenceName.textContent = caption
+    compareReference.hidden = result.item.url === reference?.url
+    compareReference.textContent = t('compare_reference_short')
+    compareReference.setAttribute('aria-label', t('compare_reference'))
+    compareReference.setAttribute('aria-pressed', String(comparing && compare === 'reference'))
+    clearReferenceButton.textContent = t('clear_reference_short')
+    clearReferenceButton.setAttribute('aria-label', t('clear_reference'))
+    zoomField.hidden = !candidate.ready && !(comparing && current.ready)
+    zoomTools.hidden = showingLocations || (zoomField.hidden && !comparing)
+    zoomCaption.textContent = t('zoom')
+    for (const { scale, option } of zoomOptions) {
+      const label =
+        scale === 'fit' ? t('fit') : scale === 1 ? `100% · ${t('actual_size')}` : `${scale * 100}%`
+      if (option.textContent !== label) option.textContent = label
     }
+    zoomSelect.value = String(zoom)
+    sync.hidden = !comparing || zoom === 'fit' || !current.ready || !candidate.ready
+    sync.textContent = t('sync_pan')
+    sync.setAttribute('aria-pressed', String(syncPan))
     issue.textContent = rejected ? t('rejected_url') : ''
     issue.hidden = !rejected
-    pick.disabled = !candidate.ready || rejected
+    pick.inert = baselineOnly
+    pick.disabled = !candidate.ready || baselineOnly || rejected
     pick.textContent = opts.pickLabel?.() ?? t('use_image')
+    crop.inert = baselineOnly
+    const single = opts.prepareSourceReview?.(result.item, 'current', candidate.loadedImage)
+    crop.hidden = !single?.singleFrame && !single?.singleLayout
+    crop.disabled = pick.disabled
+    crop.textContent = t(
+      single?.singleLayout ? 'review_replacement_layout' : 'review_replacement_crop',
+    )
+    batch.inert = baselineOnly
     batch.hidden = !opts.prepareSourceReview?.(result.item)
     batch.disabled = pick.disabled
     batch.textContent = t('replace_matching')
@@ -378,26 +674,32 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()
+          if (usage.closePreview()) return
           showUsage(false)
           usageButton.focus({ preventScroll: true })
         }
         return
       }
-      if (zoom && event.key === 'Escape') {
+      if (zoom !== 'fit' && event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        zoom = false
-        refreshLocale()
-        actual.focus({ preventScroll: true })
+        setZoom('fit')
+        zoomSelect.focus({ preventScroll: true })
         return
       }
-      if (zoom && event.target === candidate.stage) {
+      if (event.target === zoomSelect) return
+      const stage =
+        event.target === current.stage
+          ? current.stage
+          : event.target === candidate.stage
+            ? candidate.stage
+            : undefined
+      if (zoom !== 'fit' && stage) {
         const horizontal = event.key === 'ArrowLeft' || event.key === 'ArrowRight'
         if (horizontal || event.key === 'ArrowUp' || event.key === 'ArrowDown') {
           event.preventDefault()
           event.stopPropagation()
           const sign = event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 1
-          const stage = candidate.stage
           if (horizontal) stage.scrollLeft += sign * Math.max(32, stage.clientWidth / 4)
           else stage.scrollTop += sign * Math.max(32, stage.clientHeight / 4)
         }
@@ -415,7 +717,13 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     sourceReview?.close()
     sourceReview = undefined
     result = undefined
-    compare = zoom = rejected = false
+    compare = undefined
+    showBaseline = false
+    visiblePhoto.textContent = ''
+    rejected = false
+    zoom = 'fit'
+    syncPan = true
+    panSource = 'candidate'
     usage.set(undefined)
     current.clear()
     candidate.clear()
@@ -424,15 +732,21 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   return {
     el,
     focus: () => back.focus(),
+    getReferenceCaption: referenceCaption,
+    clearReference,
     show(entry: MediaPreviewResult) {
       if (signal.aborted) return
       const focused = doc.activeElement
       const forward = !result || entry.index >= result.index
       const ownedFocus = !!focused && el.contains(focused)
+      if (!result && reference) compare = 'reference'
+      if (!result || compare !== 'reference') zoom = 'fit'
       sourceReview?.close()
       sourceReview = undefined
       result = entry
-      rejected = zoom = false
+      showBaseline = false
+      rejected = false
+      panSource = 'candidate'
       usage.set(entry.locations)
       el.hidden = false
       candidate.load(entry.item.url, entry.item.name || entry.filename || entry.item.id)
@@ -441,6 +755,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
         ownedFocus &&
         (!focused.isConnected ||
           focused === candidate.stage ||
+          focused === current.stage ||
           focused.matches(':disabled') ||
           focused.closest('[hidden]'))
       ) {
@@ -462,6 +777,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     },
     destroy() {
       events.abort()
+      reference = undefined
       hide()
     },
   }
