@@ -18,3 +18,10 @@ export function selectTextareaRange(input: HTMLTextAreaElement, start: number, e
   probe.remove()
   input.scrollTop = top - (input.clientHeight - lineHeight) / 2
 }
+
+export function selectTextareaLine(input: HTMLTextAreaElement, line: number): void {
+  const lines = input.value.split('\n')
+  const index = line - 1
+  const start = lines.slice(0, index).reduce((offset, text) => offset + text.length + 1, 0)
+  selectTextareaRange(input, start, start + (lines[index]?.length ?? 0))
+}

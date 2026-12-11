@@ -52,6 +52,8 @@ function fixture(
         Array.from(dialog.querySelectorAll('button')).find((b) => b.textContent === text)!,
       status: dialog.querySelector('[role="status"]')!,
       source: dialog.querySelector('textarea')!,
+      format: dialog.querySelector<HTMLSelectElement>('.sigil-export-source select')!,
+      sourceFeedback: dialog.querySelector('.sigil-export-source-feedback')!,
       filename: dialog.querySelector<HTMLInputElement>('.sigil-export-filename input')!,
     }
   }
@@ -116,6 +118,51 @@ describe('HTML download preparation', () => {
     const defaults = new DOMParser().parseFromString(await scene.downloadedHTML(), 'text/html')
     expect(defaults.title).toBe('Default from host')
     expect(defaults.head.querySelector('meta[name=description]')).toBeNull()
+  })
+
+  it('copies either source format and shows the exact standalone result after host preparation', async () => {
+    const embedded = 'data:image/png;base64,AA=='
+    const prepare = vi.fn((doc: SigilDoc) => {
+      doc.root.attributes!.src = embedded
+      doc.meta!.seoTitle = 'Prepared & ready'
+      return doc
+    })
+    const scene = fixture(prepare)
+    const clipboard = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue()
+    const dialog = scene.open()
+    const fragment = dialog.source.value
+    function format(value: 'page' | 'fragment') {
+      dialog.format.value = value
+      dialog.format.dispatchEvent(new Event('change'))
+    }
+    expect(fragment).not.toContain('<!doctype html>')
+    format('page')
+    const originalPage = dialog.source.value
+    expect(originalPage).toMatch(/^<!doctype html>/)
+    expect(originalPage).toContain('<title>Workshop</title>')
+    expect(originalPage).toContain(scene.original)
+    expect(dialog.sourceFeedback.textContent).toContain('原始資源網址')
+    expect(prepare).not.toHaveBeenCalled()
+    dialog.button('複製完整 HTML').click()
+    expect(clipboard).toHaveBeenLastCalledWith(originalPage)
+    await vi.waitFor(() => expect(dialog.button('已複製')).toBeDefined())
+
+    dialog.primary.click()
+    await vi.waitFor(() => expect(dialog.source.value).toContain(embedded))
+    const publishedSource = await scene.downloadedHTML()
+    expect(dialog.source.value).toBe(publishedSource)
+    expect(publishedSource).toContain('<title>Prepared &amp; ready</title>')
+    expect(dialog.sourceFeedback.textContent).toContain('Workshop.html')
+    dialog.button('複製完整 HTML').click()
+    expect(clipboard).toHaveBeenLastCalledWith(publishedSource)
+    format('fragment')
+    expect(dialog.source.value).toBe(fragment)
+    expect(dialog.sourceFeedback.textContent).toBe('')
+    dialog.button('複製').click()
+    expect(clipboard).toHaveBeenLastCalledWith(fragment)
+    expect(prepare).toHaveBeenCalledOnce()
+    expect(scene.app.isDirty()).toBe(false)
+    expect(scene.app.engine.canUndo()).toBe(false)
   })
 
   it('uses a detached opening snapshot for one download and keeps clipboard, engine and saved data unchanged by the host', async () => {

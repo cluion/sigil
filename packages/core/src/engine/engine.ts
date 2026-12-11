@@ -274,6 +274,31 @@ function planFormFieldSettings(
   return { tree, forward, backward }
 }
 
+function imageForSource(node: ComponentNode, key: string, parent?: ComponentNode) {
+  if (key === 'src') {
+    if (
+      node.type === 'image' &&
+      (node.tagName ?? 'img').toLowerCase() === 'img' &&
+      !Object.entries(node.attributes ?? {}).some(
+        ([name, value]) => name.toLowerCase() === 'srcset' && !!value,
+      )
+    )
+      return node
+    return
+  }
+  const fallback = parent?.children?.at(-1)
+  const variant = key === 'srcset' ? readResponsiveImageSource(node)?.device : undefined
+  if (
+    variant &&
+    isEditableResponsiveImageSource(node) &&
+    parent?.tagName?.toLowerCase() === 'picture' &&
+    findResponsivePictureSource(parent, variant) === node &&
+    fallback?.type === 'image' &&
+    !parent.children?.some(blocksNavigationUpdate)
+  )
+    return fallback
+}
+
 function planImageSourceEdits(
   expectedRoot: ComponentNode,
   source: string,
@@ -291,26 +316,10 @@ function planImageSourceEdits(
     blocksNavigationUpdate,
     (node, key, _value, previous, parent) => {
       if (previous !== source) return false
-      const fallback = parent?.children?.at(-1)
-      const image = key === 'src' ? node : fallback
-      const variant = key === 'srcset' ? readResponsiveImageSource(node)?.device : undefined
-      const accepted =
-        key === 'src'
-          ? node.type === 'image' &&
-            (node.tagName ?? 'img').toLowerCase() === 'img' &&
-            !Object.entries(node.attributes ?? {}).some(
-              ([name, value]) => name.toLowerCase() === 'srcset' && !!value,
-            )
-          : key === 'srcset' &&
-            !!variant &&
-            isEditableResponsiveImageSource(node) &&
-            parent?.tagName?.toLowerCase() === 'picture' &&
-            findResponsivePictureSource(parent, variant) === node &&
-            fallback?.type === 'image' &&
-            !parent.children?.some(blocksNavigationUpdate)
-      if (accepted && (focus || alt) && image && (image.tagName ?? 'img').toLowerCase() === 'img')
+      const image = imageForSource(node, key, parent)
+      if ((focus || alt) && image && (image.tagName ?? 'img').toLowerCase() === 'img')
         editableImages.add(image.id)
-      return accepted
+      return !!image
     },
   )
   if (!edit) return
@@ -423,6 +432,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
   const {
     root: initialRoot,
     meta: initialMeta,
+    stylesheets: initialStylesheets,
     ...documentFields
   } = opts.doc ?? {
     version: 1 as const,
@@ -430,6 +440,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
   }
   let root: ComponentNode = initialRoot
   let meta = initialMeta
+  let stylesheets = initialStylesheets
   let selection: string | null = null
   let suspendedSelection: string | null = null
   type GroupSelection = { kind: 'wrap' | 'unwrap'; wrapperId: string; memberId: string }
@@ -458,10 +469,11 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     entry: HistoryEntry
     tree: ComponentNode
     meta: SigilDocMeta | undefined
+    stylesheets: SigilDoc['stylesheets']
     groups?: GroupSelection[]
   }
   const initial: HistoryEntry = Object.freeze({ id: 0, kind: 'initial', target: '' })
-  const frames: HistoryFrame[] = [{ entry: initial, tree: root, meta }]
+  const frames: HistoryFrame[] = [{ entry: initial, tree: root, meta, stylesheets }]
   let cursor = 0
   let navigation = 0
   let nextId = 1
@@ -500,6 +512,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     const frame: HistoryFrame = {
       tree: root,
       meta,
+      stylesheets,
       entry: Object.freeze({ id: nextId++, ...change }),
     }
     if (groups) frame.groups = groups
@@ -755,10 +768,12 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     const from = cursor
     const previous = root
     const previousMeta = meta
+    const previousStylesheets = stylesheets
     cursor = index
     navigation++
     root = frames[index]!.tree
     meta = frames[index]!.meta
+    stylesheets = frames[index]!.stylesheets
     const previousSelection = selection
     let candidate = suspendedSelection ?? selection
     const forward = index > from
@@ -839,6 +854,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     }
     if (root !== previous && !emit(event)) return true
     if (meta !== previousMeta && !emit({ type: 'metadata' })) return true
+    if (stylesheets !== previousStylesheets && !emit({ type: 'stylesheets' })) return true
     if (
       previousSelection !== nextSelection &&
       selection === nextSelection &&
@@ -1042,12 +1058,19 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     if (!fields || typeof fields !== 'object') return
     const updated = { ...target }
     const patch: Extract<Patch, { type: 'update' }> = { type: 'update', id: target.id }
-    for (const field of ['content', 'name'] as const) {
+    for (const field of ['content', 'name', 'className'] as const) {
       if (!Object.hasOwn(fields, field)) continue
       const value = fields[field]
       if (value !== undefined && typeof value !== 'string') return
       if (field === 'content' && (target.shortcode || target.contentsSource)) return
-      if (target[field] === value) continue
+      const legacyClass =
+        field === 'className' &&
+        Object.keys(target.attributes ?? {}).some((name) => htmlAttributeName(name) === 'class')
+      if (target[field] === value && !legacyClass) continue
+      if (legacyClass) {
+        patch.removeAttributes = ['class']
+        updateAttributes(updated, undefined, patch.removeAttributes)
+      }
       if (value === undefined) delete updated[field]
       else updated[field] = value
       patch[field] = value ?? ''
@@ -1071,10 +1094,10 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       }
     }
     const [stylePatch] = historyStylePatches(target, updated, 'all')
-    const textChanged = Object.keys(patch).length > 2
-    if (!stylePatch && !textChanged) return
+    const fieldsChanged = Object.keys(patch).length > 2
+    if (!stylePatch && !fieldsChanged) return
     if (stylePatch) Object.assign(patch, stylePatch)
-    const styleOnly = !!stylePatch && !textChanged
+    const styleOnly = !!stylePatch && !fieldsChanged
     const kind = styleOnly ? 'style' : stylePatch ? 'update' : updateKind(fields)
     return { updated, patch, kind, styleOnly }
   }
@@ -1146,8 +1169,27 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     return { updated: Object.keys(next).length ? next : undefined }
   }
 
+  function copyStylesheets(sheets: PageFieldEdits['stylesheets']) {
+    if (!Array.isArray(sheets)) return
+    const ids = new Set<string>()
+    const copy: NonNullable<SigilDoc['stylesheets']> = []
+    for (const sheet of sheets) {
+      if (
+        !sheet ||
+        typeof sheet.id !== 'string' ||
+        !sheet.id.trim() ||
+        typeof sheet.rules !== 'string' ||
+        ids.has(sheet.id)
+      )
+        return
+      ids.add(sheet.id)
+      copy.push({ id: sheet.id, rules: sheet.rules })
+    }
+    return copy
+  }
+
   function planPageFieldRestore(
-    expected: Pick<SigilDoc, 'root' | 'meta'>,
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
     changes: PageFieldEdits,
   ) {
     const { root: previous, meta: previousMeta } = expected
@@ -1155,6 +1197,14 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     const pending = new Map(changes.components)
     const metadata = changes.metadata && planPageMetadata(previousMeta, changes.metadata)
     if (changes.metadata && !metadata) return
+    const previousStylesheets = stylesheets
+    let nextStylesheets = previousStylesheets
+    if (changes.stylesheets !== undefined) {
+      if (previousStylesheets !== expected.stylesheets) return
+      const copy = copyStylesheets(changes.stylesheets)
+      if (!copy) return
+      if (!sameValue(previousStylesheets ?? [], copy)) nextStylesheets = copy
+    }
     function visit(node: ComponentNode): ComponentNode {
       if (!pending.size || node.locked) return node
       const fields = pending.get(node.id)
@@ -1165,12 +1215,13 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     const tree = visit(previous)
     if (
       pending.size ||
-      (!metadata && tree === previous) ||
+      (!metadata && tree === previous && nextStylesheets === previousStylesheets) ||
       root !== previous ||
-      meta !== previousMeta
+      meta !== previousMeta ||
+      stylesheets !== previousStylesheets
     )
       return
-    return { tree, nextMeta: metadata ? metadata.updated : previousMeta }
+    return { tree, nextMeta: metadata ? metadata.updated : previousMeta, nextStylesheets }
   }
 
   return {
@@ -1178,7 +1229,16 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       return root
     },
     toJSON() {
-      return { ...documentFields, ...(meta && { meta }), root }
+      return { ...documentFields, ...(meta && { meta }), ...(stylesheets && { stylesheets }), root }
+    },
+    updateStylesheets(expected, next) {
+      if (stylesheets !== expected) return false
+      const updated = copyStylesheets(next)
+      if (!updated) return false
+      if (stylesheets !== expected || sameValue(stylesheets ?? [], updated)) return false
+      stylesheets = updated
+      navigation++
+      return record('style', null) && emit({ type: 'stylesheets' }) && stylesheets === updated
     },
     updatePageMetadata(expected, patch) {
       if (meta !== expected) return false
@@ -1192,22 +1252,30 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     previewPageFields(expected, changes) {
       const planned = planPageFieldRestore(expected, changes)
       if (!planned) return
-      const { tree, nextMeta } = planned
-      return { ...documentFields, ...(nextMeta && { meta: nextMeta }), root: tree }
+      const { tree, nextMeta, nextStylesheets } = planned
+      return {
+        ...documentFields,
+        ...(nextMeta && { meta: nextMeta }),
+        ...(nextStylesheets && { stylesheets: nextStylesheets }),
+        root: tree,
+      }
     },
     restorePageFields(expected, changes) {
       const planned = planPageFieldRestore(expected, changes)
       if (!planned) return false
-      const { tree, nextMeta } = planned
+      const { tree, nextMeta, nextStylesheets } = planned
       const previous = root
       const previousMeta = meta
+      const previousStylesheets = stylesheets
       root = tree
       meta = nextMeta
+      stylesheets = nextStylesheets
       navigation++
       if (!record('group', null) || root !== tree || meta !== nextMeta) return false
       if (tree !== previous && !emit({ type: 'tree', tree })) return false
       if (nextMeta !== previousMeta && !emit({ type: 'metadata' })) return false
-      return root === tree && meta === nextMeta
+      if (nextStylesheets !== previousStylesheets && !emit({ type: 'stylesheets' })) return false
+      return root === tree && meta === nextMeta && stylesheets === nextStylesheets
     },
     getSelection() {
       return selection
@@ -1423,6 +1491,34 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
         expectedRoot,
         planImageSourceEdits(expectedRoot, source, replacement, targets, focus),
       )
+    },
+
+    swapImageSources(expectedRoot, first, second) {
+      if (root !== expectedRoot || !Array.isArray(first) || !Array.isArray(second)) return false
+      const [firstId, firstName, firstSource] = first
+      const [secondId, secondName, secondSource] = second
+      if (
+        firstId === secondId ||
+        firstSource === secondSource ||
+        typeof firstSource !== 'string' ||
+        typeof secondSource !== 'string' ||
+        !isMobileImageUrl(firstSource) ||
+        !isMobileImageUrl(secondSource)
+      )
+        return false
+      const updates = new Map([
+        [firstId, { name: firstName, value: secondSource }],
+        [secondId, { name: secondName, value: firstSource }],
+      ])
+      const edit = planAttributeEdits(
+        expectedRoot,
+        updates,
+        blocksNavigationUpdate,
+        (node, key, _value, previous, parent) =>
+          previous === (node.id === firstId ? firstSource : secondSource) &&
+          !!imageForSource(node, key, parent),
+      )
+      return commitAttributeEdits(expectedRoot, edit)
     },
 
     replaceImageSourceWithAlt(expectedRoot, source, replacement, target, alt, focus) {
@@ -1834,16 +1930,23 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       } finally {
         batch = null
         if (pending.change) {
-          const { tree: previous, meta: previousMeta } = frames[cursor]!
+          const {
+            tree: previous,
+            meta: previousMeta,
+            stylesheets: previousStylesheets,
+          } = frames[cursor]!
           if (
             pending.multiple &&
             sameSnapshot(previous, root) &&
-            sameValue(previousMeta ?? {}, meta ?? {})
+            sameValue(previousMeta ?? {}, meta ?? {}) &&
+            sameValue(previousStylesheets ?? [], stylesheets ?? [])
           ) {
             const treeChanged = previous !== root
             const metaChanged = previousMeta !== meta
+            const stylesheetsChanged = previousStylesheets !== stylesheets
             root = previous
             meta = previousMeta
+            stylesheets = previousStylesheets
             const restored =
               selection === null &&
               suspendedSelection !== null &&
@@ -1858,6 +1961,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
             if (
               (!treeChanged || emit({ type: 'tree', tree: root })) &&
               (!metaChanged || emit({ type: 'metadata' })) &&
+              (!stylesheetsChanged || emit({ type: 'stylesheets' })) &&
               restored !== null &&
               selection === restored
             )
@@ -1901,7 +2005,12 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     getHistoryDocument(id) {
       const frame = frames[historyIndex(id)]
       if (frame)
-        return { ...documentFields, ...(frame.meta && { meta: frame.meta }), root: frame.tree }
+        return {
+          ...documentFields,
+          ...(frame.meta && { meta: frame.meta }),
+          ...(frame.stylesheets && { stylesheets: frame.stylesheets }),
+          root: frame.tree,
+        }
     },
 
     checkpointHistory() {

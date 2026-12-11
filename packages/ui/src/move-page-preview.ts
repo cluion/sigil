@@ -11,7 +11,7 @@ import {
 } from '@cluion/sigil-core'
 import { createBlockPreviewFrame, type BlockPreviewPage } from './block-preview-frame.js'
 import { subscribeLocale, uiText } from './i18n.js'
-import { cloneSiblingCopies } from './sibling-transfer.js'
+import { cloneSiblingCopies, isSiblingCopyCount } from './sibling-transfer.js'
 import { deviceLabel } from './style-device.js'
 
 const labels = {
@@ -70,8 +70,9 @@ export function projectMovePage(
   members: readonly ComponentNode[],
   index: number,
   mode: 'move' | 'copy',
+  copyCount = 1,
 ): Record<Phase, PageProjection> | undefined {
-  if (!members.length || index < 0) return
+  if (!members.length || index < 0 || (mode === 'copy' && !isSiblingCopyCount(copyCount))) return
   const movedIds = new Set(members.map(({ id }) => id))
   const siblings = (target.children ?? []).filter(
     (child) => mode === 'copy' || !movedIds.has(child.id),
@@ -93,9 +94,9 @@ export function projectMovePage(
   let inserted = members
   if (mode === 'copy') {
     inserted =
-      members.length === 1
+      members.length === 1 && copyCount === 1
         ? [resolveHtmlIdConflicts(cloneWithNewIds(members[0]!), root)]
-        : cloneSiblingCopies(members, root)
+        : cloneSiblingCopies(members, root, undefined, copyCount)
   }
   return {
     before,

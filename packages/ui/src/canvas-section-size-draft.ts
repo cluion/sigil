@@ -10,7 +10,7 @@ const sectionAlignment = {
   center: 'auto',
   end: 'auto 0px',
 } as const
-type SectionAlignment = keyof typeof sectionAlignment
+export type SectionAlignment = keyof typeof sectionAlignment
 const margin = 'margin-inline'
 
 function canAlignSection(element: HTMLElement) {
@@ -89,6 +89,7 @@ export function createCanvasSectionSizeDraft<Property extends keyof typeof defau
     accepts: allows,
     comparison: preview.comparison,
     alignments,
+    alignment: () => alignments.find((side) => sectionAlignment[side] === alignment),
     setAlignment(next: string) {
       if (!preview.valid() || preview.comparison.showingOriginal || usingInherited) return
       const side = alignments.find((side) => side === next)

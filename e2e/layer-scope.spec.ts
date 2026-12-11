@@ -1,7 +1,13 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import type { SigilEditor } from '@cluion/sigil'
 import type { SigilApp } from '@cluion/sigil-app'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import {
+  findNode,
+  responsiveImageSourceMedia,
+  type ComponentNode,
+  type SigilDoc,
+} from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 // Playwright's DOM snapshots inject scripts into the scriptless typography preview.
@@ -47,6 +53,748 @@ async function setBatchPreviewWidth(dialog: Locator, width: number, locale = 'en
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 多選操作搜尋' : '鍵盤多選操作搜尋', () => {
     test.use({ viewport: { width: touch ? 320 : 1440, height: 820 }, hasTouch: touch })
+
+    test('兩個同層圖層可比較實際樣式並匯出差異', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          style: { 'font-size': '18px' },
+          children: [
+            {
+              id: 'card-a',
+              type: 'section',
+              name: 'Workshop card',
+              attributes: { id: 'morning' },
+              content: 'Morning workshop',
+              style: { padding: '8px' },
+            },
+            {
+              id: 'card-b',
+              type: 'section',
+              name: 'Workshop card',
+              attributes: { id: 'evening' },
+              content: 'Evening workshop',
+              style: { 'font-size': '24px', padding: '16px' },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      await use(button('Select multiple layers'))
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      for (const id of ['card-a', 'card-b']) {
+        const row = tree.locator(`[role=treeitem][data-layer-id="${id}"]`)
+        if (touch) await row.tap()
+        else await row.press('Space')
+      }
+      const actions = button('More layer actions')
+      await use(actions)
+      const menu = page.getByRole('menu', { name: 'Selected layer actions' })
+      await expect(menu).toBeVisible()
+      await page.getByRole('searchbox', { name: 'Search selection actions' }).fill('css')
+      await use(menu.getByRole('menuitem', { name: 'Compare layer styles' }))
+      const dialog = page.getByRole('dialog', { name: 'Compare layer styles' })
+      const search = dialog.getByRole('searchbox', { name: 'Search styles' })
+      const table = dialog.getByRole('table', { name: 'Computed styles' })
+      const font = table.getByRole('rowheader', { name: /^font-size/ }).locator('..')
+      await expect(search).toBeFocused()
+      await expect(dialog).toHaveAccessibleDescription(/\d+ px/)
+      await search.fill('font size')
+      await expect(font.getByRole('cell')).toHaveText(['18px', '24px'])
+      await expect(font.getByRole('rowheader')).toContainText('+6 px')
+      await expect(table.getByRole('columnheader').nth(1)).toContainText('#morning')
+      await expect(table.getByRole('columnheader').nth(2)).toContainText('#evening')
+      const download = page.waitForEvent('download')
+      await use(button('Download TSV'))
+      const exported = await download
+      expect(exported.suggestedFilename()).toBe('sigil-computed-styles.tsv')
+      const path = await exported.path()
+      expect(await readFile(path!, 'utf8')).toContain('font-size\t18px\t24px')
+      await search.fill('')
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('compare-layer-styles-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button('Swap columns'))
+      await search.fill('font size')
+      await expect(font.getByRole('cell')).toHaveText(['24px', '18px'])
+      await expect(font.getByRole('rowheader')).toContainText('-6 px')
+      await dialog.press('Escape')
+      await expect(actions).toBeFocused()
+      for (const id of ['card-a', 'card-b'])
+        await expect(tree.locator(`[role=treeitem][data-layer-id="${id}"]`)).toHaveAttribute(
+          'aria-selected',
+          'true',
+        )
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+        ),
+      ).toEqual(before)
+
+      await use(actions)
+      await use(menu.getByRole('menuitem', { name: 'Compare layer styles' }))
+      await search.fill('font size')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('card-b', { style: { display: 'none' } })
+      })
+      await expect(table.getByRole('columnheader').nth(2)).toContainText('Component hidden')
+      await expect(dialog.getByRole('checkbox', { name: 'Differences only' })).toBeDisabled()
+      await expect(font.getByRole('cell')).toHaveText(['18px', '—'])
+      await use(button('Close'))
+      await expect(dialog).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
+    test('圖層比較可預覽沿用指定的原始 CSS 宣告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'reference-card',
+              type: 'section',
+              name: 'Morning card',
+              content: 'Morning workshop',
+              style: { padding: '12px', 'border-radius': '4px' },
+              responsiveStyles: { mobile: { padding: '1.25rem', 'border-radius': '0.75rem' } },
+            },
+            {
+              id: 'destination-card',
+              type: 'section',
+              name: 'Afternoon card',
+              content: 'Afternoon workshop',
+              style: { padding: '8px', 'border-radius': '3px' },
+              responsiveStyles: { mobile: { padding: '0.5rem' } },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      await use(button(page, 'Select multiple layers'))
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      for (const name of ['Morning card', 'Afternoon card']) {
+        const row = tree.getByRole('treeitem', { name, exact: true })
+        if (touch) await row.tap()
+        else await row.press('Space')
+      }
+      const actions = button(page, 'More layer actions')
+      await use(actions)
+      await use(page.getByRole('menuitem', { name: 'Compare layer styles', exact: true }))
+      const compare = page.getByRole('dialog', { name: 'Compare layer styles', exact: true })
+      const search = compare.getByRole('searchbox', { name: 'Search styles' })
+      await search.fill('padding top')
+      const row = compare.getByRole('rowheader', { name: /^padding-top/ }).locator('..')
+      await expect(row.getByRole('cell')).toHaveText(['20px', '8px'])
+      const sourceAction = button(compare, 'Use styles from “Morning card”')
+      await use(sourceAction)
+      const transfer = page.getByRole('dialog', { name: 'Use layer styles', exact: true })
+      await expect(transfer).toContainText('Apply to “Afternoon card”')
+      await transfer.press('Escape')
+      await expect(sourceAction).toBeFocused()
+      await use(sourceAction)
+      const padding = transfer.getByRole('checkbox', { name: 'padding', exact: true })
+      const radius = transfer.getByRole('checkbox', { name: 'border-radius', exact: true })
+      await expect(padding).toBeChecked()
+      await expect(padding).toHaveAccessibleDescription('1.25rem')
+      await radius.uncheck()
+      const apply = button(transfer, 'Apply styles')
+      await expect(apply).toBeHidden()
+
+      const live = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="destination-card"]')
+      const preview = transfer
+        .frameLocator('iframe[title="Style preview"]')
+        .locator('[data-sigil-id="destination-card"]')
+      const draft = button(transfer, 'Preview changes')
+      await use(draft)
+      await expect(preview).toHaveCSS('padding-top', '20px')
+      await expect(preview).toHaveCSS('border-top-left-radius', '3px')
+      await expect(live).toHaveCSS('padding-top', '8px')
+      await use(button(transfer, 'Back to CSS declarations'))
+      await expect(radius).not.toBeChecked()
+      await use(draft)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('apply-compared-styles-320.png'),
+          animations: 'disabled',
+        })
+      await use(apply)
+
+      await expect(transfer).toBeHidden()
+      await expect(search).toHaveValue('padding top')
+      await expect(row).toHaveCount(0)
+      await expect(live).toHaveCSS('padding-top', '20px')
+      await expect(live).toHaveCSS('border-top-left-radius', '3px')
+      const readDocument = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const expected = structuredClone(before)
+      expected.root.children![1]!.responsiveStyles!.mobile!.padding = '1.25rem'
+      expect(await readDocument()).toEqual(expected)
+      await use(button(compare, 'Close'))
+      await expect(actions).toBeFocused()
+      await expect(
+        tree.getByRole('treeitem', { name: 'Afternoon card', exact: true }),
+      ).toHaveAttribute('aria-selected', 'true')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await readDocument()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('圖層比較可核對斷點兩側並從差異預覽套用原始宣告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'responsive-reference',
+              type: 'section',
+              name: 'Workshop card',
+              content: 'Reserve a place',
+              attributes: { class: 'responsive-workshop' },
+              style: { padding: '12px' },
+              responsiveStyles: {
+                tablet: { padding: '16px' },
+                mobile: { padding: '1.25rem', 'border-radius': '0.75rem' },
+              },
+            },
+            {
+              id: 'responsive-target',
+              type: 'section',
+              name: 'Schedule card',
+              content: 'Check available times',
+              style: { padding: '8px', 'font-size': '16px' },
+              hiddenOn: ['tablet'],
+            },
+          ],
+        })
+        engine.updateStylesheets!(engine.toJSON().stylesheets, [
+          {
+            id: 'workshop',
+            rules:
+              '.responsive-workshop { font-size: 20px; } @media (max-width: 480px) { .responsive-workshop { font-size: 27px; } }',
+          },
+        ])
+        return engine.toJSON()
+      })
+      const liveFrame = page.locator('.sigil-canvas-iframe')
+      const widthOf = (iframe: Locator) =>
+        iframe.evaluate((frame: HTMLIFrameElement) => frame.contentWindow?.innerWidth)
+      const liveWidth = await widthOf(liveFrame)
+      const live = liveFrame.contentFrame().locator('[data-sigil-id="responsive-target"]')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await expect(button(page, 'Desktop')).toHaveAttribute('aria-pressed', 'true')
+      await use(button(page, 'Select multiple layers'))
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      for (const name of ['Workshop card', 'Schedule card']) {
+        const row = tree.getByRole('treeitem', { name, exact: true })
+        if (touch) await row.tap()
+        else await row.press('Space')
+      }
+      await use(button(page, 'More layer actions'))
+      await use(page.getByRole('menuitem', { name: 'Compare layer styles', exact: true }))
+      const compare = page.getByRole('dialog', { name: 'Compare layer styles', exact: true })
+      const search = compare.getByRole('searchbox', { name: 'Search styles' })
+      const device = compare.getByRole('combobox', { name: 'Comparison device' })
+      const cells = (property: string) =>
+        compare
+          .getByRole('rowheader', { name: new RegExp(`^${property}\\b`) })
+          .locator('..')
+          .getByRole('cell')
+      await search.fill('padding top')
+      await expect(device).toHaveValue('live')
+      await expect(cells('padding-top')).toHaveText(['12px', '8px'])
+      await device.selectOption('tablet')
+      await expect(compare).toHaveAccessibleDescription('768 px')
+      await expect(cells('padding-top')).toHaveText(['16px', '—'])
+      await expect(compare.getByRole('columnheader').nth(2)).toContainText('Component hidden')
+      await device.evaluate((select: HTMLSelectElement) => {
+        for (const value of ['desktop', 'tablet', 'mobile']) {
+          select.value = value
+          select.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+      })
+      await expect(compare).toHaveAccessibleDescription('375 px')
+      await expect(cells('padding-top')).toHaveText(['20px', '8px'])
+      await search.fill('font size')
+      const widthDialog = page.getByRole('dialog', { name: 'Comparison width', exact: true })
+      const widthButton = (width: number) => button(compare, `Comparison width (${width} px)`)
+      await use(widthButton(375))
+      const input = widthDialog.getByRole('spinbutton', { name: 'Width (px)', exact: true })
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('375')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('layer-compare-breakpoints-320.png'),
+          animations: 'disabled',
+        })
+      await input.fill('7681')
+      await use(button(widthDialog, 'Apply'))
+      await expect(input).toHaveAttribute('aria-invalid', 'true')
+      await use(button(widthDialog, '481 px · Tablet'))
+      await expect(widthDialog).toBeHidden()
+      await expect(widthButton(481)).toBeFocused()
+      await expect(device).toHaveValue('tablet')
+      await expect(cells('font-size')).toHaveText(['20px', '—'])
+      await use(widthButton(481))
+      await input.fill('480')
+      await use(button(widthDialog, 'Apply'))
+      await expect(widthDialog).toBeHidden()
+      await expect(compare).toHaveAccessibleDescription('480 px')
+      await expect(device).toHaveValue('mobile')
+      await expect(cells('font-size')).toHaveText(['27px', '16px'])
+      await expect(cells('font-size').first().getByRole('button')).toHaveCount(0)
+      const reviewTrigger = button(compare, 'Across widths')
+      const previewHeight = await liveFrame.evaluate(
+        (frame: HTMLIFrameElement) => frame.contentWindow?.innerHeight,
+      )
+      await use(reviewTrigger)
+      const review = page.getByRole('dialog', { name: 'Compare across widths', exact: true })
+      const property = review.getByRole('combobox', { name: 'CSS property', exact: true })
+      const inspect = (width: number, device: string) =>
+        button(review, `Inspect ${width} px · ${device}`)
+      const atWidth = (width: number, device: string) =>
+        inspect(width, device).locator('xpath=ancestor::tr').getByRole('cell')
+      await expect(property).toBeFocused()
+      await expect(property).toHaveValue('font-size')
+      await expect(review.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+      await expect(review.getByText(`Height ${previewHeight} px`, { exact: true })).toBeVisible()
+      await expect(atWidth(480, 'Mobile')).toHaveText(['27px', '16px'])
+      await expect(atWidth(481, 'Tablet')).toHaveText(['20px', 'Hidden'])
+      await expect(atWidth(768, 'Tablet')).toHaveText(['20px', 'Hidden'])
+      await expect(atWidth(769, 'Desktop')).toHaveText(['20px', '16px'])
+      await expect(inspect(480, 'Mobile')).toHaveAttribute('aria-current', 'true')
+      const download = button(review, 'Download TSV')
+      async function readComparisonTsv(artifact?: string) {
+        const ready = page.waitForEvent('download')
+        await use(download)
+        const file = await ready
+        expect(file.suggestedFilename()).toBe('sigil-layer-width-comparison.tsv')
+        if (artifact) await file.saveAs(info.outputPath(artifact))
+        const contents = await readFile((await file.path())!, 'utf8')
+        return contents.replace(/^\uFEFF/, '').split('\r\n')
+      }
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('layer-width-overview-320.png'),
+          animations: 'disabled',
+        })
+      const [header, ...fontRows] = await readComparisonTsv()
+      expect(header).toBe(
+        'Width (px)\tHeight (px)\tDevice\tCSS property\tWorkshop card · Value\tWorkshop card · Status\tSchedule card · Value\tSchedule card · Status\tComparison',
+      )
+      expect(fontRows).toEqual([
+        `480\t${previewHeight}\tMobile\tfont-size\t27px\tMeasurable\t16px\tMeasurable\tDifferent`,
+        `481\t${previewHeight}\tTablet\tfont-size\t20px\tMeasurable\t""\tHidden\tNot compared`,
+        `768\t${previewHeight}\tTablet\tfont-size\t20px\tMeasurable\t""\tHidden\tNot compared`,
+        `769\t${previewHeight}\tDesktop\tfont-size\t20px\tMeasurable\t16px\tMeasurable\tDifferent`,
+      ])
+      await property.selectOption('')
+      await expect(atWidth(480, 'Mobile')).toHaveText(['Measurable', 'Measurable'])
+      const [, ...allRows] = await readComparisonTsv(
+        touch && info.project.name === 'chromium' ? 'layer-width-comparison.tsv' : undefined,
+      )
+      expect(allRows).toContain(
+        `480\t${previewHeight}\tMobile\tpadding-top\t20px\tMeasurable\t8px\tMeasurable\tDifferent`,
+      )
+      expect(allRows.filter((row) => row.startsWith('481\t'))).toEqual([
+        `481\t${previewHeight}\tTablet\t""\t""\tMeasurable\t""\tHidden\tNot compared`,
+      ])
+      expect(allRows.filter((row) => row.endsWith('\tNo differences'))).toEqual([])
+      await property.selectOption('padding-top')
+      await expect(atWidth(769, 'Desktop')).toHaveText(['12px', '8px'])
+      await use(inspect(769, 'Desktop'))
+      await expect(review).toBeHidden()
+      await expect(compare).toHaveAccessibleDescription('769 px')
+      await expect(device).toHaveValue('desktop')
+      await expect(search).toHaveValue('padding-top')
+      await expect(cells('padding-top')).toHaveText(['12px', '8px'])
+      await compare.getByRole('checkbox', { name: 'Differences only' }).check()
+      await device.selectOption('mobile')
+      await expect(compare).toHaveAccessibleDescription('480 px')
+      await use(button(compare, 'Swap columns'))
+      await expect(cells('padding-top')).toHaveText(['8px', '20px'])
+      await expect(search).toHaveValue('padding-top')
+      expect(await compare.evaluate((dialog) => dialog.scrollWidth - dialog.clientWidth)).toBe(0)
+      const difference = button(compare, '20px · Preview padding-top from “Workshop card”')
+      const differenceBox = (await difference.boundingBox())!
+      expect(differenceBox.height).toBeGreaterThanOrEqual(44)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('responsive-layer-compare-320.png'),
+          animations: 'disabled',
+        })
+
+      const readDocument = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      expect(await readDocument()).toEqual(before)
+      expect(await widthOf(liveFrame)).toBe(liveWidth)
+      await use(difference)
+      const transfer = page.getByRole('dialog', { name: 'Use layer styles', exact: true })
+      const preview = transfer.locator('iframe[title="Style preview"]')
+      await expect.poll(() => widthOf(preview)).toBe(480)
+      const draft = preview.contentFrame().locator('[data-sigil-id="responsive-target"]')
+      await expect(draft).toHaveCSS('padding-top', '20px')
+      await expect(draft).toHaveCSS('border-top-left-radius', '0px')
+      await use(button(transfer, 'Back to CSS declarations'))
+      const padding = transfer.getByRole('checkbox', { name: 'padding', exact: true })
+      const radius = transfer.getByRole('checkbox', { name: 'border-radius', exact: true })
+      await expect(padding).toHaveAccessibleDescription('1.25rem')
+      await expect(padding).toBeChecked()
+      await expect(radius).not.toBeChecked()
+      await use(button(transfer, 'Cancel'))
+      await expect(difference).toBeFocused()
+      expect(await readDocument()).toEqual(before)
+      await use(difference)
+      await expect(draft).toHaveCSS('padding-top', '20px')
+      await use(button(transfer, 'Apply styles'))
+      await expect(transfer).toBeHidden()
+      await expect(device).toHaveValue('mobile')
+      await expect(device).toBeFocused()
+      await expect(cells('padding-top')).toHaveCount(0)
+      await expect(live).toHaveCSS('padding-top', '8px')
+      const expected = structuredClone(before)
+      expected.root.children![1]!.responsiveStyles = { mobile: { padding: '1.25rem' } }
+      expect(await readDocument()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(cells('padding-top')).toHaveText(['8px', '20px'])
+      await device.selectOption('desktop')
+      await expect(compare).toHaveAccessibleDescription('769 px')
+      await expect(cells('padding-top')).toHaveText(['8px', '12px'])
+      await device.selectOption('mobile')
+      await expect(widthButton(480)).toBeVisible()
+      await use(widthButton(480))
+      await use(button(widthDialog, 'Use device preset'))
+      await expect(compare).toHaveAccessibleDescription('375 px')
+      await expect(cells('padding-top')).toHaveText(['8px', '20px'])
+      await device.selectOption('live')
+      await expect(compare).toHaveAccessibleDescription(`Desktop · ${liveWidth} px`)
+      await expect(cells('padding-top')).toHaveText(['8px', '12px'])
+      await use(reviewTrigger)
+      await expect(review.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.updateStylesheets!(engine.toJSON().stylesheets, [])
+      })
+      await expect(review.getByRole('status')).toContainText('The page changed')
+      await expect(review.getByRole('table')).toBeHidden()
+      await expect(property).toBeHidden()
+      await expect(download).toBeHidden()
+      await use(button(review, 'Close'))
+      await expect(reviewTrigger).toBeFocused()
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await use(button(compare, 'Close'))
+      await expect(button(page, 'Desktop')).toHaveAttribute('aria-pressed', 'true')
+      await expect(
+        tree.getByRole('treeitem', { name: 'Schedule card', exact: true }),
+      ).toHaveAttribute('aria-selected', 'true')
+      expect(await readDocument()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('可從圖層比較直接調整宣告並保留比較寬度與選取', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&no-justified-text')
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'style-reference',
+              name: 'Workshop card',
+              type: 'section',
+              content: 'Reserve a place',
+              style: { 'font-size': '20px', 'text-align': 'center', padding: '12px' },
+            },
+            {
+              id: 'style-target',
+              name: 'Schedule card',
+              type: 'section',
+              content: 'Check available times',
+              style: { 'font-size': '16px', 'text-align': 'left', padding: '8px' },
+              responsiveStyles: {
+                tablet: { 'font-size': '18px' },
+                mobile: { 'font-size': '26px' },
+              },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Select multiple layers'))
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      for (const name of ['Workshop card', 'Schedule card']) {
+        const row = tree.getByRole('treeitem', { name, exact: true })
+        if (touch) await row.tap()
+        else await row.press('Space')
+      }
+      await use(button(page, 'More layer actions'))
+      await use(page.getByRole('menuitem', { name: 'Compare layer styles', exact: true }))
+      const compare = page.getByRole('dialog', { name: 'Compare layer styles', exact: true })
+      const search = compare.getByRole('searchbox', { name: 'Search styles' })
+      const edit = button(compare, 'Edit styles in Schedule card')
+      await use(
+        button(
+          compare,
+          'Comparison width (' +
+            (await page
+              .locator('.sigil-canvas-iframe')
+              .evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow?.innerWidth)) +
+            ' px)',
+        ),
+      )
+      const widths = page.getByRole('dialog', { name: 'Comparison width', exact: true })
+      await widths.getByRole('spinbutton').fill('416')
+      await use(button(widths, 'Apply'))
+      await expect(compare).toHaveAccessibleDescription('416 px')
+      await search.fill('font size')
+      const font = compare.getByRole('rowheader', { name: /^font-size/ }).locator('..')
+      await expect(font.getByRole('cell')).toHaveText(['20px', '26px'])
+      await use(edit)
+      const editor = page.getByRole('dialog', { name: 'Edit values across devices', exact: true })
+      const mobile = editor.getByRole('textbox', { name: 'Mobile', exact: true })
+      await expect(editor).toHaveAccessibleDescription('Schedule card font-size')
+      await expect(mobile).toBeFocused()
+      await expect(mobile).toHaveValue('26px')
+      await mobile.fill('31px')
+      const live = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="style-target"]')
+      await use(button(editor, 'Preview layout'))
+      const preview = editor.locator('iframe[title="Style preview"]')
+      await expect
+        .poll(() =>
+          preview.evaluate((iframe: HTMLIFrameElement) => iframe.contentWindow?.innerWidth),
+        )
+        .toBe(416)
+      await expect(preview.contentFrame().locator('[data-sigil-id="style-target"]')).toHaveCSS(
+        'font-size',
+        '31px',
+      )
+      await expect(live).toHaveCSS('font-size', '16px')
+      const apply = button(editor, 'Apply device values')
+      if (touch) await expect(apply).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('edit-compared-style-320.png'),
+          animations: 'disabled',
+        })
+      await use(apply)
+      await expect(editor).toBeHidden()
+      await expect(search).toHaveValue('font size')
+      await expect(compare).toHaveAccessibleDescription('416 px')
+      await expect(font.getByRole('cell')).toHaveText(['20px', '31px'])
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const expected = structuredClone(before)
+      expected.root.children![1]!.responsiveStyles!.mobile!['font-size'] = '31px'
+      expect(await read()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(font.getByRole('cell')).toHaveText(['20px', '26px'])
+
+      await search.fill('padding top')
+      await use(edit)
+      const picker = page.getByRole('dialog', { name: 'Choose a CSS property', exact: true })
+      const authored = picker.locator('[role="option"][data-command-id="padding"]')
+      await expect(authored).toContainText('8px')
+      if (touch) await authored.tap()
+      else {
+        const propertySearch = picker.getByRole('combobox', { name: 'Search CSS properties' })
+        const offset = await picker
+          .getByRole('option')
+          .evaluateAll(
+            (options) =>
+              options.findIndex((item) => item.getAttribute('data-command-id') === 'padding') -
+              options.findIndex((item) => item.getAttribute('aria-selected') === 'true'),
+          )
+        for (let step = 0; step < Math.abs(offset); step++)
+          await propertySearch.press(offset > 0 ? 'ArrowDown' : 'ArrowUp')
+        await expect(authored).toHaveAttribute('aria-selected', 'true')
+        await propertySearch.press('Enter')
+      }
+      await expect(editor).toHaveAccessibleDescription('Schedule card padding')
+      await use(button(editor, 'Cancel'))
+      await expect(edit).toBeFocused()
+
+      await search.fill('text align')
+      await use(edit)
+      await expect(editor).toHaveAccessibleDescription('Schedule card text-align')
+      await mobile.fill('justify')
+      await use(button(editor, 'Preview layout'))
+      await expect(editor.getByRole('status')).toContainText(
+        'This page does not allow that style value',
+      )
+      await expect(mobile).toHaveAttribute('aria-invalid', 'true')
+      await use(button(editor, 'Cancel'))
+      await expect(edit).toBeFocused()
+      await use(button(compare, 'Close'))
+      await expect(button(page, 'Desktop')).toHaveAttribute('aria-pressed', 'true')
+      for (const name of ['Workshop card', 'Schedule card'])
+        await expect(tree.getByRole('treeitem', { name, exact: true })).toHaveAttribute(
+          'aria-selected',
+          'true',
+        )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('可跨容器搜尋、更換參照圖層並保留原選取', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'hero', name: 'Hero actions', padding: '10px' },
+            { id: 'footer', name: 'Footer actions', padding: '24px' },
+            { id: 'aside', name: 'Sidebar details', padding: '32px' },
+          ].map(({ id, name, padding }) => ({
+            id,
+            name,
+            type: 'section',
+            children: [
+              {
+                id: id + '-register',
+                name: 'Register',
+                type: 'button',
+                content: 'Reserve a place',
+                style: { padding },
+                ...(id === 'footer' && { locked: true }),
+              },
+            ],
+          })),
+        })
+        engine.select('hero-register')
+      })
+      const selectedId = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getSelection(),
+        )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Search commands', exact: true }))
+      const commands = page.getByRole('dialog', { name: 'Command palette' })
+      await commands.getByRole('combobox').fill('Compare styles with another layer')
+      await use(commands.getByRole('option', { name: 'Compare styles with another layer' }))
+
+      const picker = page.getByRole('dialog', { name: 'Choose a layer to compare' })
+      const query = picker.getByRole('combobox', { name: 'Search layers to compare' })
+      await expect(query).toBeFocused()
+      await query.fill('Footer actions Register')
+      await expect(picker.getByRole('option')).toHaveCount(1)
+      await use(picker.getByRole('option').first())
+
+      const compare = page.getByRole('dialog', { name: 'Compare layer styles' })
+      const search = compare.getByRole('searchbox', { name: 'Search styles' })
+      await search.fill('padding top')
+      const row = compare.getByRole('rowheader', { name: /^padding-top/ }).locator('..')
+      await expect(row.getByRole('cell')).toHaveText(['10px', '24px'])
+      await expect(compare.getByRole('columnheader').nth(2)).toContainText('Footer actions')
+      await expect(
+        compare.getByRole('button', { name: /Edit styles in.*Footer actions/ }),
+      ).toHaveCount(0)
+      await expect(
+        compare.getByRole('button', { name: /Use styles from.*Hero actions/ }),
+      ).toHaveCount(0)
+      await expect(
+        compare.getByRole('button', { name: /Preview padding-top from.*Hero actions/ }),
+      ).toHaveCount(0)
+      await expect(
+        compare.getByRole('button', { name: /Use styles from.*Footer actions/ }),
+      ).toBeVisible()
+      expect(await selectedId()).toBe('hero-register')
+
+      await use(compare.getByRole('button', { name: 'Swap columns', exact: true }))
+      const device = compare.getByRole('combobox', { name: 'Comparison device' })
+      await device.selectOption('mobile')
+      await expect(compare).toHaveAccessibleDescription('375 px')
+      await expect(row.getByRole('cell')).toHaveText(['24px', '10px'])
+      const change = compare.getByRole('button', { name: 'Change reference layer' })
+      if (touch) {
+        const changeBox = (await change.boundingBox())!
+        const swapBox = (await compare.getByRole('button', { name: 'Swap columns' }).boundingBox())!
+        expect(changeBox.height).toBeGreaterThanOrEqual(44 - 0.01)
+        expect(changeBox.y).toBeCloseTo(swapBox.y)
+      }
+      await use(change)
+      await expect(query).toHaveValue('Footer actions Register')
+      await query.press('Escape')
+      await expect(change).toBeFocused()
+      await expect(row.getByRole('cell')).toHaveText(['24px', '10px'])
+      await use(change)
+      await query.fill('Sidebar details Register')
+      await expect(picker.getByRole('option')).toHaveCount(1)
+      await use(picker.getByRole('option').first())
+      await expect(search).toHaveValue('padding top')
+      await expect(device).toHaveValue('mobile')
+      await expect(row.getByRole('cell')).toHaveText(['32px', '10px'])
+      await expect(compare.getByRole('columnheader').nth(1)).toContainText('Sidebar details')
+      expect(await selectedId()).toBe('hero-register')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('compare-across-layers-320.png'),
+          animations: 'disabled',
+        })
+
+      await device.selectOption('live')
+      await use(compare.getByRole('button', { name: /Use styles from.*Sidebar details/ }))
+      const transfer = page.getByRole('dialog', { name: 'Use layer styles' })
+      await expect(transfer).toContainText('Hero actions')
+      await use(transfer.getByRole('button', { name: 'Preview changes', exact: true }))
+      await use(transfer.getByRole('button', { name: 'Apply styles', exact: true }))
+      await expect(row).toHaveCount(0)
+      const live = page.frameLocator('.sigil-canvas-iframe')
+      const source = live.locator('[data-sigil-id="hero-register"]')
+      const reference = live.locator('[data-sigil-id="aside-register"]')
+      await expect(source).toHaveCSS('padding-top', '32px')
+      await expect(reference).toHaveCSS('padding-top', '32px')
+      await use(compare.getByRole('button', { name: 'Close', exact: true }))
+      await expect(compare).toBeHidden()
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(source).toHaveCSS('padding-top', '10px')
+      expect(await selectedId()).toBe('hero-register')
+      await use(page.getByRole('button', { name: 'Search commands', exact: true }))
+      await commands.getByRole('combobox').fill('Compare styles with another layer')
+      await use(commands.getByRole('option', { name: 'Compare styles with another layer' }))
+      await expect(query).toBeFocused()
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.select('aside-register')
+      })
+      await expect(picker).toBeHidden()
+      expect(await selectedId()).toBe('aside-register')
+      expect(errors).toEqual([])
+    })
 
     test('可依寬度搜尋多選操作並一次套用至兩個區塊', async ({ page }, info) => {
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
@@ -124,6 +872,465 @@ for (const touch of [false, true]) {
         return engine.toJSON()
       })
       expect(restored).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('批次尺寸可參照所選圖層，保留響應式單位、自訂草稿與一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 660 })
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const original = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'reference-card',
+              name: 'Morning card',
+              type: 'section',
+              content: 'Morning workshop',
+              style: {
+                width: '70%',
+                'max-width': '24rem',
+                'min-height': '90px',
+                'background-color': '#dbeafe',
+              },
+              responsiveStyles: {
+                tablet: { 'max-width': '20rem' },
+                mobile: { width: '62%', 'min-height': '4rem' },
+              },
+            },
+            {
+              id: 'target-card',
+              name: 'Evening card',
+              type: 'section',
+              content: 'Evening workshop',
+              style: { width: '50%', 'min-height': '85px', 'background-color': '#dcfce7' },
+              responsiveStyles: {
+                mobile: { width: '35%', 'max-width': '100%', 'min-height': '37px' },
+              },
+            },
+            {
+              id: 'protected-card',
+              name: 'Fixed card',
+              type: 'section',
+              content: 'Fixed sizing',
+              style: { 'min-height': '38px' },
+              responsiveStyles: { mobile: { 'inline-size': '84px' } },
+            },
+            {
+              id: 'unselected-card',
+              name: 'Other card',
+              type: 'section',
+              content: 'Other session',
+              style: { width: '40%' },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      await use(button(page, 'Select multiple layers'))
+      for (const name of ['Morning card', 'Evening card', 'Fixed card'])
+        await use(tree.getByRole('treeitem', { name, exact: true }), 'Space')
+      const actions = button(page, 'More layer actions')
+      const title = 'Adjust size for selected layers'
+      const dialog = page.getByRole('dialog', { name: title, exact: true })
+      const apply = button(dialog, 'Apply size')
+      const preview = button(dialog, 'Preview size')
+      async function openSize() {
+        await use(actions)
+        await use(page.getByRole('menuitem', { name: title, exact: true }))
+      }
+      await openSize()
+      const source = dialog.getByRole('combobox', { name: 'Size source' })
+      const manualWidth = dialog.getByRole('textbox', { name: 'Width', exact: true })
+      const width = dialog.getByRole('checkbox', { name: 'Width', exact: true })
+      const maxWidth = dialog.getByRole('checkbox', { name: 'Maximum width', exact: true })
+      const minHeight = dialog.getByRole('checkbox', { name: 'Minimum height', exact: true })
+      await manualWidth.fill('155')
+      await source.selectOption('protected-card')
+      await expect(width).toBeDisabled()
+      await expect(width).toHaveAccessibleDescription('Unavailable')
+      await expect(apply).toBeDisabled()
+      await source.selectOption('reference-card')
+      await expect(width).toBeChecked()
+      await expect(width).toHaveAccessibleDescription('62%')
+      await expect(maxWidth).toHaveAccessibleDescription('20rem')
+      await expect(maxWidth).not.toBeChecked()
+      await expect(minHeight).toHaveAccessibleDescription('4rem')
+      await expect(dialog.getByRole('checkbox', { name: 'Inherit from wider device' })).toBeHidden()
+      await use(minHeight, 'Space')
+      await source.selectOption('')
+      await expect(manualWidth).toHaveValue('155')
+      await source.selectOption('reference-card')
+      await expect(minHeight).toBeChecked()
+      await expect(dialog.getByText('1 layer will change', { exact: true })).toBeVisible()
+      await expect(
+        dialog.getByText('Other CSS declarations control size on 1 layer.', { exact: true }),
+      ).toBeVisible()
+      const review = dialog.getByText('Review selected layers', { exact: true })
+      await use(review)
+      await expect(dialog.getByText('Reference layer kept', { exact: true })).toBeVisible()
+      await expect(preview).toBeInViewport({ ratio: 1 })
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      await use(review)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('layer-size-reference-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(preview)
+      await use(button(dialog, 'Compare both'))
+      const snapshot = (side: 'Before' | 'After') =>
+        dialog.locator(`iframe[title="${side}"]`).evaluate((frame: HTMLIFrameElement) => {
+          const target = frame.contentDocument?.querySelector<HTMLElement>(
+            '[data-sigil-style-preview-target]',
+          )
+          return (
+            target && [
+              target.dataset.sigilId,
+              target.style.width,
+              target.style.maxWidth,
+              target.style.minHeight,
+            ]
+          )
+        })
+      await expect.poll(() => snapshot('Before')).toEqual(['target-card', '35%', '100%', '37px'])
+      await expect.poll(() => snapshot('After')).toEqual(['target-card', '62%', '100%', '4rem'])
+      const back = button(dialog, 'Back to size settings')
+      await expect(back).toBeInViewport({ ratio: 1 })
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      if (touch) expect((await back.boundingBox())!.y).toBe((await apply.boundingBox())!.y)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('layer-size-reference-preview-320.png'),
+          animations: 'disabled',
+        })
+      }
+      const live = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      expect(await live()).toEqual(original)
+      await use(back)
+      await expect(source).toHaveValue('reference-card')
+      await expect(minHeight).toBeChecked()
+      await use(preview)
+      await expect.poll(() => snapshot('After')).toEqual(['target-card', '62%', '100%', '4rem'])
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      const expected = structuredClone(original)
+      const target = expected.root.children!.find(({ id }) => id === 'target-card')!
+      target.responsiveStyles!.mobile = { width: '62%', 'max-width': '100%', 'min-height': '4rem' }
+      expect(await live()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await live()).toEqual(original)
+
+      await openSize()
+      await source.selectOption('reference-card')
+      await use(preview)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('reference-card', { responsiveStyles: { mobile: { width: '55%' } } })
+      })
+      await expect(apply).toBeDisabled()
+      await expect(
+        dialog.getByRole('status').filter({ hasText: 'Reopen to review the current layout.' }),
+      ).toBeVisible()
+      expect((await live()).root.children?.find(({ id }) => id === 'target-card')).toEqual(
+        original.root.children?.find(({ id }) => id === 'target-card'),
+      )
+      await use(button(dialog, 'Cancel'))
+      await openSize()
+      await source.selectOption('reference-card')
+      await expect(width).toHaveAccessibleDescription('55%')
+      await use(button(dialog, 'Cancel'))
+      expect(errors).toEqual([])
+    })
+
+    test('可沿用所選卡片的內外距，逐邊預覽並保留原有設定', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 660 })
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const original = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'spacing-reference',
+              name: 'Morning card',
+              type: 'section',
+              content: 'Morning workshop',
+              style: {
+                padding: '4% 12px 2rem 8px',
+                margin: '2em auto 3% -4px',
+                'background-color': '#dbeafe',
+              },
+              responsiveStyles: {
+                tablet: { 'padding-right': '1.25rem', 'margin-left': '-8px' },
+                mobile: { 'padding-top': '11px', 'margin-bottom': '9px' },
+              },
+            },
+            {
+              id: 'spacing-target',
+              name: 'Evening card',
+              type: 'section',
+              content: 'Evening workshop',
+              style: { padding: '20px', margin: '5px 6px 7px 8px', 'background-color': '#dcfce7' },
+              responsiveStyles: {
+                mobile: { padding: '6px 10px 14px 18px', margin: '4px 3px 2px 1px', color: 'navy' },
+              },
+            },
+            {
+              id: 'spacing-unselected',
+              name: 'Other card',
+              type: 'section',
+              content: 'Other session',
+              style: { margin: '6px' },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      await use(button(page, 'Select multiple layers'))
+      for (const name of ['Morning card', 'Evening card'])
+        await use(tree.getByRole('treeitem', { name, exact: true }), 'Space')
+      const title = 'Adjust spacing for selected layers'
+      await use(button(page, 'More layer actions'))
+      await use(page.getByRole('menuitem', { name: title, exact: true }))
+      const dialog = page.getByRole('dialog', { name: title, exact: true })
+      const property = dialog.getByRole('combobox', { name: 'Spacing type' })
+      const source = dialog.getByRole('combobox', { name: 'Spacing source' })
+      const manual = dialog.getByRole('textbox', { name: 'Top', exact: true })
+      const top = dialog.getByRole('checkbox', { name: 'Top', exact: true })
+      const right = dialog.getByRole('checkbox', { name: 'Right', exact: true })
+      const bottom = dialog.getByRole('checkbox', { name: 'Bottom', exact: true })
+      const left = dialog.getByRole('checkbox', { name: 'Left', exact: true })
+      const preview = button(dialog, 'Preview spacing')
+      const back = button(dialog, 'Back to spacing settings')
+      const apply = button(dialog, 'Apply spacing')
+      await manual.fill('17')
+      await source.selectOption('spacing-reference')
+      await expect(top).toHaveAccessibleDescription('11px')
+      await expect(right).toHaveAccessibleDescription('1.25rem')
+      await expect(bottom).toHaveAccessibleDescription('2rem')
+      await expect(left).toHaveAccessibleDescription('8px')
+      await expect(dialog.getByRole('checkbox', { name: 'Inherit from wider device' })).toBeHidden()
+      await use(top, 'Space')
+      await use(bottom, 'Space')
+      await property.selectOption('margin')
+      await expect(source).toHaveValue('spacing-reference')
+      await expect(right).toHaveAccessibleDescription('auto')
+      await expect(left).toHaveAccessibleDescription('-8px')
+      await expect(top).not.toBeChecked()
+      await expect(bottom).not.toBeChecked()
+      await use(preview)
+      await use(button(dialog, 'Compare both'))
+      const snapshot = (side: 'Before' | 'After', property: 'margin' | 'padding') =>
+        dialog.locator(`iframe[title="${side}"]`).evaluate((frame: HTMLIFrameElement, property) => {
+          const target = frame.contentDocument?.querySelector<HTMLElement>(
+            '[data-sigil-style-preview-target]',
+          )
+          return (
+            target && [
+              target.dataset.sigilId,
+              ...['top', 'right', 'bottom', 'left'].map((edge) =>
+                target.style.getPropertyValue(`${property}-${edge}`),
+              ),
+            ]
+          )
+        }, property)
+      await expect
+        .poll(() => snapshot('Before', 'margin'))
+        .toEqual(['spacing-target', '4px', '3px', '2px', '1px'])
+      await expect
+        .poll(() => snapshot('After', 'margin'))
+        .toEqual(['spacing-target', '4px', 'auto', '2px', '-8px'])
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      await use(back)
+      await property.selectOption('padding')
+      await source.selectOption('')
+      await expect(manual).toHaveValue('17')
+      await source.selectOption('spacing-reference')
+      await expect(right).toBeChecked()
+      await expect(left).toBeChecked()
+      await expect(top).not.toBeChecked()
+      const review = dialog.getByText('Review selected layers', { exact: true })
+      await use(review)
+      await expect(dialog.getByText('Reference layer kept', { exact: true })).toBeVisible()
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      await use(review)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('spacing-reference-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(preview)
+      await expect
+        .poll(() => snapshot('Before', 'padding'))
+        .toEqual(['spacing-target', '6px', '10px', '14px', '18px'])
+      await expect
+        .poll(() => snapshot('After', 'padding'))
+        .toEqual(['spacing-target', '6px', '1.25rem', '14px', '8px'])
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('spacing-reference-preview-320.png'),
+          animations: 'disabled',
+        })
+      }
+      const live = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      expect(await live()).toEqual(original)
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      const expected = structuredClone(original)
+      const target = expected.root.children!.find(({ id }) => id === 'spacing-target')!
+      Object.assign(target.responsiveStyles!.mobile!, {
+        'padding-right': '1.25rem',
+        'padding-left': '8px',
+      })
+      expect(await live()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await live()).toEqual(original)
+      expect(errors).toEqual([])
+    })
+
+    test('可同批沿用內距與外距，各自勾選、預覽並一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 660 })
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const original = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'combined-reference',
+              name: 'Morning card',
+              type: 'section',
+              content: 'Morning workshop',
+              style: {
+                padding: '6px 24px 14px 8px',
+                margin: '2px auto 24px -4px',
+                width: '70%',
+                'background-color': '#dbeafe',
+              },
+              responsiveStyles: {
+                tablet: { 'padding-left': '2rem' },
+                mobile: { 'margin-bottom': '10px' },
+              },
+            },
+            ...['Evening card', 'Weekend card', 'Other card'].map((name, index) => ({
+              id: `combined-card-${index}`,
+              name,
+              type: 'section',
+              content: name,
+              style: { padding: '20px', margin: '2px 8px 7px', 'background-color': '#dcfce7' },
+              responsiveStyles: {
+                mobile: { padding: '8px 10px', 'margin-top': '3px', color: 'navy' },
+              },
+            })),
+          ],
+        })
+        return engine.toJSON()
+      })
+      const layers = page.getByRole('tree', { name: 'Layers', exact: true })
+      await use(button(page, 'Select multiple layers'))
+      for (const name of ['Morning card', 'Evening card', 'Weekend card'])
+        await use(layers.getByRole('treeitem', { name, exact: true }), 'Space')
+      await use(button(page, 'More layer actions'))
+      const title = 'Adjust spacing for selected layers'
+      await use(page.getByRole('menuitem', { name: title, exact: true }))
+      const dialog = page.getByRole('dialog', { name: title, exact: true })
+      const source = dialog.getByRole('combobox', { name: 'Spacing source' })
+      const property = dialog.getByRole('combobox', { name: 'Spacing type' })
+      const combined = property.locator('option[value=both]')
+      await expect(combined).toHaveJSProperty('disabled', true)
+      await property.selectOption('margin')
+      await source.selectOption('combined-reference')
+      await expect(combined).toHaveJSProperty('disabled', false)
+      await property.selectOption('both')
+      const padding = dialog.getByRole('group', { name: 'Padding', exact: true })
+      const margin = dialog.getByRole('group', { name: 'Margin', exact: true })
+      const side = (group: Locator, name: string) =>
+        group.getByRole('checkbox', { name, exact: true })
+      await expect(side(padding, 'Left')).toHaveAccessibleDescription('2rem')
+      await expect(side(margin, 'Right')).toHaveAccessibleDescription('auto')
+      await expect(side(margin, 'Bottom')).toHaveAccessibleDescription('10px')
+      await use(side(padding, 'Top'), 'Space')
+      await use(side(padding, 'Bottom'), 'Space')
+      await use(side(margin, 'Top'), 'Space')
+      await use(side(margin, 'Left'), 'Space')
+      await source.selectOption('')
+      await expect(property).toHaveValue('margin')
+      await expect(combined).toHaveJSProperty('disabled', true)
+      await expect(dialog.getByRole('textbox', { name: 'Top', exact: true })).toBeVisible()
+      await source.selectOption('combined-reference')
+      await property.selectOption('both')
+      await expect(side(padding, 'Bottom')).not.toBeChecked()
+      await expect(side(margin, 'Bottom')).toBeChecked()
+      await expect(side(margin, 'Left')).not.toBeChecked()
+      await expect(side(padding, 'Left')).toBeChecked()
+      await expect(dialog.getByText('2 layers will change', { exact: true })).toBeVisible()
+      const preview = button(dialog, 'Preview spacing')
+      const apply = button(dialog, 'Apply spacing')
+      await expect(preview).toBeInViewport({ ratio: 1 })
+      await use(preview)
+      await use(button(dialog, 'Compare both'))
+      const styleDifferences = button(dialog, 'Style differences')
+      await expect(styleDifferences).toBeEnabled()
+      await use(styleDifferences)
+      const changes = dialog.getByRole('region', { name: 'Style differences', exact: true })
+      await expect(
+        changes.getByRole('row', { name: /^padding-left/ }).getByRole('cell'),
+      ).toHaveText(['10px', '32px'])
+      await expect(
+        changes.getByRole('row', { name: /^margin-bottom/ }).getByRole('cell'),
+      ).toHaveText(['7px', '10px'])
+      await expect(changes.getByRole('row', { name: /^padding-top/ })).toHaveCount(0)
+      await expect(changes.getByRole('row', { name: /^margin-left/ })).toHaveCount(0)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('combined-spacing-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button(changes, 'Close style differences'))
+      const live = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      expect(await live()).toEqual(original)
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      const expected = structuredClone(original)
+      for (const target of expected.root.children!.slice(1, 3)) {
+        Object.assign(target.responsiveStyles!.mobile!, {
+          'padding-right': '24px',
+          'padding-left': '2rem',
+          'margin-right': 'auto',
+          'margin-bottom': '10px',
+        })
+      }
+      expect(await live()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await live()).toEqual(original)
       expect(errors).toEqual([])
     })
 
@@ -1027,7 +2234,8 @@ test('mobile cards preview and apply selected padding sides in one undoable chan
   await setBatchPreviewWidth(dialog, 900)
   await expect(latePreview).toHaveCSS('padding-top', '22px')
   await expect(latePreview).toHaveCSS('padding-left', '24px')
-  await expect(dialog.getByText('Afternoon card', { exact: true })).toBeVisible()
+  const previewTarget = dialog.getByRole('status').getByText('Afternoon card', { exact: true })
+  await expect(previewTarget).toBeVisible()
   await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.setLocale('zh'))
   const translated = page.getByRole('dialog', { name: '批次調整內外距', exact: true })
   await expect(button(translated, '套用後')).toHaveAttribute('aria-pressed', 'true')
@@ -1043,7 +2251,7 @@ test('mobile cards preview and apply selected padding sides in one undoable chan
   await expect(button(dialog, 'Preview width (900 px)')).toBeVisible()
   await expect(button(dialog, 'Before')).toBeFocused()
   await expect(button(dialog, 'Actual size')).toHaveAttribute('aria-pressed', 'true')
-  await expect(dialog.getByText('Afternoon card', { exact: true })).toBeVisible()
+  await expect(previewTarget).toBeVisible()
   await previewDevice.selectOption('mobile')
   await expect(button(dialog, 'Preview width (430 px)')).toBeVisible()
   await button(dialog, 'After').press('Enter')
@@ -2365,6 +3573,132 @@ async function routeCropImages(page: Page) {
   )
 }
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 圖源交換' : '桌面圖源交換', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 760 }, hasTouch: touch })
+
+    test('交換畫布正在使用的圖片圖源，可預覽並一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await routeCropImages(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      await expect(frame.getByRole('heading', { name: 'Morning session' })).toBeVisible()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (host: Page | Locator, name: string) =>
+        host.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const gallery = cropFixture()
+      findNode(gallery, 'detail-picture')!.children!.splice(1, 0, {
+        id: 'detail-tablet',
+        type: 'section',
+        tagName: 'source',
+        attributes: {
+          'data-mobile-image': 'v1',
+          media: responsiveImageSourceMedia.tablet,
+          srcset: '/batch-crop-tablet.svg',
+        },
+      })
+      await page.evaluate((fixture) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert(engine.getTree().id, fixture)
+        engine.select('wide-print')
+      }, gallery)
+      await use(button(page, 'Search commands'))
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      await palette.getByRole('combobox').fill('Select matching layers')
+      await use(palette.getByRole('option', { name: 'Select matching layers', exact: true }))
+      const group = page.getByRole('group', { name: 'Canvas selection' })
+      const actions = button(group, 'Layer actions')
+      const dialog = page.getByRole('dialog', { name: 'Swap image sources', exact: true })
+      const cancel = button(dialog, 'Cancel')
+      const apply = button(dialog, 'Apply swap')
+      const first = frame.locator('[data-sigil-id="wide-print"]')
+      const second = frame.locator('[data-sigil-id="detail-print"]')
+      const source = frame.locator('source[data-sigil-id="detail-mobile"]')
+      const read = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+        )
+      const original = await read()
+
+      async function openSwap() {
+        await use(actions)
+        await use(page.getByRole('menuitem', { name: 'Swap image sources', exact: true }))
+      }
+      await openSwap()
+      await expect(cancel).toBeFocused()
+      const firstReview = dialog.locator('article').filter({ hasText: '版畫主圖' })
+      const secondReview = dialog.locator('article').filter({ hasText: '版畫細節照片' })
+      await expect(firstReview.getByText('Default source', { exact: true })).toBeVisible()
+      await expect(secondReview.getByText('Mobile source', { exact: true })).toBeVisible()
+      const after = (card: Locator) =>
+        card.locator('figure').filter({ hasText: 'After swap' }).locator('img')
+      await expect(after(firstReview)).toHaveAttribute('src', /batch-crop-detail\.svg$/)
+      await expect(after(secondReview)).toHaveAttribute('src', /batch-crop-print\.webp$/)
+      await expect(after(firstReview)).toHaveJSProperty('naturalHeight', 600)
+      expect(await read()).toEqual(original)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(touch ? 'image-swap-320.png' : 'image-swap-desktop.png')
+        await dialog.screenshot({ path, animations: 'disabled' })
+        await info.attach('image source swap', { path, contentType: 'image/png' })
+      }
+      const actionBox = (await apply.boundingBox())!
+      expect(Math.min(actionBox.width, actionBox.height) + 0.001).toBeGreaterThanOrEqual(44)
+      if (touch) await use(cancel)
+      else await cancel.press('Escape')
+      await expect(dialog).toBeHidden()
+      await expect(actions).toBeFocused()
+      expect(await read()).toEqual(original)
+
+      await openSwap()
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(group.getByRole('status')).toHaveText('Swapped the two image sources')
+      await expect(first).toHaveAttribute('src', '/batch-crop-detail.svg')
+      await expect(first).toHaveAttribute('alt', '版畫主圖')
+      await expect(first).toHaveCSS('object-position', '20% 75%')
+      await expect(second).toHaveAttribute('src', '/batch-crop-print.webp')
+      await expect(second).toHaveAttribute('alt', '版畫細節照片')
+      await expect(source).toHaveAttribute('srcset', '/batch-crop-print.webp')
+      const swapped = structuredClone(original)
+      findNode(swapped, 'wide-print')!.attributes!.src = '/batch-crop-detail.svg'
+      findNode(swapped, 'detail-mobile')!.attributes!.srcset = '/batch-crop-print.webp'
+      expect(await read()).toEqual(swapped)
+      await expect
+        .poll(() => second.evaluate((element: HTMLImageElement) => element.currentSrc))
+        .toMatch(/batch-crop-print\.webp$/)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect.poll(read).toEqual(original)
+      await expect(first).toHaveAttribute('src', '/batch-crop-print.webp')
+      await expect(source).toHaveAttribute('srcset', '/batch-crop-detail.svg')
+      if (!touch) {
+        await use(button(page, 'Tablet'))
+        await openSwap()
+        await expect(secondReview.getByText('Tablet source', { exact: true })).toBeVisible()
+        await expect(after(firstReview)).toHaveAttribute('src', /batch-crop-tablet\.svg$/)
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update('crop-note', { content: 'Reviewed workshop description' })
+        })
+        await expect(dialog.getByRole('alert')).toHaveText(
+          'The images or canvas changed. Reopen the swap.',
+        )
+        await expect(apply).toBeDisabled()
+        await expect(first).toHaveAttribute('src', '/batch-crop-print.webp')
+        await expect(frame.locator('source[data-sigil-id="detail-tablet"]')).toHaveAttribute(
+          'srcset',
+          '/batch-crop-tablet.svg',
+        )
+        await use(cancel)
+        await expect(dialog).toBeHidden()
+      }
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('批次編輯圖片替代文字可跨篩選保留草稿並一次復原', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await routeCropImages(page)
@@ -2852,6 +4186,94 @@ test('批次裁切同層圖片可比較前後並一次復原', async ({ page }, 
   expect(errors).toEqual([])
 })
 
+test.describe('320 px 批次文字對齊', () => {
+  test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+
+  test('可預覽對齊、保留優先宣告並一次復原', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
+    const button = (name: string) => page.getByRole('button', { name, exact: true })
+    await button('Mobile').tap()
+    const before = await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      const heading = (id: string, content: string, alignment: string): ComponentNode => ({
+        id,
+        type: 'text',
+        tagName: 'h2',
+        content,
+        style: { 'text-align': alignment, 'font-size': '20px' },
+      })
+      engine.update(engine.getTree().id, {
+        children: [
+          heading('open-session', 'Opening', 'left'),
+          heading('workshop-session', 'Workshop', 'left'),
+          heading('protected-session', 'Protected', 'right !important'),
+        ],
+      })
+      engine.select('open-session')
+      return engine.toJSON()
+    })
+    const canvas = page.frameLocator('.sigil-canvas-iframe')
+    const opening = canvas.getByRole('heading', { name: 'Opening', exact: true })
+    const workshop = canvas.getByRole('heading', { name: 'Workshop', exact: true })
+    const protectedHeading = canvas.getByRole('heading', { name: 'Protected', exact: true })
+    await expect(protectedHeading).toHaveCSS('text-align', 'right')
+    await button('Search commands').tap()
+    const palette = page.getByRole('dialog', { name: 'Command palette' })
+    await palette.getByRole('combobox').fill('Select matching layers')
+    await palette.getByRole('option', { name: 'Select matching layers', exact: true }).tap()
+    const actions = page
+      .getByRole('group', { name: 'Canvas selection' })
+      .getByRole('button', { name: 'Layer actions' })
+    const dialog = page.getByRole('dialog', { name: 'Apply typography preset', exact: true })
+    const preset = dialog.getByRole('combobox', { name: 'Typography preset' })
+    const apply = dialog.getByRole('button', { name: 'Apply typography', exact: true })
+    async function openTypography() {
+      await actions.tap()
+      await page.getByRole('menuitem', { name: 'Apply typography preset', exact: true }).tap()
+    }
+    await openTypography()
+    await preset.selectOption('custom')
+    const alignment = dialog.getByRole('combobox', { name: 'Text alignment', exact: true })
+    await expect(alignment).toHaveValue('')
+    await alignment.selectOption('center')
+    await expect(dialog.getByRole('status')).toHaveText(
+      '2 layers will change · One layer will keep its protected alignment.',
+    )
+    await expect(opening).toHaveCSS('text-align', 'left')
+    await dialog.getByRole('button', { name: 'Preview typography', exact: true }).tap()
+    await expect
+      .poll(() => typographyPreview(dialog, 'text-align'))
+      .toEqual({
+        id: 'open-session',
+        value: 'center',
+      })
+    if (info.project.name === 'chromium') await screenshot(page, info, 'batch-text-alignment-320')
+    await apply.tap()
+    await expect(opening).toHaveCSS('text-align', 'center')
+    await expect(workshop).toHaveCSS('text-align', 'center')
+    await expect(protectedHeading).toHaveCSS('text-align', 'right')
+    await expect(opening).toHaveCSS('font-size', '20px')
+
+    await openTypography()
+    await preset.selectOption('inherit')
+    await dialog.getByRole('checkbox', { name: 'Text alignment', exact: true }).check()
+    await apply.tap()
+    await expect(opening).toHaveCSS('text-align', 'left')
+    const undo = () =>
+      page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.undo()
+        return engine.toJSON()
+      })
+    await undo()
+    await expect(opening).toHaveCSS('text-align', 'center')
+    await expect(workshop).toHaveCSS('text-align', 'center')
+    expect(await undo()).toEqual(before)
+    expect(errors).toEqual([])
+  })
+})
+
 test('批次套用手機文字排版，略過相同樣式並單步復原', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const title = (id: string, content: string, style: Record<string, string>, locked = false) => ({
@@ -3045,6 +4467,7 @@ test('批次套用手機文字排版，略過相同樣式並單步復原', async
   await expect(originalTalk).toHaveCSS('line-height', '22.5px')
   await expect(updatedTalk).toHaveCSS('line-height', '27px')
   const styleDifferences = dialog.getByRole('button', { name: '樣式差異', exact: true })
+  await expect(styleDifferences).toBeEnabled()
   await styleDifferences.press('Enter')
   const differencePanel = dialog.getByRole('region', { name: '樣式差異', exact: true })
   const lineHeight = differencePanel.getByRole('row', { name: /^line-height/ })
@@ -3294,6 +4717,142 @@ test('從畫布指定同名卡片，檢查容器的搜尋、篩選與方向鍵�
   await expect(button(page, '復原')).toBeDisabled()
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 切換搜尋範圍' : '鍵盤切換搜尋範圍', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 740 }, hasTouch: touch })
+    test('從搜尋結果直接搜尋所在容器並返回整頁', async ({ page }, info) => {
+      const errors = await openActivity(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const showFilters = panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ })
+      await pickOnCanvas(page, node(page, 'title'), touch ? 'tap' : 'click')
+      const selected = frame(page).locator('[data-sigil-selected="1"]')
+      await expect(selected).toHaveAttribute('data-sigil-id', 'title')
+      if (touch) await use(button(page, '圖層／設定'))
+      const search = query(page)
+      await search.fill('報名')
+      if (touch) await use(showFilters)
+      await kind(page).selectOption('link')
+      if (touch) await use(showFilters)
+      await expect.poll(() => ids(results(page))).toEqual(['link-0', 'link-1'])
+
+      const action = panel(page).locator('[data-layer-container-for="link-1"]')
+      await expect(action).toHaveAccessibleName(/搜尋「報名」所在容器.*體驗卡/)
+      if (touch) {
+        const box = (await action.boundingBox())!
+        // Firefox can return a fractional bounding box for a 44 px control.
+        expect(Math.min(box.height, box.width)).toBeGreaterThanOrEqual(44 - 0.001)
+        if (info.project.name === 'chromium') {
+          await page.screenshot({
+            path: info.outputPath('search-result-container-320.png'),
+            animations: 'disabled',
+          })
+        }
+      } else {
+        await search.press('ArrowDown')
+        await results(page).first().press('ArrowDown')
+        await expect(results(page).last()).toBeFocused()
+        await results(page).last().press('Tab')
+        await expect(action).toBeFocused()
+      }
+      await use(action)
+      await expectCardNumber(page, 2)
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('報名')
+      await expect.poll(() => ids(results(page))).toEqual(['link-1'])
+      await expect(action).toHaveCount(0)
+      await expect(selected).toHaveAttribute('data-sigil-id', 'title')
+
+      await use(button(panel(page), '搜尋整頁'))
+      await expect(search).toBeFocused()
+      await expect.poll(() => ids(results(page))).toEqual(['link-0', 'link-1'])
+      await expect(action).toBeVisible()
+      await expect(button(page, '存檔')).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+
+    test('從巢狀容器直接搜尋指定上層並保留條件與選取', async ({ page }, info) => {
+      const doc = structuredClone(draft)
+      const card = doc.root.children![2]!
+      const [title, note, link] = card.children!
+      card.children = [
+        title!,
+        {
+          id: 'sign-up-info',
+          type: 'section',
+          name: '報名資訊',
+          children: [
+            note!,
+            {
+              id: 'sign-up-actions',
+              type: 'section',
+              name: '報名按鈕區',
+              style: { padding: '16px' },
+              children: [link!],
+            },
+          ],
+        },
+        {
+          id: 'other-registration',
+          type: 'text',
+          tagName: 'a',
+          content: '現場報名',
+          attributes: { href: '#visit' },
+        },
+      ]
+      const errors = await openActivity(page, doc)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await pickOnCanvas(page, node(page, 'sign-up-actions'), touch ? 'tap' : 'click', true)
+      const selected = frame(page).locator('[data-sigil-selected="1"]')
+      await expect(selected).toHaveCount(1)
+      const selection = await selected.getAttribute('data-sigil-id')
+      if (touch) await use(button(page, '圖層／設定'))
+      await use(button(panel(page), '搜尋此容器'))
+      const search = query(page)
+      await expect(search).toHaveAccessibleDescription(/報名按鈕區/)
+      await search.fill('報名')
+      if (touch) await use(panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ }))
+      await kind(page).selectOption('link')
+      if (touch) await use(panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ }))
+      await expect.poll(() => ids(results(page))).toEqual(['link-1'])
+
+      const parents = button(panel(page), '搜尋上層')
+      if (touch) {
+        expect((await parents.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await parents.tap()
+      } else await parents.press('ArrowDown')
+      const menu = page.getByRole('menu', { name: '搜尋上層', exact: true })
+      const ancestors = menu.getByRole('menuitem')
+      await expect(ancestors).toHaveText([
+        '版畫工作室開放日 › 體驗卡 (2/2) › 報名資訊',
+        '版畫工作室開放日 › 體驗卡 (2/2)',
+      ])
+      if (!touch) {
+        await expect(ancestors.first()).toBeFocused()
+        await ancestors.first().press('Escape')
+        await expect(menu).toBeHidden()
+        await expect(parents).toBeFocused()
+        await parents.press('Enter')
+      }
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('search-parent-container-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(ancestors.last())
+      await expect(menu).toBeHidden()
+      await expect(parents).toBeHidden()
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('報名')
+      await expect(search).toHaveAccessibleDescription(/體驗卡 .*2\/2/)
+      await expect.poll(() => ids(results(page))).toEqual(['link-1', 'other-registration'])
+      await expect(selected).toHaveAttribute('data-sigil-id', selection!)
+      await expect(button(page, '存檔')).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
@@ -3705,6 +5264,121 @@ for (const touch of [false, true]) {
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 隱藏來源' : '鍵盤隱藏來源', () => {
     test.use({ viewport: { width: touch ? 320 : 1440, height: 820 }, hasTouch: touch })
+
+    test('依目前裝置找出獨有與隱藏的圖層，並保留容器範圍', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const link = (id: string, text: string): ComponentNode => ({
+          id,
+          type: 'text',
+          tagName: 'a',
+          content: text,
+          attributes: { href: '#' + id },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'wide-registration',
+              type: 'section',
+              name: 'Wide registration',
+              hiddenOn: ['tablet', 'mobile'],
+              children: [link('desktop-ticket', 'Desktop ticket')],
+            },
+            {
+              id: 'central-registration',
+              type: 'section',
+              style: { visibility: 'hidden' },
+              children: [
+                {
+                  ...link('tablet-ticket', 'Tablet ticket'),
+                  responsiveStyles: {
+                    tablet: { visibility: 'visible' },
+                    mobile: { visibility: 'hidden' },
+                  },
+                },
+              ],
+            },
+            {
+              id: 'compact-registration',
+              type: 'section',
+              name: 'Compact registration',
+              style: { display: 'none' },
+              responsiveStyles: { mobile: { display: 'block' } },
+              children: [link('mobile-ticket', 'Mobile ticket')],
+            },
+            {
+              ...link('obsolete-ticket', 'Obsolete ticket'),
+              attributes: { href: '#obsolete', hidden: '' },
+            },
+            link('shared-ticket', 'Shared ticket'),
+          ],
+        })
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const state = panel(page).getByRole('combobox', { name: 'Layer state' })
+      const listedIds = () => expect.poll(() => ids(results(page)))
+      if (touch) await use(button(panel(page), 'Filters'))
+      await kind(page).selectOption('link')
+      await query(page).fill('ticket')
+      await state.selectOption('onlyVisibleHere')
+      await listedIds().toEqual(['desktop-ticket'])
+
+      await use(button(page, 'Tablet'))
+      await listedIds().toEqual(['tablet-ticket'])
+      await use(button(page, 'Mobile'))
+      await listedIds().toEqual(['mobile-ticket'])
+      await expect(panel(page).locator('.sigil-layer-search-status')).toContainText('Mobile')
+      await use(
+        panel(page).getByRole('button', { name: /^Search the container for “Mobile ticket”/ }),
+      )
+      await expect(button(panel(page), 'Search entire page')).toBeVisible()
+      await use(button(page, 'Tablet'))
+      await listedIds().toEqual([])
+      await expect(query(page)).toHaveValue('ticket')
+      await use(button(panel(page), 'Search entire page'))
+      await listedIds().toEqual(['tablet-ticket'])
+      await expect(state).toHaveValue('onlyVisibleHere')
+
+      await state.selectOption('hiddenHere')
+      await use(button(page, 'Mobile'))
+      await listedIds().toEqual(['desktop-ticket', 'tablet-ticket', 'obsolete-ticket'])
+      await expect(panel(page).locator('[data-layer-result="desktop-ticket"]')).toContainText(
+        'Hidden on Mobile by “Wide registration”',
+      )
+      await expect(panel(page).locator('[data-layer-result="obsolete-ticket"]')).toContainText(
+        'Hidden on Mobile',
+      )
+      if (touch) {
+        await use(button(panel(page), 'Filters (2)'))
+        await expect(
+          button(panel(page), 'Remove layer state filter “Hidden on this device”'),
+        ).toBeVisible()
+        await screenshot(page, info, 'device-visibility-filter-320')
+      }
+      await use(
+        button(
+          panel(page),
+          'Go to “Wide registration”, the visibility source for “Desktop ticket”',
+        ),
+      )
+      await expect(
+        page.getByRole('treeitem', { name: 'Wide registration', exact: true }),
+      ).toBeFocused()
+      await use(button(page, 'Back to search results'))
+      if (touch)
+        await expect(
+          button(panel(page), 'Remove layer state filter “Hidden on this device”'),
+        ).toBeVisible()
+      else await expect(state).toHaveValue('hiddenHere')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('wide-registration', { hiddenOn: ['tablet'] })
+      })
+      await listedIds().toEqual(['tablet-ticket', 'obsolete-ticket'])
+      expect(errors).toEqual([])
+    })
 
     test('受上層隱藏的圖層會隨裝置更新並可跳到來源', async ({ page }, info) => {
       const errors = await prepareDemo(page)

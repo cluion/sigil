@@ -13,6 +13,7 @@ import {
 import { addPhoto, listPhotos, localPhotoSize, PhotoError } from './local-photos'
 import { createLocalTemplates } from './local-templates'
 import { decodeDraft, encodeDraft } from './photo-draft'
+import { createDraftLayerClipboard } from './draft-layer-clipboard'
 import { currentDraftName, draftKey, listDraftLinkPages, mountDraftNavigation } from './local-pages'
 import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
 import {
@@ -33,6 +34,7 @@ const coverUrl = new URL('../../examples/laravel/public/workshop-printmaking.web
 const feedback = document.getElementById('draft-feedback')!
 const conflictAction = document.getElementById('copy-conflict')!
 const templateStatus = document.getElementById('template-status')!
+const clipboardStatus = document.getElementById('layer-clipboard-status')!
 const status = document.getElementById('page-status')!
 const workspaceTitle = document.getElementById('workspace-title')!
 let savedJSON: string | null = null
@@ -120,13 +122,32 @@ async function openActivity(): Promise<void> {
     document.getElementById('storage-guide')!.hidden = true
   }
   const coverBlock = () => blockImage(coverUrl)
+  const layerClipboard = createDraftLayerClipboard(
+    () => window.sessionStorage,
+    () => workspaceLabel || savedTitle,
+    (message) => {
+      clipboardStatus.textContent = message
+      clipboardStatus.hidden = !message
+    },
+  )
+  await layerClipboard.restore()
   const app = createApp({
     mount: '#sigil-root',
     doc,
     selectionPinStorageKey: draftKey(pageName),
     colorPinStorageKey: 'activity-demo',
     workspaceSessionStorageKey: draftKey(pageName),
+    layerClipboard: layerClipboard.clipboard,
     store,
+    commands: [
+      {
+        id: 'switch-local-draft',
+        label: '快速切換草稿',
+        paletteCategory: 'workspace',
+        shortcut: 'mod+alt+o',
+        run: () => drafts.openSwitcher(),
+      },
+    ],
     linkPages: { list: (signal) => listDraftLinkPages(pageName, signal) },
     templates: createLocalTemplates((missing) => {
       const [first] = missing
@@ -150,6 +171,8 @@ async function openActivity(): Promise<void> {
     acceptsStyleDeclaration,
     acceptsTypographyValue,
     assets: {
+      pinStorageKey: 'activity-photo-library',
+      recentStorageKey: 'activity-photo-library',
       async list() {
         const cover = {
           id: 'workshop-cover',
@@ -245,7 +268,7 @@ async function openActivity(): Promise<void> {
       device === 'desktop' || device === 'tablet' || device === 'mobile' ? device : undefined,
     )
   }
-  mountDraftNavigation(
+  const drafts = mountDraftNavigation(
     app,
     pageName,
     (name) => JSON.stringify(createActivityDocument(name ?? activityTemplateTitle, coverUrl)),
@@ -253,7 +276,11 @@ async function openActivity(): Promise<void> {
       workspaceLabel = label
       showTitle()
     },
+    layerClipboard.finishPending,
   )
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) void layerClipboard.restore()
+  })
 }
 
 document.getElementById('reload-page')!.addEventListener('click', () => location.reload())

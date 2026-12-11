@@ -1,10 +1,11 @@
-import { createId, findNode, type Engine } from '@cluion/sigil-core'
+import { createId, findNode, type Engine, type ReactiveI18n } from '@cluion/sigil-core'
 import {
   canvasViewportScale,
   getCanvasTargetVisibility,
   revealCanvasTarget,
 } from './canvas-visibility.js'
 import { iframeClientPoint } from './canvas-overlay-geometry.js'
+import { scrollCanvasAncestors } from './canvas-scroll.js'
 import { uiText } from './i18n.js'
 import { componentDisplayName, type ComponentDisplayNameOptions } from './component-name.js'
 
@@ -27,12 +28,41 @@ export const editingPickers = new WeakMap<
   ) => { close(): void; refresh(): void; locate(element: Element): boolean } | undefined
 >()
 
-const arrowSteps = new Map<string, 'nextNode' | 'previousNode' | 'parentNode' | 'firstChild'>([
+type PickerStep = 'nextNode' | 'previousNode' | 'parentNode' | 'firstChild'
+const arrowSteps = new Map<string, PickerStep>([
   ['ArrowDown', 'nextNode'],
   ['ArrowUp', 'previousNode'],
   ['ArrowLeft', 'parentNode'],
   ['ArrowRight', 'firstChild'],
 ])
+
+const hierarchyLabels = {
+  browse: ['逐層選取', 'Browse hierarchy'],
+  parent: ['父元件', 'Parent'],
+  child: ['子元件', 'Child'],
+  edit: ['編輯此元件', 'Edit component'],
+  hint: [
+    '點一下畫布標出元件，再選擇層級或編輯。',
+    'Tap a component, then choose its layer or edit it.',
+  ],
+} as const
+
+const hierarchyStyles = `
+.sigil-preview-pick-controls:not([hidden]),
+.sigil-preview-pick-steps:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:4px;}
+.sigil-preview-pick-controls {margin-block-start:5px;}
+.sigil-preview-pick-controls button {
+  box-sizing:border-box;min-block-size:44px;min-inline-size:44px;max-inline-size:100%;
+  padding:4px 8px;border:1px solid #a5b4fc;border-radius:5px;background:#303569;color:#fff;
+  font:inherit;white-space:normal;overflow-wrap:anywhere;touch-action:manipulation;
+  cursor:pointer;pointer-events:auto;
+}
+.sigil-preview-pick-controls button[aria-expanded=true],
+.sigil-preview-pick-controls .sigil-preview-pick-edit {background:#eef2ff;color:#202448;}
+.sigil-preview-pick-controls button[aria-disabled=true] {opacity:.55;cursor:default;}
+.sigil-preview-pick-controls button:focus-visible {outline:2px solid #fff;outline-offset:-3px;}
+.sigil-preview-pick-controls :is(button[aria-expanded=true],.sigil-preview-pick-edit):focus-visible {outline-color:#202448;}
+`
 
 export function createPreviewPicker(
   container: HTMLElement,
@@ -49,6 +79,7 @@ export function createPreviewPicker(
   let frameTabIndex: string | null = null
   let frameAriaHidden: string | null = null
   let usingKeyboard = false
+  let browsing = false
   let pointerX: number | undefined
   let pointerY: number | undefined
   const badge = overlay.ownerDocument.createElement('div')
@@ -61,7 +92,57 @@ export function createPreviewPicker(
   label.style.cssText = 'display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'
   const hint = overlay.ownerDocument.createElement('span')
   hint.id = 'sigil-pick-hint-' + createId()
-  badge.append(label, hint)
+  const controls = overlay.ownerDocument.createElement('div')
+  controls.className = 'sigil-preview-pick-controls'
+  controls.hidden = true
+  const steps = overlay.ownerDocument.createElement('div')
+  steps.className = 'sigil-preview-pick-steps'
+  steps.id = 'sigil-pick-steps-' + createId()
+  steps.hidden = true
+  const toggle = control(() => {
+    browsing = !browsing
+    translate()
+  })
+  toggle.setAttribute('aria-controls', steps.id)
+  const parent = control(() => stepTo('parentNode'))
+  const child = control(() => stepTo('firstChild'))
+  const edit = control(confirm)
+  edit.className = 'sigil-preview-pick-edit'
+  const style = overlay.ownerDocument.createElement('style')
+  style.textContent = hierarchyStyles
+  steps.append(parent, child, edit)
+  controls.append(toggle, steps)
+  badge.append(style, label, hint, controls)
+  badge.addEventListener('keydown', (event) => {
+    if (arrowSteps.has(event.key)) keydown(event)
+  })
+
+  function control(select: () => void): HTMLButtonElement {
+    const button = overlay.ownerDocument.createElement('button')
+    button.type = 'button'
+    button.addEventListener('click', () => {
+      if (active && !getSession?.() && button.getAttribute('aria-disabled') !== 'true') select()
+    })
+    return button
+  }
+
+  function translateHierarchy(key: keyof typeof hierarchyLabels) {
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
+      overlay.ownerDocument.documentElement.lang
+    return uiText(
+      i18n,
+      'canvas.pick_hierarchy_' + key,
+      hierarchyLabels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
+    )
+  }
+
+  function updateHierarchy() {
+    if (!browsing) return
+    parent.setAttribute('aria-disabled', String(!candidate || !adjacent('parentNode')))
+    child.setAttribute('aria-disabled', String(!candidate || !adjacent('firstChild')))
+    edit.setAttribute('aria-disabled', String(!candidate))
+  }
 
   function mark(element: Element | null, refresh = false): void {
     if (candidate === element && !refresh) return
@@ -69,13 +150,15 @@ export function createPreviewPicker(
     candidate = null
     label.textContent = ''
     const id = element?.getAttribute('data-sigil-id')
-    if (!element || !id || !element.isConnected || element.ownerDocument !== iframe.contentDocument)
-      return
-    const name = describe(id)
-    if (!name) return
-    candidate = element
-    element.setAttribute('data-sigil-preview-candidate', '')
-    label.textContent = name
+    if (element && id && element.isConnected && element.ownerDocument === iframe.contentDocument) {
+      const name = describe(id)
+      if (name) {
+        candidate = element
+        element.setAttribute('data-sigil-preview-candidate', '')
+        label.textContent = name
+      }
+    }
+    updateHierarchy()
   }
 
   function describe(id: string) {
@@ -147,13 +230,24 @@ export function createPreviewPicker(
       'aria-label',
       session?.title() ?? uiText(i18n, 'canvas.pick_component', '選取元件來編輯'),
     )
+    controls.hidden = !!session
+    steps.hidden = !browsing
+    toggle.setAttribute('aria-expanded', String(browsing))
+    if (!session) {
+      toggle.textContent = translateHierarchy('browse')
+      parent.textContent = translateHierarchy('parent')
+      child.textContent = translateHierarchy('child')
+      edit.textContent = translateHierarchy('edit')
+    }
     hint.textContent =
       session?.hint() ??
-      uiText(
-        i18n,
-        'canvas.pick_hint',
-        '點選元件，或用 ↑↓ 切換、←→ 選取父子元件，Enter 編輯，Esc 取消',
-      )
+      (browsing
+        ? translateHierarchy('hint')
+        : uiText(
+            i18n,
+            'canvas.pick_hint',
+            '點選元件，或用 ↑↓ 切換、←→ 選取父子元件，Enter 編輯，Esc 取消',
+          ))
     mark(candidate, true)
   }
 
@@ -170,6 +264,7 @@ export function createPreviewPicker(
     if (activeNext === active) return
     active = activeNext
     usingKeyboard = false
+    browsing = false
     if (active) {
       frameTabIndex = iframe.getAttribute('tabindex')
       frameAriaHidden = iframe.getAttribute('aria-hidden')
@@ -227,25 +322,12 @@ export function createPreviewPicker(
     const doc = iframe.contentDocument
     const win = iframe.contentWindow
     if (!doc || !win) return false
-    const root = doc.scrollingElement ?? doc.documentElement
     const scale = canvasViewportScale(container)
-    dx /= scale
-    dy /= scale
-    const initialX = dx
-    const initialY = dy
-    // The picker shields embedded documents and controls. Scroll their enclosing ports from inside out.
-    for (let el = target; el && el !== root && (dx || dy); el = el.parentElement) {
-      const style = win.getComputedStyle(el)
-      const x = dx && el.scrollWidth > el.clientWidth && /auto|scroll|overlay/.test(style.overflowX)
-      const y =
-        dy && el.scrollHeight > el.clientHeight && /auto|scroll|overlay/.test(style.overflowY)
-      if (!x && !y) continue
-      const left = el.scrollLeft
-      const top = el.scrollTop
-      el.scrollBy({ left: x ? dx : 0, top: y ? dy : 0, behavior: 'instant' })
-      dx -= el.scrollLeft - left
-      dy -= el.scrollTop - top
-    }
+    const initialX = dx / scale
+    const initialY = dy / scale
+    const remainder = scrollCanvasAncestors(target, initialX, initialY)
+    dx = remainder.x
+    dy = remainder.y
     if (dx || dy) {
       const left = win.scrollX
       const top = win.scrollY
@@ -273,8 +355,6 @@ export function createPreviewPicker(
       event.shiftKey
     )
       return
-    const doc = iframe.contentDocument
-    if (!doc?.body) return
     if (event.key === 'Enter' || event.key === ' ') {
       event.preventDefault()
       event.stopPropagation()
@@ -285,10 +365,21 @@ export function createPreviewPicker(
     if (!step) return
     event.preventDefault()
     event.stopPropagation()
+    stepTo(step)
+  }
+
+  function adjacent(step: PickerStep): Element | null {
+    const doc = iframe.contentDocument
+    if (!doc?.body) return null
     const walk = walker(doc)
     if (candidate?.isConnected && candidate.ownerDocument === doc) walk.currentNode = candidate
     const next = walk[step]() as Element | null
-    if (next && next !== doc.body) {
+    return next === doc.body ? null : next
+  }
+
+  function stepTo(step: PickerStep): void {
+    const next = adjacent(step)
+    if (next) {
       usingKeyboard = true
       mark(next)
       if (candidate) revealCanvasTarget(container, iframe, candidate, 'reveal-offscreen')
@@ -296,9 +387,10 @@ export function createPreviewPicker(
   }
 
   function point(x: number, y: number, pick = false) {
+    if (browsing && !pick) return
     usingKeyboard = false
     mark(atPoint(x, y)?.closest(component) ?? null)
-    if (pick) confirm()
+    if (pick && !browsing) confirm()
   }
 
   function pointerMove(event: PointerEvent): void {
@@ -320,6 +412,10 @@ export function createPreviewPicker(
     atPoint,
     scroll,
     active: () => active,
+    hasFocus: () => {
+      const focused = overlay.ownerDocument.activeElement
+      return focused === overlay || badge.contains(focused)
+    },
     point,
     pointerMove,
     locate(element: Element): boolean {

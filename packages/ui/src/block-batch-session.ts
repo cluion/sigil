@@ -1,5 +1,9 @@
 import type { BlockBatchDraft } from './block-batch-dialog.js'
-import { isOrderedListStart, type PastedTextBlock } from './block-text-import.js'
+import {
+  isOrderedListStart,
+  pastedTableAlignments,
+  type PastedTextBlock,
+} from './block-text-import.js'
 import { isViewportWidth } from './viewport-width.js'
 
 interface TemplateCopyEdit {
@@ -31,6 +35,32 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function isTextBlock(value: unknown): value is PastedTextBlock {
   if (!isRecord(value)) return false
+  if ('table' in value) {
+    const { table, headers, rows, alignments, spreadsheetFormat } = value
+    return (
+      !('text' in value) &&
+      !('listTag' in value) &&
+      typeof table === 'string' &&
+      !!table.trim() &&
+      (spreadsheetFormat === undefined ||
+        spreadsheetFormat === 'tsv' ||
+        spreadsheetFormat === 'csv') &&
+      Array.isArray(headers) &&
+      headers.length > 0 &&
+      headers.every((name) => typeof name === 'string' && !!name.trim()) &&
+      Array.isArray(rows) &&
+      rows.length > 0 &&
+      rows.every(
+        (row) =>
+          Array.isArray(row) &&
+          row.length === headers.length &&
+          row.every((cell) => typeof cell === 'string'),
+      ) &&
+      Array.isArray(alignments) &&
+      alignments.length === headers.length &&
+      alignments.every((align) => pastedTableAlignments.some((allowed) => allowed === align))
+    )
+  }
   if (value.listTag === 'ul' || value.listTag === 'ol')
     return (
       Array.isArray(value.items) &&
@@ -55,7 +85,9 @@ function isItem(value: unknown): value is BatchSessionItem {
     return (
       typeof value.markdown === 'boolean' &&
       typeof value.category === 'string' &&
-      isTextBlock(value.block)
+      isTextBlock(value.block) &&
+      (!('table' in value.block) ||
+        value.markdown === (value.block.spreadsheetFormat === undefined))
     )
   return (
     value.kind === 'block' &&

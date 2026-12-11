@@ -83,23 +83,23 @@ test('Studio 色覺模擬會改變實際像素，Esc 復原試看且匯出內容
   await page.goto('/')
   await seed(page)
   const exported = await exportState(page)
-  await expect(button(page, '色覺模擬')).toBeHidden()
+  await expect(button(page, '閱讀模擬')).toBeHidden()
   await button(page, '預覽').press('Enter')
   await expectColor(page, [255, 0, 0])
 
-  const menu = page.getByRole('menu', { name: '色覺模擬', exact: true })
+  const menu = page.getByRole('menu', { name: '閱讀模擬', exact: true })
   const option = (name: string) => menu.getByRole('menuitem', { name, exact: true })
-  await button(page, '色覺模擬').press('Enter')
+  await button(page, '閱讀模擬').press('Enter')
   await expect(option('原始色彩')).toBeFocused()
   await page.keyboard.press('ArrowDown')
   await expect(option('紅色盲')).toBeFocused()
   await expectColor(page, [109, 95, 0])
   await page.keyboard.press('Escape')
   await expect(menu).toBeHidden()
-  await expect(button(page, '色覺模擬')).toBeFocused()
+  await expect(button(page, '閱讀模擬')).toBeFocused()
   await expectColor(page, [255, 0, 0])
 
-  let selected = '色覺模擬'
+  let selected = '閱讀模擬'
   for (const [mode, color] of [
     ['綠色盲', [163, 144, 0]],
     ['藍色盲', [255, 0, 15]],
@@ -107,17 +107,17 @@ test('Studio 色覺模擬會改變實際像素，Esc 復原試看且匯出內容
   ] as const) {
     await button(page, selected).press('Enter')
     await option(mode).click()
-    selected = `色覺模擬 · ${mode}`
+    selected = `閱讀模擬 · ${mode}`
     await expect(button(page, selected)).toBeFocused()
     await expectColor(page, [...color])
   }
   expect(await exportState(page)).toEqual(exported)
 
   await button(page, '編輯').press('Enter')
-  await expect(button(page, '色覺模擬')).toBeHidden()
+  await expect(button(page, '閱讀模擬')).toBeHidden()
   await expectColor(page, [255, 0, 0])
   await button(page, '預覽').press('Enter')
-  await expect(button(page, '色覺模擬')).toBeVisible()
+  await expect(button(page, '閱讀模擬')).toBeVisible()
   expect(errors).toEqual([])
 })
 
@@ -129,7 +129,7 @@ test.describe('SDK 320 px 觸控', () => {
     await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
     await seed(page)
     await button(page, 'Preview').tap()
-    const name = 'Color vision simulation'
+    const name = 'Reading simulation'
     const menu = page.getByRole('menu', { name, exact: true })
     const trigger = button(page, name)
     await expect(trigger).toBeInViewport({ ratio: 1 })

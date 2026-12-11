@@ -23,8 +23,15 @@ import {
 export const gapEditorCss = `
 ${gapHandleCss}
 .sigil-guide-gap-form { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; pointer-events:auto; }
-.sigil-guide-gap-form > :is(p,footer,fieldset) { grid-column:1/-1; }
+.sigil-guide-gap-form > :is(p,footer,fieldset,details) { grid-column:1/-1; }
+.sigil-guide-gap-options { grid-column:1/-1; display:flex; align-items:flex-start; flex-wrap:wrap; gap:4px 8px; }
+.sigil-guide-gap-options details { flex:1 1 9rem; min-inline-size:0; }
+.sigil-guide-gap-options details[open] { flex-basis:100%; }
+.sigil-guide-gap-options button[aria-disabled=true] { opacity:.7; cursor:default; }
 .sigil-guide-gap-form p { color:var(--sigil-color-muted,#475569); }
+.sigil-guide-gap-form p[role=alert] { color:inherit; }
+.sigil-guide-gap-more summary {box-sizing:border-box;min-block-size:44px;padding:10px 6px;cursor:pointer;}
+.sigil-guide-gap-more[open] > button {margin-block-start:6px;}
 .sigil-guide-gap-presets { min-inline-size:0; border:0; margin:0; padding:0; }
 .sigil-guide-gap-presets legend { position:absolute; inline-size:1px; block-size:1px; padding:0; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 .sigil-guide-gap-preset-scope { display:flex; align-items:center; gap:8px; margin-block-end:4px; }
@@ -63,8 +70,15 @@ const copy = {
     'Drag or use the arrow keys. Hold Shift to adjust by 10 px.',
   ],
   apply: ['套用間距', 'Apply gaps'],
+  apply_and_recheck: ['套用並重測', 'Apply and recheck'],
   cancel: ['取消', 'Cancel'],
   inherit: ['預覽沿用上層', 'Preview inherited gaps'],
+  suggest: ['試排建議間距', 'Try suggested gap'],
+  suggestion_failed: [
+    '建議值未達間距目標。可手動調整列距或欄距。',
+    'The suggestion did not reach the spacing target. Adjust the row or column gap manually.',
+  ],
+  more_options: ['更多間距選項', 'More gap options'],
   clear: ['預覽清除間距覆寫', 'Preview clearing gap overrides'],
   edit: ['返回間距編輯', 'Back to gap settings'],
   inherited: [
@@ -84,6 +98,12 @@ const copy = {
 type GapProperty = 'row-gap' | 'column-gap'
 type Gaps = Partial<Record<GapProperty, string>>
 type TextKey = keyof typeof copy
+
+export interface TouchGapMeasure {
+  minimum: number
+  readGap(): number | undefined
+  returnToCheck?: () => void
+}
 
 export function editableLayoutContainer(
   engine: Engine,
@@ -108,6 +128,7 @@ export function openCanvasGapEditor(
   options: CanvasLayoutEditorOptions,
   iframe: HTMLIFrameElement,
   measuredDirection?: 'x' | 'y',
+  touchSpacing?: TouchGapMeasure,
 ) {
   const { engine, mount, element, device, i18n } = options
   const id = element.dataset.sigilId
@@ -213,7 +234,6 @@ export function openCanvasGapEditor(
       presetButtons.push({ button, value })
     }
   }
-  if (presetButtons.length) form.prepend(presets)
   const note = doc.createElement('p')
   note.setAttribute('role', 'note')
   note.setAttribute('aria-live', 'polite')
@@ -236,8 +256,34 @@ export function openCanvasGapEditor(
   const apply = doc.createElement('button')
   apply.type = 'submit'
   apply.className = 'sigil-btn sigil-btn--primary'
-  apply.textContent = t('apply')
-  footer.append(inherit, cancel, apply)
+  apply.textContent = t(touchSpacing?.returnToCheck ? 'apply_and_recheck' : 'apply')
+  const suggestion = recommendedGap() ? doc.createElement('button') : undefined
+  if (touchSpacing) {
+    const tools = doc.createElement('div')
+    tools.className = 'sigil-guide-gap-options'
+    if (suggestion) {
+      suggestion.type = 'button'
+      suggestion.className = 'sigil-btn sigil-btn--ghost'
+      suggestion.textContent = t('suggest')
+      suggestion.addEventListener('click', trySuggestion)
+      tools.append(suggestion)
+    }
+    if (presetButtons.length || !inherit.hidden) {
+      const more = doc.createElement('details')
+      more.className = 'sigil-guide-gap-more'
+      const summary = doc.createElement('summary')
+      summary.textContent = t('more_options')
+      more.append(summary)
+      if (presetButtons.length) more.append(presets)
+      more.append(inherit)
+      tools.append(more)
+    }
+    if (tools.childElementCount) form.append(tools)
+  } else {
+    if (presetButtons.length) form.prepend(presets)
+    footer.append(inherit)
+  }
+  footer.append(cancel, apply)
   form.append(note, feedback, footer)
 
   function close(restoreFocus = false) {
@@ -292,7 +338,34 @@ export function openCanvasGapEditor(
       button.setAttribute('aria-pressed', String(selected))
     }
   }
-  function update(error?: 'failed' | 'protected') {
+  function recommendedGap() {
+    if (!touchSpacing || !measuredField || inheriting) return
+    const distance = touchSpacing.readGap()
+    if (distance === undefined || distance >= touchSpacing.minimum) return
+    const css = element.ownerDocument
+      .defaultView!.getComputedStyle(element)
+      .getPropertyValue(measuredField.property)
+    const pixels = css === 'normal' ? 0 : css.endsWith('px') ? Number(css.slice(0, -2)) : NaN
+    if (!Number.isFinite(pixels)) return
+    const value = Math.ceil(pixels + touchSpacing.minimum - distance) + 'px'
+    return supported(value) ? value : undefined
+  }
+  function trySuggestion() {
+    if (!touchSpacing || !measuredField || suggestion?.getAttribute('aria-disabled') !== 'false')
+      return
+    if (!draft?.valid()) return close()
+    const value = recommendedGap()
+    if (!value) return update()
+    const { input } = measuredField
+    const before = input.value
+    input.value = value
+    const { gaps } = values()
+    draft.show(gaps)
+    if ((touchSpacing.readGap() ?? -1) >= touchSpacing.minimum) return update()
+    input.value = before
+    update('suggestion_failed')
+  }
+  function update(error?: 'failed' | 'protected' | 'suggestion_failed') {
     if (!draft?.valid()) return close()
     for (const { field } of fields) field.hidden = inheriting
     presets.hidden = inheriting
@@ -307,11 +380,13 @@ export function openCanvasGapEditor(
         .replace('{row}', () => gap(style.rowGap))
         .replace('{column}', () => gap(style.columnGap))
       apply.disabled = false
+      suggestion?.setAttribute('aria-disabled', 'true')
     } else {
       const { gaps, invalid } = values()
       syncPresets()
       draft.show(gaps)
       apply.disabled = invalid || Object.keys(gaps).length === 0
+      if (suggestion) suggestion.setAttribute('aria-disabled', String(invalid || !recommendedGap()))
     }
     keepLayoutPreviewInFrame(element)
     controls.handles?.schedule()
@@ -352,8 +427,10 @@ export function openCanvasGapEditor(
             column: gaps['column-gap'],
           }),
         )
-    if (result === 'applied') close(true)
-    else {
+    if (result === 'applied') {
+      close(true)
+      touchSpacing?.returnToCheck?.()
+    } else {
       inheriting = false
       update(result)
     }
@@ -380,12 +457,17 @@ export function openCanvasGapEditor(
     onClose: () => close(true),
   })
   keepLayoutPreviewInFrame(element)
-  const compact = doc.defaultView?.matchMedia?.('(pointer:coarse),(max-width:520px)').matches
+  const preferPresetFocus = doc.defaultView?.matchMedia?.(
+    '(pointer:coarse),(max-width:520px)',
+  ).matches
   const firstPreset =
     presetButtons.find(({ button }) => button.getAttribute('aria-pressed') === 'true')?.button ??
     presetButtons[0]?.button
   const first =
-    measuredField?.input ?? (compact ? firstPreset : undefined) ?? editable[0]?.input ?? cancel
+    measuredField?.input ??
+    (!touchSpacing && preferPresetFocus ? firstPreset : undefined) ??
+    editable[0]?.input ??
+    cancel
   first.focus({ preventScroll: true })
   return {
     form,

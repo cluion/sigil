@@ -12,7 +12,8 @@ export function spreadsheetTextValue(value: string) {
   return needsSpreadsheetTextPrefix(value) ? "'" + value : value
 }
 
-function formatCell(value: string, delimiter: ',' | '\t') {
+function formatCell(value: string | number, delimiter: ',' | '\t') {
+  if (typeof value === 'number') return String(value)
   const text = spreadsheetTextValue(value)
   // Quote empty cells so trailing blank single-column rows survive import.
   return !text || text.includes(delimiter) || /["\r\n\uFEFF]/.test(text)
@@ -20,13 +21,13 @@ function formatCell(value: string, delimiter: ',' | '\t') {
     : text
 }
 
-function writeRows(rows: Iterable<readonly string[]>, delimiter: ',' | '\t') {
+function writeRows(rows: Iterable<readonly (string | number)[]>, delimiter: ',' | '\t') {
   return Array.from(rows, (row) =>
     row.map((value) => formatCell(value, delimiter)).join(delimiter),
   ).join('\r\n')
 }
 
-export function writeTsvRows(rows: Iterable<readonly string[]>) {
+export function writeTsvRows(rows: Iterable<readonly (string | number)[]>) {
   return writeRows(rows, '\t')
 }
 

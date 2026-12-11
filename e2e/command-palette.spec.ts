@@ -47,6 +47,654 @@ const jumpPage: SigilDoc = {
   },
 }
 
+for (const touch of [false, true]) {
+  test.describe(touch ? 'SDK workspace swatches at 320 px' : 'Studio workspace swatches', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 760 }, hasTouch: touch })
+
+    test('manages workspace swatches from an empty page', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.addInitScript((sdk) => {
+        if (!sdk) {
+          localStorage.setItem(
+            'sigil-demo-activity-v1',
+            JSON.stringify({ version: 1, root: { id: 'swatch-workshop', type: 'section' } }),
+          )
+        }
+        Object.defineProperty(navigator, 'clipboard', {
+          value: {
+            writeText: async (value: string) => {
+              if (sdk) throw new Error('Clipboard unavailable')
+              sessionStorage.setItem('workspace-swatch-copy', value)
+            },
+          },
+        })
+      }, touch)
+      await page.goto(
+        touch ? '/fixtures/viewport-sdk.html?sections&color-pin-scope=manager-test' : '/activity/',
+      )
+      const prepareBlank = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: [] })
+          engine.select(null)
+        })
+      if (touch) await prepareBlank()
+      const lang = (en: string, zh: string) => (touch ? en : zh)
+      const entry = page.getByRole('button', {
+        name: lang('Search commands', '搜尋指令'),
+        exact: true,
+      })
+      const commands = page.getByRole('dialog', {
+        name: lang('Command palette', '指令面板'),
+        exact: true,
+      })
+      const manager = page.getByRole('dialog', {
+        name: lang('Workspace swatches', '工作區色票'),
+        exact: true,
+      })
+      const use = (control: Locator) =>
+        touch ? control.tap({ timeout: 10_000 }) : control.press('Enter', { timeout: 10_000 })
+      const button = (en: string, zh: string) =>
+        manager.getByRole('button', { name: lang(en, zh), exact: true })
+      const guide = page.getByRole('region', { name: lang('Start your page', '開始編排頁面') })
+      async function openManager() {
+        await use(entry)
+        const name = lang('Manage workspace swatches', '管理工作區色票')
+        await commands.getByRole('combobox').fill(name)
+        const command = commands.getByRole('option', { name, exact: true })
+        await expect(command).toBeEnabled()
+        await use(command)
+        await expect(manager).toBeVisible()
+      }
+      await expect(guide).toBeVisible()
+      await openManager()
+      const newColor = manager.getByRole('textbox', {
+        name: lang('New CSS color', '新增 CSS 色值'),
+        exact: true,
+      })
+      await expect(newColor).toBeFocused()
+      await expect(
+        manager.getByText(lang('No pinned swatches yet.', '尚未釘選色彩。')),
+      ).toBeVisible()
+      const pin = button('Pin current color', '釘選目前色彩')
+      await newColor.fill('var(--brand)')
+      await expect(pin).toBeDisabled()
+      await newColor.fill('#245c6f')
+      if (touch) await use(pin)
+      else await newColor.press('Enter')
+      await expect(button('Copy color #245c6f', '複製色值 #245c6f')).toBeFocused()
+      await use(button('Name swatch #245c6f', '命名色票 #245c6f'))
+      const nameField = manager.getByRole('textbox', {
+        name: lang('Swatch name for #245c6f', '#245c6f 的色票名稱'),
+        exact: true,
+      })
+      await nameField.fill('Tide Blue')
+      await use(button('Save name', '儲存名稱'))
+      const transfer = button('Import or copy swatches', '匯入或複製色票')
+      await use(transfer)
+      const paste = manager.getByRole('textbox', {
+        name: lang('Paste swatches', '貼上色票'),
+        exact: true,
+      })
+      await paste.fill('珊瑚\t#d46145')
+      await use(button('Import swatches', '匯入色票'))
+      await use(transfer)
+
+      const search = manager.getByRole('searchbox', {
+        name: lang('Search pinned swatches', '搜尋已釘選色彩'),
+        exact: true,
+      })
+      await search.fill('no match')
+      await expect(
+        manager.getByText(lang('No swatch names or colors match.', '找不到相符的色票名稱或色值。')),
+      ).toBeVisible()
+      await search.fill('tide 245')
+      const chosen = button('Copy color Tide Blue · #245c6f', '複製色值 Tide Blue · #245c6f')
+      const accent = button('Copy color 珊瑚 · #d46145', '複製色值 珊瑚 · #d46145')
+      await expect(chosen).toBeVisible()
+      await expect(accent).toBeHidden()
+      await expect(manager.getByText(lang('1 of 2 swatches', '顯示 1 / 2 色'))).toBeVisible()
+      await search.fill('')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('workspace-swatches-320.png') })
+      await use(chosen)
+      if (touch) {
+        const manual = manager.getByRole('textbox', { name: 'Color value', exact: true })
+        await expect(manual).toBeFocused()
+        await expect(manual).toHaveValue('#245c6f')
+        expect(await manual.evaluate((input: HTMLInputElement) => input.selectionEnd)).toBe(7)
+      } else {
+        await expect(manager.getByText('已複製 #245c6f。')).toBeVisible()
+        expect(await page.evaluate(() => sessionStorage.getItem('workspace-swatch-copy'))).toBe(
+          '#245c6f',
+        )
+      }
+      await use(button('Unpin 珊瑚 · #d46145', '取消釘選 珊瑚 · #d46145'))
+      await expect(accent).toHaveCount(0)
+      if (touch) await use(button('Close', '關閉'))
+      else await page.keyboard.press('Escape')
+      await expect(manager).toBeHidden()
+      await expect(entry).toBeFocused()
+      await expect(guide).toBeVisible()
+
+      await page.reload()
+      if (touch) await prepareBlank()
+      await expect(guide).toBeVisible()
+      await openManager()
+      await expect(search).toBeFocused()
+      await expect(chosen).toBeVisible()
+      await expect(accent).toHaveCount(0)
+      await use(button('Close', '關閉'))
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px swatch contrast' : 'Desktop swatch contrast', () => {
+    test.use({ viewport: { width: touch ? 320 : 1280, height: 760 }, hasTouch: touch })
+
+    test('checks workspace color contrast and pins a passing color', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?color-pin-scope=contrast-pair')
+      const use = (target: Locator) => (touch ? target.tap() : target.press('Enter'))
+      await use(page.getByRole('button', { name: 'Search commands', exact: true }))
+      const commands = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      await commands.getByRole('combobox').fill('Manage workspace swatches')
+      await use(commands.getByRole('option', { name: 'Manage workspace swatches', exact: true }))
+      const manager = page.getByRole('dialog', { name: 'Workspace swatches', exact: true })
+      await use(manager.getByRole('button', { name: 'Import or copy swatches', exact: true }))
+      await manager
+        .getByRole('textbox', { name: 'Paste swatches', exact: true })
+        .fill('Fog\t#777777\nPorcelain\t#ffffff\nGlass\trgba(255, 255, 255, 0.5)')
+      await use(manager.getByRole('button', { name: 'Import swatches', exact: true }))
+      const open = manager.getByRole('button', { name: 'Check color contrast', exact: true })
+      await use(open)
+      const comparison = manager.getByRole('region', { name: 'Check color contrast', exact: true })
+      const text = comparison.getByRole('combobox', { name: 'Text color', exact: true })
+      const fill = comparison.getByRole('combobox', { name: 'Background color', exact: true })
+      await expect(text).toBeFocused()
+      await expect(comparison.getByText('21:1', { exact: true })).toBeVisible()
+      await text.selectOption({ label: 'Fog · #777777' })
+      await expect(comparison.getByText('4.47:1', { exact: true })).toBeVisible()
+      await expect(comparison.getByText('Body text falls short of 4.5:1')).toBeVisible()
+      await expect(comparison.getByText('Large text passes (minimum 3:1)')).toBeVisible()
+      const swap = comparison.getByRole('button', { name: 'Swap colors', exact: true })
+      await use(swap)
+      await expect(text).toHaveValue('#ffffff')
+      await expect(fill).toHaveValue('#777777')
+      await use(swap)
+      const tryFill = comparison.getByRole('button', {
+        name: 'Try background color #060606',
+        exact: true,
+      })
+      const restore = comparison.getByRole('button', {
+        name: 'Restore colors before trial',
+        exact: true,
+      })
+      if (touch && info.project.name === 'chromium') {
+        await tryFill.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('swatch-contrast-320.png') })
+      }
+      await use(tryFill)
+      await expect(restore).toBeFocused()
+      await expect(text).toHaveValue('#777777')
+      await expect(
+        comparison.getByRole('textbox', { name: 'Custom background color' }),
+      ).toHaveValue('#060606')
+      await expect(comparison.getByText('4.52:1', { exact: true })).toBeVisible()
+      await expect(comparison.getByText('Body text passes (minimum 4.5:1)')).toBeVisible()
+      await use(restore)
+      await expect(tryFill).toBeFocused()
+      await expect(fill).toHaveValue('#ffffff')
+      await expect(comparison.getByText('4.47:1', { exact: true })).toBeVisible()
+      await use(comparison.getByRole('button', { name: 'Try text color #767676', exact: true }))
+      await expect(comparison.getByText('4.54:1', { exact: true })).toBeVisible()
+      await expect(comparison.getByText('Body text passes (minimum 4.5:1)')).toBeVisible()
+      await use(comparison.getByRole('button', { name: 'Pin text color', exact: true }))
+      await expect(comparison.getByText('Pinned text color #767676.')).toBeVisible()
+
+      const custom = comparison.getByRole('textbox', { name: 'Custom text color', exact: true })
+      await custom.fill('var(--theme-text)')
+      await expect(comparison.getByText('Enter two valid fixed CSS colors.')).toBeVisible()
+      await expect(comparison.getByText('4.54:1', { exact: true })).toHaveCount(0)
+      await custom.fill('black')
+      const glass = 'Glass · rgba(255, 255, 255, 0.5)'
+      await fill.selectOption({ label: glass })
+      const backdrop = comparison.getByRole('combobox', { name: 'Backdrop', exact: true })
+      await expect(backdrop).toHaveValue('white')
+      await expect(comparison.getByText('21:1', { exact: true })).toBeVisible()
+      await backdrop.selectOption('black')
+      await expect(comparison.getByText('5.28:1', { exact: true })).toBeVisible()
+      await custom.fill('rgba(0, 0, 0, 0.5)')
+      await expect(comparison.getByText('2.61:1', { exact: true })).toBeVisible()
+      await expect(comparison.getByText('Body text falls short of 4.5:1')).toBeVisible()
+      await expect(comparison.getByText('Large text falls short of 3:1')).toBeVisible()
+
+      await expect(
+        comparison.getByRole('button', { name: /^Try (?:opaque )?background color/ }),
+      ).toHaveCount(0)
+      await use(comparison.getByRole('button', { name: 'Back to swatches', exact: true }))
+      await expect(open).toBeFocused()
+      await expect(
+        manager.getByRole('button', { name: 'Copy color #767676', exact: true }),
+      ).toBeVisible()
+      await use(open)
+      await expect(backdrop).toHaveValue('black')
+      await expect(fill.locator('option:checked')).toHaveText(glass)
+
+      await custom.fill('black')
+      await fill.selectOption('')
+      const customFill = comparison.getByRole('textbox', { name: 'Custom background color' })
+      await customFill.fill('rgba(0, 0, 0, 0.6)')
+      await backdrop.selectOption('white')
+      await use(
+        comparison.getByRole('button', {
+          name: 'Try background color rgb(24 24 24 / 0.6)',
+          exact: true,
+        }),
+      )
+      await expect(customFill).toHaveValue('rgb(24 24 24 / 0.6)')
+      await expect(custom).toHaveValue('black')
+      await expect(backdrop).toHaveValue('white')
+      await expect(comparison.getByText('Body text passes (minimum 4.5:1)')).toBeVisible()
+      await use(restore)
+      await expect(customFill).toHaveValue('rgba(0, 0, 0, 0.6)')
+
+      await custom.fill('#eeeeee')
+      await customFill.fill('rgba(255, 255, 255, 0.1)')
+      await use(
+        comparison.getByRole('button', {
+          name: 'Try opaque background color #6c6c6c',
+          exact: true,
+        }),
+      )
+      await expect(custom).toHaveValue('#eeeeee')
+      await expect(customFill).toHaveValue('#6c6c6c')
+      await expect(backdrop).toBeHidden()
+      await use(restore)
+      await expect(customFill).toHaveValue('rgba(255, 255, 255, 0.1)')
+      await expect(backdrop).toHaveValue('white')
+      await use(manager.getByRole('button', { name: 'Close', exact: true }))
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px swatch application' : 'Desktop swatch application', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 800 }, hasTouch: touch })
+
+    test('previews and applies a color pair on one device with one undo', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const device = touch ? 'Mobile' : 'Tablet'
+      const layer = touch ? 'mobile' : 'tablet'
+      const otherLayer = touch ? 'tablet' : 'mobile'
+      const use = (control: Locator) =>
+        touch ? control.tap({ timeout: 10_000 }) : control.press('Enter', { timeout: 10_000 })
+      const selectHeading = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('heading'),
+        )
+      const readDoc = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          style: { color: '#183048', 'background-color': '#f3efe8' },
+          responsiveStyles: {
+            tablet: { color: '#777777', 'background-color': '#eeeeee', 'font-size': '22px' },
+            mobile: { color: '#777777', 'background-color': '#eeeeee', 'font-size': '20px' },
+          },
+        })
+      })
+      await use(page.getByRole('button', { name: device, exact: true }))
+      await selectHeading()
+      const before = await readDoc()
+      const heading = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="heading"]')
+      await expect(heading).toHaveCSS('color', 'rgb(119, 119, 119)')
+      const entry = page.getByRole('button', { name: 'Search commands', exact: true })
+      await use(entry)
+      const commands = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      await commands.getByRole('combobox').fill('Manage workspace swatches')
+      await use(commands.getByRole('option', { name: 'Manage workspace swatches', exact: true }))
+      const swatches = page.getByRole('dialog', { name: 'Workspace swatches', exact: true })
+      await use(swatches.getByRole('button', { name: 'Check color contrast', exact: true }))
+      const contrast = swatches.getByRole('region', { name: 'Check color contrast', exact: true })
+      await contrast.getByRole('combobox', { name: 'Text color', exact: true }).selectOption('')
+      await contrast
+        .getByRole('textbox', { name: 'Custom text color', exact: true })
+        .fill('#245c6f')
+      await contrast
+        .getByRole('combobox', { name: 'Background color', exact: true })
+        .selectOption('')
+      await contrast
+        .getByRole('textbox', { name: 'Custom background color', exact: true })
+        .fill('#ffe4cf')
+      const previewEntry = contrast.getByRole('button', {
+        name: 'Preview on selected component',
+        exact: true,
+      })
+      await use(previewEntry)
+      const preview = swatches.getByRole('region', {
+        name: 'Preview color application',
+        exact: true,
+      })
+      const sample = preview.frameLocator('iframe').locator('[data-sigil-id="heading"]')
+      const apply = preview.getByRole('button', { name: 'Apply colors', exact: true })
+      await expect(preview.getByText(`Workshop agenda · ${device}`, { exact: true })).toBeVisible()
+      if (!touch)
+        await expect(
+          preview.getByText('Mobile inherits tablet colors it does not override.'),
+        ).toBeVisible()
+      await expect(apply).toBeEnabled()
+      await expect(sample).toHaveCSS('color', 'rgb(36, 92, 111)')
+      await expect(sample).toHaveCSS('background-color', 'rgb(255, 228, 207)')
+      await expect(heading).toHaveCSS('color', 'rgb(119, 119, 119)')
+      expect(await readDoc()).toEqual(before)
+      await use(preview.getByRole('button', { name: 'Before', exact: true }))
+      await expect(sample).toHaveCSS('color', 'rgb(119, 119, 119)')
+      await expect(apply).toBeDisabled()
+      await use(preview.getByRole('button', { name: 'After', exact: true }))
+      const background = preview.getByRole('checkbox', { name: 'Background color · #ffe4cf' })
+      if (touch) await background.tap()
+      else await background.press('Space')
+      await expect(sample).toHaveCSS('background-color', 'rgb(238, 238, 238)')
+      if (touch) await background.tap()
+      else await background.press('Space')
+      await expect(sample).toHaveCSS('background-color', 'rgb(255, 228, 207)')
+      if (touch && info.project.name === 'chromium') {
+        await apply.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('apply-color-pair-320.png') })
+      }
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select(null),
+      )
+      await expect(apply).toBeDisabled()
+      await expect(
+        preview.getByText('The component or device changed.', { exact: false }),
+      ).toBeVisible()
+      expect(await readDoc()).toEqual(before)
+      await use(preview.getByRole('button', { name: 'Back to contrast check', exact: true }))
+      await selectHeading()
+      await use(previewEntry)
+      await expect(apply).toBeEnabled()
+      await use(apply)
+      await expect(swatches).toBeHidden()
+      await expect(entry).toBeFocused()
+      await expect(heading).toHaveCSS('color', 'rgb(36, 92, 111)')
+      await expect(heading).toHaveCSS('background-color', 'rgb(255, 228, 207)')
+      const after = await readDoc()
+      const updated = after.root.children!.find(({ id }) => id === 'heading')!
+      const original = before.root.children!.find(({ id }) => id === 'heading')!
+      expect(updated.style).toEqual(original.style)
+      expect(updated.responsiveStyles?.[otherLayer]).toEqual(
+        original.responsiveStyles?.[otherLayer],
+      )
+      expect(updated.responsiveStyles?.[layer]).toEqual({
+        ...original.responsiveStyles?.[layer],
+        color: '#245c6f',
+        'background-color': '#ffe4cf',
+      })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await readDoc()).toEqual(before)
+      await expect(heading).toHaveCSS('color', 'rgb(119, 119, 119)')
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('swatch application preserves a higher priority color declaration', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('heading', { style: { 'background-color': '#eeeeee' } })
+    engine.select('heading')
+  })
+  const heading = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="heading"]')
+  await heading.evaluate((el) => {
+    const style = el.ownerDocument.createElement('style')
+    style.textContent = '[data-sigil-id="heading"] { color: #442255 !important; }'
+    el.ownerDocument.head.append(style)
+  })
+  await expect(heading).toHaveCSS('color', 'rgb(68, 34, 85)')
+  await page.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
+  const commands = page.getByRole('dialog', { name: 'Command palette', exact: true })
+  await commands.getByRole('combobox').fill('Manage workspace swatches')
+  await commands
+    .getByRole('option', { name: 'Manage workspace swatches', exact: true })
+    .press('Enter')
+  const swatches = page.getByRole('dialog', { name: 'Workspace swatches', exact: true })
+  await swatches.getByRole('button', { name: 'Check color contrast', exact: true }).press('Enter')
+  await swatches
+    .getByRole('button', { name: 'Preview on selected component', exact: true })
+    .press('Enter')
+  const preview = swatches.getByRole('region', { name: 'Preview color application', exact: true })
+  const foreground = preview.getByRole('checkbox', {
+    name: 'Text color · #000000 · Color cannot be applied',
+  })
+  await expect(foreground).toBeDisabled()
+  await expect(foreground).not.toBeChecked()
+  const sample = preview.frameLocator('iframe').locator('[data-sigil-id="heading"]')
+  await expect(sample).toHaveCSS('color', 'rgb(68, 34, 85)')
+  await expect(sample).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  await preview.getByRole('button', { name: 'Apply colors', exact: true }).press('Enter')
+  await expect(swatches).toBeHidden()
+  await expect(heading).toHaveCSS('color', 'rgb(68, 34, 85)')
+  await expect(heading).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px saved color pairs' : 'Desktop saved color pairs', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 800 }, hasTouch: touch })
+
+    test('saves and restores named color pairs with their backdrop', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&color-pin-scope=saved-pair-test')
+      const use = (control: Locator) =>
+        touch ? control.tap({ timeout: 10_000 }) : control.press('Enter', { timeout: 10_000 })
+      const entry = page.getByRole('button', { name: 'Search commands', exact: true })
+      const commands = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      const swatches = page.getByRole('dialog', { name: 'Workspace swatches', exact: true })
+      const contrast = swatches.getByRole('region', { name: 'Check color contrast', exact: true })
+      const library = swatches.getByRole('region', { name: 'Saved color pairs', exact: true })
+      const text = contrast.getByRole('combobox', { name: 'Text color', exact: true })
+      const fill = contrast.getByRole('combobox', { name: 'Background color', exact: true })
+      const foreground = contrast.getByRole('textbox', { name: 'Custom text color', exact: true })
+      const background = contrast.getByRole('textbox', {
+        name: 'Custom background color',
+        exact: true,
+      })
+      const backdrop = contrast.getByRole('combobox', { name: 'Backdrop', exact: true })
+      const pairs = contrast.getByRole('button', { name: 'Color pairs', exact: true })
+      const goBack = library.getByRole('button', { name: 'Back', exact: true })
+      const name = library.getByRole('textbox', { name: 'Color pair name', exact: true })
+      const save = library.getByRole('button', { name: 'Save color pair', exact: true })
+      const readDoc = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const before = await readDoc()
+
+      async function openSwatches() {
+        await use(entry)
+        await commands.getByRole('combobox').fill('Manage workspace swatches')
+        await use(commands.getByRole('option', { name: 'Manage workspace swatches', exact: true }))
+      }
+      await openSwatches()
+      await use(swatches.getByRole('button', { name: 'Check color contrast', exact: true }))
+      await text.selectOption('')
+      await foreground.fill('#173b54')
+      await fill.selectOption('')
+      await background.fill('rgba(255, 255, 255, 0.45)')
+      await backdrop.selectOption('black')
+      const ratio = contrast.locator('.sigil-swatch-contrast-ratio')
+      await expect(ratio).toHaveText(/^\d+(?:\.\d+)?:1$/)
+      const expectedRatio = await ratio.textContent()
+      await use(pairs)
+      await expect(name).toBeFocused()
+      await expect(save).toBeDisabled()
+      await name.fill('Tide notes')
+      await use(save)
+      await expect(library.getByText('This pair is saved as Tide notes.')).toBeVisible()
+      await expect(save).toBeHidden()
+      await use(goBack)
+      await expect(pairs).toBeFocused()
+      await expect(backdrop).toHaveValue('black')
+      await foreground.fill('#492214')
+      await background.fill('#f6dcab')
+      await use(pairs)
+      await name.fill('Sandstone')
+      await use(save)
+      await expect(library.getByText('This pair is saved as Sandstone.')).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('saved-color-pairs-320.png') })
+      await use(swatches.getByRole('button', { name: 'Close', exact: true }))
+
+      await page.reload()
+      await openSwatches()
+      await use(swatches.getByRole('button', { name: 'Saved color pairs', exact: true }))
+      const oldName = library.getByRole('button', { name: /^Rename Tide notes/ })
+      await use(oldName)
+      const rename = library.getByRole('textbox', { name: 'New color pair name', exact: true })
+      await expect(rename).toBeFocused()
+      await rename.fill('Coastal ink')
+      await use(library.getByRole('button', { name: 'Save name', exact: true }))
+      await expect(library.getByRole('button', { name: /^Rename Coastal ink/ })).toBeFocused()
+      const remove = library.getByRole('button', { name: /^Remove Sandstone/ })
+      await use(remove)
+      await use(library.getByRole('button', { name: 'Cancel', exact: true }))
+      await expect(remove).toBeFocused()
+      await use(remove)
+      await use(library.getByRole('button', { name: 'Remove color pair', exact: true }))
+      await expect(remove).toHaveCount(0)
+      await use(library.getByRole('button', { name: /^Open Coastal ink/ }))
+      await expect(foreground).toHaveValue('#173b54')
+      await expect(background).toHaveValue('rgba(255, 255, 255, 0.45)')
+      await expect(backdrop).toHaveValue('black')
+      await expect(ratio).toHaveText(expectedRatio!)
+      await expect(contrast.getByText('Opened color pair Coastal ink.')).toBeVisible()
+      await use(pairs)
+      await expect(library.getByText('This pair is saved as Coastal ink.')).toBeVisible()
+      await expect(library.getByRole('button', { name: /^Open Sandstone/ })).toHaveCount(0)
+      expect(await readDoc()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('Studio 從工作區配色檢查按 Esc 返回色票與指令入口', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const entry = page.getByRole('button', { name: '搜尋指令', exact: true })
+  await entry.press('Enter')
+  const commands = page.getByRole('dialog', { name: '指令面板', exact: true })
+  await commands.getByRole('combobox').fill('管理工作區色票')
+  await commands.getByRole('option', { name: '管理工作區色票', exact: true }).press('Enter')
+  const manager = page.getByRole('dialog', { name: '工作區色票', exact: true })
+  const open = manager.getByRole('button', { name: '檢查配色對比', exact: true })
+  await open.press('Enter')
+  const panel = manager.getByRole('region', { name: '檢查配色對比', exact: true })
+  await expect(panel.getByText('21:1', { exact: true })).toBeVisible()
+  await expect(panel.getByText('一般文字達標（最低 4.5:1）')).toBeVisible()
+  await panel.getByRole('button', { name: '返回色票', exact: true }).focus()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await expect(open).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(manager).toBeHidden()
+  await expect(entry).toBeFocused()
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? 'SDK 窄版指令提示' : 'Studio 指令提示', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 740 }, hasTouch: touch })
+    test('搜尋貼上會說明剪貼簿條件，複製後即可執行', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate((doc) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: doc.root.children })
+        }, jumpPage)
+      } else {
+        await page.addInitScript((doc) => {
+          localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+        }, jumpPage)
+        await page.goto('/activity/')
+      }
+      const use = (target: Locator) => (touch ? target.tap() : target.click())
+      const entry = page.getByRole('button', {
+        name: touch ? 'Search commands' : '搜尋指令',
+        exact: true,
+      })
+      const dialog = page.getByRole('dialog', { name: touch ? 'Command palette' : '指令面板' })
+      const input = dialog.getByRole('combobox')
+      const paste = dialog.getByRole('option', { name: touch ? 'Paste' : '貼上', exact: true })
+      const hint = touch ? 'Copy a component in the editor first.' : '先在編輯器複製一個元件。'
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const copies = canvas.getByText('預約晚場', { exact: true })
+      await use(entry)
+      await expect(paste).toHaveCount(0)
+      await input.fill('paste')
+      await expect(paste).toBeDisabled()
+      await expect(paste).toHaveAccessibleDescription(new RegExp(hint))
+      await expect(dialog.getByRole('status')).toContainText(hint)
+      await input.press('Enter')
+      await expect(dialog).toBeVisible()
+      await expect(copies).toHaveCount(1)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('command-prerequisite-320.png') })
+
+      await input.fill('@#afternoon-signup')
+      await use(dialog.getByRole('option', { name: '報名資訊', exact: true }))
+      await expect(canvas.locator('[data-sigil-id="afternoon-register"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await use(entry)
+      await input.fill('copy')
+      await use(dialog.getByRole('option', { name: touch ? 'Copy' : '複製', exact: true }))
+      await use(entry)
+      await input.fill('paste')
+      await expect(paste).toBeEnabled()
+      await expect(paste).not.toHaveAccessibleDescription(new RegExp(hint))
+      if (touch) await paste.tap()
+      else await input.press('Enter')
+      await expect(dialog).toBeHidden()
+      await expect(copies).toHaveCount(2)
+
+      await use(entry)
+      const helpTitle = touch ? 'Keyboard shortcuts' : '快捷鍵'
+      const help = page.getByRole('dialog', { name: helpTitle, exact: true })
+      await input.fill(helpTitle)
+      await use(dialog.getByRole('option', { name: helpTitle, exact: true }))
+      await use(help.getByRole('button', { name: touch ? 'Customize shortcuts' : '自訂快捷鍵' }))
+      await help.getByRole('searchbox').fill(touch ? 'Paste' : '貼上')
+      await use(
+        help.getByRole('button', {
+          name: touch ? 'Add shortcut for Paste' : '新增「貼上」的快捷鍵',
+          exact: true,
+        }),
+      )
+      await help.getByRole('textbox').press('ControlOrMeta+Alt+y')
+      await use(
+        help.getByRole('button', { name: touch ? 'Save shortcut' : '儲存快捷鍵', exact: true }),
+      )
+      await use(help.getByRole('button', { name: touch ? 'Close' : '關閉', exact: true }))
+      await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+      await expect(copies).toHaveCount(3)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('Studio 從指令面板暫覽並確認同名圖層', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 820 })
   const errors = await prepareDemo(page)
@@ -68,7 +716,7 @@ test('Studio 從指令面板暫覽並確認同名圖層', async ({ page }) => {
   await page.keyboard.press('Control+k')
   const dialog = page.getByRole('dialog', { name: '指令面板' })
   await expect(dialog).toBeVisible()
-  const input = dialog.getByRole('combobox')
+  const input = dialog.locator('input[role="combobox"]')
   await input.fill('@報名資訊')
   await expect(dialog.getByRole('button', { name: '圖層', exact: true })).toHaveAttribute(
     'aria-pressed',
@@ -111,6 +759,14 @@ test('Studio 從指令面板暫覽並確認同名圖層', async ({ page }) => {
   await expect(marker).toHaveCount(0)
   await expect(target).toHaveAttribute('data-sigil-selected', '1')
   await expect(target).toBeInViewport()
+  await page.getByRole('button', { name: '搜尋指令', exact: true }).click()
+  await dialog.getByRole('button', { name: '最近搜尋', exact: true }).click()
+  await dialog.getByRole('button', { name: '報名資訊 圖層', exact: true }).click()
+  await expect(input).toHaveAccessibleName('搜尋圖層')
+  await expect(input).toHaveValue('報名資訊')
+  await expect(results.nth(1)).toHaveAttribute('aria-selected', 'true')
+  await input.press('Escape')
+  await expect(dialog).toBeHidden()
   expect(errors).toEqual([])
 })
 
@@ -192,6 +848,11 @@ test('searches for a block from the canvas, previews it, then inserts from batch
   const before = await snapshot()
   await toolbar.press('Enter')
   await expect(result).toHaveCount(0)
+  const purpose = palette.getByRole('button', { name: 'Filter by purpose', exact: true })
+  await purpose.press('Enter')
+  await palette.getByRole('button', { name: /^Blocks and media \(/ }).press('Enter')
+  await expect(query).toHaveValue('')
+  await expect(result).toBeVisible()
   await query.fill('block')
   await expect(result).toBeVisible()
   await result.click()
@@ -209,6 +870,7 @@ test('searches for a block from the canvas, previews it, then inserts from batch
   const reminder = palette.getByRole('option', { name: 'Preview Reminder', exact: true })
   await expect(query).toBeFocused()
   await expect(query).toHaveValue('block')
+  await expect(purpose).toHaveText('Blocks and media')
   await expect(reminder).toHaveAttribute('aria-selected', 'true')
   await expect(reminder).toBeInViewport({ ratio: 1 })
   if (info.project.name === 'chromium')
@@ -332,8 +994,16 @@ test.describe('320 px 釘選區塊', () => {
         ),
       )
       .toBe(1)
+    expect(
+      await scopeButtons.evaluateAll((buttons) =>
+        buttons.every((button) => {
+          const { width, height } = button.getBoundingClientRect()
+          return width >= 44 && height >= 44
+        }),
+      ),
+    ).toBe(true)
     const lookup = palette.getByRole('combobox', { name: 'Search pinned blocks' })
-    const rows = palette.getByRole('option')
+    const rows = palette.getByRole('listbox').getByRole('option')
     await expect
       .poll(() => rows.evaluateAll((items) => items.map((item) => item.getAttribute('aria-label'))))
       .toEqual(['Preview Reminder', 'Preview Note'])
@@ -378,6 +1048,132 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('最近使用會記錄工具列與快捷鍵執行的指令，重新整理後可重用', async ({ page }) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        '/fixtures/viewport-sdk.html?custom-shortcut&command-palette-scope=workspace-recents',
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const trigger = button('Search commands')
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      const recent = palette.getByRole('button', { name: 'Recently used', exact: true })
+      const find = page.getByRole('dialog', { name: 'Find and replace', exact: true })
+      await use(button('Find and replace'))
+      await expect(find).toBeVisible()
+      await use(find.getByRole('button', { name: 'Cancel', exact: true }))
+      await trigger.press('Alt+F8')
+      await expect(page.locator('html')).toHaveAttribute('data-custom-shortcut', 'ran')
+      await trigger.press('Control+k')
+      await expect(palette).toBeVisible()
+      await use(recent)
+      const results = palette.getByRole('listbox').getByRole('option')
+      await expect(results).toHaveCount(2)
+      await expect(results.nth(0)).toHaveAccessibleName('Replay from host')
+      await expect(results.nth(1)).toHaveAccessibleName('Find and replace')
+
+      await page.reload()
+      await use(trigger)
+      await use(recent)
+      await expect(results).toHaveCount(2)
+      const repeat = palette.getByRole('option', { name: 'Find and replace', exact: true })
+      if (touch) await repeat.tap()
+      else {
+        const search = palette.getByRole('combobox', { name: 'Search commands' })
+        await search.press('ArrowDown')
+        await expect(repeat).toHaveAttribute('aria-selected', 'true')
+        await search.press('Enter')
+      }
+      await expect(find).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('最近搜尋可重開原查詢、返回或清除工作階段紀錄', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const trigger = page.getByRole('button', { name: 'Search commands', exact: true })
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      const input = palette.getByRole('combobox', { name: 'Search commands' })
+      const openHistory = palette.getByRole('button', { name: 'Recent searches', exact: true })
+      await use(trigger)
+      await expect(openHistory).toBeHidden()
+      const purpose = palette.getByRole('button', { name: 'Filter by purpose', exact: true })
+      const choosePurpose = async (name: RegExp) => {
+        await use(purpose)
+        const menu = palette.getByRole('region', { name: 'Filter by purpose', exact: true })
+        await use(menu.getByRole('button', { name }))
+      }
+      await choosePurpose(/^Content and links \(/)
+      await expect(purpose).toBeFocused()
+      await expect(
+        palette.getByRole('option', { name: 'Find and replace', exact: true }),
+      ).toBeVisible()
+      await expect(
+        palette.getByRole('option', { name: 'Keyboard shortcuts', exact: true }),
+      ).toHaveCount(0)
+      await input.fill('replace')
+      await choosePurpose(/^Workspace \(/)
+      await expect(input).toHaveValue('replace')
+      await expect(palette.getByRole('status')).toHaveText('No commands match in this category.')
+      await choosePurpose(/^Content and links \(/)
+      if (touch && info.project.name === 'chromium') {
+        const path = info.outputPath('command-purpose-320.png')
+        await palette.screenshot({ path, animations: 'disabled' })
+        await info.attach('command-purpose-320', { path, contentType: 'image/png' })
+      }
+      await input.press('Escape')
+      await use(trigger)
+      await input.fill('export')
+      await input.press('Escape')
+      await use(trigger)
+      await expect(openHistory).toBeInViewport({ ratio: 1 })
+      await use(openHistory)
+      const history = palette.getByRole('region', { name: 'Recent searches', exact: true })
+      const newer = history.getByRole('button', { name: 'export All commands', exact: true })
+      const older = history.getByRole('button', {
+        name: 'replace All commands · Content and links',
+        exact: true,
+      })
+      await expect(newer).toBeFocused()
+      if (touch && info.project.name === 'chromium') {
+        const path = info.outputPath('command-search-history-320.png')
+        await palette.screenshot({ path, animations: 'disabled' })
+        await info.attach('command-search-history-320', { path, contentType: 'image/png' })
+      }
+      await newer.press('Escape')
+      await expect(history).toBeHidden()
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('')
+      await use(openHistory)
+      if (touch) await older.tap()
+      else {
+        await newer.press('ArrowDown')
+        await expect(older).toBeFocused()
+        await older.press('Enter')
+      }
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('replace')
+      await expect(purpose).toHaveText('Content and links')
+      await expect(
+        palette.getByRole('option', { name: 'Find and replace', exact: true }),
+      ).toBeVisible()
+      await input.press('Escape')
+      await use(trigger)
+      await use(openHistory)
+      await expect(older).toBeFocused()
+      await use(history.getByRole('button', { name: 'Clear recent searches', exact: true }))
+      await expect(input).toBeFocused()
+      await expect(openHistory).toBeHidden()
+      await expect(palette.getByRole('status')).toHaveText('Recent searches cleared.')
+      await input.fill('replace')
+      await input.press('Escape')
+      await page.reload()
+      await use(trigger)
+      await expect(openHistory).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
     test('可從空白清單直接重用最近指令', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html')
@@ -387,7 +1183,7 @@ for (const touch of [false, true]) {
       const entry = palette.getByRole('combobox', { name: 'Search commands' })
       const recent = palette.getByRole('button', { name: 'Recently used' })
       const all = palette.getByRole('button', { name: 'All commands' })
-      const options = palette.getByRole('option')
+      const options = palette.getByRole('listbox').getByRole('option')
       const result = palette.getByRole('option', { name: 'Find and replace', exact: true })
       const find = page.getByRole('dialog', { name: 'Find and replace' })
 
@@ -425,6 +1221,25 @@ for (const touch of [false, true]) {
   })
 }
 
+test('Studio 從工具列執行的指令可從最近使用重開', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const button = (name: string) => page.getByRole('button', { name, exact: true })
+  await button('尋找與取代').click()
+  const find = page.getByRole('dialog', { name: '尋找與取代', exact: true })
+  await expect(find).toBeVisible()
+  await find.getByRole('button', { name: '取消', exact: true }).click()
+  await button('搜尋指令').click()
+  const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+  await palette.getByRole('button', { name: '最近使用', exact: true }).click()
+  const recent = palette.getByRole('option', { name: '尋找與取代', exact: true })
+  await expect(recent).toBeVisible()
+  await recent.click()
+  await expect(find).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('Studio 從鍵盤固定指令，離開管理後可直接執行', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)
@@ -458,7 +1273,9 @@ test('Studio 從鍵盤固定指令，離開管理後可直接執行', async ({ p
   await search.press('Alt+Enter')
   await expect(quickUnpin).toBeVisible()
   await search.fill('')
-  await expect(palette.getByRole('option').first()).toHaveAccessibleName('尋找與取代')
+  await expect(palette.getByRole('listbox').getByRole('option').first()).toHaveAccessibleName(
+    '尋找與取代',
+  )
   await search.press('Enter')
   await expect(find).toBeVisible()
   await find.getByRole('button', { name: '取消', exact: true }).press('Enter')
@@ -516,7 +1333,7 @@ test.describe('320 px 固定指令', () => {
     const manage = palette.getByRole('button', { name: 'Manage pins', exact: true })
     const done = palette.getByRole('button', { name: 'Done pinning', exact: true })
     const find = page.getByRole('dialog', { name: 'Find and replace' })
-    const results = palette.getByRole('option')
+    const results = palette.getByRole('listbox').getByRole('option')
     const heading = page
       .frameLocator('.sigil-canvas-iframe')
       .getByRole('heading', { name: 'Workshop agenda' })
@@ -608,7 +1425,7 @@ for (const touch of [false, true]) {
       const pinnedShortcut = page.getByRole('button', { name: 'Pinned commands', exact: true })
       const palette = page.getByRole('dialog', { name: 'Command palette' })
       const button = (name: string) => palette.getByRole('button', { name, exact: true })
-      const commands = palette.getByRole('option')
+      const commands = palette.getByRole('listbox').getByRole('option')
       const search = palette.getByRole('combobox', { name: 'Search commands' })
       const ordering = palette.getByRole('combobox', { name: 'Select a command to move' })
       const heading = page
@@ -782,7 +1599,7 @@ for (const touch of [false, true]) {
       await expect(pinned).toHaveAttribute('aria-keyshortcuts', 'Control+Alt+K Meta+Alt+K')
       await expect(button('已固定')).toHaveAttribute('aria-pressed', 'true')
       await expect(command).toBeVisible()
-      await expect(palette.getByRole('option')).toHaveCount(1)
+      await expect(palette.getByRole('listbox').getByRole('option')).toHaveCount(1)
       if (info.project.name === 'chromium')
         await info.attach(touch ? 'studio-pinned-shortcut-320' : 'studio-pinned-shortcut-desktop', {
           body: await page.screenshot({ animations: 'disabled' }),
@@ -952,7 +1769,9 @@ for (const touch of [false, true]) {
       const entry = page.getByRole('button', { name: 'Search commands', exact: true })
       await use(entry)
       const palette = page.getByRole('dialog', { name: 'Command palette' })
-      await palette.getByRole('combobox').fill('keyboard shortcuts')
+      await palette
+        .getByRole('combobox', { name: 'Search commands', exact: true })
+        .fill('keyboard shortcuts')
       await use(palette.getByRole('option', { name: 'Keyboard shortcuts', exact: true }))
 
       const help = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
@@ -1056,8 +1875,231 @@ for (const touch of [false, true]) {
       await expect(page.locator('html')).toHaveAttribute('data-custom-shortcut', 'ran')
       expect(errors).toEqual([])
     })
+
+    test('新增工作區自訂快捷鍵，攔截衝突並保留宿主原有按鍵', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      await page.goto(
+        '/fixtures/viewport-sdk.html?custom-shortcut&command-palette-scope=custom-keys',
+      )
+      const entry = page.getByRole('button', { name: 'Search commands', exact: true })
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      const query = palette.getByRole('combobox', { name: 'Search commands', exact: true })
+      const help = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
+      const search = help.getByRole('searchbox', { name: 'Search commands or keys' })
+      const record = help.getByRole('textbox', { name: 'Press a new key combination' })
+      const save = help.getByRole('button', { name: 'Save shortcut' })
+      const close = help.getByRole('button', { name: 'Close', exact: true })
+      const add = help.getByRole('button', { name: 'Add shortcut for Replay from host' })
+      const edit = help.getByRole('button', { name: 'Edit shortcut for Replay from host' })
+      const html = page.locator('html')
+
+      async function openSettings() {
+        await use(entry)
+        await query.fill('keyboard shortcuts')
+        await use(palette.getByRole('option', { name: 'Keyboard shortcuts', exact: true }))
+        await help.getByRole('combobox', { name: 'Key labels' }).selectOption('pc')
+        await use(help.getByRole('button', { name: 'Customize shortcuts' }))
+        await search.fill('Replay from host')
+      }
+
+      await openSettings()
+      await use(add)
+      await expect(record).toBeFocused()
+      await record.press('y')
+      await expect(record).toHaveAttribute('aria-invalid', 'true')
+      await expect(help.getByRole('status')).toContainText('with a letter from A–Z')
+      await record.press('ControlOrMeta+Alt+k')
+      await expect(help.getByRole('status')).toHaveText(
+        'This shortcut is already used by Pinned commands.',
+      )
+      await expect(save).toBeDisabled()
+      await record.press('Escape')
+      await expect(add).toBeFocused()
+      await expect(search).toHaveValue('Replay from host')
+
+      await use(add)
+      await record.press('ControlOrMeta+Alt+y')
+      await expect(record).toHaveValue('Ctrl+Alt+Y')
+      await expect(record).toHaveAttribute('aria-invalid', 'false')
+      await expect(html).not.toHaveAttribute('data-custom-shortcut')
+      expect(await help.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(touch ? 'assign-shortcut-320.png' : 'assign-shortcut-desktop.png'),
+          animations: 'disabled',
+          caret: 'hide',
+        })
+      await use(save)
+      await expect(edit).toBeFocused()
+      await expect(help.getByRole('status')).toHaveText('Shortcut saved.')
+      await expect(help.locator('dd')).toContainText('Ctrl+Alt+Y / Alt+F8 / Ctrl+Alt+8')
+      await use(close)
+      await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+      await expect(html).toHaveAttribute('data-custom-shortcut', 'ran')
+
+      await page.reload()
+      await entry.press('ControlOrMeta+Alt+y')
+      await expect(html).toHaveAttribute('data-custom-shortcut', 'ran')
+      await openSettings()
+      await use(edit)
+      await use(help.getByRole('button', { name: 'Remove custom shortcut' }))
+      await expect(add).toBeFocused()
+      await expect(help.locator('dd')).toContainText('Alt+F8 / Ctrl+Alt+8')
+      await use(close)
+
+      await page.reload()
+      await entry.press('ControlOrMeta+Alt+y')
+      await expect(html).not.toHaveAttribute('data-custom-shortcut')
+      await entry.press('Alt+F8')
+      await expect(html).toHaveAttribute('data-custom-shortcut', 'ran')
+      expect(errors).toEqual([])
+    })
+
+    test('可直接從所選指令設定快捷鍵，並返回原搜尋與焦點', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      await page.goto(
+        '/fixtures/viewport-sdk.html?custom-shortcut&command-palette-scope=direct-shortcut',
+      )
+      const entry = page.getByRole('button', { name: 'Search commands', exact: true })
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      const query = palette.getByRole('combobox', { name: 'Search commands', exact: true })
+      const purpose = palette.getByRole('button', { name: 'Filter by purpose' })
+      const selected = palette.getByRole('option', { name: 'Replay from host', selected: true })
+      const set = palette.getByRole('button', { name: 'Set shortcut', exact: true })
+      const edit = palette.getByRole('button', { name: 'Edit shortcut', exact: true })
+      const pin = palette.getByRole('button', { name: 'Pin selected command', exact: true })
+      const assignment = page.getByRole('dialog', { name: 'Custom shortcut for Replay from host' })
+      const record = assignment.getByRole('textbox', { name: 'Press a new key combination' })
+      const save = assignment.getByRole('button', { name: 'Save shortcut' })
+      const back = assignment.getByRole('button', { name: 'Back to commands' })
+      const canvas = page.locator('.sigil-canvas-overlay')
+
+      await use(entry)
+      await query.fill('keyboard shortcuts')
+      await expect(set).toBeHidden()
+      await query.fill('replay')
+      await use(purpose)
+      await use(palette.getByRole('button', { name: /^Workspace \(/ }))
+      await expect(selected).toBeVisible()
+      await expect(set).toHaveAccessibleDescription(/Replay from host/)
+      if (touch) {
+        await expect(set).toBeInViewport({ ratio: 1 })
+        expect(
+          await set.evaluate((button) => button.getBoundingClientRect().height),
+        ).toBeGreaterThanOrEqual(44)
+        await use(set)
+      } else {
+        await pin.press('Tab')
+        await expect(set).toBeFocused()
+        await page.keyboard.press('Enter')
+      }
+
+      await expect(record).toBeFocused()
+      await expect(assignment.getByRole('searchbox')).toBeHidden()
+      if (!touch) {
+        await record.press('Shift+Tab')
+        await expect(back).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(record).toBeFocused()
+      }
+      expect(
+        await assignment.evaluate((element) => element.scrollWidth - element.clientWidth),
+      ).toBe(0)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'shortcut-editor-320.png' : 'shortcut-editor-desktop.png',
+        )
+        await assignment.screenshot({ path, animations: 'disabled', caret: 'hide' })
+        await info.attach('shortcut-editor', { path, contentType: 'image/png' })
+      }
+      await record.press('ControlOrMeta+Alt+k')
+      await expect(save).toBeDisabled()
+      await expect(assignment.getByRole('status')).toContainText('Pinned commands')
+      if (touch) await use(back)
+      else await record.press('Escape')
+      await expect(query).toBeFocused()
+      await expect(query).toHaveValue('replay')
+      await expect(purpose).toHaveAccessibleDescription('Workspace')
+      await expect(selected).toHaveAccessibleDescription(/F8/i)
+
+      await use(set)
+      await record.press('ControlOrMeta+Alt+y')
+      await use(save)
+      await expect(query).toBeFocused()
+      await expect(query).toHaveValue('replay')
+      await expect(purpose).toHaveAccessibleDescription('Workspace')
+      await expect(palette.getByRole('status')).toHaveText('Shortcut saved.')
+      await expect(selected).toHaveAccessibleDescription(/(?:⌥|Alt\+)Y/i)
+      await expect(edit).toBeVisible()
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'shortcut-palette-320.png' : 'shortcut-palette-desktop.png',
+        )
+        await palette.screenshot({ path, animations: 'disabled', caret: 'hide' })
+        await info.attach('shortcut-palette', { path, contentType: 'image/png' })
+      }
+      await query.press('Escape')
+      await expect(entry).toBeFocused()
+      await canvas.press('ControlOrMeta+Alt+y')
+      await expect(page.locator('html')).toHaveAttribute('data-custom-shortcut', 'ran')
+
+      await use(entry)
+      await query.fill('replay')
+      await use(pin)
+      const pinned = palette.getByRole('button', { name: 'Pinned', exact: true })
+      await use(pinned)
+      await use(edit)
+      await use(assignment.getByRole('button', { name: 'Remove custom shortcut' }))
+      await expect(pinned).toHaveAttribute('aria-pressed', 'true')
+      await expect(query).toBeFocused()
+      await expect(query).toHaveValue('replay')
+      await expect(palette.getByRole('status')).toHaveText('Custom shortcut removed.')
+      await expect(selected).toHaveAccessibleDescription(/F8/i)
+      await expect(set).toBeVisible()
+      expect(errors).toEqual([])
+    })
   })
 }
+
+test('Studio 自訂快捷鍵可從畫布開啟尋找與取代', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/activity/')
+  await page.getByRole('button', { name: '快捷鍵', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '快捷鍵', exact: true })
+  await dialog.getByRole('button', { name: '自訂快捷鍵', exact: true }).click()
+  await dialog.getByRole('searchbox').fill('尋找與取代')
+  await dialog.getByRole('button', { name: '新增「尋找與取代」的快捷鍵' }).click()
+  await dialog.getByRole('textbox', { name: '按下新的組合鍵' }).press('ControlOrMeta+Alt+y')
+  await dialog.getByRole('button', { name: '儲存快捷鍵', exact: true }).click()
+  await dialog.getByRole('button', { name: '關閉', exact: true }).click()
+  await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+  await expect(page.getByRole('dialog', { name: '尋找與取代', exact: true })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('Studio 從指令面板設定快捷鍵，可返回並從畫布執行', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/activity/')
+  await page.getByRole('button', { name: '搜尋指令', exact: true }).click()
+  const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+  const query = palette.getByRole('combobox', { name: '搜尋指令' })
+  await query.fill('尋找與取代')
+  await palette.getByRole('button', { name: '設定快捷鍵', exact: true }).click()
+  const assignment = page.getByRole('dialog', { name: '「尋找與取代」的自訂快捷鍵' })
+  await assignment.getByRole('textbox', { name: '按下新的組合鍵' }).press('ControlOrMeta+Alt+y')
+  await assignment.getByRole('button', { name: '儲存快捷鍵', exact: true }).click()
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('尋找與取代')
+  await expect(palette.getByRole('button', { name: '修改快捷鍵', exact: true })).toBeVisible()
+  await query.press('Escape')
+  await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+  await expect(page.getByRole('dialog', { name: '尋找與取代', exact: true })).toBeVisible()
+  expect(errors).toEqual([])
+})
 
 test.describe('320px 英文搜尋指令', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })

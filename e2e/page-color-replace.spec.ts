@@ -506,6 +506,11 @@ test('畫布配色預覽：工作室逐一勾選同色宣告，保留漸層其�
   await expect(edition).toHaveCSS('background-image', initialGradient.replaceAll(inkRgb, clayRgb))
   await expect(node(page, 'credit')).toHaveCSS('color', inkRgb)
   await expect(node(page, 'register')).toHaveAttribute('href', '#reservation')
+  await openCommand(page)
+  await button(panel, '工作區色票').press('Enter')
+  const recent = panel.getByRole('group', { name: '最近使用色彩', exact: true })
+  await expect(button(recent, '重用色彩 ' + clay)).toBeVisible()
+  await button(panel, '取消').press('Enter')
   await button(page, '復原').click()
   await expect(edition).toHaveCSS('background-image', initialGradient)
   await expect(heading).toHaveCSS('border-bottom-color', inkRgb)
@@ -543,7 +548,7 @@ test.describe('320px 手機色票', () => {
     await expect(source(panel)).toHaveValue(ink)
     await use(panel, 'register', 'color').tap()
     await expect(use(panel, 'register', 'color')).not.toBeChecked()
-    const pinsToggle = button(panel, '釘選色票')
+    const pinsToggle = button(panel, '工作區色票')
     const pins = panel.getByRole('group', { name: '已釘選色彩', exact: true })
     await pinsToggle.tap()
     await expect(pins).toContainText('輸入新色值後，即可將它釘選。')
@@ -729,7 +734,7 @@ test('已命名的來源色可從大量色值中直接選取，配色預覽顯�
   await expect(currentUses).toHaveText('已選 0 / 1 處')
 
   await target(panel).fill(inkRgb)
-  const pinToggle = button(panel, '釘選色票')
+  const pinToggle = button(panel, '工作區色票')
   const pins = panel.getByRole('group', { name: '已釘選色彩', exact: true })
   await pinToggle.press('Enter')
   await button(pins, '釘選目前色彩').press('Enter')
@@ -817,7 +822,7 @@ test('畫布配色預覽：英文 SDK 可用鍵盤搜尋使用位置、個別勾
   await expect(button(panel, 'Replace 2 uses')).toBeDisabled()
   await panel.getByLabel('Pick new color', { exact: true }).fill(clay)
   await expect(target(panel, true)).toHaveValue(clay)
-  const pinnedToggle = button(panel, 'Pinned colors')
+  const pinnedToggle = button(panel, 'Workspace swatches')
   const pins = panel.getByRole('group', { name: 'Pinned colors', exact: true })
   await pinnedToggle.press('Enter')
   await button(pins, 'Pin current color').press('Enter')
@@ -872,6 +877,107 @@ test('畫布配色預覽：英文 SDK 可用鍵盤搜尋使用位置、個別勾
   ).toBeVisible()
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px swatch transfer' : 'Desktop swatch transfer', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1280, height: touch ? 760 : 860 },
+      hasTouch: touch,
+    })
+
+    test('imports and copies named workspace swatches without changing the page', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.addInitScript((manualCopy) => {
+        Object.defineProperty(navigator, 'clipboard', {
+          value: {
+            writeText: async (text: string) => {
+              if (manualCopy) throw new Error('Clipboard unavailable')
+              sessionStorage.setItem('copied-swatch-list', text)
+            },
+          },
+        })
+      }, touch)
+      await page.goto('/fixtures/viewport-sdk.html?sections=1&color-pin-scope=transfer')
+      const prepareSource = () =>
+        page.evaluate((color) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update('heading', { style: { color } })
+        }, ink)
+      await prepareSource()
+      const snapshot = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const before = await snapshot()
+      const operate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = await openCommand(page, true)
+      await source(panel, true).selectOption(ink)
+      const showPins = button(panel, 'Workspace swatches')
+      await expect(showPins).toBeEnabled()
+      await operate(showPins)
+      const pins = panel.getByRole('group', { name: 'Pinned colors', exact: true })
+      const transfer = button(pins, 'Import or copy swatches')
+      await expect(transfer).toBeVisible()
+      await operate(transfer)
+      const paste = pins.getByRole('textbox', { name: 'Paste swatches', exact: true })
+      await expect(paste).toBeFocused()
+      const apply = button(pins, 'Import swatches')
+      const copy = button(pins, 'Copy pinned swatches')
+      await expect(copy).toBeDisabled()
+      await paste.fill('Tide\t#245c6f\nBroken\tvar(--brand)')
+      await expect(paste).toHaveAttribute('aria-invalid', 'true')
+      await expect(pins.getByText('Check the name and fixed CSS color on line 2.')).toBeVisible()
+      await expect(apply).toBeDisabled()
+      await expect(button(pins, 'Tide · #245c6f')).toHaveCount(0)
+
+      const input = 'Tide\t#245c6f\nDuplicate\t#245C6F\n#d46145'
+      await paste.fill(input)
+      await expect(pins.getByText('2 colors to import · 1 duplicate skipped')).toBeVisible()
+      await expect(apply).toBeEnabled()
+      await paste.press('Escape')
+      await expect(transfer).toBeFocused()
+      await expect(paste).toBeHidden()
+      await operate(transfer)
+      await expect(paste).toHaveValue(input)
+      if (touch && info.project.name === 'chromium') {
+        await apply.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('import-swatches-320.png') })
+      }
+      await operate(apply)
+      await expect(pins.getByText('Imported 2 colors. Skipped 1 duplicate.')).toBeVisible()
+      await expect(button(pins, 'Tide · #245c6f')).toBeVisible()
+      await expect(button(pins, 'Duplicate · #245C6F')).toHaveCount(0)
+      await expect(button(pins, '#d46145')).toBeVisible()
+      const encoded = 'Tide\t#245c6f\n\t#d46145'
+      await operate(copy)
+      if (touch) {
+        const copied = pins.getByRole('textbox', { name: 'Pinned swatches text', exact: true })
+        await expect(copied).toBeFocused()
+        await expect(copied).toHaveValue(encoded)
+        expect(await copied.evaluate((area: HTMLTextAreaElement) => area.selectionEnd)).toBe(
+          encoded.length,
+        )
+      } else {
+        await expect(pins.getByText('Copied 2 pinned colors.')).toBeVisible()
+        expect(await page.evaluate(() => sessionStorage.getItem('copied-swatch-list'))).toBe(
+          encoded,
+        )
+      }
+      await operate(button(pins, 'Tide · #245c6f'))
+      await expect(target(panel, true)).toHaveValue('#245c6f')
+      expect(await snapshot()).toEqual(before)
+      await operate(button(panel, 'Cancel'))
+      await page.reload()
+      await prepareSource()
+      const reopened = await openCommand(page, true)
+      await source(reopened, true).selectOption(ink)
+      await operate(button(reopened, 'Workspace swatches'))
+      await expect(button(reopened, 'Tide · #245c6f')).toBeVisible()
+      await expect(button(reopened, '#d46145')).toBeVisible()
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 全頁換色篩選' : '桌面全頁換色篩選', () => {

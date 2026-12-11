@@ -274,6 +274,7 @@ export const basicBlockDefs: BlockDefinition[] = [
     keywords: ['text', 'paragraph'],
     preview: blockText,
     create: blockText,
+    createFromTemplate: cloneWithNewIds,
   }),
   defineBlock({
     id: 'heading',
@@ -284,6 +285,7 @@ export const basicBlockDefs: BlockDefinition[] = [
     keywords: ['heading', 'title', '章節', '標頭', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'],
     preview: blockHeading,
     create: blockHeading,
+    createFromTemplate: cloneWithNewIds,
   }),
   defineBlock({
     id: 'list',
@@ -307,6 +309,7 @@ export const basicBlockDefs: BlockDefinition[] = [
     ],
     preview: blockList,
     create: blockList,
+    createFromTemplate: cloneWithNewIds,
   }),
   defineBlock({
     id: 'data-table',
@@ -347,6 +350,7 @@ export const basicBlockDefs: BlockDefinition[] = [
     keywords: ['button', 'btn', 'cta'],
     preview: blockButton,
     create: blockButton,
+    createFromTemplate: cloneWithNewIds,
   }),
   defineBlock({
     id: 'link',
@@ -357,6 +361,7 @@ export const basicBlockDefs: BlockDefinition[] = [
     keywords: ['link', 'url', 'anchor', '網址'],
     preview: blockLink,
     create: blockLink,
+    createFromTemplate: cloneWithNewIds,
   }),
   defineBlock({
     id: 'divider',

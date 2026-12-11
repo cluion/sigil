@@ -12,6 +12,16 @@ export type CanvasNavigationPosition = {
   disclosures: Map<Element, boolean>
 }
 
+export function navigationHistoryPositions<Entry>(history: {
+  back: readonly Entry[]
+  forward: readonly Entry[]
+}): { step: number; entry: Entry }[] {
+  return [
+    ...history.back.map((entry, index) => ({ entry, step: index - history.back.length })),
+    ...[...history.forward].reverse().map((entry, index) => ({ entry, step: index + 1 })),
+  ]
+}
+
 function captureScroll(doc: Document, elements: Iterable<Element>) {
   const win = doc.defaultView!
   return {
@@ -28,6 +38,22 @@ function restoreScroll(position: CanvasNavigationPosition) {
   for (const { element, left, top } of position.positions)
     if (element.isConnected) element.scrollTo({ left, top, behavior: 'instant' })
   position.doc.defaultView?.scrollTo(position.viewport)
+}
+
+export function recaptureCanvasNavigationPosition(
+  position: CanvasNavigationPosition,
+): CanvasNavigationPosition {
+  const { doc, positions, disclosures } = position
+  return {
+    doc,
+    disclosures: new Map(
+      [...disclosures.keys()].map((element) => [element, element.hasAttribute('open')]),
+    ),
+    ...captureScroll(
+      doc,
+      positions.map(({ element }) => element),
+    ),
+  }
 }
 
 export function restoreCanvasNavigationPosition(position: CanvasNavigationPosition) {
@@ -285,7 +311,7 @@ export function createPreviewNavigation<ReadingState = never>(
     const entries = history[direction]
     const entry = entries.at(-1)
     if (!entry) return false
-    const { doc, positions, disclosures } = entry
+    const { doc } = entry
     if (doc !== frame.contentDocument || !doc.defaultView) {
       clear()
       return false
@@ -294,19 +320,12 @@ export function createPreviewNavigation<ReadingState = never>(
     clearTargetFocus()
     entries.pop()
     history[direction === 'back' ? 'forward' : 'back'].push({
-      doc,
+      ...recaptureCanvasNavigationPosition(entry),
       source: entry.destination,
       destination: entry.source,
       sourceState: entry.destinationState,
       destinationState: entry.sourceState,
       percent: readPagePosition(doc) ?? 0,
-      disclosures: new Map(
-        [...disclosures.keys()].map((element) => [element, element.hasAttribute('open')]),
-      ),
-      ...captureScroll(
-        doc,
-        positions.map(({ element }) => element),
-      ),
       anchor: captureCanvasViewportPosition(container, frame, entry.destination, {
         nearbyFallback: true,
       }),
@@ -329,18 +348,12 @@ export function createPreviewNavigation<ReadingState = never>(
   }
 
   function positions() {
-    const snapshot = (entries: Entry[], index: number, step: number) => ({
+    return navigationHistoryPositions(history).map(({ step, entry }) => ({
       step,
-      source: entries[index]!.source,
-      percent: entries[index]!.percent,
-      state: entries[index]!.sourceState,
-    })
-    return [
-      ...history.back.map((_, index) => snapshot(history.back, index, index - history.back.length)),
-      ...history.forward
-        .map((_, index) => snapshot(history.forward, index, history.forward.length - index))
-        .reverse(),
-    ]
+      source: entry.source,
+      percent: entry.percent,
+      state: entry.sourceState,
+    }))
   }
 
   function go(step: number, onRestore?: OnRestore): boolean {

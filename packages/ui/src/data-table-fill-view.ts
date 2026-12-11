@@ -1,6 +1,6 @@
 import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import type { DataTableDraft } from './data-table-model.js'
-import { planBlankTableCells, type FillMethod } from './data-table-draft-fill.js'
+import { planTableColumnFill, type FillMethod } from './data-table-draft-fill.js'
 import { uiText } from './i18n.js'
 
 const words = {
@@ -11,18 +11,16 @@ const words = {
   above: ['沿用上方的值', 'Copy value above'],
   number: ['數字序列', 'Number sequence'],
   time: ['時間序列', 'Time sequence'],
+  clear: ['清空儲存格', 'Clear cells'],
+  scope: ['套用至', 'Apply to'],
+  blanks: ['僅空白儲存格', 'Blank cells only'],
+  range: ['選定列的所有儲存格', 'All cells in the row range'],
   aboveHint: [
     '取用同欄最近的非空白儲存格，可能位於起始列之前。',
     'Uses the nearest nonblank cell in the same column, even above the first selected row.',
   ],
-  numberHint: [
-    '序列從起始列開始，依列號遞進。已有內容的格子會保留。',
-    'Starts at the first row and advances by row, keeping cells that already have content.',
-  ],
-  timeHint: [
-    '序列依列號遞進，跨過午夜會從 00:00 繼續。已有內容的格子會保留。',
-    'Advances by row and wraps at midnight, keeping cells that already have content.',
-  ],
+  numberHint: ['序列從起始列開始，依列號遞進。', 'Starts at the first row and advances by row.'],
+  timeHint: ['序列依列號遞進，跨過午夜會從 00:00 繼續。', 'Advances by row and wraps at midnight.'],
   firstNumber: ['起始數字', 'Starting number'],
   numberStep: ['每列增減值', 'Step per row'],
   firstTime: ['起始時間', 'Starting time'],
@@ -43,14 +41,27 @@ const words = {
     'Enter row numbers from 1 to {max}, with the first row at or before the last.',
   ],
   hint: ['輸入要填入空白儲存格的文字。', 'Enter the text to put in blank cells.'],
+  rangeHint: ['輸入要套用到所選範圍的文字。', 'Enter the text to apply to the selected range.'],
   none: ['指定範圍內沒有空白儲存格。', 'There are no blank cells in this range.'],
+  unchanged: [
+    '指定範圍內的值已符合設定。',
+    'The cells in this range already have the requested values.',
+  ],
   count: ['將填入 {count} 格。', 'Cells to fill: {count}.'],
+  updateCount: ['將更新 {count} 格。', 'Cells to update: {count}.'],
+  replaceCount: ['其中 {count} 格已有內容。', 'Existing values to replace: {count}.'],
+  clearCount: ['將清空 {count} 格。', 'Cells to clear: {count}.'],
   missingAbove: ['有 {count} 格找不到上方的值。', 'Blank cells with no value above: {count}.'],
   rows: ['查看要填入的列', 'View matching rows'],
   oneRow: ['第 {row} 列', 'Row {row}'],
   rowRange: ['第 {first}–{last} 列', 'Rows {first}–{last}'],
   sourceRow: ['取自第 {row} 列', 'From row {row}'],
   values: ['查看要填入的值', 'View values to fill'],
+  review: ['核對變更', 'Review changed cells'],
+  before: ['原值', 'Before'],
+  after: ['新值', 'After'],
+  empty: ['空白', 'Blank'],
+  whitespace: ['只有空白字元', 'Whitespace only'],
   previousValues: ['上一批值', 'Previous values'],
   nextValues: ['下一批值', 'Next values'],
   valuesRange: ['第 {first}–{last} 格，共 {total} 格', 'Cells {first}–{last} of {total}'],
@@ -71,7 +82,7 @@ export function createDataTableFillView({
   id: string
   getDraft(): DataTableDraft
   canStage(): boolean
-  onReady(ready: boolean): void
+  onReady(ready: boolean, clearing: boolean): void
 }) {
   function t(key: keyof typeof words, values: Record<string, string | number> = {}) {
     const locale =
@@ -103,6 +114,7 @@ export function createDataTableFillView({
   hint.id = `${id}-fill-hint`
   hint.className = 'sigil-dt-hint'
   let previewStart = 0
+  const excluded = new Set<number>()
   function field<T extends HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>(
     input: T,
     parent: HTMLElement,
@@ -113,16 +125,25 @@ export function createDataTableFillView({
     parent.append(label)
     input.addEventListener(input.tagName === 'SELECT' ? 'change' : 'input', () => {
       previewStart = 0
+      excluded.clear()
+      if ((input === method.input || input === scope.input) && reviewChanges()) details.open = true
       refresh()
     })
     return { label, caption, input }
   }
   const method = field(doc.createElement('select'), el)
-  const choices = (['text', 'above', 'number', 'time'] as const).map((kind) => {
+  const choices = (['text', 'above', 'number', 'time', 'clear'] as const).map((kind) => {
     const option = doc.createElement('option')
     option.value = kind
     method.input.append(option)
     return { kind, option }
+  })
+  const scope = field(doc.createElement('select'), el)
+  const scopeChoices = (['blank', 'range'] as const).map((value) => {
+    const option = doc.createElement('option')
+    option.value = value
+    scope.input.append(option)
+    return { value, option }
   })
   el.append(hint)
   const value = field(doc.createElement('textarea'), el)
@@ -170,6 +191,7 @@ export function createDataTableFillView({
   let column = 0
 
   function fillMethod(): FillMethod {
+    if (method.input.value === 'clear') return { kind: 'clear' }
     if (method.input.value === 'number')
       return {
         kind: 'number',
@@ -187,13 +209,21 @@ export function createDataTableFillView({
       : { kind: 'text', text: value.input.value }
   }
 
+  function reviewChanges() {
+    return (
+      method.input.value === 'clear' ||
+      (method.input.value !== 'above' && scope.input.value === 'range')
+    )
+  }
+
   function plan(draft: DataTableDraft, fill = fillMethod()) {
-    return planBlankTableCells(
+    return planTableColumnFill(
       draft,
       column,
       Number(from.input.value),
       Number(through.input.value),
       fill,
+      scope.input.value === 'range' ? 'range' : 'blank',
     )
   }
 
@@ -227,13 +257,53 @@ export function createDataTableFillView({
     if (control.disabled) previewRange.focus({ preventScroll: true })
   }
 
-  function renderSequence(cells: NonNullable<ReturnType<typeof plan>>['cells']) {
+  function changedCell(row: number, before: string, after: string) {
+    const item = doc.createElement('li')
+    item.dataset.fillChange = ''
+    const label = doc.createElement('label')
+    label.className = 'sigil-dt-arrange-choice'
+    const check = doc.createElement('input')
+    check.type = 'checkbox'
+    check.checked = !excluded.has(row)
+    const caption = doc.createElement('span')
+    caption.textContent = t('oneRow', { row: row + 1 })
+    check.addEventListener('change', () => {
+      if (check.checked) excluded.delete(row)
+      else excluded.add(row)
+      refresh(false)
+    })
+    label.append(check, caption)
+    const comparison = doc.createElement('dl')
+    comparison.className = 'sigil-dt-fill-comparison'
+    for (const [key, value] of [
+      ['before', before],
+      ['after', after],
+    ] as const) {
+      const side = doc.createElement('div')
+      const heading = doc.createElement('dt')
+      const detail = doc.createElement('dd')
+      const content = doc.createElement('bdi')
+      heading.textContent = t(key)
+      content.textContent = value.trim() ? value : t(value ? 'whitespace' : 'empty')
+      detail.append(content)
+      side.append(heading, detail)
+      comparison.append(side)
+    }
+    item.append(label, comparison)
+    return item
+  }
+
+  function renderValues(
+    cells: NonNullable<ReturnType<typeof plan>>['cells'],
+    review?: DataTableDraft,
+  ) {
     previewStart = Math.min(
       previewStart,
       Math.max(0, Math.floor((cells.length - 1) / previewSize) * previewSize),
     )
     const end = Math.min(previewStart + previewSize, cells.length)
     const items = cells.slice(previewStart, end).map(({ row, text }) => {
+      if (review) return changedCell(row, review.rows[row]!.cells[column]!, text)
       const item = doc.createElement('li')
       const label = doc.createElement('strong')
       label.textContent = t('oneRow', { row: row + 1 })
@@ -255,7 +325,7 @@ export function createDataTableFillView({
     })
   }
 
-  function refresh() {
+  function refresh(renderPreview = true) {
     const draft = getDraft()
     columnLabel.textContent = t('column', {
       n: column + 1,
@@ -264,9 +334,15 @@ export function createDataTableFillView({
     const fill = fillMethod()
     const copyAbove = fill.kind === 'above'
     const sequence = fill.kind === 'number' || fill.kind === 'time'
+    const review = reviewChanges()
+    const typedBlanks = fill.kind === 'text' && !review
     method.caption.textContent = t('method')
     for (const { kind, option } of choices) option.textContent = t(kind === 'text' ? 'typed' : kind)
-    hint.hidden = fill.kind === 'text'
+    scope.caption.textContent = t('scope')
+    scope.label.hidden = copyAbove || fill.kind === 'clear'
+    for (const { value, option } of scopeChoices)
+      option.textContent = t(value === 'blank' ? 'blanks' : 'range')
+    hint.hidden = !copyAbove && !sequence
     hint.textContent = t(copyAbove ? 'aboveHint' : fill.kind === 'time' ? 'timeHint' : 'numberHint')
     if (!hint.hidden) method.input.setAttribute('aria-describedby', hint.id)
     else method.input.removeAttribute('aria-describedby')
@@ -281,9 +357,10 @@ export function createDataTableFillView({
     from.caption.textContent = t('from')
     through.caption.textContent = t('through')
     from.input.max = through.input.max = String(draft.rows.length)
-    summary.textContent = t(sequence ? 'values' : 'rows')
+    summary.textContent = t(review ? 'review' : sequence ? 'values' : 'rows')
     const draftPlan = plan(draft, fill)
     const cells = draftPlan?.cells ?? []
+    const selected = review ? cells.filter(({ row }) => !excluded.has(row)) : cells
     const missing = draftPlan?.missingAbove ?? 0
     for (const { input } of [from, through]) input.setAttribute('aria-invalid', String(!draftPlan))
     for (const { input } of [numberStart, numberStep, timeStart, timeStep])
@@ -293,9 +370,16 @@ export function createDataTableFillView({
     if (draftPlan) {
       if (draftPlan.invalidSequence)
         message = t(fill.kind === 'time' ? 'invalidTime' : 'invalidNumber')
-      else if (!cells.length && !missing) message = t('none')
-      else if (!hasValue) message = t('hint')
-      else
+      else if (!hasValue) message = t(review ? 'rangeHint' : 'hint')
+      else if (!cells.length && !missing) message = t(review ? 'unchanged' : 'none')
+      else if (fill.kind === 'clear') message = t('clearCount', { count: selected.length })
+      else if (review) {
+        const existing = selected.filter(({ row }) => draft.rows[row]!.cells[column]?.trim()).length
+        message =
+          t('updateCount', { count: selected.length }) +
+          ' ' +
+          t('replaceCount', { count: existing })
+      } else
         message = [
           cells.length ? t('count', { count: cells.length }) : '',
           missing ? t('missingAbove', { count: missing }) : '',
@@ -305,15 +389,17 @@ export function createDataTableFillView({
     }
     if (status.textContent !== message) status.textContent = message
     details.hidden = !cells.length || !hasValue
-    targets.hidden = fill.kind !== 'text'
-    groups.hidden = fill.kind === 'text'
-    sequencePages.hidden = true
-    if (details.open && !details.hidden) {
-      if (sequence) renderSequence(cells)
-      else if (copyAbove) renderSourceGroups(cells)
-      else targets.textContent = cells.map(({ row }) => String(row + 1)).join(', ')
+    if (renderPreview) {
+      targets.hidden = !typedBlanks
+      groups.hidden = typedBlanks
+      sequencePages.hidden = true
+      if (details.open && !details.hidden) {
+        if (review || sequence) renderValues(cells, review ? draft : undefined)
+        else if (copyAbove) renderSourceGroups(cells)
+        else targets.textContent = cells.map(({ row }) => String(row + 1)).join(', ')
+      }
     }
-    onReady(!details.hidden && canStage())
+    onReady(!details.hidden && selected.length > 0 && canStage(), fill.kind === 'clear')
   }
 
   return {
@@ -321,6 +407,8 @@ export function createDataTableFillView({
     open(index: number) {
       column = index
       method.input.value = 'text'
+      scope.input.value = 'blank'
+      excluded.clear()
       value.input.value = ''
       numberStart.input.value = '1'
       numberStep.input.value = '1'
@@ -338,7 +426,7 @@ export function createDataTableFillView({
     stage() {
       const draft = getDraft()
       if (!canStage() || (method.input.value === 'text' && !value.input.value.trim())) return
-      const cells = plan(draft)?.cells
+      const cells = plan(draft)?.cells.filter(({ row }) => !excluded.has(row))
       if (!cells?.length) return
       const targets = new Map(cells.map(({ row, text }) => [row, text]))
       const rows = draft.rows.map((row, index) => {

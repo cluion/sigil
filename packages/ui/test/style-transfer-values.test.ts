@@ -4,11 +4,47 @@ import {
   styleTransferGroup,
   styleTransferGroups,
   styleTransferChanges,
+  styleTransferComparisonProperties,
 } from '../src/style-transfer-values.js'
 
 const all = new Set(styleTransferGroups)
 const node = (style: Style): ComponentNode => ({ id: 'target', type: 'section', style })
 describe('selective style transfer', () => {
+  it('expands copied shorthands into measurable CSS properties without including overlap slots', () => {
+    const source = {
+      PADDING: '4px 8px',
+      'padding-left': '10px',
+      'margin-inline': '1rem',
+      'border-radius': '6px',
+      all: 'unset',
+      '--Brand': 'red',
+    }
+    expect(styleTransferComparisonProperties(source, new Set(['spacing']))).toEqual([
+      'padding-top',
+      'padding-right',
+      'padding-bottom',
+      'padding-left',
+      'margin-inline-start',
+      'margin-inline-end',
+    ])
+    expect(
+      styleTransferComparisonProperties(source, new Set(['appearance', 'other']), [
+        'opacity',
+        'direction',
+        'border-top-left-radius',
+        '--Other',
+        'unicode-bidi',
+      ]),
+    ).toEqual([
+      'border-top-left-radius',
+      'border-top-right-radius',
+      'border-bottom-right-radius',
+      'border-bottom-left-radius',
+      'opacity',
+      '--Brand',
+    ])
+  })
+
   it('categorizes native style fields and keeps custom names case-sensitive', () => {
     expect(styleTransferGroups).toEqual(['appearance', 'typography', 'spacing', 'layout', 'other'])
     const examples = {

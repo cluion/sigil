@@ -1,12 +1,223 @@
 import { expect, test, type Locator } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, HistoryEngine } from '@cluion/sigil-core'
+import { prepareDemo } from './demo-fixture'
 
 test.use({ viewport: { width: 1440, height: 850 }, contextOptions: { reducedMotion: 'reduce' } })
 
 async function point(locator: Locator, fraction = 0.5) {
   const box = (await locator.boundingBox())!
   return { x: box.x + box.width * 0.53, y: box.y + box.height * fraction }
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px sibling selection' : 'Keyboard sibling selection', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 850 }, hasTouch: touch })
+
+    test('selects all editable siblings from a single layer without editing the page', async ({
+      page,
+    }) => {
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const initial = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        const row = (id: string, content: string, locked = false) => ({
+          id,
+          type: 'text' as const,
+          tagName: 'p',
+          content,
+          locked,
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'cards',
+              type: 'section',
+              tagName: 'section',
+              name: 'Cards',
+              children: [
+                row('card-a', 'Card A'),
+                row('card-b', 'Card B'),
+                row('card-c', 'Card C'),
+                row('boundary', 'Locked block', true),
+                row('card-d', 'Card D'),
+                row('card-e', 'Card E'),
+              ],
+            },
+            row('outside', 'Outside the container'),
+          ],
+        })
+        engine.select('card-b')
+        return { doc: engine.toJSON(), entry: engine.getHistory().currentId }
+      })
+      const tree = page.getByRole('tree', { name: 'Layers', exact: true })
+      const row = (id: string) => tree.locator(`[role="treeitem"][data-layer-id="${id}"]`)
+      const selected = () =>
+        tree
+          .getByRole('treeitem', { selected: true })
+          .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-layer-id')))
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const primary = frame.locator('[data-sigil-selected="1"]')
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const caption = 'Select all editable siblings'
+
+      if (touch) {
+        const search = button('Search commands')
+        const palette = page.getByRole('dialog', { name: 'Command palette' })
+        await use(search)
+        await palette.getByRole('combobox').fill(caption)
+        await use(palette.getByRole('option', { name: caption, exact: true }))
+        await expect.poll(selected).toEqual(['card-a', 'card-b', 'card-c'])
+        await expect(primary).toHaveText('Card B')
+        const actions = button('Layer actions')
+        await expect(actions).toBeFocused()
+
+        await use(button('Clear multi-selection'))
+        await use(button('Select layers on canvas'))
+        await use(actions)
+        await page.getByRole('searchbox', { name: 'Search selection actions' }).fill('select all')
+        await use(page.getByRole('menuitem', { name: caption, exact: true }))
+        await expect(actions).toBeFocused()
+      } else {
+        await expect(tree).toHaveAttribute('aria-keyshortcuts', /Control\+A Meta\+A/)
+        await row('card-b').press('Control+a')
+        await expect(row('card-b')).toBeFocused()
+        await expect.poll(selected).toEqual(['card-a', 'card-b', 'card-c'])
+        await expect(primary).toHaveText('Card B')
+
+        await row('card-d').press('Meta+a')
+        await expect(row('card-d')).toBeFocused()
+        await expect.poll(selected).toEqual(['card-d', 'card-e'])
+        await expect(primary).toHaveText('Card D')
+        await row('card-d').press('Escape')
+        await expect(tree).not.toHaveAttribute('aria-multiselectable', 'true')
+
+        await row('card-b').press('F2')
+        const field = page.getByRole('textbox', { name: 'Layer name', exact: true })
+        await field.fill('Draft name')
+        await field.press('End')
+        await field.press('ControlOrMeta+a')
+        expect(
+          await field.evaluate((input: HTMLInputElement) => [
+            input.selectionStart,
+            input.selectionEnd,
+          ]),
+        ).toEqual([0, 10])
+        await field.press('Escape')
+        await row('card-b').press('Shift+F10')
+        await use(page.getByRole('menuitem', { name: caption, exact: true }))
+      }
+      await expect.poll(selected).toEqual(['card-a', 'card-b', 'card-c'])
+      await expect(primary).toHaveText('Card B')
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { doc: engine.toJSON(), entry: engine.getHistory().currentId }
+        }),
+      ).toEqual(initial)
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px touch inversion' : 'Studio keyboard inversion', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 850 }, hasTouch: touch })
+
+    test('inverts the current sibling selection inside its locked boundary', async ({ page }) => {
+      const errors = await prepareDemo(page)
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const row = (id: string, content: string, locked = false) => ({
+          id,
+          type: 'text' as const,
+          tagName: 'p',
+          content,
+          locked,
+          style: { 'min-height': '52px', margin: '0' },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            row('keep-a', 'Keep A'),
+            row('other', 'Remaining'),
+            row('keep-b', 'Keep B'),
+            row('boundary', 'Locked boundary', true),
+            row('outside', 'Across the boundary'),
+          ],
+        })
+        engine.select('keep-a')
+      })
+      const snapshot = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return {
+            children: engine.getTree().children,
+            entries: engine.getHistory().entries.length,
+          }
+        })
+      const before = await snapshot()
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const tree = page.getByRole('tree', { name: touch ? 'Layers' : '圖層', exact: true })
+      const layer = (id: string) => tree.locator('[role="treeitem"][data-layer-id="' + id + '"]')
+      const checkedIds = () =>
+        tree
+          .getByRole('treeitem', { selected: true })
+          .evaluateAll((rows) => rows.map((row) => row.getAttribute('data-layer-id')))
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const primary = frame.locator('[data-sigil-selected="1"]')
+      const palette = page.getByRole('dialog', { name: touch ? 'Command palette' : '指令面板' })
+      const paletteButton = button(touch ? 'Search commands' : '搜尋指令')
+      const query = palette.getByRole('combobox')
+      const caption = touch ? 'Invert sibling selection' : '反選同層圖層'
+      const command = palette.locator('[data-command-id="invert-layer-selection"]')
+      await activate(paletteButton)
+      await query.fill(caption)
+      await expect(command).toHaveCount(0)
+      await query.press('Escape')
+
+      if (touch) {
+        await activate(button('Select layers on canvas'))
+        const target = frame.getByText('Keep B', { exact: true })
+        const { x, y } = await point(target)
+        await page.touchscreen.tap(x, y)
+      } else {
+        await button('多選圖層').press('Enter')
+        await layer('keep-a').press('Space')
+        await layer('keep-b').press('Space')
+      }
+      await expect.poll(checkedIds).toEqual(['keep-a', 'keep-b'])
+      const actions = button(touch ? 'Layer actions' : '更多圖層動作')
+      await activate(actions)
+      const actionSearch = page.getByRole('searchbox', {
+        name: touch ? 'Search selection actions' : '搜尋多選操作',
+      })
+      await actionSearch.fill(touch ? 'unselected' : '未選')
+      await activate(page.getByRole('menuitem', { name: caption, exact: true }))
+      await expect(actions).toBeFocused()
+      await expect.poll(checkedIds).toEqual(['other'])
+      await expect(primary).toHaveText('Remaining')
+      expect(await snapshot()).toEqual(before)
+
+      await activate(paletteButton)
+      await query.fill(caption)
+      await expect(command).toBeVisible()
+      if (touch) await command.tap()
+      else await query.press('Enter')
+      await expect(palette).toBeHidden()
+      await expect.poll(checkedIds).toEqual(['keep-a', 'keep-b'])
+      await expect(primary).toHaveText('Keep A')
+      await expect(button(touch ? 'Layer actions' : '圖層動作')).toBeFocused()
+      await activate(button(touch ? 'Select siblings' : '選取同層'))
+      await expect.poll(checkedIds).toEqual(['keep-a', 'other', 'keep-b'])
+      await activate(paletteButton)
+      await query.fill(caption)
+      await expect(command).toHaveCount(0)
+      await query.press('Escape')
+      expect(await snapshot()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+  })
 }
 
 for (const width of [1440, 420]) {
@@ -1157,6 +1368,8 @@ test('pastes a column of layer names with an ordered preview and a single undo',
   await expect(preview.getByRole('listitem')).toHaveCount(4)
   await expect(preview.getByRole('listitem').first()).toContainText('南區工作坊 & 名額')
   await expect(preview.getByRole('listitem').last()).toContainText('Workshop slot 14')
+  await preview.getByRole('listitem').last().getByRole('checkbox').press('Space')
+  await expect(status).toHaveText('12 layer names will change. 1 layer will keep its name.')
   expect(await snapshot()).toEqual(baseline)
   if (info.project.name === 'chromium')
     await info.attach('paste-layer-names', {
@@ -1174,10 +1387,10 @@ test('pastes a column of layer names with an ordered preview and a single undo',
   await page.setViewportSize({ width: 1440, height: 850 })
   await apply.press('Enter')
   await expect(dialog).toBeHidden()
-  await expect(bar.getByRole('status')).toHaveText('Renamed 13 layers')
+  await expect(bar.getByRole('status')).toHaveText('Renamed 12 layers')
   expect(await snapshot()).toEqual({
     children: original.map((node, index) =>
-      values[index] ? { ...node, name: values[index] } : node,
+      values[index] && index !== 13 ? { ...node, name: values[index] } : node,
     ),
     entries: baseline.entries + 1,
   })
@@ -1291,25 +1504,37 @@ test.describe('compact SDK canvas', () => {
       'Workshop card $& → Workshop card $& 009',
       'Schedule card → Schedule card 010',
     ])
+    const keepWorkshop = dialog.getByRole('listitem').first().getByRole('checkbox')
+    const keepSchedule = dialog.getByRole('listitem').last().getByRole('checkbox')
+    await keepWorkshop.locator('..').tap()
+    await keepSchedule.locator('..').tap()
+    await expect(dialog.getByRole('button', { name: 'Apply names' })).toBeDisabled()
+    await keepSchedule.locator('..').tap()
     await page.setViewportSize({ width: 320, height: 620 })
     await expect(format).toBeInViewport({ ratio: 1 })
     await expect(padding).toBeInViewport({ ratio: 1 })
     expect((await format.boundingBox())!.height).toBeGreaterThanOrEqual(44)
-    await expect(dialog.getByRole('button', { name: 'Apply names' })).toBeInViewport({ ratio: 1 })
+    const applyNumbering = dialog.getByRole('button', { name: 'Apply names' })
+    await expect(applyNumbering).toBeInViewport({ ratio: 1 })
+    const finalPreviewRow = keepSchedule.locator('..')
+    await finalPreviewRow.scrollIntoViewIfNeeded()
+    await expect(finalPreviewRow).toBeInViewport({ ratio: 1 })
+    const rowBox = (await finalPreviewRow.boundingBox())!
+    expect(rowBox.y + rowBox.height).toBeLessThan((await applyNumbering.boundingBox())!.y)
     if (info.project.name === 'chromium')
       await page.screenshot({
         path: info.outputPath('number-layer-names-320.png'),
         animations: 'disabled',
       })
-    await dialog.getByRole('button', { name: 'Apply names' }).tap()
+    await applyNumbering.tap()
     await expect(dialog).toBeHidden()
-    await expect(bar.getByRole('status')).toHaveText('Renamed 2 layers')
+    await expect(bar.getByRole('status')).toHaveText('Renamed 1 layer')
     const names = () =>
       page.evaluate(() => {
         const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
         return engine.getTree().children?.map((node) => node.name)
       })
-    expect(await names()).toEqual(['Workshop card $& 009', 'Schedule card 010'])
+    expect(await names()).toEqual(['Workshop card $&', 'Schedule card 010'])
     await page.evaluate(() =>
       (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
     )

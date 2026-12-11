@@ -4,11 +4,12 @@ import {
   isOpaqueComponent,
   type ComponentDisplayNameOptions,
 } from './component-name.js'
-import { documentTag, hasDocumentChildren } from './component-path.js'
+import { documentTag, findComponentPath, hasDocumentChildren } from './component-path.js'
 import { uiText } from './i18n.js'
 import { layerDeviceSummary } from './layer-search.js'
 import { destinationMatches, searchableComponent, searchTerms } from './move-destinations.js'
 import { templateCardSummary } from './template-card-summary.js'
+import type { LayerSearchGroup } from './sibling-transfer.js'
 
 const labels = {
   title: ['瀏覽子元件', 'Browse child components'],
@@ -17,13 +18,27 @@ const labels = {
   close: ['關閉', 'Close'],
   back: ['返回', 'Back'],
   backToPath: ['返回元件路徑', 'Back to component path'],
+  up: ['返回上一層', 'Back one level'],
+  browse: ['瀏覽 {name} 的子元件', 'Browse children of {name}'],
   more: ['顯示更多', 'Show more'],
   count: ['{count} 個子元件', '{count} child components'],
   empty: ['找不到符合的子元件。', 'No matching child components.'],
   missing: ['目前無法選取這個子元件。', 'This child component is currently unavailable.'],
   hidden: ['已隱藏', 'Hidden'],
   locked: ['已鎖定', 'Locked'],
+  batchGroup: ['可一起選取的同層元件', 'Selectable sibling groups'],
+  batchChoose: ['選擇一組子元件', 'Choose a group of children'],
+  batchOption: ['{first} 至 {last} · {count} 個', '{first} to {last} · {count} components'],
+  batchSelect: ['多選 {count} 個子元件', 'Select {count} children'],
+  batchSelectGroup: ['多選這一組', 'Select this group'],
+  batchUnavailable: ['這組元件已變更，請重新選擇。', 'This group has changed. Choose again.'],
 } as const
+
+export interface ChildLayerBatch {
+  scopeId: string
+  ids: readonly string[]
+  includeNested: boolean
+}
 
 export function hasBrowsableChildren(
   node: ComponentNode | undefined,
@@ -63,12 +78,22 @@ const styles = `
 .sigil-children-dialog input:focus-visible { outline:2px solid var(--sigil-color-focus,var(--chrome-accent,#4f46e5)); outline-offset:-2px; }
 .sigil-children-dialog input::placeholder { color:var(--sigil-color-muted,var(--chrome-muted,#475569)); }
 .sigil-children-scope { display:flex; align-items:center; gap:8px; min-block-size:44px; margin:2px 12px 0; padding-inline:2px; cursor:pointer; }
+.sigil-children-scope[hidden] { display:none; }
 .sigil-children-scope input { flex:none; inline-size:18px; block-size:18px; margin:0; accent-color:var(--sigil-color-accent,var(--chrome-accent,#4f46e5)); }
+.sigil-children-batch:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:6px 12px 2px; }
+.sigil-children-batch > select {
+  flex:1 1 12rem; min-inline-size:0; max-inline-size:100%; min-block-size:44px; padding:6px 8px;
+  font:inherit; color:inherit; background:var(--children-surface); border:1px solid var(--children-line); border-radius:6px;
+}
+.sigil-children-batch .sigil-path-close { min-block-size:44px; white-space:normal; }
 .sigil-children-dialog p { margin:6px 14px; font-size:.875em; }
 .sigil-children-results { min-block-size:0; overflow-y:auto; overscroll-behavior:contain; }
+.sigil-children-dialog li { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start; gap:4px; }
 .sigil-children-dialog li + li { border-color:var(--children-line); }
 .sigil-children-dialog li + li > button::before { content:none; }
-.sigil-children-dialog li > button { display:grid; grid-template-columns:fit-content(4.5rem) minmax(0,1fr); gap:0 8px; inline-size:100%; }
+.sigil-children-dialog li > [data-child-id] { display:grid; grid-template-columns:fit-content(4.5rem) minmax(0,1fr); gap:0 8px; inline-size:100%; }
+.sigil-children-dialog li > [data-child-browse] { display:grid; place-items:center; inline-size:44px; padding:0; border:1px solid var(--children-line); border-radius:6px; font-size:1.4rem; line-height:1; }
+.sigil-children-dialog li > [data-child-browse]:dir(rtl) span { transform:scaleX(-1); }
 .sigil-children-dialog li small { grid-column:2; min-inline-size:0; }
 .sigil-children-position { font-variant-numeric:tabular-nums; }
 .sigil-children-more { margin:0 8px 8px; }
@@ -79,8 +104,12 @@ export function openSelectionChildrenDialog(
   options: ComponentDisplayNameOptions & {
     fromPath: boolean
     branch(): ComponentNode | undefined
-    pick(id: string, includeNested: boolean): boolean
-    onClose(picked: boolean): void
+    pick(id: string, scopeId: string, includeNested: boolean): boolean
+    batch?: {
+      groups(batch: ChildLayerBatch): readonly LayerSearchGroup[]
+      prepare(batch: ChildLayerBatch): boolean
+    }
+    onClose(picked: boolean, batch?: ChildLayerBatch): void
   },
 ) {
   const doc = mount.ownerDocument
@@ -112,6 +141,14 @@ export function openSelectionChildrenDialog(
   includeNested.type = 'checkbox'
   const scopeText = doc.createElement('span')
   scope.append(includeNested, scopeText)
+  const batch = doc.createElement('div')
+  batch.className = 'sigil-children-batch'
+  batch.hidden = true
+  const groups = doc.createElement('select')
+  const chooseBatch = doc.createElement('button')
+  chooseBatch.type = 'button'
+  chooseBatch.className = 'sigil-path-close'
+  batch.append(groups, chooseBatch)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   const results = doc.createElement('div')
@@ -124,11 +161,20 @@ export function openSelectionChildrenDialog(
   more.type = 'button'
   more.className = 'sigil-path-close sigil-children-more'
   results.append(list, more)
-  dialog.append(style, header, search, scope, status, results)
+  dialog.append(style, header, search, scope, batch, status, results)
   const pageSize = 30
   let limit = pageSize
   let closed = false
   let branch: ComponentNode | undefined
+  let scopePath: ComponentNode[] = []
+  const trail: {
+    id: string
+    target: string
+    query: string
+    nested: boolean
+    limit: number
+    scroll: number
+  }[] = []
   let rows: HTMLButtonElement[] = []
   let composing = false
   let imeTimer: ReturnType<typeof setTimeout> | undefined
@@ -145,6 +191,7 @@ export function openSelectionChildrenDialog(
     }
   }
   let entries: ReturnType<typeof describe>[] = []
+  let batchGroups: readonly LayerSearchGroup[] = []
 
   function collectEntries() {
     entries = []
@@ -157,12 +204,71 @@ export function openSelectionChildrenDialog(
           visit(child, parentPath ? parentPath + ' › ' + entry.name : entry.name, position)
       }
     }
-    if (branch) visit(branch)
+    const parent = scopePath.at(-1)
+    if (parent) visit(parent)
+  }
+
+  function selectedGroup() {
+    if (batchGroups.length === 1) return batchGroups[0]
+    return batchGroups.find(({ key }) => key === groups.value)
+  }
+
+  function updateBatchButton() {
+    const selection = selectedGroup()
+    chooseBatch.disabled = !selection
+    chooseBatch.textContent = selection
+      ? t('batchSelect').replace('{count}', String(selection.members.length))
+      : t('batchSelectGroup')
+  }
+
+  function renderBatch(items: readonly (typeof entries)[number][]) {
+    const scopeId = scopePath.at(-1)?.id
+    if (!options.batch || !scopeId) return
+    const hadFocus = batch.contains(doc.activeElement)
+    const previous = selectedGroup()?.key
+    batchGroups = options.batch.groups({
+      scopeId,
+      ids: items.map(({ node }) => node.id),
+      includeNested: includeNested.checked,
+    })
+    batch.hidden = batchGroups.length === 0
+    groups.hidden = batchGroups.length < 2
+    if (!groups.hidden) {
+      const entryById = new Map(items.map((entry) => [entry.node.id, entry]))
+      const prompt = doc.createElement('option')
+      prompt.value = ''
+      prompt.textContent = t('batchChoose')
+      groups.replaceChildren(
+        prompt,
+        ...batchGroups.map(({ key, members }) => {
+          const start = entryById.get(members[0]!.id)!
+          const end = entryById.get(members.at(-1)!.id)!
+          const label = t('batchOption')
+            .replace('{first}', () => `${start.position} ${start.name}`)
+            .replace('{last}', () => `${end.position} ${end.name}`)
+            .replace('{count}', String(members.length))
+          const option = doc.createElement('option')
+          option.value = key
+          option.textContent = [start.parentPath, label].filter(Boolean).join(' · ')
+          return option
+        }),
+      )
+      groups.value = previous && batchGroups.some(({ key }) => key === previous) ? previous : ''
+    }
+    updateBatchButton()
+    if (hadFocus && (batch.hidden || (groups.hidden && doc.activeElement === groups))) {
+      ;(batch.hidden ? search : chooseBatch).focus({ preventScroll: true })
+    } else if (hadFocus && chooseBatch.disabled && doc.activeElement === chooseBatch) {
+      groups.focus({ preventScroll: true })
+    }
   }
 
   function render(restore = true) {
-    const focused = rows.find((row) => row === doc.activeElement)
+    const focused = list.contains(doc.activeElement)
+      ? (doc.activeElement as HTMLButtonElement)
+      : null
     const items = destinationMatches(entries, searchTerms(search.value))
+    renderBatch(items)
     rows = []
     list.replaceChildren(
       ...items.slice(0, limit).map(({ node, name, position, parentPath, excerpts }) => {
@@ -192,6 +298,23 @@ export function openSelectionChildrenDialog(
           row.append(text)
         } else row.title = node.id
         item.append(row)
+        if (hasBrowsableChildren(node, options)) {
+          const browse = doc.createElement('button')
+          browse.type = 'button'
+          browse.dataset.childBrowse = node.id
+          const label = t('browse').replace('{name}', () =>
+            [parentPath, name].filter(Boolean).join(' › '),
+          )
+          row.id = `${id}-item-${rows.length + 1}`
+          browse.setAttribute('aria-label', label)
+          browse.setAttribute('aria-describedby', row.id)
+          browse.title = label
+          const arrow = doc.createElement('span')
+          arrow.setAttribute('aria-hidden', 'true')
+          arrow.textContent = '›'
+          browse.append(arrow)
+          item.append(browse)
+        }
         rows.push(row)
         return item
       }),
@@ -200,8 +323,40 @@ export function openSelectionChildrenDialog(
       ? t('count').replace('{count}', String(items.length))
       : t('empty')
     more.hidden = items.length <= limit
-    if (restore && focused)
-      (rows.find((row) => row.dataset.childId === focused.dataset.childId) ?? search).focus()
+    if (restore && focused) {
+      const target = focused.dataset.childBrowse
+      const control = target
+        ? browseButton(target)
+        : rows.find((row) => row.dataset.childId === focused.dataset.childId)
+      ;(control ?? search).focus({ preventScroll: true })
+    }
+  }
+
+  function browseButton(id: string) {
+    return list.querySelector<HTMLButtonElement>(`[data-child-browse="${CSS.escape(id)}"]`)
+  }
+
+  function pathTo(id: string) {
+    const path = branch ? findComponentPath(branch, id) : []
+    return path.length && path.every((node) => hasBrowsableChildren(node, options)) ? path : []
+  }
+
+  function renderScope(restore = true) {
+    const parent = scopePath.at(-1)!
+    const names = scopePath.map((node, i) =>
+      componentDisplayName(node, { ...options, root: i === 0 && options.root }),
+    )
+    context.textContent = context.title = names.join(' › ')
+    dismiss.textContent = t(trail.length ? 'up' : options.fromPath ? 'back' : 'close')
+    if (!trail.length && options.fromPath) dismiss.setAttribute('aria-label', t('backToPath'))
+    else dismiss.removeAttribute('aria-label')
+    scope.hidden = !parent.children?.some((child) => hasBrowsableChildren(child, options))
+    if (scope.hidden) {
+      includeNested.checked = false
+      if (doc.activeElement === includeNested) search.focus()
+    }
+    collectEntries()
+    render(restore)
   }
 
   function refresh(translate = false) {
@@ -212,35 +367,77 @@ export function openSelectionChildrenDialog(
     branch = current
     if (translate) {
       title.textContent = t('title')
-      dismiss.textContent = t(options.fromPath ? 'back' : 'close')
-      if (options.fromPath) dismiss.setAttribute('aria-label', t('backToPath'))
       search.placeholder = t('search')
       search.setAttribute('aria-label', t('search'))
       scopeText.textContent = t('includeNested')
+      groups.setAttribute('aria-label', t('batchGroup'))
       more.textContent = t('more')
     }
-    context.textContent = componentDisplayName(current, options)
-    scope.hidden = !current.children?.some((child) => hasBrowsableChildren(child, options))
-    if (scope.hidden) {
-      includeNested.checked = false
-      if (doc.activeElement === includeNested) search.focus()
-    }
-    collectEntries()
-    render()
+    const active = scopePath.at(-1)
+    if (active) {
+      const path = pathTo(active.id)
+      if (!path.length && trail.length) return goUp()
+      scopePath = path.length ? path : [current]
+    } else scopePath = [current]
+    renderScope()
   }
 
-  function close(picked = false) {
+  function browse(id: string) {
+    if (closed || composing || imeTimer !== undefined) return
+    const path = pathTo(id)
+    const parent = scopePath.at(-1)!
+    if (!path.slice(0, -1).some((node) => node.id === parent.id)) return
+    trail.push({
+      id: parent.id,
+      target: id,
+      query: search.value,
+      nested: includeNested.checked,
+      limit,
+      scroll: results.scrollTop,
+    })
+    scopePath = path
+    search.value = ''
+    includeNested.checked = false
+    limit = pageSize
+    renderScope(false)
+    results.scrollTop = 0
+    search.focus()
+  }
+
+  function goUp() {
+    while (trail.length) {
+      const previous = trail.pop()!
+      const path = pathTo(previous.id)
+      if (!path.length && trail.length) continue
+      scopePath = path.length ? path : [branch!]
+      search.value = previous.query
+      includeNested.checked = previous.nested
+      limit = previous.limit
+      renderScope(false)
+      results.scrollTop = previous.scroll
+      ;(browseButton(previous.target) ?? search).focus({ preventScroll: true })
+      return
+    }
+  }
+
+  function close(picked = false, chosenBatch?: ChildLayerBatch) {
     if (closed) return
     closed = true
     clearTimeout(imeTimer)
     if (dialog.open) dialog.close()
     dialog.remove()
-    options.onClose(picked)
+    options.onClose(picked, chosenBatch)
+  }
+
+  function backOrClose() {
+    if (trail.length) goUp()
+    else close()
   }
 
   function choose(row: HTMLButtonElement | undefined) {
     if (!row || closed || composing || imeTimer !== undefined) return
-    if (options.pick(row.dataset.childId!, includeNested.checked)) return close(true)
+    if (options.pick(row.dataset.childId!, scopePath.at(-1)!.id, includeNested.checked))
+      return close(true)
     refresh()
     if (!closed) {
       status.textContent = t('missing')
@@ -253,6 +450,23 @@ export function openSelectionChildrenDialog(
     results.scrollTop = 0
     render()
   }
+  groups.addEventListener('change', updateBatchButton)
+  chooseBatch.addEventListener('click', () => {
+    const group = selectedGroup()
+    const scopeId = scopePath.at(-1)?.id
+    if (closed || composing || imeTimer !== undefined || !group || !scopeId) return
+    const pick = {
+      scopeId,
+      ids: group.members.map(({ id }) => id),
+      includeNested: includeNested.checked,
+    }
+    if (options.batch?.prepare(pick)) return close(true, pick)
+    refresh()
+    if (!closed) {
+      status.textContent = t('batchUnavailable')
+      search.focus()
+    }
+  })
   includeNested.addEventListener('change', () => {
     collectEntries()
     searchChanged()
@@ -277,7 +491,7 @@ export function openSelectionChildrenDialog(
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      close()
+      backOrClose()
       return
     }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
@@ -294,10 +508,9 @@ export function openSelectionChildrenDialog(
     }
   })
   list.addEventListener('click', (event) => {
-    const row = (event.target as Element | null)?.closest<HTMLButtonElement>(
-      'button[data-child-id]',
-    )
-    if (row) choose(row)
+    const target = (event.target as Element | null)?.closest<HTMLButtonElement>('button')
+    if (target?.dataset.childBrowse) browse(target.dataset.childBrowse)
+    else if (target?.dataset.childId) choose(target)
   })
   more.addEventListener('click', () => {
     const first = limit
@@ -305,10 +518,10 @@ export function openSelectionChildrenDialog(
     render(false)
     rows[first]?.focus()
   })
-  dismiss.addEventListener('click', () => close())
+  dismiss.addEventListener('click', backOrClose)
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (!composing && imeTimer === undefined) close()
+    if (!composing && imeTimer === undefined) backOrClose()
   })
   dialog.addEventListener('click', (event) => {
     if (event.target === dialog) close()

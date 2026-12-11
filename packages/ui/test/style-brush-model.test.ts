@@ -127,18 +127,37 @@ describe('choosing style targets on the canvas', () => {
     const before = engine.getTree()
     brush.toggle('title')
     brush.toggle('same')
-    brush.setGroups(['appearance'])
+    brush.setDeclarations(new Set(['color']))
     expect([...brush.selected]).toEqual(['title'])
     expect(brush.preview('same')).toBeUndefined()
     expect(brush.preview('title')?.after.responsiveStyles).toEqual({ mobile: { color: 'navy' } })
-    brush.setGroups(['appearance', 'spacing'])
+    brush.setDeclarations(new Set(['color', 'padding']))
     expect([...brush.selected]).toEqual(['title', 'same'])
     expect(brush.preview('same')?.after.responsiveStyles).toEqual({ mobile: { padding: '1rem' } })
     expect(engine.getTree()).toBe(before)
     expect(engine.canUndo()).toBe(false)
-    brush.setGroups(['appearance'])
+    brush.setDeclarations(new Set(['color']))
     expect(brush.apply()).toBe(1)
     expect(findNode(engine.getTree(), 'same')?.responsiveStyles).toBeUndefined()
+  })
+
+  it('limits the brush to available declarations and preserves their original order', () => {
+    const engine = setup()
+    const brush = createStyleBrushModel(
+      engine,
+      { ...copy, values: { padding: '1rem', 'padding-left': '2rem', color: 'navy' } },
+      'desktop',
+    )
+    brush.add('cta')
+    brush.setDeclarations(new Set(['unknown', 'padding-left', 'padding']))
+    expect([...brush.included]).toEqual(['padding', 'padding-left'])
+    expect(Object.keys(brush.preview('cta')!.after.style!)).toEqual(['padding', 'padding-left'])
+    brush.setDeclarations(new Set(['unknown']))
+    expect(brush.apply()).toBe(1)
+    expect(findNode(engine.getTree(), 'cta')?.style).toEqual({
+      padding: '1rem',
+      'padding-left': '2rem',
+    })
   })
 
   it('prunes invalid picks on a current tree, including inherited locks and hidden or opaque branches', () => {
@@ -180,13 +199,13 @@ describe('choosing style targets on the canvas', () => {
     )
     brush.toggle('title')
     brush.toggle('same')
-    brush.setGroups(['appearance'])
+    brush.setDeclarations(new Set(['color']))
     expect(brush.reviewTargets()).toEqual([
       { id: 'title', name: 'Agenda', ancestors: [brush.target('card')!.name], ready: true },
       { id: 'same', name: brush.target('same')!.name, ancestors: [], ready: false },
     ])
     brush.remove('same')
-    brush.setGroups(['appearance', 'spacing'])
+    brush.setDeclarations(new Set(['color', 'padding']))
     expect([...brush.selected]).toEqual(['title'])
     brush.clear()
     expect(brush.reviewTargets()).toEqual([])

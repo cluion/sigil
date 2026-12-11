@@ -119,6 +119,30 @@ test.describe('原生畫布選取文字格式', () => {
     await page.keyboard.press('ControlOrMeta+z')
     await expect(notes.locator('u')).toHaveText([words])
     await expectSelection(notes, words)
+    const superscript = dock.getByRole('button', { name: '上標', exact: true })
+    const subscript = dock.getByRole('button', { name: '下標', exact: true })
+    await superscript.press('Space')
+    await expect(superscript).toHaveAttribute('aria-pressed', 'true')
+    await expect(notes.locator('sup')).toHaveText([words])
+    await expectSelection(notes, words)
+    await notes.evaluate((el) =>
+      el.ownerDocument.activeElement!.dispatchEvent(
+        new InputEvent('beforeinput', {
+          inputType: 'formatSubscript',
+          bubbles: true,
+          cancelable: true,
+        }),
+      ),
+    )
+    await expect(subscript).toHaveAttribute('aria-pressed', 'true')
+    await expect(superscript).toHaveAttribute('aria-pressed', 'false')
+    await expect(notes.locator('sup')).toHaveCount(0)
+    await expect(notes.locator('sub')).toHaveText([words])
+    await expectSelection(notes, words)
+    await page.keyboard.press('ControlOrMeta+z')
+    await expect(notes.locator('sub')).toHaveCount(0)
+    await expect(notes.locator('sup')).toHaveText([words])
+    await expectSelection(notes, words)
     expect(await otherRow!.evaluate((el) => el.isConnected)).toBe(true)
     await picture(page, info, 'desktop-inline-format')
     await button(page, '完成編輯').click()
@@ -132,10 +156,12 @@ test.describe('原生畫布選取文字格式', () => {
     await expect(notes.locator('s')).toHaveText([words])
     await expect(notes.locator('mark')).toHaveText([words])
     await expect(notes.locator('u')).toHaveText([words])
+    await expect(notes.locator('sup')).toHaveText([words])
     await button(page, '預覽').click()
     await expectMarks(notes, words, true, true)
     await expect(notes.locator('mark')).toHaveText([words])
     await expect(notes.locator('u')).toHaveCSS('text-decoration-line', 'underline')
+    await expect(notes.locator('sup')).toHaveCSS('vertical-align', 'super')
     await button(page, '編輯').click()
     await button(page, '匯出').click()
     const download = page.waitForEvent('download')
@@ -154,6 +180,8 @@ test.describe('原生畫布選取文字格式', () => {
       await expect(paragraph.locator('mark')).toHaveText([words])
       await expect(paragraph.locator('u')).toHaveText([words])
       await expect(paragraph.locator('u')).toHaveCSS('text-decoration-line', 'underline')
+      await expect(paragraph.locator('sup')).toHaveText([words])
+      await expect(paragraph.locator('sup')).toHaveCSS('vertical-align', 'super')
       await expect(exported.getByRole('listitem')).toHaveText(['領取工具', '核對作品'])
     } finally {
       await reader.close()
@@ -314,20 +342,30 @@ test.describe('320px 觸控文字格式', () => {
     await startEditing(page, rows.first(), true)
     await selectText(page, 2, 4)
     const dock = controls(page)
+    const format = dock.getByRole('button', { name: '文字格式', exact: true })
+    await expect(format).toHaveAttribute('aria-expanded', 'false')
+    await expect(dock.getByRole('button', { name: '斜體' })).toBeHidden()
+    const frame = page.locator('iframe[title="編輯畫布"]')
+    const collapsedHeight = (await frame.boundingBox())!.height
+    await format.tap()
+    await expect(format).toHaveAttribute('aria-expanded', 'true')
+    await expectSelection(rows.first(), '核對')
     await expect(dock.getByRole('button', { name: '斜體' })).toBeVisible()
     await expectTouchActions(page, dock, [
       '完成編輯',
+      '文字格式',
       '粗體',
       '斜體',
       '底線',
       '刪除線',
       '標示重點',
+      '上標',
+      '下標',
       '新增下一項',
       '加入連結',
       '取消編輯',
     ])
     await picture(page, info, 'compact-inline-format')
-    const frame = page.locator('iframe[title="編輯畫布"]')
     const frameBox = (await frame.boundingBox())!,
       dockBox = (await dock.boundingBox())!
     expect(frameBox.y + frameBox.height).toBeLessThanOrEqual(dockBox.y + 1)
@@ -342,15 +380,26 @@ test.describe('320px 觸控文字格式', () => {
     await expect(rows.first().locator('s')).toHaveText(['核對'])
     await dock.getByRole('button', { name: '標示重點' }).tap()
     await expect(rows.first().locator('mark')).toHaveText(['核對'])
+    const superscript = dock.getByRole('button', { name: '上標', exact: true })
+    const subscript = dock.getByRole('button', { name: '下標', exact: true })
+    await superscript.tap()
+    await expect(rows.first().locator('sup')).toHaveText(['核對'])
+    await subscript.tap()
+    await expect(rows.first().locator('sup')).toHaveCount(0)
+    await expect(rows.first().locator('sub')).toHaveText(['核對'])
+    await expect(subscript).toHaveAttribute('aria-pressed', 'true')
     await expectSelection(rows.first(), '核對')
     const actions = await expectTouchActions(page, dock, [
       '完成編輯',
+      '文字格式',
       '粗體',
       '斜體',
       '底線',
       '刪除線',
       '標示重點',
       '清除格式',
+      '上標',
+      '下標',
       '加入連結',
       '取消編輯',
     ])
@@ -359,13 +408,20 @@ test.describe('320px 觸控文字格式', () => {
     )
     expect((await frame.boundingBox())!.height).toBeGreaterThan(100)
     if (info.project.name === 'chromium')
-      await page.screenshot({ path: info.outputPath('underline-inline-format-320.png') })
+      await page.screenshot({ path: info.outputPath('inline-scripts-320.png') })
     const clear = dock.getByRole('button', { name: '清除格式', exact: true })
     await clear.tap()
-    await expect(rows.first().locator('strong,em,u,s,mark')).toHaveCount(0)
+    await expect(rows.first().locator('strong,em,u,s,mark,sup,sub')).toHaveCount(0)
     await expect(clear).toBeHidden()
     await expectSelection(rows.first(), '核對')
     await expect(rows).toHaveText(['請先核對時間', '準時報到'])
+    await format.tap()
+    await expect(format).toHaveAttribute('aria-expanded', 'false')
+    await expect(subscript).toBeHidden()
+    await expectSelection(rows.first(), '核對')
+    await expect
+      .poll(async () => (await frame.boundingBox())!.height)
+      .toBeCloseTo(collapsedHeight, 0)
     expect(errors).toEqual([])
   })
 })

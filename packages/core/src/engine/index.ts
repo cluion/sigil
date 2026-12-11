@@ -16,6 +16,7 @@ export type {
   HistoryKind,
   HistoryState,
   ImageSourceFocusEdits,
+  ReviewedImageSource,
   PageFieldEdits,
   Patch,
   RestoreComponentChanges,

@@ -25,12 +25,25 @@ it('keeps the native range when a mark is pressed and exposes the current state 
     controls.translate()
     controls.show('開場', 'single')
     expect(dock.querySelector('[data-inline-mark]')).toBeNull()
-    controls.setTextMarks({ strong: true, em: false, u: false, s: false, mark: false, clear: true })
+    controls.setTextMarks({
+      strong: true,
+      em: false,
+      u: false,
+      s: false,
+      mark: false,
+      sup: true,
+      sub: false,
+      clear: true,
+    })
     const bold = dock.querySelector<HTMLButtonElement>('[aria-label="粗體"]')!
     const italic = dock.querySelector<HTMLButtonElement>('[aria-label="斜體"]')!
     const clear = dock.querySelector<HTMLButtonElement>('[aria-label="清除格式"]')!
+    const superscript = dock.querySelector<HTMLButtonElement>('[aria-label="上標"]')!
+    const subscript = dock.querySelector<HTMLButtonElement>('[aria-label="下標"]')!
     expect(bold.getAttribute('aria-pressed')).toBe('true')
     expect(italic.getAttribute('aria-pressed')).toBe('false')
+    expect(superscript.getAttribute('aria-pressed')).toBe('true')
+    expect(subscript.getAttribute('aria-pressed')).toBe('false')
     expect(bold.getAttribute('aria-keyshortcuts')).toBe('Control+b Meta+b')
     const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
     bold.dispatchEvent(down)
@@ -60,6 +73,10 @@ it('keeps the native range when a mark is pressed and exposes the current state 
     )
 
     controls.setComposing(true)
+    expect(superscript.getAttribute('aria-label')).toBe('Superscript')
+    expect(subscript.getAttribute('aria-label')).toBe('Subscript')
+    expect(superscript.disabled).toBe(true)
+    expect(subscript.disabled).toBe(true)
     italic.click()
     clear.click()
     expect(toggleTextMark).toHaveBeenCalledTimes(2)
@@ -68,7 +85,15 @@ it('keeps the native range when a mark is pressed and exposes the current state 
     clear.click()
     expect(toggleTextMark).toHaveBeenLastCalledWith('clear')
     italic.focus()
-    controls.setTextMarks({ strong: false, em: null, u: null, s: null, mark: null })
+    controls.setTextMarks({
+      strong: false,
+      em: null,
+      u: null,
+      s: null,
+      mark: null,
+      sup: null,
+      sub: null,
+    })
     expect(dock.querySelector('[aria-label="Italic"]')).toBeNull()
     expect(clear.isConnected).toBe(false)
     expect(bold.getAttribute('aria-pressed')).toBe('false')

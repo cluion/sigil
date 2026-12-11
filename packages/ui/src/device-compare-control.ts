@@ -6,15 +6,21 @@ import type {
   RichTextResolver,
 } from '@cluion/sigil-core'
 import type { CanvasMode, createCanvas } from './canvas.js'
-import type { openDeviceCompareDialog, DeviceCompareReturnState } from './device-compare-dialog.js'
+import type {
+  openDeviceCompareDialog,
+  DeviceComparePausedView,
+  DeviceCompareReturnState,
+} from './device-compare-dialog.js'
 import { createCompareWidthPairs } from './device-compare-width-pairs.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import type { ViewportSizeShortcutStore } from './viewport-size-shortcuts.js'
 
 const returnText = {
   return: ['返回裝置比較', 'Return to device comparison'],
   return_overflow: ['返回溢出檢查', 'Return to overflow check'],
   return_clipping: ['返回裁切檢查', 'Return to clipping check'],
   return_touch: ['返回觸控尺寸檢查', 'Return to touch target check'],
+  return_spacing: ['返回觸控間距檢查', 'Return to touch spacing check'],
   return_overlap: ['返回格線重疊檢查', 'Return to grid overlap check'],
   return_crop: ['返回圖片裁切檢查', 'Return to image crop check'],
 } as const
@@ -49,13 +55,18 @@ export interface DeviceCompareControlOptions {
         | 'setDevice'
         | 'setViewportWidth'
         | 'previewSize'
+        | 'viewportSizeShortcuts'
         | 'adjustRadius'
         | 'adjustOpacity'
+        | 'adjustTouchGap'
+        | 'adjustOverflow'
+        | 'tryMaxWidth'
         | 'cancelLayoutPreview'
       >
     >
   getPinnedWidths?: () => readonly number[]
   getPinnedWidthName?: (width: number) => string | undefined
+  viewportSizeShortcuts?: ViewportSizeShortcutStore
   widthPairStorageKey?: string | false
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
@@ -80,6 +91,7 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
   button.className = 'sigil-btn sigil-return-device-compare'
   button.setAttribute('aria-haspopup', 'dialog')
   let state: DeviceCompareReturnState | undefined
+  let pausedView: DeviceComparePausedView | undefined
   let reviewOrigin: LayoutReviewOrigin | undefined
   let dialog: ReturnType<typeof openDeviceCompareDialog> | undefined
   let openDialog: typeof openDeviceCompareDialog | undefined
@@ -172,19 +184,29 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
       return true
     }
     try {
+      const canPause = !previous && !origin && mode === 'preview'
       dialog = open({
         mount,
         engine,
         canvasFrame: canvas.iframe,
+        getCanvasPreviewHeight: () => canvas.previewSize?.readHeight(),
         getPinnedWidths: options.getPinnedWidths ?? canvas.getPinnedWidths,
         getPinnedWidthName:
           options.getPinnedWidthName ??
           (options.getPinnedWidths ? undefined : canvas.getPinnedWidthName),
+        viewportSizeShortcuts: options.viewportSizeShortcuts ?? canvas.viewportSizeShortcuts,
         widthPairs,
         trigger,
         i18n,
         richText: options.richText,
         returnState: previous,
+        ...(canPause && {
+          pausedView,
+          onPause(view) {
+            if (!destroyed && mode === 'preview' && view.rootId === engine.getTree().id)
+              pausedView = view
+          },
+        }),
         ...(origin && {
           initialWidths: origin.widths,
           initialLayoutCheck: origin.check,
@@ -200,6 +222,7 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
         textWrapEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
         boundsEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
         appearanceEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
+        spacingEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
         onEditComponent(id, device, destination, styleProperty, intent) {
           if (!enterEditing(id, device, destination, intent)) return
           if (destination.overflowReview?.check === 'overlap' && canvas.adjustGridSpan?.()) return
@@ -214,6 +237,27 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
           onTryTextWrap(id, device, destination, property) {
             if (!enterEditing(id, device, destination)) return
             if (!canvas.adjustTextWrap?.(button, property)) options.onEdit(id, property)
+          },
+        }),
+        ...(canvas.adjustOverflow && {
+          onTryOverflow(id, device, destination) {
+            if (!enterEditing(id, device, destination)) return
+            if (!canvas.adjustOverflow?.(button, true)) options.onEdit(id, 'overflow-x')
+          },
+        }),
+        ...(canvas.tryMaxWidth && {
+          onTryMaxWidth(id, device, destination) {
+            if (!enterEditing(id, device, destination)) return
+            if (!canvas.tryMaxWidth?.(button)) options.onEdit(id, 'max-width')
+          },
+        }),
+        ...(canvas.adjustTouchGap && {
+          onTryTouchGap(trial, device, destination) {
+            if (!enterEditing(trial.containerId, device, destination)) return
+            const opened = canvas.adjustTouchGap?.(trial, button, () => {
+              if (state === destination) resume()
+            })
+            if (!opened) options.onEdit(trial.containerId)
           },
         }),
         ...(options.onEditImageSource && {
@@ -234,6 +278,7 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
           refresh()
         },
       })
+      if (canPause) pausedView = undefined
       if (!previous) {
         state = undefined
         reviewOrigin = undefined
@@ -278,6 +323,10 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
   }
   button.addEventListener('click', resume)
   const unsubscribe = subscribeLocale(i18n, refresh)
+  const stopDocumentWatch = engine.subscribe((event) => {
+    if (event.type === 'tree' && pausedView && event.tree.id !== pausedView.rootId)
+      pausedView = undefined
+  })
   refresh()
   return {
     returnButton: button,
@@ -298,10 +347,12 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
     destroy() {
       destroyed = true
       unsubscribe()
+      stopDocumentWatch()
       button.removeEventListener('click', resume)
       cancelLoading?.()
       dialog?.close()
       state = undefined
+      pausedView = undefined
       reviewOrigin = undefined
       button.remove()
     },

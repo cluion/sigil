@@ -1,6 +1,7 @@
 import {
   createStylePatch,
   findNode,
+  getEffectiveStyle,
   type ComponentNode,
   type Engine,
   type ResponsiveDevice,
@@ -115,6 +116,33 @@ export function readBoxSpacing(
     if (at === device) break
   }
   return sides
+}
+
+export function readBoxSpacingReference(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  property: BoxProperty,
+): Partial<Record<BoxSide, string>> {
+  const priority = new Set(
+    Object.entries(getEffectiveStyle(node, device))
+      .filter(([, value]) => /!\s*important\s*$/i.test(value))
+      .map(([key]) => key.toLowerCase()),
+  )
+  if (
+    priority.has('all') ||
+    priority.has(property) ||
+    [...priority].some((key) => isLogical(key, property))
+  )
+    return {}
+
+  const readings = readBoxSpacing(node, device, property)
+  const values: Partial<Record<BoxSide, string>> = {}
+  for (const side of boxSides) {
+    const { value, unresolved, declaration } = readings[side]
+    if (value && !unresolved && declaration !== 'all' && !priority.has(`${property}-${side}`))
+      values[side] = value
+  }
+  return values
 }
 
 export function batchBoxSpacingChanges(

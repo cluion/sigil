@@ -29,11 +29,15 @@ export const blockLibraryStyles = `
 .sigil-sdk-blocks :is(button,select,input):focus-visible {
   outline:2px solid var(--sigil-color-focus,var(--library-accent));outline-offset:-2px;
 }
-.sigil-sdk-blocks > [data-command-id] {width:100%;margin-block-end:8px;}
-.sigil-sdk-blocks > .sigil-sdk-block-library-toggle:not([hidden]) {
-  display:block;width:100%;margin-block-end:6px;color:var(--library-accent);
+.sigil-sdk-block-library-header {
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(134px,100%),1fr));column-gap:4px;
 }
-.sigil-sdk-blocks:has(.sigil-blocks-placement) > .sigil-sdk-block-library-toggle:not([hidden]) {display:none;}
+.sigil-sdk-block-library-header > button:not([hidden]) {margin-block-end:6px;}
+.sigil-sdk-block-library-toggle:not([hidden]) {
+  color:var(--library-accent);
+}
+.sigil-sdk-blocks:has(.sigil-blocks-placement):not(:has(.sigil-blocks-list[data-gallery]))
+  .sigil-sdk-block-library-toggle:not([hidden]) {display:none;}
 .sigil-sdk-blocks .sigil-blocks-placement-repeat:not([hidden]) {
   display:flex;grid-column:1/-1;grid-row:3;align-items:center;gap:8px;min-height:44px;cursor:pointer;
 }
@@ -43,8 +47,14 @@ export const blockLibraryStyles = `
   grid-column:1/-1;grid-row:2;scroll-padding-block-start:52px;
 }
 .sigil-sdk-panels[data-compact][data-block-library-expanded] > .sigil-sdk-settings {display:none;}
-.sigil-sdk-panels[data-block-library-expanded] .sigil-sdk-block-library-toggle:not([hidden]) {
+.sigil-sdk-panels[data-block-library-expanded] .sigil-sdk-block-library-header {
   position:sticky;inset-block-start:0;z-index:1;background:var(--library-paper);
+}
+.sigil-sdk-panels[data-compact][data-block-library-expanded]:has(
+  > .sigil-sdk-blocks:not([hidden]) .sigil-blocks-list[data-gallery]
+) {
+  > .sigil-sdk-blocks {position:absolute;inset:0;grid-area:auto;z-index:7;}
+  > :is(.sigil-sdk-canvas-column,.sigil-sdk-compact-divider) {visibility:hidden;}
 }
 .sigil-sdk-blocks .sigil-blocks-filter-row {display:flex;flex-wrap:wrap;align-items:center;gap:4px;}
 .sigil-sdk-blocks .sigil-blocks-filter-row button {padding:4px 7px;font-size:13px;}

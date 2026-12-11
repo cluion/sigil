@@ -7,10 +7,16 @@ import {
 } from '@cluion/sigil-core'
 import { downloadFile, downloadFilename } from './download-file.js'
 import { uiText } from './i18n.js'
+import { normalizeSearchText } from './search-excerpt.js'
+import {
+  createStylePresetCollectionReview,
+  stylePresetCollectionReviewCss,
+} from './style-preset-collection-review.js'
 import { createStylePresetDetails, stylePresetDetailsCss } from './style-preset-details.js'
 import {
   readStylePresetFile,
   STYLE_PRESET_FILE_LIMIT,
+  writeStylePresetCollection,
   writeStylePresetFile,
 } from './style-preset-file.js'
 import type { StylePreset, StylePresets, StylePresetResult } from './style-presets.js'
@@ -20,6 +26,15 @@ const words = {
   title: ['樣式預設', 'Style presets'],
   choose: ['已儲存的預設', 'Saved presets'],
   placeholder: ['選擇預設', 'Choose a preset'],
+  search: ['搜尋預設', 'Search presets'],
+  searchHint: ['名稱、裝置或 CSS 屬性', 'Name, device or CSS property'],
+  clearSearch: ['清除搜尋', 'Clear search'],
+  searchCount: ['找到 {count} 個預設', '{count} presets found'],
+  searchOne: ['找到 1 個預設', '1 preset found'],
+  searchEmpty: [
+    '找不到符合的預設。請試試其他關鍵字。',
+    'No presets found. Try a different search.',
+  ],
   details: ['查看 {count} 項樣式', 'View {count} declarations'],
   detail: ['查看 1 項樣式', 'View 1 declaration'],
   add: ['儲存為預設', 'Save as preset'],
@@ -28,9 +43,15 @@ const words = {
   load: ['載入預設', 'Load preset'],
   import: ['匯入預設', 'Import preset'],
   export: ['匯出預設', 'Export preset'],
+  exportCollection: ['匯出全部預設', 'Export all presets'],
+  exportMatches: ['匯出搜尋結果', 'Export search results'],
+  reviewCollection: ['核對預設組合', 'Review preset collection'],
+  importCollection: ['匯入所選預設', 'Import selected presets'],
   reviewImport: ['核對後儲存', 'Save imported preset'],
   imported: ['已匯入預設「{name}」。', 'Imported preset “{name}”.'],
+  importedCollection: ['已匯入 {count} 個預設。', 'Presets imported: {count}.'],
   exported: ['已開始下載「{name}」。', 'Download started for “{name}”.'],
+  exportedCollection: ['已開始下載 {count} 個預設。', 'Download started for {count} presets.'],
   reading: ['正在讀取預設檔案…', 'Reading preset file…'],
   invalidFile: [
     '無法讀取此預設。請選擇由 Sigil 匯出的樣式預設 JSON。',
@@ -39,6 +60,10 @@ const words = {
   unsupportedFile: [
     '此檔案的樣式預設版本不受支援。',
     'This style preset file version is unsupported.',
+  ],
+  duplicateFile: [
+    '檔案內有同名預設。請更正名稱後重新匯入。',
+    'The file contains duplicate preset names. Use distinct names and import it again.',
   ],
   largeFile: ['預設檔案上限為 4 MiB。', 'Preset files can be up to 4 MiB.'],
   downloadFailed: ['無法下載預設。請再試一次。', 'Could not download the preset. Try again.'],
@@ -67,6 +92,10 @@ const words = {
   conflict: [
     '已有相同名稱的預設，請換個名稱。',
     'A preset already uses this name. Choose another.',
+  ],
+  collectionConflict: [
+    '有同名預設剛被加入。請重新核對要匯入的項目。',
+    'Conflicting presets were added. Review the selection before importing again.',
   ],
   invalidName: [
     '請輸入單行名稱，至少包含一個可見字元。',
@@ -126,6 +155,10 @@ const styles = `
 .sigil-preset-panel {padding:2px 4px 8px;}
 .sigil-preset-library label {display:grid;gap:4px;min-inline-size:0;font-weight:600;}
 .sigil-preset-library input,.sigil-preset-library select {inline-size:100%;min-inline-size:0;max-inline-size:100%;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:5px;background:var(--sigil-color-surface,Canvas);padding:6px 8px;font-weight:400;}
+.sigil-preset-search {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:4px 8px;}
+.sigil-preset-search:has(button[hidden]) {grid-template-columns:minmax(0,1fr);}
+.sigil-preset-search-status {grid-column:1/-1;}
+.sigil-preset-search input::-webkit-search-cancel-button {display:none;}
 .sigil-preset-actions {display:flex;flex-wrap:wrap;gap:4px;}
 .sigil-preset-pins {display:grid;gap:4px;min-inline-size:0;}
 .sigil-preset-pin-list {display:flex;flex-wrap:wrap;gap:4px;max-block-size:9rem;overflow:auto;overscroll-behavior:contain;}
@@ -136,13 +169,15 @@ const styles = `
 .sigil-preset-library :is(input,select,button):focus-visible {outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:-2px;}
 @media (pointer:coarse),(max-width:640px) { .sigil-preset-library input,.sigil-preset-library select {font-size:16px;} }
 ${stylePresetDetailsCss}
+${stylePresetCollectionReviewCss}
 `
 
 type Word = keyof typeof words
-type Notice = { key: Word; name?: string; session?: boolean }
+type Notice = { key: Word; name?: string; count?: number; session?: boolean }
 type Draft = { device: ResponsiveDevice; values: Style }
 type Editor =
   | { kind: 'add' | 'import'; draft: Draft }
+  | { kind: 'collection'; review: ReturnType<typeof createStylePresetCollectionReview> }
   | { kind: 'rename' | 'remove'; id: string; original: string }
 
 interface Options {
@@ -172,6 +207,21 @@ function elements(doc: Document) {
   root.setAttribute('aria-labelledby', toggle.id)
   const fields = doc.createElement('div')
   fields.className = 'sigil-preset-fields'
+  const search = doc.createElement('div')
+  search.className = 'sigil-preset-search'
+  const searchLabel = doc.createElement('label')
+  const searchCaption = doc.createElement('span')
+  const query = doc.createElement('input')
+  query.type = 'search'
+  query.autocomplete = 'off'
+  const clearSearch = button()
+  const searchStatus = doc.createElement('p')
+  searchStatus.className = 'sigil-preset-search-status sigil-preset-meta'
+  searchStatus.id = panel.id + '-search-status'
+  searchStatus.setAttribute('aria-live', 'polite')
+  query.setAttribute('aria-describedby', searchStatus.id)
+  searchLabel.append(searchCaption, query)
+  search.append(searchLabel, clearSearch, searchStatus)
   const pins = doc.createElement('div')
   pins.className = 'sigil-preset-pins'
   pins.setAttribute('role', 'group')
@@ -206,9 +256,10 @@ function elements(doc: Document) {
   empty.className = 'sigil-preset-meta'
   const add = button()
   const importPreset = button()
+  const exportCollection = button()
   const create = doc.createElement('div')
   create.className = 'sigil-preset-actions'
-  create.append(add, importPreset)
+  create.append(add, importPreset, exportCollection)
   const file = doc.createElement('input')
   file.type = 'file'
   file.accept = 'application/json,.json'
@@ -230,14 +281,16 @@ function elements(doc: Document) {
     cancel = button()
   buttons.append(confirm, cancel)
   const importDetails = createStylePresetDetails(doc)
-  form.append(prompt, entry, buttons)
+  const collectionSlot = doc.createElement('div')
+  collectionSlot.hidden = true
+  form.append(prompt, entry, collectionSlot, buttons)
   const message = doc.createElement('p')
   message.setAttribute('role', 'status')
   message.tabIndex = -1
   message.id = panel.id + '-status'
   const storage = doc.createElement('p')
   storage.className = 'sigil-preset-meta'
-  panel.append(pins, fields, empty, hint, create, file, form, message, storage)
+  panel.append(pins, search, fields, empty, hint, create, file, form, message, storage)
   root.append(style, toggle, panel)
   return {
     root,
@@ -246,6 +299,11 @@ function elements(doc: Document) {
     pins,
     pinTitle,
     pinList,
+    search,
+    searchCaption,
+    query,
+    clearSearch,
+    searchStatus,
     fields,
     caption,
     select,
@@ -260,6 +318,8 @@ function elements(doc: Document) {
     hint,
     add,
     importPreset,
+    exportCollection,
+    collectionSlot,
     importDetails,
     file,
     form,
@@ -283,6 +343,7 @@ export function createStylePresetLibrary(options: Options) {
   let expanded = false
   let selectedId = ''
   let needsChoice = false
+  let terms: string[] = []
   let edit: Editor | undefined
   let notice: Notice | undefined
   let pending: 'write' | 'load' | 'read' | undefined
@@ -312,6 +373,20 @@ export function createStylePresetLibrary(options: Options) {
         .filter((group) => groupSet.has(group))
         .map((group) => uiText(options.i18n, 'style.transfer_group.' + group, groups[group][lang])),
     ].join(' · ')
+  }
+  function matchesPreset(preset: StylePreset) {
+    const text = normalizeSearchText(
+      [preset.name, preset.device, describe(preset), ...Object.keys(preset.values)].join(' '),
+    )
+    return terms.every((term) => text.includes(term))
+  }
+  function clearQuery(u: ReturnType<typeof elements>) {
+    terms = []
+    u.query.value = ''
+  }
+  function focusChoice(u: ReturnType<typeof elements>, fallback = u.toggle) {
+    if (!u.fields.hidden) u.select.focus()
+    else (u.search.hidden ? fallback : u.query).focus()
   }
   function canFocus() {
     return mounted && !!ui?.root.isConnected && !ui.root.closest('[hidden],[inert]')
@@ -388,6 +463,8 @@ export function createStylePresetLibrary(options: Options) {
         edit = undefined
       }
     }
+    const matches = terms.length ? presets.filter(matchesPreset) : presets
+    const shown = current && matches.includes(current) ? current : undefined
     // Updating only changed options preserves native selection and ongoing keyboard interaction.
     let i = 0
     function optionFor(id: string, name: string) {
@@ -397,21 +474,36 @@ export function createStylePresetLibrary(options: Options) {
       if (option.textContent !== name) option.textContent = name
       option.disabled = !id
     }
-    if (!current && presets.length) optionFor('', t('placeholder'))
-    for (const preset of presets) optionFor(preset.id, preset.name)
+    if (!shown && matches.length) optionFor('', t('placeholder'))
+    for (const preset of matches) optionFor(preset.id, preset.name)
     while (u.select.options.length > i) u.select.remove(u.select.options.length - 1)
-    u.select.value = selectedId
+    u.select.value = shown?.id ?? ''
     const draft = edit?.kind === 'add' ? edit.draft : options.getDraft()
     const available = !!draft && !!Object.keys(draft.values).length
     const mode = store.mode()
     const ready = mode !== 'loading' && mode !== 'unavailable'
-    refreshPins(u, presets, ready)
+    refreshPins(u, terms.length ? [] : presets, ready)
     u.panel.setAttribute('aria-busy', String(mode === 'loading' || !!pending))
+    u.search.hidden =
+      !!edit ||
+      (presets.length < 2 && !u.query.value && u.root.ownerDocument.activeElement !== u.query)
+    u.searchCaption.textContent = t('search')
+    u.query.placeholder = t('searchHint')
+    u.query.readOnly = !!pending
+    u.clearSearch.hidden = !u.query.value
+    u.clearSearch.disabled = !!pending
+    u.clearSearch.textContent = t('clearSearch')
+    const matchStatus = terms.length
+      ? t(
+          !matches.length ? 'searchEmpty' : matches.length === 1 ? 'searchOne' : 'searchCount',
+        ).replace('{count}', String(matches.length))
+      : ''
+    if (u.searchStatus.textContent !== matchStatus) u.searchStatus.textContent = matchStatus
     u.caption.textContent = t('choose')
-    u.fields.hidden = !presets.length || !!edit
+    u.fields.hidden = !matches.length || !!edit
     u.select.disabled = !!pending
-    u.summary.textContent = current ? describe(current) : ''
-    u.summary.hidden = !current
+    u.summary.textContent = shown ? describe(shown) : ''
+    u.summary.hidden = !shown
     function describeDetails(details: typeof u.details, id?: string, values?: Style) {
       const count = values ? Object.keys(values).length : 0
       details.update(
@@ -420,7 +512,7 @@ export function createStylePresetLibrary(options: Options) {
         count === 1 ? t('detail') : t('details').replaceAll('{count}', String(count)),
       )
     }
-    describeDetails(u.details, current?.id, current?.values)
+    describeDetails(u.details, shown?.id, shown?.values)
     if (edit?.kind === 'import') {
       if (!u.importDetails.element.parentElement) {
         u.form.insertBefore(u.importDetails.element, u.buttons)
@@ -431,13 +523,23 @@ export function createStylePresetLibrary(options: Options) {
       describeDetails(u.importDetails)
       u.importDetails.element.remove()
     }
+    const review = edit?.kind === 'collection' ? edit.review : undefined
+    if (review && u.collectionSlot.firstChild !== review.element) {
+      review.element.setAttribute('aria-labelledby', u.prompt.id)
+      u.collectionSlot.replaceChildren(review.element)
+    } else if (!review && u.collectionSlot.firstChild) u.collectionSlot.replaceChildren()
+    u.collectionSlot.hidden = !review
+    const reviewedCount = review?.refresh(presets, !!pending || !ready, language()) ?? 0
     u.load.textContent = t('load')
-    u.pin.textContent = t(current?.pinned ? 'unpin' : 'pin')
+    u.pin.textContent = t(shown?.pinned ? 'unpin' : 'pin')
     u.rename.textContent = t('rename')
     u.remove.textContent = t('remove')
     u.add.textContent = t('add')
     u.importPreset.textContent = t('import')
     u.exportPreset.textContent = t('export')
+    u.exportCollection.textContent = t(terms.length ? 'exportMatches' : 'exportCollection')
+    u.exportCollection.hidden = !!edit || !matches.length || presets.length < 2
+    u.exportCollection.disabled = !!pending || !ready
     u.add.hidden = !!edit
     u.importPreset.hidden = !!edit
     u.add.disabled = !!pending || !available || !ready
@@ -447,20 +549,22 @@ export function createStylePresetLibrary(options: Options) {
       u.remove.disabled =
       u.rename.disabled =
       u.exportPreset.disabled =
-        !!pending || !ready || !current
-    u.empty.hidden = !!edit || !!presets.length || !ready
+        !!pending || !ready || !shown
+    u.empty.hidden = !!edit || !!terms.length || !!presets.length || !ready
     u.empty.textContent = t('empty')
     u.hint.hidden = !!edit || (mode !== 'loading' && (available || !ready))
     u.hint.textContent = mode === 'loading' ? t('loading') : t('copy')
     u.form.hidden = !edit
-    u.entry.hidden = edit?.kind === 'remove'
+    u.entry.hidden = edit?.kind === 'remove' || !!review
     u.entryLabel.textContent = t(edit?.kind === 'rename' ? 'newName' : 'name')
     u.prompt.textContent =
       edit?.kind === 'remove'
         ? t('question', edit.original)
-        : edit && 'draft' in edit
-          ? describe(edit.draft)
-          : ''
+        : review
+          ? t('reviewCollection')
+          : edit && 'draft' in edit
+            ? describe(edit.draft)
+            : ''
     u.prompt.hidden = !u.prompt.textContent
     if (edit?.kind === 'remove') u.cancel.setAttribute('aria-describedby', u.prompt.id)
     else u.cancel.removeAttribute('aria-describedby')
@@ -471,17 +575,22 @@ export function createStylePresetLibrary(options: Options) {
           ? 'saveName'
           : edit?.kind === 'import'
             ? 'reviewImport'
-            : 'save',
+            : review
+              ? 'importCollection'
+              : 'save',
     )
     u.cancel.textContent = t('cancel')
     u.input.readOnly = !!pending
-    u.confirm.disabled = !!pending || (edit?.kind === 'add' && !available)
+    u.confirm.disabled =
+      !!pending || (edit?.kind === 'add' && !available) || (!!review && (!ready || !reviewedCount))
     u.cancel.disabled = !!pending
     const fieldError = !!edit && (notice?.key === 'invalidName' || notice?.key === 'conflict')
     u.input.setAttribute('aria-invalid', String(fieldError))
     if (fieldError) u.input.setAttribute('aria-describedby', u.message.id)
     else u.input.removeAttribute('aria-describedby')
-    let status = pending === 'write' ? t('writing') : notice ? t(notice.key, notice.name) : ''
+    let status = pending === 'write' ? t('writing') : ''
+    if (!pending && notice)
+      status = t(notice.key, notice.name).replace('{count}', String(notice.count ?? 0))
     if (pending === 'load') status = t('loading')
     if (pending === 'read') status = t('reading')
     if (notice?.session && !pending) status += ' ' + t('session')
@@ -490,7 +599,7 @@ export function createStylePresetLibrary(options: Options) {
     u.storage.textContent =
       mode === 'session' ? t('session') : mode === 'unavailable' ? t('unavailable') : t('local')
     u.storage.hidden = mode === 'loading' || (!!notice?.session && !pending)
-    if (returnFromEdit && canFocus()) (presets.length ? u.select : u.toggle).focus()
+    if (returnFromEdit && canFocus()) focusChoice(u)
   }
   function begin(kind: 'add' | 'rename' | 'remove') {
     if (!ui || !store || !expanded || pending || !canFocus()) return
@@ -533,32 +642,53 @@ export function createStylePresetLibrary(options: Options) {
     if (!expanded || !canFocus()) return
     const doc = ui.root.ownerDocument
     const focusReview = doc.activeElement === doc.body || ui.root.contains(doc.activeElement)
-    if (result.ok) {
+    if (result.ok && 'preset' in result) {
       edit = { kind: 'import', draft: result.preset }
       ui.input.value = result.preset.name
+    } else if (result.ok) {
+      const review = createStylePresetCollectionReview(doc, result.presets, {
+        i18n: options.i18n,
+        describe,
+        onChange: refresh,
+      })
+      edit = { kind: 'collection', review }
     } else notice = { key: result.reason }
     refresh()
     if (focusReview) (result.ok ? ui.prompt : ui.importPreset).focus({ preventScroll: true })
+  }
+  function downloadPresets(content: string, filename: string, success: Notice) {
+    if (!ui) return
+    try {
+      const blob = new Blob([content], { type: 'application/json;charset=utf-8' })
+      if (blob.size > STYLE_PRESET_FILE_LIMIT) notice = { key: 'largeFile' }
+      else notice = downloadFile(ui.root, blob, filename) ? success : { key: 'downloadFailed' }
+    } catch {
+      notice = { key: 'downloadFailed' }
+    }
+    refresh()
   }
   function exportPreset() {
     if (!ui || !store || !expanded || edit || pending || !canFocus()) return
     const preset = store.list().find(({ id }) => id === selectedId)
     if (!preset) return
-    try {
-      const blob = new Blob([writeStylePresetFile(preset)], {
-        type: 'application/json;charset=utf-8',
-      })
-      if (blob.size > STYLE_PRESET_FILE_LIMIT) notice = { key: 'largeFile' }
-      else {
-        const filename = downloadFilename(preset.name, 'style-preset', 'json')
-        notice = downloadFile(ui.root, blob, filename)
-          ? { key: 'exported', name: preset.name }
-          : { key: 'downloadFailed' }
-      }
-    } catch {
-      notice = { key: 'downloadFailed' }
-    }
-    refresh()
+    downloadPresets(
+      writeStylePresetFile(preset),
+      downloadFilename(preset.name, 'style-preset', 'json'),
+      {
+        key: 'exported',
+        name: preset.name,
+      },
+    )
+  }
+  function exportCollection() {
+    if (!ui || !store || !expanded || edit || pending || !canFocus()) return
+    const presets = store.list()
+    const matches = terms.length ? presets.filter(matchesPreset) : presets
+    if (!matches.length) return
+    downloadPresets(writeStylePresetCollection(matches), 'sigil-style-presets.json', {
+      key: 'exportedCollection',
+      count: matches.length,
+    })
   }
   function cancel() {
     if (!ui || pending) return
@@ -567,7 +697,7 @@ export function createStylePresetLibrary(options: Options) {
         ? ui.remove
         : edit?.kind === 'rename'
           ? ui.rename
-          : edit?.kind === 'import'
+          : edit?.kind === 'import' || edit?.kind === 'collection'
             ? ui.importPreset
             : ui.add
     edit = undefined
@@ -578,6 +708,9 @@ export function createStylePresetLibrary(options: Options) {
   async function submit() {
     if (!ui || !store || !expanded || !edit || pending || !canFocus()) return
     const action = edit
+    const collection = action.kind === 'collection'
+    const batch = collection ? action.review.selection() : []
+    if (collection && !batch.length) return
     const generation = scope
     const binding = context
     const name = ui.input.value
@@ -588,7 +721,8 @@ export function createStylePresetLibrary(options: Options) {
       ui.message.focus({ preventScroll: true })
     let result: StylePresetResult
     try {
-      if ('draft' in action)
+      if (collection) result = await store.addMany(batch)
+      else if ('draft' in action)
         result = await store.add(name, action.draft.device, action.draft.values)
       else if (action.kind === 'rename')
         result = await store.rename(action.id, name, action.original)
@@ -601,18 +735,22 @@ export function createStylePresetLibrary(options: Options) {
     if (result.ok) {
       selectedId = action.kind === 'remove' ? '' : result.id
       needsChoice = action.kind === 'remove'
-      notice = {
-        key:
-          action.kind === 'import'
-            ? 'imported'
-            : action.kind === 'add'
-              ? 'saved'
-              : action.kind === 'remove'
-                ? 'removed'
-                : 'renamed',
-        name: action.kind === 'remove' ? action.original : name.trim(),
-        session: !result.persistent,
-      }
+      const saved = terms.length && store.list().find((preset) => preset.id === selectedId)
+      if (saved && !matchesPreset(saved)) clearQuery(ui)
+      notice = collection
+        ? { key: 'importedCollection', count: batch.length, session: !result.persistent }
+        : {
+            key:
+              action.kind === 'import'
+                ? 'imported'
+                : action.kind === 'add'
+                  ? 'saved'
+                  : action.kind === 'remove'
+                    ? 'removed'
+                    : 'renamed',
+            name: action.kind === 'remove' ? action.original : name.trim(),
+            session: !result.persistent,
+          }
       edit = undefined
       ui.input.value = ''
     } else {
@@ -624,7 +762,12 @@ export function createStylePresetLibrary(options: Options) {
         missing: 'missing',
         storage: 'storage',
       } as const
-      notice = { key: errors[result.reason] }
+      notice = {
+        key:
+          collection && result.reason === 'name-conflict'
+            ? 'collectionConflict'
+            : errors[result.reason],
+      }
       if (result.reason === 'missing' || (action.kind === 'remove' && result.reason === 'changed'))
         edit = undefined
     }
@@ -635,14 +778,15 @@ export function createStylePresetLibrary(options: Options) {
       ui.root.contains(ui.root.ownerDocument.activeElement)
     refresh()
     if (!returnFocus) return
-    if (
+    if (edit?.kind === 'collection') (ui.confirm.disabled ? ui.prompt : ui.confirm).focus()
+    else if (
       edit &&
       !result.ok &&
       (result.reason === 'invalid-name' || result.reason === 'name-conflict')
     )
       ui.input.focus()
     else if (edit) ui.confirm.focus()
-    else (ui.select.options.length ? ui.select : ui.add.disabled ? ui.toggle : ui.add).focus()
+    else focusChoice(ui, ui.add.disabled ? ui.toggle : ui.add)
   }
   async function setPinned() {
     if (!ui || !store || !expanded || edit || pending || !canFocus()) return
@@ -674,8 +818,8 @@ export function createStylePresetLibrary(options: Options) {
       context === binding && canFocus() && ui.root.ownerDocument.activeElement === ui.message
     refresh()
     if (restore) {
-      const next = !ui.pin.disabled ? ui.pin : ui.select.options.length ? ui.select : ui.toggle
-      next.focus({ preventScroll: true })
+      if (!ui.pin.disabled) ui.pin.focus({ preventScroll: true })
+      else focusChoice(ui)
     }
   }
   async function load(id = selectedId): Promise<boolean> {
@@ -709,6 +853,7 @@ export function createStylePresetLibrary(options: Options) {
     if (preset) {
       selectedId = preset.id
       needsChoice = false
+      if (terms.length && !matchesPreset(preset)) clearQuery(ui)
       expanded = false
       notice = undefined
       refresh()
@@ -726,6 +871,18 @@ export function createStylePresetLibrary(options: Options) {
     const listeners = new AbortController()
     disconnect = () => listeners.abort()
     const { signal } = listeners
+    function resetSearch() {
+      clearQuery(u)
+      refresh()
+      if (!u.search.hidden) u.query.focus()
+      else focusChoice(u)
+    }
+    let composing = false
+    function searchPresets() {
+      if (composing || pending) return
+      terms = normalizeSearchText(u.query.value).split(' ').filter(Boolean)
+      refresh()
+    }
     u.toggle.addEventListener(
       'click',
       () => {
@@ -746,6 +903,17 @@ export function createStylePresetLibrary(options: Options) {
       },
       { signal },
     )
+    u.query.addEventListener('input', searchPresets, { signal })
+    u.query.addEventListener('compositionstart', () => (composing = true), { signal })
+    u.query.addEventListener(
+      'compositionend',
+      () => {
+        composing = false
+        searchPresets()
+      },
+      { signal },
+    )
+    u.clearSearch.addEventListener('click', resetSearch, { signal })
     u.add.addEventListener('click', () => begin('add'), { signal })
     u.importPreset.addEventListener('click', () => u.file.click(), { signal })
     u.file.addEventListener(
@@ -758,6 +926,7 @@ export function createStylePresetLibrary(options: Options) {
       { signal },
     )
     u.exportPreset.addEventListener('click', exportPreset, { signal })
+    u.exportCollection.addEventListener('click', exportCollection, { signal })
     u.rename.addEventListener('click', () => begin('rename'), { signal })
     u.remove.addEventListener('click', () => begin('remove'), { signal })
     u.pin.addEventListener('click', () => void setPinned(), { signal })
@@ -785,8 +954,13 @@ export function createStylePresetLibrary(options: Options) {
     u.root.addEventListener(
       'keydown',
       (event) => {
-        if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
-        if (event.key === 'Enter' && event.target === u.input) {
+        if (event.defaultPrevented || composing || event.isComposing || event.keyCode === 229)
+          return
+        if (event.target === u.query && event.key === 'ArrowDown' && !u.fields.hidden && !pending) {
+          event.preventDefault()
+          event.stopPropagation()
+          u.select.focus()
+        } else if (event.key === 'Enter' && event.target === u.input) {
           event.preventDefault()
           event.stopPropagation()
           void submit()
@@ -794,6 +968,7 @@ export function createStylePresetLibrary(options: Options) {
           event.preventDefault()
           event.stopPropagation()
           if (edit && !pending) cancel()
+          else if (event.target === u.query && u.query.value && !pending) resetSearch()
           else {
             expanded = false
             leaveContext()
@@ -835,6 +1010,7 @@ export function createStylePresetLibrary(options: Options) {
         store = next
         selectedId = ''
         needsChoice = false
+        terms = []
         expanded = false
         edit = undefined
         pending = undefined

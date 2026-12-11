@@ -22,6 +22,13 @@ export async function prepareDemo(page: Page): Promise<string[]> {
   return errors
 }
 
+export async function openCompactTextSearchOptions(dialog: Locator) {
+  const options = dialog.locator(
+    'button[data-find-action="compact-options"][aria-expanded="false"]',
+  )
+  if (await options.isVisible()) await options.press('Enter')
+}
+
 export function layerSearchActions(
   page: Page,
   panel: Locator,

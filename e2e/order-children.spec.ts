@@ -3,6 +3,11 @@ import type { SigilApp } from '@cluion/sigil-app'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
+import { readSpreadsheetRows } from '../packages/ui/src/data-table-dialog-paste.js'
+import { writeTsvRows } from '../packages/ui/src/spreadsheet-tsv.js'
+
+// DOM snapshots try to execute scripts in the scriptless reorder preview frames.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
 
 const childIds = (parent: Locator) =>
   parent
@@ -179,12 +184,97 @@ for (const touch of [false, true]) {
           body: await page.screenshot({ animations: 'disabled' }),
           contentType: 'image/png',
         })
+      await search.fill('Workshop photo')
+      await activate(button(dialog, touch ? '試算表編輯' : 'Spreadsheet editing'))
+      const sheet = dialog.getByRole('region', {
+        name: touch ? '試算表編輯圖說' : 'Edit captions in a spreadsheet',
+      })
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        activate(button(sheet, touch ? '下載相符照片 TSV' : 'Download matching photos TSV')),
+      ])
+      expect(download.suggestedFilename()).toBe('sigil-album-captions.tsv')
+      const stream = await download.createReadStream()
+      const chunks: Buffer[] = []
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk))
+      const parsed = readSpreadsheetRows(Buffer.concat(chunks).toString('utf8'))
+      if (!parsed.ok) throw new Error('Expected a valid caption worksheet')
+      const [header, ...rows] = parsed.rows.map(({ cells }) => cells)
+      const saved = new Map(rows.map((row) => [row[0], row]))
+      expect(saved.size).toBe(13)
+      expect(saved.has('sigil:photo-2')).toBe(false)
+      const editRow = (index: number, text: string, action = '') => {
+        const [id, , , name, original, baseline] = saved.get(`sigil:photo-${index}`)!
+        return [id!, text, action, name!, original!, baseline!]
+      }
+      const data = writeTsvRows([
+        header!,
+        editRow(5, 'Local paper\nPrepared at the studio'),
+        editRow(4, '', 'remove'),
+        editRow(6, 'Keep this one unchanged'),
+        editRow(0, 'Preserve the existing draft'),
+        [...editRow(8, 'Old worksheet').slice(0, -1), '[]'],
+        ['sigil:photo-2', 'Locked caption', '', '', '', '[]'],
+        editRow(9, 'Duplicate 1'),
+        editRow(9, 'Duplicate 2'),
+        ['sigil:other-photo', 'Missing photo', '', '', '', '[]'],
+      ])
+      await sheet.getByRole('textbox').fill(data)
+      await activate(button(sheet, touch ? '預覽匯入' : 'Preview import'))
+      const ready = sheet.getByRole('status')
+      await expect(ready).toHaveText(
+        touch ? '勾選 3 筆，共 3 筆可加入，略過 6 筆。' : 'Selected: 3 of 3 changes · Skipped: 6.',
+      )
+      const skip = sheet.getByRole('checkbox', { name: /Workshop photo 7$/ })
+      if (touch) await skip.tap()
+      else await skip.press('Space')
+      await expect(ready).toHaveText(
+        touch ? '勾選 2 筆，共 3 筆可加入，略過 6 筆。' : 'Selected: 2 of 3 changes · Skipped: 6.',
+      )
+      await sheet.getByRole('textbox').press('Escape')
+      await expect(sheet).toBeHidden()
+      await expect(button(dialog, touch ? '試算表編輯' : 'Spreadsheet editing')).toBeFocused()
+      await activate(button(dialog, touch ? '試算表編輯' : 'Spreadsheet editing'))
+      await expect(skip).not.toBeChecked()
+      await expect(
+        sheet.getByText(touch ? /保留原草稿/ : /existing caption draft was kept/),
+      ).toBeVisible()
+      await expect(
+        sheet.getByText(touch ? /原始資料不符/ : /no longer matches the original data/),
+      ).toBeVisible()
+      const pageSelect = sheet.getByRole('combobox', {
+        name: touch ? '顯示表格列' : 'Show worksheet rows',
+      })
+      await pageSelect.selectOption('1')
+      await expect(
+        sheet.getByText(touch ? /找不到此照片 ID/ : /absent from the current album/),
+      ).toBeVisible()
+      await pageSelect.selectOption('0')
+      if (info.project.name === 'chromium') {
+        await ready.scrollIntoViewIfNeeded()
+        await info.attach('caption-worksheet-review', {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      await activate(button(sheet, touch ? '加入圖說草稿' : 'Add to caption draft'))
+      await expect(sheet).toBeHidden()
+      await expect(search).toHaveValue('Workshop photo')
+      await expect(field(6)).toHaveValue('Local paper\nPrepared at the studio')
+      await expect(field(5)).toHaveValue('')
+      await expect(field(7)).toHaveValue('Original caption 7')
+      await expect(caption(5)).toHaveText('Original caption 6')
+
       await activate(apply)
       await expect(dialog).toBeHidden()
       await expect(caption(0)).toHaveText('Ink and paper Opening demonstration')
       await expect(caption(1)).toHaveText('Second print')
       await expect(caption(2)).toHaveText('Original caption 3')
       await expect(caption(3)).toHaveCount(0)
+      await expect(caption(4)).toHaveCount(0)
+      await expect(caption(5)).toHaveText('Local paper Prepared at the studio')
+      await expect(caption(6)).toHaveText('Original caption 7')
       await expect(caption(12)).toHaveText('Drying rack')
       if (touch) {
         await button(page, '關閉面板').tap()
@@ -199,7 +289,123 @@ for (const touch of [false, true]) {
       await expect(caption(0)).toHaveText('Original caption 1')
       await expect(caption(1)).toHaveCount(0)
       await expect(caption(3)).toHaveText('Original caption 4')
+      await expect(caption(4)).toHaveText('Original caption 5')
+      await expect(caption(5)).toHaveText('Original caption 6')
       await expect(caption(12)).toHaveText('Original caption 13')
+      expect(errors).toEqual([])
+    })
+
+    test('用卡片標題搜尋和預排同名圖層，預覽並套用', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const card = (id: string, text?: string): ComponentNode => ({
+        id,
+        type: 'section',
+        name: 'Session card',
+        style: { 'min-height': '28px', padding: '6px' },
+        children: text
+          ? [
+              {
+                id: `${id}-hidden`,
+                type: 'text',
+                tagName: 'h2',
+                content: 'Hidden agenda',
+                style: { display: 'none' },
+              },
+              { id: `${id}-title`, type: 'text', tagName: 'h2', content: text },
+            ]
+          : [],
+      })
+      const schedule: ComponentNode = {
+        id: 'content-order-schedule',
+        type: 'section',
+        name: 'Schedule cards',
+        style: { padding: '18px' },
+        children: [
+          card('ten', 'Workshop 10'),
+          card('blank'),
+          card('two', 'Workshop 2'),
+          { ...card('divider', 'Fixed section'), locked: true },
+          card('one', 'Workshop 1'),
+        ],
+      }
+      const onCanvas = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator(`[data-sigil-id="${schedule.id}"]`)
+      if (touch) {
+        await page.addInitScript((section) => {
+          const doc: SigilDoc = {
+            version: 1,
+            root: { id: 'event', type: 'section', children: [section] },
+          }
+          localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+        }, schedule)
+        await page.goto('/activity/')
+        await onCanvas.scrollIntoViewIfNeeded()
+        const bounds = (await onCanvas.boundingBox())!
+        await page.touchscreen.tap(bounds.x + 8, bounds.y + 8)
+        await expect(onCanvas).toHaveAttribute('data-sigil-selected', '1')
+        await button(page.getByRole('toolbar', { name: '元件操作' }), '排列子元件').tap()
+      } else {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate(async (schedule) => {
+          const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+          editor.engine.update(editor.engine.getTree().id, { children: [schedule] })
+          editor.engine.select(schedule.id)
+          await editor.runCommand('reorder-children')
+        }, schedule)
+      }
+      const label = (zh: string, en: string) => (touch ? zh : en)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.getByRole('dialog', { name: label('排列子元件', 'Reorder children') })
+      const search = dialog.getByRole('searchbox')
+      const list = dialog.getByRole('listbox')
+      const chosen = () =>
+        list
+          .getByRole('option')
+          .evaluateAll((els) => els.map((el) => el.getAttribute('data-child-id')))
+      await search.fill('Hidden agenda')
+      await expect(list.getByRole('option')).toHaveCount(0)
+      await search.fill('Workshop 2')
+      await expect(list.getByRole('option')).toHaveCount(1)
+      await expect(list.getByRole('option')).toHaveAccessibleName('Session card Workshop 2')
+      await use(dialog.getByText(label('預排順序', 'Sort items'), { exact: true }))
+      const sortBy = dialog.getByRole('combobox', { name: label('排序依據', 'Sort by') })
+      await sortBy.selectOption('content')
+      const ascending = ['two', 'ten', 'blank', 'divider', 'one']
+      const initial = ['ten', 'blank', 'two', 'divider', 'one']
+      await use(button(dialog, label('內容遞減', 'Content descending')))
+      expect(await chosen()).toEqual(['ten', 'two', 'blank', 'divider', 'one'])
+      await use(button(dialog, label('內容遞增', 'Content ascending')))
+      expect(await chosen()).toEqual(ascending)
+      await expect(dialog.getByRole('status')).toHaveText(
+        label('已依內容摘要預排 3 項。', 'Sorted 3 items by content summary.'),
+      )
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('sort-card-content-320.png'),
+          animations: 'disabled',
+        })
+      expect(await childIds(onCanvas)).toEqual(initial)
+      const compare = label('比較排列前後', 'Compare before and after')
+      await use(button(dialog, compare))
+      const preview = page.getByRole('dialog', { name: compare, exact: true })
+      const target = preview.getByRole('combobox', { name: label('變動圖層', 'Changed layer') })
+      await expect(target.getByRole('option', { name: /Session card · Workshop 2/ })).toHaveCount(1)
+      const after = preview.getByRole('region', { name: label('排列草稿', 'Draft order') })
+      const draft = after.frameLocator('iframe').locator(`[data-sigil-id="${schedule.id}"]`)
+      await expect.poll(() => childIds(draft)).toEqual(ascending)
+      await use(button(preview, label('套用順序', 'Apply order')))
+      await expect(preview).toBeHidden()
+      expect(await childIds(onCanvas)).toEqual(ascending)
+      if (touch) {
+        const undo = button(page, '復原')
+        if (!(await undo.isVisible())) await button(page, '更多工具').tap()
+        await undo.tap()
+      } else
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+        )
+      expect(await childIds(onCanvas)).toEqual(initial)
       expect(errors).toEqual([])
     })
 
@@ -263,6 +469,38 @@ for (const touch of [false, true]) {
         await row('morning').press('Space')
         actions = button(page, 'More layer actions')
       }
+      const moveToStart = page.getByRole('menuitem', {
+        name: touch ? '移到同層範圍開頭' : 'Move to start of sibling range',
+        exact: true,
+      })
+      const moveToEnd = page.getByRole('menuitem', {
+        name: touch ? '移到同層範圍結尾' : 'Move to end of sibling range',
+        exact: true,
+      })
+      const atStart = ['morning', 'evening', 'intro', 'break', 'divider', 'next']
+      const undoMove = async () => {
+        if (!touch) return actions.press('ControlOrMeta+z')
+        const undo = button(page, '復原')
+        if (!(await undo.isVisible())) await button(page, '更多工具').tap()
+        await undo.tap()
+      }
+      await use(actions)
+      await use(moveToStart)
+      await expect.poll(() => childIds(section)).toEqual(atStart)
+      await expect(actions).toBeFocused()
+      await expect(node('evening')).toHaveAttribute('data-sigil-selected', '1')
+      await expect(node('morning')).toHaveAttribute('data-sigil-batch-selected', '1')
+      await use(actions)
+      await expect(moveToStart).toHaveCount(0)
+      await use(moveToEnd)
+      await expect
+        .poll(() => childIds(section))
+        .toEqual(['intro', 'break', 'morning', 'evening', 'divider', 'next'])
+      await undoMove()
+      await expect.poll(() => childIds(section)).toEqual(atStart)
+      await undoMove()
+      await expect.poll(() => childIds(section)).toEqual(before)
+
       const title = touch ? '排列所選圖層' : 'Reorder selected layers'
       const editor = page.getByRole('dialog', { name: title, exact: true })
       const list = editor.getByRole('listbox')
@@ -1226,6 +1464,290 @@ async function openAlbumDraft(
 test.describe('指定位置插入相簿', () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true })
 
+  test('長相簿可搜尋並跳到後段照片，載入後保留跨頁焦點草稿', async ({ page }, info) => {
+    await prepareDemo(page)
+    let loadPhoto!: () => void
+    const slowPhoto = new Promise<void>((resolve) => {
+      loadPhoto = resolve
+    })
+    await page.route('**/album-archive-*.webp', async (route) => {
+      if (route.request().url().endsWith('/album-archive-74.webp')) await slowPhoto
+      await route.fulfill({ path: 'examples/laravel/public/workshop-printmaking.webp' })
+    })
+    const initial: SigilDoc = {
+      version: 1,
+      root: {
+        id: 'archive-page',
+        type: 'section',
+        children: [
+          {
+            id: 'archive-album',
+            type: 'section',
+            name: '展覽相簿',
+            style: { display: 'grid', 'grid-template-columns': 'repeat(2, minmax(0, 1fr))' },
+            children: Array.from({ length: 78 }, (_, index) => {
+              const n = index + 1
+              return {
+                type: 'section',
+                tagName: 'figure',
+                id: `archive-figure-${n}`,
+                style: { margin: '0', 'min-width': '0' },
+                children: [
+                  {
+                    type: 'image',
+                    id: `archive-photo-${n}`,
+                    locked: n === 64 || undefined,
+                    attributes: { src: `/album-archive-${n}.webp`, alt: `展覽紀錄 ${n}` },
+                    style: {
+                      width: '100%',
+                      height: 'auto',
+                      'aspect-ratio': '1 / 1',
+                      'object-fit': 'cover',
+                    },
+                  },
+                  {
+                    type: 'text',
+                    tagName: 'figcaption',
+                    id: `archive-caption-${n}`,
+                    content: n === 74 ? '靛青試色' : `展品 ${n}`,
+                  },
+                ],
+              }
+            }),
+          },
+        ],
+      },
+    }
+    await page.addInitScript((doc) => {
+      localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+    }, initial)
+    try {
+      await page.goto('/activity/', { waitUntil: 'domcontentloaded' })
+      const canvas = page.frameLocator('iframe[title="編輯畫布"]')
+      const photo = (n: number) => canvas.locator(`[data-sigil-id="archive-photo-${n}"]`)
+      const anchor = photo(13)
+      await anchor.scrollIntoViewIfNeeded()
+      await expect
+        .poll(() => anchor.evaluate((img: HTMLImageElement) => img.naturalWidth))
+        .toBeGreaterThan(0)
+      const box = (await anchor.boundingBox())!
+      await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+      const toolbar = page.getByRole('toolbar', { name: '元件操作' })
+      const adjust = button(toolbar, '調整相簿版面')
+      if (!(await adjust.isVisible())) {
+        await button(toolbar, '更多元件操作').tap()
+        await toolbar.getByRole('searchbox', { name: '搜尋元件操作' }).fill('調整相簿版面')
+      }
+      await adjust.tap()
+      const editor = page.getByRole('dialog', { name: '調整相簿版面', exact: true })
+      const pages = editor.getByRole('group', { name: '相簿預覽範圍' })
+      const range = pages.getByRole('status')
+      const preview = editor.frameLocator('iframe')
+      const scrollPreview = editor.getByRole('region', { name: '捲動預覽內容', exact: true })
+      const figures = preview.locator('figure')
+      const selected = preview.locator('[data-sigil-preview-current]')
+      const chooser = editor.getByRole('combobox', { name: '照片', exact: true })
+      const focus = editor.getByRole('slider', { name: '水平焦點' })
+      const grip = button(editor, '拖曳調整構圖')
+      await expect(range).toHaveText('第 13–24 張，共 78 張')
+      await expect(figures).toHaveCount(12)
+      await expect(figures.first().getByRole('img', { name: '展覽紀錄 13' })).toBeVisible()
+      await editor.getByText('調整裁切焦點', { exact: true }).tap()
+      await expect(chooser).toHaveValue('archive-photo-13')
+      await expect(focus).toBeEnabled()
+      await expect(grip).toBeVisible()
+      await scrollPreview.press('End')
+      await expect.poll(() => scrollPreview.evaluate((view) => view.scrollTop)).toBeGreaterThan(0)
+      await expect(grip).toBeHidden()
+      await scrollPreview.press('Home')
+      await expect(grip).toBeVisible()
+      await focus.press('Home')
+      await expect(selected).toHaveCSS('object-position', '0% 50%')
+      const findPhoto = button(editor, '搜尋照片')
+      const search = editor.getByRole('searchbox', { name: '搜尋照片' })
+      const matches = editor.getByRole('combobox', { name: '相符照片' })
+      await findPhoto.tap()
+      await expect(search).toBeFocused()
+      await search.fill('找不到的圖說')
+      await expect(editor.getByText('找不到相符照片。', { exact: false })).toBeVisible()
+      await expect(matches).toBeDisabled()
+      await search.press('Enter')
+      await expect(range).toHaveText('第 13–24 張，共 78 張')
+      await search.press('Escape')
+      await expect(search).toBeHidden()
+      await expect(findPhoto).toBeFocused()
+      await expect(chooser).toHaveValue('archive-photo-13')
+      await expect(focus).toHaveValue('0')
+      await findPhoto.press('Enter')
+      await search.fill('靛青試色')
+      await expect(editor.getByText('找到 1 張照片', { exact: true })).toBeVisible()
+      await expect(matches.getByRole('option', { name: /74.*靛青試色/ })).toHaveCount(1)
+      await expect(range).toHaveText('第 13–24 張，共 78 張')
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath('album-photo-search.png')
+        await editor.screenshot({ path, animations: 'disabled' })
+        await info.attach('album-photo-search', { path, contentType: 'image/png' })
+      }
+      await search.press('Enter')
+      await expect(search).toBeHidden()
+      await expect(chooser).toHaveValue('archive-photo-74')
+      await expect(chooser).toBeFocused()
+      await expect(range).toHaveText('第 73–78 張，共 78 張')
+      await expect(figures).toHaveCount(6)
+      await expect(selected).toHaveAttribute('data-preview-placeholder', 'image')
+      await expect(focus).toBeDisabled()
+      loadPhoto()
+      await expect(selected).toHaveAttribute('alt', '展覽紀錄 74')
+      await expect(focus).toBeEnabled()
+      if (info.project.name === 'chromium') {
+        await grip.scrollIntoViewIfNeeded()
+        const { x, y, width, height, hit } = await geometry(grip)
+        expect(hit).toBe(true)
+        const start = { x: x + width / 2, y: y + height / 2 }
+        const touch = await page.context().newCDPSession(page)
+        try {
+          async function dragCrop() {
+            await touch.send('Input.dispatchTouchEvent', {
+              type: 'touchStart',
+              touchPoints: [start],
+            })
+            await touch.send('Input.dispatchTouchEvent', {
+              type: 'touchMove',
+              touchPoints: [{ ...start, x: Math.max(4, start.x - 120) }],
+            })
+            await expect(focus).toHaveValue('100')
+          }
+          await dragCrop()
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] })
+          await expect(focus).toHaveValue('50')
+          await expect(selected).toHaveCSS('object-position', '50% 50%')
+          await dragCrop()
+          await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        } finally {
+          await touch.detach()
+        }
+      } else await focus.press('End')
+      await expect(selected).toHaveCSS('object-position', '100% 50%')
+      const copyFocus = button(editor, '套用焦點到其他照片')
+      await copyFocus.tap()
+      const batch = editor.getByRole('region', { name: '套用焦點到其他照片', exact: true })
+      const filterDestinations = batch.getByRole('searchbox', { name: '篩選目的照片' })
+      const addFocusEdits = button(batch, '加入焦點草稿')
+      await expect(filterDestinations).toBeFocused()
+      await expect(addFocusEdits).toBeDisabled()
+      await filterDestinations.fill('#62')
+      await expect(batch.getByRole('checkbox', { name: /^62/ })).toHaveCount(1)
+      await batch.getByRole('checkbox', { name: /^62/ }).check()
+      await filterDestinations.press('Escape')
+      await expect(batch).toBeHidden()
+      await expect(copyFocus).toBeFocused()
+      await expect(editor.getByText('草稿變更（2）', { exact: true })).toBeVisible()
+      await copyFocus.tap()
+      await filterDestinations.fill('#62')
+      await batch.getByRole('checkbox', { name: /^62/ }).check()
+      await filterDestinations.fill('#63')
+      await button(batch, '全選相符照片').tap()
+      await expect(batch.getByRole('status')).toHaveText('已選 2 張照片')
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath('album-focus-batch.png')
+        await batch.screenshot({ path, animations: 'disabled' })
+        await info.attach('album-focus-batch', { path, contentType: 'image/png' })
+      }
+      await filterDestinations.fill('#64')
+      await expect(batch.getByRole('checkbox')).toHaveCount(0)
+      await expect(batch.getByRole('status')).toContainText('仍保留 2 張勾選')
+      await addFocusEdits.tap()
+      await expect(batch).toBeHidden()
+      await expect(editor.getByText('已將焦點加入 2 張照片的草稿。', { exact: true })).toBeVisible()
+      await expect(photo(62)).toHaveCSS('object-position', '50% 50%')
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath('long-album-crop-focus.png')
+        await editor.screenshot({ path, animations: 'disabled' })
+        await info.attach('long-album-crop-focus', { path, contentType: 'image/png' })
+      }
+      const compare = editor.getByRole('group', { name: '版面對照', exact: true })
+      await button(compare, '同時對照').tap()
+      const baselinePane = editor.getByRole('region', { name: '套用前', exact: true })
+      const draftPane = editor.getByRole('region', { name: '套用後', exact: true })
+      const baselineScroll = baselinePane.getByRole('region', { name: '捲動預覽內容' })
+      const draftScroll = draftPane.getByRole('region', { name: '捲動預覽內容' })
+      const baselineSelected = baselinePane
+        .frameLocator('iframe')
+        .locator('[data-sigil-preview-current]')
+      const draftSelected = draftPane.frameLocator('iframe').locator('[data-sigil-preview-current]')
+      await expect(baselineSelected).toHaveAttribute('alt', '展覽紀錄 74')
+      await expect(draftSelected).toHaveAttribute('alt', '展覽紀錄 74')
+      await draftScroll.press('End')
+      await expect.poll(() => baselineScroll.evaluate((view) => view.scrollTop)).toBeGreaterThan(40)
+      await button(pages, '前一組照片').press('Enter')
+      await expect(range).toHaveText('第 61–72 張，共 78 張')
+      await expect(baselineSelected).toHaveAttribute('alt', '展覽紀錄 61')
+      await expect(draftSelected).toHaveAttribute('alt', '展覽紀錄 61')
+      await chooser.selectOption('archive-photo-62')
+      await expect(baselineSelected).toHaveCSS('object-position', '50% 50%')
+      await expect(draftSelected).toHaveCSS('object-position', '100% 50%')
+      await button(editor, '桌面').tap()
+      await expect(draftSelected).toHaveCSS('object-position', '50% 50%')
+      await button(editor, '手機').tap()
+      await expect(draftSelected).toHaveCSS('object-position', '100% 50%')
+      await chooser.selectOption('archive-photo-61')
+      await button(compare, '套用後').tap()
+      await expect(figures).toHaveCount(12)
+      await expect(selected).toHaveAttribute('alt', '展覽紀錄 61')
+      await findPhoto.tap()
+      await search.fill('ARCHIVE-13.WEBP')
+      await expect(matches.getByRole('option', { name: /13.*album-archive-13.webp/ })).toHaveCount(
+        1,
+      )
+      await search.fill('＃１３')
+      await expect(editor.getByText('找到 1 張照片', { exact: true })).toBeVisible()
+      await search.press('ArrowDown')
+      await expect(matches).toBeFocused()
+      await expect(matches).toHaveValue('archive-photo-13')
+      await expect(range).toHaveText('第 61–72 張，共 78 張')
+      await button(editor, '查看照片').tap()
+      await expect(selected).toHaveCSS('object-position', '0% 50%')
+      const review = editor.locator('.sigil-album-review')
+      await review.getByText('草稿變更（4）', { exact: true }).tap()
+      await expect(review.getByRole('button', { name: /^62.*展覽紀錄 62/ })).toContainText(
+        '50% 50% 改為 100% 50%',
+      )
+      const earlierEdit = review.getByRole('button', { name: /^13.*展覽紀錄 13/ })
+      await expect(earlierEdit).toContainText('50% 50% 改為 0% 50%')
+      const lateEdit = review.getByRole('button', { name: /^74.*展覽紀錄 74/ })
+      await expect(lateEdit).toContainText('50% 50% 改為 100% 50%')
+      await review.getByRole('button', { name: /^撤回 74.*展覽紀錄 74/ }).press('Enter')
+      await expect(lateEdit).toHaveCount(0)
+      await expect(review.getByRole('button', { name: /^63.*展覽紀錄 63/ })).toBeFocused()
+      await expect(range).toHaveText('第 13–24 張，共 78 張')
+      await expect(selected).toHaveCSS('object-position', '0% 50%')
+      await button(review, '復原撤回').press('Enter')
+      await expect(lateEdit).toBeFocused()
+      await lateEdit.press('Enter')
+      await expect(range).toHaveText('第 73–78 張，共 78 張')
+      await expect(selected).toHaveAttribute('alt', '展覽紀錄 74')
+      await expect(scrollPreview).toBeFocused()
+      await expect(photo(74)).toHaveCSS('object-position', '50% 50%')
+      await button(editor, '套用版面').tap()
+      await expect(editor).toBeHidden()
+      await expect(photo(13)).toHaveCSS('object-position', '0% 50%')
+      await expect(photo(74)).toHaveCSS('object-position', '100% 50%')
+      await expect(photo(61)).toHaveCSS('object-position', '50% 50%')
+      await expect(photo(62)).toHaveCSS('object-position', '100% 50%')
+      await expect(photo(63)).toHaveCSS('object-position', '100% 50%')
+      await expect(photo(64)).toHaveCSS('object-position', '50% 50%')
+      const undo = button(page, '復原')
+      if (!(await undo.isVisible())) await button(page, '更多工具').tap()
+      await undo.tap()
+      await expect(photo(13)).toHaveCSS('object-position', '50% 50%')
+      await expect(photo(74)).toHaveCSS('object-position', '50% 50%')
+      await expect(photo(62)).toHaveCSS('object-position', '50% 50%')
+      await expect(photo(63)).toHaveCSS('object-position', '50% 50%')
+    } finally {
+      loadPhoto()
+    }
+  })
+
   test('在窄版編排並插入相簿，位置、排序和圖說可一次復原', async ({ page }, info) => {
     const { errors, order, picker, review, root, rows } = await openAlbumDraft(page, 2, 'selected')
     const destination = root.locator('[data-sigil-id="album-placement"]')
@@ -1271,6 +1793,46 @@ test.describe('指定位置插入相簿', () => {
     }
     await button(picker, '完成編輯').tap()
     await expect(columns).toHaveValue('2')
+    await button(picker, '調整裁切焦點').tap()
+    const horizontal = picker.getByRole('slider', { name: '水平焦點' })
+    const vertical = picker.getByRole('slider', { name: '垂直焦點' })
+    await expect(photoChoice).toHaveValue('1')
+    await expect(horizontal).toBeEnabled()
+    await expect(vertical).toBeDisabled()
+    if (info.project.name === 'chromium') {
+      const photo = layout.locator('figure img').nth(1)
+      await photo.scrollIntoViewIfNeeded()
+      const { x, y, width, height } = (await photo.boundingBox())!
+      const session = await page.context().newCDPSession(page)
+      try {
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchStart',
+          touchPoints: [{ x: x + width * 0.65, y: y + height / 2 }],
+        })
+        await session.send('Input.dispatchTouchEvent', {
+          type: 'touchMove',
+          touchPoints: [{ x: x + width * 0.25, y: y + height / 2 }],
+        })
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+        await expect(horizontal).toHaveValue('100')
+        await button(picker, '置中').tap()
+      } finally {
+        await session.detach()
+      }
+    }
+    await horizontal.press('End')
+    await expect(layout.locator('figure img').nth(1)).toHaveCSS('object-position', '100% 50%')
+    await expect(layout.locator('figure img').first()).toHaveCSS('object-position', '50% 50%')
+    await button(picker, '平板').tap()
+    await expect(horizontal).toHaveValue('100')
+    await expect(layout.locator('figure img').nth(1)).toHaveCSS('object-position', '100% 50%')
+    await button(picker, '手機').tap()
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('album-photo-crop-focus.png')
+      await picker.locator('.sigil-media-panel').screenshot({ path, animations: 'disabled' })
+      await info.attach('album-photo-crop-focus', { path, contentType: 'image/png' })
+    }
+    await button(picker, '完成構圖').tap()
     await button(picker, '返回編排').tap()
     await button(picker, '繼續選圖').tap()
     await expect(position).toHaveValue('first')
@@ -1298,6 +1860,7 @@ test.describe('指定位置插入相簿', () => {
     await expect(columns).toHaveValue('2')
     await expect(spacing).toHaveValue('compact')
     await expect(ratio).toHaveValue('1 / 1')
+    await expect(layout.locator('figure img').nth(1)).toHaveCSS('object-position', '100% 50%')
     await button(picker, '插入相簿').tap()
     await expect(picker).toBeHidden()
     const album = destination.locator(':scope > section:first-child')
@@ -1306,6 +1869,7 @@ test.describe('指定位置插入相簿', () => {
     await expect(album.locator('img')).toHaveCount(2)
     await expect(album.locator('img').first()).toHaveAttribute('src', '/draft-print-2.webp')
     await expect(album.locator('img').last()).toHaveAttribute('alt', '工房展示的木刻版畫')
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '100% 50%')
     await expect(album.locator('figcaption')).toHaveText('手機校對試印')
     await expect(album.locator('img').first()).toHaveCSS('aspect-ratio', '1 / 1')
     await expect(album).toHaveCSS('gap', '8px')
@@ -1316,11 +1880,14 @@ test.describe('指定位置插入相簿', () => {
     await page.touchscreen.tap(photoBox.x + photoBox.width / 2, photoBox.y + photoBox.height / 2)
     const toolbar = page.getByRole('toolbar', { name: '元件操作' })
     const adjust = button(toolbar, '調整相簿版面')
-    if (!(await adjust.isVisible())) {
-      await button(toolbar, '更多元件操作').tap()
-      await toolbar.getByRole('searchbox', { name: '搜尋元件操作' }).fill('調整相簿版面')
+    async function openLayoutEditor() {
+      if (!(await adjust.isVisible())) {
+        await button(toolbar, '更多元件操作').tap()
+        await toolbar.getByRole('searchbox', { name: '搜尋元件操作' }).fill('調整相簿版面')
+      }
+      await adjust.tap()
     }
-    await adjust.tap()
+    await openLayoutEditor()
     const editor = page.getByRole('dialog', { name: '調整相簿版面', exact: true })
     await expect(editor).toBeInViewport({ ratio: 1 })
     await expect(editor.locator('iframe')).toHaveAttribute('sandbox', 'allow-same-origin')
@@ -1333,6 +1900,166 @@ test.describe('指定位置插入相簿', () => {
       'auto',
     )
     await expect(photo).toHaveCSS('aspect-ratio', '1 / 1')
+    await editor
+      .getByRole('combobox', { name: '裁切比例（所有裝置）', exact: true })
+      .selectOption('4 / 3')
+    await editor.getByText('調整裁切焦點', { exact: true }).tap()
+    const savedPhoto = editor.getByRole('combobox', { name: '照片', exact: true })
+    const focusHorizontal = editor.getByRole('slider', { name: '水平焦點' })
+    const focusVertical = editor.getByRole('slider', { name: '垂直焦點' })
+    const framed = editor.frameLocator('iframe').locator('figure img')
+    await expect(savedPhoto.locator('option:checked')).toHaveText(/^1\./)
+    await button(editor, '手機').tap()
+    await savedPhoto.selectOption({ index: 1 })
+    await expect(framed.last()).toHaveAttribute('data-sigil-preview-current', '')
+    await expect(focusHorizontal).toBeEnabled()
+    await expect(focusHorizontal).toHaveValue('100')
+    await expect(focusVertical).toBeDisabled()
+    const cropHandle = button(editor, '拖曳調整構圖')
+    await cropHandle.press('Enter')
+    await expect(focusHorizontal).toBeFocused()
+    async function dragToStart() {
+      await cropHandle.scrollIntoViewIfNeeded()
+      const grip = await geometry(cropHandle)
+      expect(grip.hit).toBe(true)
+      const x = grip.x + grip.width / 2
+      const y = grip.y + grip.height / 2
+      await page.mouse.move(x, y)
+      await page.mouse.down()
+      await page.mouse.move(Math.min(370, x + 110), y, { steps: 8 })
+      await expect(focusHorizontal).toHaveValue('0')
+    }
+    await dragToStart()
+    await page.keyboard.press('Escape')
+    await page.mouse.up()
+    await expect(editor).toBeVisible()
+    await expect(focusHorizontal).toHaveValue('100')
+    await expect(framed.last()).toHaveCSS('object-position', '100% 50%')
+    await dragToStart()
+    await page.mouse.up()
+    await expect(framed.last()).toHaveCSS('object-position', '0% 50%')
+    await button(editor, '還原焦點').tap()
+    await expect(focusHorizontal).toHaveValue('100')
+    await focusHorizontal.press('Home')
+    await button(editor, '桌面').tap()
+    await expect(focusHorizontal).toHaveValue('100')
+    await expect(framed.last()).toHaveCSS('object-position', '100% 50%')
+    await button(editor, '手機').tap()
+    await expect(focusHorizontal).toHaveValue('0')
+    await expect(framed.last()).toHaveCSS('object-position', '0% 50%')
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '100% 50%')
+    await button(editor, '桌面').tap()
+    const savedColumns = editor.getByRole('combobox', { name: '照片欄數', exact: true })
+    await savedColumns.selectOption('repeat(4, minmax(0, 1fr))')
+    const draftChanges = editor.locator('.sigil-album-review')
+    await draftChanges.getByText('草稿變更（4）', { exact: true }).tap()
+    const changedColumns = draftChanges.getByRole('button', { name: /^照片欄數.*桌面/ })
+    await expect(changedColumns).toContainText('2 欄 改為 4 欄')
+    await expect(draftChanges.getByRole('button', { name: /^照片間距.*手機/ })).toContainText(
+      '0.5rem 改為 1.5rem',
+    )
+    const changedRatio = draftChanges.getByRole('button', { name: /^裁切比例/ })
+    await expect(changedRatio).toContainText('1:1 改為 4:3')
+    await draftChanges.getByRole('button', { name: /^撤回 照片欄數.*桌面/ }).tap()
+    await expect(draftChanges.getByText('草稿變更（3）', { exact: true })).toBeVisible()
+    await expect(savedColumns).toHaveValue('')
+    const savedGap = editor.getByRole('combobox', { name: '照片間距', exact: true })
+    await savedGap.selectOption('1rem')
+    await button(draftChanges, '復原撤回').tap()
+    await expect(changedColumns).toBeFocused()
+    await expect(savedColumns).toHaveValue('repeat(4, minmax(0, 1fr))')
+    await expect(savedGap).toHaveValue('1rem')
+    await savedGap.selectOption('')
+    await draftChanges.getByRole('button', { name: /^撤回 照片欄數.*桌面/ }).tap()
+    await savedColumns.selectOption('repeat(3, minmax(0, 1fr))')
+    await expect(button(draftChanges, '復原撤回')).toBeHidden()
+    await expect(changedColumns).toContainText('2 欄 改為 3 欄')
+    const removeRatio = draftChanges.getByRole('button', { name: /^撤回 裁切比例/ })
+    await removeRatio.tap()
+    await expect(framed.last()).toHaveCSS('aspect-ratio', '1 / 1')
+    await expect(savedColumns).toHaveValue('repeat(3, minmax(0, 1fr))')
+    await button(draftChanges, '復原撤回').tap()
+    await expect(framed.last()).toHaveCSS('aspect-ratio', '4 / 3')
+    await changedColumns.tap()
+    await expect(savedColumns).toBeFocused()
+    await savedColumns.selectOption('')
+    await savedPhoto.selectOption({ index: 0 })
+    await draftChanges.getByText('草稿變更（3）', { exact: true }).tap()
+    const changedPhoto = draftChanges.getByRole('button', { name: /^2.*工房展示的木刻版畫.*手機/ })
+    await expect(changedPhoto).toContainText('100% 50% 改為 0% 50%')
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('album-draft-review.png')
+      await draftChanges.screenshot({ path, animations: 'disabled' })
+      await info.attach('album-draft-review', { path, contentType: 'image/png' })
+    }
+    await changedPhoto.tap()
+    await expect(button(editor, '手機')).toHaveAttribute('aria-pressed', 'true')
+    await expect(savedPhoto.locator('option:checked')).toHaveText(/^2\./)
+    const compare = editor.getByRole('group', { name: '版面對照', exact: true })
+    await button(compare, '套用前').tap()
+    await expect(button(compare, '套用前')).toHaveAttribute('aria-pressed', 'true')
+    await expect(savedPhoto.locator('option:checked')).toHaveText(/^2\./)
+    await expect(framed.last()).toHaveCSS('object-position', '100% 50%')
+    await expect(framed.last()).toHaveCSS('aspect-ratio', '1 / 1')
+    await expect(focusHorizontal).toBeDisabled()
+    await expect(cropHandle).toBeHidden()
+    await button(compare, '同時對照').tap()
+    const beforePane = editor.getByRole('region', { name: '套用前', exact: true })
+    const afterPane = editor.getByRole('region', { name: '套用後', exact: true })
+    const before = beforePane.frameLocator('iframe')
+    const after = afterPane.frameLocator('iframe')
+    const original = before.locator('img[data-sigil-preview-current]')
+    const adjusted = after.locator('img[data-sigil-preview-current]')
+    await expect(button(compare, '同時對照')).toHaveAttribute('aria-pressed', 'true')
+    await expect(original).toHaveCSS('object-position', '100% 50%')
+    await expect(adjusted).toHaveCSS('object-position', '0% 50%')
+    await expect(original).toHaveCSS('aspect-ratio', '1 / 1')
+    await expect(adjusted).toHaveCSS('aspect-ratio', '4 / 3')
+    await expect(before.locator('section[aria-label="相簿"]')).toHaveCSS('gap', '8px')
+    await expect(after.locator('section[aria-label="相簿"]')).toHaveCSS('gap', '24px')
+    await focusHorizontal.press('End')
+    await expect(adjusted).toHaveCSS('object-position', '100% 50%')
+    await focusHorizontal.press('Home')
+    await expect(adjusted).toHaveCSS('object-position', '0% 50%')
+    await expect(original).toHaveCSS('object-position', '100% 50%')
+    await button(editor, '桌面').tap()
+    await expect(original).toHaveCSS('object-position', '100% 50%')
+    await expect(adjusted).toHaveCSS('object-position', '100% 50%')
+    await button(editor, '手機').tap()
+    await expect(adjusted).toHaveCSS('object-position', '0% 50%')
+    await savedPhoto.selectOption({ index: 0 })
+    await expect(original).toHaveAttribute('src', /draft-print-2.webp$/)
+    await expect(adjusted).toHaveAttribute('src', /draft-print-2.webp$/)
+    await savedPhoto.selectOption({ index: 1 })
+    await expect(adjusted).toHaveCSS('object-position', '0% 50%')
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('album-layout-comparison.png')
+      await editor.locator('.sigil-album-comparison').screenshot({ path, animations: 'disabled' })
+      await info.attach('album-layout-comparison', { path, contentType: 'image/png' })
+    }
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await expect
+      .poll(async () => {
+        const [a, b] = await Promise.all([beforePane.boundingBox(), afterPane.boundingBox()])
+        return !!a && !!b && Math.abs(a.y - b.y) < 1 && b.x >= a.x + a.width
+      })
+      .toBe(true)
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('desktop-album-layout-comparison.png')
+      await editor.locator('.sigil-album-comparison').screenshot({ path, animations: 'disabled' })
+      await info.attach('desktop-album-layout-comparison', { path, contentType: 'image/png' })
+    }
+    await page.setViewportSize({ width: 375, height: 812 })
+    await expect
+      .poll(async () => {
+        const [a, b] = await Promise.all([beforePane.boundingBox(), afterPane.boundingBox()])
+        return !!a && !!b && Math.abs(a.x - b.x) < 1 && b.y >= a.y + a.height
+      })
+      .toBe(true)
+    await button(compare, '套用後').tap()
+    await expect(editor.locator('iframe')).toHaveCount(1)
+    await expect(framed.last()).toHaveCSS('object-position', '0% 50%')
+    await expect(button(editor, '套用版面')).toBeInViewport({ ratio: 1 })
     if (info.project.name === 'chromium') {
       const path = info.outputPath('mobile-adjust-album-layout.png')
       await editor.screenshot({ path, animations: 'disabled' })
@@ -1341,12 +2068,49 @@ test.describe('指定位置插入相簿', () => {
     await button(editor, '套用版面').tap()
     await expect(editor).toBeHidden()
     await expect(album).toHaveCSS('gap', '24px')
-    await expect(photo).toHaveCSS('aspect-ratio', 'auto')
+    await expect(photo).toHaveCSS('aspect-ratio', '4 / 3')
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '0% 50%')
+    await expect(album.locator('img').last()).toHaveAttribute('alt', '工房展示的木刻版畫')
+    await expect(album.locator('figcaption')).toHaveText('手機校對試印')
+    await openLayoutEditor()
+    await button(editor, '手機').tap()
+    await editor.getByText('調整裁切焦點', { exact: true }).tap()
+    await savedPhoto.selectOption({ index: 1 })
+    await button(editor, '沿用上層焦點').tap()
+    await expect(focusHorizontal).toHaveValue('100')
+    await expect(framed.last()).toHaveCSS('object-position', '100% 50%')
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '0% 50%')
+    await draftChanges.getByText('草稿變更（1）', { exact: true }).tap()
+    await expect(
+      draftChanges.getByRole('button', { name: /^2.*工房展示的木刻版畫/ }),
+    ).toContainText('0% 50% 改為 沿用上層焦點 · 100% 50%')
+    await draftChanges.getByRole('button', { name: /^撤回 2.*工房展示的木刻版畫/ }).tap()
+    await expect(draftChanges.getByText('草稿變更（0）', { exact: true })).toBeVisible()
+    await expect(button(editor, '套用版面')).toBeDisabled()
+    await expect(framed.last()).toHaveCSS('object-position', '0% 50%')
+    const undoWithdrawal = button(draftChanges, '復原撤回')
+    await expect(undoWithdrawal).toBeFocused()
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('album-draft-withdrawal-undo.png')
+      await draftChanges.screenshot({ path, animations: 'disabled' })
+      await info.attach('album-draft-withdrawal-undo', { path, contentType: 'image/png' })
+    }
+    await undoWithdrawal.press('Enter')
+    await expect(framed.last()).toHaveCSS('object-position', '100% 50%')
+    await expect(button(editor, '套用版面')).toBeEnabled()
+    await draftChanges.getByText('草稿變更（1）', { exact: true }).tap()
+    await button(editor, '套用版面').tap()
+    await expect(editor).toBeHidden()
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '100% 50%')
     const undo = button(page, '復原')
+    if (!(await undo.isVisible())) await button(page, '更多工具').tap()
+    await undo.tap()
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '0% 50%')
     if (!(await undo.isVisible())) await button(page, '更多工具').tap()
     await undo.tap()
     await expect(album).toHaveCSS('gap', '8px')
     await expect(photo).toHaveCSS('aspect-ratio', '1 / 1')
+    await expect(album.locator('img').last()).toHaveCSS('object-position', '100% 50%')
     if (!(await undo.isVisible())) await button(page, '更多工具').tap()
     await undo.tap()
     expect(await childIds(destination)).toEqual(['album-intro'])
@@ -1458,6 +2222,27 @@ test('插入相簿前可拖曳排版，保留草稿欄位、選圖和單次復�
   }
   await expect(layout.locator('img').nth(2)).toHaveAttribute('alt', '工房展示的木刻版畫')
   await expect(layout.locator('figure').nth(2).locator('figcaption')).toHaveText('紅色試印')
+  const adjustCrop = button(picker, '調整裁切焦點')
+  await adjustCrop.press('Enter')
+  const cropImage = previewImages.first()
+  const focusX = picker.getByRole('slider', { name: '水平焦點' })
+  await expect(cropImage).toHaveAttribute('data-crop-draggable', '')
+  await expect(focusX).toHaveValue('50')
+  await cropImage.scrollIntoViewIfNeeded()
+  const cropBox = (await cropImage.boundingBox())!
+  const x = cropBox.x + cropBox.width / 2
+  const y = cropBox.y + cropBox.height / 2
+  await page.mouse.move(x, y)
+  await page.mouse.down()
+  await page.mouse.move(x + cropBox.width * 0.35, y, { steps: 4 })
+  await page.mouse.up()
+  await expect(focusX).toHaveValue('0')
+  await expect(cropImage).toHaveCSS('object-position', '0% 50%')
+  await expect(previewImages.nth(1)).toHaveCSS('object-position', '50% 50%')
+  await button(picker, '置中').press('Enter')
+  await expect(focusX).toHaveValue('50')
+  await expect(cropImage).toHaveCSS('object-position', '50% 50%')
+  await button(picker, '完成構圖').press('Enter')
   expect(
     await layout
       .locator('img')
@@ -1692,7 +2477,34 @@ test('桌面多選可伸縮範圍、將不連續的議程合併移動並一次�
   expect(await draftIds(list, true)).toEqual(['B', 'D'])
   await expect(row('E')).toHaveAttribute('aria-disabled', 'true')
   await expect(row('F')).toHaveAttribute('aria-disabled', 'true')
+  const search = dialog.getByRole('searchbox', { name: '尋找子元件' })
+  const showSelected = button(dialog, '只看已選')
+  await search.fill('工作坊 D')
+  await expect(dialog.getByText('1 項在搜尋範圍外', { exact: true })).toBeVisible()
+  await showSelected.press('Enter')
+  await expect(search).toBeHidden()
+  expect(await draftIds(list)).toEqual(['B', 'D'])
+  await expect(list).toHaveAttribute(
+    'aria-activedescendant',
+    (await row('D').getAttribute('id')) ?? '',
+  )
+  await list.press('Space')
+  expect(await draftIds(list)).toEqual(['B'])
+  await expect(list).toHaveAttribute(
+    'aria-activedescendant',
+    (await row('B').getAttribute('id')) ?? '',
+  )
+  await list.press('Escape')
+  await expect(search).toBeFocused()
+  await expect(search).toHaveValue('工作坊 D')
+  await row('D').click()
+  await showSelected.press('Enter')
   await list.press('Alt+ArrowUp')
+  expect(await draftIds(list)).toEqual(['B', 'D'])
+  await expect(row('D')).toHaveAttribute('aria-posinset', '3')
+  await button(dialog, '返回搜尋').press('Enter')
+  await expect(search).toHaveValue('工作坊 D')
+  await search.fill('')
   expect(await draftIds(list)).toEqual(['B', 'A', 'D', 'C', 'E', 'F', 'G'])
   await button(dialog, '移到開頭').click()
   const desired = ['B', 'D', 'A', 'C', 'E', 'F', 'G']
@@ -1754,6 +2566,19 @@ test.describe('320px 多選排列', () => {
     await search.fill('海報 59')
     await row('slot-59').tap()
     await expect(dialog.getByText('已選 4 項', { exact: true })).toBeVisible()
+    await expect(dialog.getByText('3 項在搜尋範圍外', { exact: true })).toBeVisible()
+    await button(dialog, '只看已選').tap()
+    expect(await draftIds(list)).toEqual(['slot-21', 'slot-43', 'slot-53', 'slot-59'])
+    await expect(search).toBeHidden()
+    await expect(row('slot-21')).toBeInViewport({ ratio: 1 })
+    await expect(row('slot-59')).toBeInViewport({ ratio: 1 })
+    if (info.project.name === 'chromium')
+      await info.attach('reorder-review-selected-320', {
+        contentType: 'image/png',
+        body: await page.screenshot({ animations: 'disabled' }),
+      })
+    await button(dialog, '返回搜尋').tap()
+    await expect(search).toHaveValue('海報 59')
     await search.fill('')
     if (!(await row('slot-43').count())) await button(dialog, '下一頁').tap()
     expect(await draftIds(list, true)).toEqual(['slot-43', 'slot-53', 'slot-59'])

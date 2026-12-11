@@ -9,9 +9,11 @@ import {
   applyHeadingLevel,
   createHeadingLevelPreview,
   createHeadingOutlinePreview,
+  createMatchingHeadingPreview,
   createSelectedHeadingPreview,
   createSectionHeadingPreview,
   inspectHeadingLevels,
+  readMatchingHeadingLevels,
   readSelectedHeadingLevels,
   readSectionHeadingLevels,
   sameHeadingLevelIssue,
@@ -35,6 +37,44 @@ const ids = (tree: ComponentNode, device: ResponsiveDevice = 'desktop') =>
   inspectHeadingLevels(tree, device).issues.map((i) => i.id)
 
 describe('標題層級校稿', () => {
+  it('相符標題跨容器升降時略過不支援的標題，且不將超出範圍的值截到 H1 或 H6', () => {
+    const tree = root(
+      text('title', 'h1'),
+      box('morning', [text('morning-heading', 'h2')]),
+      box('evening', [
+        text('evening-heading', 'h6'),
+        { ...text('semantic-heading', 'h4'), attributes: { 'aria-level': '3' } },
+      ]),
+      { ...box('locked', [text('protected', 'h3')]), locked: true },
+    )
+    const scope = readMatchingHeadingLevels(tree, [
+      'semantic-heading',
+      'evening-heading',
+      'protected',
+      'morning-heading',
+      'title',
+    ])!
+    expect(scope.headings.map(({ node }) => node.id)).toEqual([
+      'title',
+      'morning-heading',
+      'evening-heading',
+    ])
+    const preview = createMatchingHeadingPreview(scope)
+    expect(preview('raise')).toBeUndefined()
+    expect(preview('lower')).toBeUndefined()
+    expect(preview(2)).toMatchObject({
+      updates: new Map([
+        ['title', 2],
+        ['evening-heading', 2],
+      ]),
+      gapCounts: [
+        { device: 'desktop', before: 1, after: 1 },
+        { device: 'tablet', before: 1, after: 1 },
+        { device: 'mobile', before: 1, after: 1 },
+      ],
+    })
+  })
+
   it('大綱依裝置預覽父層與縮排，並在宿主管理的內容處結束', () => {
     const tree = root(
       text('title', 'h1'),

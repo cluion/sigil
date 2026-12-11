@@ -113,8 +113,11 @@ it('預覽編輯的圖說會更新編排草稿，宿主拒絕時保留並定位'
   album.show()
   action('preview').click()
   action('edit-captions').click()
-  const select = album.el.querySelector<HTMLSelectElement>('.sigil-album-caption-fields select')!
-  const caption = album.el.querySelector<HTMLInputElement>('.sigil-album-caption-fields input')!
+  const panel = album.el.querySelector(
+    `[id="${action('edit-captions').getAttribute('aria-controls')}"]`,
+  )!
+  const select = panel.querySelector('select')!
+  const caption = panel.querySelector<HTMLInputElement>('input[type=text]')!
   select.value = '1'
   select.dispatchEvent(new Event('change'))
   caption.value = 'invalid'

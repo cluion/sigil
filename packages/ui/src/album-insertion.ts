@@ -10,7 +10,7 @@ import {
 import { readAlbumPhoto, readReorderPhoto, type AlbumPhotoTarget } from './album-order.js'
 import type { FigureCaptionOptions } from './figure-caption.js'
 import { acceptsFlowComponents } from './flow-container.js'
-import { imageFramingRatios } from './image-crop-geometry.js'
+import { imageFramingRatios, type FocusPoint } from './image-crop-geometry.js'
 import type { MediaAlbumPhoto } from './media-album.js'
 import {
   albumDevices,
@@ -52,13 +52,14 @@ function photoFigure(
   alt: string,
   caption: string,
   ratio?: MediaAlbumLayout['photoRatio'],
+  cropFocus?: FocusPoint,
 ): ComponentNode {
   const children: ComponentNode[] = [
     {
       id: createId(),
       type: 'image',
       attributes: { src, alt },
-      style: albumImageStyle(ratio),
+      style: albumImageStyle(ratio, cropFocus),
     },
   ]
   if (caption.trim())
@@ -172,6 +173,7 @@ function insertPhotos(
       item: { url },
       alt,
       caption,
+      cropFocus,
     } of photos) {
       if (
         !url.trim() ||
@@ -180,7 +182,7 @@ function insertPhotos(
         opts.acceptsGalleryCaption?.(caption) === false
       )
         return false
-      figures.push(photoFigure(url, alt, caption, ratio))
+      figures.push(photoFigure(url, alt, caption, ratio, cropFocus))
     }
     const album = 'name' in destination ? photoAlbum(figures, destination) : null
     const additions = album ? [album] : figures

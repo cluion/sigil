@@ -214,7 +214,10 @@ describe('block preview dialog', () => {
     expect(h.button('手機').getAttribute('aria-pressed')).toBe('true')
     expect(h.button('桌面').getAttribute('aria-pressed')).toBe('false')
     h.button('桌面').click()
-    expect(frame.setDevice.mock.calls).toEqual([['mobile'], ['desktop']])
+    expect(frame.setDevice.mock.calls).toEqual([
+      ['mobile', undefined],
+      ['desktop', undefined],
+    ])
     h.dialog.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true }),
     )

@@ -39,8 +39,14 @@ export function createLayerSearchPresets(
     setViewport(key: string, savedAt: number, viewport?: SelectionPinViewport) {
       return pins.setViewport(key, viewport, savedAt)
     },
-    save(key: string) {
-      if (!pins.list().includes(key)) pins.set(key, true)
+    save(key: string, name?: string): boolean {
+      if (pins.list().includes(key)) return false
+      pins.set(key, true)
+      if (name) {
+        const entry = pins.entries().find(([id]) => id === key)
+        if (entry) names.write(nameKey(key, entry[1]), name)
+      }
+      return true
     },
     rename(key: string, savedAt: number, draft: string): boolean {
       const name = normalizeViewportPresetName(draft)

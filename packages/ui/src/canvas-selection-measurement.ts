@@ -55,6 +55,21 @@ function visibleBounds(element: Element | null | undefined) {
   if (rect.width > 0 && rect.height > 0 && element.getClientRects().length) return rect
 }
 
+function measureBounds(a?: DOMRect, b?: DOMRect) {
+  if (!a || !b) return
+  return {
+    a,
+    b,
+    x: separatingEdges(a.left, a.right, b.left, b.right),
+    y: separatingEdges(a.top, a.bottom, b.top, b.bottom),
+  }
+}
+
+export type CanvasSpacingReading = {
+  kind: 'gap' | 'overlap' | 'touching' | 'unavailable'
+  value: string
+}
+
 export function createCanvasSelectionMeasurement(options: {
   overlay: HTMLElement
   viewport: HTMLElement
@@ -96,31 +111,24 @@ export function createCanvasSelectionMeasurement(options: {
   }
 
   function currentBounds() {
-    const a = visibleBounds(targets?.[0])
-    const b = visibleBounds(targets?.[1])
-    if (!a || !b) return
-    return {
-      a,
-      b,
-      x: separatingEdges(a.left, a.right, b.left, b.right),
-      y: separatingEdges(a.top, a.bottom, b.top, b.bottom),
-    }
+    return measureBounds(visibleBounds(targets?.[0]), visibleBounds(targets?.[1]))
   }
 
-  function describe(bounds: ReturnType<typeof currentBounds>) {
-    if (!targets) return ''
-    if (!bounds) return t('unavailable')
+  function describe(bounds: ReturnType<typeof measureBounds>): CanvasSpacingReading {
+    if (!bounds) return { kind: 'unavailable', value: t('unavailable') }
     const { a, b, x, y } = bounds
     const format = (number: number) => String(Math.round(number * 10) / 10)
     const captions: string[] = []
     if (x.gap > 0) captions.push(t('horizontal').replace('{value}', format(x.gap)))
     if (y.gap > 0) captions.push(t('vertical').replace('{value}', format(y.gap)))
-    if (captions.length) return captions.join(' · ')
+    if (captions.length) return { kind: 'gap', value: captions.join(' · ') }
     const width = Math.min(a.right, b.right) - Math.max(a.left, b.left)
     const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
-    return width === 0 || height === 0
-      ? t('touching')
-      : t('overlap').replace('{width}', format(width)).replace('{height}', format(height))
+    if (width === 0 || height === 0) return { kind: 'touching', value: t('touching') }
+    return {
+      kind: 'overlap',
+      value: t('overlap').replace('{width}', format(width)).replace('{height}', format(height)),
+    }
   }
 
   function draw() {
@@ -128,7 +136,7 @@ export function createCanvasSelectionMeasurement(options: {
     drawing.hidden = horizontal.hidden = vertical.hidden = intersection.hidden = true
     const inner = frame.contentDocument
     const bounds = inner ? currentBounds() : undefined
-    report(describe(bounds))
+    report(targets ? describe(bounds).value : '')
     if (!inner || !bounds) return
     const { a, b, x, y } = bounds
     const view = canvasFrameViewport(viewport, frame, inner)
@@ -229,12 +237,16 @@ export function createCanvasSelectionMeasurement(options: {
   return {
     show,
     refresh,
+    readNeighboringPairs(elements: readonly (Element | null)[]): CanvasSpacingReading[] {
+      const bounds = elements.map((element) => visibleBounds(measureElement(element)))
+      return bounds.slice(1).map((second, index) => describe(measureBounds(bounds[index], second)))
+    },
     snapshot() {
       const bounds = currentBounds()
       let direction: 'x' | 'y' | undefined
       if (bounds && bounds.x.gap > 0 && bounds.y.gap === 0) direction = 'x'
       if (bounds && bounds.y.gap > 0 && bounds.x.gap === 0) direction = 'y'
-      return { value: describe(bounds), direction }
+      return { value: targets ? describe(bounds).value : '', direction }
     },
     destroy() {
       show()

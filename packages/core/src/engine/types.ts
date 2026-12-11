@@ -20,7 +20,7 @@ export interface StyleLayerRestore {
   restoreOrder?: boolean
 }
 
-export type RestoreComponentChanges = Pick<ComponentUpdate, 'content' | 'name'> & {
+export type RestoreComponentChanges = Pick<ComponentUpdate, 'content' | 'name' | 'className'> & {
   styleLayers?: Partial<Record<ResponsiveDevice, StyleLayerRestore>>
 }
 
@@ -149,6 +149,7 @@ export type EngineEvent =
   | { type: 'selection'; id: string | null }
   | { type: 'history'; canUndo: boolean; canRedo: boolean }
   | { type: 'metadata' }
+  | { type: 'stylesheets' }
 
 export interface EngineOptions {
   doc?: SigilDoc
@@ -203,14 +204,23 @@ export interface ImageSourceFocusEdits {
   positions: ReadonlyMap<string, { x: number; y: number }>
 }
 
+export type ReviewedImageSource = readonly [id: string, attribute: string, source: string]
+
 export interface PageFieldEdits {
   components: ReadonlyMap<string, RestoreComponentChanges>
   metadata?: PageMetadataPatch
+  /** Replace the ordered stylesheets from the same reviewed snapshot. */
+  stylesheets?: Readonly<NonNullable<SigilDoc['stylesheets']>>
 }
 
 export interface Engine {
   getTree(): ComponentNode
   toJSON(): SigilDoc
+  /** Replace the ordered document stylesheets in a single history step. */
+  updateStylesheets?(
+    expected: SigilDoc['stylesheets'],
+    next: Readonly<NonNullable<SigilDoc['stylesheets']>>,
+  ): boolean
   /** Change the reader metadata in one step while the reviewed metadata is current. */
   updatePageMetadata?(
     expected: Readonly<SigilDocMeta> | undefined,
@@ -232,11 +242,14 @@ export interface Engine {
     id: string,
     changes: RestoreComponentChanges,
   ): boolean
-  /** Apply every reviewed edit in one history step while the reviewed tree and metadata are current. */
-  restorePageFields?(expected: Pick<SigilDoc, 'root' | 'meta'>, changes: PageFieldEdits): boolean
+  /** Apply every reviewed edit in one history step while its source is current. */
+  restorePageFields?(
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
+    changes: PageFieldEdits,
+  ): boolean
   /** Project the same reviewed edits without changing the document or its history. */
   previewPageFields?(
-    expected: Pick<SigilDoc, 'root' | 'meta'>,
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
     changes: PageFieldEdits,
   ): SigilDoc | undefined
   /** Apply native text changes to unlocked subtrees in a single history step. */
@@ -273,6 +286,12 @@ export interface Engine {
     replacement: string,
     targets: ReadonlyMap<string, string>,
     focus?: ImageSourceFocusEdits,
+  ): boolean
+  /** Exchange two reviewed native image source values in a single history step. */
+  swapImageSources?(
+    expectedRoot: ComponentNode,
+    first: ReviewedImageSource,
+    second: ReviewedImageSource,
   ): boolean
   /** Replace one source and update its image's reviewed alternative text in the same history step. */
   replaceImageSourceWithAlt?(

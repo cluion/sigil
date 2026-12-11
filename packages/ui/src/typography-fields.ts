@@ -25,7 +25,6 @@ import {
   validTypography,
   writeTypography,
   type AcceptsTypographyValue,
-  type TypographyFieldProperty,
   type TypographyProperty,
 } from './typography.js'
 
@@ -163,7 +162,7 @@ export function createTypographyFields(
   const drafts: ReturnType<typeof bindStyleDraft>[] = []
   const initial = typographyValues(node, device)
 
-  function addField(prop: Exclude<TypographyFieldProperty, 'text-wrap-style'>) {
+  function addField(prop: TypographyProperty | 'font-family') {
     const choices = prop === 'font-weight' || prop === 'font-family' ? typeChoices[prop] : undefined
     const hostAccepts = (value: string) =>
       (prop === 'font-family' ? acceptsDeclaration?.(prop, value) : accepts?.(prop, value)) !==

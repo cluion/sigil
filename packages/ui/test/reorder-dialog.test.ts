@@ -739,6 +739,29 @@ describe('排列子元件', () => {
     expect(ui.persisted().slice(0, 2)).toEqual(['date', 'hours'])
     expect(ui.onClose).toHaveBeenCalledExactlyOnceWith('info')
   })
+  it('預覽後才出現的重載風險須重新核對，預覽顯示提示後可依原草稿套用', () => {
+    let risk = false
+    const ui = setup(defaultChildren, undefined, () => risk)
+    ui.key('ArrowDown', true)
+    const before = ui.engine.getTree()
+    const previewApply = () =>
+      document.querySelector<HTMLButtonElement>('.sigil-reorder-preview-apply')!
+    ui.button('preview').click()
+    expect(previewApply().disabled).toBe(false)
+    expect(previewApply().hasAttribute('aria-describedby')).toBe(false)
+    risk = true
+    previewApply().click()
+    expect(ui.engine.getTree()).toBe(before)
+    expect(ui.dialog.open).toBe(true)
+    expect(ui.button('apply')).toBe(document.activeElement)
+    expect(previewApply()).toBeNull()
+    ui.button('preview').click()
+    const warning = document.getElementById(previewApply().getAttribute('aria-describedby')!)
+    expect(warning?.textContent).toContain('內嵌頁面重新載入')
+    previewApply().click()
+    expect(ui.persisted().slice(0, 2)).toEqual(['date', 'hours'])
+    expect(ui.onClose).toHaveBeenCalledExactlyOnceWith('info')
+  })
   it('拒絕受保護容器或沒有相鄰可調整項目的容器', () => {
     const container = { type: 'section', id: 's', children: defaultChildren }
     expect(canReorderChildren(container, 's')).toBe(true)

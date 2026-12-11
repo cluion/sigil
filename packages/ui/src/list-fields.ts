@@ -25,9 +25,13 @@ import { createEventAgendaItemEditor } from './event-agenda-item-editor.js'
 import { contactListFor, createContactFields, type CreateContactDetail } from './contact-fields.js'
 import { createQuotationFields, readQuotation, type CreateQuotation } from './quotation-fields.js'
 import { eventAgendaExportText, openEventAgendaExportDialog } from './event-agenda-export-dialog.js'
+import { closedCanvasDisclosures } from './canvas-visibility.js'
 import { uiText } from './i18n.js'
 import { attribute } from './link-destination.js'
 import { listItemContent, readNativeList } from './native-list.js'
+import { readListMarkers } from './native-list-markers.js'
+import { listNestingTarget, planListNesting } from './list-nesting.js'
+import { previewSectionAvailable } from './preview-sections.js'
 import { createTextContent } from './text-content.js'
 
 const captions = {
@@ -52,17 +56,34 @@ const captions = {
     'Enter a whole number from -2147483648 to 2147483647, or leave it blank.',
   ],
   apply_numbering: ['套用編號', 'Apply numbering'],
+  discard_item_number: ['取消編號變更', 'Discard number change'],
+  finish_item_number: [
+    '請先套用或取消編號變更，再離開這個項目。',
+    'Apply or discard the number change before leaving this item.',
+  ],
   numbering_saved: ['已更新清單編號。', 'List numbering updated.'],
   item_numbering_saved: ['已更新項目編號。', 'List item number updated.'],
   draft: ['新增項目（每行一項）', 'New items (one per line)'],
   add: ['加入清單', 'Add to list'],
   items: ['清單項目', 'List items'],
+  item_ordinal: ['編號 {n}', 'Number {n}'],
+  item_hidden: ['此項目在目前畫布未顯示。', 'This item is hidden on the current canvas.'],
   search: ['尋找清單項目', 'Find a list item'],
   previous: ['上一頁', 'Previous page'],
   next: ['下一頁', 'Next page'],
   empty: ['沒有符合的項目', 'No matching items'],
   unnamed: ['項目 {n}', 'Item {n}'],
   back: ['返回清單', 'Back to list'],
+  item_navigation: ['清單項目導覽', 'List item navigation'],
+  previous_item: ['上一項', 'Previous item'],
+  next_item: ['下一項', 'Next item'],
+  list_depth: ['清單層級', 'List nesting'],
+  indent: ['降一層', 'Indent'],
+  outdent: ['升一層', 'Outdent'],
+  indent_target: ['移到「{item}」下方，作為子項。', 'Nest under “{item}”.'],
+  outdent_target: ['移到「{item}」之後，與它同層。', 'Move after “{item}” at the same level.'],
+  indent_done: ['已移到「{item}」的子清單。', 'Moved into the list under “{item}”.'],
+  outdent_done: ['已移到上層清單。', 'Moved into the parent list.'],
   item: ['內容', 'Content'],
   added: ['已加入 {n} 個項目', 'Added {n} items'],
   markers: [
@@ -94,14 +115,21 @@ const styles = `
 .sigil-list-fields button:disabled { cursor:default; }
 .sigil-list-items { display:grid; gap:4px; max-block-size:12rem; overflow:auto; overscroll-behavior:contain; }
 .sigil-list-items button { text-align:start; overflow-wrap:anywhere; white-space:normal; }
+.sigil-list-items .sigil-list-numbered-item { display:grid; align-items:start; gap:8px;
+  grid-template-columns:minmax(2ch,var(--sigil-list-marker-width,2ch)) minmax(0,1fr); }
+.sigil-list-marker { text-align:end; font-variant-numeric:tabular-nums; color:var(--sigil-color-muted,#475569); }
 .sigil-list-pages { display:flex; justify-content:space-between; align-items:center; gap:4px; }
+.sigil-list-item-navigation { display:grid; gap:8px; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.sigil-list-depth { display:grid; gap:6px; min-inline-size:0; }
+.sigil-list-depth button { min-block-size:44px; }
+.sigil-list-depth p { overflow-wrap:anywhere; }
 .sigil-list-fields :is(input,textarea,select,button):focus-visible { outline:2px solid var(--sigil-color-focus,#4f46e5); outline-offset:-2px; }
 .sigil-list-fields p { margin:0; }
 .sigil-list-fields p:empty { display:none; }
 .sigil-list-numbering { display:grid; gap:6px; }
 .sigil-list-fields .sigil-list-reversed { display:flex; align-items:center; gap:8px; min-block-size:44px; cursor:pointer; }
 .sigil-list-fields .sigil-list-reversed input { inline-size:1.15rem; min-block-size:1.15rem; margin:0; }
-.sigil-list-numbering > button { justify-self:start; }
+.sigil-list-numbering-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .sigil-list-numbering-error { color:var(--sigil-color-danger,#b91c1c); }
 .sigil-event-agenda-fields { padding-block-end:8px; border-block-end:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-event-agenda-primary-fields { display:grid; gap:8px;
@@ -196,14 +224,28 @@ function makeNumbering(
     el.append(reverseLabel)
   }
   const apply = button(doc, applyDraft, signal)
+  const discard = item ? button(doc, discardDraft, signal) : undefined
+  const actions = doc.createElement('div')
+  actions.className = 'sigil-list-numbering-actions'
+  actions.append(apply)
+  if (discard) actions.append(discard)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
-  el.append(apply, status)
+  el.append(actions, status)
 
   let saved: { number: string; reversed: boolean } | undefined
-  let notice: 'numbering_saved' | 'item_numbering_saved' | 'failed' | undefined
+  let notice:
+    'numbering_saved' | 'item_numbering_saved' | 'finish_item_number' | 'failed' | undefined
   function draftNumber() {
     return field.value ? String(field.valueAsNumber) : ''
+  }
+  function hasDraft() {
+    return (
+      !!saved &&
+      (field.validity.badInput ||
+        saved.number !== draftNumber() ||
+        saved.reversed !== (reverse?.checked ?? false))
+    )
   }
   function render() {
     const invalid =
@@ -211,12 +253,16 @@ function makeNumbering(
     if (invalid) field.setAttribute('aria-invalid', 'true')
     else field.removeAttribute('aria-invalid')
     error.textContent = invalid ? t('numbering_invalid') : ''
-    apply.disabled =
-      field.disabled ||
-      !saved ||
-      invalid ||
-      (saved.number === draftNumber() && saved.reversed === (reverse?.checked ?? false))
+    const dirty = hasDraft()
+    apply.disabled = field.disabled || invalid || !dirty
+    if (discard) discard.hidden = field.disabled || !dirty
     status.textContent = notice ? t(notice) : ''
+  }
+  function discardDraft() {
+    if (!saved || field.disabled || el.closest('[hidden],[inert]')) return
+    field.value = saved.number
+    change()
+    field.focus({ preventScroll: true })
   }
   function applyDraft() {
     if (
@@ -274,6 +320,13 @@ function makeNumbering(
 
   return {
     el,
+    canLeave() {
+      if (el.hidden || !hasDraft()) return true
+      notice = 'finish_item_number'
+      render()
+      field.focus()
+      return false
+    },
     sync(node: ComponentNode | undefined, pending = false) {
       el.hidden = !node
       field.disabled = !node || pending
@@ -297,6 +350,7 @@ function makeNumbering(
     },
     translate() {
       el.setAttribute('aria-label', t(item ? 'item_numbering' : 'numbering'))
+      if (discard) discard.textContent = t('discard_item_number')
       numberCaption.textContent = t(item ? 'item_number' : 'start')
       if (reverseCaption) reverseCaption.textContent = t('reversed')
       hint.textContent = t(item ? 'item_numbering_hint' : 'numbering_hint')
@@ -313,9 +367,10 @@ function makeList(
   t: Translate,
   richText: RichText | undefined,
   showItem: (id: string) => void,
+  canvasFrame?: HTMLIFrameElement,
   mayReloadFrames?: (id: string) => boolean,
   agendaOptions?: { createItem: CreateEventAgendaItem; i18n?: I18n },
-): View {
+) {
   const events = new AbortController()
   const { signal } = events
   const el = doc.createElement('div')
@@ -439,6 +494,13 @@ function makeList(
   let feedback: { key: 'added' | 'changed' | 'failed'; count: number } | undefined
   let unnamed = ''
   let empty = ''
+  const view = doc.defaultView
+  let markerFrame: number | undefined
+  const numberedRows: {
+    row: HTMLButtonElement
+    marker: HTMLSpanElement
+    description: HTMLSpanElement
+  }[] = []
   function selectedList(mode: 'edit' | 'export') {
     const selected = engine.getSelection()
     if (signal.aborted || !selected || (selected !== id && !agendaOptions)) return
@@ -672,50 +734,149 @@ function makeList(
     { signal },
   )
 
+  function scheduleMarkers() {
+    if (!view || !canvasFrame || !numberedRows.length || markerFrame !== undefined) return
+    markerFrame = view.requestAnimationFrame(() => {
+      markerFrame = undefined
+      if (!el.isConnected || !numberedRows.length) return
+      const rendered = canvasFrame.contentDocument?.querySelector(
+        `ol[data-sigil-id="${CSS.escape(id)}"]`,
+      )
+      const markersById = new Map<string, string>()
+      if (
+        rendered &&
+        !rendered.closest('[data-sigil-hidden="1"]') &&
+        closedCanvasDisclosures(rendered).next().done
+      ) {
+        const concealed = new Map<Element, boolean>()
+        const visibleIds = new Set(numberedRows.map(({ row }) => row.dataset.listItem))
+        for (const [item, marker] of readListMarkers(rendered)) {
+          const itemId = item.getAttribute('data-sigil-id')
+          if (itemId && visibleIds.has(itemId) && previewSectionAvailable(item, concealed))
+            markersById.set(itemId, marker)
+        }
+      }
+      let width = 2
+      for (const { row, marker, description } of numberedRows) {
+        const value = markersById.get(row.dataset.listItem!)
+        const caption = value
+          ? t('item_ordinal').replace('{n}', value.slice(0, -1))
+          : t('item_hidden')
+        marker.textContent = rendered ? (value ?? '—') : ''
+        if (rendered) row.setAttribute('aria-describedby', description.id)
+        else row.removeAttribute('aria-describedby')
+        if (rendered && !value) row.title = caption
+        else row.removeAttribute('title')
+        description.textContent = caption
+        width = Math.max(width, marker.textContent.length)
+      }
+      rows.style.setProperty('--sigil-list-marker-width', `${width}ch`)
+    })
+  }
+  const markerObserver =
+    canvasFrame && typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(scheduleMarkers)
+      : undefined
+  if (canvasFrame) markerObserver?.observe(canvasFrame)
+  canvasFrame?.addEventListener('load', scheduleMarkers, { signal })
+
+  function labelFor(child: ComponentNode, index: number, fallback = unnamed) {
+    return (
+      (agendaMode && eventAgendaItemLabel(child)) ||
+      textLabel(child, fallback.replace('{n}', String(index + 1)))
+    )
+  }
+  function itemFilter() {
+    const needle = search.value.trim().toLocaleLowerCase()
+    if (!needle) return
+    const fallback = t('unnamed')
+    return (child: ComponentNode, index: number) =>
+      [labelFor(child, index, fallback), child.name, child.id]
+        .join(' ')
+        .toLocaleLowerCase()
+        .includes(needle)
+  }
+  function matches(children: readonly ComponentNode[]) {
+    const filter = itemFilter()
+    if (!filter) return
+    const indices: number[] = []
+    children.forEach((child, index) => {
+      if (filter(child, index)) indices.push(index)
+    })
+    return indices
+  }
+  function itemButton(id: string) {
+    return Array.from(rows.querySelectorAll('button')).find((row) => row.dataset.listItem === id)
+  }
+  function focusItem(id: string) {
+    if (!available() || group.hidden) return false
+    const children = list?.children ?? []
+    let row = itemButton(id)
+    if (!row) {
+      const index = children.findIndex((child) => child.id === id)
+      const results = matches(children)
+      const position = results ? results.indexOf(index) : index
+      if (position >= 0) {
+        page = Math.floor(position / pageSize)
+        drawRows(true)
+        row = itemButton(id)
+      }
+    }
+    const target = row ?? (!search.hidden ? search : undefined)
+    if (!target) return false
+    target.focus({ preventScroll: true })
+    target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    return true
+  }
   function drawRows(resetScroll = false) {
     const children = list?.children ?? []
-    const needle = search.value.trim().toLocaleLowerCase()
     unnamed = t('unnamed')
     empty = t('empty')
-    const labelFor = (child: ComponentNode, i: number) =>
-      (agendaMode && eventAgendaItemLabel(child)) ||
-      textLabel(child, unnamed.replace('{n}', String(i + 1)))
-    const indices: number[] = []
-    if (needle)
-      children.forEach((child, index) => {
-        const text = [labelFor(child, index), child.name, child.id].join(' ').toLocaleLowerCase()
-        if (text.includes(needle)) indices.push(index)
-      })
-    const count = needle ? indices.length : children.length
+    const indices = matches(children)
+    const count = indices?.length ?? children.length
     const last = Math.max(0, Math.ceil(count / pageSize) - 1)
     page = Math.max(0, Math.min(page, last))
     const first = page * pageSize
     const end = Math.min(first + pageSize, count)
     const focused = (doc.activeElement as HTMLElement | null)?.dataset.listItem
     const fragment = doc.createDocumentFragment()
+    const numbered = canvasFrame && !agendaMode && list?.tagName?.toLowerCase() === 'ol'
+    numberedRows.length = 0
     for (let i = first; i < end; i++) {
-      const index = needle ? indices[i]! : i
+      const index = indices ? indices[i]! : i
       const child = children[index]!
       const row = doc.createElement('button')
       row.type = 'button'
       row.className = 'sigil-btn sigil-btn--ghost'
       row.dataset.listItem = child.id
-      row.textContent = labelFor(child, index)
+      const label = labelFor(child, index)
+      if (numbered) {
+        const marker = doc.createElement('span')
+        marker.className = 'sigil-list-marker'
+        marker.setAttribute('aria-hidden', 'true')
+        const text = doc.createElement('span')
+        text.textContent = label
+        const description = doc.createElement('span')
+        description.id = `${heading.id}-number-${index}`
+        description.hidden = true
+        row.classList.add('sigil-list-numbered-item')
+        row.setAttribute('aria-label', label)
+        row.append(marker, text, description)
+        numberedRows.push({ row, marker, description })
+      } else row.textContent = label
       fragment.append(row)
     }
-    if (!count && needle) fragment.append(empty)
+    if (!count && indices) fragment.append(empty)
     rows.replaceChildren(fragment)
-    if (focused)
-      Array.from(rows.querySelectorAll('button'))
-        .find((row) => row.dataset.listItem === focused)
-        ?.focus({ preventScroll: true })
+    if (focused) itemButton(focused)?.focus({ preventScroll: true })
     if (resetScroll) rows.scrollTop = 0
     group.hidden = !children.length
-    search.hidden = children.length <= (agendaMode ? 6 : pageSize) && !needle
+    search.hidden = children.length <= (agendaMode ? 6 : pageSize) && !indices
     pages.hidden = last === 0
     previous.disabled = page === 0
     next.disabled = page === last
     range.textContent = `${first + 1}–${end} / ${count}`
+    scheduleMarkers()
   }
   function sync() {
     const node = current()
@@ -724,6 +885,7 @@ function makeList(
       agendaOptions && (node ? (nextAgendaMode ? node : undefined) : selectedList('export'))
     const modeChanged = agendaMode !== nextAgendaMode
     const changed = list?.children !== node?.children || !node || modeChanged
+    const formatChanged = list?.tagName !== node?.tagName
     if (changed && !adding && feedback?.key === 'added') showFeedback()
     if (changed) {
       agenda?.clearFeedback()
@@ -775,7 +937,8 @@ function makeList(
     }
     format.value = node.tagName!.toLowerCase()
     refreshAdd()
-    if (changed) drawRows()
+    if (changed || formatChanged) drawRows()
+    else scheduleMarkers()
     if (modeChanged) translate()
   }
   function translate() {
@@ -807,14 +970,19 @@ function makeList(
     showPasteStatus(pastedCount)
     if (feedback) showFeedback(feedback.key, feedback.count)
     if (unnamed !== t('unnamed') || empty !== t('empty')) drawRows()
+    else scheduleMarkers()
   }
   return {
     el,
     sync,
     translate,
+    itemFilter,
+    focusItem,
     destroy() {
       closePaste?.()
       closeExport?.()
+      markerObserver?.disconnect()
+      if (markerFrame !== undefined) view?.cancelAnimationFrame(markerFrame)
       events.abort()
     },
   }
@@ -825,6 +993,7 @@ export function createListFields(
   options?: {
     richText?: RichText
     i18n?: I18n
+    canvasFrame?: HTMLIFrameElement
     mayReloadListFrames?: (id: string) => boolean
     revealListSelection?: () => void
     createEventAgendaItem?: CreateEventAgendaItem
@@ -832,29 +1001,43 @@ export function createListFields(
     createQuotation?: CreateQuotation
   },
 ) {
-  let list: { id: string; view: View } | undefined
+  let list: { id: string; view: ReturnType<typeof makeList> } | undefined
   let item: View | undefined
   let agendaItem:
     { id: string; view: NonNullable<ReturnType<typeof createEventAgendaItemEditor>> } | undefined
   let structured: { id: string; key: string; view: View } | undefined
   let active: View | undefined
   let previousFocus: HTMLElement | null = null
+  let nestingNotice:
+    { item: string; list: string; owner: string; direction: 'indent' | 'outdent' } | undefined
   function selectAndReveal(id: string) {
     engine.select(id)
     if (engine.getSelection() !== id) return false
     options?.revealListSelection?.()
     return engine.getSelection() === id
   }
+  function openItem(container: HTMLElement, id: string) {
+    if (!selectAndReveal(id)) return
+    if (agendaItem?.id === id) {
+      agendaItem.view.focus()
+      return
+    }
+    const input = container.querySelector<HTMLElement>('.sigil-list-fields .sigil-text-content')
+    const control =
+      input && !input.matches(':disabled')
+        ? input
+        : container.querySelector<HTMLElement>('.sigil-list-back')
+    control?.focus({ preventScroll: true })
+    control?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+  }
   function returnToList(container: HTMLElement, id: string) {
     const parent = findParent(engine.getTree(), id)
     if (engine.getSelection() !== id || !parent || !listTag(parent) || !selectAndReveal(parent.id))
       return
-    const rows = Array.from(container.querySelectorAll<HTMLButtonElement>('button[data-list-item]'))
-    const control =
-      rows.find((row) => row.dataset.listItem === id) ??
-      container.querySelector<HTMLElement>(
-        '.sigil-event-agenda-fields:not([hidden]) input, .sigil-list-format:not([hidden]) select',
-      )
+    if (list?.id === parent.id && list.view.focusItem(id)) return
+    const control = container.querySelector<HTMLElement>(
+      '.sigil-event-agenda-fields:not([hidden]) input, .sigil-list-format:not([hidden]) select',
+    )
     control?.focus({ preventScroll: true })
   }
   function detach() {
@@ -944,21 +1127,8 @@ export function createListFields(
             managedList.id,
             t,
             options?.richText,
-            (id) => {
-              if (!selectAndReveal(id)) return
-              if (agendaItem?.id === id) {
-                agendaItem.view.focus()
-                return
-              }
-              const input = container.querySelector<HTMLInputElement>(
-                '.sigil-list-fields .sigil-text-content',
-              )
-              const control =
-                input && !input.disabled
-                  ? input
-                  : container.querySelector<HTMLElement>('.sigil-list-back')
-              control?.focus({ preventScroll: true })
-            },
+            (id) => openItem(container, id),
+            options?.canvasFrame,
             options?.mayReloadListFrames,
             options?.createEventAgendaItem && {
               createItem: options.createEventAgendaItem,
@@ -974,38 +1144,67 @@ export function createListFields(
       const events = new AbortController()
       const el = doc.createElement('div')
       const parentId = parent.id
-      function selectedItem(patch?: ComponentUpdate) {
+      function editable(child: ComponentNode) {
+        return (
+          !child.locked &&
+          !child.hidden &&
+          !child.shortcode &&
+          child.type !== 'shortcode' &&
+          child.type !== 'rich-text' &&
+          attribute(child, 'hidden') === undefined &&
+          attribute(child, 'inert') === undefined &&
+          attribute(child, 'aria-hidden')?.trim().toLowerCase() !== 'true' &&
+          !options?.richText?.supports(child)
+        )
+      }
+      function liveItem() {
         if (engine.getSelection() !== node.id || events.signal.aborted || !el.isConnected) return
         const root = engine.getTree()
         const live = readNativeList(root, parentId, options?.richText)
-        const child = live?.children?.find((child) => child.id === node.id)
-        if (
-          !live ||
-          !child ||
-          child.locked ||
-          child.hidden ||
-          child.shortcode ||
-          child.type === 'shortcode' ||
-          child.type === 'rich-text' ||
-          attribute(child, 'hidden') !== undefined ||
-          attribute(child, 'inert') !== undefined ||
-          attribute(child, 'aria-hidden')?.trim().toLowerCase() === 'true' ||
-          options?.richText?.supports(child)
-        )
-          return
+        const siblings = live?.children ?? []
+        const index = siblings.findIndex((child) => child.id === node.id)
+        const child = siblings[index]
+        if (live && child && root === engine.getTree() && engine.getSelection() === node.id)
+          return { list: live, item: child, siblings, index }
+      }
+      function selectedItem(patch?: ComponentUpdate) {
+        const root = engine.getTree()
+        const current = liveItem()
+        if (!current || !editable(current.item)) return
+        const { list: live, item: child, siblings } = current
         if (patch && options?.richText) {
           const updated = updateNode(child, child.id, patch)
           if (
             options.richText.supports(updated) ||
             options.richText.supports({
               ...live,
-              children: live.children!.map((entry) => (entry.id === child.id ? updated : entry)),
+              children: siblings.map((entry) => (entry.id === child.id ? updated : entry)),
             })
           )
             return
         }
-        if (root === engine.getTree() && engine.getSelection() === node.id)
-          return { list: live, item: child }
+        if (root === engine.getTree() && engine.getSelection() === node.id) return current
+      }
+      function adjacentItem(current: ReturnType<typeof liveItem>, direction: -1 | 1) {
+        if (!current) return
+        const { siblings, index } = current
+        const matches = list?.id === parentId ? list.view.itemFilter() : undefined
+        for (let i = index + direction; i >= 0 && i < siblings.length; i += direction) {
+          const candidate = siblings[i]!
+          if ((!matches || matches(candidate, i)) && editable(candidate)) return candidate
+        }
+      }
+      let composing = false
+      function canLeave() {
+        return (
+          !composing && el.isConnected && !el.closest('[hidden],[inert]') && numbering.canLeave()
+        )
+      }
+      function moveTo(direction: -1 | 1) {
+        const root = engine.getTree()
+        const next = adjacentItem(liveItem(), direction)
+        if (next && root === engine.getTree() && engine.getSelection() === node.id && canLeave())
+          openItem(container, next.id)
       }
       const content = createTextContent(
         engine,
@@ -1015,6 +1214,20 @@ export function createListFields(
         (value) => !el.closest('[hidden],[inert]') && !!selectedItem({ content: value }),
       )
       const label = doc.createElement('label')
+      label.addEventListener(
+        'compositionstart',
+        () => {
+          composing = true
+        },
+        { signal: events.signal },
+      )
+      label.addEventListener(
+        'compositionend',
+        () => {
+          composing = false
+        },
+        { signal: events.signal },
+      )
       label.append(content.caption, content.input)
       content.input.classList.add('sigil-input')
       const numbering = makeNumbering(doc, t, events.signal, 'value', (patch) => {
@@ -1030,26 +1243,144 @@ export function createListFields(
           return false
         }
       })
+      const navigation = doc.createElement('div')
+      navigation.className = 'sigil-list-item-navigation'
+      navigation.setAttribute('role', 'group')
+      const previous = button(doc, () => moveTo(-1), events.signal)
+      const next = button(doc, () => moveTo(1), events.signal)
+      navigation.append(previous, next)
+      const depth = doc.createElement('div')
+      depth.className = 'sigil-list-depth'
+      depth.setAttribute('role', 'group')
+      depth.dataset.listDepth = node.id
+      const depthActions = doc.createElement('div')
+      depthActions.className = 'sigil-list-item-navigation'
+      const indent = button(doc, () => moveDepth('indent'), events.signal)
+      const outdent = button(doc, () => moveDepth('outdent'), events.signal)
+      indent.dataset.listDepthAction = 'indent'
+      outdent.dataset.listDepthAction = 'outdent'
+      const placementHint = doc.createElement('p')
+      placementHint.id = 'sigil-list-depth-' + createId()
+      placementHint.className = 'sigil-muted'
+      indent.setAttribute('aria-describedby', placementHint.id)
+      outdent.setAttribute('aria-describedby', placementHint.id)
+      const depthStatus = doc.createElement('p')
+      depthStatus.setAttribute('role', 'status')
+      depthActions.append(indent, outdent)
+      depth.append(depthActions, placementHint, depthStatus)
+
+      function depthTarget(root: ComponentNode, direction: 'indent' | 'outdent') {
+        const target = listNestingTarget(root, node.id, direction, options?.richText)
+        if (!target) return
+        const listElement = options?.canvasFrame?.contentDocument?.querySelector(
+          `[data-sigil-id="${CSS.escape(target.outer.id)}"]`,
+        )
+        // A structural replacement must not discard live values or reload frames in the list.
+        if (
+          listElement?.querySelector(
+            'iframe,object,embed,input,textarea,select,details,dialog,video,audio,[contenteditable]:not([contenteditable="false" i])',
+          )
+        )
+          return
+        return target
+      }
+      function syncDepth() {
+        const root = engine.getTree()
+        const hints: string[] = []
+        for (const [action, direction, key] of [
+          [indent, 'indent', 'indent_target'],
+          [outdent, 'outdent', 'outdent_target'],
+        ] as const) {
+          const target =
+            engine.getSelection() === node.id ? depthTarget(root, direction) : undefined
+          action.disabled = !target
+          if (target) hints.push(t(key).replace('{item}', textLabel(target.owner, target.owner.id)))
+        }
+        placementHint.textContent = hints.join(' ')
+        const notice =
+          nestingNotice?.item === node.id && nestingNotice.list === parentId ? nestingNotice : null
+        depthStatus.textContent = notice
+          ? t(notice.direction === 'indent' ? 'indent_done' : 'outdent_done').replace(
+              '{item}',
+              notice.owner,
+            )
+          : ''
+        depth.hidden = !hints.length && !notice
+      }
+      function moveDepth(direction: 'indent' | 'outdent') {
+        if (!canLeave() || engine.getSelection() !== node.id) return
+        const root = engine.getTree()
+        const target = depthTarget(root, direction)
+        const plan = target && planListNesting(root, target, options?.richText)
+        if (!target || !plan || root !== engine.getTree() || engine.getSelection() !== node.id) {
+          depthStatus.textContent = t('changed')
+          return
+        }
+        nestingNotice = {
+          item: node.id,
+          list: plan.destination,
+          direction,
+          owner: textLabel(target.owner, target.owner.id),
+        }
+        try {
+          engine.update(target.outer.id, { children: plan.children })
+        } catch {
+          if (findParent(engine.getTree(), node.id)?.id !== plan.destination) {
+            nestingNotice = undefined
+            depthStatus.textContent = t('failed')
+            return
+          }
+        }
+        if (engine.getSelection() !== node.id) return
+        if (findParent(engine.getTree(), node.id)?.id !== plan.destination) {
+          nestingNotice = undefined
+          depthStatus.textContent = t('changed')
+          return
+        }
+        options?.revealListSelection?.()
+        const group = container.querySelector<HTMLElement>(
+          `[data-list-depth="${CSS.escape(node.id)}"]:not([hidden])`,
+        )
+        const focus =
+          group?.querySelector<HTMLElement>(
+            `[data-list-depth-action="${direction}"]:not([disabled])`,
+          ) ??
+          group?.querySelector<HTMLElement>('[data-list-depth-action]:not([disabled])') ??
+          container.querySelector<HTMLElement>('.sigil-list-back')
+        focus?.focus({ preventScroll: true })
+      }
       const back = button(
         doc,
         () => {
-          if (el.isConnected && !el.closest('[hidden],[inert]')) returnToList(container, node.id)
+          if (canLeave()) returnToList(container, node.id)
         },
         events.signal,
       )
       back.classList.add('sigil-list-back')
-      el.append(label, numbering.el, back)
+      el.append(label, navigation, numbering.el, depth, back)
       item = {
         el,
         sync: () => {
-          const current = selectedItem()
+          const selection = liveItem()
+          const current = selection && editable(selection.item) ? selection : undefined
           content.input.disabled = !current
+          previous.disabled = !adjacentItem(selection, -1)
+          next.disabled = !adjacentItem(selection, 1)
+          navigation.hidden = previous.disabled && next.disabled
           numbering.sync(current?.list.tagName?.toLowerCase() === 'ol' ? current.item : undefined)
+          syncDepth()
         },
         translate: () => {
           back.textContent = t('back')
+          navigation.setAttribute('aria-label', t('item_navigation'))
+          previous.textContent = t('previous_item')
+          next.textContent = t('next_item')
+          depth.setAttribute('aria-label', t('list_depth'))
+          indent.textContent = t('indent')
+          outdent.textContent = t('outdent')
           content.refreshLocale()
           numbering.translate()
+          syncDepth()
         },
         destroy: () => {
           events.abort()

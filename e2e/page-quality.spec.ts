@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import type { SigilEditor } from '@cluion/sigil'
-import type { SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 // DOM snapshots try to inject scripts into the scriptless contrast measurement frame.
@@ -47,6 +47,405 @@ function reviewDocument(src: string): SigilDoc {
 
 const button = (scope: Locator | Page, name: string) =>
   scope.getByRole('button', { name, exact: true })
+
+for (const studio of [true, false]) {
+  test.describe(studio ? 'Studio 問題明細' : '320 px SDK 問題明細', () => {
+    test.use({
+      viewport: { width: studio ? 1360 : 320, height: studio ? 860 : 650 },
+      hasTouch: !studio,
+    })
+
+    test('按區段核對同名容器，定位後保留範圍，對照檔只含所選區段', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const t = (zh: string, en: string) => (studio ? zh : en)
+      const use = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      const src = 'https://placehold.co/200x120.svg'
+      const image = (id: string, name: string): ComponentNode => ({
+        id,
+        name,
+        type: 'image',
+        attributes: { src },
+      })
+      const children: ComponentNode[] = [
+        {
+          id: 'morning',
+          name: 'Workshop',
+          type: 'section',
+          children: [
+            image('morning-poster', 'Morning poster'),
+            {
+              id: 'checklist',
+              name: 'Checklist',
+              type: 'section',
+              children: [
+                { ...image('checklist-poster', 'Checklist poster'), hiddenOn: ['desktop'] },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'evening',
+          name: 'Workshop',
+          type: 'section',
+          children: [image('evening-poster', 'Evening poster')],
+        },
+        image('loose-poster', 'Page poster'),
+      ]
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&theme=dark')
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.locator('[data-sigil-id]').first()).toBeVisible()
+      await page.evaluate((children) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children })
+      }, children)
+      await expect(canvas.locator('[data-sigil-id="morning-poster"]')).toBeVisible()
+
+      const reviewName = t('檢查頁面', 'Review page')
+      await use(button(page, t('搜尋指令', 'Search commands')))
+      const palette = page.getByRole('dialog', { name: t('指令面板', 'Command palette') })
+      await palette.getByRole('combobox').fill(reviewName)
+      await use(palette.getByRole('option', { name: reviewName, exact: true }))
+      const review = page.getByRole('dialog', { name: reviewName, exact: true })
+      const device = review.getByRole('combobox', { name: t('檢查裝置', 'Review device') })
+      await device.selectOption('mobile')
+      await use(button(review, t('問題明細', 'Findings')))
+      const details = review.locator('.sigil-quality-findings')
+      const section = details.getByRole('combobox', { name: t('檢查區段', 'Page section') })
+      const search = details.getByRole('searchbox', { name: t('搜尋問題', 'Search findings') })
+      const result = (name: string) =>
+        details.getByRole('listitem').filter({ has: page.getByText(name, { exact: true }) })
+      await expect(section.getByRole('option', { name: 'Workshop · morning · 2' })).toHaveCount(1)
+      await expect(section.getByRole('option', { name: 'Workshop · evening · 1' })).toHaveCount(1)
+      await expect(section.getByRole('option', { name: 'Workshop › Checklist · 1' })).toHaveCount(1)
+      await expect(details.getByRole('listitem')).toHaveCount(4)
+      await section.selectOption('checklist')
+      await expect(details.getByRole('listitem')).toHaveCount(1)
+      await expect(result('Checklist poster')).toBeVisible()
+      await section.selectOption('morning')
+      await expect(details.getByRole('listitem')).toHaveCount(2)
+      await device.selectOption('desktop')
+      await expect(section).toHaveValue('morning')
+      await expect(details.getByRole('listitem')).toHaveCount(1)
+      await device.selectOption('mobile')
+      await search.fill('poster')
+      await expect(result('Evening poster')).toHaveCount(0)
+      await use(button(details, t('追蹤修正', 'Track fixes')))
+      if (info.project.name === 'chromium') {
+        expect(await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({
+          path: info.outputPath('page-quality-section.png'),
+          animations: 'disabled',
+        })
+      }
+
+      await use(
+        button(
+          result('Morning poster'),
+          t('預覽位置 · Morning poster', 'Preview location · Morning poster'),
+        ),
+      )
+      const preview = page.getByRole('dialog', {
+        name: t('預覽問題位置', 'Preview finding location'),
+      })
+      const next = button(preview, t('下一筆問題', 'Next finding'))
+      await use(next)
+      await expect(
+        preview.locator('iframe').contentFrame().locator('[data-sigil-layout-issue-target]'),
+      ).toHaveAttribute('data-sigil-id', 'checklist-poster')
+      await expect(next).toBeDisabled()
+      await use(button(preview, t('在畫布定位', 'Locate on canvas')))
+      await expect(review).toBeHidden()
+      await expect(canvas.locator('[data-sigil-id="checklist-poster"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await page.evaluate((src) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('checklist-poster', { attributes: { src, alt: 'Signed checklist' } })
+        engine.update('evening-poster', { attributes: { src, alt: 'Evening programme' } })
+      }, src)
+      await use(button(page, t('返回問題明細', 'Return to findings')))
+      await expect(section).toHaveValue('morning')
+      await expect(search).toHaveValue('poster')
+      await expect(result('Morning poster')).toBeVisible()
+      await expect(details.getByRole('listitem')).toHaveCount(1)
+      const changes = details.getByRole('combobox', { name: t('修正變化', 'Finding changes') })
+      await changes.selectOption('resolved')
+      await expect(details.getByRole('listitem')).toHaveCount(1)
+      await expect(result('Checklist poster')).toBeVisible()
+      const pending = page.waitForEvent('download')
+      await use(button(details, t('下載對照 TSV', 'Download comparison TSV')))
+      const file = await pending
+      const path = info.outputPath('section-comparison.tsv')
+      await file.saveAs(path)
+      const [, ...rows] = (await readFile(path, 'utf8')).trim().split('\r\n')
+      expect(rows.map((row) => row.split('\t').at(-1))).toEqual([
+        'checklist-poster',
+        'morning-poster',
+      ])
+
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.remove('morning'),
+      )
+      await expect(result('Morning poster')).toBeVisible()
+      await expect(details.getByRole('listitem')).toHaveCount(2)
+      await changes.selectOption('current')
+      await expect(section).toHaveValue('morning')
+      await expect(details.getByRole('listitem')).toHaveCount(0)
+      await section.selectOption('')
+      await expect(result('Page poster')).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('搜尋問題後在畫布修正，返回原查詢並重測', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const t = (zh: string, en: string) => (studio ? zh : en)
+      const use = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      const src = 'https://placehold.co/200x120.svg'
+      const doc = reviewDocument(src)
+      doc.root.name = 'Workshop'
+      doc.root.children!.find(({ id }) => id === 'poster')!.name = 'Workshop poster'
+      doc.root.children!.push({
+        id: 'archive-flyer',
+        name: 'Archive flyer',
+        type: 'image',
+        attributes: { src },
+        hiddenOn: ['mobile', 'tablet'],
+      })
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&theme=dark')
+      await page.evaluate((root) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { name: root.name, children: root.children })
+      }, doc.root)
+      const canvas = page.locator(
+        studio ? '.sigil-canvas-wrap' : '.sigil-canvas-device-bar button[aria-pressed="true"]',
+      )
+      const poster = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="poster"]')
+      await expect(poster).toBeVisible()
+      const originalDevice = await canvas.getAttribute('data-device')
+      const device = originalDevice === 'mobile' ? 'tablet' : 'mobile'
+      const openCommands = t('搜尋指令', 'Search commands')
+      const reviewName = t('檢查頁面', 'Review page')
+      await use(button(page, openCommands))
+      const palette = page.getByRole('dialog', { name: t('指令面板', 'Command palette') })
+      await palette.getByRole('combobox').fill(reviewName)
+      await use(palette.getByRole('option', { name: reviewName, exact: true }))
+      const review = page.getByRole('dialog', { name: reviewName, exact: true })
+      const scope = review.getByRole('combobox', { name: t('檢查裝置', 'Review device') })
+      await scope.selectOption(device)
+      await use(button(review, t('問題明細', 'Findings')))
+      const search = review.getByRole('searchbox', { name: t('搜尋問題', 'Search findings') })
+      const expectedEmpty = t('找不到符合的問題。', 'No matching findings.')
+      await expect(search).toBeFocused()
+      await search.fill('archive-flyer')
+      await expect(review.getByRole('status')).toHaveText(expectedEmpty)
+      await search.fill('workshop POSTER')
+      await use(button(review, t('追蹤修正', 'Track fixes')))
+      const changes = review.getByRole('combobox', { name: t('修正變化', 'Finding changes') })
+      await expect(changes).toHaveValue('current')
+      const finding = review.getByRole('button', { name: /^Workshop poster · / })
+      await expect(finding).toBeVisible()
+      await expect(finding).toContainText(t('缺少替代文字', 'Missing alternative text'))
+      if (!studio && info.project.name === 'chromium') {
+        expect(await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({
+          path: info.outputPath('page-quality-findings-detail-320.png'),
+          animations: 'disabled',
+        })
+      }
+      if (studio) {
+        await search.press('ArrowDown')
+        await expect(finding).toBeFocused()
+      }
+      await use(finding)
+      await expect(review).toBeHidden()
+      await expect(canvas).toHaveAttribute('data-device', device)
+      await expect(poster).toHaveAttribute('data-sigil-selected', '1')
+      const returnToFindings = button(page, t('返回問題明細', 'Return to findings'))
+      await use(returnToFindings)
+      await expect(finding).toBeFocused()
+      await expect(search).toHaveValue('workshop POSTER')
+      await use(finding)
+      await expect(review).toBeHidden()
+
+      const toolbar = page.getByRole('toolbar', { name: t('元件操作', 'Component actions') })
+      const editName = t('編輯圖片描述', 'Edit image description')
+      const edit = button(toolbar, editName)
+      if (!(await edit.isVisible()))
+        await use(button(toolbar, t('更多元件操作', 'More component actions')))
+      await use(edit)
+      const description = page.getByRole('dialog', { name: editName, exact: true })
+      const alt = 'Printmaking tools beside a blue poster'
+      await description.getByRole('textbox', { name: t('替代文字', 'Alternative text') }).fill(alt)
+      await use(button(description, t('套用描述', 'Apply description')))
+      await expect(poster).toHaveAttribute('alt', alt)
+      await use(button(description, t('完成', 'Done')))
+      await use(returnToFindings)
+      await expect(canvas).toHaveAttribute('data-device', originalDevice!)
+      await expect(scope).toHaveValue(device)
+      await expect(search).toHaveValue('workshop POSTER')
+      await expect(search).toBeFocused()
+      await expect(review.getByRole('status')).toHaveText(expectedEmpty)
+      await changes.selectOption('resolved')
+      await expect(changes.locator('option:checked')).toHaveText(t('已排除 · 1', 'Resolved · 1'))
+      const resolved = review.getByRole('listitem').filter({ hasText: 'Workshop poster' })
+      await expect(resolved).toBeVisible()
+      await expect(resolved.getByRole('button')).toHaveCount(0)
+      if (!studio && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('page-quality-repair-tracking-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await page.evaluate((src) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert(engine.getTree().id, {
+          id: 'new-handout',
+          type: 'image',
+          name: 'New handout',
+          attributes: { src },
+          hiddenOn: ['desktop'],
+        })
+      }, src)
+      await search.fill('new-handout')
+      await changes.selectOption('added')
+      const newFinding = review.getByRole('button', { name: /^New handout · / })
+      await expect(newFinding).toBeVisible()
+      await scope.selectOption('desktop')
+      await expect(newFinding).toHaveCount(0)
+      await scope.selectOption(device)
+      await expect(newFinding).toBeVisible()
+      await use(button(review, t('結束追蹤', 'Stop tracking')))
+      await expect(changes).toBeHidden()
+      await expect(newFinding).toBeVisible()
+      await use(button(review, t('返回總覽', 'Back to overview')))
+      await expect(
+        button(review, t('圖片替代文字', 'Image alternative text')),
+      ).toHaveAccessibleDescription(t('1 張圖片待補描述', 'Images that need a description: 1'))
+      expect(errors).toEqual([])
+    })
+
+    test('跨裝置修正重複 HTML ID 並保留原參照', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const t = (zh: string, en: string) => (studio ? zh : en)
+      const use = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&theme=dark')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          name: 'Workshop',
+          children: [
+            {
+              id: 'desktop-location',
+              name: 'Desktop check-in',
+              type: 'section',
+              attributes: { id: 'workshop-spot' },
+              hiddenOn: ['mobile'],
+            },
+            {
+              id: 'mobile-location',
+              name: 'Mobile check-in',
+              type: 'section',
+              attributes: { id: 'workshop-spot' },
+              hiddenOn: ['desktop', 'tablet'],
+            },
+            {
+              id: 'check-in-link',
+              type: 'text',
+              tagName: 'a',
+              content: 'View check-in',
+              attributes: { href: '#workshop-spot' },
+            },
+            {
+              id: 'missing-alt',
+              type: 'image',
+              attributes: { src: 'https://placehold.co/200x120.svg' },
+            },
+          ],
+        })
+      })
+      const canvas = page.locator(
+        studio ? '.sigil-canvas-wrap' : '.sigil-canvas-device-bar button[aria-pressed="true"]',
+      )
+      const originalDevice = await canvas.getAttribute('data-device')
+      const reviewName = t('檢查頁面', 'Review page')
+      await use(button(page, t('搜尋指令', 'Search commands')))
+      const palette = page.getByRole('dialog', { name: t('指令面板', 'Command palette') })
+      await palette.getByRole('combobox').fill(reviewName)
+      await use(palette.getByRole('option', { name: reviewName, exact: true }))
+      const review = page.getByRole('dialog', { name: reviewName, exact: true })
+      const scope = review.getByRole('combobox', { name: t('檢查裝置', 'Review device') })
+      const duplicateIds = button(review, t('重複 HTML ID', 'Duplicate HTML IDs'))
+      await scope.selectOption('desktop')
+      await expect(duplicateIds).toHaveAccessibleDescription(
+        t('2 個元件使用重複的 ID', 'Elements with duplicate IDs: 2'),
+      )
+      await use(duplicateIds)
+      const check = review.getByRole('combobox', { name: t('檢查類型', 'Check type') })
+      const search = review.getByRole('searchbox', { name: t('搜尋問題', 'Search findings') })
+      await expect(check).toHaveValue('duplicateIds')
+      await expect(review.getByRole('listitem')).toHaveCount(2)
+      const mobileFinding = review.getByRole('button', { name: /^Mobile check-in · / })
+      await expect(mobileFinding).toContainText(t('顯示於手機', 'Visible on Mobile'))
+      if (!studio) {
+        const body = review.locator('.sigil-quality-body')
+        expect(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        const [dialogBounds, filterBounds] = await Promise.all([
+          review.boundingBox(),
+          check.boundingBox(),
+        ])
+        expect(
+          dialogBounds!.x + dialogBounds!.width - (filterBounds!.x + filterBounds!.width),
+        ).toBeGreaterThanOrEqual(8)
+      }
+      if (!studio && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('duplicate-html-ids-320.png') })
+      }
+      const pendingDownload = page.waitForEvent('download')
+      await use(button(review, t('下載明細 TSV', 'Download details TSV')))
+      const file = info.outputPath('duplicate-html-ids.tsv')
+      await (await pendingDownload).saveAs(file)
+      const rows = (await readFile(file, 'utf8')).split('\r\n').slice(1)
+      expect(rows.map((row) => row.split('\t').at(-1))).toEqual([
+        'desktop-location',
+        'mobile-location',
+      ])
+
+      await search.fill('workshop-spot')
+      await use(mobileFinding)
+      await expect(review).toBeHidden()
+      await expect(canvas).toHaveAttribute('data-device', 'mobile')
+      const anchor = page.getByRole('textbox', { name: t('錨點名稱', 'Anchor name'), exact: true })
+      await expect(anchor).toBeFocused()
+      await expect(anchor).toHaveValue('workshop-spot')
+      await anchor.fill('workshop-mobile')
+      await use(button(page, t('套用錨點', 'Apply anchor')))
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      await expect(frame.locator('[data-sigil-id="mobile-location"]')).toHaveAttribute(
+        'id',
+        'workshop-mobile',
+      )
+      await expect(frame.locator('[data-sigil-id="desktop-location"]')).toHaveAttribute(
+        'id',
+        'workshop-spot',
+      )
+      await expect(frame.locator('[data-sigil-id="check-in-link"]')).toHaveAttribute(
+        'href',
+        '#workshop-spot',
+      )
+
+      await use(button(page, t('返回問題明細', 'Return to findings')))
+      await expect(canvas).toHaveAttribute('data-device', originalDevice!)
+      await expect(scope).toHaveValue('desktop')
+      await expect(check).toHaveValue('duplicateIds')
+      await expect(search).toHaveValue('workshop-spot')
+      await expect(review.getByRole('status')).toHaveText(
+        t('找不到符合的問題。', 'No matching findings.'),
+      )
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 const chapterDocument: SigilDoc = {
   version: 1,
@@ -121,6 +520,7 @@ for (const touch of [false, true]) {
       await expect(hideClear).toBeChecked()
       await expect(headings).toBeHidden()
       await expect(review.getByRole('status')).toHaveText('No findings for this scope.')
+      await expect(button(review, 'Download findings TSV')).toBeDisabled()
       await expect(button(review, 'Text contrast')).toBeVisible()
       await expect(button(review, 'Touch targets')).toBeVisible()
       await expect(layout).toBeVisible()
@@ -457,6 +857,130 @@ for (const touch of [false, true]) {
       await expect(link('register')).toHaveAttribute('target', '_self')
       await expect(link('register')).toHaveAttribute('rel', 'external opener')
       await expect(link('faq')).not.toHaveAttribute('target')
+      expect(errors).toEqual([])
+    })
+
+    test('批次搬移網址路徑，預覽並保留參數、錨點和例外', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = async (control: Locator) => {
+        await expect(control).toBeEnabled()
+        return touch ? control.tap() : control.press('Enter')
+      }
+      await page.goto('/fixtures/viewport-sdk.html?sections', { waitUntil: 'domcontentloaded' })
+      const canvas = page.frameLocator('iframe[title="Canvas"]')
+      await expect(canvas.locator('[data-sigil-id]').first()).toBeVisible()
+      const sourcePath = (touch ? '' : 'https://registration.example') + '/events/old'
+      const targetPath = (touch ? '' : 'https://booking.example:8443') + '/events/current'
+      const original = {
+        register: sourcePath + '/register/%E6%97%A9?ref=%2F#morning',
+        help: sourcePath + '?lang=zh#faq',
+        retain: sourcePath + '/retained',
+        locked: sourcePath + '/archive',
+        similar: sourcePath + 'er/register',
+        absolute: 'https://workshops.example/events/old/register',
+      }
+      await page.evaluate((addresses) => {
+        const makeLink = (id: keyof typeof addresses, name: string, attributes = {}) => ({
+          id,
+          type: 'text',
+          tagName: 'a',
+          content: name,
+          attributes: { href: addresses[id], ...attributes },
+        })
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            makeLink('register', 'Workshop registration', { target: '_blank', rel: 'noopener' }),
+            makeLink('help', 'Registration FAQ'),
+            makeLink('retain', 'Retained link'),
+            {
+              id: 'archive',
+              type: 'section',
+              locked: true,
+              children: [makeLink('locked', 'Archived link')],
+            },
+            makeLink('similar', 'Other folder'),
+            makeLink('absolute', 'Another website'),
+          ],
+        })
+      }, original)
+      const link = (id: string) => canvas.locator(`[data-sigil-id="${id}"]`)
+      await use(button(page, 'Search commands'))
+      await page.getByRole('combobox', { name: 'Search commands' }).fill('Review page')
+      await use(page.getByRole('option', { name: 'Review page', exact: true }))
+      const overview = page.getByRole('dialog', { name: 'Review page', exact: true })
+      await use(button(overview, 'Replace link addresses'))
+      const picker = page.getByRole('dialog', { name: 'Replace link addresses', exact: true })
+      await picker.getByRole('combobox', { name: 'Match by' }).selectOption('path')
+      const source = picker.getByRole('textbox', { name: 'Original URL path prefix' })
+      await expect(source).toBeFocused()
+      await source.fill(sourcePath + '?lang=zh')
+      await expect(source).toHaveAttribute('aria-invalid', 'true')
+      await source.fill(sourcePath + '/')
+      await expect(source).toHaveAttribute('aria-invalid', 'false')
+      const group = button(picker, sourcePath + ' Link locations: 4')
+      if (touch) await use(group)
+      else {
+        await expect(group).toBeVisible()
+        await source.press('Enter')
+      }
+      await expect(picker.getByRole('checkbox', { name: 'Archived link' })).toBeDisabled()
+      await expect(picker.getByRole('checkbox', { name: 'Other folder' })).toHaveCount(0)
+      await expect(picker.getByRole('checkbox', { name: 'Another website' })).toHaveCount(0)
+      await picker.getByRole('checkbox', { name: 'Retained link' }).uncheck()
+      await use(button(picker, 'Set new path prefix'))
+
+      const form = page.getByRole('dialog', { name: 'Change URL path prefix', exact: true })
+      const target = form.getByRole('textbox', { name: 'New URL path prefix' })
+      const apply = button(form, 'Apply new prefix')
+      await expect(target).toBeFocused()
+      await target.fill('//another.example/events')
+      await expect(apply).toBeDisabled()
+      await target.fill(sourcePath + '/')
+      await expect(form.getByRole('status')).toContainText('already use this destination')
+      await expect(apply).toBeDisabled()
+      await target.fill(targetPath)
+      const newRegister = targetPath + '/register/%E6%97%A9?ref=%2F#morning'
+      const newHelp = targetPath + '?lang=zh#faq'
+      const preview = form.getByRole('list', { name: 'Preview old and new addresses' })
+      await expect(
+        preview.getByRole('listitem').filter({ hasText: original.register }),
+      ).toContainText(newRegister)
+      await expect(preview.getByRole('listitem').filter({ hasText: original.help })).toContainText(
+        newHelp,
+      )
+      await expect(form.getByRole('status')).toContainText('2 links will change')
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      expect(await form.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('link-path-preview.png'),
+          animations: 'disabled',
+        })
+      const [download] = await Promise.all([
+        page.waitForEvent('download'),
+        use(button(form, 'Download change list')),
+      ])
+      const report = info.outputPath('link-path-changes.tsv')
+      await download.saveAs(report)
+      expect(await readFile(report, 'utf8')).toContain(`${original.register}\t${newRegister}`)
+
+      await expect(link('register')).toHaveAttribute('href', original.register)
+      await use(apply)
+      await expect(form).toBeHidden()
+      await expect(link('register')).toHaveAttribute('href', newRegister)
+      await expect(link('register')).toHaveAttribute('target', '_blank')
+      await expect(link('register')).toHaveAttribute('rel', 'noopener')
+      await expect(link('help')).toHaveAttribute('href', newHelp)
+      for (const id of ['retain', 'locked', 'similar', 'absolute'] as const)
+        await expect(link(id)).toHaveAttribute('href', original[id])
+      await use(button(picker, 'Close'))
+      await use(button(overview, 'Close'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(link('register')).toHaveAttribute('href', original.register)
+      await expect(link('help')).toHaveAttribute('href', original.help)
       expect(errors).toEqual([])
     })
 
@@ -1185,6 +1709,211 @@ test('整節調整標題層級前預覽裝置跳級，套用後可一次復原',
   expect(errors).toEqual([])
 })
 
+test.describe('320 px 檢查結果下載', () => {
+  test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
+  test('明細與修正對照 TSV 涵蓋搜尋相符的全部裝置結果', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
+    const src = 'https://placehold.co/200x120.svg'
+    await page.evaluate((src) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      const images = Array.from({ length: 26 }, (_, index) => ({
+        id: `audit-${index}`,
+        name: index === 0 ? '=Workshop audit poster' : `Workshop audit handout ${index}`,
+        type: 'image',
+        attributes: { src },
+      }))
+      engine.update(engine.getTree().id, {
+        name: 'Workshop',
+        children: [
+          ...images,
+          {
+            id: 'audit-desktop',
+            name: 'Workshop audit archive',
+            type: 'image',
+            attributes: { src },
+            hiddenOn: ['mobile'],
+          },
+          { id: 'unrelated', name: 'Other handout', type: 'image', attributes: { src } },
+        ],
+      })
+    }, src)
+    await button(page, 'Search commands').tap()
+    await page.getByRole('combobox', { name: 'Search commands' }).fill('Review page')
+    await page.getByRole('option', { name: 'Review page', exact: true }).tap()
+    const review = page.getByRole('dialog', { name: 'Review page', exact: true })
+    await review.getByRole('combobox', { name: 'Review device' }).selectOption('mobile')
+    await button(review, 'Findings').tap()
+    const search = review.getByRole('searchbox', { name: 'Search findings' })
+    const details = button(review, 'Download details TSV')
+    const comparison = button(review, 'Download comparison TSV')
+    const header = 'Check\tElement\tLocation\tAffected devices\tFinding\tComponent ID'
+    async function readReport(control: Locator, kind: string, expectedHeader: string) {
+      await expect(control).toBeInViewport({ ratio: 1 })
+      const pending = page.waitForEvent('download')
+      await control.tap()
+      const file = await pending
+      expect(file.suggestedFilename()).toBe(`sigil-page-findings-${kind}-mobile.tsv`)
+      const path = info.outputPath(`${kind}.tsv`)
+      await file.saveAs(path)
+      const [first, ...rows] = (await readFile(path, 'utf8')).replace(/^\uFEFF/, '').split('\r\n')
+      expect(first).toBe(expectedHeader)
+      return rows.map((row) => row.split('\t'))
+    }
+
+    await search.fill('no matching element')
+    await expect(details).toBeDisabled()
+    await search.fill('workshop audit')
+    await expect(review.getByRole('listitem')).toHaveCount(24)
+    const original = await readReport(details, 'detail', header)
+    expect(original.map((row) => row.at(-1))).toEqual(
+      Array.from({ length: 26 }, (_, i) => `audit-${i}`),
+    )
+    expect(original[0]?.[1]).toBe("'=Workshop audit poster")
+
+    await button(review, 'Track fixes').tap()
+    await page.evaluate((src) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update('audit-0', { attributes: { src, alt: 'Printmaking programme' } })
+      engine.insert(engine.getTree().id, {
+        id: 'new-audit',
+        name: 'Workshop audit new handout',
+        type: 'image',
+        attributes: { src },
+      })
+    }, src)
+    await review.getByRole('combobox', { name: 'Finding changes' }).selectOption('resolved')
+    await expect(review.getByRole('listitem')).toHaveCount(1)
+    const tracking = await readReport(comparison, 'comparison', `Change status\t${header}`)
+    expect(tracking.map((row) => [row[0], row.at(-1)])).toEqual([
+      ['New', 'new-audit'],
+      ['Resolved', 'audit-0'],
+      ...Array.from({ length: 25 }, (_, i) => ['Still present', `audit-${i + 1}`]),
+    ])
+    await expect(review.getByText('Download started. Rows: 27.', { exact: true })).toBeVisible()
+    if (info.project.name === 'chromium') {
+      expect(await review.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      await page.screenshot({
+        path: info.outputPath('quality-comparison-download-320.png'),
+        animations: 'disabled',
+      })
+    }
+    expect(errors).toEqual([])
+  })
+
+  test('下載目前裝置的實際檢查結果，修正後可重新下載', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const { root } = reviewDocument('https://placehold.co/200x120.svg')
+    root.name = 'Workshop'
+    const image = root.children!.find((node) => node.id === 'poster')!
+    image.name = 'Workshop poster'
+    image.hiddenOn = ['mobile']
+    root.children!.push(
+      {
+        id: 'no-link-name',
+        name: 'Registration link',
+        type: 'text',
+        tagName: 'a',
+        attributes: { href: '#schedule' },
+      },
+      { id: 'no-button-name', name: 'Register button', type: 'button', locked: true },
+      {
+        id: 'no-field-name',
+        name: 'Registration field',
+        type: 'text',
+        tagName: 'input',
+        attributes: { type: 'text' },
+      },
+      {
+        id: 'missing-field-reference',
+        name: '=1+1',
+        type: 'text',
+        tagName: 'label',
+        attributes: { for: 'missing-field' },
+      },
+    )
+    await page.evaluate((root) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, { name: root.name, children: root.children })
+    }, root)
+    await button(page, 'Search commands').tap()
+    await page.getByRole('combobox', { name: 'Search commands' }).fill('Review page')
+    await page.getByRole('option', { name: 'Review page', exact: true }).tap()
+    const review = page.getByRole('dialog', { name: 'Review page', exact: true })
+    const device = review.getByRole('combobox', { name: 'Review device' })
+    const download = button(review, 'Download findings TSV')
+    const headings = button(review, 'Heading levels')
+    async function readFindings(scope: 'all' | 'mobile', label: string) {
+      const pending = page.waitForEvent('download')
+      await download.tap()
+      const artifact = await pending
+      expect(artifact.suggestedFilename()).toBe(`sigil-page-findings-${scope}.tsv`)
+      const file = info.outputPath(`${label}.tsv`)
+      await artifact.saveAs(file)
+      const [header, ...rows] = (await readFile(file, 'utf8')).replace(/^\uFEFF/, '').split('\r\n')
+      expect(header).toBe('Check\tElement\tLocation\tAffected devices\tFinding\tComponent ID')
+      return rows.map((row) => row.split('\t'))
+    }
+    await expect(download).toBeInViewport({ ratio: 1 })
+    const saved = () =>
+      page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+    const before = await saved()
+    const all = await readFindings('all', 'all-findings')
+    expect(all.map(([check]) => check)).toEqual([
+      'Image alternative text',
+      'Heading levels',
+      'Page links',
+      'Link names',
+      'Button names',
+      'Form field labels',
+      'Label and description references',
+    ])
+    expect(all.find((row) => row.at(-1) === 'poster')).toEqual([
+      'Image alternative text',
+      'Workshop poster',
+      'Workshop › Workshop poster',
+      'Desktop / Tablet',
+      'Missing alternative text',
+      'poster',
+    ])
+    expect(all.find((row) => row.at(-1) === 'missing-field-reference')).toEqual([
+      'Label and description references',
+      "'=1+1",
+      'Workshop',
+      'Desktop / Tablet / Mobile',
+      'for refers to missing ID “missing-field”',
+      'missing-field-reference',
+    ])
+    expect(all.find((row) => row.at(-1) === 'no-button-name')?.[4]).toBe('Locked')
+    expect(await saved()).toEqual(before)
+
+    await device.selectOption('mobile')
+    await review.getByRole('checkbox', { name: 'Hide checks with no findings' }).tap()
+    await expect(button(review, 'Image alternative text')).toBeHidden()
+    await expect(headings).toHaveAccessibleDescription('Headings to review: 1')
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('page-findings-320.png'),
+        animations: 'disabled',
+      })
+    const mobile = await readFindings('mobile', 'mobile-findings')
+    expect(mobile).toEqual(all.filter((row) => row[3]?.includes('Mobile')))
+    await expect(review.getByText('Download started. Findings: 6.')).toBeVisible()
+
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update('check-in', { tagName: 'h2' })
+    })
+    await expect(headings).toBeHidden()
+    const updated = await readFindings('mobile', 'updated-findings')
+    expect(updated.map((row) => row.at(-1))).toEqual(
+      mobile.map((row) => row.at(-1)).filter((id) => id !== 'check-in'),
+    )
+    expect(errors).toEqual([])
+  })
+})
+
 test('Studio 從匯出檢查頁面，修正替代文字和失效連結後保留最新匯出內容', async ({ page }, info) => {
   const errors = await prepareDemo(page)
   await page.goto('/activity/')
@@ -1248,6 +1977,10 @@ test('Studio 從匯出檢查頁面，修正替代文字和失效連結後保留�
   await page.keyboard.press('Tab')
   const hideClear = review.getByRole('checkbox', { name: '隱藏 0 筆項目' })
   await expect(hideClear).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(button(review, '問題明細')).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(button(review, '下載結果 TSV')).toBeFocused()
   await page.keyboard.press('Tab')
   await expect(images).toBeFocused()
   await page.keyboard.press('Enter')
@@ -1703,6 +2436,13 @@ test.describe('320px 英文 SDK', () => {
     expect(await report.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
     const options = report.locator('details')
     await expect(options).not.toHaveAttribute('open')
+    const scanTrigger = button(report, 'Scan widths')
+    await scanTrigger.tap()
+    const scan = page.getByRole('dialog', { name: 'Scan touch targets', exact: true })
+    await expect(scan.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+    await button(scan, 'Close').tap()
+    await expect(scanTrigger).toBeFocused()
+    await expect(options).not.toHaveAttribute('open')
     await options.locator('summary').tap()
     await expect(report.getByRole('combobox', { name: 'Compare breakpoint' })).toBeVisible()
     const pairs = page.getByRole('dialog', { name: 'Comparison size pairs', exact: true })
@@ -1738,15 +2478,14 @@ test.describe('320px 英文 SDK', () => {
     const path = await download.path()
     expect(path).not.toBeNull()
     const tsv = await readFile(path!, 'utf8')
-    expect(tsv.split('\r\n')[0]).toMatch(/\tComponent path$/u)
-    expect(
-      tsv
-        .split('\r\n')
-        .filter(
-          (line) =>
-            line.startsWith('Issue\t') && line.endsWith('Afternoon sessions · Layer position 2.3'),
-        ),
-    ).toHaveLength(2)
+    const [columns, ...records] = tsv.split('\r\n').map((line) => line.split('\t'))
+    expect(columns?.slice(-2)).toEqual(['Component path', 'Viewport height (px)'])
+    const matches = records.filter((row) => row[0] === 'Issue')
+    expect(matches).toHaveLength(2)
+    for (const row of matches) {
+      expect(row.at(-2)).toMatch(/Afternoon sessions · Layer position 2\.3$/u)
+      expect(row.at(-1)).toMatch(/^[1-9]\d*$/u)
+    }
     expect(tsv).not.toContain('reserve-first')
 
     if (info.project.name === 'chromium') {

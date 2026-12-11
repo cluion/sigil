@@ -72,7 +72,10 @@ test('resumes a reviewed batch at its saved destination and checks for changes b
   await targetSearch.fill('Afternoon track')
   await containersOnly.press('Space')
   await expect(containersOnly).toBeChecked()
-  await expect(matches).toHaveValue('event-track')
+  await expect(matches.getByRole('option', { selected: true })).toHaveAttribute(
+    'data-target-id',
+    'event-track',
+  )
   await expect(targetPosition).toHaveValue('last')
   await expect(targetOrder).toContainText('Break for questions → New content')
   await targetPosition.selectOption('first')
@@ -172,7 +175,10 @@ test('resumes a reviewed batch at its saved destination and checks for changes b
   await change.press('Enter')
   await expect(fromSelection).toBeHidden()
   await targetSearch.fill('Morning session')
-  await expect(matches).toHaveValue('session-0')
+  await expect(matches.getByRole('option', { selected: true })).toHaveAttribute(
+    'data-target-id',
+    'session-0',
+  )
   await targetPosition.selectOption('before')
   await use.focus()
   await page.evaluate(() => {
@@ -183,17 +189,20 @@ test('resumes a reviewed batch at its saved destination and checks for changes b
   await expect(
     dialog.getByRole('status').filter({ hasText: /Morning session.*unavailable/ }),
   ).toBeVisible()
-  await expect(matches).toBeDisabled()
+  await expect(matches).toBeHidden()
   await expect(targetSearch).toBeFocused()
   await expect(targetSearch).toHaveValue('Morning session')
   await targetSearch.fill('session')
-  await expect(matches.locator('option')).toHaveText(/Evening session/)
-  await expect(matches).toHaveValue('')
+  await expect(matches.getByRole('option')).toHaveText(/Evening session/)
+  await expect(matches.getByRole('option', { selected: true })).toHaveCount(0)
   await expect(use).toBeDisabled()
   await targetSearch.press('Enter')
   await expect(matches).toBeFocused()
   await matches.press('ArrowDown')
-  await expect(matches).toHaveValue('session-1')
+  await expect(matches.getByRole('option', { selected: true })).toHaveAttribute(
+    'data-target-id',
+    'session-1',
+  )
   await targetPosition.selectOption('before')
   await expect(targetOrder).toContainText('New content → Evening session')
   await targetSearch.press('Enter')
@@ -861,6 +870,189 @@ async function children(node: Locator) {
   return node
     .locator(':scope > [data-sigil-id]')
     .evaluateAll((nodes) => nodes.map((n) => n.getAttribute('data-sigil-id')!))
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px spreadsheet paste' : 'Desktop spreadsheet paste', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 680 } : { width: 1440, height: 900 },
+      hasTouch: touch,
+    })
+
+    test('pastes a spreadsheet onto an empty page and resumes the source format', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&batch-blocks&workspace-session=spreadsheet-paste',
+      )
+      const blank = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: [] })
+          engine.select(engine.getTree().id)
+        })
+      await blank()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.locator('dialog.sigil-block-batch-dialog')
+      const field = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
+      const format = dialog.getByRole('combobox', { name: 'Paste format' })
+      const preview = dialog.frameLocator('iframe').getByRole('table')
+      const table = page.frameLocator('.sigil-canvas-iframe').getByRole('table')
+      const apply = button(dialog, 'Add to batch')
+      const badSource = 'Session\tRoom\tNotes\nTour A\tHall\t"Line 1\nLine 2"\nTour B\tStudio'
+      const goodSource = badSource + '\t'
+      await use(button(page, 'Add in batch'))
+      await use(button(dialog, 'Paste text'))
+      await format.selectOption('tsv')
+      await field.fill(badSource)
+      await expect(field).toHaveAttribute('aria-invalid', 'true')
+      await expect(field).toHaveAccessibleDescription(
+        'Line 4 has 2 columns. The header row has 3. Check the separators.',
+      )
+      await expect(apply).toBeDisabled()
+      await use(button(dialog, 'Go to line'))
+      await expect(field).toBeFocused()
+      expect(
+        await field.evaluate((el: HTMLTextAreaElement) =>
+          el.value.slice(el.selectionStart, el.selectionEnd),
+        ),
+      ).toBe('Tour B\tStudio')
+      await field.fill(goodSource)
+      await expect(field).not.toHaveAttribute('aria-invalid')
+      await expect(dialog.getByRole('status')).toHaveText('Table (columns: 3, rows: 2)')
+      await use(button(dialog, 'Preview draft'))
+      await expect(preview.getByRole('columnheader')).toHaveText(['Session', 'Room', 'Notes'])
+      await expect(preview.getByRole('cell', { name: 'Line 1 Line 2' })).toHaveCSS(
+        'white-space',
+        'pre-wrap',
+      )
+      await expect(preview.getByRole('cell').last()).toHaveText('')
+      await expect(table).toHaveCount(0)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('spreadsheet-table-preview.png'),
+          animations: 'disabled',
+        })
+      await use(button(dialog, 'Back to selection'))
+      await expect(dialog.locator('iframe')).toHaveCount(0)
+      await use(button(dialog, 'Paste text'))
+      await expect(field).toHaveValue(goodSource)
+      await use(apply)
+      await expect(dialog).toHaveAccessibleName('Review block order')
+      await use(button(dialog, 'Keep for later'))
+      await page.reload()
+      await blank()
+      await use(button(page, 'Continue batch (1)'))
+      await use(button(dialog, 'Edit table Session / Room / Notes'))
+      await expect(format).toHaveValue('tsv')
+      await expect(field).toHaveValue(goodSource)
+      await format.selectOption('csv')
+      const csv = 'Session,Room,Notes\n"Tour A, east",Hall,<em>Meet at 8</em>\nTour B,Studio,'
+      await field.fill(csv)
+      await use(button(dialog, 'Apply table'))
+      await use(button(dialog, 'Preview layout'))
+      await expect(preview.getByRole('cell', { name: 'Tour A, east' })).toBeVisible()
+      await expect(preview.getByRole('cell', { name: '<em>Meet at 8</em>' })).toBeVisible()
+      await expect(preview.locator('em')).toHaveCount(0)
+      await use(button(dialog, 'Insert together'))
+      await expect(table.getByRole('columnheader')).toHaveText(['Session', 'Room', 'Notes'])
+      await expect(table.getByRole('cell').last()).toHaveText('')
+      await use(button(page, 'Edit data table'))
+      const editor = page.locator('[data-data-table-dialog]')
+      await expect(editor.getByRole('textbox', { name: 'Row 1, column 3, Notes' })).toHaveValue(
+        '<em>Meet at 8</em>',
+      )
+      await use(button(editor, 'Cancel'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(table).toHaveCount(0)
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px Markdown table' : 'Desktop Markdown table', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 640 } : { width: 1440, height: 900 },
+      hasTouch: touch,
+    })
+    test('resumes and edits an imported Markdown table before and after insertion', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&batch-blocks&workspace-session=table-import',
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.locator('dialog.sigil-block-batch-dialog')
+      const source = '| **Time** | Place |\n| ---: | :--- |\n| 09:00 | Hall A \\| B |'
+      const edit = button(dialog, 'Edit table Time / Place')
+      const textarea = dialog.getByRole('textbox', { name: 'Markdown table' })
+      const draftTable = dialog.frameLocator('iframe').getByRole('table')
+      const table = page.frameLocator('.sigil-canvas-iframe').getByRole('table')
+      const editedSource = source.replace('09:00', '10:00') + '\n| 11:00 | Studio |'
+      await use(button(page, 'Add in batch'))
+      await use(button(dialog, 'Paste text'))
+      await dialog.getByRole('textbox', { name: 'Text to add' }).fill('## Schedule\n\n' + source)
+      const markdown = dialog.getByRole('checkbox', { name: 'Recognize Markdown formatting' })
+      if (touch) await markdown.locator('..').tap()
+      else await markdown.press('Space')
+      await expect(dialog.getByRole('status')).toHaveText('Blocks to add: 2 (tables: 1)')
+      await use(button(dialog, 'Add to batch'))
+      await expect(dialog.getByText('Table (columns: 2, rows: 1)', { exact: true })).toBeVisible()
+      await use(button(dialog, 'Keep for later'))
+      await page.reload()
+      await use(button(page, 'Continue batch (2)'))
+      await use(edit)
+      await expect(textarea).toBeFocused()
+      await expect(textarea).toHaveValue(source)
+      await use(button(dialog, 'Preview draft'))
+      await expect(draftTable.getByRole('columnheader')).toHaveText(['Time', 'Place'])
+      await expect(draftTable.getByRole('cell').last()).toHaveText('Hall A | B')
+      await expect(draftTable.getByRole('cell').first()).toHaveCSS('text-align', 'right')
+      await textarea.fill(source.replace('Hall A \\| B', 'Hall A | B'))
+      await expect(textarea).toHaveAttribute('aria-invalid', 'true')
+      await expect(button(dialog, 'Apply table')).toBeDisabled()
+      await expect(draftTable).toHaveCount(0)
+      await textarea.fill(editedSource)
+      await expect(draftTable.getByRole('row')).toHaveCount(3)
+      await expect(table).toHaveCount(0)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath('markdown-table-draft.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('Markdown table draft', { path, contentType: 'image/png' })
+      }
+      await use(button(dialog, 'Apply table'))
+      await expect(edit).toBeFocused()
+      await use(button(dialog, 'Preview layout'))
+      await expect(draftTable.getByRole('cell').last()).toHaveText('Studio')
+      await use(button(dialog, 'Insert together'))
+      await expect(table.getByRole('columnheader')).toHaveText(['Time', 'Place'])
+      const place = table.getByRole('cell', { name: 'Studio' })
+      await place.scrollIntoViewIfNeeded()
+      const { x, y, width, height } = (await place.boundingBox())!
+      if (touch) await page.touchscreen.tap(x + width / 2, y + height / 2)
+      else await page.mouse.click(x + width / 2, y + height / 2)
+      await use(button(page, 'Edit data table'))
+      const tableDialog = page.locator('[data-data-table-dialog]')
+      await tableDialog.getByRole('textbox', { name: 'Row 2, column 2, Place' }).fill('Workshop')
+      await use(button(tableDialog, 'Apply table'))
+      await expect(place).toHaveCount(0)
+      await expect(table.getByRole('cell', { name: 'Workshop' })).toBeVisible()
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(place).toBeVisible()
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
 }
 
 for (const touch of [false, true]) {

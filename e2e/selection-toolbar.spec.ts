@@ -148,6 +148,194 @@ test.describe('320 px 固定元件操作', () => {
     await expect(pinned).toHaveCount(0)
     expect(errors).toEqual([])
   })
+
+  test('可在窄版搜尋結果中直接固定或取消固定工具', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&panel-width-scope=inline-action-pins')
+    await expect(
+      page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="reserve-0"]'),
+    ).toBeVisible()
+    const read = () =>
+      page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('reserve-0'),
+    )
+    const before = await read()
+    const bar = page.getByRole('toolbar', { name: 'Component actions', exact: true })
+    const button = (name: string) => bar.getByRole('button', { name, exact: true })
+    const more = button('More component actions')
+    const search = bar.getByRole('searchbox', { name: 'Search component actions' })
+    const category = bar.getByRole('combobox', { name: 'Action category' })
+    const pinResults = button('Pin results')
+    const border = button('Adjust border')
+    const radius = button('Adjust corner radius')
+    const status = bar.locator('.sigil-selection-action-count')
+    await more.tap()
+    await category.selectOption('appearance')
+    await search.fill('border')
+    await pinResults.tap()
+    await expect(pinResults).toHaveAttribute('aria-pressed', 'true')
+    await expect(border).toHaveAttribute('aria-pressed', 'false')
+    await radius.tap()
+    await expect(radius).toHaveAttribute('aria-pressed', 'true')
+    await expect(status).toHaveText('Pinned Adjust corner radius.')
+    await expect(
+      page.getByRole('group', { name: 'Adjust corner radius', exact: true }),
+    ).toBeHidden()
+    await border.press('Alt+Enter')
+    await expect(border).toBeFocused()
+    await expect(border).toHaveAttribute('aria-pressed', 'true')
+    await expect(status).toHaveText('Pinned Adjust border.')
+    await expect(category).toHaveValue('appearance')
+    await expect(search).toHaveValue('border')
+    const box = (await pinResults.boundingBox())!
+    expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('pin-search-results-320.png'),
+        animations: 'disabled',
+      })
+    await radius.tap()
+    await expect(radius).toHaveAttribute('aria-pressed', 'false')
+    await expect(status).toHaveText('Unpinned Adjust corner radius.')
+    await search.press('Escape')
+    await expect(pinResults).toHaveAttribute('aria-pressed', 'false')
+    await expect(search).toBeFocused()
+    await expect(search).toHaveValue('border')
+    await expect(category).toHaveValue('appearance')
+    await expect(border).not.toHaveAttribute('aria-pressed')
+    await button('Back to component actions').tap()
+    await expect(border).toBeVisible()
+    await expect(border).toHaveAttribute('data-toolbar-pinned', '')
+    await expect(radius).toBeHidden()
+
+    await more.tap()
+    await search.fill('border')
+    await pinResults.tap()
+    await expect(radius).toHaveAttribute('aria-pressed', 'false')
+    // Programmatic activation still opens the tool, as the canvas does for image replacement.
+    await radius.evaluate((element: HTMLButtonElement) => element.click())
+    const form = page.getByRole('group', { name: 'Adjust corner radius', exact: true })
+    await expect(form).toBeVisible()
+    await form.getByRole('button', { name: 'Cancel', exact: true }).tap()
+    await expect(form).toBeHidden()
+    await expect(bar.locator('button[data-toolbar-pinned]')).toHaveCount(1)
+    expect(await read()).toEqual(before)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+})
+
+test.describe('320 px 最近使用的元件操作', () => {
+  test.use({ viewport: { width: 320, height: 800 }, hasTouch: true })
+
+  test('從最近使用重開適用工具，切到桌面和重開同一工作區仍可使用', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    const url = '/fixtures/viewport-sdk.html?sections&theme=dark&panel-width-scope=action-recents'
+    await page.goto(url)
+    const select = async (id: string) => {
+      await page.evaluate((id) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        if (!engine.getTree().children?.some((child) => child.id === 'program')) {
+          engine.update(engine.getTree().id, {
+            children: [
+              { id: 'program', type: 'section', name: 'Program' },
+              { id: 'details', type: 'section', name: 'Details' },
+              { id: 'notes', type: 'text', tagName: 'p', content: 'Workshop notes' },
+            ],
+          })
+        }
+        engine.select(id)
+      }, id)
+    }
+    await select('program')
+    const bar = page.getByRole('toolbar', { name: 'Component actions', exact: true })
+    const action = (name: string) => bar.getByRole('button', { name, exact: true })
+    const more = action('More component actions')
+    const category = bar.getByRole('combobox', { name: 'Action category' })
+    const recent = category.locator('option[value="recent"]')
+    const search = bar.getByRole('searchbox', { name: 'Search component actions' })
+    const commands = bar.locator('.sigil-selection-commands')
+    const names = () =>
+      commands
+        .getByRole('button')
+        .evaluateAll((buttons) => buttons.map((button) => button.getAttribute('aria-label')))
+    async function openActions() {
+      if (await more.isVisible()) await more.tap()
+      await expect(search).toBeVisible()
+    }
+    await openActions()
+    await expect(bar).toHaveCSS('background-color', 'rgb(30, 41, 59)')
+    await expect(search).toHaveCSS('background-color', 'rgb(51, 65, 85)')
+    await expect(category).toHaveCSS('background-color', 'rgb(51, 65, 85)')
+    await expect(recent).toBeDisabled()
+    await search.fill('opacity')
+    await action('Adjust opacity').tap()
+    const opacity = page.getByRole('group', { name: 'Adjust opacity', exact: true })
+    await opacity.getByRole('button', { name: 'Cancel', exact: true }).tap()
+    await openActions()
+    await search.fill('border-radius')
+    await action('Adjust corner radius').tap()
+    const corner = page.getByRole('group', { name: 'Adjust corner radius', exact: true })
+    await corner.getByRole('textbox', { name: 'Corner radius', exact: true }).fill('18px')
+    await corner.getByRole('button', { name: 'Apply radius', exact: true }).tap()
+    const canvas = page.frameLocator('.sigil-canvas-iframe')
+    await expect(canvas.locator('[data-sigil-id="program"]')).toHaveCSS('border-radius', '18px')
+
+    await select('notes')
+    await action('Edit text').tap()
+    const notes = canvas.locator('[data-sigil-id="notes"]')
+    await expect(notes).toHaveAttribute('contenteditable', 'true')
+    await page.getByRole('button', { name: 'Done editing', exact: true }).tap()
+    await expect(notes).not.toHaveAttribute('contenteditable', 'true')
+
+    await select('details')
+    await openActions()
+    await category.selectOption({ label: 'Recently used' })
+    await expect.poll(names).toEqual(['Adjust corner radius', 'Adjust opacity'])
+    if (info.project.name === 'chromium') {
+      await page.screenshot({ path: info.outputPath('component-actions-recent-320.png') })
+    }
+    await search.fill('opacity')
+    await expect.poll(names).toEqual(['Adjust opacity'])
+    await search.press('ArrowDown')
+    await expect(action('Adjust opacity')).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(opacity).toBeVisible()
+    await opacity.getByRole('button', { name: 'Cancel', exact: true }).tap()
+    await openActions()
+    await search.fill('')
+    await category.selectOption({ label: 'Recently used' })
+    await expect.poll(names).toEqual(['Adjust opacity', 'Adjust corner radius'])
+
+    await page.reload()
+    await select('details')
+    await openActions()
+    await category.selectOption({ label: 'Recently used' })
+    await expect.poll(names).toEqual(['Adjust opacity', 'Adjust corner radius'])
+    await page.setViewportSize({ width: 1280, height: 800 })
+    await action('Search component actions').press('Enter')
+    const palette = page.getByRole('dialog', { name: 'Search component actions', exact: true })
+    await palette.getByRole('button', { name: 'Recently used', exact: true }).press('Enter')
+    await expect(palette.getByRole('option')).toHaveCount(2)
+    await expect(palette.getByRole('option').first()).toHaveText(/Adjust opacity/)
+    await palette.getByRole('combobox', { name: 'Search component actions' }).press('Escape')
+
+    await action('Delete component').press('Enter')
+    await expect(canvas.locator('[data-sigil-id="details"]')).toHaveCount(0)
+    await select('program')
+    await action('Search component actions').press('Enter')
+    await palette.getByRole('button', { name: 'Recently used', exact: true }).press('Enter')
+    await expect(palette.getByRole('option')).toHaveCount(2)
+    await expect(palette.getByRole('option', { name: /Delete component/ })).toHaveCount(0)
+
+    await page.setViewportSize({ width: 320, height: 800 })
+    await page.goto(url.replace('panel-width-scope=action-recents', 'panel-width-scope=other'))
+    await select('details')
+    await openActions()
+    await expect(recent).toBeDisabled()
+    expect(errors).toEqual([])
+  })
 })
 
 async function openSchedule(page: Page) {
@@ -194,6 +382,136 @@ const frame = (page: Page) => page.frameLocator('iframe[title="編輯畫布"]')
 const row = (page: Page, id: string) => frame(page).locator(`[data-sigil-id="${id}"]`)
 const toolbar = (page: Page) => page.getByRole('toolbar', { name: '元件操作' })
 
+for (const studio of [true, false]) {
+  test(`${studio ? 'Studio' : 'SDK'} 桌面工具列可優先顯示常用操作並搜尋其餘工具`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1280, height: 900 })
+    const errors = studio ? await openSchedule(page) : await prepareDemo(page)
+    const url = '/fixtures/viewport-sdk.html?sections&panel-width-scope=focused-toolbar'
+    if (!studio) await page.goto(url, { waitUntil: 'domcontentloaded' })
+    async function selectComponent() {
+      if (studio) {
+        await page.getByRole('treeitem', { name: '報名時間', exact: true }).press('Enter')
+      } else {
+        await expect(
+          page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="reserve-0"]'),
+        ).toBeVisible()
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('reserve-0'),
+        )
+      }
+    }
+    await selectComponent()
+    const t = (zh: string, en: string) => (studio ? zh : en)
+    const button = (owner: Locator, zh: string, en: string) =>
+      owner.getByRole('button', { name: t(zh, en), exact: true })
+    const bar = page.getByRole('toolbar', { name: t('元件操作', 'Component actions'), exact: true })
+    const manage = button(bar, '固定元件操作', 'Pin component actions')
+    const more = button(bar, '更多元件操作', 'More component actions')
+    const find = button(bar, '搜尋元件操作', 'Search component actions')
+    const opacity = button(bar, '調整不透明度', 'Adjust opacity')
+    const spacing = button(bar, '調整文字間距', 'Adjust text spacing')
+    const settings = page.getByRole('dialog', {
+      name: t('固定元件操作', 'Pin component actions'),
+      exact: true,
+    })
+    const layout = settings.getByRole('combobox', {
+      name: t('桌面工具列版面', 'Desktop toolbar layout'),
+    })
+    const search = bar.getByRole('searchbox', {
+      name: t('搜尋元件操作', 'Search component actions'),
+    })
+    const commands = bar.locator('.sigil-selection-commands')
+    const rowCount = () =>
+      commands
+        .locator('button:visible')
+        .evaluateAll(
+          (buttons) =>
+            new Set(buttons.map((item) => Math.round(item.getBoundingClientRect().top))).size,
+        )
+    await expect(find).toBeVisible()
+    await expect(more).toBeHidden()
+    await expect(spacing).toBeVisible()
+    const classic = await bar.boundingBox()
+    await manage.press('Enter')
+    await expect(layout).toHaveValue('all')
+    await layout.selectOption('focused')
+    await settings.getByRole('searchbox').fill(t('不透明度', 'opacity'))
+    await button(settings, '調整不透明度', 'Adjust opacity').press('Enter')
+    await button(settings, '完成', 'Done').press('Enter')
+    await expect(manage).toBeFocused()
+    await expect(more).toBeVisible()
+    await expect(opacity).toHaveAttribute('data-toolbar-pinned', '')
+    await expect(opacity).toBeVisible()
+    await expect(spacing).toBeHidden()
+    await expect(find).toBeHidden()
+    await expect.poll(rowCount).toBe(1)
+    expect((await bar.boundingBox())!.height).toBeLessThan(classic!.height)
+    await expect(commands.locator('button:visible')).toHaveCount(7)
+    if (!studio) {
+      const identity = bar.locator('.sigil-selection-identity')
+      const [intro, actions] = await Promise.all([identity.boundingBox(), commands.boundingBox()])
+      expect(Math.abs(intro!.y - actions!.y)).toBeLessThanOrEqual(1)
+    }
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('focused-toolbar.png'),
+        animations: 'disabled',
+      })
+
+    await more.press('Enter')
+    await expect(search).toBeFocused()
+    const category = bar.getByRole('combobox', { name: t('操作類型', 'Action category') })
+    await category.selectOption('layout')
+    await search.fill('letter-spacing')
+    await expect(bar.getByText(t('沒有符合的元件操作。', 'No matching actions.'))).toBeVisible()
+    await category.selectOption('appearance')
+    await expect(spacing).toBeVisible()
+    await expect(commands.locator('button:visible')).toHaveCount(1)
+    await search.press('Enter')
+    const form = page.getByRole('group', {
+      name: t('調整文字間距', 'Adjust text spacing'),
+      exact: true,
+    })
+    await expect(form).toBeVisible()
+    await button(form, '取消', 'Cancel').press('Enter')
+    await expect(form).toBeHidden()
+    if (await search.isVisible()) await search.press('Escape')
+    await expect(more).toBeVisible()
+
+    if (!studio) {
+      await page.setViewportSize({ width: 320, height: 740 })
+      await expect(bar).not.toHaveAttribute('data-focused-actions')
+      await expect(more).toBeVisible()
+      await page.setViewportSize({ width: 1280, height: 900 })
+      await expect(bar).toHaveAttribute('data-focused-actions', '')
+    }
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await selectComponent()
+    await expect(more).toBeVisible()
+    await expect(opacity).toBeVisible()
+    if (!studio) {
+      await page.goto(url.replace('focused-toolbar', 'other-toolbar'), {
+        waitUntil: 'domcontentloaded',
+      })
+      await selectComponent()
+      await expect(more).toBeHidden()
+      await page.goto(url, { waitUntil: 'domcontentloaded' })
+      await selectComponent()
+      await expect(more).toBeVisible()
+    }
+    await manage.press('Enter')
+    await expect(layout).toHaveValue('focused')
+    await layout.selectOption('all')
+    await button(settings, '完成', 'Done').press('Enter')
+    await expect(find).toBeVisible()
+    await expect(more).toBeHidden()
+    await expect(spacing).toBeVisible()
+    expect(errors).toEqual([])
+  })
+}
+
 async function atFrameTop(item: Locator, pixels: number) {
   await item.evaluate(
     (el, top) => el.ownerDocument.defaultView!.scrollBy(0, el.getBoundingClientRect().top - top),
@@ -229,9 +547,19 @@ test('桌面 Studio 可搜尋元件操作，再從結果預覽和套用樣式', 
   await search.fill('letter-spacing')
   await expect(palette.getByRole('option')).toHaveCount(1)
   await expect(palette.getByRole('option', { name: '調整文字間距', exact: true })).toBeVisible()
+  await search.press('Alt+Enter')
+  await expect(palette.getByRole('status')).toHaveText('已固定「調整文字間距」。')
+  await expect(palette.getByRole('button', { name: '所有操作', exact: true })).toBeVisible()
+  await expect(palette.getByRole('button', { name: '管理固定操作', exact: true })).toBeVisible()
+  await expect(search).toHaveValue('letter-spacing')
+  await expect(search).toBeFocused()
   await search.fill('不透明度')
   await expect(palette.getByRole('option')).toHaveCount(1)
   await expect(palette.getByRole('option', { name: '調整不透明度' })).toBeVisible()
+  await palette.getByRole('button', { name: '固定所選操作', exact: true }).click()
+  await expect(palette.getByRole('status')).toHaveText('已固定「調整不透明度」。')
+  await palette.getByRole('button', { name: '取消固定所選操作', exact: true }).click()
+  await expect(palette.getByRole('status')).toHaveText('已取消固定「調整不透明度」。')
   if (info.project.name === 'chromium') {
     await page.screenshot({
       path: info.outputPath('desktop-action-search.png'),
@@ -248,6 +576,11 @@ test('桌面 Studio 可搜尋元件操作，再從結果預覽和套用樣式', 
   await form.getByRole('button', { name: '套用不透明度', exact: true }).press('Enter')
   await expect(form).toBeHidden()
   await expect(opacity).toBeFocused()
+  await expect(bar.getByRole('button', { name: '調整文字間距', exact: true })).toHaveAttribute(
+    'data-toolbar-pinned',
+    '',
+  )
+  await expect(opacity).not.toHaveAttribute('data-toolbar-pinned')
   await expect(paragraph).toHaveCSS('opacity', '0.4')
   expect(errors).toEqual([])
 })
@@ -322,6 +655,115 @@ async function selectOnCanvas(page: Page, id: string, touch: boolean) {
   if (touch) await page.touchscreen.tap(x, y)
   else await page.mouse.click(x, y)
   await expect(row(page, id)).toHaveAttribute('data-sigil-selected', '1')
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 嵌入版畫布命名' : '桌面 Studio 畫布命名', () => {
+    test.use({
+      hasTouch: touch,
+      viewport: touch ? { width: 320, height: 650 } : { width: 1440, height: 900 },
+    })
+
+    test('畫布可直接命名、處理名稱衝突並一步復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const t = (zh: string, en: string) => (touch ? en : zh)
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'registration-link',
+              type: 'text',
+              tagName: 'a',
+              name: 'Registration link',
+              content: 'See schedule',
+              attributes: { href: '#schedule', id: 'view-schedule' },
+              style: { display: 'block', padding: '24px' },
+            },
+          ],
+        })
+      })
+      const link = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="registration-link"]')
+      await expect(link).toBeVisible()
+      const box = (await link.boundingBox())!
+      if (touch) await page.touchscreen.tap(box.x + 30, box.y + 20)
+      else await page.mouse.click(box.x + 30, box.y + 20)
+      await expect(link).toHaveAttribute('data-sigil-selected', '1')
+      const overlay = page.locator('.sigil-canvas-overlay')
+      const bar = page.getByRole('toolbar', {
+        name: t('元件操作', 'Component actions'),
+        exact: true,
+      })
+      const badge = bar.locator('[data-sigil-type-badge]')
+      const actionName = t('重新命名圖層', 'Rename layer')
+      const searchName = t('搜尋元件操作', 'Search component actions')
+      const dialog = page.getByRole('dialog', { name: actionName, exact: true })
+      const input = dialog.getByRole('textbox', { name: t('圖層名稱', 'Layer name'), exact: true })
+      const action = bar.getByRole('button', { name: actionName, exact: true })
+      if (touch) {
+        await bar.getByRole('button', { name: 'More component actions', exact: true }).tap()
+        await bar.getByRole('searchbox', { name: searchName }).fill('layer name')
+        await action.tap()
+      } else {
+        await overlay.press('F2')
+        await expect(input).toBeFocused()
+        await input.fill('Discarded draft')
+        await input.press('Escape')
+        await expect(dialog).toBeHidden()
+        await expect(overlay).toBeFocused()
+        await expect(badge).toHaveText('Registration link')
+        await bar.getByRole('button', { name: searchName, exact: true }).press('Enter')
+        const palette = page.getByRole('dialog', { name: searchName, exact: true })
+        await palette.getByRole('combobox').fill('改名')
+        await palette.getByRole('option', { name: actionName, exact: true }).press('Enter')
+      }
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('Registration link')
+      await input.fill('Workshop registration')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('registration-link', { name: 'Host name' })
+      })
+      const apply = dialog.getByRole('button', { name: t('套用', 'Apply'), exact: true })
+      const reload = dialog.getByRole('button', {
+        name: t('載入目前名稱', 'Reload current name'),
+        exact: true,
+      })
+      await expect(input).toHaveValue('Workshop registration')
+      await expect(apply).toBeDisabled()
+      if (touch) await reload.tap()
+      else await reload.press('Enter')
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('Host name')
+      await input.fill('Workshop registration')
+      if (touch) {
+        for (const field of [input, apply]) {
+          const control = (await field.boundingBox())!
+          expect(control.height).toBeGreaterThanOrEqual(44)
+          expect(control.x).toBeGreaterThanOrEqual(8)
+          expect(control.x + control.width).toBeLessThanOrEqual(312)
+        }
+        if (info.project.name === 'chromium')
+          await page.screenshot({ path: info.outputPath('canvas-layer-rename-320.png') })
+        await apply.tap()
+      } else await input.press('Enter')
+      await expect(dialog).toBeHidden()
+      await expect(action).toBeFocused()
+      await expect(badge).toHaveText('Workshop registration')
+      await expect(link).toHaveAttribute('data-sigil-selected', '1')
+      await expect(link).toHaveAttribute('id', 'view-schedule')
+      await expect(link).toHaveAttribute('href', '#schedule')
+      await expect(link).toHaveText('See schedule')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(badge).toHaveText('Host name')
+      expect(errors).toEqual([])
+    })
+  })
 }
 
 async function measure(page: Page, id: string) {
@@ -604,7 +1046,37 @@ test.describe('320px 圖片工具列', () => {
     await more.press('Enter')
     const search = bar.getByRole('searchbox', { name: '搜尋元件操作', exact: true })
     const opacity = bar.getByRole('button', { name: '調整不透明度', exact: true })
+    const category = bar.getByRole('combobox', { name: '操作類型', exact: true })
+    const count = bar.locator('.sigil-selection-action-count')
+    const commands = bar.locator('.sigil-selection-commands')
     await expect(search).toBeFocused()
+    await category.selectOption({ label: '外觀' })
+    await expect(opacity).toBeVisible()
+    await expect(move).toBeHidden()
+    const results = commands.getByRole('button', { disabled: false })
+    const total = await results.count()
+    expect(total).toBeGreaterThan(2)
+    await expect(count).toHaveText(`${total} 個操作`)
+    await search.press('ArrowDown')
+    await expect(results.first()).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    await expect(results.nth(2)).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await expect(results.first()).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await expect(search).toBeFocused()
+    await search.fill('alt text')
+    await expect(count).toHaveText('沒有符合的元件操作。')
+    await category.selectOption({ label: '內容' })
+    await expect(count).toHaveText('1 個操作')
+    await expect(bar.getByRole('button', { name: '編輯圖片描述', exact: true })).toBeVisible()
+    await expect(search).toHaveValue('alt text')
+    if (testInfo.project.name === 'chromium')
+      await page.screenshot({ path: testInfo.outputPath('component-action-category-320.png') })
+    await back.tap()
+    await more.press('Enter')
+    await expect(category).toHaveValue('')
+    await expect(search).toHaveValue('')
     await search.fill('不存在的操作')
     await expect(bar.getByText('沒有符合的元件操作。')).toBeVisible()
     await search.press('Enter')
@@ -878,6 +1350,62 @@ async function openStepFixture(page: Page, touch: boolean) {
 for (const touch of [false, true]) {
   test.describe(touch ? 'Studio 320 px' : '嵌入版桌面', () => {
     test.use({ viewport: { width: touch ? 320 : 1440, height: 780 }, hasTouch: touch })
+
+    test('一次移到同層範圍的結尾並一步復原', async ({ page }, info) => {
+      const { errors, node, order, select } = await openStepFixture(page, touch)
+      const original = ['start', 'topic', 'break', 'divider', 'following']
+      const moved = ['topic', 'break', 'start', 'divider', 'following']
+      const target = node('start')
+      await select('start')
+      await target.evaluate((element) => element.setAttribute('data-test-reorder-identity', 'same'))
+      const toolbar = page.getByRole('toolbar', {
+        name: touch ? '元件操作' : 'Component actions',
+        exact: true,
+      })
+      const button = (name: string) => toolbar.getByRole('button', { name, exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const end = button(touch ? '移到同層範圍結尾' : 'Move to end of sibling range')
+      const start = button(touch ? '移到同層範圍開頭' : 'Move to start of sibling range')
+      if (!(await end.isVisible())) {
+        await use(button(touch ? '更多元件操作' : 'More component actions'))
+      }
+      await expect(end).toBeEnabled()
+      await expect(start).toBeDisabled()
+      if (touch && info.project.name === 'chromium') {
+        await end.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('move-to-sibling-range-320.png') })
+      }
+      await use(end)
+      await expect.poll(order).toEqual(moved)
+      await expect(target).toHaveAttribute('data-test-reorder-identity', 'same')
+      await expect(target).toHaveAttribute('data-sigil-selected', '1')
+      if (!touch) await expect(start).toBeFocused()
+      await expect(end).toBeDisabled()
+
+      if (touch) {
+        const undo = page.getByRole('button', { name: '復原', exact: true })
+        if (!(await undo.isVisible()))
+          await page.getByRole('button', { name: '更多工具', exact: true }).tap()
+        await undo.tap()
+      } else await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+z')
+      await expect.poll(order).toEqual(original)
+      await expect(target).toHaveAttribute('data-sigil-selected', '1')
+      if (!touch) {
+        await target.evaluate((element) => {
+          Object.defineProperty(element.parentElement, 'moveBefore', { value: undefined })
+          const frame = element.ownerDocument.createElement('iframe')
+          frame.title = 'Embedded form'
+          element.append(frame)
+        })
+        expect(
+          await page.evaluate(() =>
+            (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('move-to-range-end'),
+          ),
+        ).toBe(false)
+        expect(await order()).toEqual(original)
+      }
+      expect(errors).toEqual([])
+    })
 
     test('在畫布調整同層位置並保留選取，遇到鎖定圖層停止', async ({ page }, info) => {
       const { errors, node, order, select } = await openStepFixture(page, touch)

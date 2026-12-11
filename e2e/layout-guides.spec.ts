@@ -2124,6 +2124,158 @@ test('the SDK maps occupied RTL grid cells and keeps intentional overlap possibl
   expect(errors).toEqual([])
 })
 
+test.describe('swapping positions on a touch grid', () => {
+  test.use({ viewport: { width: 390, height: 820 }, hasTouch: true })
+
+  test('previews and swaps two explicit grid slots on Mobile in one undoable edit', async ({
+    page,
+  }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const frame = page.frameLocator('iframe[title="Canvas"]')
+    const morning = frame.locator('[data-sigil-id="session-0"]')
+    const evening = frame.locator('[data-sigil-id="session-1"]')
+    const locked = frame.locator('[data-sigil-id="reserve-0"]')
+    await expect(morning).toBeVisible()
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update('agenda', {
+        style: {
+          display: 'grid',
+          'grid-template-columns': 'repeat(3, minmax(0, 1fr))',
+          'grid-template-rows': 'repeat(4, 64px)',
+          gap: '8px',
+        },
+      })
+      engine.update('session-0', {
+        name: 'Morning card',
+        style: { 'grid-area': '1 / 1 / 2 / 3', 'background-color': '#dbeafe' },
+      })
+      engine.update('session-1', {
+        name: 'Evening card',
+        className: 'evening-card',
+        style: { 'grid-area': '2 / 2 / 3 / 4', 'background-color': '#fef3c7' },
+      })
+      engine.update('reserve-0', {
+        name: 'Locked card',
+        style: { 'grid-area': '3 / 1 / 4 / 3' },
+        locked: true,
+      })
+      engine.select('session-0')
+    })
+    await page.getByRole('button', { name: 'Mobile', exact: true }).tap()
+    const open = page.getByRole('toolbar', { name: 'Component actions' }).getByRole('button', {
+      name: 'Adjust column span',
+      exact: true,
+    })
+    const panel = page.getByRole('group', { name: 'Layout guides', exact: true })
+    const form = panel.getByRole('form', { name: 'Adjust column span', exact: true })
+    const status = form.getByRole('status')
+    const button = (name: string) => form.getByRole('button', { name, exact: true })
+    const map = form.getByRole('group', { name: 'Grid position map', exact: true })
+    const cell = (row: number, column: number) =>
+      map.getByRole('button', { name: `Row ${row}, column ${column}`, exact: true })
+    const swap = button('Preview swap with Evening card')
+    const apply = button('Apply swap')
+    const read = () =>
+      page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+    const before = await read()
+    const openMap = async () => {
+      await open.tap()
+      await form.locator('summary').filter({ hasText: 'Grid position map' }).tap()
+    }
+    const checkSlots = async (swapped: boolean) => {
+      await expect(morning).toHaveCSS('grid-column-start', swapped ? '2' : '1')
+      await expect(morning).toHaveCSS('grid-row-start', swapped ? '2' : '1')
+      await expect(evening).toHaveCSS('grid-column-start', swapped ? '1' : '2')
+      await expect(evening).toHaveCSS('grid-row-start', swapped ? '1' : '2')
+      await expect(locked).toHaveCSS('grid-row-start', '3')
+    }
+
+    await openMap()
+    await cell(3, 1).tap()
+    await expect(status).toHaveText('Overlaps Locked card.')
+    await expect(form.getByRole('button', { name: /Preview swap/ })).toHaveCount(0)
+    await expect(button('Apply placement')).toBeEnabled()
+    await cell(2, 2).tap()
+    await expect(status).toHaveText('Overlaps Evening card.')
+    await expect(swap).toBeVisible()
+    expect((await swap.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+    await swap.press('Enter')
+    await checkSlots(true)
+    await expect(map).toBeHidden()
+    await expect(morning).toBeInViewport({ ratio: 0.8 })
+    await expect(evening).toBeInViewport({ ratio: 0.8 })
+    await expect(status).toBeEmpty()
+    expect(await read()).toEqual(before)
+    await panel.getByRole('button', { name: 'View original', exact: true }).press('Enter')
+    await checkSlots(false)
+    await expect(apply).toBeDisabled()
+    await panel.getByRole('button', { name: 'Back to preview', exact: true }).tap()
+    await checkSlots(true)
+    await button('Move only the selected component').tap()
+    await expect(map).toBeVisible()
+    await expect(status).toHaveText('Overlaps Evening card.')
+    await swap.tap()
+    await apply.press('Escape')
+    await expect(form).toBeHidden()
+    await checkSlots(false)
+    expect(await read()).toEqual(before)
+
+    await openMap()
+    await cell(2, 2).tap()
+    await swap.tap()
+    if (info.project.name === 'chromium') {
+      const path = info.outputPath('grid-swap-390.png')
+      await page.screenshot({ path, animations: 'disabled' })
+      await info.attach('grid swap preview', { path, contentType: 'image/png' })
+    }
+    await apply.tap()
+    await expect(form).toBeHidden()
+    await checkSlots(true)
+    const expected = structuredClone(before)
+    for (const item of expected.root.children ?? []) {
+      if (item.id !== 'session-0' && item.id !== 'session-1') continue
+      const start = item.id === 'session-0' ? 2 : 1
+      item.responsiveStyles = {
+        ...item.responsiveStyles,
+        mobile: { 'grid-column': `${start} / span 2`, 'grid-row': `${start} / span 1` },
+      }
+    }
+    expect(await read()).toEqual(expected)
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+    await checkSlots(false)
+    expect(await read()).toEqual(before)
+
+    const installed = await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      const stylesheets = engine.toJSON().stylesheets
+      return engine.updateStylesheets?.(stylesheets, [
+        ...(stylesheets ?? []),
+        {
+          id: 'protect-evening-row',
+          rules: '.evening-card { grid-row: 2 / span 1 !important }',
+        },
+      ])
+    })
+    expect(installed).toBe(true)
+    const protectedDocument = await read()
+    await openMap()
+    await cell(2, 2).tap()
+    await swap.tap()
+    await expect(form.getByRole('alert')).toHaveText(
+      'These positions could not be swapped. You can still apply the original move.',
+    )
+    await expect(button('Apply placement')).toBeEnabled()
+    await expect(evening).toHaveCSS('grid-row-start', '2')
+    await expect(evening).toHaveCSS('grid-column-start', '2')
+    expect(await read()).toEqual(protectedDocument)
+    await button('Cancel').tap()
+    await checkSlots(false)
+    expect(errors).toEqual([])
+  })
+})
+
 test('the SDK previews inherited grid placement with local areas and authored inline styles', async ({
   page,
 }) => {

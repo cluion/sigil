@@ -252,12 +252,24 @@ for (const touch of [false, true]) {
       const colorLabel = touch ? 'Text color' : '文字顏色'
       const color = colorTool.getByRole('textbox', { name: colorLabel, exact: true })
       const trialContrast = colorTool.locator('.sigil-appearance-contrast')
+      const suggestedColor = colorTool.getByRole('button', {
+        name: touch ? 'Preview passing color #767676' : '試用達標色 #767676',
+        exact: true,
+      })
       const applyColor = colorTool.getByRole('button', {
         name: touch ? 'Apply text color' : '套用文字顏色',
         exact: true,
       })
       await expect(color).toBeFocused()
       await expect(trialContrast).toContainText('2.32:1')
+      const readSize = (element: HTMLIFrameElement) => [
+        element.contentWindow!.innerWidth,
+        element.contentWindow!.innerHeight,
+      ]
+      const measurementFrame = page.locator('.sigil-appearance-contrast-source iframe')
+      await expect
+        .poll(() => measurementFrame.evaluate(readSize))
+        .toEqual(await frame.evaluate(readSize))
       await expect(canvas.locator('[data-sigil-id="contact"]')).toHaveCSS(
         'color',
         'rgb(170, 170, 170)',
@@ -267,10 +279,17 @@ for (const touch of [false, true]) {
           body: await page.screenshot({ animations: 'disabled' }),
           contentType: 'image/png',
         })
-      await color.fill('#333333')
+      await expect(suggestedColor).toBeEnabled()
+      await expect(applyColor).toBeDisabled()
+      await use(suggestedColor)
+      await expect(color).toHaveValue('#767676')
+      await expect(applyColor).toBeFocused()
+      await expect(trialContrast).toContainText(
+        touch ? 'Preview contrast 4.54:1' : '預覽對比 4.54:1',
+      )
       await expect(canvas.locator('[data-sigil-id="contact"]')).toHaveCSS(
         'color',
-        'rgb(51, 51, 51)',
+        'rgb(118, 118, 118)',
       )
       await use(returnToContrast)
       await expect(colorTool).toBeHidden()
@@ -278,9 +297,13 @@ for (const touch of [false, true]) {
       await expect(contact.locator('[data-contrast-side="after"] dd')).toHaveText('2.32:1')
       await use(edit)
       await expect(color).toBeFocused()
-      await color.fill('#000000')
-      await expect(canvas.locator('[data-sigil-id="contact"]')).toHaveCSS('color', 'rgb(0, 0, 0)')
-      await expect(trialContrast).toContainText(touch ? 'Preview contrast 21:1' : '預覽對比 21:1')
+      await expect(suggestedColor).toBeEnabled()
+      if (touch && info.project.name === 'chromium') {
+        await colorTool.locator('.sigil-appearance-contrast-panel').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('contrast-suggestion-320.png') })
+      }
+      await use(suggestedColor)
+      await expect(trialContrast).toContainText('4.54:1')
       await use(applyColor)
       await expect(colorTool).toBeHidden()
 
@@ -290,7 +313,7 @@ for (const touch of [false, true]) {
       await expect(contact).toHaveAttribute('data-contrast-status', 'pass')
       await expect(edit).toHaveCount(0)
       await expect(contact.locator('[data-contrast-side="before"] dd')).toHaveText('2.32:1')
-      await expect(contact.locator('[data-contrast-side="after"] dd')).toHaveText('21:1')
+      await expect(contact.locator('[data-contrast-side="after"] dd')).toHaveText('4.54:1')
       await expect(report.locator('.sigil-pc-contrast-recheck')).toHaveText(
         touch ? 'The reviewed text now meets the contrast target.' : '這段文字重測後達標。',
       )
@@ -312,7 +335,10 @@ for (const touch of [false, true]) {
         'rgb(17, 17, 17)',
       )
       await use(page.getByRole('button', { name: touch ? 'Mobile' : '手機', exact: true }))
-      await expect(canvas.locator('[data-sigil-id="contact"]')).toHaveCSS('color', 'rgb(0, 0, 0)')
+      await expect(canvas.locator('[data-sigil-id="contact"]')).toHaveCSS(
+        'color',
+        'rgb(118, 118, 118)',
+      )
       const sandboxDenial =
         "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
       expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])

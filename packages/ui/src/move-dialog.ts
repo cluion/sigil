@@ -12,6 +12,7 @@ import {
 } from '@cluion/sigil-core'
 import { projectBlockCopy } from './block-copy-editor.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import type { LayerPastePlacement } from './layer-clipboard.js'
 import { createMoveCopyEditor, moveCopyEditorStyles } from './move-copy-editor.js'
 import {
   createTransferDestinationHistory,
@@ -39,6 +40,8 @@ import { createTransferDestinationContext } from './transfer-destination-context
 import {
   applySiblingTransfer,
   canPlaceSiblingTransfer,
+  isSiblingCopyCount,
+  MAX_SIBLING_COPIES,
   transferCandidates,
   transferSourceLocation,
   type SiblingTransferResult,
@@ -173,6 +176,13 @@ ${moveCopyEditorStyles}
   .sigil-move-field { grid-template-columns: minmax(0, 3fr) minmax(0, 5fr); align-items: center; gap: 8px; }
   .sigil-move-field .sigil-input, .sigil-move-field:has(select)::after { grid-area: 1 / 2; }
 }
+.sigil-move-field.sigil-move-copy-quantity {
+  grid-template-columns:minmax(0,1fr) 5rem; align-items:center; gap:6px 8px;
+}
+.sigil-move-copy-quantity .sigil-input {grid-area:1 / 2;}
+.sigil-move-copy-quantity p {grid-column:1/-1;color:var(--move-muted);}
+.sigil-move-copy-quantity [aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
+.sigil-move-dialog.sigil-theme-dark .sigil-move-copy-quantity [aria-invalid=true] {border-color:var(--sigil-color-danger,#fca5a5);}
 ${transferSearchStyles}
 ${transferDestinationHistoryStyles}
 `
@@ -298,6 +308,21 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   const positionField = field(position)
   const anchorField = field(anchorSelect)
   const anchorSearchField = field(anchorSearch)
+  const copies = doc.createElement('input')
+  copies.type = 'number'
+  copies.inputMode = 'numeric'
+  copies.className = 'sigil-input'
+  copies.min = '1'
+  copies.max = String(MAX_SIBLING_COPIES)
+  copies.step = '1'
+  copies.value = '1'
+  const copiesField = field(copies)
+  copiesField.el.classList.add('sigil-move-copy-quantity')
+  const copiesFeedback = doc.createElement('p')
+  copiesFeedback.id = title.id + '-copies-feedback'
+  copiesFeedback.setAttribute('aria-live', 'polite')
+  copies.setAttribute('aria-describedby', copiesFeedback.id)
+  copiesField.el.append(copiesFeedback)
   const searchHint = addTransferSearchHint(search, searchField.caption)
   const anchorSearchHint = addTransferSearchHint(anchorSearch, anchorSearchField.caption)
   function button(className: string, run: () => void) {
@@ -313,6 +338,8 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     i18n,
     destinationField.caption,
     reuseDestination,
+    (anchor, target) =>
+      mode === 'copy' || !selected.has(anchor.id) ? childLabel(anchor, target) : undefined,
   )
   const more = button('sigil-btn--ghost sigil-move-more', () => {
     targetLimit += pageSize
@@ -379,6 +406,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     modeGroup,
     copyEditor.element,
     picker.element,
+    copiesField.el,
     searchField.el,
     destinationField.el,
     destinationHistory.element,
@@ -457,8 +485,34 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     copyChoice.caption.textContent = text('mode_copy', '建立副本')
     title.textContent =
       mode === 'copy' ? text('copy_title', '複製到指定位置') : text('title', '移動元件')
+    copiesField.el.hidden = mode !== 'copy' || !engine.insertChildren
+    copiesField.caption.textContent = siblingText(doc, i18n, 'copy_count')
+  }
+
+  function renderCopyCount(): number | undefined {
+    const count = copiesField.el.hidden ? 1 : copies.valueAsNumber
+    const valid = isSiblingCopyCount(count)
+    copies.setAttribute('aria-invalid', String(!valid))
+    const message = !valid
+      ? siblingText(doc, i18n, 'copy_count_invalid').replace('{max}', String(MAX_SIBLING_COPIES))
+      : count > 1
+        ? siblingText(
+            doc,
+            i18n,
+            selectedIds.length > 1 ? 'copy_count_summary' : 'copy_count_one_per_copy',
+          )
+            .replace('{count}', String(selectedIds.length))
+            .replace('{total}', String(selectedIds.length * count))
+        : ''
+    if (copiesFeedback.textContent !== message) copiesFeedback.textContent = message
+    copiesFeedback.hidden = !message
     confirm.textContent =
-      mode === 'copy' ? text('copy_confirm', '建立副本') : text('confirm', '移動')
+      mode === 'move'
+        ? text('confirm', '移動')
+        : valid && count > 1
+          ? siblingText(doc, i18n, 'copy_count_confirm').replace('{count}', String(count))
+          : text('copy_confirm', '建立副本')
+    return valid ? count : undefined
   }
 
   function render() {
@@ -524,14 +578,31 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     return true
   }
 
-  function reuseDestination(id: string) {
+  function reuseDestination(id: string, placement?: LayerPastePlacement) {
     if (closed || searchKeys.isComposing()) return
     refreshTree()
-    if (closed || id === targetId || !targets.some(({ node }) => node.id === id)) return
+    const target = targets.find(({ node }) => node.id === id)
+    if (closed || !target || (id === targetId && !placement)) return
+    const savedAnchor = placement && 'anchorId' in placement ? placement.anchorId : ''
+    if (
+      savedAnchor &&
+      (!target.node.children?.some(({ id }) => id === savedAnchor) ||
+        (mode === 'move' && selected.has(savedAnchor)))
+    )
+      return
     search.value = ''
     targetTerms = []
     targetLimit = pageSize
     changeTarget(id, true)
+    if (placement) {
+      anchorId = savedAnchor
+      removedAnchorLabel = ''
+      anchorSearch.value = ''
+      anchorTerms = []
+      siblingLimit = pageSize
+      const edge = placement.edge
+      position.value = positionValue = edge === 'start' ? 'first' : edge === 'end' ? 'last' : edge
+    }
     destinationHistory.close()
     renderDestinations({ destinationChanged: true })
     position.focus()
@@ -627,6 +698,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   }
 
   function renderPosition(destinationChanged = false, anchorInput = false) {
+    const copyCount = renderCopyCount()
     const target = targets.find(({ node }) => node.id === targetId)
     const children = target?.node.children ?? []
     const siblings =
@@ -666,12 +738,13 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
       targetId === location?.parent.id &&
       selectedIds.every((childId, offset) => children[index + offset]?.id === childId)
     const restricted =
-      selected.size > 1 &&
+      (selected.size > 1 || (copyCount ?? 1) > 1) &&
       location &&
       target &&
       index >= 0 &&
       !canPlaceSiblingTransfer(location, selectedIds, targetId, index, mode, richText)
-    confirm.disabled = !target || index < 0 || unchanged || staleSources || !!restricted
+    confirm.disabled =
+      !target || index < 0 || unchanged || staleSources || !!restricted || copyCount === undefined
     openLayout.hidden = confirm.disabled || !canvasFrame()
     const recoverFocus = doc.activeElement === prune && !staleSources
     prune.hidden = !staleSources
@@ -718,7 +791,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
         unchanged
           ? text('unchanged', '已在這個位置')
           : restricted
-            ? siblingText(doc, i18n, 'locked_span')
+            ? siblingText(doc, i18n, mode === 'copy' ? 'copy_target_unavailable' : 'locked_span')
             : '',
       ]
         .filter(Boolean)
@@ -733,7 +806,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
         incoming: selectedSources
           .slice(0, 2)
           .map((node) => (origin ? childName(node, origin) : (labels.get(node.id) ?? node.id))),
-        count: selectedIds.length,
+        count: selectedIds.length * (copyCount ?? 1),
         next: next && childName(next, target, positionValue === 'before' ? anchorTerms : []),
         mode,
       })
@@ -747,7 +820,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     frameNotice.textContent = frameRisk ? siblingText(doc, i18n, 'reload_frames') : ''
     if (frameRisk) confirm.setAttribute('aria-describedby', frameNotice.id)
     else confirm.removeAttribute('aria-describedby')
-    return { target, index }
+    return { target, index, copyCount }
   }
 
   function layoutText(key: Parameters<typeof movePagePreviewText>[2]) {
@@ -777,15 +850,23 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     if (closed || pagePreview || searchKeys.ignoreKey()) return
     refreshTree(true)
     if (closed || !location) return
-    const { target, index } = renderPosition()
+    const { target, index, copyCount } = renderPosition()
     const frame = canvasFrame()
     const width = frame?.contentWindow?.innerWidth || frame?.clientWidth || 0
-    if (!target || confirm.disabled || !frame || !width) return
+    if (!target || confirm.disabled || !frame || !width || copyCount === undefined) return
     const edits = mode === 'copy' ? copyEditor.readEdits() : undefined
     const members = edits?.size
       ? selectedSources.map((node) => projectBlockCopy(node, edits))
       : selectedSources
-    const pages = projectMovePage(tree, location.parent, target.node, members, index, mode)
+    const pages = projectMovePage(
+      tree,
+      location.parent,
+      target.node,
+      members,
+      index,
+      mode,
+      copyCount,
+    )
     if (!pages) {
       layoutFeedback.textContent = layoutText('unavailable')
       return
@@ -815,10 +896,21 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     const warned = !frameNotice.hidden
     refreshTree(true)
     if (closed) return
-    const { target, index } = renderPosition()
-    if (!target || !location || confirm.disabled || (!frameNotice.hidden && !warned)) return
+    const { target, index, copyCount } = renderPosition()
+    if (
+      !target ||
+      !location ||
+      confirm.disabled ||
+      copyCount === undefined ||
+      (!frameNotice.hidden && !warned)
+    )
+      return
+    const placement: LayerPastePlacement =
+      positionValue === 'before' || positionValue === 'after'
+        ? { edge: positionValue, anchorId }
+        : { edge: positionValue === 'first' ? 'start' : 'end' }
     const copyTextEdits = mode === 'copy' ? copyEditor.readEdits() : undefined
-    if (selected.size > 1) {
+    if (selected.size > 1 || copyCount > 1) {
       applyingBatch = true
       let result: ReturnType<typeof applySiblingTransfer>
       try {
@@ -832,12 +924,20 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
           mode,
           richText,
           copyTextEdits,
+          copyCount,
         })
       } finally {
         applyingBatch = false
       }
       if (closed) return
-      if (!result) return finish(false)
+      if (!result) {
+        if (copyCount > 1 && engine.getTree() === tree) {
+          if (pagePreview) leaveLayout(false)
+          layoutFeedback.textContent = siblingText(doc, i18n, 'repeat_failed')
+          confirm.focus({ preventScroll: true })
+        } else finish(false)
+        return
+      }
       if (mode === 'copy') {
         const copyId = result.selectedId
         selectingCopy = copyId
@@ -851,15 +951,15 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
           findNode(engine.getTree(), copyId)
         ) {
           opts.onCopiedBatch?.(result)
-          finishPlacement(target.node.id, index, result.placedIds[0]!, copyId)
+          finishPlacement(target.node.id, index, result.placedIds[0]!, placement, copyId)
         } else finish(false)
-      } else finishPlacement(target.node.id, index, result.placedIds[0]!)
+      } else finishPlacement(target.node.id, index, result.placedIds[0]!, placement)
       return
     }
     const previous = tree
     if (mode === 'move') {
       engine.move(ownerId, target.node.id, index)
-      if (engine.getTree() !== previous) finishPlacement(target.node.id, index, ownerId)
+      if (engine.getTree() !== previous) finishPlacement(target.node.id, index, ownerId, placement)
       return
     }
     const source = copyTextEdits?.size
@@ -879,7 +979,7 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     selectingCopy = selectedId
     engine.select(selectedId)
     if (engine.getSelection() === selectedId && present())
-      finishPlacement(target.node.id, index, copyId, selectedId)
+      finishPlacement(target.node.id, index, copyId, placement, selectedId)
     else finish(false)
   }
 
@@ -887,12 +987,13 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
     destinationId: string,
     index: number,
     placedId: string,
+    placement: LayerPastePlacement,
     copyId?: string,
   ) {
     if (closed) return
     const root = engine.getTree()
     if (findNode(root, destinationId)?.children?.[index]?.id === placedId)
-      rememberTransferDestination(engine, destinationId)
+      rememberTransferDestination(engine, destinationId, placement)
     finish(true, copyId)
   }
 
@@ -924,6 +1025,10 @@ export function openMoveDialog(opts: MoveDialogOptions): () => void {
   destination.addEventListener('change', () => {
     const changed = changeTarget(destination.value, true)
     renderDestinations({ destinationChanged: changed })
+  })
+  copies.addEventListener('input', () => {
+    layoutFeedback.textContent = ''
+    renderPosition()
   })
   position.addEventListener('change', () => {
     positionValue = position.value

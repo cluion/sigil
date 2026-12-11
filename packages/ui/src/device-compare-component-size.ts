@@ -1,6 +1,15 @@
 import { createId, type I18n, type ReactiveI18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import type { CompareComponentSize, CompareImageCrop } from './device-compare-frame.js'
-import { compareSpacingProperties, type CompareSpacingProperty } from './device-compare-spacing.js'
+import {
+  comparedComputedStylesCss,
+  createComparedComputedStyles,
+  type ComparedComputedStyleView,
+} from './device-compare-computed-styles.js'
+import {
+  compareSpacingProperties,
+  type CompareSpacing,
+  type CompareSpacingProperty,
+} from './device-compare-spacing.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { galleryImageFilename } from './page-images.js'
 import type { createComparedImageFocusDraft } from './device-compare-image-focus.js'
@@ -9,6 +18,7 @@ import type {
   createComparedStyleTrial,
   CompareStyleTrialResult,
 } from './device-compare-style-trial.js'
+import type { TypographyComparisonMetric, TypographyReading } from './device-compare-wrap-report.js'
 import { focusFromCropOrigin, type FocusPoint, type ImageCrop } from './image-crop-geometry.js'
 import { isValidSizeValue } from './size-fields.js'
 import { reusableColorKey } from './page-colors.js'
@@ -16,7 +26,8 @@ import { reusableColorKey } from './page-colors.js'
 type ImageFocusDraft = ReturnType<typeof createComparedImageFocusDraft>
 type FocusResult = ReturnType<ImageFocusDraft['apply']>
 export type CompareBoundsProperty = 'width' | 'height'
-export type CompareMeasurementMode = 'bounds' | 'text' | 'spacing' | 'image' | 'appearance'
+export type CompareMeasurementMode =
+  'bounds' | 'text' | 'spacing' | 'image' | 'appearance' | 'computed'
 export const compareAppearanceProperties = [
   'background-color',
   'color',
@@ -24,6 +35,8 @@ export const compareAppearanceProperties = [
   'opacity',
 ] as const
 export type CompareAppearanceProperty = (typeof compareAppearanceProperties)[number]
+const compareTypographyProperties = ['font-size', 'line-height', 'letter-spacing'] as const
+const spacingScopes = ['all', 'padding', 'margin', 'gap'] as const
 type StyleDraft = Pick<
   ReturnType<typeof createComparedStyleTrial>,
   'apply' | 'hasChanges' | 'reset' | 'showingOriginal' | 'showOriginal'
@@ -36,12 +49,14 @@ interface SizeRow {
   deviceKey: ResponsiveDevice
   width: number
   size: CompareComponentSize
+  viewportLabel?: string
+  canEditComputed?: boolean
   editBounds?: (property: CompareBoundsProperty) => boolean
   editTypography?: { property: 'font-size' | 'line-height'; run(): boolean }
   editLetterSpacing?: () => boolean
   editTextWrap?: () => boolean
   wrapTrial?: { value: string; stage(value: string): CompareStyleTrialResult }
-  typographyTrial?: { value?: number; stage(value: string): CompareStyleTrialResult }
+  typographyTrial?: { value?: TypographyReading; stage(value: string): CompareStyleTrialResult }
   editSpacing?: (property: CompareSpacingProperty) => boolean
   appearance?: readonly string[]
   editAppearance?: (property: CompareAppearanceProperty) => boolean
@@ -62,6 +77,8 @@ const labels = {
   title: ['比較元件尺寸', 'Compare component size'],
   image_title: ['比較圖源', 'Compare image sources'],
   close: ['關閉', 'Close'],
+  scan_widths: ['掃描寬度', 'Scan widths'],
+  scan_unavailable: ['目前無法量測其他寬度。', 'Other widths could not be measured.'],
   text_difference_navigation: ['文字差異結果', 'Text difference results'],
   text_difference_previous: ['上一筆', 'Previous'],
   text_difference_next: ['下一筆', 'Next'],
@@ -76,6 +93,7 @@ const labels = {
   text: ['文字排版', 'Typography'],
   spacing: ['間距', 'Spacing'],
   appearance: ['外觀', 'Appearance'],
+  computed: ['生效樣式', 'Computed styles'],
   'background-color': ['背景顏色', 'Background color'],
   color: ['文字顏色', 'Text color'],
   'border-radius': ['圓角', 'Corner radius'],
@@ -110,6 +128,24 @@ const labels = {
   appearance_overridden: [
     '這個寬度有其他樣式控制外觀，已保留原設定。',
     'Another style controls appearance at this width. The original styles were kept.',
+  ],
+  try_typography: ['試用另一欄排版', 'Try the other preview’s typography'],
+  try_typography_first_label: [
+    '將第二欄的文字排版試用到第一欄',
+    'Try second preview’s typography in the first preview',
+  ],
+  try_typography_second_label: [
+    '將第一欄的文字排版試用到第二欄',
+    'Try first preview’s typography in the second preview',
+  ],
+  typography_versions: ['文字排版版本', 'Typography preview'],
+  typography_previewed: [
+    '正在{target}試用字級、行高與字距。',
+    'Trying font size, line height, and letter spacing in {target}.',
+  ],
+  typography_overridden: [
+    '目前有其他樣式控制文字排版。',
+    'Other styles control typography at this width.',
   ],
   image: ['圖源', 'Image sources'],
   source: ['圖源與尺寸', 'Source and dimensions'],
@@ -226,16 +262,25 @@ const labels = {
   wrap_pretty: ['改善段落斷行', 'Improve paragraph wrapping'],
   try_font_size: ['試調字級（px）', 'Try font size (px)'],
   try_line_height: ['試調行高（px）', 'Try line height (px)'],
+  try_letter_spacing: ['試調字距（px）', 'Try letter spacing (px)'],
   preview_value: ['預覽', 'Preview'],
   use_preview_value: ['採用 {value} px', 'Use {value} px'],
   use_preview_value_from: [
     '採用{source}的 {value} px 到{target}',
     'Use {value} px from {source} in {target}',
   ],
+  use_normal_spacing: ['使用自動字距', 'Use normal spacing'],
+  use_normal_spacing_from: [
+    '採用{source}的自動字距到{target}',
+    'Use normal spacing from {source} in {target}',
+  ],
   typography_trial_view: ['文字樣式試調版本', 'Typography preview'],
   apply_typography: ['套用文字樣式', 'Apply typography'],
-  typography_rejected: ['這個文字樣式無法套用。', 'This typography value cannot be applied.'],
-  typography_overridden: [
+  typography_rejected: [
+    '目前無法套用文字排版。',
+    'These typography settings could not be applied.',
+  ],
+  typography_value_overridden: [
     '目前有其他樣式控制這個數值。',
     'Another style controls this value at this width.',
   ],
@@ -256,6 +301,30 @@ const labels = {
   edit_failed: ['目前無法開啟此元件的排版設定。', 'The typography field could not be opened.'],
   edit_spacing: ['編輯{property} · {pane} · {value}', 'Edit {property} · {pane} · {value}'],
   spacing_edit_failed: ['目前無法開啟此間距設定。', 'The spacing field could not be opened.'],
+  try_spacing: ['試用另一欄間距', 'Try the other preview’s spacing'],
+  try_spacing_first_label: [
+    '在第一欄試用第二欄間距',
+    'Try second preview’s spacing in the first preview',
+  ],
+  try_spacing_second_label: [
+    '在第二欄試用第一欄間距',
+    'Try first preview’s spacing in the second preview',
+  ],
+  spacing_scope: ['試用範圍', 'Spacing to try'],
+  spacing_scope_all: ['全部可比間距', 'All comparable spacing'],
+  spacing_scope_padding: ['內距', 'Padding'],
+  spacing_scope_margin: ['外距', 'Margin'],
+  spacing_scope_gap: ['欄列間距', 'Row and column gaps'],
+  spacing_no_trial: ['這組沒有可試用的 px 差異。', 'No comparable px differences in this group.'],
+  spacing_versions: ['間距版本', 'Spacing preview'],
+  spacing_before_value: ['原本 {value}', 'Was {value}'],
+  apply_spacing: ['套用間距', 'Apply spacing'],
+  spacing_previewed: ['正在{target}試用量測到的 px 值。', 'Trying measured px values in {target}.'],
+  spacing_rejected: ['這組間距無法套用。', 'These spacing values could not be applied.'],
+  spacing_overridden: [
+    '這個寬度有其他樣式控制間距，已保留原設定。',
+    'Another style controls spacing at this width. The original spacing was kept.',
+  ],
   difference: ['差值', 'Difference'],
   difference_direction: ['第二欄 − 第一欄', 'Second − first'],
   hidden: ['在此寬度隱藏', 'Hidden at this width'],
@@ -294,6 +363,16 @@ const css = `
 .sigil-compare-component-size header button {flex:none;}
 .sigil-compare-size-modes,.sigil-compare-size-actions {display:flex;flex-wrap:wrap;gap:6px;margin:8px 0;}
 .sigil-compare-size-modes button,.sigil-compare-size-actions button {min-block-size:44px;}
+.sigil-compare-spacing-scope {
+  display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;flex-basis:100%;min-inline-size:0;
+}
+.sigil-compare-spacing-scope select {
+  min-block-size:44px;max-inline-size:100%;min-inline-size:0;padding-inline:6px;
+  background:var(--dc-bg);color:var(--dc-text);border:1px solid var(--dc-line);border-radius:6px;
+  font:inherit;
+}
+@media(pointer:coarse) {.sigil-compare-spacing-scope select {font-size:16px;}}
+.sigil-compare-spacing-empty {flex-basis:100%;margin:0;color:var(--dc-muted);}
 .sigil-compare-size-modes button[aria-pressed=true] {background:var(--dc-well);color:var(--dc-accent);border-color:currentColor;}
 .sigil-compare-typography-trial {margin-block:10px;}
 .sigil-compare-typography-trial form {display:grid;grid-template-columns:minmax(3.25rem,1fr) minmax(0,max-content);align-items:start;gap:4px 6px;margin-block:8px;}
@@ -307,7 +386,7 @@ const css = `
 .sigil-compare-component-size table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;}
 .sigil-compare-component-size :is(th,td) {padding:8px 6px;text-align:start;border-block-end:1px solid var(--dc-line);}
 .sigil-compare-component-size thead th {background:var(--dc-well);}
-.sigil-compare-component-size table:not(.sigil-compare-size-images) :is(thead th:not(:first-child),td:not([colspan])) {text-align:end;}
+.sigil-compare-component-size table:not(.sigil-compare-size-images,.sigil-compare-computed-table) :is(thead th:not(:first-child),td:not([colspan])) {text-align:end;}
 .sigil-compare-component-size th small {display:block;color:var(--dc-muted);font-size:.875em;font-weight:400;}
 .sigil-compare-component-size td {white-space:nowrap;}
 .sigil-compare-component-size td[colspan] {text-align:start;white-space:normal;color:var(--dc-muted);}
@@ -371,6 +450,8 @@ const css = `
 .sigil-compare-component-size .sigil-compare-size-spacing :is(th,td) {white-space:normal;overflow-wrap:anywhere;}
 .sigil-compare-component-size .sigil-compare-size-spacing :is(th,td):not(:first-child) {padding-inline:4px;}
 .sigil-compare-component-size .sigil-compare-size-spacing td {padding-block:2px;}
+.sigil-compare-size-spacing td[data-spacing-trial] {background:var(--dc-well);font-weight:600;}
+.sigil-compare-size-spacing td[data-spacing-trial] small {display:block;color:var(--dc-muted);font-weight:400;}
 .sigil-compare-component-size .sigil-compare-size-spacing button {
   max-inline-size:100%;padding-inline:4px;border-color:transparent;background:transparent;
   color:var(--dc-accent);text-decoration:underline;text-underline-offset:2px;
@@ -434,9 +515,11 @@ const css = `
   background:var(--dc-well);color:var(--dc-accent);border-color:currentColor;
 }
 .sigil-compare-component-size.sigil-compare-tuning {scroll-padding-block-end:4.25rem;}
+.sigil-compare-component-spacing.sigil-compare-tuning {scroll-padding-block-end:8rem;}
 @media(max-width:500px) {
   .sigil-compare-focus-modes {flex-basis:100%;}
   .sigil-compare-component-size.sigil-compare-tuning {scroll-padding-block-end:7.5rem;}
+  .sigil-compare-component-spacing.sigil-compare-tuning {scroll-padding-block-end:10rem;}
 }
 .sigil-compare-focus-bar [role=status] {flex:1 0 100%;margin:0;}
 .sigil-compare-focus-apply:enabled {color:var(--dc-bg);background:var(--dc-accent);border-color:var(--dc-accent);font-weight:600;}
@@ -444,6 +527,50 @@ const css = `
 
 function pixels(value: string | undefined): number | undefined {
   if (value && /^-?(?:\d+\.?\d*|\.\d+)px$/.test(value)) return Number(value.slice(0, -2))
+}
+
+function isMeasuredTypography(values: readonly string[] | undefined): values is readonly string[] {
+  return (
+    values?.length === compareTypographyProperties.length &&
+    values.every((value, index) => {
+      if (value === 'normal') return index > 0
+      const px = pixels(value)
+      return px !== undefined && Number.isFinite(px) && (index === 2 || px >= 0)
+    })
+  )
+}
+
+function typographyPatch(
+  source: readonly string[] | undefined,
+  target: readonly string[] | undefined,
+) {
+  if (
+    !isMeasuredTypography(source) ||
+    !isMeasuredTypography(target) ||
+    source.every((value, index) => value === target[index])
+  )
+    return {}
+  return Object.fromEntries(
+    compareTypographyProperties.map((property, index) => [property, source[index]!]),
+  )
+}
+
+function spacingPatch(source: SizeRow, target: SizeRow, scope: string) {
+  if (source.size.kind !== 'box' || target.size.kind !== 'box') return {}
+  const from = source.size.spacing
+  const to = target.size.spacing
+  const values: Record<string, string> = {}
+  for (const property of compareSpacingProperties) {
+    const gap = property.endsWith('-gap')
+    if (gap && !target.canEditGap) continue
+    if (scope !== 'all' && !(scope === 'gap' ? gap : property.startsWith(scope + '-'))) continue
+    const value = from?.[property]
+    const sourcePx = pixels(value)
+    const targetPx = pixels(to?.[property])
+    if (value && sourcePx !== undefined && targetPx !== undefined && sourcePx !== targetPx)
+      values[property] = value
+  }
+  return values
 }
 
 function renderLineLayouts(
@@ -743,6 +870,8 @@ export function openCompareComponentSize(options: {
   appearanceFocus?: { side: SizeRow['side']; property: CompareAppearanceProperty }
   boundsDraft?: ReturnType<typeof createComparedStyleDeclarationsTrial>
   appearanceDraft?: ReturnType<typeof createComparedStyleDeclarationsTrial>
+  typographyTransferDraft?: () => ReturnType<typeof createComparedStyleDeclarationsTrial>
+  spacingDraft?: ReturnType<typeof createComparedStyleDeclarationsTrial>
   initialCrop?: boolean
   fromCropCheck?: SizeRow['side']
   fromWrapCheck?: boolean
@@ -759,11 +888,17 @@ export function openCompareComponentSize(options: {
   >
   wrapDraft?: StyleDraft
   typographyDraft?: {
-    property: 'font-size' | 'line-height'
+    metric: TypographyComparisonMetric
     read(): StyleDraft
   }
   onLocateText?(): boolean
-  readAppearance?(side: SizeRow['side']): readonly string[] | undefined
+  onScanWidths?(trigger: HTMLButtonElement): boolean
+  computedStyles?: {
+    properties(): readonly string[]
+    initialView?: ComparedComputedStyleView
+    edit?(side: SizeRow['side'], view: ComparedComputedStyleView, property?: string): boolean
+  }
+  readStyles?(side: SizeRow['side'], properties: readonly string[]): readonly string[] | undefined
   read(withCrop: boolean, withLineLayout?: boolean, withAppearance?: boolean): readonly SizeRow[]
   onClose(): void
 }): { close(): void; refresh(): void } {
@@ -776,12 +911,24 @@ export function openCompareComponentSize(options: {
     textNavigation,
     boundsDraft,
     appearanceDraft,
+    typographyTransferDraft,
+    spacingDraft,
   } = options
   const doc = mount.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-compare-component-size'
+  const computedOptions = options.computedStyles
+  const computedPanel =
+    computedOptions && options.readStyles
+      ? createComparedComputedStyles(
+          dialog,
+          i18n,
+          computedOptions.initialView,
+          (side, view, property) => computedOptions.edit?.(side, view, property) ?? false,
+        )
+      : undefined
   const style = doc.createElement('style')
-  style.textContent = css
+  style.textContent = css + (computedPanel ? comparedComputedStylesCss : '')
   const header = doc.createElement('header')
   const title = doc.createElement('h2')
   title.id = 'sigil-compare-size-' + createId()
@@ -827,6 +974,7 @@ export function openCompareComponentSize(options: {
   const typography = doc.createElement('button')
   const spacing = doc.createElement('button')
   const appearance = doc.createElement('button')
+  const computed = doc.createElement('button')
   const image = doc.createElement('button')
   const cropToggle = doc.createElement('button')
   const tryFocus = doc.createElement('button')
@@ -834,11 +982,18 @@ export function openCompareComponentSize(options: {
     typography.type =
     spacing.type =
     appearance.type =
+    computed.type =
     image.type =
     cropToggle.type =
     tryFocus.type =
       'button'
-  modes.append(bounds, typography, spacing, appearance, image, cropToggle, tryFocus)
+  modes.append(bounds, typography, spacing, appearance, computed, image, cropToggle, tryFocus)
+  const scanWidths = options.onScanWidths ? doc.createElement('button') : undefined
+  if (scanWidths) {
+    scanWidths.type = 'button'
+    scanWidths.setAttribute('aria-haspopup', 'dialog')
+    modes.append(scanWidths)
+  }
   const table = doc.createElement('table')
   const headings = table.createTHead().insertRow()
   const body = table.createTBody()
@@ -855,15 +1010,33 @@ export function openCompareComponentSize(options: {
   note.className = 'sigil-compare-size-note'
   const actions = doc.createElement('div')
   actions.className = 'sigil-compare-size-actions'
-  const appearanceActions = doc.createElement('div')
-  appearanceActions.className = 'sigil-compare-size-actions'
-  appearanceActions.setAttribute('role', 'group')
-  const appearanceButtons = {
+  const transferActions = doc.createElement('div')
+  transferActions.className = 'sigil-compare-size-actions'
+  transferActions.setAttribute('role', 'group')
+  const transferButtons = {
     first: doc.createElement('button'),
     second: doc.createElement('button'),
   }
-  appearanceButtons.first.type = appearanceButtons.second.type = 'button'
-  appearanceActions.append(appearanceButtons.first, appearanceButtons.second)
+  transferButtons.first.type = transferButtons.second.type = 'button'
+  const spacingScopeLabel = doc.createElement('label')
+  spacingScopeLabel.className = 'sigil-compare-spacing-scope'
+  const spacingScopeCaption = doc.createElement('span')
+  const spacingScope = doc.createElement('select')
+  for (const value of spacingScopes) {
+    const option = doc.createElement('option')
+    option.value = value
+    spacingScope.append(option)
+  }
+  spacingScopeLabel.append(spacingScopeCaption, spacingScope)
+  const spacingEmpty = doc.createElement('p')
+  spacingEmpty.className = 'sigil-compare-spacing-empty'
+  spacingEmpty.setAttribute('role', 'status')
+  transferActions.append(
+    spacingScopeLabel,
+    transferButtons.first,
+    transferButtons.second,
+    spacingEmpty,
+  )
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   status.hidden = true
@@ -942,13 +1115,14 @@ export function openCompareComponentSize(options: {
     navigation,
     modes,
     table,
+    ...(computedPanel ? [computedPanel.element] : []),
     trialFields,
     cropGrid,
     lineLayout,
     note,
     boundsTrial,
     actions,
-    appearanceActions,
+    transferActions,
     status,
     focusBar,
     wrapNotice,
@@ -961,8 +1135,10 @@ export function openCompareComponentSize(options: {
   let wrapResult: CompareStyleTrialResult | undefined
   let typographyResult: CompareStyleTrialResult | undefined
   let boundsResult: CompareStyleTrialResult | 'invalid' | undefined
-  let appearanceResult: CompareStyleTrialResult | undefined
-  let appearanceTarget: SizeRow['side'] | undefined
+  let transferResult: CompareStyleTrialResult | undefined
+  let transferTarget: SizeRow['side'] | undefined
+  let spacingTrial:
+    { before: CompareSpacing | undefined; properties: readonly string[] } | undefined
   let sizeDevice: ResponsiveDevice | undefined
   let availableSizeDevices: ResponsiveDevice[] = []
   let lastWrapSide: SizeRow['side'] | undefined
@@ -985,7 +1161,7 @@ export function openCompareComponentSize(options: {
   function setMode(next: typeof mode) {
     mode = next
     boundsResult = undefined
-    appearanceResult = undefined
+    transferResult = undefined
     status.hidden = true
     render()
   }
@@ -993,7 +1169,12 @@ export function openCompareComponentSize(options: {
   typography.addEventListener('click', () => setMode('text'))
   spacing.addEventListener('click', () => setMode('spacing'))
   appearance.addEventListener('click', () => setMode('appearance'))
+  computed.addEventListener('click', () => setMode('computed'))
   image.addEventListener('click', () => setMode('image'))
+  spacingScope.addEventListener('change', () => {
+    transferResult = undefined
+    render()
+  })
 
   function appearanceEdit(key: string) {
     return [...body.querySelectorAll<HTMLButtonElement>('button[data-edit-appearance]')].find(
@@ -1149,11 +1330,28 @@ export function openCompareComponentSize(options: {
     const valueDraft = typographyDraft?.read()
     const typographyPending = valueDraft?.hasChanges() === true
     const boundsPending = boundsDraft?.hasChanges() === true
-    const appearancePending = appearanceDraft?.hasChanges() === true
-    const stylePending = wrapPending || typographyPending || boundsPending || appearancePending
-    const activeDraft = [appearanceDraft, boundsDraft, valueDraft, wrapDraft].find((draft) =>
+    const transferKind =
+      mode === 'text' ? 'typography' : mode === 'spacing' ? 'spacing' : 'appearance'
+    const transferDraft =
+      transferKind === 'typography'
+        ? typographyTransferDraft?.()
+        : transferKind === 'spacing'
+          ? spacingDraft
+          : appearanceDraft
+    const transferPending = transferDraft?.hasChanges() === true
+    const stylePending = wrapPending || typographyPending || boundsPending || transferPending
+    const activeDraft = [transferDraft, boundsDraft, valueDraft, wrapDraft].find((draft) =>
       draft?.hasChanges(),
     )
+    if (scanWidths) {
+      scanWidths.textContent = t('scan_widths')
+      scanWidths.disabled = stylePending || focusDraft?.hasChanges() === true
+      scanWidths.onclick = () => {
+        if (options.onScanWidths?.(scanWidths)) return
+        status.textContent = t('scan_unavailable')
+        status.hidden = false
+      }
+    }
     if (locateText) {
       locateText.textContent = t('locate_text')
       locateText.disabled = stylePending
@@ -1177,12 +1375,15 @@ export function openCompareComponentSize(options: {
     typography.hidden = !rows.some(({ size }) => size.kind === 'box' && size.typography)
     spacing.hidden = !rows.some(({ size }) => size.kind === 'box' && size.spacing)
     appearance.hidden = !rows.some(({ size }) => size.kind === 'box')
+    computed.hidden = !computedPanel || (appearance.hidden && mode !== 'computed')
     image.hidden = !rows.some(({ imageSource }) => imageSource)
     modes.hidden =
-      tuning || (typography.hidden && spacing.hidden && appearance.hidden && image.hidden)
+      tuning ||
+      (typography.hidden && spacing.hidden && appearance.hidden && computed.hidden && image.hidden)
     const text = mode === 'text' && !typography.hidden
     const showSpacing = mode === 'spacing' && !spacing.hidden
     const showAppearance = mode === 'appearance' && !appearance.hidden
+    const showComputed = mode === 'computed' && !computed.hidden
     const showImage = mode === 'image' && !image.hidden
     const showCrop = showImage && withCrop
     updateBoundsTrial(
@@ -1199,22 +1400,23 @@ export function openCompareComponentSize(options: {
     typography.textContent = t('text')
     spacing.textContent = t('spacing')
     appearance.textContent = t('appearance')
+    computed.textContent = t('computed')
     image.textContent = t('image')
     cropToggle.hidden = !showImage
     cropToggle.textContent = t('crop')
     cropToggle.setAttribute('aria-pressed', String(showCrop))
     tryFocus.hidden = tuning || !showCrop || !focusDraft || !rows.some(adjustableCrop)
     tryFocus.textContent = t('try_focus')
-    for (const control of [bounds, typography, spacing, appearance, image, cropToggle])
-      control.disabled = tuning || typographyPending || boundsPending || appearancePending
+    for (const control of [bounds, typography, spacing, appearance, computed, image, cropToggle])
+      control.disabled = tuning || typographyPending || boundsPending || transferPending
     focusBar.hidden = !tuning
     dialog.classList.toggle('sigil-compare-tuning', tuning || stylePending)
     wrapBar.hidden = !stylePending
     wrapModes.setAttribute(
       'aria-label',
       t(
-        appearancePending
-          ? 'appearance_versions'
+        transferPending
+          ? `${transferKind}_versions`
           : boundsPending
             ? 'bounds_versions'
             : typographyPending
@@ -1222,13 +1424,13 @@ export function openCompareComponentSize(options: {
               : 'wrap_view',
       ),
     )
-    originalWrap.textContent = t(appearancePending ? 'appearance_original' : 'wrap_original')
-    adjustedWrap.textContent = t(appearancePending ? 'appearance_trial' : 'wrap_adjusted')
+    originalWrap.textContent = t(transferPending ? 'appearance_original' : 'wrap_original')
+    adjustedWrap.textContent = t(transferPending ? 'appearance_trial' : 'wrap_adjusted')
     originalWrap.setAttribute('aria-pressed', String(showingOriginal))
     adjustedWrap.setAttribute('aria-pressed', String(!showingOriginal))
     applyWrap.textContent = t(
-      appearancePending
-        ? 'apply_appearance'
+      transferPending
+        ? `apply_${transferKind}`
         : boundsPending
           ? 'apply_bounds'
           : typographyPending
@@ -1237,13 +1439,15 @@ export function openCompareComponentSize(options: {
     )
     applyWrap.disabled = showingOriginal
     discardWrap.textContent = t('wrap_discard')
+    const revealTypography = () => table.scrollIntoView({ block: 'nearest', behavior: 'instant' })
     const setPreview = (original: boolean) => {
       activeDraft?.showOriginal(original)
       wrapResult = typographyResult = undefined
       boundsResult = undefined
-      appearanceResult = undefined
+      transferResult = undefined
       if (boundsPending) readBoundsValue()
       render()
+      if (text && (transferPending || typographyPending)) revealTypography()
     }
     originalWrap.onclick = () => setPreview(true)
     adjustedWrap.onclick = () => setPreview(false)
@@ -1251,12 +1455,12 @@ export function openCompareComponentSize(options: {
       const result = activeDraft?.apply()
       if (
         result === 'ok' &&
-        (appearancePending || boundsPending || typographyPending || options.fromWrapCheck)
+        (transferPending || boundsPending || typographyPending || options.fromWrapCheck)
       ) {
         close()
         return
       }
-      if (appearancePending) appearanceResult = result
+      if (transferPending) transferResult = result
       else if (boundsPending) boundsResult = result
       else if (typographyPending) typographyResult = result
       else wrapResult = result
@@ -1267,16 +1471,23 @@ export function openCompareComponentSize(options: {
       activeDraft?.reset()
       wrapResult = typographyResult = undefined
       boundsResult = undefined
-      appearanceResult = undefined
+      transferResult = undefined
+      spacingTrial = undefined
       if (boundsPending) readBoundsValue()
       restoreWrapFocus = !typographyPending
       render()
       if (boundsPending) boundsValue.focus()
       else if (typographyPending) trialFields.querySelector('input')?.focus()
-      else if (appearancePending) {
-        const previous = appearanceTarget && appearanceButtons[appearanceTarget]
+      else if (transferPending) {
+        const previous = transferTarget && transferButtons[transferTarget]
         const control =
-          previous && !appearanceActions.hidden && !previous.hidden ? previous : appearance
+          previous && !transferActions.hidden && !previous.hidden
+            ? previous
+            : transferKind === 'spacing'
+              ? spacing
+              : transferKind === 'typography'
+                ? typography
+                : appearance
         control.focus()
       }
     }
@@ -1287,26 +1498,31 @@ export function openCompareComponentSize(options: {
       rejected: 'bounds_rejected',
       overridden: 'bounds_rejected',
     } as const
-    const target = appearancePending && rows.find(({ side }) => side === appearanceTarget)
-    const appearanceNotice = {
+    const target = transferPending && rows.find(({ side }) => side === transferTarget)
+    const transferNotice = {
       stale: 'wrap_stale',
-      rejected: 'appearance_rejected',
-      overridden: 'appearance_overridden',
+      rejected: `${transferKind}_rejected`,
+      overridden: `${transferKind}_overridden`,
     } as const
     let message =
-      showAppearance && appearanceResult && appearanceResult !== 'ok'
-        ? t(appearanceNotice[appearanceResult])
+      (showAppearance || showSpacing || text) && transferResult && transferResult !== 'ok'
+        ? t(transferNotice[transferResult])
         : !boundsTrial.hidden && boundsResult
           ? t(boundsStatus[boundsResult])
           : wrapResult
             ? t(wrapResult === 'ok' ? 'wrap_saved' : `wrap_${wrapResult}`)
             : ''
     if (!message && target) {
-      message = t('appearance_previewed').replace(
+      message = t(`${transferKind}_previewed`).replace(
         '{target}',
         `${target.pane} · ${target.device} · ${target.width} px`,
       )
       if (target.deviceKey !== 'mobile') message += ' ' + t('appearance_inherited')
+    }
+    if ((showSpacing || text) && transferPending) {
+      if (wrapNotice.parentElement !== wrapBar) wrapBar.prepend(wrapNotice)
+    } else if (wrapNotice.parentElement !== dialog) {
+      dialog.insertBefore(wrapNotice, wrapBar)
     }
     wrapNotice.hidden = !message
     if (wrapNotice.textContent !== message) wrapNotice.textContent = message
@@ -1335,11 +1551,12 @@ export function openCompareComponentSize(options: {
     }
     bounds.setAttribute(
       'aria-pressed',
-      String(!text && !showSpacing && !showAppearance && !showImage),
+      String(!text && !showSpacing && !showAppearance && !showComputed && !showImage),
     )
     typography.setAttribute('aria-pressed', String(text))
     spacing.setAttribute('aria-pressed', String(showSpacing))
     appearance.setAttribute('aria-pressed', String(showAppearance))
+    computed.setAttribute('aria-pressed', String(showComputed))
     image.setAttribute('aria-pressed', String(showImage))
     note.textContent = t(
       showImage
@@ -1374,6 +1591,7 @@ export function openCompareComponentSize(options: {
     dialog.classList.toggle('sigil-compare-component-spacing', showSpacing)
     dialog.classList.toggle('sigil-compare-component-crops', showCrop)
     dialog.classList.toggle('sigil-compare-component-text', text)
+    dialog.classList.toggle('sigil-compare-component-computed', showComputed)
     table.classList.toggle('sigil-compare-size-spacing', showSpacing)
     table.classList.toggle('sigil-compare-size-appearance', showAppearance)
     table.classList.toggle('sigil-compare-size-images', showImage)
@@ -1389,7 +1607,9 @@ export function openCompareComponentSize(options: {
     restoreWrapFocus = false
     headings.replaceChildren()
     body.replaceChildren()
-    table.hidden = showCrop
+    table.hidden = showCrop || showComputed
+    note.hidden = showComputed
+    if (computedPanel) computedPanel.element.hidden = !showComputed
     cropGrid.hidden = !showCrop
     cropGrid.replaceChildren()
     lineLayout.hidden = true
@@ -1399,7 +1619,112 @@ export function openCompareComponentSize(options: {
     updateFocusCards = undefined
     actions.replaceChildren()
     actions.hidden = true
-    appearanceActions.hidden = true
+
+    const [firstTransfer, secondTransfer] = rows
+    const readStyles = options.readStyles
+    const offerTransfer =
+      !stylePending &&
+      (showSpacing || showAppearance || text) &&
+      transferDraft &&
+      readStyles &&
+      firstTransfer?.size.kind === 'box' &&
+      secondTransfer?.size.kind === 'box' &&
+      (!text || (firstTransfer.size.typography && secondTransfer.size.typography)) &&
+      firstTransfer.deviceKey !== secondTransfer.deviceKey &&
+      (transferDraft.editable(firstTransfer.deviceKey) ||
+        transferDraft.editable(secondTransfer.deviceKey))
+    let hasTransfer = false
+    if (offerTransfer) {
+      const placement = showSpacing ? table : text ? lineLayout : status
+      if (transferActions.nextElementSibling !== placement)
+        dialog.insertBefore(transferActions, placement)
+      transferActions.setAttribute('aria-label', t(`try_${transferKind}`))
+      spacingScopeLabel.hidden = !showSpacing
+      if (showSpacing) {
+        spacingScopeCaption.textContent = t('spacing_scope')
+        for (const [index, scope] of spacingScopes.entries())
+          spacingScope.options[index]!.textContent = t(`spacing_scope_${scope}`)
+      }
+      for (const [target, source] of [
+        [firstTransfer, secondTransfer],
+        [secondTransfer, firstTransfer],
+      ] as const) {
+        const control = transferButtons[target.side]
+        const sourceAppearance = source.appearance
+        const values = showSpacing
+          ? spacingPatch(source, target, spacingScope.value)
+          : text
+            ? typographyPatch(
+                readStyles(source.side, compareTypographyProperties),
+                readStyles(target.side, compareTypographyProperties),
+              )
+            : Object.fromEntries(
+                compareAppearanceProperties.flatMap((property, index) => {
+                  const value = sourceAppearance?.[index]
+                  return value && value !== target.appearance?.[index] ? [[property, value]] : []
+                }),
+              )
+        const properties = Object.keys(values)
+        control.textContent = t(`try_appearance_${target.side}`)
+        control.setAttribute('aria-label', t(`try_${transferKind}_${target.side}_label`))
+        control.hidden =
+          !transferDraft.editable(target.deviceKey) ||
+          !properties.length ||
+          (showAppearance &&
+            (!sourceAppearance?.every(Boolean) || !target.appearance?.every(Boolean)))
+        if (control.hidden) continue
+        hasTransfer = true
+        control.onclick = () => {
+          const before = target.size.kind === 'box' ? target.size.spacing : undefined
+          transferTarget = target.side
+          transferResult = transferDraft.stageDeclarations(target.deviceKey, values, () => {
+            if (showAppearance) {
+              const updated = readStyles(target.side, compareAppearanceProperties)
+              return sourceAppearance!.every((value, index) => value === updated?.[index])
+            }
+            if (text) {
+              const updated = readStyles(target.side, compareTypographyProperties)
+              return compareTypographyProperties.every(
+                (property, index) => values[property] === updated?.[index],
+              )
+            }
+            const updated = readStyles(target.side, properties)
+            return properties.every(
+              (property, index) => pixels(values[property]) === pixels(updated?.[index]),
+            )
+          })
+          if (showSpacing && transferResult === 'ok') spacingTrial = { before, properties }
+          render()
+          if (transferDraft.hasChanges()) {
+            adjustedWrap.focus()
+            if (text) revealTypography()
+          }
+        }
+      }
+      spacingEmpty.hidden = !showSpacing || hasTransfer
+      if (!spacingEmpty.hidden && spacingEmpty.textContent !== t('spacing_no_trial'))
+        spacingEmpty.textContent = t('spacing_no_trial')
+    }
+    transferActions.hidden = !offerTransfer || (!showSpacing && !hasTransfer)
+
+    if (showComputed && computedPanel && computedOptions && readStyles) {
+      const properties = computedOptions.properties()
+      computedPanel.update(
+        properties,
+        rows.map(({ side, pane, device, width, viewportLabel, size, canEditComputed }) => {
+          const values = readStyles(side, properties)
+          return {
+            side,
+            pane,
+            viewport: viewportLabel ?? `${device} · ${width} px`,
+            values,
+            unavailable: values ? undefined : size.kind === 'box' ? 'unavailable' : size.kind,
+            editable: canEditComputed && !!values,
+          }
+        }),
+      )
+      return
+    }
 
     function heading(scope: 'col' | 'row', label: string, ...details: string[]) {
       const th = doc.createElement('th')
@@ -1426,44 +1751,6 @@ export function openCompareComponentSize(options: {
 
     if (showAppearance) {
       propertyHeadings()
-      const [first, second] = rows
-      const readAppearance = options.readAppearance
-      if (appearanceDraft && readAppearance && first && second) {
-        appearanceActions.setAttribute('aria-label', t('try_appearance'))
-        for (const [target, source] of [
-          [first, second],
-          [second, first],
-        ] as const) {
-          const control = appearanceButtons[target.side]
-          const readings = source.appearance
-          const values = Object.fromEntries(
-            compareAppearanceProperties.flatMap((property, index) => {
-              const value = readings?.[index]
-              return value && value !== target.appearance?.[index] ? [[property, value]] : []
-            }),
-          )
-          control.textContent = t(`try_appearance_${target.side}`)
-          control.setAttribute('aria-label', t(`try_appearance_${target.side}_label`))
-          control.hidden =
-            stylePending ||
-            !readings?.every(Boolean) ||
-            !target.appearance?.every(Boolean) ||
-            target.deviceKey === source.deviceKey ||
-            !appearanceDraft.editable(target.deviceKey) ||
-            !Object.keys(values).length
-          if (!readings || control.hidden) continue
-          appearanceActions.hidden = false
-          control.onclick = () => {
-            appearanceTarget = target.side
-            appearanceResult = appearanceDraft.stageDeclarations(target.deviceKey, values, () => {
-              const updated = readAppearance(target.side)
-              return readings.every((value, index) => value === updated?.[index])
-            })
-            render()
-            if (appearanceDraft.hasChanges()) adjustedWrap.focus()
-          }
-        }
-      }
       const percent = new Intl.NumberFormat(english ? 'en' : 'zh-TW', {
         style: 'percent',
         maximumFractionDigits: 2,
@@ -1532,10 +1819,17 @@ export function openCompareComponentSize(options: {
     }
 
     if (text && typographyDraft) {
-      const metric = typographyDraft.property === 'font-size' ? 'fontSize' : 'lineHeight'
-      const label = t(metric === 'fontSize' ? 'try_font_size' : 'try_line_height')
+      const { metric } = typographyDraft
+      const tracking = metric === 'letterSpacing'
+      const label = t(
+        tracking
+          ? 'try_letter_spacing'
+          : metric === 'fontSize'
+            ? 'try_font_size'
+            : 'try_line_height',
+      )
       const trialPixels = new Intl.NumberFormat(english ? 'en' : 'zh-TW', {
-        maximumFractionDigits: 2,
+        maximumFractionDigits: tracking ? 6 : 2,
         useGrouping: false,
       })
       const devices = new Set<ResponsiveDevice>()
@@ -1550,23 +1844,25 @@ export function openCompareComponentSize(options: {
         value.type = 'number'
         value.inputMode = 'decimal'
         value.required = true
-        value.min = '0'
-        value.step = '0.01'
-        if (typographyTrial.value !== undefined) value.value = String(typographyTrial.value)
+        if (!tracking) value.min = '0'
+        value.step = tracking ? 'any' : '0.01'
+        if (typeof typographyTrial.value === 'number') value.value = String(typographyTrial.value)
+        if (typographyTrial.value === 'normal') value.placeholder = t('normal')
         const preview = doc.createElement('button')
         preview.type = 'submit'
         preview.textContent = t('preview_value')
         preview.disabled = value.disabled = wrapPending || showingOriginal
-        const stage = (next: number) => {
-          if (!Number.isFinite(next)) return
-          const result = typographyTrial.stage(`${next}px`)
+        const stage = (next: TypographyReading) => {
+          if (typeof next === 'number' && !Number.isFinite(next)) return
+          const result = typographyTrial.stage(typeof next === 'number' ? `${next}px` : next)
           typographyResult = result === 'ok' ? undefined : result
           wrapResult = undefined
           render()
           const input = doc.getElementById(value.id) as HTMLInputElement | null
           if (input) {
-            if (typographyResult) input.value = String(next)
+            if (typographyResult && typeof next === 'number') input.value = String(next)
             input.focus()
+            if (!typographyResult) revealTypography()
           }
         }
         form.addEventListener('submit', (event) => {
@@ -1579,7 +1875,7 @@ export function openCompareComponentSize(options: {
         const source = rows.find((row) => row.side !== side && row.deviceKey !== deviceKey)
         const measured = source?.size.kind === 'box' ? source.size.typography?.[metric] : undefined
         if (source && typeof measured === 'number') {
-          const next = Number(measured.toFixed(2))
+          const next = tracking ? measured : Number(measured.toFixed(2))
           const match = doc.createElement('button')
           match.type = 'button'
           const pixels = trialPixels.format(next)
@@ -1595,6 +1891,21 @@ export function openCompareComponentSize(options: {
           match.addEventListener('click', () => stage(next))
           controls.append(match)
         }
+        if (tracking && typographyTrial.value !== 'normal') {
+          const normal = doc.createElement('button')
+          normal.type = 'button'
+          normal.textContent = t('use_normal_spacing')
+          if (source && measured === 'normal')
+            normal.setAttribute(
+              'aria-label',
+              t('use_normal_spacing_from')
+                .replace('{source}', () => source.pane)
+                .replace('{target}', () => pane),
+            )
+          normal.disabled = value.disabled
+          normal.addEventListener('click', () => stage('normal'))
+          controls.append(normal)
+        }
         form.append(field, value, controls)
         trialFields.append(form)
       }
@@ -1608,7 +1919,11 @@ export function openCompareComponentSize(options: {
         const result = doc.createElement('p')
         result.setAttribute('role', 'status')
         result.textContent = t(
-          typographyResult === 'stale' ? 'wrap_stale' : `typography_${typographyResult}`,
+          typographyResult === 'stale'
+            ? 'wrap_stale'
+            : typographyResult === 'overridden'
+              ? 'typography_value_overridden'
+              : 'typography_rejected',
         )
         trialFields.append(result)
       }
@@ -1633,7 +1948,7 @@ export function openCompareComponentSize(options: {
         tr.append(heading('row', label))
         const numbers = values.map(pixels)
         const [first, second] = numbers
-        rows.forEach(({ pane, editSpacing, canEditGap }, index) => {
+        rows.forEach(({ side, pane, editSpacing, canEditGap }, index) => {
           const raw = values[index]
           const px = numbers[index]
           const value =
@@ -1643,6 +1958,26 @@ export function openCompareComponentSize(options: {
                 : (raw ?? '—')
               : decimal.format(px) + ' px'
           const cell = tr.insertCell()
+          if (transferPending) {
+            cell.textContent = value
+            if (
+              !showingOriginal &&
+              side === transferTarget &&
+              spacingTrial?.properties.includes(property)
+            ) {
+              const before = pixels(spacingTrial.before?.[property])
+              if (before !== undefined) {
+                cell.dataset.spacingTrial = ''
+                const original = doc.createElement('small')
+                original.textContent = t('spacing_before_value').replace(
+                  '{value}',
+                  decimal.format(before) + ' px',
+                )
+                cell.append(' ', original)
+              }
+            }
+            return
+          }
           if (raw === undefined || !editSpacing || (property.endsWith('-gap') && !canEditGap)) {
             cell.textContent = value
             return
@@ -1896,7 +2231,7 @@ export function openCompareComponentSize(options: {
       renderLineLayouts(lineLayout, title.id, rows, t, {
         pending: stylePending,
         original: showingOriginal,
-        typographyPending,
+        typographyPending: typographyPending || transferPending,
         onEditFailed() {
           status.textContent = t('edit_failed')
           status.hidden = false
@@ -1905,6 +2240,7 @@ export function openCompareComponentSize(options: {
           lastWrapSide = side
           wrapResult = result === 'ok' ? undefined : result
           typographyResult = undefined
+          transferResult = undefined
           restoreWrapFocus = true
           render()
         },
@@ -2095,7 +2431,8 @@ export function openCompareComponentSize(options: {
         ? name
         : stepControl
       : (appearanceValue ?? bound ?? focus ?? dismiss)
-    initialFocus.focus({ preventScroll: !bound && !appearanceValue })
+    if (mode === 'computed' && computedOptions?.initialView) computedPanel?.focusSearch()
+    else initialFocus.focus({ preventScroll: !bound && !appearanceValue })
   } catch (error) {
     close()
     throw error

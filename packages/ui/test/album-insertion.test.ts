@@ -2,6 +2,7 @@ import { createEngine, findNode, type ComponentNode } from '@cluion/sigil-core'
 import { describe, expect, it } from 'vitest'
 import { insertAlbumPhotos, insertPhotoAlbumAt } from '../src/album-insertion.js'
 import { readAlbumOrder, readAlbumPhoto } from '../src/album-order.js'
+import { albumImageStyle } from '../src/photo-album-layout.js'
 
 const photos = [
   { item: { id: 'red', url: '/red.webp' }, alt: 'Red print', caption: 'Evening proof' },
@@ -250,6 +251,29 @@ describe('insertAlbumPhotos', () => {
 })
 
 describe('insertPhotoAlbumAt', () => {
+  it('applies only valid per-photo crop focus to photos with a crop ratio', () => {
+    const { engine } = workshop()
+    const result = insertPhotoAlbumAt(
+      engine,
+      [
+        { ...photos[0]!, cropFocus: { x: 88, y: 15 } },
+        { ...photos[1]!, cropFocus: { x: -1, y: 150 } },
+      ],
+      {
+        name: 'Focused album',
+        placement: { parentId: 'other', index: 0 },
+        layout: { photoRatio: '1 / 1' },
+        canInsert: () => true,
+      },
+    )
+    expect(typeof result).toBe('object')
+    const inserted = findNode(engine.getTree(), 'other')?.children?.[0]
+    expect(
+      inserted?.children?.map((figure) => figure.children?.[0]?.style?.['object-position']),
+    ).toEqual(['88% 15%', undefined])
+    expect(albumImageStyle(undefined, { x: 88, y: 15 })['object-position']).toBeUndefined()
+  })
+
   it('validates the album at its nested location and restores the original tree in one undo', () => {
     const { engine, root, album } = workshop()
     const result = insertPhotoAlbumAt(engine, photos, {

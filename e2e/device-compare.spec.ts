@@ -1,10 +1,12 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 
 // Playwright's DOM snapshots inject a script into each scriptless preview frame.
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
 
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const button = (root: Page | Locator, name: string) =>
+  root.getByRole('button', { name, exact: true })
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const compare = (page: Page) => page.getByRole('dialog', { name: /^(比較裝置|Compare devices)$/ })
 const pane = (dialog: Locator, index: number) => dialog.locator('iframe').nth(index)
@@ -64,6 +66,189 @@ async function workshopLayout(frame: Locator) {
       twoColumns: image.x >= heading.right && image.y <= heading.bottom,
       stacked: image.y >= heading.bottom,
     }
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px paused comparison' : 'desktop paused comparison', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 860 }, hasTouch: touch })
+
+    test('resumes the two preview sizes and independent reading positions with the latest draft', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'compare-heading', type: 'text', tagName: 'h1', content: 'Before pause' },
+            {
+              id: 'compare-details',
+              type: 'section',
+              tagName: 'details',
+              children: [
+                {
+                  id: 'compare-summary',
+                  type: 'text',
+                  tagName: 'summary',
+                  content: 'Workshop information',
+                },
+                { id: 'compare-note', type: 'text', content: 'Opening times' },
+              ],
+            },
+            { id: 'compare-tall', type: 'section', style: { 'min-height': '2400px' } },
+          ],
+        })
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = compare(page)
+      const trigger = button(page, 'Compare devices')
+      const control = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const pause = control('Resume later')
+      await use(button(page, 'Preview'))
+      await use(trigger)
+      await expect(pause).toBeEnabled()
+      const setSize = async (side: 'First' | 'Second', width: string, height: string) => {
+        await use(dialog.getByRole('button', { name: new RegExp(`^${side} preview size`) }))
+        const form = page.getByRole('dialog', { name: `${side} preview size`, exact: true })
+        await form.getByRole('spinbutton', { name: 'Width (px)' }).fill(width)
+        await form.getByRole('spinbutton', { name: 'Height (px)' }).fill(height)
+        await use(form.getByRole('button', { name: 'Apply', exact: true }))
+        await expect(form).toBeHidden()
+      }
+      await setSize('First', '420', '960')
+      await setSize('Second', '520', '370')
+      const layout = page.getByRole('dialog', { name: 'Layout checks', exact: true })
+      const scan = page.getByRole('dialog', { name: 'Scan page overflow', exact: true })
+      const scanWidths = button(layout, 'Scan widths')
+      const width = scan.getByRole('spinbutton', { name: 'Additional width (px)' })
+      const clearWidths = button(scan, 'Clear custom widths')
+      await use(control('Check layout'))
+      await use(scanWidths)
+      for (const custom of ['561', '562', '563', '564', '565']) {
+        await width.fill(custom)
+        await use(button(scan, 'Add width'))
+      }
+      await expect(width).toBeDisabled()
+      await expect(clearWidths).toBeFocused()
+      await expect(scan.getByRole('alert')).toHaveText('You can keep up to 5 custom widths.')
+      const saveBaseline = button(scan, 'Save baseline')
+      await expect(saveBaseline).toBeEnabled()
+      await use(saveBaseline)
+      await expect(scan.getByText('Current measurements saved as baseline.')).toBeVisible()
+      await use(button(scan, 'Close'))
+      await use(button(layout, 'Close'))
+      await use(control('Actual size'))
+      const read = () =>
+        dialog.locator('iframe').evaluateAll((elements) =>
+          (elements as HTMLIFrameElement[]).map(({ contentWindow: win, contentDocument: doc }) => ({
+            width: win!.innerWidth,
+            height: win!.innerHeight,
+            top: Math.round(win!.scrollY),
+            open: doc!.querySelector('details')?.open,
+            heading: doc!.querySelector('h1')?.textContent,
+          })),
+        )
+      await dialog.locator('iframe').evaluateAll((elements) => {
+        for (const [index, element] of (elements as HTMLIFrameElement[]).entries()) {
+          element.contentDocument!.querySelector('details')!.open = index === 0
+          element.contentWindow!.scrollTo(0, index === 0 ? 235 : 540)
+        }
+      })
+      const before = [
+        { width: 420, height: 960, top: 235, open: true, heading: 'Before pause' },
+        { width: 520, height: 370, top: 540, open: false, heading: 'Before pause' },
+      ]
+      await expect.poll(read).toEqual(before)
+      await assertFit(page, dialog)
+      await capture(page, info, 'pause-ready')
+      await use(pause)
+      await expect(dialog).toBeHidden()
+      await expect(trigger).toBeFocused()
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('compare-heading', { content: 'After pause' })
+      })
+      await use(trigger)
+      await expect.poll(read).toEqual(before.map((entry) => ({ ...entry, heading: 'After pause' })))
+      await expect(control('Actual size')).toHaveAttribute('aria-pressed', 'true')
+      await use(control('Check layout'))
+      await use(scanWidths)
+      await expect(scan.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+      await expect(scan.getByRole('button', { name: /^Open 56[1-5] px/ })).toHaveCount(5)
+      await expect(width).toBeDisabled()
+      await expect(scan.getByText('0 improved · 0 worsened · 14 unchanged')).toBeVisible()
+      await use(button(scan, 'Clear baseline'))
+      await use(clearWidths)
+      await expect(width).toBeEnabled()
+      await expect(width).toBeFocused()
+      await expect(scan.getByRole('button', { name: /^Open 56[1-5] px/ })).toHaveCount(0)
+      await use(button(scan, 'Close'))
+      await use(button(layout, 'Close'))
+
+      const scale = (frame: Locator) =>
+        frame.evaluate((element: HTMLIFrameElement) => {
+          const panel = element.closest<HTMLElement>('.sigil-device-compare-viewport')!
+          return {
+            shown: new DOMMatrixReadOnly(getComputedStyle(element).transform).a,
+            fit: Math.min(
+              1,
+              panel.clientWidth / element.clientWidth,
+              panel.clientHeight / element.clientHeight,
+            ),
+          }
+        })
+      async function bothUseSharedScale() {
+        const [first, second] = await Promise.all([scale(pane(dialog, 0)), scale(pane(dialog, 1))])
+        return (
+          Math.abs(first.fit - second.fit) > 0.05 &&
+          Math.abs(first.shown - second.shown) < 0.001 &&
+          Math.abs(first.shown - Math.min(first.fit, second.fit)) < 0.001
+        )
+      }
+      const zoom = dialog.getByRole('combobox', { name: 'Zoom percentage', exact: true })
+      await zoom.selectOption('matched')
+      await expect.poll(bothUseSharedScale).toBe(true)
+      const previousScale = (await scale(pane(dialog, 0))).shown
+      await setSize('First', '420', '1480')
+      await expect.poll(bothUseSharedScale).toBe(true)
+      const tallerScale = (await scale(pane(dialog, 0))).shown
+      expect(tallerScale).toBeLessThan(previousScale)
+      await page.setViewportSize({ width: touch ? 320 : 1440, height: 760 })
+      await expect.poll(async () => (await scale(pane(dialog, 0))).shown).toBeLessThan(tallerScale)
+      await expect.poll(bothUseSharedScale).toBe(true)
+      const matched = [
+        { ...before[0]!, height: 1480, heading: 'After pause' },
+        { ...before[1]!, heading: 'After pause' },
+      ]
+      await expect.poll(read).toEqual(matched)
+      await use(control('Focus second preview'))
+      await expect(pane(dialog, 0)).toBeHidden()
+      await expect
+        .poll(async () => {
+          const focused = await scale(pane(dialog, 1))
+          return Math.abs(focused.fit - focused.shown)
+        })
+        .toBeLessThan(0.001)
+      await use(control('Show both previews'))
+      await expect.poll(bothUseSharedScale).toBe(true)
+      await expect.poll(read).toEqual(matched)
+      await assertFit(page, dialog)
+      await capture(page, info, 'matched-scale')
+      await use(pause)
+      await use(trigger)
+      await expect(zoom).toHaveValue('matched')
+      await expect.poll(bothUseSharedScale).toBe(true)
+      await expect.poll(read).toEqual(matched)
+
+      await use(control('Close'))
+      await use(trigger)
+      await expectWidth(pane(dialog, 0), 1024)
+      await expectWidth(pane(dialog, 1), 375)
+      await expect(control('Fit to panel')).toHaveAttribute('aria-pressed', 'true')
+      expect(errors.filter((error) => !error.includes('allow-scripts'))).toEqual([])
+    })
   })
 }
 
@@ -323,6 +508,10 @@ test.describe('320 × 568 裝置比較工具列', () => {
       await expectWidth(pane(dialog, 1), 375)
       await assertFit(page, dialog)
       await capture(page, info, 'zoom-200-' + example.locale)
+      await zoom.selectOption('matched')
+      await expect(zoom).toHaveValue('matched')
+      await assertFit(page, dialog)
+      await capture(page, info, 'matched-compact-' + example.locale)
       await actual.tap()
       await expect(zoom).toHaveValue('')
       const sync = tool(example.sync)

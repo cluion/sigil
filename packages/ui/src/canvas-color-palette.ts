@@ -1,6 +1,7 @@
-import { createId, type I18n } from '@cluion/sigil-core'
+import { createId, type ComponentNode, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import type { ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
+import { createPageColorSearchTrigger } from './page-color-search.js'
 import { reusableColorKey } from './page-colors.js'
 import { createPinnedColorPalette } from './pinned-color-palette.js'
 
@@ -9,6 +10,7 @@ export interface CanvasColorPaletteOptions {
   colorPins?: ColorPins
   acceptsColorValue?: (value: string) => boolean
   pageColors(): readonly string[]
+  pageColorSearch?: { root(): ComponentNode; device: ResponsiveDevice }
 }
 
 export const canvasColorPaletteStyles = `
@@ -32,6 +34,7 @@ export const canvasColorPaletteStyles = `
 @media (max-width:600px) {
  .sigil-appearance-color-field:has(> .sigil-appearance-color-heading .sigil-appearance-palette-toggle[aria-expanded=true]) {flex-basis:100%;}
 }
+.sigil-appearance-color-field .sigil-page-color-search-trigger {min-block-size:44px;margin-block:4px;}
 `
 
 export function createCanvasColorPalette(
@@ -66,8 +69,18 @@ export function createCanvasColorPalette(
       accepts: options.acceptsColorValue,
       choose,
     })
-  if (pinned) colors.append(pinned.element)
   colors.append(palette)
+  const search =
+    options.pageColorSearch &&
+    createPageColorSearchTrigger({
+      ...options.pageColorSearch,
+      doc,
+      i18n: options.i18n,
+      acceptsColorValue: options.acceptsColorValue,
+      choose,
+    })
+  if (search) colors.prepend(search.button)
+  if (pinned) colors.insertBefore(pinned.element, palette)
   heading.append(caption, trigger)
   field.append(heading, row, colors)
 
@@ -78,6 +91,7 @@ export function createCanvasColorPalette(
     colors.hidden = !open
     trigger.setAttribute('aria-expanded', String(open))
     pinned?.setOpen(open)
+    if (!open) search?.close()
   }
 
   function choose(value: string) {
@@ -125,10 +139,14 @@ export function createCanvasColorPalette(
 
   return {
     element: field,
-    destroy: pinned?.destroy,
+    destroy() {
+      search?.close()
+      pinned?.destroy()
+    },
     refresh(value: string, disabled: boolean, language: 0 | 1, fieldLabel?: string) {
       const label = uiText(options.i18n, 'color.palette', language ? 'Page colors' : '頁面色票')
       trigger.textContent = label
+      search?.refresh()
       if (fieldLabel) trigger.setAttribute('aria-label', `${label} · ${fieldLabel}`)
       palette.setAttribute('aria-label', fieldLabel ? `${label} · ${fieldLabel}` : label)
       empty.textContent = uiText(

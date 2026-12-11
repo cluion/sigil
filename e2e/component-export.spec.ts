@@ -67,6 +67,12 @@ const fixture: SigilDoc = {
             content: '只顯示在平板',
           },
           {
+            id: 'copy-as-literal',
+            type: 'text',
+            tagName: 'p',
+            content: '## [手冊] <標籤> *星號*',
+          },
+          {
             id: 'hidden-note',
             type: 'text',
             tagName: 'p',
@@ -148,6 +154,7 @@ const expectedText = [
   '秋日版畫工作坊',
   '查看場次',
   '備註：請準時',
+  '## [手冊] <標籤> *星號*',
   '7. 報到',
   '   • 出示通知',
   '   • 領取材料',
@@ -157,6 +164,28 @@ const expectedText = [
   '13. 整理桌面',
   '2. 確認作品',
   '1. 交回工具',
+].join('\n')
+const expectedMarkdown = [
+  '## 秋日版畫工作坊',
+  '',
+  '[查看場次](<#outside-card>)',
+  '',
+  '備註：**請準時**',
+  '',
+  '\\#\\# \\[手冊\\] \\<標籤\\> \\*星號\\*',
+  '',
+  '- 7\\. 報到',
+  '',
+  '  - 出示通知',
+  '  - 領取材料',
+  '',
+  '    核對份數',
+  '- 8\\. 聽取說明',
+  '- 12\\. 開始印製',
+  '- 13\\. 整理桌面',
+  '',
+  '- 2\\. 確認作品',
+  '- 1\\. 交回工具',
 ].join('\n')
 
 test('Studio 從元件工具列複製響應式片段，並下載可獨立開啟的元件', async ({ page }, info) => {
@@ -175,7 +204,7 @@ test('Studio 從元件工具列複製響應式片段，並下載可獨立開啟�
   await page.goto('/activity/')
   const row = page.getByRole('treeitem', { name: '活動卡片', exact: true })
   await row.press('Enter')
-  const name = '匯出元件 HTML'
+  const name = '匯出元件'
   const toolbar = page.getByRole('toolbar', { name: '元件操作', exact: true })
   const action = button(toolbar, name)
   if (!(await action.isVisible())) {
@@ -289,6 +318,21 @@ test('Studio 從元件工具列複製響應式片段，並下載可獨立開啟�
   const textPath = info.outputPath('exported-component.txt')
   await textFile.saveAs(textPath)
   expect(await readFile(textPath, 'utf8')).toBe(expectedText)
+  await button(dialog, 'Markdown').press('Enter')
+  const markdown = dialog.getByRole('textbox', { name: 'Markdown', exact: true })
+  await expect(markdown).toHaveValue(expectedMarkdown)
+  await button(dialog, '複製 Markdown').press('Enter')
+  await expect(dialog.getByRole('status')).toHaveText('已複製 Markdown。')
+  expect(await page.evaluate(() => sessionStorage.getItem('copied-component'))).toBe(
+    expectedMarkdown,
+  )
+  const markdownDownload = page.waitForEvent('download')
+  await button(dialog, '下載 .md').press('Enter')
+  const markdownFile = await markdownDownload
+  expect(markdownFile.suggestedFilename()).toBe('sigil-活動卡片.md')
+  const markdownPath = info.outputPath('exported-component.md')
+  await markdownFile.saveAs(markdownPath)
+  expect(await readFile(markdownPath, 'utf8')).toBe(expectedMarkdown)
   await button(dialog, 'HTML 片段').press('Enter')
   await expect(include).toBeChecked()
   await expect(previewFrame).toHaveCount(0)
@@ -362,8 +406,8 @@ test.describe('320 px SDK 元件匯出', () => {
     await trigger.tap()
     const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
     await palette.getByRole('combobox').fill('Export component HTML')
-    await palette.getByRole('option', { name: 'Export component HTML', exact: true }).tap()
-    const dialog = page.getByRole('dialog', { name: 'Export component HTML', exact: true })
+    await palette.getByRole('option', { name: 'Export component', exact: true }).tap()
+    const dialog = page.getByRole('dialog', { name: 'Export component', exact: true })
     await expect(dialog.getByRole('checkbox', { name: 'Include page CSS' })).toHaveCount(0)
     await expect(dialog).toHaveCSS('color-scheme', 'dark')
     const references = dialog.locator('summary')
@@ -384,6 +428,17 @@ test.describe('320 px SDK 元件匯出', () => {
     ).toBe(true)
     if (info.project.name === 'chromium')
       await page.screenshot({ path: info.outputPath('component-export-text-320.png') })
+    await button(dialog, 'Markdown').tap()
+    const markdown = dialog.getByRole('textbox', { name: 'Markdown', exact: true })
+    await expect(markdown).toHaveValue(expectedMarkdown)
+    await button(dialog, 'Copy Markdown').tap()
+    await expect(dialog.getByRole('status')).toHaveText('Copy the selected Markdown.')
+    await expect(markdown).toBeFocused()
+    expect(
+      await markdown.evaluate((el: HTMLTextAreaElement) => el.selectionEnd - el.selectionStart),
+    ).toBe(expectedMarkdown.length)
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('component-export-markdown-320.png') })
     const source = dialog.getByRole('textbox', { name: 'HTML fragment', exact: true })
     await button(dialog, 'Layout preview').tap()
     await expect(button(dialog, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
@@ -424,9 +479,11 @@ test.describe('320 px SDK 元件匯出', () => {
     })
     await trigger.tap()
     await palette.getByRole('combobox').fill('Export component HTML')
-    await palette.getByRole('option', { name: 'Export component HTML', exact: true }).tap()
+    await palette.getByRole('option', { name: 'Export component', exact: true }).tap()
     await button(dialog, 'Plain text').tap()
     await expect(text).toHaveValue('13. 整理桌面')
+    await button(dialog, 'Markdown').tap()
+    await expect(markdown).toHaveValue('13. 整理桌面')
     expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
   })
 })

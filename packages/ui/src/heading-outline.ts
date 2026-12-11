@@ -22,12 +22,20 @@ import { deviceLabel } from './style-device.js'
 const PAGE_SIZE = 40
 const NEARBY_HEADINGS = 5
 
+export interface HeadingOutlineReorderRequest {
+  id: string
+  device?: ResponsiveDevice
+  trigger: HTMLButtonElement
+  restoreFocus(): void
+}
+
 interface OutlineOptions {
   document?: Document
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   onReviewHeadingLevels?: (trigger: HTMLButtonElement) => void
   onInsertTableOfContents?: (trigger: HTMLButtonElement) => void
+  onReorderHeading?: (request: HeadingOutlineReorderRequest) => boolean
   deviceScope?: boolean
   onActivate: (id: string, device?: ResponsiveDevice) => void
 }
@@ -189,7 +197,7 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   el.className = 'sigil-heading-outline'
   el.hidden = true
   const controls = doc.createElement('div')
-  controls.className = 'sigil-layer-search-controls'
+  controls.className = 'sigil-layer-search-controls sigil-heading-outline-controls'
   const input = doc.createElement('input')
   input.type = 'search'
   input.className = 'sigil-input sigil-heading-outline-search'
@@ -197,9 +205,14 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   back.type = 'button'
   back.className = 'sigil-btn sigil-btn--ghost sigil-heading-outline-back'
   back.hidden = true
-  controls.append(input, back)
+  const toggleFilters = doc.createElement('button')
+  toggleFilters.type = 'button'
+  toggleFilters.className = 'sigil-btn sigil-btn--ghost sigil-heading-outline-filter-toggle'
+  controls.append(input, toggleFilters, back)
   const filters = doc.createElement('div')
   filters.className = 'sigil-heading-outline-filters'
+  filters.id = 'sigil-heading-filters-' + createId()
+  toggleFilters.setAttribute('aria-controls', filters.id)
   const deviceField = doc.createElement('label')
   deviceField.className = 'sigil-heading-outline-device sigil-layer-search-filter'
   deviceField.hidden = !opts.deviceScope
@@ -229,6 +242,7 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   filters.append(deviceField, levelField)
   const status = doc.createElement('div')
   status.className = 'sigil-heading-outline-status'
+  status.id = 'sigil-heading-status-' + createId()
   status.setAttribute('role', 'status')
   status.setAttribute('aria-atomic', 'true')
   const results = doc.createElement('div')
@@ -240,6 +254,13 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   input.setAttribute('aria-controls', list.id)
   deviceSelect.setAttribute('aria-controls', list.id)
   levelSelect.setAttribute('aria-controls', list.id)
+  const reorder = doc.createElement('button')
+  reorder.type = 'button'
+  reorder.className = 'sigil-btn sigil-btn--ghost sigil-heading-outline-reorder'
+  reorder.hidden = true
+  reorder.setAttribute('aria-pressed', 'false')
+  reorder.setAttribute('aria-controls', list.id)
+  reorder.setAttribute('aria-describedby', status.id)
   const more = doc.createElement('button')
   more.type = 'button'
   more.className = 'sigil-btn sigil-heading-outline-more'
@@ -262,7 +283,10 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   const contentsButton = outlineAction('contents', opts.onInsertTableOfContents)
   const actions = doc.createElement('div')
   actions.className = 'sigil-heading-outline-summary'
-  el.append(controls, filters, status, results)
+  const resultHeader = doc.createElement('div')
+  resultHeader.className = 'sigil-heading-outline-result-header'
+  resultHeader.append(reorder, status)
+  el.append(controls, filters, resultHeader, results)
   if (reviewButton || contentsButton) {
     if (reviewButton) actions.append(reviewButton)
     if (contentsButton) actions.append(contentsButton)
@@ -279,6 +303,9 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   let browsingDevice: ResponsiveDevice | undefined
   let limit = PAGE_SIZE
   let composing = false
+  let filtersExpanded = true
+  let reordering = false
+  let unavailableHeading = ''
   let currentButton: HTMLButtonElement | undefined
   let lastControl: HTMLElement = input
   let tabStop: HTMLButtonElement | undefined
@@ -421,8 +448,18 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       })
     input.hidden = !!location
     back.hidden = !location
-    filters.hidden = !!location
+    toggleFilters.hidden = !!location
+    toggleFilters.setAttribute('aria-expanded', String(filtersExpanded))
+    const toggleLabel = filtersExpanded
+      ? uiText(opts.i18n, 'layers.outline_hide_filters', '收起篩選')
+      : uiText(opts.i18n, 'layers.outline_show_filters', '顯示篩選')
+    if (toggleFilters.textContent !== toggleLabel) toggleFilters.textContent = toggleLabel
+    filters.hidden = !!location || !filtersExpanded
     actions.hidden = !!location
+    reorder.hidden =
+      !!location || !opts.onReorderHeading || (!reordering && !source.headings.length)
+    reorder.setAttribute('aria-pressed', String(reordering))
+    resultHeader.toggleAttribute('data-reordering', reordering)
     let message = location
       ? uiText(opts.i18n, 'layers.outline_location', '目前章節與附近標題')
       : countText(matches.length, searching, device)
@@ -430,6 +467,23 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       message = uiText(opts.i18n, 'layers.outline_visible_count', '顯示 {count}／{total} 個標題')
         .replace('{count}', String(matches.length))
         .replace('{total}', String(source.headings.length))
+    if (!location && !filtersExpanded) {
+      const summary = [
+        device && deviceLabel(device, opts.i18n),
+        maxLevel < 6 && levelSelect.selectedOptions[0]?.textContent,
+      ].filter(Boolean)
+      if (summary.length) message = [...summary, message].join(' · ')
+    }
+    if (reordering) {
+      const instruction = unavailableHeading
+        ? uiText(
+            opts.i18n,
+            'layers.outline_reorder_unavailable',
+            '「{title}」目前無法排列。請選擇另一個標題。',
+          ).replace('{title}', () => unavailableHeading)
+        : uiText(opts.i18n, 'layers.outline_reorder_prompt', '選擇標題，核對與它同層的章節順序。')
+      message = [message, instruction].join(' · ')
+    }
     if (status.textContent !== message) status.textContent = message
 
     const focused = headingButton(active)
@@ -481,6 +535,8 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       const label = [caption, context, anchor, availability].filter(Boolean).join(' · ')
       if (row.button.getAttribute('aria-label') !== label)
         row.button.setAttribute('aria-label', label)
+      if (reordering) row.button.setAttribute('aria-haspopup', 'dialog')
+      else row.button.removeAttribute('aria-haspopup')
       const branchSize = heading.branchEnd - heading.position - 1
       row.toggle.hidden = !canFold || branchSize < 1
       row.toggle.tabIndex = !row.toggle.hidden && row.button === tabStop ? 0 : -1
@@ -534,13 +590,14 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
     if (reviewButton)
       reviewButton.textContent = uiText(opts.i18n, 'heading_review.title', '檢查標題層級')
     if (contentsButton) contentsButton.textContent = uiText(opts.i18n, 'toc.title', '插入頁面目錄')
-    input.placeholder = uiText(opts.i18n, 'layers.outline_search_hint', '搜尋標題、區段或 #錨點')
+    input.placeholder = uiText(opts.i18n, 'layers.outline_search_hint', '標題或 #錨點')
     input.setAttribute('aria-label', label)
     input.setAttribute(
       'aria-description',
       uiText(opts.i18n, 'layers.outline_search_link', '也可貼上含錨點的頁面網址。'),
     )
     back.textContent = uiText(opts.i18n, 'layers.outline_back', '返回標題清單')
+    reorder.textContent = uiText(opts.i18n, 'layers.outline_reorder', '排列章節')
     more.textContent = uiText(opts.i18n, 'layers.outline_more', '顯示更多標題')
     deviceCaption.textContent = uiText(opts.i18n, 'layers.outline_device', '大綱裝置')
     levelCaption.textContent = uiText(opts.i18n, 'layers.outline_levels', '顯示層級')
@@ -560,6 +617,24 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
     if (!id || !items.has(id)) return
     button.focus({ preventScroll: true })
     const device = location ? location.device : browsingDevice
+    if (reordering) {
+      const rootId = engine.getTree().id
+      const opened = opts.onReorderHeading?.({
+        id,
+        device,
+        trigger: button,
+        restoreFocus() {
+          if (engine.getTree().id !== rootId || !el.isConnected || el.closest('[hidden],[inert]'))
+            return
+          ;(items.get(id)?.button ?? (reorder.hidden ? input : reorder)).focus({
+            preventScroll: true,
+          })
+        },
+      })
+      unavailableHeading = opened ? '' : items.get(id)?.title.textContent || untitled
+      render()
+      return
+    }
     if (device) opts.onActivate(id, device)
     else opts.onActivate(id)
   }
@@ -581,6 +656,8 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       source = readIndex()
     }
     if (!source.headings.some((heading) => heading.id === id)) return false
+    reordering = false
+    unavailableHeading = ''
     const previous = location?.rootId === source.rootId ? location : undefined
     location = {
       id,
@@ -621,6 +698,26 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   }
 
   back.addEventListener('click', () => returnToList(), { signal })
+  reorder.addEventListener(
+    'click',
+    () => {
+      if (reorder.hidden || el.closest('[hidden],[inert]')) return
+      reordering = !reordering
+      unavailableHeading = ''
+      render()
+      reorder.focus({ preventScroll: true })
+    },
+    { signal },
+  )
+  toggleFilters.addEventListener(
+    'click',
+    () => {
+      filtersExpanded = !filtersExpanded
+      render()
+      toggleFilters.focus({ preventScroll: true })
+    },
+    { signal },
+  )
   function setCollapsed(id: string, folded: boolean): void {
     if (collapsed.has(id) === folded) return
     if (folded) collapsed.add(id)
@@ -636,6 +733,7 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
   )
   function query(): void {
     limit = PAGE_SIZE
+    unavailableHeading = ''
     render()
   }
   input.addEventListener(
@@ -716,14 +814,23 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       const first = list.firstElementChild?.querySelector('button')
       const last = list.lastElementChild?.querySelector('button')
       const button = headingButton(target)
-      if (event.key === 'Escape' && location) returnToList()
+      if (event.key === 'Escape' && reordering) {
+        reordering = false
+        unavailableHeading = ''
+        render()
+        ;(reorder.hidden ? input : reorder).focus({ preventScroll: true })
+      } else if (event.key === 'Escape' && location) returnToList()
       else if (event.key === 'Escape' && input.value) {
         input.value = ''
         query()
         input.focus()
       } else if (target === input && event.key === 'Enter') {
         if (first) activate(first)
-      } else if ((target === input || target === back) && event.key === 'ArrowDown') first?.focus()
+      } else if (
+        (target === input || target === back || target === toggleFilters || target === reorder) &&
+        event.key === 'ArrowDown'
+      )
+        first?.focus()
       else if (target === more && event.key === 'ArrowUp') last?.focus()
       else if (button) {
         const item = button.parentElement!
@@ -782,6 +889,10 @@ export function createHeadingOutline(engine: Engine, opts: OutlineOptions) {
       if (el.hidden === !visible) return
       el.hidden = !visible
       if (visible) render()
+      else {
+        reordering = false
+        unavailableHeading = ''
+      }
     },
     destroy() {
       events.abort()

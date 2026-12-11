@@ -6,6 +6,8 @@ import {
   applySiblingTransfer,
   canPlaceSiblingTransfer,
   duplicateSiblingBatch,
+  groupMatchingLayers,
+  MAX_SIBLING_COPIES,
   moveSiblingBatch,
   prepareDragCopy,
   resolveSiblingBatchDrop,
@@ -52,6 +54,24 @@ function setup() {
 }
 
 describe('sibling transfers', () => {
+  it('can limit matched sibling groups to direct children of the scope', () => {
+    const root = section('page', [
+      section('card-a'),
+      section('card-b'),
+      section('nested', [section('note-a'), section('note-b')]),
+    ])
+    const matches = ['card-a', 'card-b', 'note-a', 'note-b']
+    const groups = (scope: 'children' | 'subtree') =>
+      groupMatchingLayers(root, matches, false, undefined, scope).map(({ members }) =>
+        members.map(({ id }) => id),
+      )
+    expect(groups('children')).toEqual([['card-a', 'card-b']])
+    expect(groups('subtree')).toEqual([
+      ['card-a', 'card-b'],
+      ['note-a', 'note-b'],
+    ])
+  })
+
   it('drops a responsive linked image as one copy and rejects a changed drag snapshot', () => {
     const { engine, location } = setup()
     engine.select('note')
@@ -187,6 +207,35 @@ describe('sibling transfers', () => {
     expect(engine.getTree()).toBe(before)
     engine.redo()
     expect(findNode(engine.getTree(), placed.selectedId)).toBe(image)
+  })
+
+  it('reserves each repeated group’s anchors and inserts all the groups as one edit', () => {
+    const { engine, args } = setup()
+    engine.update('destination', {
+      children: [{ id: 'existing', type: 'text', attributes: { id: 'signup-copy' } }],
+    })
+    const before = engine.getTree()
+    for (const copyCount of [0, 1.5, MAX_SIBLING_COPIES + 1]) {
+      expect(applySiblingTransfer({ ...args, copyCount })).toBeNull()
+      expect(engine.getTree()).toBe(before)
+    }
+
+    const result = applySiblingTransfer({ ...args, copyCount: 3 })!
+    const children = findNode(engine.getTree(), 'destination')!.children!
+    expect(children.map(({ id }) => id)).toEqual([...result.placedIds, 'existing'])
+    for (let index = 0; index < 3; index++) {
+      const link = children[2 * index]!
+      const title = children[2 * index + 1]!
+      const anchor = 'signup-copy-' + (index + 2)
+      expect(link.attributes?.href).toBe('#' + anchor)
+      expect(title.attributes).toEqual({ id: anchor, 'aria-describedby': 'details' })
+    }
+    expect(findNode(children[0]!, result.selectedId)?.type).toBe('image')
+    const after = engine.getTree()
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+    engine.redo()
+    expect(engine.getTree()).toBe(after)
   })
 
   it('checks current membership, document order, and protected boundaries before applying', () => {

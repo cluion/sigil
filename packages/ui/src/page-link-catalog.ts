@@ -2,6 +2,10 @@ import { isLinkDestination, type LinkPage } from '@cluion/sigil-core'
 import { sectionHref } from './link-destination.js'
 import { normalizeSearchText } from './search-excerpt.js'
 
+export function isPageLinkUrl(url: string) {
+  return /^(?:https?:\/\/|\/(?!\/))/i.test(url) && isLinkDestination(url)
+}
+
 export function normalizeLinkPages(entries: readonly LinkPage[]) {
   type Section = { title: string; anchor: string; fragment: string; keywords: string }
   const pages = new Map<
@@ -11,18 +15,25 @@ export function normalizeLinkPages(entries: readonly LinkPage[]) {
       url: string
       keywords: string
       sections: Section[]
+      loadPreview?: LinkPage['loadPreview']
     }
   >()
   for (const item of entries) {
     const url = typeof item?.url === 'string' ? item.url.trim() : ''
-    if (!/^(?:https?:\/\/|\/(?!\/))/i.test(url) || /[#\\]/.test(url) || !isLinkDestination(url))
-      continue
+    if (url.includes('#') || !isPageLinkUrl(url)) continue
     let page = pages.get(url)
     if (!page) {
       const title = (typeof item.title === 'string' && item.title.trim()) || url
-      page = { title, url, keywords: normalizeSearchText(title + ' ' + url), sections: [] }
+      page = {
+        title,
+        url,
+        keywords: normalizeSearchText(title + ' ' + url),
+        sections: [],
+        loadPreview:
+          typeof item.loadPreview === 'function' ? item.loadPreview.bind(item) : undefined,
+      }
       pages.set(url, page)
-    }
+    } else page.loadPreview = undefined
     const fragments = new Set(page.sections.map((section) => section.fragment))
     for (const section of Array.isArray(item.sections) ? item.sections : []) {
       if (typeof section?.anchor !== 'string' || !section.anchor.trim()) continue
@@ -34,7 +45,7 @@ export function normalizeLinkPages(entries: readonly LinkPage[]) {
         title,
         anchor: section.anchor,
         fragment,
-        keywords: normalizeSearchText(title + ' ' + section.anchor),
+        keywords: normalizeSearchText(title + ' #' + section.anchor),
       })
     }
   }

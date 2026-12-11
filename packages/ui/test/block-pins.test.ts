@@ -57,6 +57,25 @@ describe('區塊釘選的瀏覽器偏好', () => {
     expect(onChange).toHaveBeenCalledTimes(2)
   })
 
+  it('範圍內移動使用完整釘選排序的原有位置', () => {
+    const pins = mount('separate-template-order')
+    const available = ['cover', 'heading', 'agenda', 'faq', 'notice']
+    const templates = ['cover', 'agenda', 'notice']
+    for (const id of available) pins.toggle(id)
+    expect(pins.order()).toEqual([])
+    expect(pins.move('heading', 1, available, templates)).toBeUndefined()
+    expect(pins.move('agenda', -1, available, templates)).toEqual({ position: 1, persisted: true })
+    expect(pins.order()).toEqual(['agenda', 'heading', 'cover', 'faq', 'notice'])
+    pins.destroy()
+
+    const reopened = mount('separate-template-order')
+    expect(reopened.move('notice', -1, ['agenda', 'cover', 'notice'], templates)).toEqual({
+      position: 2,
+      persisted: true,
+    })
+    expect(reopened.order()).toEqual(['agenda', 'heading', 'notice', 'faq', 'cover'])
+  })
+
   it('保留未載入的範本 ID，區塊重新命名或工作區重開仍可使用原釘選', () => {
     const pins = mount()
     pins.toggle('template:海報')

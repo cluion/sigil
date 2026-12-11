@@ -19,6 +19,7 @@ export const styleDifferenceStyles = `
   border:1px solid var(--st-line);border-radius:8px;background:var(--st-bg);color:var(--st-text);box-shadow:0 4px 16px #0f172a38;}
 .sigil-style-preview-differences > div:first-child {display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .sigil-style-difference-scroll {min-block-size:0;overflow:auto;overscroll-behavior:contain;}
+.sigil-style-difference-scroll:focus-visible {outline:2px solid var(--st-accent);outline-offset:-2px;}
 .sigil-style-preview-differences table {inline-size:100%;table-layout:fixed;border-collapse:collapse;text-align:start;}
 .sigil-style-preview-differences :is(th,td) {padding:4px;border-block-end:1px solid var(--st-line);text-align:start;overflow-wrap:anywhere;}
 .sigil-style-preview-differences thead th {background:var(--st-soft);}
@@ -34,6 +35,22 @@ export const styleDifferenceStyles = `
 `
 
 type DifferenceCaption = keyof typeof styleDifferenceCaptions | 'before' | 'after'
+
+export function revealStylePreviewViewport(viewport: HTMLElement): (() => void) | undefined {
+  const preview = viewport.parentElement
+  if (!preview || preview.scrollHeight <= preview.clientHeight) return
+  const overflow = viewport.ownerDocument.defaultView?.getComputedStyle(preview).overflowY
+  if (overflow !== 'auto' && overflow !== 'scroll') return
+  const container = preview.getBoundingClientRect()
+  const target = viewport.getBoundingClientRect()
+  const distance = Math.min(target.top - container.top, target.bottom - container.bottom)
+  if (distance <= 0) return
+  const previous = preview.scrollTop
+  preview.scrollTop += Math.ceil(distance)
+  return () => {
+    preview.scrollTop = previous
+  }
+}
 
 export function createStylePreviewDifferences(
   viewport: HTMLElement,
@@ -64,6 +81,7 @@ export function createStylePreviewDifferences(
   head.append(title, close)
   const scroll = doc.createElement('div')
   scroll.className = 'sigil-style-difference-scroll'
+  scroll.tabIndex = 0
   const table = doc.createElement('table')
   const headers = table.createTHead().insertRow()
   const columns = (['property', 'before', 'after'] as const).map((name) => {
@@ -79,6 +97,7 @@ export function createStylePreviewDifferences(
   panel.append(head, scroll)
   viewport.append(panel)
   let signature = ''
+  let restoreScroll: (() => void) | undefined
 
   function translate() {
     title.textContent = triggerLabel.textContent = text('differences')
@@ -92,8 +111,14 @@ export function createStylePreviewDifferences(
     if (open === !panel.hidden) return false
     panel.hidden = !open
     trigger.setAttribute('aria-expanded', String(open))
-    if (open) close.focus({ preventScroll: true })
-    else if (restoreFocus) trigger.focus({ preventScroll: true })
+    if (open) {
+      restoreScroll = revealStylePreviewViewport(viewport)
+      close.focus({ preventScroll: true })
+    } else {
+      restoreScroll?.()
+      restoreScroll = undefined
+      if (restoreFocus) trigger.focus({ preventScroll: true })
+    }
     return true
   }
   close.addEventListener('click', () => setOpen(false, true))

@@ -1,6 +1,6 @@
 import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { assertDocument, isRecord } from '../../examples/laravel/resources/js/document-validation'
-import { photosById, photosForUrls, PhotoError, type Photo } from './local-photos'
+import { localPhotoSize, photosById, photosForUrls, PhotoError, type Photo } from './local-photos'
 
 // The persisted source stays a valid single URL until its IndexedDB photo is restored.
 const localSourcePlaceholder = '/placeholder.svg'
@@ -26,14 +26,38 @@ function* photoSlots(node: ComponentNode): Generator<PhotoSlot> {
   for (const child of node.children ?? []) yield* photoSlots(child)
 }
 
+function localPhotoSlots(doc: SigilDoc): PhotoSlot[] {
+  return Array.from(photoSlots(doc.root)).filter(({ node, key }) =>
+    node.attributes?.[key]?.startsWith('data:'),
+  )
+}
+
+function stripLocalSource({ node, key }: PhotoSlot) {
+  // Duplicated components may share the same attributes in the snapshot.
+  const attributes = { ...node.attributes }
+  if (key === 'src') delete attributes.src
+  else attributes.srcset = localSourcePlaceholder
+  node.attributes = attributes
+}
+
+/** Check the structure that will be stored after local photo URLs are replaced by references. */
+export function assertDraftStructure(doc: SigilDoc): void {
+  if (!localPhotoSlots(doc).length) return assertDocument(doc)
+  const candidate = structuredClone(doc)
+  for (const slot of localPhotoSlots(candidate)) {
+    if (localPhotoSize(slot.node.attributes![slot.key]!) === undefined)
+      throw new PhotoError('請從素材庫加入裝置照片後再存檔。')
+    stripLocalSource(slot)
+  }
+  assertDocument(candidate)
+}
+
 export async function packDraft(
   doc: SigilDoc,
   maxPhotoDataLength = Infinity,
 ): Promise<{ draft: DraftPayload; photos: Photo[] }> {
   // The snapshot passed to this adapter is detached from the editor and its export document.
-  const local = Array.from(photoSlots(doc.root)).filter(({ node, key }) =>
-    node.attributes?.[key]?.startsWith('data:'),
-  )
+  const local = localPhotoSlots(doc)
   if (!local.length) {
     assertDocument(doc)
     return { draft: doc, photos: [] }
@@ -45,14 +69,11 @@ export async function packDraft(
   const byUrl = new Map(stored.map((photo) => [photo.url, photo.id]))
   const photoRefs: [string, string][] = []
   const hasResponsiveSource = local.some(({ key }) => key === 'srcset')
-  for (const { node, key } of local) {
+  for (const slot of local) {
+    const { node, key } = slot
     const photoId = byUrl.get(node.attributes![key]!)
     if (!photoId) throw new PhotoError('請從素材庫加入裝置照片後再存檔，本機原稿已保留。')
-    // Duplicated components may share the same attributes in the snapshot.
-    const attributes = { ...node.attributes }
-    if (key === 'src') delete attributes.src
-    else attributes.srcset = localSourcePlaceholder
-    node.attributes = attributes
+    stripLocalSource(slot)
     photoRefs.push([node.id, photoId])
   }
   assertDocument(doc)

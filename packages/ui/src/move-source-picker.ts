@@ -5,6 +5,21 @@ const captions = {
   placement_preview: ['放置預覽', 'Placement preview'],
   incoming_move: ['移入 {count} 項', 'Move ({count})'],
   incoming_copy: ['加入副本（{count}）', 'Insert copies ({count})'],
+  copy_count: ['副本份數', 'Number of copies'],
+  copy_count_invalid: ['請輸入 1 到 {max} 的整數。', 'Enter a whole number from 1 to {max}.'],
+  copy_count_summary: [
+    '每份 {count} 個，共新增 {total} 個元件。每份使用相同文案。',
+    '{count} per copy · {total} new components. Same text in every copy.',
+  ],
+  copy_count_one_per_copy: [
+    '共新增 {total} 個元件。每份使用相同文案。',
+    '{total} new components. Same text in every copy.',
+  ],
+  copy_count_confirm: ['建立 {count} 份副本', 'Create {count} copies'],
+  repeat_failed: [
+    '無法加入這批副本。請核對來源與目的地後再試一次。',
+    'Could not place these copies. Check the source and destination, then try again.',
+  ],
   search_before: ['搜尋插入參照元件', 'Search insertion anchors'],
   anchor_removed: [
     '「{name}」已從這個目的地移出。請重新選擇參照元件。',
@@ -46,6 +61,10 @@ const captions = {
     'Some selected components are no longer available. Review your selection or remove unavailable items.',
   ],
   locked_span: ['這個位置會跨越鎖定項目。', 'This position crosses a locked component.'],
+  copy_target_unavailable: [
+    '這個位置無法放入這批副本。請改選目的地。',
+    'These copies do not fit here. Choose another destination.',
+  ],
 } as const
 
 export function siblingText(doc: Document, i18n: I18n | undefined, key: keyof typeof captions) {

@@ -142,6 +142,38 @@ describe('arranging a data table draft', () => {
     expect(editDataTableOrder(draft, 'column', { kind: 'remove', source: 2 })?.index).toBe(1)
   })
 
+  it('moves non-adjacent rows and columns in spreadsheet order, preserving the original items', () => {
+    const draft = schedule()
+    const rows = editDataTableOrder(draft, 'row', {
+      kind: 'move',
+      source: [2, 0],
+      anchor: 1,
+      side: 'after',
+    })!
+    expect(rows.index).toBe(1)
+    expect(rows.draft.rows).toEqual([draft.rows[1], draft.rows[0], draft.rows[2]])
+    expect(rows.draft.rows[1]).toBe(draft.rows[0])
+    const columns = editDataTableOrder(rows.draft, 'column', {
+      kind: 'move',
+      source: [2, 0],
+      anchor: 1,
+      side: 'after',
+    })!
+    expect(columns.index).toBe(1)
+    expect(columns.draft.headers).toEqual([draft.headers[1], draft.headers[0], draft.headers[2]])
+    expect(columns.draft.headers[1]).toBe(draft.headers[0])
+    expect(columns.draft.rows.map(({ cells }) => cells)).toEqual([
+      ['Woodcut', '10:00', 'Studio B'],
+      ['Sculpture', '09:00', ''],
+      ['Sculpture', '13:00', 'Studio A'],
+    ])
+    for (const source of [[], [2, 1], [0, 2], [2, 4]]) {
+      expect(
+        editDataTableOrder(draft, 'row', { kind: 'move', source, anchor: 0, side: 'after' }),
+      ).toBeUndefined()
+    }
+  })
+
   it('retains at least one row and column and refuses invalid indexes or moves already in place', () => {
     const draft = schedule()
     for (const axis of ['row', 'column'] as const) {

@@ -52,6 +52,7 @@ describe('data table draft review', () => {
         { kind: 'row', before: 0, label: 'First' },
       ],
       column: [{ kind: 'column', before: 0, label: 'Session' }],
+      settings: [],
     })
   })
 })

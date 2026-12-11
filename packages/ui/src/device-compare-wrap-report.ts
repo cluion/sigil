@@ -2,6 +2,12 @@ import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { highlightSearchText, normalizeSearchText, searchExcerpt } from './search-excerpt.js'
 import { writeTsvRows } from './spreadsheet-tsv.js'
+import { formatDeviceReviewText } from './device-compare-review-text.js'
+import type {
+  createLayoutIssueMarks,
+  layoutIssueReviewLabels,
+  LayoutIssueReviewFilter,
+} from './device-compare-issue-marks.js'
 import { formatViewportSize } from './viewport-width.js'
 import { matchesViewportTerm, type parseViewportSearch } from './device-compare-viewport-search.js'
 import {
@@ -10,9 +16,15 @@ import {
   type ComponentReportLocation,
 } from './component-report-location.js'
 
-export const textComparisonMetrics = ['lines', 'fontSize', 'lineHeight'] as const
+export const typographyProperties = {
+  fontSize: 'font-size',
+  lineHeight: 'line-height',
+  letterSpacing: 'letter-spacing',
+} as const
+export const textComparisonMetrics = ['lines', 'fontSize', 'lineHeight', 'letterSpacing'] as const
 export type TextComparisonMetric = (typeof textComparisonMetrics)[number]
 export type TypographyComparisonMetric = Exclude<TextComparisonMetric, 'lines'>
+export type TypographyProperty = (typeof typographyProperties)[TypographyComparisonMetric]
 export type TypographyReading = number | 'normal'
 
 export interface TextWrapMeasurement {
@@ -23,6 +35,7 @@ export interface TextWrapMeasurement {
   lines?: number
   fontSize?: number
   lineHeight?: number
+  letterSpacing?: TypographyReading
 }
 
 export interface TextWrapPane {
@@ -67,6 +80,7 @@ const labels = {
   title: ['換行差異', 'Wrapping differences'],
   title_fontSize: ['字級差異', 'Font size differences'],
   title_lineHeight: ['行高差異', 'Line height differences'],
+  title_letterSpacing: ['字距差異', 'Letter spacing differences'],
   column: ['元件', 'Component'],
   path: ['元件路徑', 'Component path'],
   first_height: ['第一欄預覽高度 (px)', 'First viewport height (px)'],
@@ -94,6 +108,10 @@ const labels = {
     '僅比較兩欄都有像素值的行高。瀏覽器自動行高（normal）會略過。',
     'Compares line heights with a pixel value in both previews. Skips browser-defined line height (normal).',
   ],
+  letter_spacing_guide: [
+    '自動字距（normal）與固定字距的差異也會列出。',
+    'Differences between normal and fixed letter spacing are included.',
+  ],
   search_empty: ['沒有符合的換行差異。', 'No matching wrapping differences.'],
   search_count: ['符合搜尋的換行差異：{count}', 'Matching wrapping differences: {count}'],
   typography_search_empty: ['沒有符合的文字排版差異。', 'No matching typography differences.'],
@@ -101,6 +119,8 @@ const labels = {
     '符合搜尋的文字排版差異：{count}',
     'Matching typography differences: {count}',
   ],
+  pending_empty: ['沒有符合篩選的待檢視差異。', 'No pending differences match these filters.'],
+  reviewed_empty: ['沒有符合篩選的已檢視差異。', 'No reviewed differences match these filters.'],
   lines: ['{count} 行', '{count} lines'],
   line: ['1 行', '1 line'],
   compare: ['比較 {name} 的文字排版', 'Compare typography for {name}'],
@@ -112,12 +132,15 @@ const labels = {
   delta: ['行數差距', 'Line count difference'],
   delta_fontSize: ['字級差距 (px)', 'Font size difference (px)'],
   delta_lineHeight: ['行高差距 (px)', 'Line height difference (px)'],
+  delta_letterSpacing: ['字距差距 (px)', 'Letter spacing difference (px)'],
   recheck: ['換行重測結果', 'Wrapping recheck result'],
   recheck_fontSize: ['字級重測結果', 'Font size recheck result'],
   recheck_lineHeight: ['行高重測結果', 'Line height recheck result'],
+  recheck_letterSpacing: ['字距重測結果', 'Letter spacing recheck result'],
   applied: ['已套用試排並重測', 'Wrapping applied and remeasured'],
   applied_fontSize: ['已套用字級並重測。', 'Font size applied. Results updated.'],
   applied_lineHeight: ['已套用行高並重測。', 'Line height applied. Results updated.'],
+  applied_letterSpacing: ['已套用字距並重測。', 'Letter spacing applied. Results updated.'],
   unmeasured: ['目前無法量測', 'Unable to measure'],
   normal: ['自動', 'Normal'],
   typography_change: ['{before} → {after}', '{before} → {after}'],
@@ -132,8 +155,8 @@ const labels = {
   record: ['記錄類型', 'Record type'],
   difference: ['差異', 'Difference'],
   review_record: ['重測', 'Recheck'],
-  before_first_value: ['第一欄調整前 (px)', 'First preview before (px)'],
-  before_second_value: ['第二欄調整前 (px)', 'Second preview before (px)'],
+  before_first_value: ['第一欄調整前 ({unit})', 'First preview before ({unit})'],
+  before_second_value: ['第二欄調整前 ({unit})', 'Second preview before ({unit})'],
   before_difference: ['調整前差距 (px)', 'Previous difference (px)'],
   before_first_lines: ['第一欄調整前行數', 'First preview previous lines'],
   before_first_last: ['第一欄調整前末行寬度 (%)', 'First preview previous last line (%)'],
@@ -161,10 +184,10 @@ export function compareTextWrapping(
     const copy = normalizeSearchText(
       [item.id, item.name, item.text, other.text, first.label, second.label].join(' '),
     )
-    const delta = Math.abs(firstValue - secondValue)
-    return [{ first: item, firstValue, secondValue, delta, copy }]
+    const delta = measuredDifference(firstValue, secondValue)
+    return [{ first: item, secondText: other.text, firstValue, secondValue, delta, copy }]
   })
-  changes.sort((a, b) => b.delta - a.delta)
+  changes.sort((a, b) => (b.delta ?? -1) - (a.delta ?? -1))
   const repeated = repeatedComponentLocations([...first.measurements, ...second.measurements])
   return { first, second, changes, checked, repeated, metric }
 }
@@ -188,6 +211,13 @@ export function renderTextWrapReport(options: {
   searchTerms: ReturnType<typeof parseViewportSearch>
   expandedRows?: number
   onExpandRows?(count: number): void
+  reviewProgress?: {
+    marks: ReturnType<typeof createLayoutIssueMarks>
+    filter: LayoutIssueReviewFilter
+    nextIndex?: number
+    label(key: keyof typeof layoutIssueReviewLabels): string
+    onToggle(index: number, name: string, marked: boolean): void
+  }
   onCompare?(
     id: string,
     name: string,
@@ -195,7 +225,7 @@ export function renderTextWrapReport(options: {
     selection?: TextDifferenceSelection,
   ): boolean
 }) {
-  const { mount, i18n, comparison, searchTerms } = options
+  const { mount, i18n, comparison, searchTerms, reviewProgress } = options
   const { sizeTerms, textTerms } = searchTerms
   const metric = comparison?.metric ?? 'lines'
   const wraps = metric === 'lines'
@@ -215,6 +245,8 @@ export function renderTextWrapReport(options: {
   const formatPixels = (value: number) => decimal.format(value) + '\u00a0px'
   const formatTypography = (value: TypographyReading | undefined) =>
     value === undefined ? t('unmeasured') : value === 'normal' ? t('normal') : formatPixels(value)
+  const formatMeasurement = (value: TypographyReading) =>
+    wraps && typeof value === 'number' ? formatLines(value) : formatTypography(value)
   const [beforeLeft, beforeRight] = typographyReview?.panes.map(({ before }) => before) ?? []
   const [afterLeft, afterRight] = typographyReview?.panes.map(({ after }) => after) ?? []
   const beforeDifference = measuredDifference(beforeLeft, beforeRight)
@@ -244,23 +276,72 @@ export function renderTextWrapReport(options: {
   const includesComparison = sizeTerms.every(
     (term) => matchesViewportTerm(term, first) || matchesViewportTerm(term, second),
   )
-  let matching = includesComparison ? changes : []
+  let candidates = includesComparison ? changes : []
   if (textTerms.length) {
-    matching = matching.filter(({ first: here, copy }) => {
+    candidates = candidates.filter(({ first: here, copy }) => {
       const searchable = copy + ' ' + normalizeSearchText(contextFor(here) ?? '')
       return textTerms.every((term) => searchable.includes(term))
     })
   }
+  const reviewFilter = reviewProgress?.filter ?? 'all'
+  const [leftSize, rightSize] = [first, second].map(({ width, fixedHeight }) =>
+    JSON.stringify([width, fixedHeight ?? null]),
+  )
+  const keyPrefix = JSON.stringify(['text', metric, ...[leftSize, rightSize].sort()])
+  const reviewKey = (id: string) => keyPrefix + id
+  const readingKey = (item: Comparison['changes'][number]) =>
+    JSON.stringify(
+      [
+        JSON.stringify([leftSize, item.firstValue, item.first.text]),
+        JSON.stringify([rightSize, item.secondValue, item.secondText]),
+      ].sort(),
+    )
+  const reviewedIds = new Set(
+    candidates
+      .filter((item) => reviewProgress?.marks.has(reviewKey(item.first.id), () => readingKey(item)))
+      .map(({ first }) => first.id),
+  )
+  const reviewCounts = {
+    all: candidates.length,
+    pending: candidates.length - reviewedIds.size,
+    reviewed: reviewedIds.size,
+  }
+  const matching =
+    reviewFilter === 'all'
+      ? candidates
+      : candidates.filter(
+          ({ first }) => reviewedIds.has(first.id) === (reviewFilter === 'reviewed'),
+        )
+  const statusLabel = (id: string) =>
+    reviewProgress?.label(reviewedIds.has(id) ? 'review_reviewed' : 'review_pending')
+  const exportProgress = !!reviewProgress && (reviewFilter !== 'all' || reviewedIds.size > 0)
   const searchStatus = matching.length ? 'search_count' : 'search_empty'
   const found =
-    sizeTerms.length || textTerms.length
-      ? t(wraps ? searchStatus : `typography_${searchStatus}`).replace(
-          '{count}',
-          String(matching.length),
-        )
-      : ''
+    !matching.length && reviewFilter !== 'all'
+      ? t(reviewFilter === 'pending' ? 'pending_empty' : 'reviewed_empty')
+      : sizeTerms.length || textTerms.length || reviewFilter !== 'all'
+        ? t(wraps ? searchStatus : `typography_${searchStatus}`).replace(
+            '{count}',
+            String(matching.length),
+          )
+        : ''
+  const copyText = (scope: string) => {
+    return formatDeviceReviewText(t(titleKey), scope, [
+      {
+        heading: `${first.label} / ${second.label}`,
+        summary: [summary.textContent, found].filter(Boolean).join(' · '),
+        findings: matching.map(({ first: here, firstValue, secondValue }) => [
+          here.name,
+          contextFor(here),
+          `${formatMeasurement(firstValue)} → ${formatMeasurement(secondValue)}`,
+          exportProgress ? statusLabel(here.id) : undefined,
+        ]),
+      },
+    ])
+  }
   const download = () => {
-    const paneColumn = (label: string) => (wraps ? label : `${label} · ${t(titleKey)} (px)`)
+    const unit = metric === 'letterSpacing' ? 'px/normal' : 'px'
+    const paneColumn = (label: string) => (wraps ? label : `${label} · ${t(titleKey)} (${unit})`)
     const columns = [
       t('id'),
       t('column'),
@@ -272,9 +353,9 @@ export function renderTextWrapReport(options: {
     const rows = matching.map(({ first: here, firstValue, secondValue, delta }) => [
       here.id,
       here.name,
-      String(firstValue),
-      String(secondValue),
-      String(Number(delta.toPrecision(12))),
+      firstValue,
+      secondValue,
+      delta ?? '',
       here.text,
     ])
     const contexts = matching.map(({ first: here }) => contextFor(here))
@@ -316,24 +397,32 @@ export function renderTextWrapReport(options: {
     if (typographyReview) {
       columns.push(
         t('record'),
-        t('before_first_value'),
-        t('before_second_value'),
+        t('before_first_value').replace('{unit}', unit),
+        t('before_second_value').replace('{unit}', unit),
         t('before_difference'),
       )
       for (const row of rows) row.push(t('difference'), '', '', '')
       rows.unshift([
         typographyReview.id,
         typographyReview.name,
-        String(afterLeft ?? ''),
-        String(afterRight ?? ''),
-        String(afterDifference ?? ''),
+        afterLeft ?? '',
+        afterRight ?? '',
+        afterDifference ?? '',
         '',
         t('review_record'),
-        String(beforeLeft ?? ''),
-        String(beforeRight ?? ''),
-        String(beforeDifference ?? ''),
+        beforeLeft ?? '',
+        beforeRight ?? '',
+        beforeDifference ?? '',
       ])
       contexts.unshift(reviewContext)
+    }
+    if (exportProgress) {
+      columns.push(reviewProgress.label('issue_review'))
+      if (wrapReview || typographyReview) rows[0]?.push('')
+      for (const [index, { first: here }] of matching.entries()) {
+        const rowIndex = wrapReview || typographyReview ? index + 1 : index
+        rows[rowIndex]?.push(statusLabel(here.id) ?? '')
+      }
     }
     const heights = [String(first.height ?? ''), String(second.height ?? '')]
     return writeTsvRows([
@@ -446,7 +535,7 @@ export function renderTextWrapReport(options: {
         beforeDifference === undefined ? 'difference_now' : 'difference_change',
       )
         .replace('{before}', formatTypography(beforeDifference))
-        .replace('{after}', formatTypography(afterDifference))
+        .replace('{after}', afterDifference === undefined ? '—' : formatPixels(afterDifference))
     }
     const description = 'sigil-wrap-recheck-' + createId()
     title.id = description
@@ -481,11 +570,13 @@ export function renderTextWrapReport(options: {
     mount.append(reviewFocus)
   }
   mount.append(status)
-  const guide = metric === 'lineHeight' ? doc.createElement('p') : undefined
-  if (guide) guide.textContent = t('line_height_guide')
+  const guide =
+    metric === 'lineHeight' || metric === 'letterSpacing' ? doc.createElement('p') : undefined
+  if (guide)
+    guide.textContent = t(metric === 'lineHeight' ? 'line_height_guide' : 'letter_spacing_guide')
   if (!matching.length) {
     if (guide) mount.append(guide)
-    return { found, download, reviewFocus }
+    return { found, download, copyText, reviewFocus, reviewCounts }
   }
 
   const table = doc.createElement('table')
@@ -512,6 +603,11 @@ export function renderTextWrapReport(options: {
   mount.append(table, more)
   if (guide) mount.append(guide)
   const controls = new Map<string, HTMLButtonElement>()
+  const markIndex =
+    reviewProgress?.nextIndex === undefined
+      ? undefined
+      : Math.min(reviewProgress.nextIndex, matching.length - 1)
+  let markFocus: HTMLButtonElement | undefined
   const limit = 12
   function selectionAt(index: number): TextDifferenceSelection | undefined {
     const component = matching[index]?.first
@@ -535,12 +631,12 @@ export function renderTextWrapReport(options: {
   }
   function appendBatch(start: number, count = limit) {
     let firstAction: HTMLButtonElement | undefined
-    for (const [offset, { first: here, firstValue, secondValue }] of matching
-      .slice(start, start + count)
-      .entries()) {
+    for (const [offset, item] of matching.slice(start, start + count).entries()) {
+      const { first: here, firstValue, secondValue } = item
+      const index = start + offset
       const row = body.insertRow()
       const name = row.insertCell()
-      const button = compareButton(here.id, here.name, here.name, start + offset)
+      const button = compareButton(here.id, here.name, here.name, index)
       controls.set(here.id, button)
       name.append(button)
       const context = contextFor(here)
@@ -558,8 +654,34 @@ export function renderTextWrapReport(options: {
         highlightSearchText(snippet, excerpt, textTerms)
         name.append(snippet)
       }
+      if (reviewProgress) {
+        const reviewed = reviewedIds.has(here.id)
+        if (reviewed && reviewFilter === 'all') {
+          const state = doc.createElement('small')
+          state.className = 'sigil-overflow-reviewed'
+          state.textContent = reviewProgress.label('review_reviewed')
+          name.append(state)
+        }
+        const mark = doc.createElement('button')
+        mark.type = 'button'
+        mark.className = 'sigil-overflow-mark'
+        mark.textContent = reviewProgress.label(reviewed ? 'reopen_review' : 'mark_reviewed')
+        mark.setAttribute(
+          'aria-label',
+          reviewProgress
+            .label(reviewed ? 'reopen_review_for' : 'mark_reviewed_for')
+            .replace('{name}', () => here.name),
+        )
+        if (context) mark.setAttribute('aria-description', context)
+        mark.addEventListener('click', () => {
+          const marked = reviewProgress.marks.toggle(reviewKey(here.id), () => readingKey(item))
+          reviewProgress.onToggle(index, here.name, marked)
+        })
+        name.append(mark)
+        if (index === markIndex) markFocus = mark
+      }
       for (const value of [firstValue, secondValue])
-        row.insertCell().textContent = wraps ? formatLines(value) : formatPixels(value)
+        row.insertCell().textContent = formatMeasurement(value)
       firstAction ??= button
     }
     const left = matching.length - body.children.length
@@ -576,8 +698,11 @@ export function renderTextWrapReport(options: {
   return {
     found,
     download,
+    copyText,
     firstResult,
     reviewFocus,
+    reviewCounts,
+    markFocus,
     selectionFor: (id: string) => selectionAt(matching.findIndex(({ first }) => first.id === id)),
   }
 }

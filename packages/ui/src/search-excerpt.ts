@@ -76,6 +76,25 @@ export function searchExcerpt(text: string, terms: string[], destination = false
   return (start ? '…' : '') + clean.slice(start, end).trimEnd() + (end < clean.length ? '…' : '')
 }
 
+export function contentSearchExcerpt(content: readonly string[], queryTerms: readonly string[]) {
+  if (!queryTerms.length) return
+  const found = new Set<string>()
+  let best: { text: string; terms: string[] } | undefined
+  for (const text of content) {
+    const folded = normalizeSearchText(text)
+    const terms = queryTerms.filter((term) => folded.includes(term))
+    for (const term of terms) found.add(term)
+    if (terms.length > (best?.terms.length ?? 0)) best = { text, terms }
+    if (terms.length === queryTerms.length) break
+  }
+  if (!best) return
+  const text = best.text.replace(/\s+/g, ' ').trim()
+  return {
+    text: text.length <= 96 ? text : searchExcerpt(text, best.terms),
+    allTermsMatched: queryTerms.every((term) => found.has(term)),
+  }
+}
+
 export function searchExcerptAt(
   text: string,
   match: { start: number; end: number },

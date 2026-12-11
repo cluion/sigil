@@ -369,6 +369,66 @@ it('批次排版遵守宿主限制，裝置或文件變更後停止套用', () =
   expect(onClose).toHaveBeenCalledWith(0)
 })
 
+it('批次沿用對齊需明確勾選，並使用宿主的通用樣式規則', () => {
+  const children: ComponentNode[] = [
+    { id: 'source', type: 'text', content: '甲', style: { 'text-align': 'end' } },
+    { id: 'target', type: 'text', content: '乙', style: { 'text-align': 'left' } },
+  ]
+  const engine = createEngine({ doc: { version: 1, root: { id: 'r', type: 'section', children } } })
+  const before = engine.getTree()
+  const trigger = document.createElement('button')
+  document.body.append(trigger)
+  const acceptsTypography = vi.fn(() => true)
+  const close = openLayerTypographyDialog({
+    engine,
+    trigger,
+    members: children,
+    device: 'mobile',
+    accepts: acceptsTypography,
+    acceptsStyleDeclaration: (property, value) => property !== 'text-align' || value !== 'center',
+    isCurrent: () => true,
+    onClose: vi.fn(),
+  })
+  cleanups.push(() => {
+    close()
+    trigger.remove()
+    engine.destroy()
+  })
+  const dialog = document.querySelector<HTMLDialogElement>('.sigil-layer-type-dialog')!
+  const preset = dialog.querySelector('select')!
+  const apply = dialog.querySelector<HTMLButtonElement>('[type="submit"]')!
+  preset.value = 'custom'
+  preset.dispatchEvent(new Event('change'))
+  const alignment = dialog.querySelector<HTMLSelectElement>('.sigil-layer-type-alignment select')!
+  expect(alignment.querySelector<HTMLOptionElement>('option[value="center"]')!.disabled).toBe(true)
+  alignment.value = 'center'
+  alignment.dispatchEvent(new Event('input', { bubbles: true }))
+  expect(alignment.getAttribute('aria-invalid')).toBe('true')
+  expect(apply.disabled).toBe(true)
+  expect(engine.getTree()).toBe(before)
+
+  preset.value = 'reference'
+  preset.dispatchEvent(new Event('change'))
+  const source = dialog.querySelector<HTMLSelectElement>('.sigil-layer-style-reference select')!
+  source.value = 'source'
+  source.dispatchEvent(new Event('input', { bubbles: true }))
+  const checkbox = dialog.querySelector<HTMLInputElement>(
+    '[aria-labelledby$="-reference-text-align-name"]',
+  )!
+  expect(checkbox.checked).toBe(false)
+  expect(apply.disabled).toBe(true)
+  checkbox.click()
+  expect(apply.disabled).toBe(false)
+  dialog.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  expect(engine.getTree().children?.[0]).toBe(before.children?.[0])
+  expect(engine.getTree().children?.[1]?.responsiveStyles).toEqual({
+    mobile: { 'text-align': 'end' },
+  })
+  expect(acceptsTypography).not.toHaveBeenCalledWith('text-align', expect.any(String))
+  engine.undo()
+  expect(engine.getTree()).toBe(before)
+})
+
 it('批次使用繼承會清除所選裝置的長寫，保留含簡寫的欄位並一次復原', () => {
   const children: ComponentNode[] = [
     {
@@ -421,7 +481,9 @@ it('批次使用繼承會清除所選裝置的長寫，保留含簡寫的欄位�
   const preset = dialog.querySelector('select')!
   preset.value = 'inherit'
   preset.dispatchEvent(new Event('change'))
-  const fields = [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+  const fields = [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].filter(
+    (input) => !input.closest('[hidden]'),
+  )
   fields.find((input) => input.labels?.item(0)?.textContent === '行高')!.click()
   fields.find((input) => input.labels?.item(0)?.textContent === '字距')!.click()
   expect(dialog.querySelector('[role="status"]')?.textContent).toBe('將更新 2 個圖層')

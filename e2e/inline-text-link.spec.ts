@@ -11,6 +11,9 @@ import { pathToFileURL } from 'node:url'
 import { prepareDemo } from './demo-fixture'
 import { button, selectText, startEditing } from './inline-list-fixture'
 
+// Read the scriptless preview through its owning page.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+
 const prefix = '請先閱讀'
 const label = '報名說明'
 const suffix = '，再選擇場次。'
@@ -29,6 +32,20 @@ const action = (page: Page, en = false) =>
     .getByRole('button', { name: en ? 'Add link' : '加入連結', exact: true })
 const selected = (el: Locator) =>
   el.evaluate((node) => node.ownerDocument.getSelection()?.toString())
+const previewTarget = (iframe: Locator) =>
+  iframe.evaluate((el: HTMLIFrameElement) => {
+    const target = el.contentDocument?.querySelector('[data-link-section-location]')
+    const box = target?.getBoundingClientRect()
+    return {
+      id: target?.getAttribute('data-sigil-id'),
+      visible: !!(
+        box &&
+        box.width > 0 &&
+        box.top >= 0 &&
+        box.bottom <= (el.contentWindow?.innerHeight ?? 0)
+      ),
+    }
+  })
 
 async function openWorkshop(
   page: Page,
@@ -292,6 +309,8 @@ test.describe('選取行內文字加連結', () => {
     await chooseWords(page, note)
     await page.keyboard.press('ControlOrMeta+k')
     const panel = dialog(page)
+    const address = panel.getByRole('textbox', { name: '連結網址', exact: true })
+    await address.fill('/registration-draft')
     const picker = panel.getByRole('button', { name: '選擇頁內區段', exact: true })
     await picker.press('Enter')
     const destinations = panel.getByRole('combobox', { name: '連到頁內區段', exact: true })
@@ -299,9 +318,30 @@ test.describe('選取行內文字加連結', () => {
     const materials = destinations.getByRole('option', { name: /材料領取/ })
     await expect(materials).toHaveCount(1)
     await destinations.selectOption({ label: await materials.innerText() })
+    const preview = panel.locator('[data-link-section-preview]')
+    const summary = preview.locator('summary')
+    const iframe = preview.locator('iframe')
+    const device = preview.getByRole('combobox', { name: '預覽裝置', exact: true })
+    await expect(summary).toHaveText('預覽頁內區段')
+    await summary.press('Enter')
+    await expect(iframe).toHaveAttribute('sandbox', 'allow-same-origin')
+    await expect.poll(() => previewTarget(iframe)).toEqual({ id: 'materials', visible: true })
+    await expect(summary).toBeFocused()
+    await iframe.evaluate((el) => el.setAttribute('data-test-frame', 'initial'))
+    await device.selectOption('mobile')
+    await destinations.selectOption('details')
+    await expect.poll(() => previewTarget(iframe)).toEqual({ id: 'details', visible: true })
+    await expect(device).toHaveValue('mobile')
+    await expect(iframe).toHaveAttribute('data-test-frame', 'initial')
     await expect(target).not.toHaveAttribute('id')
-    await screenshot(page, info, 'desktop-section-choice')
-    await panel.getByRole('button', { name: '取消', exact: true }).click()
+    await screenshot(page, info, 'desktop-section-preview')
+    await preview.getByRole('region').press('Escape')
+    await expect(preview).toHaveJSProperty('open', false)
+    await expect(summary).toBeFocused()
+    await expect(iframe).toHaveCount(0)
+    await panel.getByRole('button', { name: '輸入網址', exact: true }).press('Enter')
+    await expect(address).toHaveValue('/registration-draft')
+    await page.keyboard.press('Escape')
     await expect(note).toBeFocused()
     await expect.poll(() => selected(note)).toBe(label)
     await expect(note).toHaveText(original)
@@ -312,6 +352,8 @@ test.describe('選取行內文字加連結', () => {
     await page.keyboard.press('ControlOrMeta+k')
     await picker.click()
     await destinations.selectOption('materials')
+    await summary.press('Enter')
+    await expect.poll(() => previewTarget(iframe)).toEqual({ id: 'materials', visible: true })
     await panel.getByRole('button', { name: '套用', exact: true }).click()
     await expect(target).toHaveAttribute('id', /.+/)
     const anchor = (await target.getAttribute('id'))!
@@ -663,6 +705,27 @@ test.describe('320px 觸控畫布', () => {
       expect(rect.y + rect.height).toBeLessThanOrEqual(740)
     }
     await screenshot(page, info, 'compact-section-choice')
+    const preview = panel.locator('[data-link-section-preview]')
+    const summary = preview.locator('summary')
+    const device = preview.getByRole('combobox', { name: '預覽裝置', exact: true })
+    await summary.tap()
+    await device.selectOption('mobile')
+    await expect
+      .poll(() => previewTarget(preview.locator('iframe')))
+      .toEqual({ id: 'details', visible: true })
+    for (const control of [summary, device, apply]) {
+      const rect = (await control.boundingBox())!
+      expect(Math.min(rect.width, rect.height)).toBeGreaterThanOrEqual(44)
+      expect(rect.x).toBeGreaterThanOrEqual(0)
+      expect(rect.y).toBeGreaterThanOrEqual(0)
+      expect(rect.x + rect.width).toBeLessThanOrEqual(320)
+      expect(rect.y + rect.height).toBeLessThanOrEqual(740)
+    }
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('inline-section-preview-320.png'),
+        animations: 'disabled',
+      })
     await apply.tap()
     await checkLink(note, '#event-info')
     expect(errors).toEqual([])

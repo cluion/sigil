@@ -216,6 +216,7 @@ export function createCanvasBorderControls(
   options: AppearanceControlsOptions<BorderScope> &
     CanvasColorPaletteOptions & {
       mixed: boolean
+      initialScope?: BorderScope
     },
 ) {
   return createCanvasAppearanceControls({

@@ -1,7 +1,13 @@
 import { toHTML } from '@cluion/sigil-core'
 import { describe, expect, it } from 'vitest'
-import { readInlineMarkdown } from '../src/block-markdown-inline.js'
-import { formatPastedText, parseBlockText, pastedTextDefinition } from '../src/block-text-import.js'
+import { readInlineMarkdown, readMarkdownTables } from '../src/block-markdown-inline.js'
+import {
+  formatPastedText,
+  parseBlockText,
+  parsePastedSpreadsheet,
+  pastedTextDefinition,
+} from '../src/block-text-import.js'
+import { canEditDataTable } from '../src/data-table-model.js'
 
 describe('block text import', () => {
   it('preserves line breaks and treats pasted markup as text', () => {
@@ -87,6 +93,76 @@ describe('block text import', () => {
       expect(formatPastedText(content, 'ol', start)).toBeUndefined()
     expect(formatPastedText(content, 'script', 1)).toBeUndefined()
     expect(formatPastedText(' \r\n  ', 'p', 1)).toBeUndefined()
+  })
+
+  it('imports editable pipe tables in order and keeps surrounding text separate', () => {
+    const table = [
+      '| **Time** | Place |',
+      '| ---: | :---: |',
+      '| `09:00` | Hall A \\| B |',
+      '| <em>Closing</em> |',
+    ].join('\n')
+    const draft = '## Schedule\n\n' + table + '\nSee you there.\n\n' + table
+    const pasted = parseBlockText(draft.replace(/\n/g, '\r\n'), true, readMarkdownTables)
+    const expected = {
+      table,
+      headers: ['Time', 'Place'],
+      rows: [
+        ['09:00', 'Hall A | B'],
+        ['<em>Closing</em>', ''],
+      ],
+      alignments: ['right', 'center'],
+    }
+    expect(pasted).toEqual([
+      { text: 'Schedule', headingLevel: 2 },
+      expected,
+      { text: 'See you there.' },
+      expected,
+    ])
+    const block = pastedTextDefinition(pasted[1]!, 'Table')
+    const inserted = block.create()
+    expect(block.label).toBe('Time / Place')
+    expect(block.preview?.().id).not.toBe(inserted.id)
+    expect(canEditDataTable(inserted, inserted.id)).toBe(true)
+    const html = toHTML({ version: 1, root: inserted })
+    expect(html).toContain('scope="col"')
+    expect(html).toContain('text-align:right')
+    expect(html).toContain('&lt;em&gt;Closing&lt;/em&gt;')
+    expect(parseBlockText(table, false, readMarkdownTables)).toEqual([{ text: table }])
+  })
+
+  it('retains table-like source when recognition would discard cells or has no data rows', () => {
+    const header = '| Time | Place |\n| --- | --- |'
+    const overflow = header + '\n| 09:00 | Hall | Upstairs |'
+    for (const text of [overflow, header, '```md\n' + header + '\n| 09:00 | Hall |\n```'])
+      expect(parseBlockText(text, true, readMarkdownTables)).toEqual([{ text }])
+  })
+
+  it('creates a native table from spreadsheet cells without trimming or interpreting their text', () => {
+    const source = 'Session,Note,Room\r\n"Tour, 1"," <em>Meet</em>\n at 8 ",\r\n'
+    const parsed = parsePastedSpreadsheet(source, 'csv')
+    expect(parsed).toEqual({
+      ok: true,
+      block: {
+        table: source,
+        headers: ['Session', 'Note', 'Room'],
+        rows: [['Tour, 1', ' <em>Meet</em>\n at 8 ', '']],
+        alignments: ['start', 'start', 'start'],
+        spreadsheetFormat: 'csv',
+      },
+    })
+    if (!parsed.ok) throw new Error('Expected a table')
+    const root = pastedTextDefinition(parsed.block, 'Table').create()
+    expect(canEditDataTable(root, root.id)).toBe(true)
+    expect(toHTML({ version: 1, root })).toContain(' &lt;em&gt;Meet&lt;/em&gt;\n at 8 ')
+    expect(parsePastedSpreadsheet('Session\tRoom\nTour\t', 'tsv')).toMatchObject({
+      ok: true,
+      block: { spreadsheetFormat: 'tsv', rows: [['Tour', '']] },
+    })
+    expect(parsePastedSpreadsheet('Session\tRoom\n"Tour\nA"\tHall\nTour B', 'tsv')).toEqual({
+      ok: false,
+      error: { reason: 'width', line: 4, expected: 2, actual: 1 },
+    })
   })
 
   it('converts inline marks in native blocks while retaining literal text and safe link policy', () => {

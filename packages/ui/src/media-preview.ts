@@ -1,6 +1,13 @@
 import { createId, type AssetItem, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import type { ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
-import type { MediaPreviewResult } from './media-results.js'
+import { createMediaImagePalette, mediaImagePaletteStyles } from './media-image-palette.js'
+import {
+  mediaFormatName,
+  mediaFrameCoverage,
+  mediaFrameCoverageLabel,
+  type MediaPreviewResult,
+} from './media-results.js'
 import { createMediaUsageList } from './media-usage-list.js'
 import type { PreparePageImageLocation } from './page-images.js'
 import {
@@ -11,9 +18,12 @@ import {
 interface MediaPreviewOptions {
   doc: Document
   i18n?: I18n
+  colorPins?: ColorPins
   currentUrl?: string
   preparePageImageLocation?: PreparePageImageLocation
   prepareSourceReview?: PrepareImageSourceReview
+  pinState?: (item: AssetItem) => boolean | undefined
+  onTogglePin?: (item: AssetItem) => void
   pickLabel?: () => string | undefined
   onStep(delta: -1 | 1): void
   onBack(): void
@@ -27,6 +37,7 @@ const captions = {
   position: ['第 {n} 張，共 {total} 張', 'Image {n} of {total}'],
   compare: ['與使用中的圖片比較', 'Compare with current image'],
   set_reference: ['設為比較基準', 'Set as comparison reference'],
+  pin_image: ['釘選圖片', 'Pin image'],
   clear_reference: ['清除比較基準', 'Clear comparison reference'],
   clear_reference_short: ['清除基準', 'Clear reference'],
   reference_photo: ['比較基準 · {name}', 'Comparison reference · {name}'],
@@ -68,7 +79,7 @@ interface PhotoCenter {
 const imageCenter: PhotoCenter = { x: 0.5, y: 0.5 }
 const fraction = (value: number) => Math.max(0, Math.min(1, value))
 
-const css = `
+export const mediaPreviewStyles = `
 .sigil-media-preview {--mp-fg:var(--sigil-color-text,#172033);--mp-muted:var(--sigil-color-muted,#475569);--mp-edge:var(--sigil-color-border-strong,#94a3b8);--mp-rule:var(--sigil-color-border,#d3dae6);--mp-paper:var(--sigil-color-surface,#fff);--mp-well:var(--sigil-color-surface-2,#f1f4f8);--mp-accent:var(--sigil-color-accent,#4f46e5);--mp-on:#fff;display:grid;gap:10px;min-width:0;color:var(--mp-fg);font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);}
 .sigil-theme-dark .sigil-media-preview {--mp-fg:var(--sigil-color-text,#f1f5f9);--mp-muted:var(--sigil-color-muted,#cbd5e1);--mp-edge:var(--sigil-color-border-strong,#64748b);--mp-rule:var(--sigil-color-border,#475569);--mp-paper:var(--sigil-color-surface,#1e293b);--mp-well:var(--sigil-color-surface-2,#111827);--mp-accent:var(--sigil-color-accent,#a5b4fc);--mp-on:#101827;}
 .sigil-media-preview[hidden],.sigil-media-preview [hidden] {display:none;}
@@ -160,6 +171,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   let syncPan = true
   let panSource: 'candidate' | 'current' = 'candidate'
   let rejected = false
+  let openedInUsage = false
   let sourceReview: ReturnType<typeof openImageSourceReview> | undefined
   const t = (key: keyof typeof captions) => {
     const locale =
@@ -171,7 +183,8 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   el.dataset.mediaPreview = ''
   el.hidden = true
   const style = doc.createElement('style')
-  style.textContent = css
+  const palette = opts.colorPins && createMediaImagePalette(doc, opts.i18n, opts.colorPins)
+  style.textContent = mediaPreviewStyles + (palette ? mediaImagePaletteStyles : '')
   function button(action: string, click: () => void) {
     const b = doc.createElement('button')
     b.type = 'button'
@@ -204,12 +217,16 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   const info = doc.createElement('p')
   info.className = 'sigil-media-preview-info'
   summary.append(name, info)
-  const usage = createMediaUsageList(
-    doc,
-    opts.i18n,
-    signal,
-    (location) => result && opts.preparePageImageLocation?.(location, result.item.url),
-  )
+  const usage = createMediaUsageList(doc, opts.i18n, signal, (location) => {
+    if (!result) return
+    const { item, filename } = result
+    const destination = opts.preparePageImageLocation?.(location, item.url)
+    if (destination)
+      return {
+        ...destination,
+        reveal: (point) => destination.reveal(point && { ...point, name: item.name || filename }),
+      }
+  })
   const usageButton = button('usage', () => {
     showUsage(usage.el.hidden)
     usageButton.focus({ preventScroll: true })
@@ -217,6 +234,9 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   usageButton.setAttribute('aria-controls', usage.el.id)
   const overview = doc.createElement('div')
   overview.className = 'sigil-media-preview-overview'
+  const pin = button('pin', () => {
+    if (result && !pin.hidden) opts.onTogglePin?.(result.item)
+  })
   const setReference = button('set-reference', () => {
     if (!result || !candidate.ready || reference) return
     const label = result.item.name || result.filename || result.item.id
@@ -226,7 +246,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     setComparison('reference')
     clearReferenceButton.focus({ preventScroll: true })
   })
-  overview.append(summary, usageButton, setReference)
+  overview.append(summary, usageButton, setReference, pin)
   const referenceTools = doc.createElement('div')
   referenceTools.className = 'sigil-media-preview-reference'
   const referenceName = doc.createElement('p')
@@ -264,6 +284,10 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     feedback.append(message, retry)
     stage.append(imageBox, feedback)
     caption.append(label, status)
+    if (kind === 'candidate' && palette) {
+      stage.append(palette.pointSurface)
+      caption.append(palette.pointHint)
+    }
     figure.append(stage, caption)
     let url: string | undefined
     let description = ''
@@ -315,10 +339,14 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       label.textContent = kind === 'candidate' ? t('candidate_photo') : comparisonCaption()
       if (active && kind === 'current') active.alt = label.textContent
       label.hidden = !comparing
-      status.textContent =
-        state === 'ready' && active
-          ? active.naturalWidth + ' × ' + active.naturalHeight + ' px'
-          : ''
+      const size = state === 'ready' &&
+        active && { width: active.naturalWidth, height: active.naturalHeight }
+      status.textContent = size ? `${size.width} × ${size.height} px` : ''
+      if (size && result?.frame) {
+        const coverage = mediaFrameCoverage(size, result.frame)
+        if (coverage !== undefined)
+          status.textContent += ' · ' + mediaFrameCoverageLabel(opts.i18n, coverage)
+      }
       feedback.hidden = state === 'ready'
       message.textContent = feedback.hidden
         ? ''
@@ -455,7 +483,9 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
   const issue = doc.createElement('p')
   issue.setAttribute('role', 'alert')
   footer.append(comparison, crop, batch, pick)
-  el.append(style, head, overview, referenceTools, zoomTools, photos, usage.el, issue, footer)
+  el.append(style, head, overview, referenceTools, zoomTools, photos)
+  if (palette) el.append(palette.element)
+  el.append(usage.el, issue, footer)
 
   function referenceCaption() {
     const name = reference?.name
@@ -543,7 +573,10 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     )
   }
   function showUsage(open: boolean) {
-    if (!open) usage.closePreview(false)
+    if (!open) {
+      openedInUsage = false
+      usage.closePreview(false)
+    }
     usage.el.hidden = !open
     usage.refresh()
     refreshLocale()
@@ -574,8 +607,14 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     name.textContent = result.item.name || result.filename || result.item.id
     const meta = []
     if (result.filename && result.filename !== name.textContent) meta.push(result.filename)
+    const format = mediaFormatName(result.format)
+    if (format) meta.push(format)
     const hasLocations = !!result.locations?.length
     const showingLocations = !usage.el.hidden
+    const pinned = opts.pinState?.(result.item)
+    pin.hidden = showingLocations || pinned === undefined
+    pin.textContent = t('pin_image')
+    pin.setAttribute('aria-pressed', String(pinned === true))
     if (result.uses !== undefined && !hasLocations)
       meta.push(t('page_uses').replace('{count}', String(result.uses)))
     info.textContent = meta.join(' · ')
@@ -592,6 +631,10 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     el.toggleAttribute('data-comparison-flip', flipping)
     current.figure.inert = flipping && !showBaseline
     candidate.figure.inert = baselineOnly
+    palette?.sync(
+      candidate.loadedImage,
+      showingLocations ? 'hidden' : baselineOnly ? 'baseline' : 'candidate',
+    )
     layout.hidden = showingLocations || !comparing
     flip.textContent = t('flip_comparison')
     flip.setAttribute('aria-pressed', String(flipping))
@@ -675,6 +718,10 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
           event.preventDefault()
           event.stopPropagation()
           if (usage.closePreview()) return
+          if (openedInUsage) {
+            opts.onBack()
+            return
+          }
           showUsage(false)
           usageButton.focus({ preventScroll: true })
         }
@@ -725,16 +772,20 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     syncPan = true
     panSource = 'candidate'
     usage.set(undefined)
+    palette?.reset()
     current.clear()
     candidate.clear()
     el.hidden = true
   }
   return {
     el,
-    focus: () => back.focus(),
+    focus() {
+      if (usage.el.hidden) back.focus()
+      else usage.focus()
+    },
     getReferenceCaption: referenceCaption,
     clearReference,
-    show(entry: MediaPreviewResult) {
+    show(entry: MediaPreviewResult, openUsage = false) {
       if (signal.aborted) return
       const focused = doc.activeElement
       const forward = !result || entry.index >= result.index
@@ -744,12 +795,17 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
       sourceReview?.close()
       sourceReview = undefined
       result = entry
+      openedInUsage = openUsage
       showBaseline = false
       rejected = false
       panSource = 'candidate'
       usage.set(entry.locations)
       el.hidden = false
       candidate.load(entry.item.url, entry.item.name || entry.filename || entry.item.id)
+      if (openUsage) {
+        usage.el.hidden = false
+        usage.refresh()
+      }
       refreshComparison()
       if (
         ownedFocus &&
@@ -777,6 +833,7 @@ export function createMediaPreview(opts: MediaPreviewOptions) {
     },
     destroy() {
       events.abort()
+      palette?.destroy()
       reference = undefined
       hide()
     },

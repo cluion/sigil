@@ -15,7 +15,7 @@ import {
   type StyleTransferSnapshot,
   type StyleTransferTarget,
 } from './style-transfer-targets.js'
-import { styleTransferChanges, type StyleTransferGroup } from './style-transfer-values.js'
+import { styleTransferChanges, styleTransferGroup } from './style-transfer-values.js'
 
 interface IndexedTarget {
   node: ComponentNode
@@ -31,9 +31,15 @@ export function createStyleBrushModel(
   device: ResponsiveDevice,
   options: ComponentDisplayNameOptions = {},
 ) {
-  const snapshot = styleSnapshot(copied.name, copied.device, copied.values, copied.id)
-  const groups: readonly StyleTransferGroup[] = snapshot.groups
-  snapshot.selected = new Set(groups.filter((group) => copied.selected.has(group)))
+  const available = styleSnapshot(copied.name, copied.device, copied.values, copied.id)
+  const declarations = Object.entries(available.values).map(([key, value]) => ({
+    key,
+    value,
+    group: styleTransferGroup(key),
+  }))
+  let snapshot = scopedSnapshot(
+    new Set(declarations.filter(({ group }) => copied.selected.has(group)).map(({ key }) => key)),
+  )
   const scope = {
     ...options,
     acceptsBranch: (node: ComponentNode) => isCanvasPickableBranch(node, device),
@@ -44,6 +50,16 @@ export function createStyleBrushModel(
   const index = new Map<string, IndexedTarget>()
   let indexedTree: ComponentNode | undefined
   let scopeVersion = 0
+
+  function scopedSnapshot(keys: ReadonlySet<string>) {
+    const active = declarations.filter(({ key }) => keys.has(key))
+    return {
+      ...available,
+      values: Object.fromEntries(active.map(({ key, value }) => [key, value])),
+      selected: new Set(active.map(({ group }) => group)),
+      included: new Set(active.map(({ key }) => key)),
+    }
+  }
 
   function status(entry: IndexedTarget) {
     if (entry.scopeVersion !== scopeVersion) {
@@ -94,10 +110,16 @@ export function createStyleBrushModel(
   }
 
   return {
-    groups,
-    setGroups(selected: readonly StyleTransferGroup[]) {
+    groups: available.groups,
+    declarations,
+    get included(): ReadonlySet<string> {
+      return snapshot.included
+    },
+    setDeclarations(keys: ReadonlySet<string>) {
+      const next = scopedSnapshot(keys)
+      if (!next.included.size) return
       refresh()
-      snapshot.selected = new Set(groups.filter((group) => selected.includes(group)))
+      snapshot = next
       scopeVersion++
       updateReady(false)
     },

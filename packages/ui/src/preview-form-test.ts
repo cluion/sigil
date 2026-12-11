@@ -3,10 +3,12 @@ import { openCanvasDisclosures } from './canvas-visibility.js'
 import {
   attachmentDeliveryIssue,
   fileFormEncoding,
+  formSubmitters,
   isNativeSubmitter,
   readFormDelivery,
 } from './form-attachment-delivery.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { createPreviewFormComparison } from './preview-form-comparison.js'
 import {
   canRevealFormControl,
   formIssueLabel,
@@ -20,6 +22,7 @@ import {
   type ValidationReason,
 } from './preview-form-validation.js'
 import { activatePreviewButtonOnTap } from './preview-search-navigation.js'
+import { indexSubmissionFields, type FormOmissionReason } from './preview-form-submission-fields.js'
 
 const copy = {
   title: ['表單測試結果', 'Form test results'],
@@ -70,8 +73,21 @@ const copy = {
   deliveryInherited: ['表單設定', 'Form setting'],
   deliveryEditForm: ['開啟表單設定', 'Open form settings'],
   deliveryEditButton: ['開啟按鈕設定', 'Open button settings'],
+  compareSubmitters: ['比較送出按鈕', 'Compare submit buttons'],
+  currentSubmitter: ['本次測試', 'Current test'],
+  testSubmitter: ['試填', 'Test'],
+  testNamedSubmitter: ['以「{button}」試填', 'Test {button}'],
+  submitterPasses: ['目前欄位值可通過驗證。', 'Current field values pass validation.'],
+  submitterBlockedOne: ['會因 1 個欄位未通過驗證而停止。', 'Blocked by 1 invalid field.'],
+  submitterBlocked: ['會因 {count} 個欄位未通過驗證而停止。', 'Blocked by {count} invalid fields.'],
+  submitterIncludesFiles: ['包含所選附件內容。', 'Includes selected file contents.'],
+  submitterOmitsFiles: ['省略所選附件內容。', 'Omits selected file contents.'],
+  moreSubmitters: ['顯示更多送出按鈕', 'Show more submit buttons'],
+  unavailableSubmitter: ['這個送出按鈕目前無法試填。', 'This submit button is unavailable.'],
   inspectResult: ['查看「{name}」的欄位', 'Inspect fields for {name}'],
-  resultFields: ['使用這個提交名稱的欄位', 'Fields using this submission name'],
+  resultFields: ['這次以此名稱提交的欄位', 'Fields submitted under this name'],
+  omittedFields: ['未提交的欄位 · {count}', 'Omitted fields · {count}'],
+  moreOmitted: ['顯示更多未提交欄位', 'Show more omitted fields'],
   backToResults: ['返回提交結果', 'Back to results'],
   more: ['顯示更多欄位', 'Show more fields'],
   back: ['返回表單', 'Return to form'],
@@ -104,7 +120,14 @@ const reasonCopy = {
   rangeOverflow: ['輸入值高於允許的最大值。', 'The value is above the allowed maximum.'],
   stepMismatch: ['請選擇符合欄位間距的值。', 'Choose a value that matches the allowed increment.'],
 } as const satisfies Record<ValidationReason, readonly [string, string]>
-const messages = { ...copy, ...reasonCopy }
+const omissionCopy = {
+  noName: ['缺少提交名稱。', 'This field has no submission name.'],
+  disabled: ['此欄位已停用。', 'This field is disabled.'],
+  unchecked: ['此核取方塊未勾選。', 'This checkbox is unchecked.'],
+  noRadio: ['此單選題未選擇答案。', 'No answer was selected for this radio group.'],
+  noOption: ['沒有選到可提交的選項。', 'No eligible option was selected.'],
+} as const satisfies Record<FormOmissionReason, readonly [string, string]>
+const messages = { ...copy, ...reasonCopy, ...omissionCopy }
 
 const styles = `
 .sigil-preview-form-status,.sigil-preview-form-report {
@@ -158,6 +181,14 @@ const styles = `
   box-sizing:border-box; min-block-size:44px; padding:11px 8px; cursor:pointer; font-weight:600;
 }
 .sigil-preview-form-delivery summary:focus-visible { outline:2px solid var(--preview-form-focus); outline-offset:2px; }
+.sigil-preview-form-omissions {
+  margin-block-start:10px; border:1px solid var(--preview-form-line); border-radius:6px;
+}
+.sigil-preview-form-omissions summary {
+  box-sizing:border-box; min-block-size:44px; padding:11px 8px; cursor:pointer; font-weight:600;
+}
+.sigil-preview-form-omissions summary:focus-visible { outline:2px solid var(--preview-form-focus); outline-offset:2px; }
+.sigil-preview-form-omissions > button { margin:8px; }
 .sigil-preview-form-delivery summary small { margin-inline-start:8px; color:var(--preview-form-muted); font-weight:400; }
 .sigil-preview-form-delivery table { width:100%; border-collapse:collapse; table-layout:fixed; }
 .sigil-preview-form-delivery :is(th,td) { padding:6px 8px; vertical-align:top; overflow-wrap:anywhere; border-block-start:1px solid var(--preview-form-line); }
@@ -232,26 +263,46 @@ const styles = `
 .sigil-preview-form-report [data-edit-field] { font-size:13px; padding-inline:8px; }
 .sigil-preview-form-sample:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-block-end:10px;}
 .sigil-preview-form-sample small {flex:1 1 12rem;min-inline-size:0;color:var(--preview-form-muted);}
+.sigil-preview-form-comparison {margin-block:0 10px;}
+.sigil-preview-form-submitters ul {
+  display:grid;gap:8px;list-style:none;margin:0;padding:0 8px 8px;
+}
+.sigil-preview-form-submitters li {
+  display:grid;gap:5px;min-inline-size:0;padding:8px;
+  border:1px solid var(--preview-form-line);border-radius:6px;
+}
+.sigil-preview-form-submitters li[data-current] {
+  background:var(--sigil-color-accent-soft,var(--chrome-tint,#64748b1a));
+}
+.sigil-preview-form-submitters header {display:flex;gap:4px 8px;align-items:baseline;flex-wrap:wrap;}
+.sigil-preview-form-submitters h3 {margin:0;font-size:inherit;overflow-wrap:anywhere;}
+.sigil-preview-form-submitters :is(p,small) {margin:0;color:var(--preview-form-muted);}
+.sigil-preview-form-submitters bdi,.sigil-preview-form-submitters code {overflow-wrap:anywhere;}
+.sigil-preview-form-submitters li button {justify-self:start;min-inline-size:44px;}
+.sigil-preview-form-submitters > button {margin:0 8px 8px;}
+@media (min-width:600px) {
+  .sigil-preview-form-submitters ul {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .sigil-preview-form-submitters li {grid-template-rows:auto 1fr auto;}
+}
+.sigil-preview-form-comparison-tools {display:flex;flex-wrap:wrap;gap:6px;}
+.sigil-preview-form-comparison [role=status] {color:var(--preview-form-muted);margin-block:4px;}
+.sigil-preview-form-comparison details {margin-block-start:6px;border:1px solid var(--preview-form-line);border-radius:6px;}
+.sigil-preview-form-comparison summary {box-sizing:border-box;min-block-size:44px;padding:11px 8px;font-weight:600;cursor:pointer;}
+.sigil-preview-form-comparison summary:focus-visible {outline:2px solid var(--preview-form-focus);outline-offset:-2px;}
+.sigil-preview-form-comparison details p {margin:0;padding:0 8px 8px;color:var(--preview-form-muted);}
+.sigil-preview-form-comparison table {inline-size:100%;table-layout:fixed;border-collapse:collapse;}
+.sigil-preview-form-comparison :is(th,td) {padding:6px 8px;border-block-start:1px solid var(--preview-form-line);text-align:start;vertical-align:top;overflow-wrap:anywhere;}
+.sigil-preview-form-comparison th:first-child {inline-size:42%;}
+.sigil-preview-form-comparison details button {margin:8px;}
+@media (max-width:480px) {
+  .sigil-preview-form-comparison th:first-child {inline-size:30%;}
+  .sigil-preview-form-comparison :is(th,td) {padding-inline:5px;}
+}
 `
 
 type Row = { name: string } & (
   { kind: 'text' | 'file'; value: string } | { kind: 'masked' | 'blank' | 'noFile' }
 )
-
-function indexResultFields(frame: Document, form: HTMLFormElement, submitter: HTMLElement | null) {
-  const byName = new Map<string, NativeFormControl[]>()
-  for (const field of nativeFormControls(frame, form)) {
-    const { type, name } = field
-    if (!name || type === 'hidden' || type === 'password' || type === 'reset' || type === 'button')
-      continue
-    if (type === 'submit' && field !== submitter) continue
-    if (type === 'radio' && !(field as HTMLInputElement).checked) continue
-    const peers = byName.get(name)
-    if (peers) peers.push(field)
-    else byName.set(name, [field])
-  }
-  return byName
-}
 
 function readPreviewValues(frame: Document, form: HTMLFormElement, submitter: HTMLElement | null) {
   const masked = new Set<string>()
@@ -353,6 +404,16 @@ export function createPreviewFormTest({
   activatePreviewButtonOnTap(openSubmission)
   attachmentNotice.append(attachmentMessage, openSubmission)
   const values = doc.createElement('dl')
+  const omissions = doc.createElement('details')
+  omissions.className = 'sigil-preview-form-omissions'
+  omissions.hidden = true
+  const omissionSummary = doc.createElement('summary')
+  const omissionList = doc.createElement('ol')
+  omissionList.setAttribute('role', 'list')
+  const moreOmitted = doc.createElement('button')
+  moreOmitted.type = 'button'
+  activatePreviewButtonOnTap(moreOmitted)
+  omissions.append(omissionSummary, omissionList, moreOmitted)
   const fields = doc.createElement('ol')
   fields.setAttribute('role', 'list')
   const footer = doc.createElement('footer')
@@ -375,6 +436,17 @@ export function createPreviewFormTest({
   sampleHint.id = title.id + '-sample-hint'
   fillSamples.setAttribute('aria-describedby', sampleHint.id)
   sampleTools.append(fillSamples, sampleHint)
+  const comparison = createPreviewFormComparison(doc, i18n)
+  const submitterReview = doc.createElement('details')
+  submitterReview.className = 'sigil-preview-form-delivery sigil-preview-form-submitters'
+  submitterReview.hidden = true
+  const submitterSummary = doc.createElement('summary')
+  const submitterList = doc.createElement('ul')
+  submitterList.setAttribute('role', 'list')
+  const moreSubmitters = doc.createElement('button')
+  moreSubmitters.type = 'button'
+  activatePreviewButtonOnTap(moreSubmitters)
+  submitterReview.append(submitterSummary, submitterList, moreSubmitters)
   const reportBody = doc.createElement('div')
   reportBody.className = 'sigil-preview-form-report-body'
   reportBody.append(
@@ -384,7 +456,10 @@ export function createPreviewFormTest({
     sampleTools,
     attachmentNotice,
     delivery,
+    submitterReview,
+    comparison.el,
     values,
+    omissions,
     fields,
   )
   dialog.append(reportBody, footer)
@@ -392,14 +467,18 @@ export function createPreviewFormTest({
   else host.append(style, notice, dialog)
 
   const batchSize = 24
+  const submitterPageSize = 8
   let limit = batchSize
+  let omissionLimit = batchSize
+  let submitterLimit = submitterPageSize
   let rows: Row[] = []
   let submission:
     | {
         form: HTMLFormElement
-        byName: ReturnType<typeof indexResultFields>
+        fields: ReturnType<typeof indexSubmissionFields>
         issue?: 'get' | 'encoding'
         submitter: HTMLElement | null
+        selectedFile: boolean
         buttonIssue: boolean
         delivery: ReturnType<typeof readFormDelivery>
       }
@@ -408,7 +487,7 @@ export function createPreviewFormTest({
   let frame: Document | null = null
   let returnTarget: HTMLElement | null = null
   let problem: { form: HTMLFormElement; issues: PreviewFormIssue[] } | undefined
-  let pending: { form: HTMLFormElement; timer: number } | undefined
+  let pending: { form: HTMLFormElement; timer: number; openReview?: boolean } | undefined
   let reviewing = false
   let failed = false
 
@@ -480,9 +559,12 @@ export function createPreviewFormTest({
     title.textContent = t('reviewFields')
     summary.textContent = issueCount()
     values.hidden = true
+    omissions.hidden = true
     fields.hidden = false
     attachmentNotice.hidden = true
     delivery.hidden = true
+    comparison.el.hidden = true
+    renderSubmitterReview()
     back.textContent = t('close')
     renderReset(problem?.form)
     const issues = problem?.issues ?? []
@@ -536,7 +618,7 @@ export function createPreviewFormTest({
   }
 
   function resultFields(name: string) {
-    return (submission?.byName.get(name) ?? []).filter(
+    return (submission?.fields.byName.get(name) ?? []).filter(
       (field) =>
         field.form === submission?.form && field.name === name && canRevealFormControl(field),
     )
@@ -560,8 +642,11 @@ export function createPreviewFormTest({
     summary.textContent = candidates.length ? t('resultFields') : t('unavailable')
     sampleTools.hidden = true
     values.hidden = true
+    omissions.hidden = true
     attachmentNotice.hidden = true
     delivery.hidden = true
+    comparison.el.hidden = true
+    submitterReview.hidden = true
     fields.hidden = candidates.length === 0
     back.textContent = t('backToResults')
     renderReset()
@@ -611,6 +696,59 @@ export function createPreviewFormTest({
     reportBody.scrollTop = scrollTop
   }
 
+  function renderOmissions() {
+    if (!submission) return
+    const report = submission
+    const entries = report.fields.omissions
+    omissions.hidden = !entries.length
+    omissionSummary.textContent = t('omittedFields').replace('{count}', String(entries.length))
+    moreOmitted.textContent = t('moreOmitted')
+    moreOmitted.hidden = omissionLimit >= entries.length
+    const items = doc.createDocumentFragment()
+    for (const { field, reason, radioGroup } of entries.slice(0, omissionLimit)) {
+      const row = doc.createElement('li')
+      const name = doc.createElement('bdi')
+      name.textContent =
+        nativeFormControlLabel(field, radioGroup) || field.name || t('unnamedField')
+      const note = doc.createElement('span')
+      note.textContent = t(reason)
+      const available = () =>
+        dialog.open &&
+        !reviewing &&
+        !inspected &&
+        submission === report &&
+        field.form === report.form
+      if (canRevealFormControl(field)) {
+        const jump = doc.createElement('button')
+        jump.type = 'button'
+        name.id = `sigil-omitted-field-${createId()}`
+        note.id = name.id + '-reason'
+        jump.setAttribute('aria-labelledby', name.id)
+        jump.setAttribute('aria-describedby', note.id)
+        jump.append(name, note)
+        activatePreviewButtonOnTap(jump)
+        jump.addEventListener('click', () => {
+          if (!active() || !available() || !canRevealFormControl(field)) return
+          closeReport(false)
+          focusField(field, false, true)
+        })
+        row.append(jump)
+      } else {
+        const description = doc.createElement('span')
+        description.dataset.unavailable = ''
+        description.append(name, note)
+        row.append(description)
+      }
+      const edit = settingsButton(field, report.form, name.textContent, available)
+      if (edit) {
+        row.dataset.editable = ''
+        row.append(edit)
+      }
+      items.append(row)
+    }
+    omissionList.replaceChildren(items)
+  }
+
   function renderReport() {
     title.textContent = t('title')
     sampleTools.hidden = true
@@ -658,7 +796,15 @@ export function createPreviewFormTest({
     openSubmission.textContent = t(button ? 'editSubmitButton' : 'editSubmission')
     openSubmission.hidden = !button && (!submission || !editSubmission?.available(submission.form))
     renderDelivery(!!issue && !openSubmission.hidden, !!button)
+    if (submission)
+      comparison.show(
+        Element.prototype.getAttribute.call(submission.form, 'data-sigil-id'),
+        rows,
+        submission.delivery,
+      )
+    renderSubmitterReview()
     values.replaceChildren(items)
+    renderOmissions()
     more.textContent = t('more')
     more.hidden = limit >= rows.length
     back.textContent = t('back')
@@ -730,6 +876,138 @@ export function createPreviewFormTest({
     if (submission?.buttonIssue) return editableDeliveryButton()
   }
 
+  function closesDialog(
+    form: HTMLFormElement,
+    method: ReturnType<typeof readFormDelivery>['method'],
+  ) {
+    return method === 'dialog' && !!Element.prototype.closest.call(form, 'dialog')
+  }
+
+  function renderSubmitterReview() {
+    const result = submission
+    const form = result?.form ?? (reviewing ? problem?.form : undefined)
+    const source = frame
+    if (
+      !form ||
+      !source?.defaultView?.HTMLFormElement.prototype.requestSubmit ||
+      !source.contains(form)
+    ) {
+      submitterReview.hidden = true
+      return
+    }
+    const alternatives = formSubmitters(source, form).flatMap((button) => {
+      if (button === result?.submitter || !canRevealFormControl(button)) return []
+      const route = readFormDelivery(form, button)
+      return closesDialog(form, route.method) ? [] : [{ button, route }]
+    })
+    submitterSummary.textContent = t('compareSubmitters')
+    submitterReview.hidden = alternatives.length < (result ? 1 : 2)
+    if (submitterReview.hidden || !submitterReview.open) {
+      submitterList.replaceChildren()
+      return
+    }
+
+    const choices = result
+      ? [{ button: null, route: result.delivery }, ...alternatives]
+      : alternatives
+    const issueCount = result ? readFormIssues(source, form).length : (problem?.issues.length ?? 0)
+    const selectedFile =
+      result?.selectedFile ??
+      nativeFormControls(source, form).some(
+        (field) =>
+          field.localName === 'input' &&
+          field.type === 'file' &&
+          field.name &&
+          !field.matches(':disabled') &&
+          !field.closest('datalist') &&
+          (field as HTMLInputElement).files?.length,
+      )
+    const validation =
+      issueCount === 0
+        ? t('submitterPasses')
+        : issueCount === 1
+          ? t('submitterBlockedOne')
+          : t('submitterBlocked').replace('{count}', String(issueCount))
+    const names = choices.map(
+      ({ route }) => (route.buttonLabel ?? t('deliveryForm')) || t('deliveryUnnamedButton'),
+    )
+    const totals = new Map<string, number>()
+    const seen = new Map<string, number>()
+    for (const name of names) totals.set(name, (totals.get(name) ?? 0) + 1)
+    const cards = choices.slice(0, submitterLimit).map(({ button, route }, index) => {
+      const card = doc.createElement('li')
+      const header = doc.createElement('header')
+      const heading = doc.createElement('h3')
+      const label = doc.createElement('bdi')
+      const name = names[index]!
+      const occurrence = (seen.get(name) ?? 0) + 1
+      seen.set(name, occurrence)
+      label.textContent = (totals.get(name) ?? 0) > 1 ? `${name} (${occurrence})` : name
+      heading.append(label)
+      const method = doc.createElement('small')
+      method.textContent =
+        route.method === 'dialog' ? t('deliveryDialog') : route.method.toUpperCase()
+      header.append(heading, method)
+      const facts = doc.createElement('div')
+      if (route.method !== 'dialog') {
+        const destination = doc.createElement('p')
+        const url = doc.createElement('bdi')
+        url.textContent = route.action || t('deliveryCurrentPage')
+        destination.append(t('deliveryAction'), ' · ', url)
+        facts.append(destination)
+      }
+      if (route.method === 'post') {
+        const encoding = doc.createElement('p')
+        encoding.textContent = route.encoding
+        facts.append(encoding)
+      }
+      const status = doc.createElement('p')
+      status.textContent = route.skipValidation ? t('deliverySkipValidation') : validation
+      facts.append(status)
+      if (selectedFile && route.method !== 'dialog') {
+        const files = doc.createElement('p')
+        files.textContent = t(
+          attachmentDeliveryIssue(route.method, route.encoding, {})
+            ? 'submitterOmitsFiles'
+            : 'submitterIncludesFiles',
+        )
+        facts.append(files)
+      }
+      card.append(header, facts)
+      if (button) {
+        const test = doc.createElement('button')
+        test.type = 'button'
+        test.textContent = t('testSubmitter')
+        test.setAttribute(
+          'aria-label',
+          t('testNamedSubmitter').replace('{button}', () => label.textContent!),
+        )
+        activatePreviewButtonOnTap(test)
+        test.addEventListener('click', () => testOtherButton(form, button))
+        card.append(test)
+      } else {
+        card.dataset.current = ''
+        const current = doc.createElement('small')
+        current.textContent = t('currentSubmitter')
+        card.append(current)
+      }
+      return card
+    })
+    submitterList.replaceChildren(...cards)
+    moreSubmitters.hidden = submitterLimit >= choices.length
+    moreSubmitters.textContent = t('moreSubmitters')
+  }
+
+  submitterReview.addEventListener('toggle', () => {
+    if (submitterReview.open) renderSubmitterReview()
+  })
+  moreSubmitters.addEventListener('click', () => {
+    const next = submitterLimit
+    submitterLimit += submitterPageSize
+    renderSubmitterReview()
+    submitterList.children[next]?.querySelector('button')?.focus()
+  })
+
   function closeReport(restore: boolean) {
     const focus = returnTarget
     const wasReviewing = reviewing
@@ -738,11 +1016,18 @@ export function createPreviewFormTest({
     if (dialog.open) dialog.close()
     rows = []
     submission = undefined
+    comparison.close()
     delivery.open = false
     deliveryRows.replaceChildren()
+    submitterLimit = submitterPageSize
+    submitterReview.open = false
+    submitterReview.hidden = true
+    submitterList.replaceChildren()
     inspected = undefined
     summary.textContent = ''
     values.replaceChildren()
+    omissions.hidden = true
+    omissionList.replaceChildren()
     fields.replaceChildren()
     if (restore && wasReviewing && problem) review.focus({ preventScroll: true })
     else if (restore && focus) focusField(focus, true)
@@ -783,9 +1068,11 @@ export function createPreviewFormTest({
     if (pending?.form === form) return
     clearPending()
     const timer = doc.defaultView!.setTimeout(() => {
+      const openReview = pending?.openReview
       pending = undefined
       if (!frame?.contains(form) || !active()) return
       refreshProblem(form)
+      if (openReview) openIssueReview()
     }, 0)
     pending = { form, timer }
   }
@@ -798,14 +1085,15 @@ export function createPreviewFormTest({
       break
     }
   })
-  review.addEventListener('click', () => {
+  function openIssueReview() {
     if (!problem || dialog.open || !active()) return
     reviewing = true
     limit = batchSize
     renderIssues()
     dialog.showModal()
     reportBody.scrollTop = 0
-  })
+  }
+  review.addEventListener('click', openIssueReview)
 
   function refreshProblem(form: HTMLFormElement) {
     if (!frame) return
@@ -841,7 +1129,7 @@ export function createPreviewFormTest({
       return
     const { submitter } = event
     const route = readFormDelivery(form, submitter)
-    if (route.method === 'dialog' && Element.prototype.closest.call(form, 'dialog')) return
+    if (closesDialog(form, route.method)) return
     event.preventDefault()
     event.stopImmediatePropagation()
     if (!active()) return
@@ -856,11 +1144,12 @@ export function createPreviewFormTest({
       rows = result.rows
       submission = {
         form,
-        byName: indexResultFields(source, form, submitter),
+        fields: indexSubmissionFields(source, form, submitter),
         issue: result.selectedFile
           ? attachmentDeliveryIssue(route.method, route.encoding, {})
           : undefined,
         submitter,
+        selectedFile: result.selectedFile,
         buttonIssue:
           result.selectedFile &&
           !!attachmentDeliveryIssue('post', fileFormEncoding, route.override),
@@ -874,6 +1163,8 @@ export function createPreviewFormTest({
       source.removeEventListener('formdata', ignoreFormData, true)
     }
     limit = batchSize
+    omissionLimit = batchSize
+    omissions.open = !rows.length
     returnTarget = submitter ?? (source.activeElement as HTMLElement | null)
     renderReport()
     dialog.showModal()
@@ -904,14 +1195,66 @@ export function createPreviewFormTest({
     if (button) editSubmitButton?.open(submission.form, button)
   })
 
-  more.addEventListener('click', () => {
-    const firstNewRow = limit
-    limit += batchSize
-    if (reviewing) renderIssues()
-    else if (inspected) renderInspection()
-    else renderReport()
-    const next = (reviewing || inspected ? fields : values).children[firstNewRow] as
-      HTMLElement | undefined
+  function retest(
+    form: HTMLFormElement,
+    submitter: HTMLElement | null | undefined,
+    fromReport = false,
+  ) {
+    const source = frame
+    const requestSubmit = source?.defaultView?.HTMLFormElement.prototype.requestSubmit
+    if (!requestSubmit || !active() || !source?.contains(form) || submitter === undefined)
+      return false
+    if (
+      submitter &&
+      (!isNativeSubmitter(submitter) ||
+        submitter.form !== form ||
+        submitter.matches(':disabled') ||
+        submitter.closest('datalist'))
+    )
+      return false
+    if (closesDialog(form, readFormDelivery(form, submitter).method)) return false
+    if (fromReport) {
+      closeReport(false)
+      if (source !== frame || !active() || !source.contains(form)) return false
+    }
+    requestSubmit.call(form, submitter ?? undefined)
+    if (fromReport && pending?.form === form) pending.openReview = true
+    return true
+  }
+
+  function testOtherButton(form: HTMLFormElement, button: HTMLButtonElement | HTMLInputElement) {
+    if (
+      (submission?.form ?? (reviewing ? problem?.form : undefined)) !== form ||
+      !dialog.open ||
+      inspected ||
+      !active()
+    )
+      return
+    const previousLimit = submitterLimit
+    if (canRevealFormControl(button) && retest(form, button, true)) {
+      if (dialog.open && submission?.submitter === button) {
+        submitterLimit = previousLimit
+        submitterReview.open = !submitterReview.hidden
+        if (submitterReview.open) {
+          renderSubmitterReview()
+          submitterSummary.focus()
+        }
+      }
+      return
+    }
+    if (!dialog.open) {
+      failed = true
+      renderStatus()
+      return
+    }
+    renderSubmitterReview()
+    reportNotice.textContent = t('unavailableSubmitter')
+    reportNotice.hidden = false
+    ;(submitterReview.hidden ? title : submitterSummary).focus()
+  }
+
+  function focusReportItem(list: HTMLElement, index: number) {
+    const next = list.children[index] as HTMLElement | undefined
     if (next) {
       const button = next.querySelector('button')
       if (button) {
@@ -921,6 +1264,20 @@ export function createPreviewFormTest({
       next.tabIndex = -1
       next.focus()
     }
+  }
+  more.addEventListener('click', () => {
+    const firstNewRow = limit
+    limit += batchSize
+    if (reviewing) renderIssues()
+    else if (inspected) renderInspection()
+    else renderReport()
+    focusReportItem(reviewing || inspected ? fields : values, firstNewRow)
+  })
+  moreOmitted.addEventListener('click', () => {
+    const firstNewRow = omissionLimit
+    omissionLimit += batchSize
+    renderOmissions()
+    focusReportItem(omissionList, firstNewRow)
   })
   fillSamples.addEventListener('click', () => {
     const source = frame
@@ -1016,6 +1373,7 @@ export function createPreviewFormTest({
   function bind(next: Document | null) {
     if (frame === next) return
     clear()
+    comparison.clearBaselines()
     frame?.removeEventListener('submit', onSubmit, true)
     frame?.removeEventListener('invalid', onInvalid, true)
     frame?.removeEventListener('input', onInput, true)
@@ -1038,27 +1396,8 @@ export function createPreviewFormTest({
   return {
     bind,
     clear,
-    retest(form: HTMLFormElement, submitter: HTMLElement | null | undefined) {
-      const view = frame?.defaultView
-      const requestSubmit = view?.HTMLFormElement.prototype.requestSubmit
-      if (!requestSubmit || !active() || !frame?.contains(form) || submitter === undefined)
-        return false
-      if (
-        submitter &&
-        (!isNativeSubmitter(submitter) ||
-          submitter.form !== form ||
-          submitter.matches(':disabled') ||
-          submitter.closest('datalist'))
-      )
-        return false
-      if (
-        readFormDelivery(form, submitter).method === 'dialog' &&
-        Element.prototype.closest.call(form, 'dialog')
-      )
-        return false
-      requestSubmit.call(form, submitter ?? undefined)
-      return true
-    },
+    clearBaselines: comparison.clearBaselines,
+    retest,
     resume(form: HTMLFormElement, target: NativeFormControl | null) {
       if (!active() || !frame?.contains(form)) return false
       refreshProblem(form)

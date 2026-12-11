@@ -12,6 +12,7 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import { eventAgendaItemLabel, isEventAgendaList } from './event-agenda-fields.js'
+import { findComponentPath } from './component-path.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { listItemContent } from './native-list.js'
 import {
@@ -36,15 +37,20 @@ import {
 import { normalizeSearchText, searchExcerpt } from './search-excerpt.js'
 import { createGalleryPhotos } from './template-gallery-photos.js'
 import { isTransferableSibling, type SiblingBatch } from './sibling-transfer.js'
-import { openReorderPreview } from './reorder-preview.js'
+import { openReorderPreview, type ReorderPreviewView } from './reorder-preview.js'
 import { activatePreviewButtonOnTap } from './preview-search-navigation.js'
+import {
+  summaryVisibility,
+  templateCardSummary,
+  type SummaryVisibility,
+} from './template-card-summary.js'
 
 interface ReorderDialogOptions {
   engine: Engine
   id: string
   batch?: SiblingBatch
   albumPhoto?: { imageId: string; figureId: string }
-  section?: { headingId: string; selectionId: string }
+  section?: { headingId: string; selectionId: string; keepSelection?: boolean }
   formFields?: {
     formId: string
     read(root: ComponentNode): ReadonlyMap<string, string> | undefined
@@ -93,6 +99,11 @@ const captions = {
   multiple: ['多選移動', 'Select multiple'],
   clear: ['清除選取', 'Clear selection'],
   select_matches: ['選取相符項目', 'Select matches'],
+  show_selected: ['只看已選', 'Show selected'],
+  back_to_search: ['返回搜尋', 'Back to search'],
+  selected_hint: ['點選或按空白鍵可取消選取。', 'Click or press Space to deselect an item.'],
+  selected_empty: ['目前沒有已選項目。', 'Nothing is selected.'],
+  outside_search: ['{n} 項在搜尋範圍外', '{n} outside search'],
   range_from: ['從此項連選', 'Select range from here'],
   cancel_range: ['取消連選', 'Cancel range'],
   range_end: [
@@ -130,14 +141,21 @@ const captions = {
   swapped: ['已交換兩項的位置。', 'Swapped the two selected positions.'],
   reversed: ['已反轉 {n} 個所選項目的順序。', 'Reversed the order of {n} selected items.'],
   sort_name: ['依名稱排序', 'Sort by name'],
+  sort_items: ['預排順序', 'Sort items'],
+  sort_by: ['排序依據', 'Sort by'],
+  sort_key_name: ['圖層名稱', 'Layer name'],
+  sort_key_content: ['內容摘要', 'Content summary'],
   sort_ascending: ['名稱遞增', 'Name ascending'],
   sort_descending: ['名稱遞減', 'Name descending'],
+  sort_content_ascending: ['內容遞增', 'Content ascending'],
+  sort_content_descending: ['內容遞減', 'Content descending'],
   sort_selection: ['只排序已勾選的 {n} 項。', 'Sort the {n} selected items.'],
   sort_region: [
     '排序目前未鎖定區段的 {n} 項。',
     'Sort the {n} items in the current unlocked range.',
   ],
   sorted: ['已依名稱排序 {n} 項。', 'Sorted {n} items by name.'],
+  sorted_content: ['已依內容摘要預排 {n} 項。', 'Sorted {n} items by content summary.'],
   sorted_already: ['目前順序已符合。', 'The items are already in this order.'],
   first: ['移到開頭', 'Move to start'],
   to_position: ['移至第幾項', 'Move to position'],
@@ -205,16 +223,17 @@ ${reorderDragStyles}
 .sigil-reorder-heading,.sigil-reorder-details { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; }
 .sigil-reorder-heading { justify-content:space-between; }
 .sigil-reorder-details .sigil-reorder-context { flex:1 1 auto; }
+.sigil-reorder-details [data-outside-search] { color:var(--ro-muted);font-size:.875em; }
 .sigil-reorder-range-note { flex:1 0 100%; color:var(--ro-accent); }
 .sigil-reorder-list [data-range-start] { box-shadow:inset 3px 0 var(--ro-accent); }
 .sigil-reorder-dialog button[aria-pressed=true] { color:var(--ro-accent); border-color:var(--ro-accent); background:var(--ro-soft); }
 .sigil-reorder-context,.sigil-reorder-lock-hint { color:var(--ro-muted); }
-.sigil-reorder-dialog :is(button,input) { box-sizing:border-box; min-block-size:44px; min-inline-size:0; padding:6px 10px;
+.sigil-reorder-dialog :is(button,input,select) { box-sizing:border-box; min-block-size:44px; min-inline-size:0; padding:6px 10px;
   color:inherit; background:var(--ro-bg); border:1px solid var(--ro-rule); border-radius:6px; font:inherit; }
 .sigil-reorder-dialog input { inline-size:100%; font-size:1rem; }
 .sigil-reorder-dialog button { cursor:pointer; }
 .sigil-reorder-dialog button:disabled { opacity:.5; cursor:default; }
-.sigil-reorder-dialog :is(button,input,[role=listbox]):focus-visible { outline:2px solid var(--sigil-color-focus,var(--ro-accent)); outline-offset:2px; }
+.sigil-reorder-dialog :is(button,input,select,[role=listbox]):focus-visible { outline:2px solid var(--sigil-color-focus,var(--ro-accent)); outline-offset:2px; }
 .sigil-reorder-list { --reorder-accent:var(--ro-accent);--reorder-muted:var(--ro-muted);--reorder-hover:var(--ro-soft);
   border:1px solid var(--ro-rule); border-radius:7px; max-block-size:min(38dvh,18rem); overflow:auto; overscroll-behavior:contain; }
 .sigil-reorder-list [role=option] { display:flex; box-sizing:border-box; align-items:center; gap:10px; min-block-size:44px; padding:6px 10px;
@@ -246,6 +265,8 @@ ${reorderDragStyles}
 .sigil-reorder-sort summary {min-block-size:44px;align-content:center;cursor:pointer;}
 .sigil-reorder-sort summary:focus-visible {outline:2px solid var(--ro-accent);outline-offset:2px;}
 .sigil-reorder-sort p {color:var(--ro-muted);}
+.sigil-reorder-sort label:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-block:6px;}
+.sigil-reorder-sort select {height:44px;max-inline-size:100%;}
 .sigil-reorder-sort-actions {display:flex;flex-wrap:wrap;gap:6px;margin-block:6px 8px;}
 .sigil-reorder-sort-actions button {flex:1 1 auto;overflow-wrap:anywhere;}
 .sigil-reorder-position { display:grid; grid-template-columns:auto minmax(0,1fr) auto; gap:6px; align-items:center; }
@@ -282,6 +303,7 @@ ${reorderDragStyles}
   .sigil-reorder-long .sigil-reorder-list { max-block-size:clamp(98px,calc(100dvh - 406px),154px); }
   .sigil-reorder-multiple .sigil-reorder-body { grid-auto-rows:max-content; align-content:start; }
   .sigil-reorder-multiple .sigil-reorder-list[data-three-rows] { min-block-size:134px; max-block-size:clamp(134px,28dvh,180px); }
+  .sigil-reorder-multiple[data-selected-only] .sigil-reorder-list[data-three-rows] { max-block-size:clamp(180px,32dvh,220px); }
   .sigil-reorder-long .sigil-reorder-moves { gap:4px; }
   .sigil-reorder-long .sigil-reorder-position { grid-template-columns:minmax(0,1fr) minmax(5.5rem,.9fr) auto; }
 }
@@ -299,18 +321,28 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     (origin && !origin.isConnected) ||
     origin?.closest('[inert]') ||
     trigger?.closest('[inert]') ||
-    ((albumPhoto || batch || formFields) &&
+    ((albumPhoto || batch || formFields || section?.keepSelection) &&
       trigger?.closest('[hidden],.sigil-app[data-mode=preview],.sigil-sdk[data-preview]'))
-  const selectionId =
+  const anchorId =
     batch?.anchorId ?? section?.selectionId ?? albumPhoto?.imageId ?? formFields?.formId ?? id
+  const selectionId = section?.keepSelection ? engine.getSelection() : anchorId
   const blockedChild = (child: ComponentNode, parent: ComponentNode) =>
     batch ? !isTransferableSibling(parent, child) : !!child.locked
+  const device = opts.device ?? 'desktop'
   function readScope(root: ComponentNode) {
     const scope = section
       ? readSectionReorderScope(root, section.headingId, section.selectionId, richText, registry)
       : readReorderScope(root, id, richText, registry)
     if (scope?.container.id !== id) return null
-    if (!formFields) return { ...scope, formLabels: undefined }
+    if (!formFields) {
+      let contentVisibility: SummaryVisibility | undefined
+      if (!section && !albumPhoto) {
+        contentVisibility = { devices: [device], textDevices: [device] }
+        for (const node of findComponentPath(root, id))
+          contentVisibility = summaryVisibility(node, contentVisibility)
+      }
+      return { ...scope, formLabels: undefined, contentVisibility }
+    }
     const formLabels = formFields.read(root)
     if (!formLabels) return null
     const children = scope.children.map((child) =>
@@ -318,7 +350,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     )
     if (!children.some((child, i) => i > 0 && !child.locked && !children[i - 1]!.locked))
       return null
-    return { ...scope, children, formLabels }
+    return { ...scope, children, formLabels, contentVisibility: undefined }
   }
   function ownsPhoto(root: ComponentNode) {
     if (!albumPhoto) return true
@@ -377,6 +409,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       (child, i) => !child.locked && scope.children[i + 1] && !scope.children[i + 1]!.locked,
     )!.id
   let multiple = !!batch
+  let selectedOnly = false
   let anchor = selected
   let rangeBase: Set<string> | undefined
   let awaitingEnd = false
@@ -390,6 +423,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   let dirty = false
   let frameRisk = false
   let visualPreview: ReturnType<typeof openReorderPreview> | undefined
+  let previewView: ReorderPreviewView | undefined
   const events = new AbortController()
   const { signal } = events
   const dialog = doc.createElement('dialog')
@@ -445,6 +479,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   pages.append(prev, pageRange, next)
   const toggle = button('multiple', () => {
     multiple = !multiple
+    selectedOnly = false
     marked.clear()
     if (multiple && selected && !locked.has(selected)) marked.add(selected)
     if (
@@ -456,9 +491,9 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       search.value
     ) {
       search.value = ''
-      filter()
     }
     resetAnchor()
+    filter()
     position.value = ''
     renderList(multiple)
     list.focus({ preventScroll: true })
@@ -466,11 +501,15 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   const clear = button('clear', () => {
     marked.clear()
     resetAnchor()
+    if (selectedOnly) filter()
     position.value = ''
     renderList(true)
-    list.focus({ preventScroll: true })
+    ;(selectedOnly ? reviewSelection : list).focus({ preventScroll: true })
   })
   const pickMatches = button('select_matches', selectMatches)
+  const reviewSelection = button('show_selected', toggleSelectedOnly)
+  const outsideSearch = doc.createElement('small')
+  outsideSearch.setAttribute('data-outside-search', '')
   const rangeFrom = button('range_from', () => {
     if (awaitingEnd) resetAnchor()
     else if (selectable(selected)) {
@@ -486,7 +525,16 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   rangeNote.className = 'sigil-reorder-range-note'
   rangeNote.setAttribute('aria-live', 'polite')
   heading.append(title, toggle)
-  details.append(context, count, rangeFrom, pickMatches, clear, rangeNote)
+  details.append(
+    context,
+    count,
+    reviewSelection,
+    rangeFrom,
+    pickMatches,
+    clear,
+    outsideSearch,
+    rangeNote,
+  )
   const moves = doc.createElement('div')
   moves.className = 'sigil-reorder-moves'
   const directions = ['earlier', 'later', 'first', 'last'] as const
@@ -500,12 +548,22 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   sorting.className = 'sigil-reorder-sort'
   const sortSummary = doc.createElement('summary')
   const sortScope = doc.createElement('p')
+  const sortField = doc.createElement('label')
+  const sortFieldCaption = doc.createElement('span')
+  const sortBy = doc.createElement('select')
+  const byName = doc.createElement('option')
+  const byContent = doc.createElement('option')
+  byName.value = 'name'
+  byContent.value = 'content'
+  sortBy.append(byName, byContent)
+  sortField.append(sortFieldCaption, sortBy)
   const sortActions = doc.createElement('div')
   sortActions.className = 'sigil-reorder-sort-actions'
-  const ascending = button('sort_ascending', () => sortNames(1))
-  const descending = button('sort_descending', () => sortNames(-1))
+  const ascending = button('sort_ascending', () => sortItems(1))
+  const descending = button('sort_descending', () => sortItems(-1))
+  sortBy.addEventListener('change', labelSortButtons, { signal })
   sortActions.append(ascending, descending)
-  sorting.append(sortSummary, sortScope, sortActions)
+  sorting.append(sortSummary, sortScope, sortField, sortActions)
   const exact = doc.createElement('div')
   exact.className = 'sigil-reorder-position'
   const exactLabel = doc.createElement('label')
@@ -545,7 +603,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   preview.className = 'sigil-reorder-open-preview'
   preview.setAttribute('aria-haspopup', 'dialog')
   activatePreviewButtonOnTap(preview)
-  const apply = button('apply', submit)
+  const apply = button('apply', () => submit())
   apply.className = 'sigil-reorder-apply'
   footer.append(frameNotice, preview, draftActions, cancel, apply)
   body.append(
@@ -566,7 +624,8 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   doc.body.append(dialog)
 
   const labels = new Map<string, string>()
-  const sectionDetails = new Map<string, string>()
+  const rowDetails = new Map<string, string>()
+  const contentTitles = new Map<string, string>()
   const searchKeys = new Map<string, string>()
   const photos = new Map<string, ReorderPhotoRow>()
   const thumbnails = new Map<string, HTMLElement>()
@@ -583,7 +642,8 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   }
   function indexLabels() {
     labels.clear()
-    sectionDetails.clear()
+    rowDetails.clear()
+    contentTitles.clear()
     photos.clear()
     searchKeys.clear()
     const agenda = isEventAgendaList(scope.container)
@@ -604,14 +664,27 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
               : 'section_contents',
         ).replace('{count}', String(count))
         labels.set(child.id, name)
-        sectionDetails.set(child.id, sample ? `${detail} · ${sample}` : detail)
+        rowDetails.set(child.id, sample ? `${detail} · ${sample}` : detail)
         searchKeys.set(child.id, normalizeSearchText(`${name} ${sample}`))
         continue
       }
       const photo = describeReorderPhoto(child, { richText, registry }, t)
       if (!photo) {
         labels.set(child.id, name)
-        searchKeys.set(child.id, normalizeSearchText(name + ' ' + child.id))
+        const content =
+          child.children?.length && scope.contentVisibility
+            ? templateCardSummary(child, richText, registry, undefined, scope.contentVisibility)
+            : undefined
+        let detail = ''
+        if (content?.title) {
+          contentTitles.set(child.id, content.title)
+          detail =
+            normalizeSearchText(content.title) !== normalizeSearchText(name)
+              ? content.title
+              : content.detail
+          if (detail) rowDetails.set(child.id, detail)
+        }
+        searchKeys.set(child.id, normalizeSearchText([name, child.id, detail].join(' ')))
         continue
       }
       photos.set(child.id, photo)
@@ -625,11 +698,23 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     dirty = order.some((childId, index) => expected[index] !== childId)
     filter()
   }
-  function filter() {
+  function filter(fallbackIndex = 0) {
     const needle = normalizeSearchText(search.value)
-    matches = needle ? order.filter((childId) => searchKeys.get(childId)?.includes(needle)) : order
-    if (!matches.includes(selected)) choose(matches[0] ?? '')
+    matches = selectedOnly
+      ? order.filter((childId) => marked.has(childId))
+      : needle
+        ? order.filter((childId) => searchKeys.get(childId)?.includes(needle))
+        : order
+    if (!matches.includes(selected))
+      choose(matches[Math.min(fallbackIndex, matches.length - 1)] ?? '')
     if (awaitingEnd && !matches.includes(anchor)) resetAnchor()
+  }
+  function toggleSelectedOnly() {
+    selectedOnly = !selectedOnly
+    resetAnchor()
+    filter()
+    renderList(true)
+    ;(selectedOnly ? list : search).focus({ preventScroll: true })
   }
   function currentSelection() {
     return multiple ? marked : new Set([selected])
@@ -653,7 +738,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   }
   function selectMatches() {
     const region = matchesSegment()
-    if (!multiple || failure === 'stale' || region === undefined) return
+    if (!multiple || selectedOnly || failure === 'stale' || region === undefined) return
     for (const id of matches) if (segments.get(id) === region) marked.add(id)
     position.value = ''
     resetAnchor()
@@ -662,13 +747,15 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   }
   function markCurrent() {
     if (!selectable(selected) || failure === 'stale') return
+    const previousIndex = matches.indexOf(selected)
     if (marked.has(selected)) marked.delete(selected)
     else marked.add(selected)
+    if (selectedOnly) filter(Math.max(0, previousIndex))
     position.value = ''
     resetAnchor()
   }
   function extendTo(id: string) {
-    if (failure === 'stale' || !selectable(id)) return
+    if (selectedOnly || failure === 'stale' || !selectable(id)) return
     if (!matches.includes(anchor) || locked.has(anchor) || !selectable(anchor)) anchor = id
     if (segments.get(anchor) !== segments.get(id)) return
     rangeBase ??= new Set(marked)
@@ -719,17 +806,24 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   function renderList(reveal = false) {
     reordering.cancel()
     dialog.classList.toggle('sigil-reorder-multiple', multiple)
+    dialog.toggleAttribute('data-selected-only', selectedOnly)
     selection = inspectReorderSelection(order, currentSelection(), locked)
     list.setAttribute('aria-multiselectable', String(multiple))
     list.setAttribute(
       'aria-keyshortcuts',
-      (multiple ? 'Space Shift+ArrowUp Shift+ArrowDown Control+a Meta+a ' : '') +
-        'Alt+ArrowUp Alt+ArrowDown Alt+Home Alt+End',
+      (selectedOnly
+        ? 'Space '
+        : multiple
+          ? 'Space Shift+ArrowUp Shift+ArrowDown Control+a Meta+a '
+          : '') + 'Alt+ArrowUp Alt+ArrowDown Alt+Home Alt+End',
     )
     toggle.setAttribute('aria-pressed', String(multiple))
     toggle.disabled = failure === 'stale'
     count.hidden = clear.hidden = !multiple
-    rangeFrom.hidden = !multiple
+    reviewSelection.hidden = !multiple || (!marked.size && !selectedOnly)
+    reviewSelection.disabled = failure === 'stale' && !selectedOnly
+    reviewSelection.textContent = t(selectedOnly ? 'back_to_search' : 'show_selected')
+    rangeFrom.hidden = !multiple || selectedOnly
     rangeFrom.disabled = failure === 'stale' || (!awaitingEnd && !selectable(selected))
     rangeFrom.textContent = t(awaitingEnd ? 'cancel_range' : 'range_from')
     rangeNote.hidden = !awaitingEnd
@@ -740,8 +834,13 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     if (count.textContent !== pickedCount) count.textContent = pickedCount
     clear.disabled = (!marked.size && !awaitingEnd) || failure === 'stale'
     searchLabel.hidden =
-      !scope.sections && !formFields && !multiple && !photos.size && order.length <= pageSize
-    pickMatches.hidden = !multiple || !search.value.trim()
+      selectedOnly ||
+      (!rowDetails.size && !formFields && !multiple && !photos.size && order.length <= pageSize)
+    pickMatches.hidden = !multiple || selectedOnly || !search.value.trim()
+    const outside =
+      !pickMatches.hidden && marked.size - matches.filter((id) => marked.has(id)).length
+    outsideSearch.hidden = !outside
+    if (outside) outsideSearch.textContent = t('outside_search').replace('{n}', String(outside))
     if (!pickMatches.hidden) {
       const region = matchesSegment()
       pickMatches.title = t('matching_scope')
@@ -759,9 +858,11 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
         : multiple
           ? 'boundary'
           : 'lock_hint'
-    lockHint.textContent = multiple
-      ? [t('multiple_hint'), locked.size ? t(lockKey) : ''].filter(Boolean).join(' ')
-      : t(lockKey)
+    lockHint.textContent = selectedOnly
+      ? t('selected_hint')
+      : multiple
+        ? [t('multiple_hint'), locked.size ? t(lockKey) : ''].filter(Boolean).join(' ')
+        : t(lockKey)
     if (!lockHint.hidden)
       list.setAttribute(
         'aria-describedby',
@@ -772,7 +873,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     const active = matches.indexOf(selected)
     const start = Math.max(0, Math.floor(active / pageSize) * pageSize)
     const visible = matches.slice(start, start + pageSize)
-    const terms = search.value.trim() ? [normalizeSearchText(search.value)] : []
+    const terms = !selectedOnly && search.value.trim() ? [normalizeSearchText(search.value)] : []
     const visiblePhotos = new Set(visible.filter((childId) => photos.has(childId)))
     for (const [childId, slot] of thumbnails) {
       if (!visiblePhotos.has(childId)) {
@@ -821,14 +922,14 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
           gallery.observe(slot, photo.src, photo.imageId)
         } else gallery?.unobserve(slot)
         row.append(slot, renderReorderPhotoLabel(doc, photo, terms))
-      } else if (sectionDetails.has(childId)) {
+      } else if (rowDetails.has(childId)) {
         const text = doc.createElement('span')
         text.className = 'sigil-reorder-section-copy'
         const name = doc.createElement('span')
         name.textContent = labels.get(childId)!
         const summary = doc.createElement('span')
         summary.className = 'sigil-reorder-section-detail'
-        summary.textContent = sectionDetails.get(childId)!
+        summary.textContent = rowDetails.get(childId)!
         text.append(name, summary)
         row.append(text)
       } else row.append(labels.get(childId)!)
@@ -859,6 +960,15 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       list.setAttribute('aria-activedescendant', activeRow.id)
     } else list.removeAttribute('aria-activedescendant')
     empty.hidden = !!matches.length
+    empty.textContent = t(
+      selectedOnly
+        ? 'selected_empty'
+        : section
+          ? 'section_empty'
+          : photoList
+            ? 'photo_empty'
+            : 'empty',
+    )
     pages.hidden = matches.length <= pageSize
     prev.disabled = start === 0
     next.disabled = start + pageSize >= matches.length
@@ -879,6 +989,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     reverse.textContent = t(marked.size === 2 ? 'swap_selected' : 'reverse_selected')
     const sortCount = selection ? (multiple ? marked.size : selection.max - selection.min + 1) : 0
     sorting.hidden = sortCount < 2
+    sortBy.disabled = awaitingEnd || failure === 'stale'
     ascending.disabled = descending.disabled = awaitingEnd || failure === 'stale'
     if (!sorting.hidden)
       sortScope.textContent = t(multiple ? 'sort_selection' : 'sort_region').replace(
@@ -929,6 +1040,16 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   function showPreview() {
     if (visualPreview || composing || !refresh() || preview.disabled) return
     const before = engine.toJSON()
+    try {
+      checkFrameRisk()
+    } catch {
+      report('retry')
+      return
+    }
+    if (before.root !== engine.getTree() || engine.getSelection() !== selectionId) {
+      report('stale')
+      return
+    }
     const current = findNode(before.root, id)
     const byId = new Map(current?.children?.map((child) => [child.id, child]))
     const ids = orderedChildIds()
@@ -941,11 +1062,22 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       ...before,
       root: updateNode(before.root, id, { children }),
     }
+    const previousPositions = new Map(expected.map((childId, index) => [childId, index + 1]))
+    const changedLayers = order.flatMap((childId, index) => {
+      const from = previousPositions.get(childId)
+      const to = index + 1
+      if (from === undefined || from === to) return []
+      const label = labels.get(childId) ?? childId
+      const title = contentTitles.get(childId)
+      const name = title && title !== label ? `${label} · ${title}` : label
+      return [{ id: childId, name, from, to }]
+    })
     visualPreview = openReorderPreview({
       trigger: preview,
       before,
       after,
       focusId: selected || id,
+      changedLayers,
       canvasFrame:
         opts.canvasFrame ??
         origin
@@ -953,8 +1085,17 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
           ?.querySelector<HTMLIFrameElement>('.sigil-canvas-iframe') ??
         undefined,
       device: opts.device,
+      initialView: previewView,
       i18n,
-      onClose() {
+      getApplyText: () => t('apply'),
+      getApplyWarning: () => (frameRisk ? t('reload_frames') : ''),
+      onApply() {
+        if (!visualPreview) return
+        visualPreview.close(true)
+        submit(before.root)
+      },
+      onClose(view) {
+        previewView = view
         visualPreview = undefined
       },
     })
@@ -1003,10 +1144,15 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     )
     search.placeholder = searchCaption.textContent
     showFrameRisk()
-    empty.textContent = t(section ? 'section_empty' : photoList ? 'photo_empty' : 'empty')
     for (const el of dialog.querySelectorAll<HTMLButtonElement>('button[data-caption]'))
       el.textContent = t(el.dataset.caption as Key)
-    sortSummary.textContent = t('sort_name')
+    sortField.hidden = !contentTitles.size
+    if (sortField.hidden) sortBy.value = 'name'
+    sortSummary.textContent = t(sortField.hidden ? 'sort_name' : 'sort_items')
+    sortFieldCaption.textContent = t('sort_by')
+    byName.textContent = t('sort_key_name')
+    byContent.textContent = t('sort_key_content')
+    labelSortButtons()
     undoOrder.title = t('undo_order')
     redoOrder.title = t('redo_order')
     undoOrder.setAttribute('aria-label', undoOrder.title)
@@ -1042,7 +1188,12 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       .replace('{n}', String(marked.size))
       .replace('{name}', () => labels.get(selected)!)
   }
-  function sortNames(direction: 1 | -1) {
+  function labelSortButtons() {
+    const content = sortBy.value === 'content'
+    ascending.textContent = t(content ? 'sort_content_ascending' : 'sort_ascending')
+    descending.textContent = t(content ? 'sort_content_descending' : 'sort_descending')
+  }
+  function sortItems(direction: 1 | -1) {
     if (sorting.hidden || awaitingEnd || composing || !refresh() || !selection) return
     const chosen = multiple ? marked : new Set(order.slice(selection.min, selection.max + 1))
     let collator: Intl.Collator
@@ -1051,21 +1202,32 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     } catch {
       collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
     }
+    const sortContent = sortBy.value === 'content'
     const name = (id: string) => photos.get(id)?.lines[0] ?? labels.get(id) ?? ''
     const next = moveReorderSelection(order, chosen, locked, {
-      compare: (a, b) => direction * collator.compare(name(a), name(b)),
+      compare(a, b) {
+        if (!sortContent) return direction * collator.compare(name(a), name(b))
+        const first = contentTitles.get(a)
+        const second = contentTitles.get(b)
+        if (!first) return second ? 1 : 0
+        if (!second) return -1
+        return direction * collator.compare(first, second)
+      },
     })
     if (next) {
       stageOrder(next)
       list.focus({ preventScroll: true })
-      live.textContent = t('sorted').replace('{n}', String(chosen.size))
+      live.textContent = t(sortContent ? 'sorted_content' : 'sorted').replace(
+        '{n}',
+        String(chosen.size),
+      )
     } else live.textContent = t('sorted_already')
   }
   function stageOrder(next: string[]) {
     pastOrders.push(order)
     if (pastOrders.length > draftHistoryLimit) pastOrders.shift()
     futureOrders.length = 0
-    search.value = ''
+    if (!selectedOnly) search.value = ''
     showOrder(next)
   }
   function stepDraft(direction: 'undo' | 'redo') {
@@ -1138,6 +1300,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       }
       list.focus({ preventScroll: true })
       renderList(multiple)
+      if (selectedOnly && !matches.length) reviewSelection.focus({ preventScroll: true })
     },
     { signal },
   )
@@ -1178,6 +1341,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
           else markCurrent()
         }
         renderList(true)
+        if (selectedOnly && !matches.length) reviewSelection.focus({ preventScroll: true })
         return
       }
       const navigation: Record<string, number> = {
@@ -1191,7 +1355,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       const destination = navigation[event.key]
       if (destination !== undefined) {
         event.preventDefault()
-        if (multiple && event.shiftKey && !awaitingEnd) {
+        if (multiple && !selectedOnly && event.shiftKey && !awaitingEnd) {
           const id = matches[Math.max(0, Math.min(matches.length - 1, destination))]
           if (id) extendTo(id)
           renderList(true)
@@ -1285,7 +1449,13 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
         )
       )
         return report('stale')
-      if (scope.container !== nextScope.container || failure) {
+      if (
+        scope.container !== nextScope.container ||
+        scope.contentVisibility?.devices.length !== nextScope.contentVisibility?.devices.length ||
+        scope.contentVisibility?.textDevices.length !==
+          nextScope.contentVisibility?.textDevices.length ||
+        failure
+      ) {
         scope = nextScope
         failure = undefined
         render()
@@ -1296,13 +1466,17 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       return report('retry')
     }
   }
-  function submit() {
+  function submit(previewRoot?: ComponentNode) {
     if (applying || !refresh() || apply.disabled) return
     applying = true
     observedWrite = false
     let before: ComponentNode | undefined
     try {
       before = engine.getTree()
+      if (previewRoot && previewRoot !== before) {
+        live.textContent = t('preview_updated')
+        return
+      }
       const warned = frameRisk
       checkFrameRisk()
       if (
@@ -1314,10 +1488,13 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
         report('stale')
         return
       }
-      if (frameRisk && !warned) return
+      if (frameRisk && !warned) {
+        apply.focus({ preventScroll: true })
+        return
+      }
       const accepted = engine.reorderChildren?.(id, expectedChildIds, orderedChildIds())
       if (engine.getSelection() !== selectionId) finish()
-      else if (accepted) finish(batch || section ? selectionId : id)
+      else if (accepted) finish(batch || section ? anchorId : id)
       else report('stale')
     } catch {
       let unchanged = false
@@ -1362,7 +1539,8 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       resetAnchor()
       renderList()
       list.focus({ preventScroll: true })
-    } else finish()
+    } else if (selectedOnly) toggleSelectedOnly()
+    else finish()
   }
   dialog.addEventListener(
     'cancel',

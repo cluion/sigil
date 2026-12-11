@@ -82,24 +82,52 @@ async function downloadLayoutReport(
   page: Page,
   report: Locator,
   check:
-    'overflow' | 'clipping' | 'touch' | 'overlap' | 'crop' | 'wrap' | 'font-size' | 'line-height',
+    | 'overflow'
+    | 'clipping'
+    | 'touch'
+    | 'spacing'
+    | 'overlap'
+    | 'crop'
+    | 'wrap'
+    | 'font-size'
+    | 'line-height'
+    | 'letter-spacing',
+  activate: (control: Locator) => Promise<void>,
+  info: TestInfo,
+  suffix = '',
+) {
+  return downloadReport(
+    page,
+    button(report, 'Download layout check report'),
+    'sigil-layout-' + check + '.tsv',
+    activate,
+    info,
+    suffix,
+  )
+}
+
+async function downloadReport(
+  page: Page,
+  control: Locator,
+  filename: string,
   activate: (control: Locator) => Promise<void>,
   info: TestInfo,
   suffix = '',
 ) {
   const pending = page.waitForEvent('download')
-  await activate(button(report, 'Download layout check report'))
+  await activate(control)
   const download = await pending
-  expect(download.suggestedFilename()).toBe('sigil-layout-' + check + '.tsv')
-  const path = info.outputPath('layout-' + check + suffix + '.tsv')
+  expect(download.suggestedFilename()).toBe(filename)
+  const outputName = filename.replace(/^sigil-/, '').replace(/\.tsv$/, '') + suffix
+  const path = info.outputPath(outputName + '.tsv')
   await download.saveAs(path)
   const contents = await readFile(path, 'utf8')
   expect(contents.charCodeAt(0)).toBe(0xfeff)
   const table = readTablePaste(contents)
   expect(table.ok).toBe(true)
-  if (!table.ok) throw new Error('Could not read exported layout report')
+  if (!table.ok) throw new Error('Could not read exported report')
   if (info.project.name === 'chromium')
-    await info.attach('layout-' + check + suffix, {
+    await info.attach(outputName, {
       contentType: 'text/tab-separated-values',
       path,
     })
@@ -113,12 +141,16 @@ async function setPreviewWidth(
   side: 'First' | 'Second',
   width: number,
   activate: (control: Locator) => Promise<void>,
+  height?: number,
 ) {
   const label = side + ' preview size'
   await activate(compare(page).getByRole('button', { name: new RegExp('^' + label) }))
   const widthDialog = page.getByRole('dialog', { name: label, exact: true })
   const field = widthDialog.getByRole('spinbutton', { name: 'Width (px)' })
   await field.fill(String(width))
+  if (height !== undefined) {
+    await widthDialog.getByRole('spinbutton', { name: 'Height (px)' }).fill(String(height))
+  }
   await field.press('Enter')
   await expect(widthDialog).toBeHidden()
 }
@@ -1145,6 +1177,33 @@ for (const touch of [false, true]) {
         'First viewport height (px)': '350',
         'Second viewport height (px)': '650',
       })
+      await page.evaluate(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async () => {
+              throw new DOMException('Blocked', 'NotAllowedError')
+            },
+          },
+        })
+      })
+      await activate(button(report, 'Copy layout review'))
+      const reviewText = report.getByRole('textbox', { name: 'Layout review text' })
+      await expect(reviewText).toBeFocused()
+      await expect(reviewText).toHaveValue(/Mobile · 375 × 350 px \/ Mobile · 375 × 650 px/)
+      await expect(reviewText).toHaveValue(/• Packing notes .*\d+ lines? → \d+ lines?/)
+      await expect(reviewText).toHaveValue(/Search “375 × 650 px packing”/)
+      expect(
+        await reviewText.evaluate((input: HTMLTextAreaElement) =>
+          input.value.slice(input.selectionStart, input.selectionEnd),
+        ),
+      ).toBe(await reviewText.inputValue())
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('copy-layout-review-320.png') })
+      }
+      await textSearch.fill('375 × 400 packing')
+      await expect(reviewText).toBeHidden()
+      await textSearch.fill('375 × 650 px packing')
       if (touch && info.project.name === 'chromium') {
         const path = info.outputPath('compare-report-viewport-sizes.png')
         await page.screenshot({ path, animations: 'disabled' })
@@ -1172,8 +1231,223 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('版面檢視進度隨欄位尺寸保存，量測改變後回到待檢視', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const activate = async (control: Locator) => {
+        await expect(control).toBeEnabled()
+        return touch ? control.tap() : control.press('Enter')
+      }
+      await page.goto('/fixtures/viewport-sdk.html?sections', { waitUntil: 'domcontentloaded' })
+      await expect(canvas(page).locator('[data-sigil-id]').first()).toBeVisible()
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'narrow-rail',
+              type: 'section',
+              name: 'Narrow rail',
+              style: { width: '410px', height: '24px' },
+            },
+            {
+              id: 'wide-rail',
+              type: 'section',
+              name: 'Wide rail',
+              style: { width: '540px', height: '24px' },
+            },
+          ],
+        })
+      })
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      await setPreviewWidth(page, 'First', 320, activate)
+      await activate(button(compare(page), 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks', exact: true })
+      const progress = report.getByRole('combobox', { name: 'Review progress' })
+      const query = report.getByRole('searchbox', { name: 'Search issues' })
+      const narrow = report.getByRole('region', { name: 'Mobile · 320 px' })
+      const first = button(narrow, 'Mark Wide rail reviewed')
+      const next = button(narrow, 'Mark Narrow rail reviewed')
+      await expect(progress).toHaveValue('all')
+      await expect(narrow.getByRole('listitem')).toHaveCount(2)
+      const measured = await narrow.locator('p').first().textContent()
+      await query.fill('rail')
+      await progress.selectOption('pending')
+      await activate(first)
+      await expect(narrow.getByRole('listitem')).toHaveCount(1)
+      await expect(next).toBeFocused()
+      await expect(narrow.locator('p').first()).toHaveText(measured!)
+      await expect(report.getByText('Marked Wide rail reviewed.')).toBeVisible()
+      await expect(progress.getByRole('option', { name: 'Reviewed (1)' })).toBeAttached()
+      await progress.selectOption('reviewed')
+      const reopen = button(narrow, 'Reopen review for Wide rail')
+      await expect(reopen).toBeVisible()
+      if (touch) expect((await reopen.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      expect(await report.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('issue-review-progress.png'),
+          animations: 'disabled',
+        })
+
+      const exported = await downloadLayoutReport(
+        page,
+        report,
+        'overflow',
+        activate,
+        info,
+        '-reviewed',
+      )
+      const reviewed = exported.filter((row) => row['Record type'] === 'Issue')
+      expect(reviewed).toEqual([
+        expect.objectContaining({ 'Component ID': 'wide-rail', 'Review progress': 'Reviewed' }),
+      ])
+      expect(exported[0]).toMatchObject({ 'Issues in preview': '2', 'Included issues': '1' })
+      const measuredOverflow = Number(reviewed[0]?.['Overflow (px)'])
+      expect(measuredOverflow).toBeGreaterThan(110)
+
+      const breakpoint = report.getByRole('combobox', { name: 'Compare breakpoint' })
+      await expect(breakpoint).toBeVisible()
+      await breakpoint.selectOption('mobile')
+      await expect(report.getByText('No reviewed issues match these filters.')).toBeVisible()
+      await breakpoint.selectOption('')
+      await expect(reopen).toBeVisible()
+
+      async function setMaximum(name: string, width: string) {
+        await activate(button(narrow, 'Edit ' + name))
+        const max = page.locator('.sigil-sdk-settings').getByLabel('Maximum width', { exact: true })
+        await max.fill(width)
+        await max.press('Enter')
+        await activate(button(page, 'Return to overflow check'))
+      }
+      await progress.selectOption('pending')
+      await setMaximum('Narrow rail', '360px')
+      await expect(progress).toHaveValue('pending')
+      await expect(query).toHaveValue('rail')
+      await expect(next).toBeVisible()
+      await progress.selectOption('reviewed')
+      await expect(reopen).toBeVisible()
+      await setMaximum('Wide rail', '430px')
+      await expect(progress).toHaveValue('reviewed')
+      await expect(report.getByText('No reviewed issues match these filters.')).toBeVisible()
+      await expect(report.getByRole('group', { name: 'Recheck result' })).toContainText(
+        `Component overflow ${measuredOverflow} px → ${measuredOverflow - 110} px`,
+      )
+      await progress.selectOption('pending')
+      await expect(first).toBeVisible()
+      await activate(first)
+      await progress.selectOption('reviewed')
+      await activate(reopen)
+      await expect(progress).toBeFocused()
+      await progress.selectOption('pending')
+      await expect(first).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('篩選最小版面問題量，保留成對量測與編輯重測', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const card = (id: string, name: string, width: number, mobile: number): ComponentNode => ({
+          id,
+          name,
+          type: 'section',
+          style: { width: width + 'px', height: '24px' },
+          responsiveStyles: { mobile: { width: mobile + 'px' } },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            card('threshold-shared', 'Shared rail', 690, 342),
+            card('threshold-mobile', 'Mobile banner', 100, 405),
+            card('threshold-small', 'Small overflow', 100, 334),
+          ],
+        })
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      await setPreviewWidth(page, 'First', 320, activate)
+      await setPreviewWidth(page, 'Second', 600, activate)
+      await activate(button(compare(page), 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks', exact: true })
+      const narrow = report.getByRole('region', { name: 'Mobile · 320 px' })
+      const wide = report.getByRole('region', { name: 'Tablet · 600 px' })
+      const minimum = report.getByRole('spinbutton', { name: 'Minimum issue amount (px)' })
+      const scope = report.getByRole('combobox', { name: 'Issue scope' })
+      await expect(narrow.getByRole('listitem')).toHaveCount(3)
+      await minimum.fill('50')
+      if (touch) expect((await minimum.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await expect(narrow.getByRole('listitem')).toHaveCount(1)
+      await expect(button(narrow, 'Edit Mobile banner')).toBeVisible()
+      await expect(button(wide, 'Edit Shared rail')).toBeVisible()
+      await minimum.fill('-1')
+      await expect(minimum).toHaveAttribute('aria-invalid', 'true')
+      await expect(report.getByText('Enter a valid minimum.')).toBeVisible()
+      await expect(narrow.getByRole('listitem')).toHaveCount(1)
+      await minimum.fill('50')
+      await expect(minimum).toHaveAttribute('aria-invalid', 'false')
+      await scope.selectOption('different')
+      await expect(button(narrow, 'Edit Shared rail')).toBeVisible()
+      await expect(button(narrow, 'Edit Mobile banner')).toHaveCount(0)
+      await expect(button(wide, 'Edit Shared rail')).toBeVisible()
+      const rows = await downloadLayoutReport(page, report, 'overflow', activate, info)
+      expect(
+        rows.filter((row) => row['Record type'] === 'Issue').map((row) => row['Component ID']),
+      ).toEqual(['threshold-shared', 'threshold-shared'])
+      expect(rows.filter((row) => row['Record type'] === 'Preview summary')[0]).toMatchObject({
+        Scope: 'Only issues with different measurements · Minimum issue amount: 50 px',
+        'Issues in preview': '3',
+        'Included issues': '1',
+      })
+
+      await activate(button(report, 'Image crops'))
+      const crop = report.getByRole('spinbutton', { name: 'Minimum crop (%)' })
+      await expect(crop).toHaveValue('')
+      await crop.fill('101')
+      await expect(crop).toHaveAttribute('aria-invalid', 'true')
+      await crop.fill('25')
+      await activate(button(report, 'Horizontal overflow'))
+      await expect(minimum).toHaveValue('50')
+      await activate(button(wide, 'Edit Shared rail'))
+      const maximum = page
+        .locator('.sigil-sdk-settings')
+        .getByLabel('Maximum width', { exact: true })
+      await maximum.fill('100%')
+      await maximum.press('Enter')
+      await activate(button(page, 'Return to overflow check'))
+      await expect(minimum).toHaveValue('50')
+      await expect(scope).toHaveValue('different')
+      await expect(wide.getByRole('group', { name: 'Recheck result' })).toContainText(
+        'No longer listed as an overflow source',
+      )
+      await expect(report.getByText('No issues match these filters.')).toBeVisible()
+      await scope.selectOption('all')
+      await minimum.fill('')
+      await expect(button(narrow, 'Edit Small overflow')).toBeVisible()
+      expect(await report.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(
+        true,
+      )
+      await capture(page, info, touch ? 'minimum-issue-320' : 'minimum-issue-desktop')
+      expect(errors).toEqual([])
+    })
+
     test('下載版面檢查報告，保留斷點、篩選和分批顯示的所有結果', async ({ page }, info) => {
       const errors = await prepareDemo(page)
+      await page.addInitScript(() => {
+        let text = ''
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            async writeText(content: string) {
+              text = content
+            },
+            async readText() {
+              return text
+            },
+          },
+        })
+      })
       await page.goto('/fixtures/viewport-sdk.html?sections')
       await page.evaluate(() => {
         const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
@@ -1235,12 +1509,38 @@ for (const touch of [false, true]) {
         'Component name': '\'=Review "A"',
         'Viewport width (px)': '480',
       })
-      expect(issues.map((row) => row['Component ID'])).toContain('report-mobile-15')
+      const lastIssue = issues.find((issue) => issue['Component ID'] === 'report-mobile-15')
+      expect(lastIssue).toMatchObject({ 'Component name': 'Mobile card 15' })
       expect(rows.some((row) => row['Component ID'] === 'report-shared')).toBe(false)
       await expect(report.getByRole('status')).toHaveText('TSV download started.')
       await expect(filter).toHaveValue('unique')
       await expect(widths).toHaveValue('mobile')
       await capture(page, info, touch ? 'layout-download-320' : 'layout-download-desktop')
+
+      const copy = button(report, 'Copy layout review')
+      const progress = report.getByRole('combobox', { name: 'Review progress', exact: true })
+      await progress.selectOption('pending')
+      await activate(button(mobile, 'Mark Mobile card 1 reviewed'))
+      await progress.selectOption('all')
+      await activate(copy)
+      await expect(report.getByText('Layout review copied.', { exact: true })).toBeVisible()
+      if (touch) expect((await copy.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      else await expect(copy).toBeFocused()
+      const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
+      const copied = await clipboard()
+      expect(copied).toContain('Layout checks · Horizontal overflow')
+      expect(copied).toContain('Only issues in one preview')
+      expect(copied).toContain('Mobile · 480 px')
+      expect(copied).toContain('Tablet · 481 px')
+      expect(copied).toContain('16 findings included')
+      expect(copied).toContain('• =Review "A"')
+      expect(copied).toMatch(/• Mobile card 1 · .* · Reviewed/)
+      const lastFinding = copied.split('\n').find((line) => line.startsWith('• Mobile card 15 · '))
+      expect(lastFinding).toContain(`Overflow ${lastIssue!['Overflow (px)']} px`)
+      expect(lastFinding).toContain('Pending review')
+      expect(copied).not.toContain('Shared banner')
+      expect(copied.match(/^• /gm)).toHaveLength(16)
+      expect(await report.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
 
       const search = report.getByRole('searchbox', { name: 'Search issues' })
       if (touch) expect((await search.boundingBox())!.height).toBeGreaterThanOrEqual(44)
@@ -1252,6 +1552,12 @@ for (const touch of [false, true]) {
       await search.fill(query)
       await expect(mobile.getByRole('listitem')).toHaveCount(1)
       await expect(hiddenCard).toBeVisible()
+      await activate(copy)
+      await expect(report.getByText('Layout review copied.', { exact: true })).toBeVisible()
+      const narrowed = await clipboard()
+      expect(narrowed).toContain(query)
+      expect(narrowed).toContain('1 finding included')
+      expect(narrowed.match(/^• /gm)).toHaveLength(1)
       await search.press('ArrowDown')
       await expect(hiddenCard).toBeFocused()
       await capture(page, info, touch ? 'layout-search-320' : 'layout-search-desktop')
@@ -1314,6 +1620,836 @@ for (const touch of [false, true]) {
       await expect(mobile.getByRole('group', { name: 'Recheck result' })).toBeFocused()
       await expect(mobile.getByRole('listitem')).toHaveCount(15)
       await expect(hiddenCard).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('掃描整頁溢出，從斷點結果接續定位和修正', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const authored = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'scan-wide-card',
+              type: 'section',
+              name: 'Workshop agenda',
+              style: { width: '100%', height: '48px' },
+              responsiveStyles: { mobile: { width: '520px' } },
+            },
+            {
+              id: 'scan-photo-strip',
+              type: 'section',
+              style: { width: '240px', 'overflow-x': 'auto' },
+              children: [
+                {
+                  id: 'scan-strip-inner',
+                  type: 'section',
+                  style: { width: '900px', height: '48px' },
+                },
+              ],
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 600, activate, 640)
+      await setPreviewWidth(page, 'Second', 720, activate, 800)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const trigger = button(report, 'Scan widths')
+      await activate(button(report, 'Wrapping differences'))
+      await expect(trigger).toBeHidden()
+      await activate(button(report, 'Horizontal overflow'))
+      const search = report.getByRole('searchbox', { name: 'Search issues' })
+      const minimum = report.getByRole('spinbutton', { name: 'Minimum issue amount (px)' })
+      await search.fill('Workshop agenda')
+      await minimum.fill('25')
+      const issueScope = report.getByRole('combobox', { name: 'Issue scope' })
+      await issueScope.selectOption({ label: 'Unique to one preview' })
+      const firstBefore = report.getByRole('region', { name: 'Tablet · 600 × 640 px' })
+      await expect(firstBefore.getByText('Fits the viewport', { exact: true })).toBeVisible()
+      await activate(trigger)
+      const scan = page.getByRole('dialog', { name: 'Scan page overflow' })
+      const scanTable = scan.getByRole('table')
+      const filter = scan.getByRole('button', { name: /^Issues (only|before or after)$/ })
+      const download = button(scan, 'Download TSV')
+      const saveBaseline = button(scan, 'Save baseline')
+      const clearBaseline = button(scan, 'Clear baseline')
+      const additionalWidth = scan.getByRole('spinbutton', { name: 'Additional width (px)' })
+      const clearWidths = button(scan, 'Clear custom widths')
+      const label = (width: number) => `Open ${width} px in First preview`
+      const pickWidth = (width: number) => button(scan, label(width))
+      const cells = (width: number) =>
+        scan
+          .getByRole('row')
+          .filter({ has: button(page, label(width)) })
+          .getByRole('cell')
+      await expect(scanTable).toHaveAttribute('aria-busy', 'false')
+      await expect(scan.getByText('Fixed height 640 px', { exact: true })).toBeVisible()
+      await expect(cells(480)).toHaveText(['48 px', '1'])
+      await expect(cells(481)).toHaveText(['Fits', '0'])
+      await expect(cells(600)).toHaveText(['Fits', '0'])
+      await expect(cells(720)).toHaveText(['Fits', '0'])
+      expect(await scan.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      await activate(filter)
+      await expect(filter).toHaveAttribute('aria-pressed', 'true')
+      await expect(pickWidth(481)).toBeHidden()
+      await expect(pickWidth(480)).toBeVisible()
+
+      if (touch) await activate(button(scan, 'Close'))
+      else await button(scan, 'Close').press('Escape')
+      await expect(trigger).toBeFocused()
+      await activate(trigger)
+      await activate(filter)
+      await additionalWidth.fill('470')
+      await activate(button(scan, 'Add width'))
+      await expect(filter).toHaveAttribute('aria-pressed', 'false')
+      await expect(cells(470)).toHaveText(['58 px', '1'])
+      await additionalWidth.fill('505')
+      await activate(button(scan, 'Add width'))
+      await expect(cells(505)).toHaveText(['Fits', '0'])
+      await expect(scan.getByRole('status')).toHaveText('Overflow at 4 of 11 widths')
+      await activate(saveBaseline)
+      await expect(scan.getByText('Current measurements saved as baseline.')).toBeVisible()
+      if (!touch) await expect(clearBaseline).toBeFocused()
+      await activate(filter)
+      const before = await downloadReport(
+        page,
+        download,
+        'sigil-width-scan-overflow.tsv',
+        activate,
+        info,
+        '-before',
+      )
+      expect(before.map((row) => row['Viewport width (px)'])).toEqual(['320', '375', '470', '480'])
+      expect(before[2]).toMatchObject({
+        'Viewport height (px)': '640',
+        Device: 'Mobile',
+        Result: 'Issues found',
+        'Page overflow (px)': '58',
+        'Affected items': '1',
+      })
+      await expect(scan.getByText('Scan results download started.')).toBeVisible()
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(touch ? 'overflow-scan-320.png' : 'overflow-scan-desktop.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('overflow-scan', { path, contentType: 'image/png' })
+      }
+      await activate(pickWidth(470))
+      await expect(scan).toBeHidden()
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('Workshop agenda')
+      await expect(minimum).toHaveValue('25')
+      await expect(issueScope).toHaveValue('unique')
+      const first = report.getByRole('region', { name: 'Mobile · 470 × 640 px' })
+      const second = report.getByRole('region', { name: 'Tablet · 720 × 800 px' })
+      await expect(first.getByText('58 px overflow', { exact: true })).toBeVisible()
+      await expect(second.getByText('Fits the viewport', { exact: true })).toBeVisible()
+      await activate(button(first, 'Locate Workshop agenda in preview'))
+      await expect(report).toBeHidden()
+      const issue = dialog.getByRole('group', { name: 'Located layout issue' })
+      await expect(issue).toContainText('Workshop agenda · Mobile · 470 × 640 px')
+      const editorState = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+      )
+      expect(editorState).toEqual(authored)
+      await activate(button(issue, 'Edit layout issue'))
+      const maximum = page
+        .locator('.sigil-sdk-settings')
+        .getByLabel('Maximum width', { exact: true })
+      await expect(maximum).toBeFocused()
+      await maximum.fill('100%')
+      await maximum.press('Enter')
+      await activate(button(page, 'Return to overflow check'))
+      await expect(first.getByRole('group', { name: 'Recheck result' })).toContainText(
+        'Preview overflow 58 px → 0 px',
+      )
+      await expect(search).toHaveValue('Workshop agenda')
+      await expect(minimum).toHaveValue('25')
+      await activate(trigger)
+      await expect(cells(470).first().getByText('Fits', { exact: true })).toBeVisible()
+      await expect(cells(470).first().getByText('Before 58 px · Improved')).toBeVisible()
+      await expect(cells(470).last().getByText('Before 1', { exact: true })).toBeVisible()
+      await expect(cells(480).first().getByText('Before 48 px · Improved')).toBeVisible()
+      await expect(cells(505)).toHaveText(['Fits', '0'])
+      await expect(pickWidth(600)).toHaveAccessibleDescription('Baseline')
+      await expect(pickWidth(505)).toHaveAccessibleDescription('Custom')
+      await expect(scan.getByText('4 improved · 0 worsened · 7 unchanged')).toBeVisible()
+      await activate(filter)
+      await expect(pickWidth(470)).toBeVisible()
+      await expect(pickWidth(505)).toBeHidden()
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'overflow-baseline-320.png' : 'overflow-baseline-desktop.png',
+        )
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('overflow-baseline-comparison', { path, contentType: 'image/png' })
+      }
+      await activate(filter)
+      const after = await downloadReport(
+        page,
+        download,
+        'sigil-width-scan-overflow.tsv',
+        activate,
+        info,
+        '-after',
+      )
+      expect(after.find((row) => row['Viewport width (px)'] === '470')).toMatchObject({
+        'Viewport height (px)': '640',
+        Result: 'Fits',
+        'Page overflow (px)': '0',
+        'Affected items': '0',
+        'Baseline amount (px)': '58',
+        'Baseline affected items': '1',
+        Change: 'Improved',
+      })
+      expect(after.find((row) => row['Viewport width (px)'] === '505')).toMatchObject({
+        'Viewport height (px)': '640',
+        Result: 'Fits',
+      })
+      await activate(clearWidths)
+      await expect(scan.getByText('Custom widths cleared.')).toBeVisible()
+      await expect(additionalWidth).toBeFocused()
+      await expect(clearWidths).toBeHidden()
+      await expect(pickWidth(505)).toHaveAccessibleDescription('Baseline')
+      await activate(clearBaseline)
+      await expect(scan.getByText('Scan baseline cleared.')).toBeVisible()
+      await expect(pickWidth(505)).toHaveCount(0)
+      await expect(cells(470)).toHaveText(['Fits', '0'])
+      await activate(filter)
+      await expect(scanTable.getByText('No widths with issues.')).toBeVisible()
+      await expect(download).toBeDisabled()
+      await activate(saveBaseline)
+      await activate(button(scan, 'Close'))
+      await activate(button(report, 'Close'))
+      await setPreviewWidth(page, 'First', 470, activate, 700)
+      await activate(button(dialog, 'Check layout'))
+      await activate(trigger)
+      await expect(scanTable).toHaveAttribute('aria-busy', 'false')
+      await expect(
+        scan.getByText('The baseline uses 640 px height. Use the same height to compare.'),
+      ).toBeVisible()
+      await expect(cells(470)).toHaveText(['Fits', '0'])
+      await expect(pickWidth(505)).toHaveCount(0)
+      expect(errors).toEqual([])
+    })
+
+    test('從掃描結果選兩個寬度並排查看同一份版面報告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const authored = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'pair-scan-banner',
+              type: 'section',
+              name: 'Workshop banner',
+              style: { width: '100%', height: '48px' },
+              responsiveStyles: { mobile: { width: '520px' } },
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 600, activate, 640)
+      await setPreviewWidth(page, 'Second', 720, activate, 800)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const search = report.getByRole('searchbox', { name: 'Search issues' })
+      await search.fill('Workshop banner')
+      const scan = page.getByRole('dialog', { name: 'Scan page overflow' })
+      const choose = button(scan, 'Compare two widths')
+      const cancel = button(scan, 'Cancel')
+      const startingWidth = scan.getByRole('combobox', { name: 'First preview width' })
+      const endingWidth = scan.getByRole('combobox', { name: 'Second preview width' })
+      const apply = button(scan, 'Apply to both previews')
+      await activate(button(report, 'Scan widths'))
+      await expect(choose).toBeEnabled()
+      await activate(choose)
+      await expect(startingWidth).toBeFocused()
+      await expect(apply).toBeDisabled()
+      await startingWidth.selectOption('480')
+      await endingWidth.selectOption('480')
+      await expect(scan.getByText('Choose two different widths.')).toBeVisible()
+      await expect(apply).toBeDisabled()
+      if (touch) await activate(cancel)
+      else await cancel.press('Escape')
+      await expect(scan).toBeVisible()
+      await expect(choose).toBeFocused()
+      await expect(startingWidth).toBeHidden()
+      await activate(choose)
+      await expect(startingWidth).toHaveValue('')
+      await expect(endingWidth).toHaveValue('')
+      await startingWidth.selectOption('481')
+      await endingWidth.selectOption('480')
+      await expect(scan.getByText('Both previews will use the scan height.')).toBeVisible()
+      await expect(apply).toBeEnabled()
+      expect(await scan.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'compare-scan-widths-320.png' : 'compare-scan-widths-desktop.png',
+        )
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('compare-scan-widths', { path, contentType: 'image/png' })
+      }
+      await activate(apply)
+      await expect(scan).toBeHidden()
+      const first = report.getByRole('region', { name: 'Tablet · 481 × 640 px' })
+      const second = report.getByRole('region', { name: 'Mobile · 480 × 640 px' })
+      await expect(first.getByText('Fits the viewport', { exact: true })).toBeVisible()
+      await expect(second.getByText('48 px overflow', { exact: true })).toBeVisible()
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('Workshop banner')
+      const dimensions = (index: number) =>
+        pane(dialog, index).evaluate((iframe: HTMLIFrameElement) => [
+          iframe.contentWindow!.innerWidth,
+          iframe.contentWindow!.innerHeight,
+        ])
+      await expect.poll(() => dimensions(0)).toEqual([481, 640])
+      await expect.poll(() => dimensions(1)).toEqual([480, 640])
+      await activate(button(report, 'Close'))
+      await activate(button(dialog, 'Focus second preview'))
+      await expect(pane(dialog, 0)).toBeHidden()
+      await activate(button(dialog, 'Check layout'))
+      await activate(button(report, 'Scan widths'))
+      await expect(choose).toBeEnabled()
+      await activate(choose)
+      await startingWidth.selectOption('480')
+      await endingWidth.selectOption('481')
+      await activate(apply)
+      await expect(pane(dialog, 0)).toBeVisible()
+      await expect(report.getByRole('combobox', { name: 'Compare breakpoint' })).toBeVisible()
+      await expect.poll(() => dimensions(0)).toEqual([480, 640])
+      await expect.poll(() => dimensions(1)).toEqual([481, 640])
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(authored)
+      expect(errors).toEqual([])
+    })
+
+    test('跨寬度掃描圖片裁切，等候響應式圖片並重測未量測的寬度', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      let releaseLazy!: () => void
+      let releaseTablet!: () => void
+      const lazy = new Promise<void>((done) => {
+        releaseLazy = done
+      })
+      const tablet = new Promise<void>((done) => {
+        releaseTablet = done
+      })
+      const svg = (width: number, height: number) =>
+        `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#536da0"/></svg>`
+      await page.route('**/crop-scan-lazy.svg', async (route) => {
+        await lazy
+        await route.fulfill({ contentType: 'image/svg+xml', body: svg(200, 200) })
+      })
+      await page.route('**/crop-scan-tablet.svg', async (route) => {
+        await tablet
+        await route.fulfill({ contentType: 'image/svg+xml', body: svg(200, 200) })
+      })
+      try {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate(
+          (src) => {
+            const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+            engine.update(engine.getTree().id, {
+              children: [
+                {
+                  id: 'scan-picture',
+                  type: 'section',
+                  tagName: 'picture',
+                  children: [
+                    {
+                      id: 'scan-tablet-photo',
+                      type: 'section',
+                      tagName: 'source',
+                      attributes: {
+                        media: '(min-width: 481px) and (max-width: 768px)',
+                        srcset: '/crop-scan-tablet.svg',
+                      },
+                    },
+                    {
+                      id: 'scan-workshop-photo',
+                      type: 'image',
+                      name: 'Workshop photo',
+                      attributes: { src, alt: 'Workshop display' },
+                      style: {
+                        display: 'block',
+                        width: '200px',
+                        height: '200px',
+                        'object-fit': 'cover',
+                      },
+                    },
+                  ],
+                },
+                { id: 'scan-photo-spacing', type: 'section', style: { height: '6000px' } },
+                {
+                  id: 'scan-lazy-photo',
+                  type: 'image',
+                  name: 'Gallery photo',
+                  attributes: { src: '/crop-scan-lazy.svg', loading: 'lazy' },
+                  style: { display: 'block', width: '80px', height: '80px', 'object-fit': 'cover' },
+                },
+              ],
+            })
+          },
+          `data:image/svg+xml,${encodeURIComponent(svg(400, 200))}`,
+        )
+        const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+        await activate(button(page, 'Preview'))
+        await activate(button(page, 'Compare devices'))
+        const dialog = compare(page)
+        await setPreviewWidth(page, 'First', 1024, activate, 640)
+        await setPreviewWidth(page, 'Second', 375, activate, 720)
+        await activate(button(dialog, 'Check layout'))
+        const report = page.getByRole('dialog', { name: 'Layout checks' })
+        await activate(button(report, 'Image crops'))
+        const launch = button(report, 'Scan widths')
+        await activate(launch)
+        const scan = page.getByRole('dialog', { name: 'Scan image crops', exact: true })
+        const table = scan.getByRole('table')
+        const openWidth = (width: number) => button(scan, `Open ${width} px in First preview`)
+        const cells = (width: number) =>
+          scan
+            .getByRole('row')
+            .filter({
+              has: button(page, `Open ${width} px in First preview`),
+            })
+            .getByRole('cell')
+        await expect(scan.getByText(/^Loading images at 320 px/)).toBeVisible()
+        releaseLazy()
+        await expect(cells(480)).toHaveText(['50%', '1'])
+        await expect(scan.getByText(/^Loading images at 481 px/)).toBeVisible()
+        const download = button(scan, 'Download TSV')
+        await expect(download).toBeDisabled()
+        await expect(table).toHaveAttribute('aria-busy', 'false', { timeout: 8500 })
+        await expect(cells(481).first()).toHaveText('Partial measurement')
+        await expect(cells(481).last().getByText('1 unmeasured')).toBeVisible()
+        const pendingRows = await downloadReport(
+          page,
+          download,
+          'sigil-width-scan-crop.tsv',
+          activate,
+          info,
+          '-partial',
+        )
+        expect(pendingRows.find((row) => row['Viewport width (px)'] === '481')).toMatchObject({
+          Result: 'Partial measurement',
+          'Unmeasured images': '1',
+        })
+        releaseTablet()
+        const retry = button(scan, 'Retry unmeasured images')
+        await activate(retry)
+        await expect(table).toHaveAttribute('aria-busy', 'false')
+        await expect(cells(481)).toHaveText(['No crops', '0'])
+        await expect(cells(480)).toHaveText(['50%', '1'])
+        await expect(retry).toBeHidden()
+        const completeRows = await downloadReport(
+          page,
+          download,
+          'sigil-width-scan-crop.tsv',
+          activate,
+          info,
+        )
+        expect(completeRows.find((row) => row['Viewport width (px)'] === '480')).toMatchObject({
+          'Max crop (%)': '50',
+          'Affected items': '1',
+          'Unmeasured images': '0',
+        })
+        if (info.project.name === 'chromium') {
+          const path = info.outputPath(
+            touch ? 'crop-width-scan-320.png' : 'crop-width-scan-desktop.png',
+          )
+          await page.screenshot({ path, animations: 'disabled' })
+          await info.attach('crop-width-scan', { path, contentType: 'image/png' })
+        }
+        await activate(button(scan, 'Save baseline'))
+        await activate(openWidth(480))
+        const mobile = report.getByRole('region', { name: 'Mobile · 480 × 640 px' })
+        await expect(mobile.getByText('Cropped: 1 · Measured: 2')).toBeVisible()
+        await activate(button(mobile, 'Locate Workshop photo in preview'))
+        await activate(button(dialog, 'Adjust framing'))
+        const framing = page.getByRole('group', { name: 'Image framing', exact: true })
+        await framing.getByRole('combobox', { name: 'Image fit' }).selectOption('contain')
+        await activate(button(page, 'Return to image crop check'))
+        await activate(launch)
+        await expect(cells(480).first().getByText('Before 50% · Improved')).toBeVisible()
+        expect(errors).toEqual([])
+      } finally {
+        releaseLazy()
+        releaseTablet()
+      }
+    })
+
+    test('跨寬度版面總覽可展開六項檢查並開啟指定報告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const authored = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'overview-wide-banner',
+              type: 'section',
+              name: 'Workshop banner',
+              style: { width: '100%', height: '48px' },
+              responsiveStyles: { mobile: { width: '520px' } },
+            },
+            {
+              id: 'overview-workshop-photo',
+              type: 'image',
+              name: 'Workshop photo',
+              attributes: {
+                src:
+                  'data:image/svg+xml,' +
+                  encodeURIComponent(
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200"><rect width="400" height="200" fill="#536da0"/></svg>',
+                  ),
+                alt: 'Workshop display',
+              },
+              style: { display: 'block', width: '120px', height: '120px', 'object-fit': 'contain' },
+              responsiveStyles: { mobile: { 'object-fit': 'cover' } },
+            },
+            {
+              id: 'overview-awaiting-photo',
+              type: 'image',
+              hiddenOn: ['mobile', 'desktop'],
+              attributes: { alt: 'Photo awaiting a source' },
+              style: { display: 'block', width: '120px', height: '120px' },
+            },
+            {
+              id: 'scan-clipped-note',
+              type: 'text',
+              tagName: 'p',
+              name: 'Workshop note',
+              content: 'Bring your booking confirmation and a pencil.',
+              style: { font: '16px/24px monospace', margin: '0', overflow: 'hidden' },
+              responsiveStyles: { mobile: { height: '12px' } },
+            },
+            {
+              id: 'scan-small-button',
+              type: 'button',
+              content: 'Book',
+              name: 'Workshop button',
+              hiddenOn: ['desktop'],
+              style: {
+                'box-sizing': 'border-box',
+                width: '44px',
+                height: '44px',
+                padding: '0',
+                border: '0',
+              },
+              responsiveStyles: { mobile: { height: '24px' } },
+            },
+            {
+              id: 'scan-overlap-grid',
+              type: 'section',
+              style: { display: 'block', 'grid-template-columns': '100px 100px' },
+              responsiveStyles: { tablet: { display: 'grid' }, mobile: { display: 'grid' } },
+              children: [
+                {
+                  id: 'scan-grid-first',
+                  type: 'text',
+                  tagName: 'div',
+                  content: 'First card',
+                  name: 'Workshop card',
+                  style: { 'grid-area': '1 / 1 / 2 / 2', height: '30px' },
+                },
+                {
+                  id: 'scan-grid-second',
+                  type: 'text',
+                  tagName: 'div',
+                  content: 'Second card',
+                  style: { 'grid-area': '1 / 2 / 2 / 3', height: '30px' },
+                  responsiveStyles: { mobile: { 'grid-column': '1 / 2' } },
+                },
+              ],
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 600, activate, 640)
+      await setPreviewWidth(page, 'Second', 720, activate, 800)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const trigger = button(report, 'Scan widths')
+      const mobile = report.getByRole('region', { name: 'Mobile · 480 × 640 px' })
+      const tablet = report.getByRole('region', { name: 'Tablet · 481 × 640 px' })
+      const overview = page.getByRole('dialog', { name: 'Layout scan overview', exact: true })
+      await activate(button(report, 'Scan all checks'))
+      await expect(overview.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+      const expand = (width: number) => button(overview, `Show checks at ${width} px`)
+      const row = (width: number) =>
+        overview.getByRole('row').filter({
+          has: button(page, `Show checks at ${width} px`),
+        })
+      await expect(row(480).getByRole('cell')).toHaveText(['5', '0'])
+      await expect(row(481).getByRole('cell')).toHaveText(['0', '1'])
+      await expect(row(769).getByRole('cell')).toHaveText(['0', '0'])
+      await activate(button(overview, 'Needs attention'))
+      await expect(row(769)).toBeHidden()
+      await expect(row(481)).toBeVisible()
+      await activate(expand(481))
+      await expect(button(overview, 'Open Image crops at 481 px')).toContainText('1 unmeasured')
+      await activate(expand(480))
+      await expect(expand(481)).toHaveAttribute('aria-expanded', 'false')
+      await expect(expand(480)).toHaveAttribute('aria-expanded', 'true')
+      const checks = overview.getByRole('group', { name: 'Show checks at 480 px' })
+      await expect(checks.getByRole('button')).toHaveCount(6)
+      await expect(button(checks, 'Open Touch spacing at 480 px')).toContainText('All meet spacing')
+      await expect(button(checks, 'Open Image crops at 480 px')).toContainText('50%')
+      await expect(
+        button(checks, 'Open Horizontal overflow at 480 px'),
+      ).toHaveAccessibleDescription('48 px · 1 affected')
+      expect(await overview.evaluate((el) => el.scrollWidth === el.clientWidth)).toBe(true)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'layout-scan-overview-320.png' : 'layout-scan-overview-desktop.png',
+        )
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('layout-scan-overview', { path, contentType: 'image/png' })
+      }
+      const rows = await downloadReport(
+        page,
+        button(overview, 'Download TSV'),
+        'sigil-width-scan-overview.tsv',
+        activate,
+        info,
+      )
+      expect(
+        rows.find((item) => item['Viewport width (px)'] === '480' && item.Check === 'Image crops'),
+      ).toMatchObject({
+        'Maximum amount': '50',
+        Unit: '%',
+        'Affected items': '1',
+      })
+      expect(
+        rows.find((item) => item['Viewport width (px)'] === '481' && item.Check === 'Image crops'),
+      ).toMatchObject({ 'Unmeasured images': '1' })
+      expect(rows.some((item) => item['Viewport width (px)'] === '769')).toBe(false)
+      const openTargets = button(checks, 'Open Touch targets at 480 px')
+      await activate(openTargets)
+      await expect(overview).toBeHidden()
+      await expect(button(report, 'Touch targets')).toHaveAttribute('aria-pressed', 'true')
+      await expect(mobile.getByText('1 undersized · 1 checked')).toBeVisible()
+      await expect(report.getByRole('searchbox', { name: 'Search issues' })).toBeFocused()
+
+      async function scanCheck(check: string, title: string) {
+        await activate(button(report, check))
+        await activate(trigger)
+        const scan = page.getByRole('dialog', { name: title, exact: true })
+        const openLabel = (width: number) => `Open ${width} px in First preview`
+        const cells = (width: number) =>
+          scan
+            .getByRole('row')
+            .filter({ has: button(page, openLabel(width)) })
+            .getByRole('cell')
+        await expect(scan.getByRole('table')).toHaveAttribute('aria-busy', 'false')
+        await expect(scan.getByText('Fixed height 640 px', { exact: true })).toBeVisible()
+        expect(await scan.evaluate((el) => el.scrollWidth === el.clientWidth)).toBe(true)
+        return { scan, cells, choose: (width: number) => activate(button(scan, openLabel(width))) }
+      }
+
+      const clipping = await scanCheck('Clipped text', 'Scan clipped text')
+      await expect(clipping.cells(480).first()).toHaveText(/^\d+ px$/)
+      await expect(clipping.cells(480).last()).toHaveText('1')
+      await expect(clipping.cells(481)).toHaveText(['No clipping', '0'])
+      await clipping.scan.getByRole('spinbutton', { name: 'Additional width (px)' }).fill('513')
+      await activate(button(clipping.scan, 'Add width'))
+      await expect(clipping.cells(513)).toHaveText(['No clipping', '0'])
+      await clipping.choose(480)
+      await expect(button(mobile, 'Locate Workshop note in preview')).toBeVisible()
+
+      const targets = await scanCheck('Touch targets', 'Scan touch targets')
+      await expect(targets.cells(480)).toHaveText(['20 px', '1'])
+      await expect(targets.cells(481)).toHaveText(['All meet size', '0'])
+      await expect(targets.cells(513)).toHaveText(['All meet size', '0'])
+      await expect(targets.cells(769)).toHaveText(['No eligible components', '0'])
+      await targets.choose(481)
+      await expect(tablet.getByText('Checked 1 · all meet the suggested size')).toBeVisible()
+
+      const overlaps = await scanCheck('Grid overlaps', 'Scan grid overlaps')
+      await expect(overlaps.cells(480)).toHaveText(['30 px', '2'])
+      await expect(overlaps.cells(481)).toHaveText(['No overlaps', '0'])
+      await expect(overlaps.cells(769)).toHaveText(['No eligible components', '0'])
+      await expect(overlaps.scan.getByRole('status')).toHaveText('Issues at 3 of 9 widths')
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(touch ? 'overlap-scan-320.png' : 'overlap-scan-desktop.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('overlap-scan', { path, contentType: 'image/png' })
+      }
+      await overlaps.choose(480)
+      await activate(button(mobile, 'Locate Workshop card in preview'))
+      const locatedIssue = dialog.getByRole('group', { name: 'Located layout issue' })
+      await expect(locatedIssue).toContainText('Workshop card')
+      await activate(button(locatedIssue, 'Back to reading position'))
+      await activate(button(dialog, 'Select component to edit'))
+      await activate(button(dialog, 'Find a component'))
+      const finder = page.getByRole('dialog', { name: 'Find a component to edit' })
+      const search = finder.getByRole('combobox')
+      await search.fill('480px scan-grid-first')
+      await expect(finder.getByRole('option')).toHaveCount(1)
+      await activate(button(finder, 'Locate in preview'))
+      await activate(touch ? finder.getByRole('option') : search)
+      await activate(button(dialog, 'Compare component size'))
+      const component = page.getByRole('dialog', { name: 'Compare component size', exact: true })
+      await activate(button(component, 'Scan widths'))
+      const componentScan = page.getByRole('dialog', { name: 'Scan component widths', exact: true })
+      const sharedWidth = componentScan.getByRole('button', { name: /^Open 513 px/ })
+      await expect(sharedWidth).toBeEnabled()
+      await expect(sharedWidth).toHaveAccessibleDescription('Custom')
+      const current = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+      )
+      expect(current).toEqual(authored)
+      expect(errors).toEqual([])
+    })
+
+    test('跨寬度總覽基準能核對同一次修正造成的改善與退步', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'overview-baseline-cta',
+              type: 'button',
+              name: 'Registration action',
+              content: 'Go',
+              style: {
+                'box-sizing': 'border-box',
+                display: 'block',
+                width: '120px',
+                height: '44px',
+                padding: '0',
+                border: '0',
+              },
+              responsiveStyles: { mobile: { width: '520px' } },
+            },
+            {
+              id: 'overview-baseline-image',
+              type: 'image',
+              hiddenOn: ['mobile', 'desktop'],
+              attributes: { alt: 'Photo awaiting a source' },
+              style: { width: '120px', height: '120px' },
+            },
+          ],
+        })
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 480, activate, 640)
+      await setPreviewWidth(page, 'Second', 481, activate, 800)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const overview = page.getByRole('dialog', { name: 'Layout scan overview', exact: true })
+      const table = overview.getByRole('table')
+      const expand = (width: number) => button(overview, `Show checks at ${width} px`)
+      const row = (width: number) =>
+        overview.getByRole('row').filter({ has: button(page, `Show checks at ${width} px`) })
+      const openOverview = async () => {
+        await activate(button(report, 'Scan all checks'))
+        await expect(table).toHaveAttribute('aria-busy', 'false')
+      }
+      await openOverview()
+      await overview.getByRole('spinbutton', { name: 'Additional width (px)' }).fill('470')
+      await activate(button(overview, 'Add width'))
+      await expect(table).toHaveAttribute('aria-busy', 'false')
+      await activate(button(overview, 'Save baseline'))
+      await expect(overview.getByText('Current measurements saved as baseline.')).toBeVisible()
+      await activate(expand(480))
+      await activate(button(overview, 'Open Horizontal overflow at 480 px'))
+      const mobile = report.getByRole('region', { name: 'Mobile · 480 × 640 px' })
+      await activate(button(mobile, 'Locate Registration action in preview'))
+      await activate(
+        button(dialog.getByRole('group', { name: 'Located layout issue' }), 'Edit layout issue'),
+      )
+      const maximum = page
+        .locator('.sigil-sdk-settings')
+        .getByLabel('Maximum width', { exact: true })
+      await expect(maximum).toBeFocused()
+      await maximum.fill('clamp(30px, calc(1000vw - 4700px), 100%)')
+      await maximum.press('Enter')
+      await activate(button(page, 'Return to overflow check'))
+      await expect(mobile.getByRole('group', { name: 'Recheck result' })).toContainText(
+        '48 px → 0 px',
+      )
+
+      await openOverview()
+      await expect(overview.getByText(/^Checks across widths/)).toContainText(
+        '4 improved · 3 worsened',
+      )
+      await activate(button(overview, 'Needs attention'))
+      await expect(row(480)).toBeVisible()
+      await expect(row(480).getByRole('cell').first()).toHaveText(/^0\s*1 improved$/)
+      await expect(row(470)).toContainText('1 worsened · 1 improved')
+      await expect(row(481).getByRole('cell')).toHaveText(['0', '1'])
+      await activate(expand(470))
+      await expect(button(overview, 'Open Touch targets at 470 px')).toHaveAccessibleDescription(
+        '14 px · 1 affected · Before 0 px · 0 affected · Worsened',
+      )
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(
+          touch ? 'overview-baseline-320.png' : 'overview-baseline-desktop.png',
+        )
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('overview-baseline', { path, contentType: 'image/png' })
+      }
+      const rows = await downloadReport(
+        page,
+        button(overview, 'Download TSV'),
+        'sigil-width-scan-overview.tsv',
+        activate,
+        info,
+      )
+      const reading = (width: number, check: string) =>
+        rows.find((item) => item['Viewport width (px)'] === String(width) && item.Check === check)
+      expect(reading(480, 'Horizontal overflow')).toMatchObject({
+        'Baseline amount': '48',
+        'Maximum amount': '0',
+        Change: 'Improved',
+      })
+      expect(reading(470, 'Touch targets')).toMatchObject({
+        'Baseline amount': '0',
+        'Baseline affected items': '0',
+        'Maximum amount': '14',
+        Change: 'Worsened',
+      })
+      expect(reading(481, 'Image crops')).toMatchObject({
+        'Baseline amount': '',
+        'Unmeasured images': '1',
+        Change: '',
+      })
+
+      await activate(button(overview, 'Close'))
+      await activate(button(report, 'Close'))
+      await setPreviewWidth(page, 'First', 480, activate, 700)
+      await activate(button(dialog, 'Check layout'))
+      await openOverview()
+      await expect(overview.getByText(/The baseline uses 640 px height/)).toBeVisible()
+      await expect(row(480).getByRole('cell')).toHaveText(['0', '0'])
+      await expect(overview.getByText(/^Checks across widths/)).toHaveCount(0)
+      await activate(button(overview, 'Clear baseline'))
+      await expect(overview.getByText('Scan baseline cleared.')).toBeVisible()
+      await expect(button(overview, 'Save baseline')).toBeEnabled()
       expect(errors).toEqual([])
     })
 
@@ -1945,6 +3081,588 @@ for (const touch of [false, true]) {
         { mobile: { width: '100%', height: 'auto' } },
         { mobile: { width: '100%' } },
       ])
+      expect(errors).toEqual([])
+    })
+
+    test('compares two crowded touch targets and rechecks their spacing after an edit', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate((grid) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const bounds = { width: '104px', height: '48px', 'box-sizing': 'border-box' }
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'choice-row',
+              type: 'section',
+              name: 'Choose a session',
+              style: grid
+                ? { display: 'grid', gap: '20px', 'grid-template-columns': '104px 104px' }
+                : { display: 'flex', gap: '20px' },
+              responsiveStyles: { mobile: { gap: '5px' } },
+              children: [
+                {
+                  id: 'early',
+                  type: 'button',
+                  name: 'Morning choice',
+                  content: 'Morning',
+                  style: bounds,
+                },
+                {
+                  id: 'late-label',
+                  type: 'section',
+                  tagName: 'label',
+                  style: {
+                    ...bounds,
+                    display: 'flex',
+                    'align-items': 'center',
+                    gap: '4px',
+                    'justify-content': 'center',
+                    'margin-inline-start': '-2px',
+                  },
+                  children: [
+                    {
+                      id: 'late',
+                      type: 'input',
+                      tagName: 'input',
+                      name: 'Evening choice',
+                      attributes: { type: 'radio', name: 'session' },
+                      style: { width: '16px', height: '16px' },
+                    },
+                    { id: 'late-copy', type: 'text', tagName: 'span', content: 'Evening' },
+                  ],
+                },
+              ],
+            },
+          ],
+        })
+      }, touch)
+
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 320, activate)
+      await setPreviewWidth(page, 'Second', 600, activate)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const mobile = report.getByRole('region', { name: 'Mobile · 320 px' })
+      const tablet = report.getByRole('region', { name: 'Tablet · 600 px' })
+      await activate(button(report, 'Touch targets'))
+      await expect(mobile.getByText('Checked 2 · all meet the suggested size')).toBeVisible()
+      await activate(button(report, 'Touch spacing'))
+      await expect(mobile.getByText('2 too close · 2 checked')).toBeVisible()
+      await expect(tablet.getByText('Checked 2 · no nearby targets')).toBeVisible()
+      const morning = mobile.getByRole('listitem').filter({ hasText: 'Near Evening choice' })
+      await expect(morning.getByText('3 px gap', { exact: true })).toBeVisible()
+      const search = report.getByRole('searchbox', { name: 'Search issues' })
+      await search.fill('Evening choice')
+      await expect(mobile.getByRole('listitem')).toHaveCount(2)
+      await search.fill('')
+      if (touch) await activate(button(report, 'Go to measurement results'))
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(touch ? 'touch-spacing-320.png' : 'touch-spacing-desktop.png'),
+          animations: 'disabled',
+        })
+      const exported = await downloadLayoutReport(page, report, 'spacing', activate, info)
+      expect(exported.find((row) => row['Component ID'] === 'early')).toMatchObject({
+        Check: 'Touch spacing',
+        'Gap shortfall (px)': '5',
+        Finding: 'Near Evening choice · 3 px gap',
+      })
+
+      await activate(button(morning, 'Locate Morning choice in preview'))
+      await expect(report).toBeHidden()
+      const marker = (pane: 'First' | 'Second', selector: string) =>
+        dialog
+          .getByRole('region', { name: new RegExp(`^${pane} preview device`) })
+          .frameLocator('iframe')
+          .locator(selector)
+      await expect(
+        marker('First', '[data-sigil-id="early"][data-sigil-layout-issue-target]'),
+      ).toHaveCount(1)
+      await expect(
+        marker('First', '[data-sigil-id="late-label"][data-sigil-layout-overlap-partner]'),
+      ).toHaveCount(1)
+      const located = dialog.getByRole('group', { name: 'Located layout issue' })
+      await activate(button(located, 'Compare other preview'))
+      await expect(located).toContainText('Tablet · 600 px · 18 px gap')
+      await expect(
+        marker('Second', '[data-sigil-id="late-label"][data-sigil-layout-overlap-partner]'),
+      ).toHaveCount(1)
+      await activate(button(located, 'Back to check results'))
+      await expect(button(report, 'Touch spacing')).toHaveAttribute('aria-pressed', 'true')
+      const trial = button(morning, 'Try gap for Choose a session · Mobile · 320 px')
+      const readDocument = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const before = await readDocument()
+      const guides = page.getByRole('group', { name: 'Layout guides', exact: true })
+      const editor = guides.getByRole('form', { name: 'Adjust gaps', exact: true })
+      const column = editor.getByRole('textbox', { name: 'Column gap', exact: true })
+      const suggestion = button(editor, 'Try suggested gap')
+      const reading = guides.getByRole('status', { name: 'Measured spacing' })
+      const editedRow = canvas(page).locator('[data-sigil-id="choice-row"]')
+      const back = button(page, 'Return to touch spacing check')
+
+      async function stageGap() {
+        await activate(trial)
+        await expect(column).toBeFocused()
+        await expect(column).toHaveValue('5px')
+        await expect(reading).toContainText(/Preview\s*3\s*px · Below 8\s*px/)
+        await activate(suggestion)
+        await expect(column).toHaveValue('10px')
+        await expect(editedRow).toHaveCSS('column-gap', '10px')
+        await expect(editedRow).toHaveCSS('row-gap', '5px')
+        await expect(reading).toContainText(/Original\s*3\s*px.*Preview\s*8\s*px · Meets 8\s*px/s)
+        await expect(suggestion).toBeDisabled()
+        await expect(editedRow).toBeInViewport()
+        expect(await readDocument()).toEqual(before)
+      }
+      await stageGap()
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(touch ? 'touch-gap-trial-320.png' : 'touch-gap-trial-desktop.png'),
+          animations: 'disabled',
+        })
+      await activate(button(guides, 'View original'))
+      await expect(editedRow).toHaveCSS('column-gap', '5px')
+      await activate(button(guides, 'Back to preview'))
+      await expect(editedRow).toHaveCSS('column-gap', '10px')
+      await activate(back)
+      await expect(morning.getByText('3 px gap', { exact: true })).toBeVisible()
+      expect(await readDocument()).toEqual(before)
+
+      await search.fill('Evening choice')
+      await stageGap()
+      await activate(button(editor, 'Apply and recheck'))
+      await expect(editor).toBeHidden()
+      const recheck = mobile.getByRole('group', { name: 'Recheck result' })
+      await expect(recheck).toBeFocused()
+      await expect(recheck).toContainText('No longer flagged for spacing')
+      await expect(recheck).toContainText('Gap to Evening choice · 3 px → 8 px')
+      await expect(recheck).toContainText('Gap to Evening choice · 18 px')
+      await expect(search).toHaveValue('Evening choice')
+      await expect(mobile.getByText('Checked 2 · no nearby targets')).toBeVisible()
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'touch-gap-recheck-320.png' : 'touch-gap-recheck-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+      const rechecked = await downloadLayoutReport(
+        page,
+        report,
+        'spacing',
+        activate,
+        info,
+        '-recheck',
+      )
+      expect(rechecked.find((row) => row['Record type'] === 'Recheck result')).toMatchObject({
+        'Component ID': 'early',
+        'Gap shortfall (px)': '0',
+        'Before edit (px)': '5',
+        Finding: expect.stringContaining('Gap to Evening choice · 3 px → 8 px'),
+      })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await readDocument()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('continues to the next matching touch gap on either preview', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const buttonStyle = { width: '80px', height: '48px', 'box-sizing': 'border-box' }
+        const row = (
+          id: string,
+          name: string,
+          names: [string, string],
+          gap: string,
+        ): ComponentNode => ({
+          id,
+          type: 'section',
+          name,
+          style: { display: 'flex', gap, 'margin-bottom': '24px' },
+          children: names.map((label, index) => ({
+            id: id + '-' + index,
+            type: 'button',
+            name: label,
+            content: label,
+            style: buttonStyle,
+          })),
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'checkin-area',
+              type: 'section',
+              style: { position: 'relative' },
+              hiddenOn: ['tablet', 'desktop'],
+              children: [
+                row('checkin', 'Check-in', ['Workshop register', 'Workshop confirm'], '3px'),
+                {
+                  id: 'helper-button',
+                  type: 'button',
+                  name: 'Helper',
+                  content: 'Helper',
+                  style: { ...buttonStyle, position: 'absolute', top: '0', left: '171px' },
+                },
+              ],
+            },
+            {
+              ...row(
+                'team-choices',
+                'Team choices',
+                ['Workshop team blue', 'Workshop team red'],
+                '4px',
+              ),
+              hiddenOn: ['tablet', 'desktop'],
+            },
+            {
+              ...row(
+                'team-links',
+                'Team links',
+                ['Workshop team notes', 'Workshop team map'],
+                '5px',
+              ),
+              hiddenOn: ['mobile', 'desktop'],
+            },
+            {
+              ...row('other-actions', 'Other actions', ['Play', 'Pause'], '1px'),
+              hiddenOn: ['tablet', 'desktop'],
+            },
+          ],
+        })
+      })
+
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      await setPreviewWidth(page, 'First', 320, activate)
+      await setPreviewWidth(page, 'Second', 600, activate)
+      await activate(button(compare(page), 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      const mobile = report.getByRole('region', { name: 'Mobile · 320 px' })
+      const tablet = report.getByRole('region', { name: 'Tablet · 600 px' })
+      const result = (pane: Locator) => pane.getByRole('group', { name: 'Recheck result' })
+      const search = report.getByRole('searchbox', { name: 'Search issues' })
+      const form = page.getByRole('form', { name: 'Adjust gaps' })
+      const first = mobile.getByRole('listitem').filter({ hasText: 'Near Workshop register' })
+      const readDocument = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const unedited = await readDocument()
+      const snapshots = [unedited]
+
+      async function repair(trigger: Locator, id: string, gap: string, width: number) {
+        await activate(trigger)
+        const selection = canvas(page).locator('[data-sigil-selected="1"]')
+        await expect(selection).toHaveAttribute('data-sigil-id', id)
+        expect(await selection.evaluate((node) => node.ownerDocument.defaultView!.innerWidth)).toBe(
+          width,
+        )
+        const column = form.getByRole('textbox', { name: 'Column gap' })
+        await expect(column).toBeFocused()
+        await expect(column).toHaveValue(gap)
+        await activate(button(form, 'Try suggested gap'))
+        expect(await readDocument()).toEqual(snapshots.at(-1))
+        await activate(button(form, 'Apply and recheck'))
+        snapshots.push(await readDocument())
+      }
+
+      await activate(button(report, 'Touch spacing'))
+      await search.fill('Workshop')
+      await repair(button(first, 'Try gap for Check-in · Mobile · 320 px'), 'checkin', '3px', 320)
+      await expect(result(mobile)).toBeFocused()
+      await expect(result(mobile)).toContainText('This pair meets the spacing target.')
+      await expect(result(mobile)).toContainText('Gap to Workshop register · 3 px → 8 px')
+      const local = result(mobile).getByRole('button', { name: /^Try next gap · Workshop team/ })
+      await expect(local).toBeVisible()
+      await capture(page, info, touch ? 'spacing-next-320' : 'spacing-next-desktop')
+      await repair(local, 'team-choices', '4px', 320)
+      await expect(result(mobile)).toContainText(/4 px → 8 px/)
+      await expect(search).toHaveValue('Workshop')
+      await search.fill('Workshop team')
+      const other = result(mobile).getByRole('button', { name: /^Try next gap in Tablet · 600 px/ })
+      await repair(other, 'team-links', '5px', 600)
+      await expect(result(tablet)).toBeFocused()
+      await expect(result(tablet)).toContainText(/5 px → 8 px/)
+      await expect(search).toHaveValue('Workshop team')
+      await expect(result(tablet).getByRole('button', { name: /next/ })).toHaveCount(0)
+      for (const before of snapshots.slice(0, -1).reverse()) {
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+        )
+        expect(await readDocument()).toEqual(before)
+      }
+      expect(errors).toEqual([])
+    })
+
+    if (!touch) {
+      test('keeps the manual gap draft when suggested touch spacing falls short', async ({
+        page,
+      }) => {
+        const errors = await prepareDemo(page)
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        const document = await page.evaluate(() => {
+          const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+          editor.engine.update(editor.engine.getTree().id, {
+            children: [
+              {
+                id: 'scaled-controls',
+                type: 'section',
+                name: 'Scaled controls',
+                style: { display: 'flex', gap: '20px', transform: 'scaleX(0.5)' },
+                responsiveStyles: { mobile: { gap: '4px' } },
+                children: ['First action', 'Second action'].map((name, index) => ({
+                  id: 'scaled-action-' + index,
+                  type: 'button',
+                  name,
+                  content: name,
+                  style: { width: '104px', height: '48px' },
+                })),
+              },
+            ],
+          })
+          return editor.toJSON()
+        })
+        const activate = (control: Locator) => control.press('Enter')
+        await activate(button(page, 'Preview'))
+        await activate(button(page, 'Compare devices'))
+        await setPreviewWidth(page, 'First', 320, activate)
+        await setPreviewWidth(page, 'Second', 600, activate)
+        await activate(button(compare(page), 'Check layout'))
+        const report = page.getByRole('dialog', { name: 'Layout checks' })
+        const mobile = report.getByRole('region', { name: 'Mobile · 320 px' })
+        await activate(button(report, 'Touch spacing'))
+        const first = mobile.getByRole('listitem').filter({ hasText: 'Near Second action' })
+        await activate(button(first, 'Try gap for Scaled controls · Mobile · 320 px'))
+        const editor = page.getByRole('form', { name: 'Adjust gaps', exact: true })
+        const column = editor.getByRole('textbox', { name: 'Column gap' })
+        const reading = page.getByRole('status', { name: 'Measured spacing' })
+        await column.fill('6px')
+        await expect(reading).toContainText(/Preview\s*3\s*px · Below 8\s*px/)
+        await activate(button(editor, 'Try suggested gap'))
+        await expect(editor.getByRole('alert')).toContainText(
+          'The suggestion did not reach the spacing target.',
+        )
+        await expect(column).toHaveValue('6px')
+        await expect(canvas(page).locator('[data-sigil-id="scaled-controls"]')).toHaveCSS(
+          'column-gap',
+          '6px',
+        )
+        await expect(reading).toContainText(/Preview\s*3\s*px · Below 8\s*px/)
+        expect(
+          await page.evaluate(() =>
+            (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+          ),
+        ).toEqual(document)
+        expect(errors).toEqual([])
+      })
+    }
+
+    test('checks native form touch targets and counts associated choice labels', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const box = { 'box-sizing': 'border-box', padding: '0', border: '0' }
+        const field = { ...box, width: '176px', height: '48px' }
+        const choice = { ...box, width: '16px', height: '16px' }
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'touch-form',
+              type: 'section',
+              tagName: 'form',
+              name: 'Registration',
+              children: [
+                {
+                  id: 'touch-email',
+                  type: 'input',
+                  tagName: 'input',
+                  name: 'Email field',
+                  className: 'compact-email',
+                  attributes: { type: 'email', 'aria-label': 'Email' },
+                  style: field,
+                  responsiveStyles: { mobile: { height: '28px' } },
+                },
+                {
+                  id: 'touch-session',
+                  type: 'section',
+                  tagName: 'select',
+                  name: 'Session menu',
+                  attributes: { 'aria-label': 'Session' },
+                  style: field,
+                  responsiveStyles: { mobile: { height: '32px' } },
+                  children: [
+                    { id: 'touch-am', type: 'text', tagName: 'option', content: 'Morning' },
+                  ],
+                },
+                {
+                  id: 'touch-notes',
+                  type: 'section',
+                  tagName: 'textarea',
+                  name: 'Notes field',
+                  attributes: { 'aria-label': 'Notes' },
+                  style: field,
+                  responsiveStyles: { mobile: { height: '36px' } },
+                },
+                {
+                  id: 'touch-updates',
+                  type: 'input',
+                  tagName: 'input',
+                  name: 'Updates checkbox',
+                  attributes: { type: 'checkbox', id: 'updates-choice' },
+                  style: choice,
+                },
+                {
+                  id: 'touch-updates-label',
+                  type: 'text',
+                  tagName: 'label',
+                  className: 'spacious-choice',
+                  attributes: { for: 'updates-choice' },
+                  content: 'Receive workshop updates',
+                },
+                {
+                  id: 'touch-session-label',
+                  type: 'section',
+                  tagName: 'label',
+                  className: 'spacious-choice',
+                  children: [
+                    {
+                      id: 'touch-labelled-choice',
+                      type: 'input',
+                      tagName: 'input',
+                      name: 'Morning radio',
+                      attributes: { type: 'radio', name: 'time' },
+                      style: choice,
+                    },
+                    { id: 'touch-choice-text', type: 'text', content: 'Morning schedule' },
+                  ],
+                },
+                {
+                  id: 'touch-small-radio',
+                  type: 'input',
+                  tagName: 'input',
+                  name: 'Afternoon radio',
+                  attributes: {
+                    id: 'afternoon-choice',
+                    type: 'radio',
+                    name: 'time',
+                    'aria-label': 'Afternoon',
+                  },
+                  style: choice,
+                },
+                {
+                  id: 'touch-inactive-label',
+                  type: 'text',
+                  tagName: 'label',
+                  className: 'spacious-choice',
+                  attributes: { for: 'afternoon-choice' },
+                  style: { 'pointer-events': 'none' },
+                  content: 'Afternoon schedule',
+                },
+                {
+                  id: 'touch-disabled-group',
+                  type: 'section',
+                  tagName: 'fieldset',
+                  attributes: { disabled: '' },
+                  children: [
+                    {
+                      id: 'touch-disabled-field',
+                      type: 'input',
+                      tagName: 'input',
+                      name: 'Unavailable field',
+                      style: choice,
+                    },
+                  ],
+                },
+                {
+                  id: 'touch-hidden-field',
+                  type: 'input',
+                  tagName: 'input',
+                  name: 'Hidden field',
+                  attributes: { type: 'hidden' },
+                  style: choice,
+                },
+              ],
+            },
+          ],
+        })
+        engine.updateStylesheets!(engine.toJSON().stylesheets, [
+          {
+            id: 'form-targets',
+            rules: [
+              'form .spacious-choice { display: block; min-height: 50px; }',
+              'form .compact-email:disabled { min-height: 60px; }',
+            ].join('\n'),
+          },
+        ])
+      })
+
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 320, activate)
+      await setPreviewWidth(page, 'Second', 600, activate)
+      await activate(button(dialog, 'Check layout'))
+      const report = page.getByRole('dialog', { name: 'Layout checks' })
+      await activate(button(report, 'Touch targets'))
+      const narrow = report.getByRole('region', { name: 'Mobile · 320 px' })
+      const wide = report.getByRole('region', { name: 'Tablet · 600 px' })
+      await expect(narrow.getByText('4 undersized · 6 checked')).toBeVisible()
+      await expect(wide.getByText('1 undersized · 6 checked')).toBeVisible()
+      const jump = button(report, 'Go to measurement results')
+      if (touch) {
+        await activate(jump)
+        const heading = narrow.getByRole('heading', { name: 'Mobile · 320 px' })
+        await expect(heading).toBeFocused()
+        await expect(heading).toBeInViewport()
+      } else await expect(jump).toBeHidden()
+      const email = button(narrow, 'Edit Email field')
+      await expect(email).toHaveAccessibleDescription(/^Increase the minimum height · 176 × 28 px/)
+      await expect(button(narrow, 'Edit Session menu')).toHaveAccessibleDescription(
+        /^Increase the minimum height · 176 × 32 px/,
+      )
+      await expect(button(narrow, 'Edit Notes field')).toHaveAccessibleDescription(
+        /^Increase the minimum height · 176 × 36 px/,
+      )
+      await expect(button(narrow, 'Edit Afternoon radio')).toBeVisible()
+      await expect(button(narrow, 'Edit Updates checkbox')).toHaveCount(0)
+      await expect(button(narrow, 'Edit Morning radio')).toHaveCount(0)
+      await expect(button(narrow, 'Edit Unavailable field')).toHaveCount(0)
+      await expect(button(narrow, 'Edit Hidden field')).toHaveCount(0)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'form-touch-check-320.png' : 'form-touch-check-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+
+      await activate(email)
+      const height = page
+        .locator('.sigil-sdk-settings')
+        .getByLabel('Minimum height', { exact: true })
+      await expect(height).toBeFocused()
+      await height.fill('44px')
+      await height.press('Enter')
+      await activate(button(page, 'Return to touch target check'))
+      await expect(narrow.getByRole('group', { name: 'Recheck result' })).toContainText(
+        'No longer flagged at this width',
+      )
+      await expect(narrow.getByText('3 undersized · 6 checked')).toBeVisible()
+      await expect(email).toHaveCount(0)
       expect(errors).toEqual([])
     })
 
@@ -3100,6 +4818,174 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('掃描元件寬度，找出版面斷點並在原欄位查看', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const snapshot = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'scan-sample',
+              type: 'text',
+              tagName: 'p',
+              name: '+Workshop registration',
+              content: 'Maker workshop registration opens on Monday',
+              hiddenOn: ['desktop'],
+              style: { width: '300px', 'font-family': 'monospace', 'font-size': '20px' },
+              responsiveStyles: { mobile: { width: '180px' } },
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'First', 320, activate, 600)
+      await setPreviewWidth(page, 'Second', 420, activate, 720)
+      const dimensions = (index: number) =>
+        pane(dialog, index).evaluate((frame: HTMLIFrameElement) => {
+          const view = frame.contentWindow!
+          return [view.innerWidth, view.innerHeight]
+        })
+      const first = await dimensions(0)
+      const second = await dimensions(1)
+      expect(first).toEqual([320, 600])
+      expect(second).toEqual([420, 720])
+      if (touch) {
+        await activate(button(dialog, 'Focus second preview'))
+        await expect(pane(dialog, 0)).toBeHidden()
+      }
+      await activate(button(dialog, 'Select component to edit'))
+      await activate(button(dialog, 'Find a component'))
+      const finder = page.getByRole('dialog', { name: 'Find a component to edit' })
+      const search = finder.getByRole('combobox')
+      await search.fill('420px scan-sample')
+      const result = finder.getByRole('option')
+      await expect(result).toHaveCount(1)
+      await activate(button(finder, 'Locate in preview'))
+      await activate(touch ? result : search)
+      await activate(button(dialog, 'Compare component size'))
+      const size = page.getByRole('dialog', { name: 'Compare component size' })
+      const trigger = button(size, 'Scan widths')
+      await activate(trigger)
+
+      const scan = page.getByRole('dialog', { name: 'Scan component widths' })
+      const widthLabel = (width: number) => `Open ${width} px in Second preview`
+      const openWidth = (width: number) => button(scan, widthLabel(width))
+      const cells = (width: number) =>
+        scan
+          .getByRole('row')
+          .filter({ has: button(page, widthLabel(width)) })
+          .getByRole('cell')
+      const table = scan.getByRole('table')
+      const download = button(scan, 'Download TSV')
+      await expect(table).toHaveAttribute('aria-busy', 'false')
+      await expect(
+        scan.getByText(`+Workshop registration · Fixed height ${second[1]} px`),
+      ).toBeVisible()
+      await expect(openWidth(320)).toBeEnabled()
+      await expect(openWidth(420)).toBeEnabled()
+      await expect(cells(480).first()).toHaveText(/^180 × \d+(?:\.\d+)? px$/)
+      await expect(cells(481).first()).toHaveText(/^300 × \d+(?:\.\d+)? px$/)
+      const mobileLines = Number(await cells(480).last().textContent())
+      const tabletLines = Number(await cells(481).last().textContent())
+      expect(tabletLines).toBeGreaterThan(0)
+      expect(mobileLines).toBeGreaterThan(tabletLines)
+      await expect(cells(768).first()).toHaveText(/^300 × /)
+      await expect(cells(769)).toHaveText(['Hidden', '—'])
+      expect(await scan.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(false)
+      if (info.project.name === 'chromium') {
+        const path = info.outputPath(touch ? 'width-scan-320.png' : 'width-scan-desktop.png')
+        await page.screenshot({ path, animations: 'disabled' })
+        await info.attach('width-scan', { path, contentType: 'image/png' })
+      }
+      await expect(button(scan, 'Issues only')).toBeHidden()
+      const rows = await downloadReport(
+        page,
+        download,
+        'sigil-width-scan-component.tsv',
+        activate,
+        info,
+      )
+      expect(rows.find((row) => row['Viewport width (px)'] === '480')).toMatchObject({
+        'Component name': "'+Workshop registration",
+        'Component ID': 'scan-sample',
+        'Viewport height (px)': '720',
+        Device: 'Mobile',
+        Result: 'Measured',
+        'Outer width (px)': '180',
+        Lines: String(mobileLines),
+      })
+      expect(rows.find((row) => row['Viewport width (px)'] === '769')).toMatchObject({
+        Result: 'Hidden',
+        'Outer width (px)': '',
+        'Outer height (px)': '',
+        Lines: '',
+      })
+
+      if (touch) await activate(button(scan, 'Close'))
+      else await button(scan, 'Close').press('Escape')
+      await expect(trigger).toBeFocused()
+      await activate(trigger)
+      const width = scan.getByRole('spinbutton', { name: 'Additional width (px)' })
+      await width.fill('480')
+      await activate(button(scan, 'Add width'))
+      await expect(scan.getByRole('alert')).toHaveText('This width is already listed.')
+      await width.fill('501')
+      await activate(button(scan, 'Add width'))
+      await expect(openWidth(501)).toBeEnabled()
+      await activate(openWidth(501))
+      await expect(scan).toBeHidden()
+      await expect(size).toBeHidden()
+      if (touch) await expect(pane(dialog, 0)).toBeHidden()
+      else await expect.poll(() => dimensions(0)).toEqual(first)
+      await expect.poll(() => dimensions(1)).toEqual([501, second[1]])
+      await expect.poll(() => candidate(pane(dialog, 1))).toBe('scan-sample')
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(snapshot)
+      await activate(button(dialog, 'Compare component size'))
+      await activate(trigger)
+      await expect(table).toHaveAttribute('aria-busy', 'false')
+      await activate(button(scan, 'Compare two widths'))
+      await scan.getByRole('combobox', { name: 'First preview width' }).selectOption('480')
+      await scan.getByRole('combobox', { name: 'Second preview width' }).selectOption('481')
+      await activate(button(scan, 'Apply to both previews'))
+      await expect(size).toBeVisible()
+      if (touch) await expect(button(size, 'Close')).toBeFocused()
+      else await expect(trigger).toBeFocused()
+      await expect.poll(() => dimensions(0)).toEqual([480, second[1]])
+      await expect.poll(() => dimensions(1)).toEqual([481, second[1]])
+      await expect(
+        size
+          .getByRole('row', { name: /First preview/ })
+          .getByRole('cell')
+          .first(),
+      ).toHaveText('180 px')
+      await expect(
+        size
+          .getByRole('row', { name: /Second preview/ })
+          .getByRole('cell')
+          .first(),
+      ).toHaveText('300 px')
+      await activate(trigger)
+      await expect(table).toHaveAttribute('aria-busy', 'false')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('scan-sample', { content: 'Updated registration instructions' })
+      })
+      await expect(scan.getByRole('status')).toHaveText(
+        'The page changed. Reopen the device comparison.',
+      )
+      await expect(openWidth(501)).toBeDisabled()
+      await expect(download).toBeDisabled()
+      await expect(width).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
     test('整頁換行差異可搜尋、下載並從排版編輯返回重測', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -3694,6 +5580,247 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('字距差異可試調負值與自動字距，並匯出重測結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const baseline = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'workshop-tracking',
+              type: 'text',
+              tagName: 'h2',
+              name: 'Workshop title',
+              content: 'Make room for new ideas',
+              style: { 'font-size': '28px', 'line-height': '32px', 'letter-spacing': 'normal' },
+              responsiveStyles: { mobile: { 'letter-spacing': '-0.75px', width: '190px' } },
+            },
+            {
+              id: 'workshop-dates',
+              type: 'text',
+              tagName: 'p',
+              name: 'Workshop dates',
+              content: 'Saturday and Sunday',
+              style: { 'letter-spacing': '0.5px' },
+              responsiveStyles: { mobile: { 'letter-spacing': '2px' } },
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const document = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const check = button(compare(page), 'Check layout')
+      await expect(check).toBeEnabled()
+      await activate(check)
+      const report = page.getByRole('dialog', { name: 'Layout checks', exact: true })
+      await activate(button(report, 'Wrapping differences'))
+      const metric = report.getByRole('combobox', { name: 'Text measurement' })
+      await metric.selectOption('letterSpacing')
+      const table = report.getByRole('table', { name: 'Letter spacing differences' })
+      await expect(
+        table
+          .getByRole('row', { name: /Workshop dates/ })
+          .getByRole('cell')
+          .nth(1),
+      ).toHaveText('0.5 px')
+      const search = report.getByRole('searchbox', { name: 'Search text components' })
+      await search.fill('workshop title 375px')
+      await expect(table.getByRole('row', { name: /Workshop dates/ })).toHaveCount(0)
+      const titleRow = table.getByRole('row', { name: /Workshop title/ })
+      await expect(titleRow.getByRole('cell').nth(1)).toHaveText('Normal')
+      await expect(titleRow.getByRole('cell').nth(2)).toHaveText('-0.75 px')
+      await activate(button(titleRow, 'Compare typography for Workshop title'))
+      const detail = page.getByRole('dialog', { name: 'Compare component size', exact: true })
+      const tracking = detail.getByRole('spinbutton', {
+        name: /Try letter spacing.*Second preview/,
+      })
+      const measurements = detail.getByRole('table', { name: 'Typography', exact: true })
+      const reading = measurements
+        .getByRole('row', { name: /Second preview/ })
+        .getByRole('cell')
+        .last()
+      await expect(tracking).toHaveValue('-0.75')
+      await tracking.fill('-1.25')
+      await tracking.press('Enter')
+      await expect(reading).toHaveText('-1.25 px')
+      expect(await document()).toEqual(baseline)
+      await activate(button(detail, 'Original'))
+      await expect(reading).toHaveText('-0.75 px')
+      await expect(button(detail, 'Apply typography')).toBeDisabled()
+      await activate(button(detail, 'Trial'))
+      await activate(button(detail, 'Use normal spacing from First preview in Second preview'))
+      await expect(reading).toHaveText('Normal')
+      if (touch) {
+        const tableBox = await measurements.boundingBox()
+        const headerBox = await detail.locator('header').boundingBox()
+        const fieldBox = await tracking.boundingBox()
+        const controlsBox = await detail
+          .getByRole('group', { name: 'Typography preview' })
+          .boundingBox()
+        expect(tableBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height - 1)
+        expect(fieldBox!.y + fieldBox!.height).toBeLessThan(controlsBox!.y)
+      }
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'letter-spacing-trial-320.png' : 'letter-spacing-trial.png',
+          ),
+        })
+      await activate(button(detail, 'Apply typography'))
+      const review = report.getByRole('group', { name: 'Letter spacing recheck result' })
+      await expect(review).toBeFocused()
+      await expect(review.getByText('-0.75 px → Normal', { exact: true })).toBeVisible()
+      await expect(metric).toHaveValue('letterSpacing')
+      await expect(search).toHaveValue('workshop title 375px')
+      await expect(table).toBeHidden()
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'letter-spacing-recheck-320.png' : 'letter-spacing-recheck.png',
+          ),
+        })
+      const tsv = await downloadLayoutReport(page, report, 'letter-spacing', activate, info)
+      expect(tsv).toEqual([
+        expect.objectContaining({
+          'Component ID': 'workshop-tracking',
+          'Desktop · 1024 px · Letter spacing differences (px/normal)': 'normal',
+          'Mobile · 375 px · Letter spacing differences (px/normal)': 'normal',
+          'Letter spacing difference (px)': '',
+          'Record type': 'Recheck',
+          'First preview before (px/normal)': 'normal',
+          'Second preview before (px/normal)': '-0.75',
+        }),
+      ])
+      expect(await document()).not.toEqual(baseline)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        ;(engine as HistoryEngine).undo()
+      })
+      expect(await document()).toEqual(baseline)
+      expect(errors).toEqual([])
+    })
+
+    test('文字差異可標記檢視進度，換尺寸或重測後以實際數值判斷', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const baseline = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            {
+              id: 'review-title',
+              type: 'text',
+              tagName: 'h2',
+              name: 'Workshop title',
+              content: 'Make room for new ideas',
+              style: { 'font-size': '28px', 'letter-spacing': 'normal' },
+              responsiveStyles: { mobile: { 'font-size': '18px', 'letter-spacing': '-0.5px' } },
+            },
+            {
+              id: 'review-notes',
+              type: 'text',
+              tagName: 'p',
+              name: 'Workshop notes',
+              content: 'Bring your notebook and a pencil',
+              style: { 'font-size': '20px' },
+              responsiveStyles: { mobile: { 'font-size': '16px' } },
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const document = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const openReport = button(compare(page), 'Check layout')
+      await expect(openReport).toBeEnabled()
+      await activate(openReport)
+      const report = page.getByRole('dialog', { name: 'Layout checks', exact: true })
+      await activate(button(report, 'Wrapping differences'))
+      const metric = report.getByRole('combobox', { name: 'Text measurement' })
+      const progress = report.getByRole('combobox', { name: 'Review progress' })
+      const search = report.getByRole('searchbox', { name: 'Search text components' })
+      await metric.selectOption('fontSize')
+      await search.fill('workshop')
+      await progress.selectOption('pending')
+      const markTitle = button(report, 'Mark Workshop title reviewed')
+      const markNotes = button(report, 'Mark Workshop notes reviewed')
+      const reopenTitle = button(report, 'Reopen review for Workshop title')
+      await activate(markTitle)
+      await expect(markTitle).toBeHidden()
+      await expect(markNotes).toBeFocused()
+      await expect(
+        report.getByText('Marked Workshop title reviewed.', { exact: true }),
+      ).toBeVisible()
+      await expect(progress.getByRole('option', { name: 'Pending review (1)' })).toBeAttached()
+      expect(await document()).toEqual(baseline)
+
+      await progress.selectOption('reviewed')
+      await expect(reopenTitle).toBeVisible()
+      const tsv = await downloadLayoutReport(page, report, 'font-size', activate, info, '-reviewed')
+      expect(tsv).toEqual([
+        expect.objectContaining({ 'Component ID': 'review-title', 'Review progress': 'Reviewed' }),
+      ])
+      await metric.selectOption('letterSpacing')
+      await expect(report.getByText('No reviewed differences match these filters.')).toBeVisible()
+      await progress.selectOption('pending')
+      await expect(markTitle).toBeVisible()
+      await progress.selectOption('reviewed')
+      await metric.selectOption('fontSize')
+      await expect(reopenTitle).toBeVisible()
+
+      const breakpoint = report.getByRole('combobox', { name: 'Compare breakpoint' })
+      await breakpoint.selectOption('mobile')
+      await expect(reopenTitle).toBeHidden()
+      await breakpoint.selectOption('')
+      await expect(reopenTitle).toBeVisible()
+      await activate(button(report, 'Close'))
+      await activate(button(compare(page), 'Swap previews'))
+      await activate(openReport)
+      await expect(reopenTitle).toBeVisible()
+      await activate(button(report, 'Close'))
+      await activate(button(compare(page), 'Swap previews'))
+      await activate(openReport)
+
+      if (touch) {
+        await activate(button(report, 'Go to measurement results'))
+        await expect(button(report, 'Compare typography for Workshop title')).toBeFocused()
+        await expect(reopenTitle).toBeInViewport()
+        expect((await reopenTitle.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      expect(await report.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(touch ? 'text-review-320.png' : 'text-review-desktop.png'),
+        })
+      await activate(reopenTitle)
+      await expect(progress).toBeFocused()
+      await progress.selectOption('pending')
+      await activate(markTitle)
+      await progress.selectOption('reviewed')
+      await activate(button(report, 'Compare typography for Workshop title'))
+      const detail = page.getByRole('dialog', { name: 'Compare component size', exact: true })
+      const font = detail.getByRole('spinbutton', { name: /Try font size.*Second preview/ })
+      await font.fill('21')
+      await font.press('Enter')
+      await activate(button(detail, 'Apply typography'))
+      await expect(report.getByRole('group', { name: 'Font size recheck result' })).toBeFocused()
+      await expect(progress).toHaveValue('reviewed')
+      await expect(search).toHaveValue('workshop')
+      await expect(reopenTitle).toBeHidden()
+      await progress.selectOption('pending')
+      await expect(markTitle).toBeVisible()
+      await expect(markNotes).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
     test('同裝置的兩種寬度共用字級試調欄位', async ({ page }) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -4022,6 +6149,109 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('可搜尋兩欄生效樣式並在原寬度編輯', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'computed-card',
+              type: 'section',
+              name: 'Registration card',
+              content: 'Register for the workshop',
+              style: {
+                'font-size': 'calc(16px + 2px)',
+                color: 'var(--registration-ink)',
+                '--registration-ink': '#245a69',
+              },
+              responsiveStyles: {
+                mobile: { 'font-size': '14px', '--registration-ink': '#172554' },
+              },
+            },
+          ],
+        })
+      })
+      const activate = async (control: Locator) => {
+        await expect(control).toBeEnabled()
+        await (touch ? control.tap() : control.press('Enter'))
+      }
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const dialog = compare(page)
+      await setPreviewWidth(page, 'Second', 412, activate, 700)
+      await activate(button(dialog, 'Select component to edit'))
+      await activate(button(dialog, 'Find a component'))
+      const finder = page.getByRole('dialog', { name: 'Find a component to edit' })
+      const query = finder.getByRole('combobox')
+      await query.fill('412px computed-card')
+      await expect(finder.getByRole('option')).toHaveCount(1)
+      await activate(button(finder, 'Locate in preview'))
+      await activate(touch ? finder.getByRole('option') : query)
+      await activate(button(dialog, 'Compare component size'))
+      const measures = page.getByRole('dialog', { name: 'Compare component size', exact: true })
+      const mode = button(measures, 'Computed styles')
+      await activate(mode)
+      const table = measures.getByRole('table', { name: 'Computed styles', exact: true })
+      const search = measures.getByRole('searchbox', { name: 'Search styles' })
+      const category = measures.getByRole('combobox', { name: 'Category' })
+      const differences = measures.getByRole('checkbox', { name: 'Differences only' })
+      await expect(differences).toBeChecked()
+      await category.selectOption('other')
+      await search.fill('#245a69')
+      await expect(table.getByRole('row')).toHaveCount(2)
+      await expect(table.getByRole('rowheader')).toContainText('--registration-ink')
+      await expect(table.getByRole('cell')).toHaveText(['#245a69', '#172554'])
+      await category.selectOption('text')
+      await search.fill('font size')
+      const font = table.getByRole('row', { name: /^font-size/ })
+      await expect(font.getByRole('cell')).toHaveText(['18px', '14px'])
+      await expect(font.getByRole('rowheader')).toContainText('Second minus first: -4 px')
+      const rows = await downloadReport(
+        page,
+        button(measures, 'Download TSV'),
+        'sigil-computed-styles.tsv',
+        activate,
+        info,
+      )
+      expect(rows).toEqual([
+        expect.objectContaining({
+          'CSS property': 'font-size',
+          Difference: 'Second minus first: -4 px',
+        }),
+      ])
+      const edit = table.getByRole('button', { name: /^Edit styles in Second preview/ })
+      await expect(edit).toHaveAccessibleName(/412\s*[×x]\s*700 px/)
+      expect(await measures.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      expect((await edit.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('compare-computed-styles.png') })
+      }
+      await activate(edit)
+      const field = page.locator('.sigil-sdk-settings').getByLabel('Font size', { exact: true })
+      await expect(field).toBeFocused()
+      await expect(field).toHaveValue('14px')
+      await field.fill('18px')
+      await field.press('Enter')
+      await activate(button(page, 'Return to device comparison'))
+      await expect(mode).toHaveAttribute('aria-pressed', 'true')
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('font size')
+      await expect(category).toHaveValue('text')
+      await expect(differences).toBeChecked()
+      await expect(measures.getByText(/^No differences match/)).toBeVisible()
+      await differences.uncheck()
+      await expect(font.getByRole('cell')).toHaveText(['18px', '18px'])
+      expect(
+        await pane(dialog, 1).evaluate(({ contentWindow }: HTMLIFrameElement) => [
+          contentWindow?.innerWidth,
+          contentWindow?.innerHeight,
+        ]),
+      ).toEqual([412, 700])
+      expect(errors).toEqual([])
+    })
+
     test('比較元件外觀可編輯、試用與復原，並保留原寬度及焦點', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -4241,6 +6471,131 @@ for (const touch of [false, true]) {
         ;(engine as HistoryEngine).undo()
       })
       await expect.poll(saved).toEqual(authored)
+      expect(errors).toEqual([])
+    })
+
+    test('比較中可整組試用字級、行高與字距，並一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const baseline = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const { engine } = editor
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'workshop-heading',
+              type: 'text',
+              tagName: 'p',
+              name: 'Workshop heading',
+              content: 'Plan your workshop and meet the instructors',
+              style: { font: '600 20px/24px Georgia', 'letter-spacing': '-1px', width: '260px' },
+              responsiveStyles: {
+                mobile: {
+                  font: '400 16px/1.5 sans-serif',
+                  'letter-spacing': '2px',
+                  width: '160px',
+                },
+              },
+            },
+          ],
+        })
+        return editor.toJSON()
+      })
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const document = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      await activate(button(page, 'Preview'))
+      await activate(button(page, 'Compare devices'))
+      const comparison = compare(page)
+      await expect(button(comparison, 'Swap previews')).toBeEnabled()
+      await activate(button(comparison, 'Select component to edit'))
+      await activate(button(comparison, 'Find a component'))
+      const finder = page.getByRole('dialog', { name: 'Find a component to edit' })
+      const query = finder.getByRole('combobox')
+      await query.fill('375px workshop-heading')
+      await expect(finder.getByRole('option')).toHaveCount(1)
+      await activate(button(finder, 'Locate in preview'))
+      await activate(touch ? finder.getByRole('option') : query)
+      await activate(button(comparison, 'Compare component size'))
+      const detail = page.getByRole('dialog', { name: 'Compare component size', exact: true })
+      await activate(button(detail, 'Typography'))
+      const values = detail.getByRole('table', { name: 'Typography', exact: true })
+      const first = values.getByRole('row', { name: /First preview/ }).getByRole('cell')
+      const second = values.getByRole('row', { name: /Second preview/ }).getByRole('cell')
+      const firstValues = ['20 px', '24 px', '-1 px']
+      const secondValues = ['16 px', '24 px', '2 px']
+      await expect(first).toHaveText(firstValues)
+      await expect(second).toHaveText(secondValues)
+      const useFirst = button(detail, 'Try first preview’s typography in the second preview')
+      const useSecond = button(detail, 'Try second preview’s typography in the first preview')
+      const versions = detail.getByRole('group', { name: 'Typography preview' })
+      const apply = button(detail, 'Apply typography')
+      const discard = button(detail, 'Discard trial')
+      await activate(useSecond)
+      await expect(first).toHaveText(secondValues)
+      await expect(second).toHaveText(secondValues)
+      await activate(discard)
+      await expect(useSecond).toBeFocused()
+      await expect(first).toHaveText(firstValues)
+
+      await activate(useFirst)
+      await expect(button(versions, 'Trial')).toBeFocused()
+      await expect(first).toHaveText(firstValues)
+      await expect(second).toHaveText(firstValues)
+      expect(await document()).toEqual(baseline)
+      await expect(
+        detail.getByRole('combobox', { name: 'Try wrapping · Second preview' }),
+      ).toBeDisabled()
+      await activate(button(versions, 'Original'))
+      await expect(second).toHaveText(secondValues)
+      await expect(apply).toBeDisabled()
+      await activate(button(versions, 'Trial'))
+      await expect(second).toHaveText(firstValues)
+      expect(
+        await detail.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+      ).toBe(true)
+      if (touch) {
+        const tableBox = await values.boundingBox()
+        const headerBox = await detail.locator('header').boundingBox()
+        const controlsBox = await versions.boundingBox()
+        expect(tableBox!.y).toBeGreaterThanOrEqual(headerBox!.y + headerBox!.height - 1)
+        expect(tableBox!.y + tableBox!.height).toBeLessThan(controlsBox!.y)
+      }
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(touch ? 'typography-320.png' : 'typography-desktop.png'),
+        })
+
+      await activate(discard)
+      await expect(useFirst).toBeFocused()
+      await expect(second).toHaveText(secondValues)
+      expect(await document()).toEqual(baseline)
+      await activate(useFirst)
+      await activate(apply)
+      await expect(detail).toBeHidden()
+      await expect(comparison).toBeVisible()
+      const authored = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        return engine.getTree().children?.find(({ id }) => id === 'workshop-heading')
+      })
+      expect(authored?.style).toEqual({
+        font: '600 20px/24px Georgia',
+        'letter-spacing': '-1px',
+        width: '260px',
+      })
+      expect(authored?.responsiveStyles?.mobile).toEqual({
+        font: '400 16px/1.5 sans-serif',
+        width: '160px',
+        'font-size': '20px',
+        'line-height': '24px',
+        'letter-spacing': '-1px',
+      })
+      await activate(button(comparison, 'Close'))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        ;(engine as HistoryEngine).undo()
+      })
+      await expect.poll(document).toEqual(baseline)
       expect(errors).toEqual([])
     })
 
@@ -4748,6 +7103,63 @@ for (const touch of [false, true]) {
       )
       await expect(cells('Row gap')).toHaveText(['16 px', '10 px', '-6 px'])
       await expect(cells('Column gap')).toHaveText(['20 px', '10%', '—'])
+
+      const document = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const beforeTrial = await document()
+      const scope = sizes.getByRole('combobox', { name: 'Spacing to try', exact: true })
+      const trial = button(sizes, 'Try first preview’s spacing in the second preview')
+      const apply = button(sizes, 'Apply spacing')
+      await scope.selectOption('margin')
+      await expect(sizes.getByText('No comparable px differences in this group.')).toBeVisible()
+      await expect(trial).toBeHidden()
+      await scope.selectOption('gap')
+      const reverse = button(sizes, 'Try second preview’s spacing in the first preview')
+      await activate(reverse)
+      await expect(cells('Row gap')).toHaveText(['10 px Was 16 px', '10 px', '0 px'])
+      await expect(sizes.getByText(/Narrower devices can inherit these styles/)).toBeVisible()
+      await activate(button(sizes, 'Discard trial'))
+      await expect(reverse).toBeFocused()
+      await activate(trial)
+      await expect(cells('Left padding')).toHaveText(['24 px', '12 px', '-12 px'])
+      await expect(cells('Row gap')).toHaveText(['16 px', '16 px Was 10 px', '0 px'])
+      await expect(cells('Column gap')).toHaveText(['20 px', '10%', '—'])
+      await expect(
+        sizes.getByText('Trying measured px values in Second preview · Mobile · 320 px.'),
+      ).toBeInViewport({ ratio: 1 })
+      expect(await document()).toEqual(beforeTrial)
+      await activate(button(sizes, 'Original'))
+      await expect(cells('Row gap')).toHaveText(['16 px', '10 px', '-6 px'])
+      await expect(apply).toBeDisabled()
+      await activate(button(sizes, 'Trial'))
+      await expect(cells('Row gap')).toHaveText(['16 px', '16 px Was 10 px', '0 px'])
+      await capture(page, info, touch ? 'spacing-trial-320' : 'spacing-trial-desktop')
+      await activate(button(sizes, 'Discard trial'))
+      await expect(trial).toBeFocused()
+      await expect(scope).toHaveValue('gap')
+      await expect(cells('Row gap')).toHaveText(['16 px', '10 px', '-6 px'])
+      expect(await document()).toEqual(beforeTrial)
+
+      await scope.selectOption('padding')
+      await activate(trial)
+      await expect(cells('Left padding')).toHaveText(['24 px', '24 px Was 12 px', '0 px'])
+      await expect(cells('Row gap')).toHaveText(['16 px', '10 px', '-6 px'])
+      await activate(apply)
+      await expect(sizes).toBeHidden()
+      await expect(
+        dialog.getByText('Spacing applied. Undo restores the previous spacing.'),
+      ).toBeVisible()
+      const beforeCard = findNode(beforeTrial.root, 'spacing-card')!
+      const updatedCard = findNode((await document()).root, 'spacing-card')!
+      expect(updatedCard.style).toEqual(beforeCard.style)
+      expect(updatedCard.responsiveStyles?.mobile).toEqual({
+        ...beforeCard.responsiveStyles?.mobile,
+        'padding-left': '24px',
+      })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await document()).toEqual(beforeTrial)
       expect(errors).toEqual([])
     })
 
@@ -4986,10 +7398,19 @@ test('圖片裁切報告可載入延遲圖片、按比例篩選、定位並回�
   await expect(mobile.locator('li')).toContainText(
     'Here 33.3% · Other 25% (-8.3 percentage points)',
   )
+  const minimumCrop = report.getByRole('spinbutton', { name: 'Minimum crop (%)' })
+  await minimumCrop.fill('30')
+  await expect(desktop.locator('li')).toHaveCount(1)
+  await expect(mobile.locator('li')).toHaveCount(1)
   const tsv = await downloadLayoutReport(page, report, 'crop', activate, info)
   expect(tsv.filter((row) => row['Record type'] === 'Issue').map((row) => row['Crop (%)'])).toEqual(
     ['25', '33.3'],
   )
+  expect(tsv[0]?.Scope).toContain('Minimum crop: 30%')
+  await minimumCrop.fill('34')
+  await expect(desktop.locator('li')).toHaveCount(0)
+  await expect(mobile.locator('li')).toHaveCount(0)
+  await minimumCrop.fill('')
 
   await search.fill('375px Workshop banner')
   const tryFocus = button(mobile, 'Try focus for Workshop banner · Mobile · 375 px')
@@ -5205,6 +7626,159 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('從溢出報告試排限制寬度，只套用目前裝置並保留其他溢出', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const label = (en: string, zh: string) => (touch ? zh : en)
+      const name = label('Schedule card', '議程卡片')
+      const shiftedName = label('Offset card', '偏移卡片')
+      const children: ComponentNode[] = [
+        {
+          id: 'wide-card',
+          type: 'section',
+          name,
+          style: {
+            width: '560px',
+            'max-width': 'none',
+            'box-sizing': 'border-box',
+            padding: '12px',
+            background: '#e2eee4',
+          },
+          responsiveStyles: { mobile: { 'border-radius': '8px' } },
+          children: [{ id: 'card-copy', type: 'text', tagName: 'p', content: 'Workshop schedule' }],
+        },
+        {
+          id: 'shifted',
+          type: 'section',
+          name: shiftedName,
+          style: { width: '150px', 'margin-left': '320px', height: '30px', background: '#f0e6d9' },
+        },
+      ]
+      if (touch) {
+        await page.addInitScript(
+          (draft) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(draft)),
+          { version: 1, root: { id: 'width-trial-page', type: 'section', children } },
+        )
+      }
+      await page.goto(touch ? '/activity/' : '/fixtures/viewport-sdk.html?sections')
+      if (!touch)
+        await page.evaluate((children) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children })
+        }, children)
+      const read = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.getTree(),
+        )
+      const before = touch ? undefined : await read()
+      await use(button(page, label('Preview', '預覽')))
+      await use(button(page, label('Compare devices', '比較裝置')))
+      const dialog = compare(page)
+      if (touch) {
+        const title = '第二欄預覽尺寸'
+        await use(dialog.getByRole('button', { name: new RegExp('^' + title) }))
+        const width = page
+          .getByRole('dialog', { name: title, exact: true })
+          .getByRole('spinbutton', { name: '寬度（px）' })
+        await width.fill('412')
+        await width.press('Enter')
+      } else await setPreviewWidth(page, 'Second', 412, use)
+      await use(button(dialog, label('Check layout', '檢查版面')))
+      const report = page.getByRole('dialog', {
+        name: label('Layout checks', '版面檢查'),
+        exact: true,
+      })
+      const device = label('Mobile · 412 px', '手機 · 412 px')
+      const mobile = report.getByRole('region', { name: device, exact: true })
+      const search = report.getByRole('searchbox', { name: label('Search issues', '搜尋問題') })
+      await search.fill('412px')
+      const trialName = (component: string) =>
+        label(
+          `Try width limit for ${component} · ${device}`,
+          `試排「${component}」的寬度限制 · ${device}`,
+        )
+      const trial = button(mobile, trialName(name))
+      await expect(trial).toBeVisible()
+      await expect(button(mobile, trialName(shiftedName))).toHaveCount(0)
+      const panel = page.getByRole('group', {
+        name: label('Adjust section maximum width', '調整區段最大寬度'),
+        exact: true,
+      })
+      const details = panel
+        .getByRole('status')
+        .filter({ hasText: label('Page overflow', '頁面橫向溢出') })
+      const checking = button(page, label('Return to overflow check', '返回溢出檢查'))
+      const target = canvas(page).locator('[data-sigil-id="wide-card"]')
+      const original = button(panel, label('Original layout', '查看原版面'))
+      const preview = button(panel, label('Return to preview', '返回預覽'))
+      const apply = button(panel, label('Apply section layout', '套用區段版面'))
+      const inlineSize = () =>
+        target.evaluate((node: HTMLElement) => node.style.getPropertyValue('max-width'))
+
+      await use(trial)
+      await expect(report).toBeHidden()
+      await expect(page.locator('.sigil-canvas-iframe')).toHaveCSS('width', '412px')
+      await expect(
+        panel.getByRole('textbox', { name: label('Maximum width', '最大寬度') }),
+      ).toHaveValue('100%')
+      const available = await target.evaluate((element) => {
+        const parent = element.parentElement!
+        const style = parent.ownerDocument.defaultView!.getComputedStyle(parent)
+        return (
+          parent.clientWidth -
+          Number.parseFloat(style.paddingLeft) -
+          Number.parseFloat(style.paddingRight)
+        )
+      })
+      await expect(target).toHaveJSProperty('offsetWidth', available)
+      const numbers = (await details.textContent())?.match(/(\d+) → (\d+) px/)
+      expect(Number(numbers?.[1])).toBeGreaterThan(Number(numbers?.[2]))
+      expect(Number(numbers?.[2])).toBeGreaterThan(0)
+      await use(original)
+      await expect(target).toHaveJSProperty('offsetWidth', 560)
+      await expect(apply).toBeDisabled()
+      await use(preview)
+      await expect(target).toHaveJSProperty('offsetWidth', available)
+      if (before) expect(await read()).toEqual(before)
+      else expect(await inlineSize()).toBe('none')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('overflow-width-trial-320.png'),
+          animations: 'disabled',
+        })
+
+      await use(checking)
+      await expect(trial).toBeVisible()
+      if (before) expect(await read()).toEqual(before)
+      else expect(await inlineSize()).toBe('none')
+      await use(trial)
+      await use(apply)
+      await expect(panel).toBeHidden()
+      if (before) {
+        const originalCard = findNode(before, 'wide-card')
+        const card = findNode(await read(), 'wide-card')
+        expect(card).toEqual({
+          ...originalCard,
+          responsiveStyles: { mobile: { 'border-radius': '8px', 'max-width': '100%' } },
+        })
+      } else expect(await inlineSize()).toBe('100%')
+      await use(checking)
+      const recheck = mobile.getByRole('group', { name: label('Recheck result', '重新檢查結果') })
+      await expect(recheck).toContainText(
+        label('No longer listed as an overflow source', '已不在溢出清單中'),
+      )
+      await expect(mobile.getByText(shiftedName, { exact: true })).toBeVisible()
+      await expect(search).toHaveValue('412px')
+      await expect(trial).toHaveCount(0)
+      if (before) {
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+        )
+        expect(await read()).toEqual(before)
+      }
+      expect(errors).toEqual([])
+    })
+
     test('從文字溢出報告試排換行，取消或套用後在原寬度重測', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
@@ -5356,6 +7930,173 @@ for (const touch of [false, true]) {
       await expect(
         mobile.getByText(label('Fits the viewport', '符合預覽寬度'), { exact: true }),
       ).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
+    test('從溢出來源試排外層容器，在原寬度重測並保留其他問題', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const label = (en: string, zh: string) => (touch ? zh : en)
+      const containerName = label('Schedule viewport', '議程視窗')
+      const sourceName = label('Wide schedule', '過寬議程')
+      const otherName = label('Separate overflow', '另一處溢出')
+      const children: ComponentNode[] = [
+        {
+          id: 'schedule-viewport',
+          type: 'section',
+          name: containerName,
+          style: { 'max-width': '270px', 'box-sizing': 'border-box', background: '#eee8da' },
+          children: [
+            {
+              id: 'wide-schedule',
+              type: 'text',
+              tagName: 'p',
+              name: sourceName,
+              content: 'Woodcut · Studio tour · Colour printing',
+              style: { width: '590px', padding: '8px', background: '#e2eee4' },
+            },
+          ],
+        },
+        {
+          id: 'separate-overflow',
+          type: 'text',
+          tagName: 'p',
+          name: otherName,
+          content: 'A second, narrower issue',
+          style: { width: '460px' },
+        },
+      ]
+      if (touch) {
+        await page.addInitScript(
+          (draft) => {
+            localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(draft))
+          },
+          { version: 1, root: { id: 'trial-page', type: 'section', children } },
+        )
+      }
+      await page.goto(touch ? '/activity/' : '/fixtures/viewport-sdk.html?sections')
+      if (!touch) {
+        await page.evaluate((children) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children })
+        }, children)
+      }
+      await use(button(page, label('Preview', '預覽')))
+      await use(button(page, label('Compare devices', '比較裝置')))
+      const dialog = compare(page)
+      if (touch) {
+        const title = '第二欄預覽尺寸'
+        await use(dialog.getByRole('button', { name: new RegExp('^' + title) }))
+        const width = page
+          .getByRole('dialog', { name: title, exact: true })
+          .getByRole('spinbutton', { name: '寬度（px）' })
+        await width.fill('412')
+        await width.press('Enter')
+      } else await setPreviewWidth(page, 'Second', 412, use)
+      await use(button(dialog, label('Check layout', '檢查版面')))
+      const report = page.getByRole('dialog', {
+        name: label('Layout checks', '版面檢查'),
+        exact: true,
+      })
+      const mobileName = label('Mobile · 412 px', '手機 · 412 px')
+      const mobile = report.getByRole('region', { name: mobileName, exact: true })
+      const search = report.getByRole('searchbox', { name: label('Search issues', '搜尋問題') })
+      const minimum = report.getByRole('spinbutton', {
+        name: label('Minimum issue amount (px)', '最小問題量 (px)'),
+      })
+      await search.fill('412px')
+      await minimum.fill('5')
+      const trialLabel = label(
+        `Try overflow for ${containerName} · ${mobileName}`,
+        `試排「${containerName}」的溢出 · ${mobileName}`,
+      )
+      const trial = button(mobile, trialLabel)
+      const sourceRow = mobile.getByRole('listitem').filter({ hasText: sourceName })
+      const otherRow = mobile.getByRole('listitem').filter({ hasText: otherName })
+      await expect(button(sourceRow, trialLabel)).toBeVisible()
+      await expect(trial.getByText(containerName, { exact: true })).toBeVisible()
+      await expect(otherRow).toBeVisible()
+      await expect(otherRow).not.toHaveAttribute('data-container-trial')
+      await expect(mobile.locator('li[data-container-trial]')).toHaveCount(1)
+      if (touch && info.project.name === 'chromium') {
+        await trial.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('container-overflow-report-320.png'),
+          animations: 'disabled',
+        })
+      }
+      const form = page.getByRole('group', {
+        name: label('Adjust overflow', '調整內容溢出'),
+        exact: true,
+      })
+      const horizontal = form.getByRole('combobox', {
+        name: label('Horizontal overflow', '水平溢出'),
+      })
+      const status = form
+        .getByRole('status')
+        .filter({ hasText: label('Page overflow', '頁面橫向溢出') })
+      const returnToCheck = button(page, label('Return to overflow check', '返回溢出檢查'))
+      const target = canvas(page).locator('[data-sigil-id="schedule-viewport"]')
+      const unrelated = canvas(page).locator('[data-sigil-id="separate-overflow"]')
+      const inlineValue = () => target.evaluate((node: HTMLElement) => node.style.overflowX)
+      const pageOverflow = () =>
+        target.evaluate((node) => {
+          const scroller = node.ownerDocument.scrollingElement!
+          return scroller.scrollWidth - scroller.clientWidth
+        })
+
+      async function openTrial() {
+        await use(trial)
+        await expect(report).toBeHidden()
+        await expect(target).toHaveAttribute('data-sigil-selected', '1')
+        await expect(page.locator('.sigil-canvas-iframe')).toHaveCSS('width', '412px')
+        await expect(horizontal).toHaveValue('visible')
+        if (touch)
+          await expect(page.locator('.sigil-canvas-viewport[data-viewport-fitted]')).toHaveCount(1)
+      }
+
+      await openTrial()
+      const before = await pageOverflow()
+      expect(before).toBeGreaterThan(100)
+      await horizontal.selectOption('auto')
+      await expect(target).toHaveCSS('overflow-x', 'auto')
+      const remaining = await pageOverflow()
+      expect(remaining).toBeGreaterThan(0)
+      expect(remaining).toBeLessThan(before)
+      await expect(status).toContainText(`${remaining} px`)
+      expect(await inlineValue()).toBe('')
+      await expect(target).toBeInViewport({ ratio: 0.9 })
+      await expect(returnToCheck).toBeInViewport({ ratio: 0.9 })
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('container-overflow-trial-320.png'),
+          animations: 'disabled',
+        })
+
+      await use(returnToCheck)
+      await expect(form).toBeHidden()
+      await expect(trial).toBeVisible()
+      await expect(search).toHaveValue('412px')
+      await expect(minimum).toHaveValue('5')
+      await openTrial()
+      expect(await pageOverflow()).toBe(before)
+      await horizontal.selectOption('auto')
+      await use(button(form, label('Apply overflow', '套用溢出設定')))
+      await expect(form).toBeHidden()
+      await expect(returnToCheck).toBeFocused()
+      expect(await inlineValue()).toBe('auto')
+      await expect(unrelated).toHaveCSS('width', '460px')
+      await use(returnToCheck)
+      const review = mobile.getByRole('group', { name: label('Recheck result', '重新檢查結果') })
+      await expect(review).toBeFocused()
+      await expect(review).toContainText(sourceName)
+      await expect(review).toContainText(
+        label('No longer listed as an overflow source', '已不在溢出清單中'),
+      )
+      await expect(otherRow).toBeVisible()
+      await expect(trial).toHaveCount(0)
+      await expect(search).toHaveValue('412px')
+      await expect(minimum).toHaveValue('5')
       expect(errors).toEqual([])
     })
   })

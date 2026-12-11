@@ -223,6 +223,55 @@ it('requires a new selection when a preset disappears instead of loading its nei
   expect(h.use.mock.calls[0]?.[0].id).toBe(first.id)
 })
 
+it('filters presets across names, devices, groups and declarations while keeping explicit selection', async () => {
+  const h = await fixture()
+  const desktop = await h.store.add('Morning card', 'desktop', { 'font-size': '18px' })
+  const mobile = await h.store.add('Morning card narrow', 'mobile', { 'border-radius': '12px' })
+  if (!desktop.ok || !mobile.ok) throw new Error('missing fixtures')
+  h.button('樣式預設').click()
+  h.select().value = desktop.id
+  h.select().dispatchEvent(new Event('change'))
+  const query = h.container.querySelector<HTMLInputElement>('input[type=search]')!
+  const status = h.container.querySelector('.sigil-preset-search-status')!
+  const search = (text: string) => {
+    query.value = text
+    query.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const key = (key: string) =>
+    query.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
+  query.focus()
+  query.dispatchEvent(new Event('compositionstart'))
+  search('ＭＯＲＮＩＮＧ 手機 外觀 radius')
+  expect(h.select().value).toBe(desktop.id)
+  query.dispatchEvent(new Event('compositionend'))
+  expect([...h.select().options].map((option) => option.value)).toEqual(['', mobile.id])
+  expect(status.textContent).toBe('找到 1 個預設')
+  expect(h.button('載入預設').disabled).toBe(true)
+  key('ArrowDown')
+  expect(document.activeElement).toBe(h.select())
+  expect(h.use).not.toHaveBeenCalled()
+
+  query.focus()
+  search('找不到')
+  expect(h.select().closest('[hidden]')).not.toBeNull()
+  expect(status.textContent).toContain('找不到符合的預設')
+  key('Escape')
+  expect(query.value).toBe('')
+  expect(h.select().value).toBe(desktop.id)
+  expect(document.activeElement).toBe(query)
+
+  search('narrow')
+  h.select().value = mobile.id
+  h.select().dispatchEvent(new Event('change'))
+  h.button('重新命名').click()
+  h.submit('入場卡')
+  await vi.waitFor(() => expect(h.status()).toContain('已將預設改名'))
+  expect(query.value).toBe('')
+  expect(h.select().value).toBe(mobile.id)
+  expect(document.activeElement).toBe(h.select())
+  expect(h.use).not.toHaveBeenCalled()
+})
+
 it('saves the device and exact declaration values captured when the naming form opened', async () => {
   const h = await fixture()
   const copied = { color: 'teal', padding: '5px' }

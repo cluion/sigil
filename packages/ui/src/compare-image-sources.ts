@@ -1,5 +1,7 @@
 const asciiWhitespace = /[\t\n\f\r ]+/
 const density = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?x$/
+export const unavailableCompareImage =
+  'data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E#sigil-unavailable'
 export interface DecodedCompareImage {
   url: string
   marker: string
@@ -138,10 +140,16 @@ export function compareImageSrcset(
   baseURI: string,
   origin: string,
   decoded?: DecodedCompareImage,
+  keepUnavailable = false,
 ): string {
   const candidates: string[] = []
   for (const { rawUrl, parts } of parseCandidates(value)) {
-    const url = compareImageUrl(rawUrl, baseURI, origin, decoded)
+    let url = compareImageUrl(rawUrl, baseURI, origin, decoded)
+    if (!url && keepUnavailable) {
+      // Retain source precedence without loading pixels from outside the preview origin.
+      const remote = URL.canParse(rawUrl, baseURI) && new URL(rawUrl, baseURI)
+      if (remote && /^(https?:)$/.test(remote.protocol)) url = unavailableCompareImage
+    }
     if (url) candidates.push([url, ...parts].join(' '))
   }
   return candidates.join(', ')

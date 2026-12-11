@@ -112,6 +112,13 @@ describe('上次目的地', () => {
     second.confirm.click()
     const copied = findNode(session.engine.getTree(), '活動資訊')!.children!
     expect(copied.map((node) => node.id)).toEqual([session.engine.getSelection(), 'source'])
+    const repeat = reopen(session, 'source', 'copy')
+    const afterCopy = session.engine.getTree()
+    expect(repeat.recent.textContent).toBe('上次放置位置 · 頁面 › 活動資訊 · 開頭')
+    repeat.recent.click()
+    expect(repeat.position.value).toBe('first')
+    expect(session.engine.getTree()).toBe(afterCopy)
+    repeat.close()
     session.engine.undo()
     expect(session.engine.getTree()).toBe(beforeCopy)
   })

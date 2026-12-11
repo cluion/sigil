@@ -12,7 +12,7 @@ import { uiText } from './i18n.js'
 import { readImageLink, removeImageLink, setImageLink, type ImageLinkState } from './image-link.js'
 import { attribute, destination, linkKind } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
-import { createLinkTargetPicker } from './link-target-picker.js'
+import { createLinkSectionPreviewAction, createLinkTargetPicker } from './link-target-picker.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
 import { createLinkNameField } from './link-name-field.js'
@@ -146,6 +146,27 @@ export function createImageLinkField(
   let available: PageLinkTargets | undefined
   let invalid = false
   const t = (key: string, fallback: string) => uiText(i18n, key, fallback)
+  const sectionPreview =
+    navigation?.canvasFrame &&
+    createLinkSectionPreviewAction({
+      mount: sections.wrap,
+      engine,
+      iframe: navigation.canvasFrame,
+      i18n,
+      signal,
+      picker: sectionPicker,
+      getDevice: navigation.linkTargetViewport?.getDevice,
+      canChoose: () => !!current()?.canEdit && !!available?.targets.length,
+      readTargets: () => ({
+        available:
+          available?.root === engine.getTree()
+            ? available
+            : collectPageLinkTargets(engine.getTree(), image.id, richText, linkId ?? image.id),
+        selected: section.value,
+        exclude: linkId,
+      }),
+      choose: chooseSection,
+    })
   const reveal = createLinkTargetReveal({
     engine,
     mount: sections.wrap,
@@ -155,6 +176,7 @@ export function createImageLinkField(
     sourceId: image.id,
     kind: 'image',
     query: sectionPicker.getQuery,
+    reachableOnly: sectionPicker.reachableOnly,
     canReveal: () => address.value.trim() === href && !!current()?.canEdit,
     onReveal: navigation?.onRevealLinkTarget,
   })
@@ -178,13 +200,15 @@ export function createImageLinkField(
   }
   function refreshTargets() {
     const root = engine.getTree()
-    available = collectPageLinkTargets(root, image.id, richText)
+    available = collectPageLinkTargets(root, image.id, richText, linkId ?? image.id)
     sections.wrap.hidden = !sectionPicker.setTargets(root, available, linkId)
+    sectionPreview?.refresh()
   }
   function sync(targetsChanged = false, discardDraft = false) {
     if (signal.aborted) return
     const state = current()
     el.hidden = !state
+    sectionPreview?.refresh()
     address.disabled = !state?.canEdit
     replaceSame?.refresh()
     if (pagePicker) pagePicker.disabled = address.disabled
@@ -287,24 +311,22 @@ export function createImageLinkField(
     },
     { signal },
   )
-  section.addEventListener(
-    'change',
-    () => {
-      const currentState = current()
-      if (!currentState?.canEdit || !available) return
-      const targetId = section.value
-      if (available.root !== engine.getTree()) refreshTargets()
-      const target = resolvePageLinkTarget(available, targetId)
-      if (target && target.node.id !== linkId) {
-        engine.batch(() => {
-          if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) return
-          setImageLink(engine, image.id, target.href, undefined, options)
-        })
-      }
-      sync(false, true)
-    },
-    { signal },
-  )
+  function chooseSection(targetId: string): boolean {
+    const currentState = current()
+    if (!currentState?.canEdit || !available) return false
+    if (available.root !== engine.getTree()) refreshTargets()
+    const target = resolvePageLinkTarget(available, targetId)
+    let applied = false
+    if (target && target.node.id !== linkId) {
+      engine.batch(() => {
+        if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) return
+        applied = setImageLink(engine, image.id, target.href, undefined, options)
+      })
+    }
+    sync(false, true)
+    return applied
+  }
+  section.addEventListener('change', () => chooseSection(section.value), { signal })
   const unsubscribe = engine.subscribe((event) => {
     if (event.type === 'history') return
     if (event.type !== 'patch' || event.patch.type !== 'update') {

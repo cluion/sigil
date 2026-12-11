@@ -1,4 +1,6 @@
-import type { ComponentNode, Patch } from '@cluion/sigil-core'
+import { findNode, type ComponentNode, type Patch } from '@cluion/sigil-core'
+
+type ChildPatch = Extract<Patch, { type: 'insert' | 'remove' }>
 
 /** Visit changed children present in both trees, including siblings shifted by an insertion. */
 export function someChangedChild(
@@ -72,4 +74,26 @@ export function singleChangedNode(
   if (!sameOwnFields(before, after)) return changed || typeof match === 'object' ? null : after
   if (changed) ancestors.push(after)
   return changed
+}
+
+/** Infer one child insertion or removal when all other branches are shared. */
+export function singleChildChange(before: ComponentNode, after: ComponentNode) {
+  const parent = singleChangedNode(before, after, [], 'include-resized-parent')
+  if (!parent) return
+  const previous = findNode(before, parent.id)
+  if (!previous || !sameOwnFields(previous, parent)) return
+  const oldChildren = previous.children ?? []
+  const newChildren = parent.children ?? []
+  const delta = newChildren.length - oldChildren.length
+  if (Math.abs(delta) !== 1) return
+  const [full, remaining] = delta > 0 ? [newChildren, oldChildren] : [oldChildren, newChildren]
+  const mismatch = remaining.findIndex((child, index) => full[index] !== child)
+  const position = mismatch < 0 ? remaining.length : mismatch
+  if (remaining.some((child, index) => index >= position && full[index + 1] !== child)) return
+  const node = full[position]!
+  const patch: ChildPatch =
+    delta > 0
+      ? { type: 'insert', parentId: parent.id, node, beforeId: remaining[position]?.id ?? null }
+      : { type: 'remove', id: node.id }
+  return { parentId: parent.id, patch }
 }

@@ -5,6 +5,7 @@ import { layerPasteRoot, type LayerPastePlan } from './layer-clipboard.js'
 import { attribute, attributeKey, sectionHref } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
 import { indexPageLinks } from './page-links.js'
+import { isPageLinkUrl } from './page-link-catalog.js'
 
 type LinkIssue = 'missing' | 'duplicate' | 'visibility' | 'unconfirmed'
 type PageLink = ReturnType<typeof indexPageLinks>['all'][number]
@@ -15,10 +16,13 @@ export interface LayerPasteLinkTarget {
   label: string
 }
 
+export type LayerPasteLinkChoice = LayerPasteLinkTarget | { pageHref: string }
+
 export interface LayerPasteLinkGroup {
   fragment: string
   issue: LinkIssue
   sources: PageLink[]
+  canReplace: boolean
   targets: readonly LayerPasteLinkTarget[]
 }
 
@@ -57,7 +61,14 @@ export function inspectLayerPasteLinks(
         : 'unconfirmed'
     const group = byFragment.get(fragment)
     if (group) group.sources.push(source)
-    else byFragment.set(fragment, { fragment, issue, sources: [source], targets: [] })
+    else
+      byFragment.set(fragment, {
+        fragment,
+        issue,
+        sources: [source],
+        canReplace: false,
+        targets: [],
+      })
   }
   const groups = [...byFragment.values()]
   if (!groups.length || links.hasDocumentBase) return groups
@@ -88,6 +99,7 @@ export function inspectLayerPasteLinks(
       })
     )
       continue
+    group.canReplace = true
     const required = new Set(group.sources.flatMap((source) => source.devices))
     group.targets = targets.filter((target) =>
       [...required].every((device) => target.devices.includes(device)),
@@ -96,17 +108,30 @@ export function inspectLayerPasteLinks(
   return groups
 }
 
+export function resolveLayerPasteLinkChoice(
+  group: LayerPasteLinkGroup,
+  choice: LayerPasteLinkChoice,
+): LayerPasteLinkChoice | undefined {
+  if ('pageHref' in choice) {
+    if (group.canReplace && isPageLinkUrl(choice.pageHref)) return choice
+    return
+  }
+  return group.targets.find(({ id, href }) => id === choice.id && href === choice.href)
+}
+
 export function retargetLayerPasteLinks(
   plan: LayerPastePlan,
   groups: readonly LayerPasteLinkGroup[],
-  choices: ReadonlyMap<string, LayerPasteLinkTarget>,
+  choices: ReadonlyMap<string, LayerPasteLinkChoice>,
 ): LayerPastePlan {
   if (!choices.size) return plan
   const addresses = new Map<string, string>()
   for (const group of groups) {
-    const chosen = choices.get(group.fragment)
-    if (chosen && group.targets.includes(chosen))
-      for (const source of group.sources) addresses.set(source.id, chosen.href)
+    const choice = choices.get(group.fragment)
+    const chosen = choice && resolveLayerPasteLinkChoice(group, choice)
+    if (chosen)
+      for (const source of group.sources)
+        addresses.set(source.id, 'pageHref' in chosen ? chosen.pageHref : chosen.href)
   }
   if (!addresses.size) return plan
 

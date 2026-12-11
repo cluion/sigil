@@ -35,6 +35,45 @@ function open(node: ComponentNode, canvasFrame?: HTMLIFrameElement, page?: Block
   }
 }
 describe('static block layout preview', () => {
+  it('keeps the numbering of a reversed native list and its nested items', () => {
+    const { body } = open({
+      id: 'steps',
+      type: 'section',
+      tagName: 'ol',
+      attributes: { start: '+8', reversed: '' },
+      children: [
+        {
+          id: 'step',
+          type: 'text',
+          tagName: 'li',
+          content: 'Sign in',
+          attributes: { value: '7' },
+          children: [
+            {
+              id: 'details',
+              type: 'section',
+              tagName: 'ol',
+              children: [
+                {
+                  id: 'badge',
+                  type: 'text',
+                  tagName: 'li',
+                  content: 'Take a badge',
+                  attributes: { value: '-2' },
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    })
+    const list = body.querySelector('ol')!
+    expect(list.getAttribute('start')).toBe('+8')
+    expect(list.hasAttribute('reversed')).toBe(true)
+    expect(list.querySelector(':scope > li')?.getAttribute('value')).toBe('7')
+    expect(list.querySelector(':scope > li > ol > li')?.getAttribute('value')).toBe('-2')
+  })
+
   it('marks the incoming block and keeps unloaded sample assets out of the page preview', () => {
     const existingSrc = new URL('/existing.webp', document.baseURI).href
     const sampleSrc = new URL('/sample.webp', document.baseURI).href

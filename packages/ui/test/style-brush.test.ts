@@ -138,7 +138,9 @@ describe('畫布樣式刷', () => {
     ui.guard.mockReturnValue(true)
     ui.open()
     ui.point('b')
-    ui.dock.querySelector<HTMLButtonElement>('button[aria-pressed=false]')!.click()
+    ui.dock
+      .querySelector<HTMLButtonElement>('.sigil-style-brush button[aria-pressed=false]')!
+      .click()
     expect(ui.el('b').style.color).toBe('blue')
     ui.canvas.setDevice?.('mobile')
     expect(ui.dock.querySelector('.sigil-style-brush')).toBeNull()
@@ -156,7 +158,9 @@ describe('畫布樣式刷', () => {
     target.style.marginTop = '3px'
     ui.open()
     ui.point('b')
-    const preview = ui.dock.querySelector<HTMLButtonElement>('button[aria-pressed=false]')!
+    const preview = ui.dock.querySelector<HTMLButtonElement>(
+      '.sigil-style-brush button[aria-pressed=false]',
+    )!
     preview.click()
     expect(target.style.color).toBe('blue')
     expect(ui.engine.getTree()).toBe(original)

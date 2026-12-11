@@ -154,10 +154,11 @@ for (const width of [1440, 320]) {
           .locator('[data-sigil-id="gap1"]')
           .evaluate((element) => element.getBoundingClientRect().height)
       const originalHeight = await gapHeight()
-      for (const px of [420, 460]) {
+      const finalWidth = touch ? 540 : 460
+      for (const px of [420, finalWidth]) {
         await useHistory(viewport)
         const viewportDialog = page.getByRole('dialog', { name: '畫布寬度', exact: true })
-        const input = viewportDialog.getByRole('spinbutton')
+        const input = viewportDialog.getByRole('spinbutton', { name: '寬度（px）', exact: true })
         await input.fill(String(px))
         await input.press('Enter')
         await expect(viewport).toHaveText(px + ' px')
@@ -178,7 +179,7 @@ for (const width of [1440, 320]) {
       await useHistory(forward)
       await expect(arrival).toBeInViewport()
       await expect(forward).toBeDisabled()
-      await expect(viewport).toHaveText('460 px')
+      await expect(viewport).toHaveText(`${finalWidth} px`)
       await useHistory(chapter)
       await useHistory(expand)
       await expect(history.getByRole('button', { name: /^前往報到說明/ })).toBeVisible()
@@ -663,9 +664,9 @@ for (const studio of [true, false]) {
       hasTouch: studio,
       viewport: { width: studio ? 320 : 1360, height: studio ? 740 : 850 },
     })
-    test(`從預覽搜尋批次取代後回到原閱讀位置（${studio ? 'Studio 觸控' : 'SDK 鍵盤'}）`, async ({
+    test(`預覽精準搜尋帶入批次取代並返回原閱讀位置（${studio ? 'Studio 觸控' : 'SDK 鍵盤'}）`, async ({
       page,
-    }) => {
+    }, info) => {
       const errors = await prepareDemo(page)
       const draft: SigilDoc = {
         version: 1,
@@ -673,7 +674,12 @@ for (const studio of [true, false]) {
           id: 'pass-page',
           type: 'section',
           children: [
-            { id: 'pass-first', type: 'text', tagName: 'p', content: 'Desk pass for arrival' },
+            {
+              id: 'pass-first',
+              type: 'text',
+              tagName: 'p',
+              content: 'Desk pass for arrival. desk pass for visitors. Desk passport.',
+            },
             { id: 'pass-spacer', type: 'section', style: { 'min-height': '140vh' } },
             {
               id: 'pass-last',
@@ -704,6 +710,9 @@ for (const studio of [true, false]) {
       const search = button(page, word('搜尋頁面文字', 'Search page text'))
       const preview = page.getByRole('dialog', { name: word('在預覽中搜尋', 'Find in preview') })
       const query = preview.getByRole('searchbox')
+      const matchCase = preview.getByRole('button', { name: word('區分大小寫', 'Match case') })
+      const wholeWords = preview.getByRole('button', { name: word('整詞比對', 'Whole words') })
+      const results = preview.locator('button[data-section-id]')
       const replaceLabel = word('尋找與取代', 'Find and replace')
       const transfer = preview.getByRole('button', { name: replaceLabel, exact: true })
       const find = page.getByRole('dialog', { name: replaceLabel, exact: true })
@@ -715,14 +724,39 @@ for (const studio of [true, false]) {
       const px = studio ? '260' : '740'
       await act(viewport)
       const customWidth = page.getByRole('dialog', { name: word('畫布寬度', 'Canvas width') })
-      await customWidth.getByRole('spinbutton').fill(px)
-      await customWidth.getByRole('spinbutton').press('Enter')
+      const widthField = customWidth.getByRole('spinbutton', {
+        name: word('寬度（px）', 'Width (px)'),
+      })
+      await widthField.fill(px)
+      await widthField.press('Enter')
       await expect(viewport).toHaveText(px + ' px')
       await act(search)
       await expect(transfer).toBeHidden()
       await query.fill('Desk pass')
+      await expect(results).toHaveCount(4)
+      await act(wholeWords)
+      await expect(wholeWords).toHaveAttribute('aria-pressed', 'true')
+      await expect(results).toHaveCount(3)
+      await act(matchCase)
+      await expect(matchCase).toHaveAttribute('aria-pressed', 'true')
+      await expect(results.locator('mark')).toHaveText(['Desk pass', 'Desk pass'])
+      await act(wholeWords)
+      await expect(results).toHaveCount(3)
+      await act(wholeWords)
+      await expect(results).toHaveCount(2)
+      if (studio) expect((await wholeWords.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium')
+        await preview.screenshot({
+          path: info.outputPath(
+            studio ? 'preview-matching-320.png' : 'preview-matching-desktop.png',
+          ),
+          animations: 'disabled',
+        })
       await act(preview.locator('button[data-section-id="pass-last"]'))
       await expect(last).toBeFocused()
+      await expect
+        .poll(() => previewTextHighlight(page))
+        .toEqual([{ id: 'pass-last', text: 'Desk pass' }])
       await last.evaluate((el) => {
         el.ownerDocument.defaultView?.scrollBy(0, el.getBoundingClientRect().top - 120)
       })
@@ -733,22 +767,36 @@ for (const studio of [true, false]) {
 
       await act(search)
       await expect(query).toHaveValue('Desk pass')
+      await expect(matchCase).toHaveAttribute('aria-pressed', 'true')
+      await expect(wholeWords).toHaveAttribute('aria-pressed', 'true')
       await act(transfer)
       await expect(preview).toBeHidden()
       await expect(
         find.getByRole('searchbox', { name: word('尋找文字', 'Find text') }),
       ).toHaveValue('Desk pass')
+      await expect(
+        find.getByRole('checkbox', { name: word('區分大小寫', 'Match case') }),
+      ).toBeChecked()
+      await expect(
+        find.getByRole('checkbox', { name: word('整詞比對', 'Whole words') }),
+      ).toBeChecked()
       await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(2)
       await find.getByRole('textbox', { name: word('取代為', 'Replace with') }).fill('Entry ticket')
       await act(find.getByRole('button', { name: word('全部取代', 'Replace all'), exact: true }))
-      await expect(first).toHaveText('Desk pass for arrival')
+      await expect(first).toHaveText(
+        'Desk pass for arrival. desk pass for visitors. Desk passport.',
+      )
       await act(find.getByRole('button', { name: word('確認取代 2 處', 'Confirm 2 replacements') }))
-      await expect(first).toHaveText('Entry ticket for arrival')
+      await expect(first).toHaveText(
+        'Entry ticket for arrival. desk pass for visitors. Desk passport.',
+      )
       await expect(last).toHaveText('Entry ticket for departure')
       await page.keyboard.press('Escape')
       await expect(find).toBeHidden()
       await act(button(page, word('返回預覽搜尋', 'Return to preview search')))
       await expect(query).toHaveValue('Desk pass')
+      await expect(matchCase).toHaveAttribute('aria-pressed', 'true')
+      await expect(wholeWords).toHaveAttribute('aria-pressed', 'true')
       await expect(preview.getByRole('status')).toHaveText(
         word('找不到符合的頁面文字。', 'No matching page text.'),
       )
@@ -1686,6 +1734,7 @@ test('SDK preview search updates when CSS hides a match at another width on the 
         },
         { id: 'long', type: 'text', tagName: 'p', className: 'long-trip', content: 'Trip by rail' },
         { id: 'both', type: 'text', tagName: 'p', content: 'Trip details' },
+        { id: 'other', type: 'text', tagName: 'p', content: 'trip details and Trips' },
       ],
     })
   })
@@ -1694,7 +1743,7 @@ test('SDK preview search updates when CSS hides a match at another width on the 
     await page.locator('.sigil-viewport-width-trigger').press('Enter')
     const width = page
       .getByRole('dialog', { name: 'Canvas width', exact: true })
-      .getByRole('spinbutton')
+      .getByRole('spinbutton', { name: 'Width (px)', exact: true })
     await width.fill(String(px))
     await width.press('Enter')
   }
@@ -1702,6 +1751,9 @@ test('SDK preview search updates when CSS hides a match at another width on the 
   await button(page, 'Search page text').press('Enter')
   const finder = page.getByRole('dialog', { name: 'Find in preview', exact: true })
   await finder.getByRole('searchbox').fill('Trip')
+  await finder.getByRole('button', { name: 'Match case', exact: true }).press('Enter')
+  await finder.getByRole('button', { name: 'Whole words', exact: true }).press('Enter')
+  await expect(finder.locator('[data-section-id="other"]')).toHaveCount(0)
   await expect(finder.locator('[data-section-id="short"]')).toBeVisible()
   await finder.locator('[data-section-id="short"]').press('Enter')
   await expect.poll(() => previewTextHighlight(page)).toEqual([{ id: 'short', text: 'Trip' }])
@@ -1904,6 +1956,52 @@ test('鍵盤瀏覽元件可取消後試用頁內連結，再次挑選能直接�
 
 test.describe('320px 手機', () => {
   test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+
+  test('預覽可用觸控逐層挑選並確認編輯父元件', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const heading = content(page).getByRole('heading', { name: 'Workshop agenda' })
+    await button(page, 'Preview').tap()
+    const picker = button(page, 'Pick a component to edit')
+    const hierarchy = button(page, 'Browse hierarchy')
+    await picker.tap()
+    await hierarchy.tap()
+    await expect(hierarchy).toHaveAttribute('aria-expanded', 'true')
+    const point = await visibleCenter(page, heading)
+    await page.touchscreen.tap(point.x, point.y)
+    await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
+    await expect(button(page, 'Cancel picking')).toBeVisible()
+    const parent = button(page, 'Parent')
+    const child = button(page, 'Child')
+    const edit = button(page, 'Edit component')
+    await expect(child).toHaveAttribute('aria-disabled', 'true')
+    await parent.tap()
+    await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'agenda')
+    await expect(child).toHaveAttribute('aria-disabled', 'false')
+    await child.tap()
+    await expect(candidate(page)).toHaveAttribute('data-sigil-id', 'heading')
+
+    await parent.tap()
+    for (const control of [hierarchy, parent, child, edit]) {
+      const rect = (await control.boundingBox())!
+      expect(rect.height).toBeGreaterThanOrEqual(44)
+      expect(rect.x + rect.width).toBeLessThanOrEqual(320)
+    }
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('preview-pick-hierarchy-320.png') })
+    await edit.tap()
+    await expect(hierarchy).toBeHidden()
+    await expect(selected(page)).toHaveAttribute('data-sigil-id', 'agenda')
+    await expect(page.getByRole('heading', { name: 'Properties', exact: true })).toBeFocused()
+    await button(page, 'Preview').tap()
+    await picker.tap()
+    await expect(hierarchy).toHaveAttribute('aria-expanded', 'false')
+    await hierarchy.press('Enter')
+    await hierarchy.press('Escape')
+    await expect(hierarchy).toBeHidden()
+    await expect(picker).toBeFocused()
+    expect(errors).toEqual([])
+  })
 
   for (const studio of [true, false]) {
     test(`${studio ? 'Studio' : 'SDK'} 在 320px 預覽可觸控搜尋文字，章節仍有獨立入口`, async ({
@@ -2384,7 +2482,7 @@ test.describe('320px 手機', () => {
           type: 'touchStart',
           touchPoints: [{ x, y }],
         })
-        for (let i = 1; i <= 6; i++) {
+        for (let i = 1; i <= 7; i++) {
           await session.send('Input.dispatchTouchEvent', {
             type: 'touchMove',
             touchPoints: [{ x, y: y - (frame.height * i) / 10 }],

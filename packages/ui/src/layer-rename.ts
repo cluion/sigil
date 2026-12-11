@@ -75,6 +75,21 @@ const stylesheet = `
 .sigil-layer-rename-form :is(input,button):focus-visible { outline:2px solid var(--sigil-color-focus,var(--rename-action)); outline-offset:2px; }
 .sigil-layer-rename-form .sigil-layer-rename-apply:not(:disabled) { color:var(--rename-on-action); background:var(--rename-action); border-color:var(--rename-action); }
 .sigil-layer-rename-actions { display:flex; flex-wrap:wrap; gap:8px; }
+.sigil-layer-rename-dialog {
+  box-sizing:border-box; inline-size:min(24rem,calc(100% - 24px)); margin:auto; padding:0;
+  max-block-size:calc(100dvh - 24px); overflow:auto; overscroll-behavior:contain;
+  border:1px solid var(--sigil-color-border-strong,#94a3b8); border-radius:12px;
+  color:var(--sigil-color-text,#172033); background:var(--sigil-color-surface,#fff);
+  box-shadow:0 14px 48px #0f172a40;
+}
+.sigil-theme-dark .sigil-layer-rename-dialog { color-scheme:dark;
+  color:var(--sigil-color-text,#f1f5f9); background:var(--sigil-color-surface,#1e293b); }
+.sigil-layer-rename-dialog::backdrop { background:#0f172a70; }
+.sigil-layer-rename-dialog > h2 {
+  margin:0; padding:12px 14px; border-block-end:1px solid var(--sigil-color-border,#e2e8f0);
+  font:650 16px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
+}
+.sigil-layer-rename-dialog > .sigil-layer-rename-form { margin:0; border:0; padding:14px; }
 @media(pointer:coarse),(max-width:900px) {
   .sigil-layer-rename-form :is(input,button) {min-block-size:44px;}
   .sigil-layer-rename-form button {min-inline-size:min(44px,100%);}
@@ -375,4 +390,58 @@ export function createLayerRenameForm(
   }
   refresh()
   return { el, focus, refresh, destroy }
+}
+
+export function openLayerRenameDialog(
+  engine: Engine,
+  node: ComponentNode,
+  options: Pick<LayerRenameOptions, 'i18n' | 'richText'> & {
+    mount: HTMLElement
+    onClose: (restoreFocus: boolean) => void
+  },
+): () => void {
+  const { mount, i18n, richText, onClose } = options
+  const doc = mount.ownerDocument
+  const dialog = doc.createElement('dialog')
+  dialog.className = 'sigil-layer-rename-dialog'
+  const title = doc.createElement('h2')
+  title.id = 'sigil-layer-rename-title-' + createId()
+  dialog.setAttribute('aria-labelledby', title.id)
+  const form = createLayerRenameForm(engine, node, {
+    document: doc,
+    i18n,
+    richText,
+    onClose: () => close(true),
+  })
+  function translate(): void {
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    title.textContent = uiText(
+      i18n,
+      'layers.rename',
+      /^en(?:-|$)/i.test(locale) ? 'Rename layer' : '重新命名圖層',
+    )
+  }
+  translate()
+  const stopLocale = subscribeLocale(i18n, translate)
+  let closed = false
+  function close(restoreFocus: boolean): void {
+    if (closed) return
+    closed = true
+    stopLocale()
+    form.destroy()
+    if (dialog.open) dialog.close()
+    dialog.remove()
+    onClose(restoreFocus)
+  }
+  dialog.addEventListener('cancel', (event) => {
+    event.preventDefault()
+    close(true)
+  })
+  dialog.addEventListener('close', () => close(true))
+  dialog.append(title, form.el)
+  mount.append(dialog)
+  dialog.showModal()
+  form.focus()
+  return () => close(false)
 }

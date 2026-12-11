@@ -74,7 +74,11 @@ const css = `
 
 export function createFigureCaptionField(
   engine: Engine,
-  opts?: FigureCaptionOptions & { i18n?: I18n },
+  opts?: FigureCaptionOptions & {
+    i18n?: I18n
+    onDone?(): void
+    onDraft?(value: string, stale: boolean): void
+  },
 ) {
   const events = new AbortController()
   const { signal } = events
@@ -189,6 +193,7 @@ export function createFigureCaptionField(
       'aria-describedby',
       [photo.hidden ? '' : photo.id, message ? error.id : ''].filter(Boolean).join(' '),
     )
+    opts?.onDraft?.(input.value, stale)
   }
   function sync() {
     if (signal.aborted || !imageId) return
@@ -204,17 +209,19 @@ export function createFigureCaptionField(
     paint()
   }
   function begin() {
-    if (!available()) return
+    if (!available()) return false
     sync()
-    if (!current) return
+    if (!current) return false
     draft = current
     issue = undefined
     hostMessage = ''
     input.value = draft.text
     sync()
     input.focus()
+    return true
   }
   function close() {
+    if (opts?.onDone) return opts.onDone()
     draft = null
     composing = false
     issue = undefined
@@ -301,6 +308,8 @@ export function createFigureCaptionField(
   })
   return {
     el,
+    begin,
+    isComposing: () => composing,
     bind(image?: ComponentNode | null) {
       const id = image && supportsImageFraming(image) ? image.id : undefined
       if (imageId !== id) {

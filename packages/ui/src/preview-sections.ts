@@ -7,7 +7,9 @@ import {
 import { inlineTextTags, isOpaqueComponent } from './component-name.js'
 import { documentTag } from './component-path.js'
 import { visitHeadings } from './heading-level-review.js'
+import { createLiteralMatcher } from './page-text-search.js'
 import { matchRanges } from './search-excerpt.js'
+import { resolveLinkFragment } from './link-fragment.js'
 
 export interface PreviewSection {
   id: string
@@ -27,15 +29,61 @@ export interface ComparedHeadingText {
 }
 
 export interface PreviewSectionSearchResult extends PreviewSection {
+  anchor?: string
   previews?: readonly ComparedHeadingText[]
   textHit?: { start: number; end: number; index: number; total: number }
+}
+
+export function previewAnchorQuery(query: string): string | undefined {
+  const value = query.trim()
+  if (value.startsWith('#')) return value
+  if (!/^https?:\/\//i.test(value) || !value.includes('#')) return
+  try {
+    return new URL(value).hash || '#'
+  } catch {
+    return
+  }
+}
+
+export function matchingPreviewAnchors<T extends PreviewSectionSearchResult>(
+  entries: readonly T[],
+  fragment: string,
+): readonly T[] {
+  if (fragment === '#') return entries
+  const value = resolveLinkFragment(fragment, (id) => entries.some(({ anchor }) => anchor === id))
+  if (!value) return []
+  const exact = entries.filter(({ anchor }) => anchor === value)
+  if (exact.length) return exact
+  const query = normalizeSectionSearch(value)
+  return query
+    ? entries.filter(({ anchor }) => anchor && normalizeSectionSearch(anchor).includes(query))
+    : []
+}
+
+export interface PreviewTextMatching {
+  matchCase?: boolean
+  wholeWord?: boolean
+}
+
+export function samePreviewTextMatching(a: PreviewTextMatching, b: PreviewTextMatching): boolean {
+  return !!a.matchCase === !!b.matchCase && !!a.wholeWord === !!b.wholeWord
 }
 
 export function sectionResultKey(entry: PreviewSectionSearchResult): string {
   return JSON.stringify([entry.id, entry.textHit?.index])
 }
 
-export function expandPreviewTextHits<T extends PreviewSectionSearchResult>(
+function withTextHits<T extends PreviewSectionSearchResult>(
+  entry: T,
+  hits: readonly { start: number; end: number }[],
+): T[] {
+  return hits.map(({ start, end }, index) => ({
+    ...entry,
+    textHit: { start, end, index, total: hits.length },
+  }))
+}
+
+function expandPreviewTextHits<T extends PreviewSectionSearchResult>(
   entry: T,
   terms: readonly string[],
 ): T[] {
@@ -46,7 +94,7 @@ export function expandPreviewTextHits<T extends PreviewSectionSearchResult>(
       !index || match.start !== all[index - 1]!.start || match.end !== all[index - 1]!.end,
   )
   if (!hits.length) return [entry]
-  return hits.map((hit, index) => ({ ...entry, textHit: { ...hit, index, total: hits.length } }))
+  return withTextHits(entry, hits)
 }
 
 export function sectionTextVariants(entry: PreviewSectionSearchResult) {
@@ -110,10 +158,18 @@ export function matchesSectionSearch(key: SectionSearchKey, terms: readonly (str
   )
 }
 
-export function findPreviewTextMatches(entries: readonly PreviewSection[], query: string) {
+export function findPreviewTextMatches<
+  T extends PreviewSectionSearchResult & { searchKeys?: readonly SectionSearchKey[] },
+>(entries: readonly T[], query: string, matching: PreviewTextMatching = {}): T[] {
+  const phrase = query.trim().replace(/\s+/g, ' ')
+  if (!phrase) return [...entries]
+  if (matching.matchCase || matching.wholeWord) {
+    const find = createLiteralMatcher(phrase, matching)
+    return entries.flatMap((entry) => withTextHits(entry, Array.from(find(entry.title))))
+  }
   const terms = sectionSearchTerms(query)
   return entries.flatMap((entry) =>
-    sectionSearchKeys(entry).some((key) => matchesSectionSearch(key, terms))
+    (entry.searchKeys ?? sectionSearchKeys(entry)).some((key) => matchesSectionSearch(key, terms))
       ? expandPreviewTextHits(entry, terms)
       : [],
   )
@@ -202,6 +258,7 @@ export function readPreviewText(
     target: HTMLElement,
     entry: PreviewSectionSearchResult,
     query: string,
+    matching: PreviewTextMatching = {},
   ): PreviewTextMatch | undefined {
     const terms = sectionSearchTerms(query)
     if (!terms.length) return
@@ -213,7 +270,9 @@ export function readPreviewText(
             start: renderedTextOffset(content, hit.start),
             end: renderedTextOffset(content, hit.end),
           }
-        : matchRanges(content, terms, true)[0]
+        : matching.matchCase || matching.wholeWord
+          ? undefined
+          : matchRanges(content, terms, true)[0]
     if (!match) return
     const start = nodes.find((part) => part.start <= match.start && match.start < part.end)
     const end = nodes.find((part) => part.start < match.end && match.end <= part.end)

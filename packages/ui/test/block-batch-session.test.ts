@@ -45,3 +45,33 @@ it('keeps the original checkpoint and changes each new batch independently', () 
   expect(reader.read('other page')[0]?.draft.items[0]?.label).toBe('separate block')
   expect(createBlockBatchSession(window, 'other workspace').read('page')).toEqual([])
 })
+
+it('restores Markdown tables and rejects damaged table checkpoints', () => {
+  const draft: BatchSessionDraft = {
+    query: '',
+    device: 'desktop',
+    pageMode: 'sample',
+    selectInserted: false,
+    items: [
+      {
+        kind: 'text',
+        label: 'Time / Place',
+        category: 'Table',
+        markdown: true,
+        block: {
+          table: 'Time | Place\n---: | ---\n09:00 | Hall',
+          headers: ['Time', 'Place'],
+          rows: [['09:00', 'Hall']],
+          alignments: ['right', 'start'],
+        },
+      },
+    ],
+  }
+  const session = createBlockBatchSession(window, 'workspace')
+  session.write('page', 'table', { id: 'table', draft, updatedAt: 100 })
+  const key = 'sigil:block-batch-session:["workspace","page"]:table'
+  const serialized = sessionStorage.getItem(key)!
+  expect(session.read('page')[0]?.draft).toMatchObject(draft)
+  sessionStorage.setItem(key, serialized.replace('["09:00","Hall"]', '["09:00"]'))
+  expect(session.read('page')).toEqual([])
+})

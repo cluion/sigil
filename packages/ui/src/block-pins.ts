@@ -1,5 +1,46 @@
+import type { I18n } from '@cluion/sigil-core'
+import { uiText } from './i18n.js'
+
 const defaultKey = 'sigil-block-pins'
-const windows = new WeakMap<Window, Map<string, ReturnType<typeof createGroup>>>()
+const pinScopes = new WeakMap<object, Map<string, ReturnType<typeof createGroup>>>()
+
+export function createBlockPinButton(doc: Document): HTMLButtonElement {
+  const pin = doc.createElement('button')
+  pin.type = 'button'
+  const icon = doc.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  icon.setAttribute('viewBox', '0 0 24 24')
+  icon.setAttribute('width', '16')
+  icon.setAttribute('height', '16')
+  icon.setAttribute('stroke', 'currentColor')
+  icon.setAttribute('stroke-width', '1.75')
+  icon.setAttribute('stroke-linejoin', 'round')
+  icon.setAttribute('aria-hidden', 'true')
+  const outline = doc.createElementNS('http://www.w3.org/2000/svg', 'path')
+  outline.setAttribute('d', 'm12 3 2.8 5.7 6.3.9-4.6 4.5 1.1 6.3-5.6-3-5.6 3 1.1-6.3L3 9.6l6.2-.9z')
+  icon.append(outline)
+  pin.append(icon)
+  return pin
+}
+
+export function paintBlockPinButton(
+  pin: HTMLButtonElement,
+  name: string,
+  pinned: boolean,
+  i18n?: I18n,
+): void {
+  const caption = uiText(i18n, 'blocks.pin', '釘選 {name}').replace('{name}', () => name)
+  if (
+    pin.getAttribute('aria-label') === caption &&
+    pin.getAttribute('aria-pressed') === String(pinned)
+  )
+    return
+  pin.setAttribute('aria-label', caption)
+  pin.setAttribute('aria-pressed', String(pinned))
+  pin.querySelector('svg')!.setAttribute('fill', pinned ? 'currentColor' : 'none')
+  pin.title = pinned
+    ? uiText(i18n, 'blocks.unpin', '取消釘選 {name}').replace('{name}', () => name)
+    : caption
+}
 
 function createGroup(view: Window | null, prefix: string, orderKey?: string, trackUnknown = true) {
   const cache = new Map<string, boolean>()
@@ -129,12 +170,19 @@ function createGroup(view: Window | null, prefix: string, orderKey?: string, tra
     return persisted
   }
 
-  function move(id: string, direction: -1 | 1, available: readonly string[], sender: () => void) {
+  function move(
+    id: string,
+    direction: -1 | 1,
+    available: readonly string[],
+    sender: () => void,
+    within?: readonly string[],
+  ) {
     if (!orderKey) return
     savedOrder = readOrder() ?? savedOrder
     const candidates = new Set(available.filter(has))
     const next = [...new Set([...(sessionOrder ?? savedOrder ?? []), ...candidates])]
-    const visible = next.filter((value) => candidates.has(value))
+    const scope = within ? new Set(within) : candidates
+    const visible = next.filter((value) => candidates.has(value) && scope.has(value))
     const from = visible.indexOf(id)
     const neighbor = from >= 0 ? visible[from + direction] : undefined
     if (!neighbor) return
@@ -190,12 +238,16 @@ export function createItemPins(
   namespace: string,
   storageKey: string | false,
   onChange: () => void,
+  sessionOwner?: object,
 ) {
   const { has, toggle, hasSessionChanges, destroy } = attachItemPins(
     view,
     namespace,
     storageKey,
     onChange,
+    undefined,
+    true,
+    sessionOwner,
   )
   return { has, toggle, hasSessionChanges, destroy }
 }
@@ -223,13 +275,15 @@ function attachItemPins(
   onChange: () => void,
   orderKey?: string,
   trackUnknown = true,
+  sessionOwner?: object,
 ) {
   const owner = storageKey === false ? null : view
+  const scopeOwner = owner ?? sessionOwner
   const key = namespace + JSON.stringify(storageKey) + ':'
-  let scopes = owner ? windows.get(owner) : undefined
-  if (owner && !scopes) {
+  let scopes = scopeOwner ? pinScopes.get(scopeOwner) : undefined
+  if (scopeOwner && !scopes) {
     scopes = new Map()
-    windows.set(owner, scopes)
+    pinScopes.set(scopeOwner, scopes)
   }
   const group = scopes?.get(key) ?? createGroup(owner, key, orderKey, trackUnknown)
   scopes?.set(key, group)
@@ -244,12 +298,19 @@ function attachItemPins(
     toggle: (id: string, notifySelf = true) =>
       group.listeners.has(listener) && group.toggle(id, notifySelf ? undefined : listener),
     order: group.order,
-    move: (id: string, direction: -1 | 1, available: readonly string[]) =>
-      group.listeners.has(listener) ? group.move(id, direction, available, listener) : undefined,
+    move: (
+      id: string,
+      direction: -1 | 1,
+      available: readonly string[],
+      within?: readonly string[],
+    ) =>
+      group.listeners.has(listener)
+        ? group.move(id, direction, available, listener, within)
+        : undefined,
     destroy() {
       if (!group.listeners.delete(listener) || group.listeners.size) return
       group.stop()
-      scopes?.delete(key)
+      if (owner) scopes?.delete(key)
     },
   }
 }

@@ -77,6 +77,78 @@ it('applies reviewed sources atomically and restores their attributes in one his
   expect(engine.getTree()).toBe(updated)
 })
 
+it('swaps a default and mobile source together without changing descriptions or styles', () => {
+  const engine = createEngine({
+    doc: {
+      version: 1,
+      root: {
+        id: 'page',
+        type: 'section',
+        children: [
+          {
+            id: 'hero',
+            type: 'image',
+            attributes: { SRC: '/hero.webp', alt: 'Press on display' },
+            style: { 'object-position': '25% 50%' },
+          },
+          {
+            id: 'picture',
+            type: 'section',
+            tagName: 'picture',
+            children: [
+              {
+                id: 'phone',
+                type: 'section',
+                tagName: 'source',
+                attributes: {
+                  'data-mobile-image': 'v1',
+                  media: '(max-width: 480px)',
+                  srcset: '/detail.webp',
+                },
+              },
+              {
+                id: 'detail',
+                type: 'image',
+                attributes: { src: '/wide.webp', alt: 'Ink detail' },
+              },
+            ],
+          },
+          {
+            id: 'locked',
+            type: 'section',
+            locked: true,
+            children: [{ id: 'fixed', type: 'image', attributes: { src: '/fixed.webp' } }],
+          },
+        ],
+      },
+    },
+  })
+  const before = engine.getTree()
+  const hero = ['hero', 'SRC', '/hero.webp'] as const
+  const phone = ['phone', 'srcset', '/detail.webp'] as const
+  expect(engine.swapImageSources!(before, hero, ['fixed', 'src', '/fixed.webp'])).toBe(false)
+  expect(engine.swapImageSources!(before, hero, ['phone', 'srcset', '/stale.webp'])).toBe(false)
+  expect(engine.swapImageSources!(before, hero, ['hero', 'alt', 'Press on display'])).toBe(false)
+  expect(engine.getTree()).toBe(before)
+  expect(engine.canUndo()).toBe(false)
+
+  expect(engine.swapImageSources!(before, hero, phone)).toBe(true)
+  const after = engine.getTree()
+  expect(findNode(after, 'hero')?.attributes).toEqual({
+    SRC: '/detail.webp',
+    alt: 'Press on display',
+  })
+  expect(findNode(after, 'hero')?.style).toBe(findNode(before, 'hero')?.style)
+  expect(findNode(after, 'phone')?.attributes?.srcset).toBe('/hero.webp')
+  expect(findNode(after, 'detail')).toBe(findNode(before, 'detail'))
+  expect(engine.swapImageSources!(before, hero, phone)).toBe(false)
+  engine.undo()
+  expect(engine.getTree()).toBe(before)
+  expect(engine.canUndo()).toBe(false)
+  engine.redo()
+  expect(engine.getTree()).toBe(after)
+})
+
 it('saves alternative text and focus on the edited image with its mobile source in one undo step', () => {
   const root: ComponentNode = {
     id: 'picture',

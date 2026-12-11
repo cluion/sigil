@@ -16,6 +16,12 @@ const captions = {
   title: ['從起始版型開始', 'Start with a layout'],
   layouts: ['起始版型', 'Starting layouts'],
   device: ['預覽裝置', 'Preview device'],
+  customize: ['自訂版型', 'Customize layout'],
+  headline: ['主標題', 'Main heading'],
+  introduction: ['開場文字', 'Introduction'],
+  sections: ['保留區段', 'Sections to include'],
+  reset: ['還原版型內容', 'Reset layout content'],
+  missing_headline: ['請輸入主標題。', 'Enter a main heading.'],
   apply: ['插入版型', 'Insert layout'],
   close: ['取消', 'Cancel'],
   outdated: [
@@ -51,17 +57,45 @@ const styles = `
 }
 .sigil-starter-options input { margin:0; accent-color:var(--sigil-color-accent,#4338ca); }
 .sigil-starter-device { display:flex; align-items:center; flex-wrap:wrap; gap:6px 8px; margin-block-end:8px; }
+.sigil-starter-body { display:grid; gap:8px; min-inline-size:0; }
+.sigil-starter-customize {
+  min-inline-size:0; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:8px;
+}
+.sigil-starter-customize > summary { box-sizing:border-box; min-block-size:44px; padding:11px 10px; font-weight:600; cursor:pointer; }
+.sigil-starter-fields { display:grid; gap:10px; margin:0; padding:0 10px 10px; }
+.sigil-starter-copy { display:grid; gap:4px; min-inline-size:0; font-weight:600; }
+.sigil-starter-copy :is(input,textarea) {
+  box-sizing:border-box; inline-size:100%; min-inline-size:0; min-block-size:44px; padding:6px 9px;
+  border:1px solid var(--sigil-color-border-strong,#64748b); border-radius:6px;
+  color:inherit; background:var(--sigil-color-surface,#fff); font:inherit; font-weight:400;
+}
+.sigil-starter-copy textarea { resize:vertical; }
+.sigil-starter-copy [aria-invalid=true] { border-color:var(--sigil-color-danger,#dc2626); }
+.sigil-starter-copy-issue { margin:-4px 0 0; color:var(--sigil-color-danger,#dc2626); }
+.sigil-starter-fields > .sigil-starter-sections { margin:0; }
+.sigil-starter-fields > button { justify-self:start; }
+@media(min-width:700px) {
+  .sigil-starter-body:has(.sigil-starter-customize[open]) {
+    align-items:start; grid-template-columns:minmax(13rem,.7fr) minmax(0,1fr);
+  }
+}
+@media(max-width:520px) {
+  .sigil-starter-copy :is(input,textarea) { font-size:16px; }
+}
 .sigil-starter-layout :is(button,select) {
   min-block-size:44px; max-inline-size:100%; padding:4px 10px; border-radius:6px;
   border:1px solid var(--sigil-color-border-strong,#64748b); font:inherit; color:inherit;
   background:var(--sigil-color-surface,#fff); cursor:pointer;
 }
-.sigil-starter-layout :is(button,select,input,[role=region]):focus-visible {
+.sigil-starter-layout :is(button,select,input,textarea,summary,[role=region]):focus-visible {
   outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:2px;
 }
 .sigil-starter-layout :disabled { opacity:.55; cursor:default; }
 .sigil-starter-preview { --sigil-block-preview-height:clamp(138px,48dvh,480px); }
-.sigil-starter-layout footer { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; margin-block-start:10px; }
+.sigil-starter-layout footer {
+  position:sticky; inset-block-end:0; z-index:1; display:flex; flex-wrap:wrap; justify-content:flex-end;
+  gap:8px; margin-block-start:10px; padding-block:4px; background:var(--sigil-color-surface,#fff);
+}
 .sigil-starter-layout .sigil-starter-apply {
   background:var(--sigil-color-accent,#4338ca); border-color:transparent;
   color:var(--sigil-color-on-accent,#fff); font-weight:600;
@@ -69,6 +103,8 @@ const styles = `
 .sigil-starter-status { margin:8px 0 0; overflow-wrap:anywhere; }
 .sigil-starter-status:empty { display:none; }
 `
+
+type LayoutDraft = { headline?: string; introduction?: string; excluded: Set<number> }
 
 export function openStarterLayoutDialog({
   mount,
@@ -114,7 +150,7 @@ export function openStarterLayoutDialog({
     input.addEventListener('change', () => {
       if (input.checked && selected !== index) {
         selected = index
-        render()
+        showTemplate()
       }
     })
     label.append(input, name)
@@ -133,8 +169,60 @@ export function openStarterLayoutDialog({
   }
   deviceControl.value = device
   deviceLabelEl.append(deviceText, deviceControl)
+  const body = doc.createElement('div')
+  body.className = 'sigil-starter-body'
+  const customize = doc.createElement('details')
+  customize.className = 'sigil-starter-customize'
+  const customizeTitle = doc.createElement('summary')
+  const fields = doc.createElement('div')
+  fields.className = 'sigil-starter-fields'
+  const headline = doc.createElement('input')
+  headline.type = 'text'
+  headline.required = true
+  const headlineIssue = doc.createElement('p')
+  headlineIssue.className = 'sigil-starter-copy-issue'
+  headlineIssue.id = title.id + '-headline-issue'
+  headlineIssue.setAttribute('role', 'status')
+  const introduction = doc.createElement('textarea')
+  introduction.rows = 2
+  const copyFields = (
+    [
+      { key: 'headline', control: headline },
+      { key: 'introduction', control: introduction },
+    ] as const
+  ).map(({ key, control }) => {
+    const label = doc.createElement('label')
+    label.className = 'sigil-starter-copy'
+    const name = doc.createElement('span')
+    label.append(name, control)
+    fields.append(label)
+    if (key === 'headline') fields.append(headlineIssue)
+    control.addEventListener('input', () => {
+      if (issue === 'outdated') return
+      drafts[selected]![key] = control.value === defaults[key] ? undefined : control.value
+      render()
+    })
+    return { key, control, name }
+  })
+  const sections = doc.createElement('fieldset')
+  sections.className = 'sigil-starter-sections'
+  const sectionLegend = doc.createElement('legend')
+  const sectionChoices = doc.createElement('div')
+  sectionChoices.className = 'sigil-starter-options'
+  sections.append(sectionLegend, sectionChoices)
+  const reset = doc.createElement('button')
+  reset.type = 'button'
+  reset.addEventListener('click', () => {
+    if (reset.disabled) return
+    drafts[selected] = { excluded: new Set() }
+    showTemplate()
+    headline.focus({ preventScroll: true })
+  })
+  fields.append(sections, reset)
+  customize.append(customizeTitle, fields)
   const preview = doc.createElement('div')
   preview.className = 'sigil-starter-preview'
+  body.append(customize, preview)
   const status = doc.createElement('p')
   status.className = 'sigil-starter-status'
   status.setAttribute('role', 'status')
@@ -145,9 +233,12 @@ export function openStarterLayoutDialog({
   insert.type = 'button'
   insert.className = 'sigil-starter-apply'
   footer.append(cancel, insert)
-  dialog.append(sheet, title, options, deviceLabelEl, preview, status, footer)
+  dialog.append(sheet, title, options, deviceLabelEl, body, status, footer)
 
   let selected = 0
+  const drafts = starterLayouts.map<LayoutDraft>(() => ({ excluded: new Set() }))
+  let template: ComponentNode[] = []
+  let defaults = { headline: '', introduction: '' }
   let nodes: ComponentNode[] = []
   let frame: ReturnType<typeof createBlockPreviewFrame> | undefined
   let issue: 'outdated' | 'unavailable' | 'insert_failed' | undefined
@@ -163,22 +254,82 @@ export function openStarterLayoutDialog({
     return uiText(i18n, 'starter_layout.' + key, captions[key][language()])
   }
   function updateStatus() {
+    const missingHeadline = !headline.value.trim()
     status.textContent = issue ? text(issue) : ''
-    insert.disabled = !!issue
+    headlineIssue.hidden = !missingHeadline || !!issue
+    headlineIssue.textContent = headlineIssue.hidden ? '' : text('missing_headline')
+    headline.setAttribute('aria-invalid', String(missingHeadline))
+    if (!headlineIssue.hidden) headline.setAttribute('aria-describedby', headlineIssue.id)
+    else headline.removeAttribute('aria-describedby')
+    insert.disabled = !!issue || missingHeadline
     deviceControl.disabled = !frame
+    const draft = drafts[selected]!
+    reset.disabled =
+      issue === 'outdated' ||
+      (draft.headline === undefined &&
+        draft.introduction === undefined &&
+        draft.excluded.size === 0)
+  }
+  function showTemplate() {
+    const english = language() === 1
+    template = starterLayouts[selected]!.create((zh, en) => (english ? en : zh))
+    const opening = template[0]?.children ?? []
+    defaults = {
+      headline: opening.find(({ tagName }) => tagName === 'h1')?.content ?? '',
+      introduction: opening.find(({ tagName }) => tagName === 'p')?.content ?? '',
+    }
+    const draft = drafts[selected]!
+    for (const { key, control } of copyFields) control.value = draft[key] ?? defaults[key]
+    const focusIndex = Array.from(sectionChoices.querySelectorAll('input')).findIndex(
+      (control) => control === doc.activeElement,
+    )
+    const checkboxes = template.slice(1).map((node, index) => {
+      const label = doc.createElement('label')
+      const control = doc.createElement('input')
+      const name = doc.createElement('span')
+      control.type = 'checkbox'
+      control.checked = !draft.excluded.has(index)
+      name.textContent = node.name ?? ''
+      label.append(control, name)
+      control.addEventListener('change', () => {
+        if (issue === 'outdated') return
+        if (control.checked) draft.excluded.delete(index)
+        else draft.excluded.add(index)
+        render()
+      })
+      return { label, control }
+    })
+    sectionChoices.replaceChildren(...checkboxes.map(({ label }) => label))
+    sections.hidden = checkboxes.length === 0
+    if (focusIndex !== -1)
+      (checkboxes[focusIndex]?.control ?? customizeTitle).focus({ preventScroll: true })
+    render()
   }
   function render() {
-    frame?.destroy()
-    frame = undefined
-    const layout = starterLayouts[selected]!
-    const english = language() === 1
-    nodes = layout.create((zh, en) => (english ? en : zh))
+    if (issue === 'outdated') {
+      updateStatus()
+      return
+    }
+    const draft = drafts[selected]!
+    const [opening, ...optional] = template
+    const children = opening?.children?.flatMap((node) => {
+      if (node.tagName === 'h1' && draft.headline !== undefined)
+        return [{ ...node, content: draft.headline.trim() }]
+      if (node.tagName === 'p' && draft.introduction !== undefined) {
+        const content = draft.introduction.trim()
+        return content ? [{ ...node, content }] : []
+      }
+      return [node]
+    })
+    nodes = opening
+      ? [{ ...opening, children }, ...optional.filter((_, index) => !draft.excluded.has(index))]
+      : []
+    const pageRoot = { ...snapshot.root, children: nodes }
     let failed = false
     try {
-      frame = createBlockPreviewFrame(
-        preview,
-        { ...snapshot.root, children: nodes },
-        {
+      if (frame) frame.setNode(pageRoot)
+      else
+        frame = createBlockPreviewFrame(preview, pageRoot, {
           device: devices.find((choice) => choice === deviceControl.value) ?? device,
           i18n,
           canvasFrame,
@@ -188,18 +339,23 @@ export function openStarterLayoutDialog({
             viewportDevice: device,
             viewportWidth: width ?? undefined,
           },
-        },
-      )
+        })
     } catch {
+      frame?.destroy()
+      frame = undefined
       failed = true
     }
-    if (issue !== 'outdated') issue = failed ? 'unavailable' : undefined
+    issue = failed ? 'unavailable' : undefined
     updateStatus()
   }
   function translate() {
     title.textContent = text('title')
     legend.textContent = text('layouts')
     deviceText.textContent = text('device')
+    customizeTitle.textContent = text('customize')
+    sectionLegend.textContent = text('sections')
+    reset.textContent = text('reset')
+    for (const { key, name } of copyFields) name.textContent = text(key)
     radios.forEach(({ name }, index) => {
       name.textContent = starterLayouts[index]!.label[language()]
     })
@@ -207,7 +363,7 @@ export function openStarterLayoutDialog({
       option.textContent = deviceLabel(option.value as ResponsiveDevice, i18n)
     cancel.textContent = text('close')
     insert.textContent = text('apply')
-    render()
+    showTemplate()
   }
   function close(restore = true, insertedId?: string) {
     if (closed) return
@@ -240,7 +396,7 @@ export function openStarterLayoutDialog({
     close()
   })
   insert.addEventListener('click', () => {
-    if (issue || applying) return
+    if (insert.disabled || applying) return
     applying = true
     let insertedId: string | undefined
     try {

@@ -5,20 +5,42 @@ import {
   type ReactiveI18n,
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
+import { activatePreviewButtonOnTap } from './preview-search-navigation.js'
 import { createViewportWidthPins, MAX_PINNED_WIDTHS } from './viewport-width-pins.js'
 import {
   MAX_VIEWPORT_PRESET_NAME_LENGTH,
   normalizeViewportPresetName,
 } from './viewport-preset-names.js'
+import { createViewportSizeShortcutsControl } from './viewport-size-shortcuts-control.js'
+import { createViewportSizeReview } from './viewport-size-review.js'
+import {
+  createViewportSizeShortcuts,
+  type ViewportSize,
+  type ViewportSizeShortcut,
+  type ViewportSizeShortcutStore,
+} from './viewport-size-shortcuts.js'
 import {
   deviceForViewportWidth,
+  formatViewportSize,
   isViewportDimension,
   isViewportWidth,
   MAX_VIEWPORT_WIDTH,
   MIN_VIEWPORT_WIDTH,
+  parseViewportSizeText,
   CANVAS_ZOOM_CHOICES,
+  canvasZoomOption,
   type CanvasZoom,
 } from './viewport-width.js'
+
+interface WidthTrialSession {
+  change(width: number): void
+  restore(): void
+  complete(): void
+}
+
+type SizeReviewSession = Omit<WidthTrialSession, 'change'> & {
+  change(width: number, height: number): void
+}
 
 export interface ViewportWidthControlOptions {
   mount: HTMLElement
@@ -26,6 +48,9 @@ export interface ViewportWidthControlOptions {
   getTitle?(): string
   getTriggerLabel?(): string
   getReferenceWidth?(): number | null
+  getReferenceHeight?(): number | null | undefined
+  /** Fill a size from the other comparison pane without committing it. */
+  getOtherPreviewSize?(): { width: number; height?: number } | undefined
   /** Watch a viewport and show its measured width while a preset is active. */
   observeWidthOf?: Element
   /** Enable pinned widths. Use a storage namespace or false for this control's lifetime. */
@@ -33,6 +58,8 @@ export interface ViewportWidthControlOptions {
   /** Offer shortcuts owned by the surrounding editor. */
   getPinnedWidths?(): readonly number[]
   getPinnedWidthName?(width: number): string | undefined
+  /** Share full viewport sizes across previews, including session-only shortcuts. */
+  viewportSizeShortcuts?: ViewportSizeShortcutStore
   getViewportWidth(): number | null
   getCurrentWidth(): number
   setViewportWidth(width: number): void
@@ -41,6 +68,8 @@ export interface ViewportWidthControlOptions {
   previewSize?: {
     readHeight(): number | null | undefined
     set(width: number | null, height: number | null, zoom?: CanvasZoom): void
+    beginWidthTrial?(): WidthTrialSession | undefined
+    beginSizeReview?(): SizeReviewSession | undefined
   }
   editingZoom?: { read(): CanvasZoom | undefined; set(zoom: CanvasZoom): void }
 }
@@ -52,6 +81,12 @@ const labels = {
   height: ['高度（px）', 'Height (px)'],
   automatic_height: ['自動', 'Automatic'],
   swap: ['互換寬高', 'Swap width and height'],
+  paste_hint: ['可貼上 390 × 844，一次填入寬高。', 'Paste a size such as 390 × 844.'],
+  paste_done: ['已填入 {size}。', 'Entered {size}.'],
+  paste_invalid: [
+    '寬高都須為 {min} 到 {max} 之間的整數。',
+    'Both dimensions must be whole numbers from {min} to {max}.',
+  ],
   zoom: ['預覽倍率', 'Preview zoom'],
   editing_zoom: ['編輯倍率', 'Editing zoom'],
   zoom_fit: ['符合工作區', 'Fit to workspace'],
@@ -82,9 +117,20 @@ const labels = {
   back_to_width: ['返回寬度設定', 'Back to width settings'],
   choice: ['{width} px · {device}', '{width} px · {device}'],
   reference: ['使用畫布 {width} px', 'Use canvas width {width} px'],
+  reference_size: ['使用畫布尺寸 {width} × {height} px', 'Use canvas size {width} × {height} px'],
+  other_size: ['填入另一欄 {width} × {height} px', 'Copy other preview size {width} × {height} px'],
+  other_auto: [
+    '填入另一欄 {width} px，自動高度',
+    'Copy other preview width {width} px and automatic height',
+  ],
   reset: ['使用裝置預設寬度', 'Use device preset'],
   cancel: ['取消', 'Cancel'],
   apply: ['套用', 'Apply'],
+  try_width: ['即時試寬', 'Try widths live'],
+  live_width: ['試看寬度', 'Live preview width'],
+  jump_edge: ['跳到斷點兩側', 'Jump to a breakpoint edge'],
+  keep_width: ['保留寬度', 'Keep width'],
+  review_sizes: ['巡覽常用尺寸', 'Review saved sizes'],
 } as const
 
 const { mobile, tablet } = RESPONSIVE_BREAKPOINT_WIDTHS
@@ -109,6 +155,19 @@ const css = `
   --vw-accent:var(--sigil-color-accent,#a5b4fc);--vw-on-accent:#0f172a;--vw-error:#fca5a5;
 }
 .sigil-viewport-width-dialog::backdrop {background:#0f172a70;}
+.sigil-viewport-width-dialog[data-width-trial] {inset-block:auto 12px;padding:12px;}
+.sigil-viewport-width-dialog[data-width-trial]::backdrop {background:transparent;}
+.sigil-viewport-width-dialog[data-width-trial] h2 {margin-block-end:4px;}
+.sigil-viewport-width-dialog .sigil-viewport-width-trial input[type=range] {padding:0;border:0;margin:0;accent-color:var(--vw-accent);}
+.sigil-viewport-width-trial [data-breakpoint] {width:100%;height:44px;font-size:16px;}
+.sigil-viewport-width-trial footer {margin-block-start:8px;}
+.sigil-viewport-size-review select {inline-size:100%;font-size:16px;text-overflow:ellipsis;}
+.sigil-viewport-size-review-navigation {
+  display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);gap:8px;align-items:center;
+  margin-block-start:8px;
+}
+.sigil-viewport-size-review-navigation p {font-size:.875em;text-align:center;}
+.sigil-viewport-size-review-navigation button[aria-disabled=true] {opacity:.55;cursor:default;}
 .sigil-viewport-width-dialog h2 {margin:0 0 16px;font-size:1.125rem;line-height:1.3;}
 .sigil-viewport-width-dialog label {display:block;font-weight:600;}
 .sigil-viewport-width-dialog :is(input,button,select) {box-sizing:border-box;min-height:44px;max-width:100%;
@@ -116,9 +175,11 @@ const css = `
 .sigil-viewport-width-dialog input {width:100%;margin:4px 0;font-size:16px;font-variant-numeric:tabular-nums;}
 .sigil-viewport-width-dialog :is(input,button,select):focus-visible {outline:2px solid var(--sigil-color-focus,var(--vw-accent));outline-offset:1px;}
 .sigil-viewport-width-dialog .sigil-viewport-width-zoom {display:grid; gap:4px; margin-block:12px;}
-.sigil-viewport-width-height {display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:end; gap:8px; margin-block-start:12px;}
-.sigil-viewport-width-height button {margin-block-end:4px; max-inline-size:10rem;}
-.sigil-viewport-width-height button:disabled {opacity:.55; cursor:default;}
+.sigil-viewport-width-dimensions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.sigil-viewport-width-size-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-block-start:6px;}
+.sigil-viewport-width-size-actions p {flex:1 1 8rem;}
+.sigil-viewport-width-size-actions p[data-invalid] {color:var(--vw-error);}
+.sigil-viewport-width-size-actions button:disabled {opacity:.55; cursor:default;}
 .sigil-viewport-width-zoom select {width:100%; font-size:16px;}
 .sigil-viewport-width-dialog input[aria-invalid=true] {border-color:var(--vw-error);}
 .sigil-viewport-width-dialog p {margin:2px 0;color:var(--vw-muted);}
@@ -138,6 +199,7 @@ const css = `
   border-color:var(--vw-accent);box-shadow:inset 0 0 0 1px var(--vw-accent);
 }
 .sigil-viewport-width-dialog button[data-reset] {border-color:transparent;color:var(--vw-accent);padding-inline:2px;}
+.sigil-viewport-width-references {display:flex;flex-wrap:wrap;gap:6px;}
 .sigil-viewport-width-pin {display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;margin-top:6px;}
 .sigil-viewport-width-pin button {min-width:44px;}
 .sigil-viewport-width-pin button:disabled {opacity:.5;cursor:default;}
@@ -156,6 +218,113 @@ const css = `
 }
 @media (hover:hover) { .sigil-viewport-width-dialog button:hover {text-decoration:underline;text-underline-offset:3px;} }
 `
+
+function createWidthTrial(
+  doc: Document,
+  initial: number,
+  session: WidthTrialSession,
+  t: (key: keyof typeof labels) => string,
+  describe: (width: number) => string,
+  actions: { cancel(): void; keep(width: number): void },
+) {
+  const win = doc.defaultView!
+  const form = doc.createElement('form')
+  form.className = 'sigil-viewport-width-trial'
+  const value = doc.createElement('p')
+  const range = doc.createElement('input')
+  range.type = 'range'
+  range.dir = 'ltr'
+  range.min = String(Math.min(280, initial))
+  range.max = String(Math.max(1440, initial))
+  range.step = '1'
+  range.value = String(initial)
+  const jump = doc.createElement('select')
+  jump.dataset.breakpoint = ''
+  const choices = ['', ...breakpointWidths.map(String)].map((width) => {
+    const option = doc.createElement('option')
+    option.value = width
+    return option
+  })
+  jump.append(...choices)
+  const footer = doc.createElement('footer')
+  const cancel = doc.createElement('button')
+  cancel.type = 'button'
+  const keep = doc.createElement('button')
+  keep.type = 'submit'
+  footer.append(cancel, keep)
+  form.append(value, range, jump, footer)
+  let pending: number | undefined
+  let applied: number | undefined
+
+  function describeValue() {
+    value.textContent = describe(range.valueAsNumber)
+    range.setAttribute('aria-valuetext', value.textContent)
+  }
+  function render() {
+    range.setAttribute('aria-label', t('live_width'))
+    jump.setAttribute('aria-label', t('jump_edge'))
+    for (const option of choices)
+      option.textContent = option.value ? describe(Number(option.value)) : t('jump_edge')
+    cancel.textContent = t('cancel')
+    keep.textContent = t('keep_width')
+    describeValue()
+  }
+  function flush() {
+    if (pending !== undefined) win.cancelAnimationFrame(pending)
+    pending = undefined
+    const width = range.valueAsNumber
+    if (width === applied) return
+    applied = width
+    session.change(width)
+  }
+  range.addEventListener('input', () => {
+    describeValue()
+    pending ??= win.requestAnimationFrame(flush)
+  })
+  range.addEventListener('keydown', (event) => {
+    if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing)
+      return
+    const direction = ['ArrowLeft', 'ArrowDown'].includes(event.key)
+      ? -1
+      : ['ArrowRight', 'ArrowUp'].includes(event.key)
+        ? 1
+        : 0
+    if (!direction) return
+    event.preventDefault()
+    range.valueAsNumber += 10 * direction
+    describeValue()
+    flush()
+  })
+  jump.addEventListener('change', () => {
+    if (!jump.value) return
+    range.value = jump.value
+    jump.value = ''
+    describeValue()
+    flush()
+  })
+  cancel.addEventListener('click', actions.cancel)
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    flush()
+    session.complete()
+    actions.keep(range.valueAsNumber)
+  })
+  return {
+    form,
+    first: range,
+    last: keep,
+    render,
+    start() {
+      render()
+      flush()
+      range.focus({ preventScroll: true })
+    },
+    restore() {
+      if (pending !== undefined) win.cancelAnimationFrame(pending)
+      session.restore()
+    },
+  }
+}
 
 function createWidthManager(
   doc: Document,
@@ -291,6 +460,12 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     options.pinStorageKey === undefined
       ? undefined
       : createViewportWidthPins(doc.defaultView, options.pinStorageKey)
+  const sizes = options.previewSize
+    ? (options.viewportSizeShortcuts ??
+      (options.pinStorageKey === undefined
+        ? undefined
+        : createViewportSizeShortcuts(doc.defaultView, options.pinStorageKey)))
+    : undefined
   const button = doc.createElement('button')
   button.type = 'button'
   button.className = 'sigil-btn sigil-btn--ghost sigil-viewport-width-trigger'
@@ -395,6 +570,65 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     const breakpoints = createChoices('breakpoints', breakpointWidths)
     const initialEditingZoom = options.editingZoom?.read()
     const initialZoom = initialEditingZoom ?? options.previewZoom?.read()
+    type TrialPanel =
+      ReturnType<typeof createWidthTrial> | ReturnType<typeof createViewportSizeReview>
+    let trial: { title: 'try_width' | 'review_sizes'; panel: TrialPanel } | undefined
+    function openTrial(titleKey: 'try_width' | 'review_sizes', panel: TrialPanel) {
+      trial = { title: titleKey, panel }
+      dialog.setAttribute('data-width-trial', '')
+      form.hidden = true
+      dialog.append(panel.form)
+      title.textContent = t(titleKey)
+      panel.start()
+    }
+    function keepTrial(width: number) {
+      trial = undefined
+      remember(width)
+      close(true)
+    }
+    function reviewSizes(
+      saved: readonly ViewportSizeShortcut[],
+      current: ViewportSize | undefined,
+    ) {
+      if (active?.close !== close || !dialog.open || trial) return
+      const session = options.previewSize?.beginSizeReview?.()
+      if (!session) return
+      openTrial(
+        'review_sizes',
+        createViewportSizeReview(doc, i18n, saved, current, {
+          change: ({ width, height }) => session.change(width, height),
+          cancel: () => close(true),
+          restore: () => session.restore(),
+          keep: ({ width }) => {
+            session.complete()
+            keepTrial(width)
+          },
+        }),
+      )
+    }
+    const tryWidth =
+      initialEditingZoom === undefined &&
+      initialZoom !== undefined &&
+      options.previewSize?.beginWidthTrial
+        ? doc.createElement('button')
+        : undefined
+    if (tryWidth) {
+      tryWidth.type = 'button'
+      tryWidth.addEventListener('click', () => {
+        if (active?.close !== close || !dialog.open || trial) return
+        const width = isViewportWidth(input.valueAsNumber) ? input.valueAsNumber : initial
+        if (!isViewportWidth(width)) return
+        const session = options.previewSize?.beginWidthTrial?.()
+        if (!session) return
+        openTrial(
+          'try_width',
+          createWidthTrial(doc, width, session, t, describe, {
+            cancel: () => close(true),
+            keep: keepTrial,
+          }),
+        )
+      })
+    }
     const zoomField = initialZoom !== undefined ? doc.createElement('label') : undefined
     const zoomCaption = zoomField && doc.createElement('span')
     const zoom = zoomField && doc.createElement('select')
@@ -407,6 +641,15 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         if (typeof choice === 'number') item.textContent = `${Math.round(choice * 100)}%`
         zoom.append(item)
       }
+      if (
+        typeof initialZoom === 'number' &&
+        !CANVAS_ZOOM_CHOICES.some((choice) => choice === initialZoom)
+      ) {
+        const item = doc.createElement('option')
+        item.value = String(initialZoom)
+        item.textContent = `${Math.round(initialZoom * 100)}%`
+        zoom.append(item)
+      }
       zoom.value = String(initialZoom)
       zoomField.append(zoomCaption, zoom)
     }
@@ -417,10 +660,11 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     const height = heightRow && doc.createElement('input')
     const heightError = heightRow && doc.createElement('p')
     const swap = heightRow && doc.createElement('button')
+    const pasteStatus = heightRow && doc.createElement('p')
+    let pastedSize: ViewportSize | 'invalid' | undefined
     let zoomAdjusted = false
     zoom?.addEventListener('change', () => (zoomAdjusted = true))
-    if (heightRow && heightLabel && heightCaption && height && heightError && swap) {
-      heightRow.className = 'sigil-viewport-width-height'
+    if (heightRow && heightLabel && heightCaption && height && heightError && swap && pasteStatus) {
       height.type = 'number'
       height.inputMode = 'numeric'
       height.min = input.min
@@ -436,17 +680,48 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         const width = input.valueAsNumber
         const value = height.valueAsNumber
         if (!isViewportWidth(width) || !isViewportDimension(value)) return
-        input.value = String(value)
-        height.value = String(width)
-        render()
+        fillSizeDraft(value, width)
       })
       height.addEventListener('input', () => {
-        if (initialHeight === null && zoom && !zoomAdjusted)
-          zoom.value = height.value ? 'fit' : String(initialZoom)
-        render()
+        pastedSize = undefined
+        updateDraftHeight()
       })
-      heightRow.append(heightLabel, swap)
+      pasteStatus.id = input.id + '-paste'
+      pasteStatus.setAttribute('role', 'status')
+      input.setAttribute('aria-describedby', `${device.id} ${error.id} ${pasteStatus.id}`)
+      input.addEventListener('paste', pasteSize)
+      height.addEventListener('paste', pasteSize)
+      heightRow.append(heightLabel, heightError)
     }
+    const sizeShortcuts =
+      height && sizes && initialEditingZoom === undefined
+        ? createViewportSizeShortcutsControl({
+            doc,
+            i18n,
+            store: sizes,
+            readDraft: () => {
+              const width = input.valueAsNumber
+              const draft = draftHeight()
+              if (isViewportWidth(width) && typeof draft === 'number')
+                return { width, height: draft }
+            },
+            readCurrent: () => {
+              const width = options.getViewportWidth() ?? Math.round(options.getCurrentWidth())
+              const visibleHeight = options.previewSize?.readHeight()
+              if (
+                isViewportWidth(width) &&
+                typeof visibleHeight === 'number' &&
+                isViewportDimension(visibleHeight)
+              )
+                return { width, height: visibleHeight }
+            },
+            choose: chooseSize,
+            review:
+              options.previewSize?.beginSizeReview && initialZoom !== undefined
+                ? reviewSizes
+                : undefined,
+          })
+        : undefined
     const pinPanel = pins && doc.createElement('div')
     const pin = pins && doc.createElement('button')
     const manage = pins && doc.createElement('button')
@@ -470,19 +745,63 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     let pinResult: { width: number; pinned: boolean; persisted: boolean } | undefined
     let pinLimitReached = false
     const referenceWidth = options.getReferenceWidth?.() ?? null
+    const referenceHeight = height ? options.getReferenceHeight?.() : undefined
+    const referenceSize =
+      referenceWidth !== null &&
+      isViewportWidth(referenceWidth) &&
+      typeof referenceHeight === 'number' &&
+      isViewportDimension(referenceHeight)
+        ? { width: referenceWidth, height: referenceHeight }
+        : undefined
     const reference =
       referenceWidth !== null && isViewportWidth(referenceWidth)
         ? doc.createElement('button')
         : undefined
     if (reference && referenceWidth !== null) {
       reference.type = 'button'
-      reference.addEventListener('click', () => choose(referenceWidth))
+      reference.addEventListener('click', () => {
+        if (referenceSize) chooseSize(referenceSize)
+        else choose(referenceWidth)
+      })
     }
-    form.append(label, input, device, error)
-    if (heightRow && heightError) form.append(heightRow, heightError)
+    const otherSize = height ? options.getOtherPreviewSize?.() : undefined
+    const copyOther =
+      otherSize &&
+      isViewportWidth(otherSize.width) &&
+      (otherSize.height === undefined || isViewportDimension(otherSize.height))
+        ? doc.createElement('button')
+        : undefined
+    if (copyOther && otherSize && height) {
+      copyOther.type = 'button'
+      copyOther.addEventListener('click', () => {
+        if (!dialog.open || form.hidden) return
+        fillSizeDraft(otherSize.width, otherSize.height)
+        input.focus()
+        input.select()
+      })
+    }
+    if (heightRow && pasteStatus && swap) {
+      const dimensions = doc.createElement('div')
+      dimensions.className = 'sigil-viewport-width-dimensions'
+      const widthField = doc.createElement('div')
+      widthField.append(label, input, error)
+      dimensions.append(widthField, heightRow)
+      const sizeActions = doc.createElement('div')
+      sizeActions.className = 'sigil-viewport-width-size-actions'
+      sizeActions.append(pasteStatus, swap)
+      form.append(dimensions, device, sizeActions)
+    } else form.append(label, input, device, error)
     if (zoomField) form.append(zoomField)
+    if (tryWidth) form.append(tryWidth)
+    if (sizeShortcuts) form.append(sizeShortcuts.element)
     if (pinPanel) form.append(pinPanel)
-    if (reference) form.append(reference)
+    if (reference && copyOther) {
+      const references = doc.createElement('div')
+      references.className = 'sigil-viewport-width-references'
+      references.append(reference, copyOther)
+      form.append(references)
+    } else if (reference) form.append(reference)
+    else if (copyOther) form.append(copyOther)
     form.append(breakpoints.group, reset, footer)
     updateShortcuts()
     dialog.append(style, title, form)
@@ -550,6 +869,11 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (recentChoices) form.insertBefore(recentChoices.group, breakpoints.group)
     }
     function render() {
+      if (trial) {
+        title.textContent = t(trial.title)
+        trial.panel.render()
+        return
+      }
       if (form.hidden && manager) {
         title.textContent = t('manage_pins')
         manager.render()
@@ -573,13 +897,32 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         swap.disabled =
           !isViewportWidth(input.valueAsNumber) || !isViewportDimension(height.valueAsNumber)
       }
+      if (pasteStatus) {
+        let message = t('paste_hint')
+        if (pastedSize === 'invalid')
+          message = t('paste_invalid').replace('{min}', input.min).replace('{max}', input.max)
+        else if (pastedSize)
+          message = t('paste_done').replace(
+            '{size}',
+            formatViewportSize(pastedSize.width, pastedSize.height),
+          )
+        if (pasteStatus.textContent !== message) pasteStatus.textContent = message
+        pasteStatus.toggleAttribute('data-invalid', pastedSize === 'invalid')
+      }
       reset.textContent = t('reset')
       const current = options.getViewportWidth()
       reset.hidden = current === null
       cancel.textContent = t('cancel')
       apply.textContent = t('apply')
+      if (tryWidth) tryWidth.textContent = t('try_width')
       if (reference && referenceWidth !== null)
-        reference.textContent = t('reference').replace('{width}', String(referenceWidth))
+        reference.textContent = t(referenceSize ? 'reference_size' : 'reference')
+          .replace('{width}', String(referenceWidth))
+          .replace('{height}', String(referenceSize?.height ?? ''))
+      if (copyOther && otherSize)
+        copyOther.textContent = t(otherSize.height === undefined ? 'other_auto' : 'other_size')
+          .replace('{width}', String(otherSize.width))
+          .replace('{height}', String(otherSize.height ?? ''))
       pinnedChoices?.render(current)
       recentChoices?.render(current)
       breakpoints.render(current)
@@ -593,6 +936,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       error.textContent = invalid
         ? t('invalid').replace('{min}', input.min).replace('{max}', input.max)
         : ''
+      sizeShortcuts?.render()
       if (pin && pinStatus) {
         if (manage) {
           manage.textContent = t('manage_pins')
@@ -625,6 +969,8 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     function close(restoreFocus: boolean) {
       if (active?.close !== close) return
       active = undefined
+      trial?.panel.restore()
+      trial = undefined
       observer?.disconnect()
       doc.defaultView?.removeEventListener('resize', fit)
       doc.removeEventListener('scroll', fit, true)
@@ -635,7 +981,34 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         trigger.focus({ preventScroll: true })
     }
     function chosenZoom() {
-      return CANVAS_ZOOM_CHOICES.find((choice) => String(choice) === zoom?.value)
+      return canvasZoomOption(zoom?.value ?? '')
+    }
+    function updateDraftHeight() {
+      if (initialHeight === null && zoom && !zoomAdjusted)
+        zoom.value = height?.value ? 'fit' : String(initialZoom)
+      render()
+    }
+    function fillSizeDraft(width: number, value?: number, fromPaste = false) {
+      if (!height) return
+      input.value = String(width)
+      height.value = value === undefined ? '' : String(value)
+      pastedSize = fromPaste && value !== undefined ? { width, height: value } : undefined
+      pinResult = undefined
+      pinLimitReached = false
+      updateDraftHeight()
+    }
+    function pasteSize(event: ClipboardEvent) {
+      if (event.defaultPrevented || !dialog.open || form.hidden) return
+      const size = parseViewportSizeText(event.clipboardData?.getData('text/plain') ?? '')
+      if (size?.height == null) return
+      event.preventDefault()
+      const { width, height } = size
+      if (!isViewportWidth(width) || !isViewportDimension(height)) {
+        pastedSize = 'invalid'
+        render()
+        return
+      }
+      fillSizeDraft(width, height, true)
     }
     function draftHeight(): number | null | undefined {
       if (!height || (!height.value && !height.validity.badInput)) return null
@@ -667,6 +1040,19 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (initialEditingZoom === undefined) options.previewZoom?.set(choice)
       else options.editingZoom?.set(choice)
     }
+    function chooseSize(size: ViewportSize) {
+      if (
+        active?.close !== close ||
+        !dialog.open ||
+        !dialog.isConnected ||
+        options.editingZoom?.read() !== undefined
+      )
+        return
+      const zoom = initialHeight === null && !zoomAdjusted ? 'fit' : chosenZoom()
+      options.previewSize?.set(size.width, size.height, zoom)
+      remember(size.width)
+      close(true)
+    }
     function choose(width: number, keepWidth = false) {
       if (active?.close !== close || !dialog.open || !dialog.isConnected) return
       if (applyPreviewSize(keepWidth ? options.getViewportWidth() : width, !keepWidth)) return
@@ -678,6 +1064,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       close(true)
     }
     input.addEventListener('input', () => {
+      pastedSize = undefined
       pinResult = undefined
       pinLimitReached = false
       render()
@@ -714,7 +1101,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     cancel.addEventListener('click', () => close(true))
     dialog.addEventListener('cancel', (event) => {
       event.preventDefault()
-      if (form.hidden) backToWidth()
+      if (form.hidden && !trial) backToWidth()
       else close(true)
     })
     dialog.addEventListener('close', () => close(true))
@@ -723,11 +1110,11 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        if (form.hidden) backToWidth()
+        if (form.hidden && !trial) backToWidth()
         else close(true)
       } else if (event.key === 'Tab') {
-        const first = form.hidden ? manager?.first() : input
-        const last = form.hidden ? manager?.last() : apply
+        const first = trial?.panel.first ?? (form.hidden ? manager?.first() : input)
+        const last = trial?.panel.last ?? (form.hidden ? manager?.last() : apply)
         if (doc.activeElement === (event.shiftKey ? first : last)) {
           event.preventDefault()
           ;(event.shiftKey ? last : first)?.focus()
@@ -742,6 +1129,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     input.select()
   }
   const onClick = () => open()
+  activatePreviewButtonOnTap(button)
   button.addEventListener('click', onClick)
   const widthObserver =
     observeWidthOf && typeof ResizeObserver !== 'undefined'
@@ -756,6 +1144,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     refresh,
     getPinnedWidths,
     getPinnedWidthName,
+    viewportSizeShortcuts: sizes,
     destroy() {
       destroyed = true
       active?.close(false)

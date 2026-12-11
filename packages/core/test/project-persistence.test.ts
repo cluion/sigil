@@ -2,6 +2,36 @@ import { describe, expect, it, vi } from 'vitest'
 import { createEngine, createProjectPersistence, type SigilDoc } from '../src/index.js'
 
 describe('project persistence data boundaries', () => {
+  it('saves stylesheet-only edits and keeps history tied to the captured document', async () => {
+    const engine = createEngine()
+    const save = vi.fn<(doc: SigilDoc) => Promise<void>>().mockResolvedValue(undefined)
+    const persistence = createProjectPersistence({ engine, store: { load: () => null, save } })
+    const initial = engine.toJSON()
+    const initialId = engine.getHistory().currentId
+    const stylesheets = [{ id: 'one', rules: 'p { color: red }' }]
+    expect(engine.updateStylesheets!(initial.stylesheets, stylesheets)).toBe(true)
+    stylesheets[0]!.rules = 'p { color: blue }'
+    expect(engine.getTree()).toBe(initial.root)
+    expect(persistence.isDirty()).toBe(true)
+    expect(engine.updateStylesheets!(initial.stylesheets, stylesheets)).toBe(false)
+    const submitted = engine.toJSON()
+    const pending = persistence.save()
+    expect(engine.updateStylesheets!(submitted.stylesheets, stylesheets)).toBe(true)
+    await pending
+    expect(save.mock.calls[0]?.[0].stylesheets).toEqual([{ id: 'one', rules: 'p { color: red }' }])
+    expect(persistence.isDirty()).toBe(true)
+    engine.undo()
+    expect(engine.toJSON().stylesheets).toEqual(submitted.stylesheets)
+    expect(persistence.isDirty()).toBe(false)
+    expect(engine.getHistoryDocument!(initialId)).toEqual(initial)
+    engine.redo()
+    expect(persistence.isDirty()).toBe(true)
+    const latest = engine.toJSON().stylesheets
+    expect(engine.updateStylesheets!(latest, [...stylesheets, ...stylesheets])).toBe(false)
+    expect(engine.toJSON().stylesheets).toBe(latest)
+    persistence.destroy()
+  })
+
   it('keeps the confirmed comparison snapshot detached from the draft, rejected writes and the caller', async () => {
     const saved: SigilDoc = {
       version: 1,

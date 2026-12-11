@@ -3,6 +3,7 @@ import {
   findComponentPath,
   findNode,
   getEffectiveStyle,
+  getStyleSource,
   type ComponentNode,
   type Engine,
   type EngineEvent,
@@ -19,10 +20,11 @@ import {
 import { createDeviceOverrideRemoval } from './device-override-removal.js'
 import { uiText } from './i18n.js'
 import { openPastedStyleDialog } from './pasted-style-dialog.js'
+import { openResponsiveDeclarationEditor } from './responsive-declaration-editor.js'
+import { laterShorthandDeclarations } from './style-declaration-order.js'
 import { deviceLabel } from './style-device.js'
 import { styleChangesPreviewStyles } from './style-transfer-preview-panel.js'
 import type { StyleFieldLocation } from './style-search.js'
-import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
 
 const devices = ['desktop', 'tablet', 'mobile'] as const
 const differenceOptions = [
@@ -38,6 +40,7 @@ const differenceOptions = [
   { id: 'tablet_mobile', ranges: [[1, 2]] },
   { id: 'desktop_mobile', ranges: [[0, 2]] },
   { id: 'same_fallback_overrides', ranges: [] },
+  { id: 'later_shorthands', ranges: [] },
 ] as const
 type DifferenceScope = (typeof differenceOptions)[number]['id']
 type DeclarationSource = { device: ResponsiveDevice; value: string }
@@ -89,7 +92,8 @@ export interface DeclarationComparisonSession {
 }
 
 type ComparisonCell = Omit<DeclarationComparisonReturn, 'action'> & {
-  action?: 'override' | 'edit' | 'create'
+  action?: 'override' | 'edit' | 'create' | 'edit-shorthand' | 'edit-all'
+  shorthandProperty?: string
 }
 
 const messages = {
@@ -107,6 +111,7 @@ const messages = {
     'Unset values show the fallback and its source.',
   ],
   sameFallbackScope: ['覆寫與較寬裝置的同名宣告同值。', 'Same stored value as a wider device.'],
+  shorthandScope: ['顯示後續簡寫及其展開值。', 'Shows later shorthands and their expanded values.'],
   search: ['搜尋屬性或宣告值', 'Search properties or values'],
   overrides: ['只看平板或手機覆寫', 'Tablet or mobile overrides only'],
   fallbacks: ['顯示上層宣告', 'Show fallback declarations'],
@@ -117,6 +122,8 @@ const messages = {
   tablet_mobile: ['平板 → 手機', 'Tablet → Mobile'],
   desktop_mobile: ['桌面 → 手機', 'Desktop → Mobile'],
   same_fallback_overrides: ['與上層同值的覆寫', 'Overrides matching their fallback'],
+  later_shorthands: ['有後續簡寫的宣告', 'Declarations with later shorthands'],
+  later_shorthand: ['{property}（{device}）→ {value}', '{property} ({device}) → {value}'],
   value_differs: ['值有變化', 'Value differs'],
   same_as_device: ['與{device}同值', 'Same value as {device}'],
   from_device: ['來自{device}', 'From {device}'],
@@ -125,9 +132,19 @@ const messages = {
   noMatches: ['找不到符合的宣告。', 'No matching declarations.'],
   unset: ['未設定', 'Unset'],
   change: ['{device}從 {before} 改為 {after}', '{device} changed from {before} to {after}'],
+  change_shorthand: [
+    '{device}的 {property} 從 {before} 改為 {after}',
+    '{property} on {device} changed from {before} to {after}',
+  ],
   reveal: ['定位{device}的 {property}', 'Go to {property} on {device}'],
   edit: ['編輯', 'Edit'],
   edit_device: ['編輯{device}的 {property}', 'Edit {property} on {device}'],
+  edit_all: ['調整各裝置', 'Edit device values'],
+  edit_property_all: ['調整 {property} 的各裝置值', 'Edit device values for {property}'],
+  edited_all: [
+    '已更新 {property} 的裝置值，可一次復原。',
+    'Updated device values for {property}. Undo restores them in one step.',
+  ],
   override: ['覆寫', 'Set override'],
   override_device: ['在{device}覆寫 {property}', 'Set {property} override on {device}'],
   remove: ['批次移除覆寫', 'Remove overrides'],
@@ -192,6 +209,8 @@ ${styleChangesPreviewStyles}
 .sigil-declaration-comparison :is(h2,h3,p,dl,dd) {margin:0;overflow-wrap:anywhere;}
 .sigil-declaration-comparison h2 {font-size:1.125rem;}
 .sigil-declaration-comparison h3 {font-size:inherit;display:flex;flex-wrap:wrap;gap:2px 8px;}
+.sigil-declaration-row-header {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 8px;}
+.sigil-declaration-row-header h3 {min-inline-size:0;overflow-wrap:anywhere;}
 .sigil-declaration-comparison :is(small,p,dt,.sigil-declaration-unset) {color:var(--comparison-muted);}
 .sigil-declaration-comparison h3 small {font-weight:400;}
 .sigil-declaration-comparison :is(input[type=search],.sigil-declaration-difference select) {
@@ -230,6 +249,10 @@ ${styleChangesPreviewStyles}
 }
 .sigil-declaration-comparison.sigil-theme-dark button.sigil-declaration-edit {
   color:var(--sigil-color-accent,#a5b4fc);
+}
+.sigil-declaration-comparison button.sigil-declaration-shorthand {
+  margin-block-start:2px;padding:1px 2px;
+  font-weight:600;font-size:.85em;
 }
 .sigil-declaration-comparison button:hover:not(:disabled) {background:var(--sigil-color-accent-soft,#6366f123);}
 .sigil-declaration-comparison button:disabled {opacity:.6;cursor:default;}
@@ -406,9 +429,12 @@ export function openDeviceDeclarationComparison(options: {
   let removal: ReturnType<typeof createDeviceOverrideRemoval> | undefined
   let copyDialog: ReturnType<typeof openDeviceDeclarationsDialog>
   let editDialog: ReturnType<typeof openPastedStyleDialog>
+  let responsiveEditor: ReturnType<typeof openResponsiveDeclarationEditor>
   let resultMessage = ''
   let parentAtRender: ComponentNode | undefined
   let editableAtRender = false
+  let orderAudit:
+    { node: ComponentNode; byDevice: ReturnType<typeof laterShorthandDeclarations>[] } | undefined
 
   function currentPath(): ComponentNode[] {
     const tree = engine.getTree()
@@ -436,21 +462,31 @@ export function openDeviceDeclarationComparison(options: {
     const copyPair = comparison.ranges.length === 1 ? comparison.ranges[0] : undefined
     const showingDifferences = comparison.ranges.length > 0
     const showingMatchingFallbacks = comparison.id === 'same_fallback_overrides'
+    const showingShorthands = comparison.id === 'later_shorthands'
     const scoped = showingDifferences || showingMatchingFallbacks
-    const showFallbacks = fallbacks.checked || scoped
-    fallbackLabel.hidden = scoped
+    const showFallbacks = fallbacks.checked || scoped || showingShorthands
+    fallbackLabel.hidden = scoped || showingShorthands
     filters.hidden = showingMatchingFallbacks
     const guidance = label(
       showingMatchingFallbacks
         ? 'sameFallbackScope'
-        : showFallbacks
-          ? 'fallbackScope'
-          : reveal
-            ? 'navigableScope'
-            : 'scope',
+        : showingShorthands
+          ? 'shorthandScope'
+          : showFallbacks
+            ? 'fallbackScope'
+            : reveal
+              ? 'navigableScope'
+              : 'scope',
     )
     if (scope.textContent !== guidance) scope.textContent = guidance
     const layers = devices.map((device) => new Map(deviceDeclarations(node, device)))
+    if (orderAudit?.node !== node)
+      orderAudit = {
+        node,
+        byDevice: devices.map((device) =>
+          laterShorthandDeclarations(doc, getEffectiveStyle(node, device)),
+        ),
+      }
     remove.hidden = !layers.slice(1).some((layer) => layer.size)
     remove.disabled = !remove.hidden && !editable
     remove.textContent = label(scoped ? 'remove_matched' : 'remove')
@@ -487,6 +523,10 @@ export function openDeviceDeclarationComparison(options: {
       const matchingFallbacks = showingMatchingFallbacks
         ? values.map((value, index) => matchingFallback(value, sources[index - 1]))
         : undefined
+      const shorthands = orderAudit.byDevice.map((layer) => layer.get(property))
+      const searchableValues = showingShorthands
+        ? [...values, ...shorthands.flatMap((item) => (item ? [item.property, item.value] : []))]
+        : values
       const previous = returned?.property === property ? returned : undefined
       const location = findField(property)
       const field = location?.label
@@ -497,8 +537,9 @@ export function openDeviceDeclarationComparison(options: {
       const matches =
         (!showingDifferences || !!changes.length) &&
         (!matchingFallbacks || matchingFallbacks.some(Boolean)) &&
+        (!showingShorthands || shorthands.some(Boolean)) &&
         (!overrides.checked || values[1] !== undefined || values[2] !== undefined) &&
-        matchesDeclarationQuery(query, property, field, values)
+        matchesDeclarationQuery(query, property, field, searchableValues)
       if (!matches && !previous) continue
       if (copyPair && matches && values[copyPair[0]] !== undefined) copyAvailable = true
       const row = doc.createElement('li')
@@ -517,34 +558,64 @@ export function openDeviceDeclarationComparison(options: {
         fieldName.textContent = field
         heading.append(fieldName)
       }
+      const rowHeader = doc.createElement('div')
+      rowHeader.className = 'sigil-declaration-row-header'
+      rowHeader.append(heading)
+      function point(device: ResponsiveDevice, value?: string): DeclarationComparisonReturn {
+        return {
+          rootId,
+          nodeId,
+          query: search.value,
+          overridesOnly: overrides.checked,
+          showFallbacks: fallbacks.checked,
+          differenceScope: comparison.id,
+          scrollTop: list.scrollTop,
+          device,
+          property,
+          value,
+        }
+      }
+      let editAll: HTMLButtonElement | undefined
+      if (editable) {
+        editAll = doc.createElement('button')
+        editAll.type = 'button'
+        editAll.className = 'sigil-declaration-edit'
+        editAll.dataset.property = property
+        editAll.dataset.action = 'edit-all'
+        editAll.textContent = label('edit_all')
+        editAll.setAttribute('aria-haspopup', 'dialog')
+        editAll.setAttribute(
+          'aria-label',
+          label('edit_property_all').replace('{property}', () => property),
+        )
+        editAll.addEventListener('click', () => {
+          if (editableNode() !== node) return sync()
+          editDeviceValues({ ...point(options.device), action: 'edit-all' })
+        })
+        rowHeader.append(editAll)
+      }
       const cells = doc.createElement('dl')
       function fieldButton(
         column: ResponsiveDevice,
         device: ResponsiveDevice,
         value: string | undefined,
-        action?: ComparisonCell['action'],
+        action?: Exclude<ComparisonCell['action'], 'edit-all'>,
+        shorthandProperty?: string,
       ) {
         const control = doc.createElement('button')
         control.type = 'button'
         control.dataset.device = column
         control.dataset.property = property
         if (action) control.dataset.action = action
+        if (shorthandProperty) control.dataset.shorthandProperty = shorthandProperty
         control.addEventListener('click', () => {
           if (currentNode() !== node || (action && editableNode() !== node)) return sync()
           const visit = {
-            rootId,
-            nodeId,
-            query: search.value,
-            overridesOnly: overrides.checked,
-            showFallbacks: fallbacks.checked,
-            differenceScope: comparison.id,
-            scrollTop: list.scrollTop,
-            device,
+            ...point(device, value),
             ...(column !== device && { column }),
-            property,
-            value,
+            ...(shorthandProperty && { shorthandProperty }),
           }
-          if (action === 'edit' || action === 'create')
+          if (action === 'edit' || action === 'create' || action === 'edit-shorthand')
             return editDeclaration(control, { ...visit, action })
           finish(false)
           reveal?.({ ...visit, ...(action && { action }) })
@@ -552,13 +623,16 @@ export function openDeviceDeclarationComparison(options: {
         if (
           restore?.device === column &&
           restore.property === property &&
-          (!nextFocus || nextFocus === row || restore.action === action)
+          (!nextFocus ||
+            nextFocus === row ||
+            (restore.action === action && restore.shorthandProperty === shorthandProperty))
         )
           nextFocus = control
         if (
           previous &&
           (previous.column ?? previous.device) === column &&
-          (returnFocus === row || previous.action === action)
+          (returnFocus === row ||
+            (previous.action === action && previous.shorthandProperty === shorthandProperty))
         )
           returnFocus = control
         return control
@@ -570,15 +644,24 @@ export function openDeviceDeclarationComparison(options: {
         term.textContent = destination
         const changed = changes.some(([, to]) => to === index)
         const sameAs = matchingFallbacks?.[index]
-        const markerText = sameAs
-          ? label('same_as_device').replace('{device}', deviceLabel(sameAs.device, i18n))
-          : changed
-            ? label('value_differs')
-            : undefined
         const detail = doc.createElement('dd')
         let edit: HTMLButtonElement | undefined
         const stored = values[index]
         const shown = stored !== undefined || showFallbacks ? sources[index] : undefined
+        const shorthand = shown && shorthands[index]
+        const shorthandDevice = shorthand && getStyleSource(node, device, shorthand.property)
+        const shorthandText =
+          shorthand && shorthandDevice
+            ? label('later_shorthand')
+                .replace('{device}', deviceLabel(shorthandDevice, i18n))
+                .replace('{property}', () => shorthand.property)
+                .replace('{value}', () => shorthand.value)
+            : ''
+        const differenceText = sameAs
+          ? label('same_as_device').replace('{device}', deviceLabel(sameAs.device, i18n))
+          : changed
+            ? label('value_differs')
+            : ''
         if (!shown) {
           detail.className = 'sigil-declaration-unset'
           detail.textContent = label('unset')
@@ -606,7 +689,8 @@ export function openDeviceDeclarationComparison(options: {
                 .join(' · '),
             )
             go.title = action
-            if (markerText) go.setAttribute('aria-description', markerText)
+            const description = [differenceText, shorthandText].filter(Boolean).join(' · ')
+            if (description) go.setAttribute('aria-description', description)
             go.append(code)
             if (fallback) go.append(fallback)
             detail.append(go)
@@ -629,28 +713,61 @@ export function openDeviceDeclarationComparison(options: {
             detail.append(edit)
           }
         }
-        if (markerText) {
+        if (differenceText) {
           const marker = doc.createElement('small')
           marker.className = 'sigil-declaration-difference-mark'
-          marker.textContent = markerText
+          marker.textContent = differenceText
           detail.insertBefore(marker, edit ?? null)
+        }
+        if (shorthand && shorthandDevice) {
+          const value = ownDeviceStyle(node, shorthandDevice)?.[shorthand.property]
+          if (editable && value !== undefined) {
+            const control = fieldButton(
+              device,
+              shorthandDevice,
+              value,
+              'edit-shorthand',
+              shorthand.property,
+            )
+            const editLabel = label('edit_device')
+              .replace('{device}', deviceLabel(shorthandDevice, i18n))
+              .replace('{property}', () => shorthand.property)
+            control.className = 'sigil-declaration-edit sigil-declaration-shorthand'
+            control.textContent = shorthandText
+            control.title = editLabel
+            control.setAttribute('aria-label', `${shorthandText} · ${editLabel}`)
+            control.setAttribute('aria-haspopup', 'dialog')
+            detail.insertBefore(control, edit ?? null)
+          } else {
+            const marker = doc.createElement('small')
+            marker.className = 'sigil-declaration-difference-mark'
+            marker.textContent = shorthandText
+            detail.insertBefore(marker, edit ?? null)
+          }
         }
         cell.append(term, detail)
         cells.append(cell)
       }
-      row.append(heading, cells)
-      if (previous) {
-        const currentValue = values[devices.indexOf(previous.device)]
+      if (editAll && restore?.property === property && restore.action === 'edit-all')
+        nextFocus = editAll
+      if (editAll && previous?.action === 'edit-all') returnFocus = editAll
+      row.append(rowHeader, cells)
+      if (previous && previous.action !== 'edit-all') {
+        const targetProperty = previous.shorthandProperty ?? property
+        const currentValue = layers[devices.indexOf(previous.device)]?.get(targetProperty)
         if (currentValue !== previous.value) {
           const change = doc.createElement('p')
           change.className = 'sigil-declaration-change'
           const values: Record<string, string> = {
             device: deviceLabel(previous.device, i18n),
+            property: targetProperty,
             before: previous.value ?? label('unset'),
             after: currentValue ?? label('unset'),
           }
-          change.textContent = label('change').replace(
-            /\{(device|before|after)\}/g,
+          change.textContent = label(
+            previous.shorthandProperty ? 'change_shorthand' : 'change',
+          ).replace(
+            /\{(device|property|before|after)\}/g,
             (token, key: string) => values[key] ?? token,
           )
           row.append(change)
@@ -702,29 +819,37 @@ export function openDeviceDeclarationComparison(options: {
   }
 
   function editDeclaration(control: HTMLButtonElement, visit: ComparisonCell) {
-    if (editDialog || copyDialog || removal) return
+    if (editDialog || copyDialog || removal || responsiveEditor) return
+    let appliedFocus: HTMLElement | undefined
     editDialog = openPastedStyleDialog({
       engine,
       nodeId,
       device: visit.device,
       trigger: control,
       signal,
-      property: visit.property,
+      property: visit.shorthandProperty ?? visit.property,
       createOverride: visit.action === 'create',
       canvasFrame: options.canvasFrame,
-      previewWidth:
-        visit.device === options.device ? undefined : COMPARE_DEVICE_WIDTHS[visit.device],
+      canvasDevice: options.device,
+      initialPreviewDevice: visit.column ?? visit.device,
+      comparisonProperty: visit.shorthandProperty ? visit.property : undefined,
       accepts: options.acceptsStyleDeclaration,
       i18n,
       fallbackFocus() {
+        if (appliedFocus) return appliedFocus
         const controls = [
           ...list.querySelectorAll<HTMLButtonElement>('button[data-action]'),
         ].filter(
           (cell) =>
-            cell.dataset.property === visit.property && cell.dataset.device === visit.device,
+            cell.dataset.property === visit.property &&
+            cell.dataset.device === (visit.column ?? visit.device),
         )
         return (
-          controls.find((cell) => cell.dataset.action === visit.action) ??
+          controls.find(
+            (cell) =>
+              cell.dataset.action === visit.action &&
+              cell.dataset.shorthandProperty === visit.shorthandProperty,
+          ) ??
           controls.find((cell) => cell.dataset.action === 'edit') ??
           search
         )
@@ -732,10 +857,39 @@ export function openDeviceDeclarationComparison(options: {
       onClose(applied) {
         editDialog = undefined
         if (!applied || closed) return
-        returned = { ...visit, action: 'edit' }
+        returned = { ...visit, action: visit.action === 'create' ? 'edit' : visit.action }
         resultMessage = ''
-        const cell = update()
-        if (cell) returnToCell(cell, visit.scrollTop)
+        appliedFocus = update()
+        if (appliedFocus) returnToCell(appliedFocus, visit.scrollTop)
+      },
+    })
+  }
+
+  function editDeviceValues(visit: ComparisonCell) {
+    if (editDialog || copyDialog || removal || responsiveEditor) return
+    responsiveEditor = openResponsiveDeclarationEditor({
+      mount,
+      engine,
+      nodeId,
+      property: visit.property,
+      device: options.device,
+      canvasFrame: options.canvasFrame,
+      accepts: options.acceptsStyleDeclaration,
+      i18n,
+      onClose(applied, restoreFocus) {
+        responsiveEditor = undefined
+        if (closed) return
+        if (applied) {
+          returned = visit
+          resultMessage = label('edited_all').replace('{property}', () => visit.property)
+          update()
+        }
+        if (!restoreFocus) return
+        const button = [
+          ...list.querySelectorAll<HTMLButtonElement>('[data-action="edit-all"]'),
+        ].find((control) => control.dataset.property === visit.property)
+        if (button) returnToCell(button, visit.scrollTop)
+        else search.focus({ preventScroll: true })
       },
     })
   }
@@ -744,6 +898,7 @@ export function openDeviceDeclarationComparison(options: {
     if (closed) return
     closed = true
     editDialog?.close(false)
+    responsiveEditor?.close(false)
     copyDialog?.close(false)
     removal?.destroy()
     unsubscribe()

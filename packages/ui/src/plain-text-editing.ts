@@ -1,9 +1,70 @@
-import type { ComponentNode } from '@cluion/sigil-core'
+import { createId, type ComponentNode, type Style } from '@cluion/sigil-core'
 import { attribute } from './link-destination.js'
 
 export type PlainEditingMode = 'single' | 'list' | 'multiline'
 
 const multilineTags = new Set(['blockquote', 'dd', 'div', 'figcaption', 'p', 'pre'])
+
+const textContinuationAttributes = ['class', 'style', 'lang', 'dir']
+
+export function continuePlainText(
+  node: ComponentNode,
+  tagName: 'li' | 'p',
+  content: string,
+): ComponentNode {
+  const next: ComponentNode = { id: createId(), type: 'text', tagName, content }
+  if (node.className !== undefined) next.className = node.className
+  if (node.style) next.style = node.style
+  if (node.responsiveStyles) next.responsiveStyles = node.responsiveStyles
+  if (node.hiddenOn?.length) next.hiddenOn = [...node.hiddenOn]
+  for (const [key, value] of Object.entries(node.attributes ?? {})) {
+    if (textContinuationAttributes.includes(key.toLowerCase()))
+      (next.attributes ??= {})[key] = value
+  }
+  return next
+}
+
+function sameDeclarations(left?: Style, right?: Style): boolean {
+  if (left === right) return true
+  const keys = Object.keys(left ?? {})
+  const other = Object.keys(right ?? {})
+  // Order is significant for overlapping shorthand and longhand declarations.
+  return (
+    keys.length === other.length &&
+    keys.every((key, i) => key === other[i] && left![key] === right![key])
+  )
+}
+
+function compatibleAttributes(left: ComponentNode, right: ComponentNode): boolean {
+  if (!left.attributes && !right.attributes) return true
+  const leftValues = new Map<string, string>()
+  for (const [name, value] of Object.entries(left.attributes ?? {})) {
+    const key = name.toLowerCase()
+    if (!textContinuationAttributes.includes(key)) continue
+    if (leftValues.has(key) && leftValues.get(key) !== value) return false
+    leftValues.set(key, value)
+  }
+  const matching = new Set<string>()
+  for (const [name, value] of Object.entries(right.attributes ?? {})) {
+    const key = name.toLowerCase()
+    if (!leftValues.has(key) || leftValues.get(key) !== value) return false
+    matching.add(key)
+  }
+  return matching.size === leftValues.size
+}
+
+/** The continuation can be removed without losing authored attributes or presentation. */
+export function canAbsorbPlainText(left: ComponentNode, right: ComponentNode): boolean {
+  return (
+    compatibleAttributes(left, right) &&
+    (left.className ?? '') === (right.className ?? '') &&
+    (left.hiddenOn ?? []).every((device) => right.hiddenOn?.includes(device)) &&
+    (right.hiddenOn ?? []).every((device) => left.hiddenOn?.includes(device)) &&
+    sameDeclarations(left.style, right.style) &&
+    sameDeclarations(left.responsiveStyles?.tablet, right.responsiveStyles?.tablet) &&
+    sameDeclarations(left.responsiveStyles?.mobile, right.responsiveStyles?.mobile)
+  )
+}
 
 export function supportsMultilineDraft(element: HTMLElement, node: ComponentNode): boolean {
   if (node.type === 'button' || node.children?.length || !multilineTags.has(element.localName))

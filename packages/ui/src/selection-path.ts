@@ -5,6 +5,7 @@ import {
   type Engine,
   type EngineEvent,
   type I18n,
+  type ReactiveI18n,
   type Patch,
   type RichTextResolver,
 } from '@cluion/sigil-core'
@@ -13,19 +14,29 @@ import {
   componentNameUsesChildren,
   isOpaqueComponent,
 } from './component-name.js'
+import type { BookmarkPaletteItem } from './command-palette.js'
 import { documentTag, findComponentPath, hasDocumentChildren } from './component-path.js'
 import type { MenuActionItem } from './context-menu.js'
+import { acceptsFlowComponents } from './flow-container.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import type { PreviewSection } from './preview-sections.js'
-import { openRecentSelectionDialog } from './recent-selection-dialog.js'
+import { createRecentSelectionSection } from './recent-selection-section.js'
+import {
+  openRecentSelectionDialog,
+  type SelectionBookmarkReview,
+} from './recent-selection-dialog.js'
 import {
   hasBrowsableChildren,
   openSelectionChildrenDialog,
   selectionChildrenText,
+  type ChildLayerBatch,
 } from './selection-children-dialog.js'
 import { describeSelectionDestination } from './selection-navigation-label.js'
+import { createSelectionBookmarkReview } from './selection-bookmark-review.js'
 import { createSelectionNavigation } from './selection-navigation.js'
-import type { SelectionPinViewport } from './selection-pins.js'
+import type { SelectionPinDetails, SelectionPinViewport } from './selection-pins.js'
+import { deviceLabel } from './style-device.js'
+import { groupMatchingLayers } from './sibling-transfer.js'
 
 /** @inline */
 type Direction = 'back' | 'forward'
@@ -36,8 +47,11 @@ export interface SelectionPathOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   compact?: boolean
+  /** Mount the active bookmark review next to the canvas. */
+  bookmarkReviewContainer?: HTMLElement
   /** Persist pinned components under a stable document-specific key. */
   selectionPinStorageKey?: string | false
+  onBookmarkCatalogChange?(): void
   pinViewport?: {
     read(): SelectionPinViewport
     restore(viewport: SelectionPinViewport): void
@@ -47,11 +61,24 @@ export interface SelectionPathOptions {
   beforeNavigate?: () => boolean
   onNavigate?: (id: string, heading?: { focusToolbar: boolean }) => void
   getAdjacentHeading?: (direction: StepDirection) => PreviewSection | undefined
+  childLayerBatch?: {
+    available(): boolean
+    select(ids: readonly string[]): boolean
+  }
 }
 
 export interface SelectionPathHandle {
   canOpenRecent(): boolean
   openRecent(trigger?: HTMLElement): boolean
+  hasPaletteBookmarks?(): boolean
+  paletteBookmarks?(): readonly BookmarkPaletteItem[]
+  paletteBookmarkLocation?(id: string): { layerId: string; hasSavedViewport: boolean } | undefined
+  selectPaletteBookmark?(id: string, keepCurrentViewport?: boolean): boolean
+  startPaletteBookmarkReview?(
+    ids: readonly string[],
+    first: string,
+    returnToList: (trigger: HTMLElement, id: string) => boolean,
+  ): boolean
   pinAction(): MenuActionItem | undefined
   canNavigate(direction: Direction): boolean
   navigate(direction: Direction): boolean
@@ -252,6 +279,8 @@ const styles = `
   color: var(--sigil-color-muted, var(--chrome-muted, #475569)); background: transparent; cursor: default;
 }
 `
+
+const bookmarkCommandPrefix = 'selection-bookmark:'
 
 /** 顯示目前選取元件的路徑，按祖先即可切換選取。 */
 export function createSelectionPath(
@@ -481,9 +510,21 @@ export function createSelectionPath(
   let siblingCache:
     ({ root: ComponentNode; id: string } & Partial<Record<StepDirection, Sibling>>) | undefined
   let recentDialog: ReturnType<typeof openRecentSelectionDialog> | undefined
+  let recentReview: { rootId: string; state: SelectionBookmarkReview } | undefined
+  let bookmarkReview:
+    | {
+        rootId: string
+        ids: readonly string[]
+        target: string
+        keepCurrentViewport: boolean
+        returnToList?: (trigger: HTMLElement, target: string) => boolean
+      }
+    | undefined
   let childrenDialog: ReturnType<typeof openSelectionChildrenDialog> | undefined
   let openingRecent = false
   const destinations = new Map<Direction, ReturnType<typeof describeSelectionDestination>>()
+  let bookmarkDestinations = new Map<string, ReturnType<typeof describeSelectionDestination>>()
+  const bookmarkSection = createRecentSelectionSection(opts.richText)
   let navigating = false
   let steppingTo: string | null = null
   let path: Entry[] = []
@@ -502,12 +543,33 @@ export function createSelectionPath(
       if (fromStorage) {
         recentDialog?.refresh()
         flushNavigation()
+        opts.onBookmarkCatalogChange?.()
       }
     },
     opts.selectionPinStorageKey
       ? { view: doc.defaultView, key: opts.selectionPinStorageKey }
       : undefined,
   )
+  const reviewElement = opts.bookmarkReviewContainer ?? doc.createElement('div')
+  if (!opts.bookmarkReviewContainer) container.append(reviewElement)
+  const reviewBar = createSelectionBookmarkReview(reviewElement, opts.i18n, {
+    move: moveBookmarkReview,
+    complete: completeBookmarkReview,
+    list(trigger) {
+      const review = bookmarkReview
+      if (!review?.returnToList?.(trigger, review.target)) openRecent(trigger, true)
+    },
+    end() {
+      bookmarkReview = undefined
+      reviewBar.hide()
+      const focus = compact
+        ? trigger
+        : desktopPinned.button.hidden
+          ? desktopRecent.button
+          : desktopPinned.button
+      focus.focus({ preventScroll: true })
+    },
+  })
 
   function canNavigate(direction: Direction) {
     return visible && !destroyed && navigation.target(direction) !== null
@@ -619,6 +681,240 @@ export function createSelectionPath(
     )
   }
 
+  function pickBookmark(id: string, keepCurrentViewport: boolean, afterPrepare?: () => boolean) {
+    navigation.syncPins()
+    const rootId = engine.getTree().id
+    return selectTarget(
+      id,
+      () => engine.getTree().id === rootId && navigation.hasDestination(id),
+      () => {
+        if (afterPrepare?.() === false) return null
+        const selected = navigation.selectRecent(id)
+        if (!selected || destroyed || !visible || engine.getTree().id !== rootId) return null
+        const viewport = navigation.pinnedViewport(selected)
+        if (!keepCurrentViewport && viewport && engine.getSelection() === selected)
+          opts.pinViewport?.restore(viewport)
+        return selected
+      },
+    )
+  }
+
+  function paletteBookmarks(): readonly BookmarkPaletteItem[] {
+    if (!visible || destroyed) return []
+    const root = engine.getTree()
+    const next = new Map<string, ReturnType<typeof describeSelectionDestination>>()
+    const locale =
+      (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    const kind = uiText(
+      opts.i18n,
+      'path.bookmark_result',
+      /^en(?:-|$)/i.test(locale) ? 'Bookmark' : '書籤',
+    )
+    const items: BookmarkPaletteItem[] = []
+    for (const id of navigation.pinned()) {
+      const destination = describeSelectionDestination(
+        root,
+        id,
+        (node, root) => selectionPathLabel(node, root, opts.i18n, opts.richText),
+        bookmarkDestinations.get(id),
+      )
+      if (!destination.steps.length) continue
+      next.set(id, destination)
+      const details = navigation.pinnedDetails(id)
+      const viewport = navigation.pinnedViewport(id)
+      const size = viewport
+        ? [
+            deviceLabel(viewport.device, opts.i18n),
+            viewport.width !== null && `${viewport.width} px`,
+          ]
+            .filter(Boolean)
+            .join(' · ')
+        : ''
+      items.push({
+        id: bookmarkCommandPrefix + id,
+        label: details?.name || destination.name,
+        category: 'canvas',
+        description: [
+          kind,
+          size,
+          [destination.context, bookmarkSection(destination), details?.name && destination.name]
+            .filter(Boolean)
+            .join(' › '),
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        keywords: [id, ...(viewport?.width != null ? [`${viewport.width}px`] : [])],
+        searchableContent: [...(details?.tags ?? []), ...(details?.note ? [details.note] : [])],
+        review: details?.note
+          ? { note: details.note, completed: details.completed === true }
+          : undefined,
+        pinnable: false,
+      })
+    }
+    bookmarkDestinations = next
+    return items
+  }
+
+  function paletteBookmarkLocation(command: string) {
+    if (!visible || destroyed || !command.startsWith(bookmarkCommandPrefix)) return
+    const id = command.slice(bookmarkCommandPrefix.length)
+    if (!navigation.pinned().includes(id)) return
+    return { layerId: id, hasSavedViewport: !!navigation.pinnedViewport(id) }
+  }
+
+  function selectPaletteBookmark(command: string, keepCurrentViewport = false) {
+    const location = paletteBookmarkLocation(command)
+    return (
+      location !== undefined &&
+      pickBookmark(location.layerId, keepCurrentViewport, () =>
+        navigation.pinned().includes(location.layerId),
+      )
+    )
+  }
+
+  function startPaletteBookmarkReview(
+    commands: readonly string[],
+    first: string,
+    returnToList: (trigger: HTMLElement, command: string) => boolean,
+  ) {
+    navigation.syncPins()
+    const target = paletteBookmarkLocation(first)?.layerId
+    if (target === undefined) return false
+    const ids = commands.flatMap((command) => {
+      const id = paletteBookmarkLocation(command)?.layerId
+      return id === undefined ? [] : [id]
+    })
+    if (
+      !startBookmarkReview(ids, target, false, (trigger, id) =>
+        returnToList(trigger, bookmarkCommandPrefix + id),
+      )
+    )
+      return false
+    reviewBar.focus()
+    return true
+  }
+
+  function reviewDetails(id: string) {
+    const details = navigation.pinnedDetails(id)
+    return details?.note ? details : undefined
+  }
+
+  function reviewNeighbors(review: NonNullable<typeof bookmarkReview>) {
+    const index = review.ids.indexOf(review.target)
+    return {
+      previous: review.ids.slice(0, index).reverse().find(reviewDetails),
+      next: review.ids.slice(index + 1).find(reviewDetails),
+    }
+  }
+
+  function refreshBookmarkReview() {
+    if (!bookmarkReview) {
+      reviewBar.hide()
+      return
+    }
+    const root = engine.getTree()
+    if (bookmarkReview.rootId !== root.id) bookmarkReview = undefined
+    const review = bookmarkReview
+    if (!visible || !review) {
+      reviewBar.hide()
+      return
+    }
+    const entries = review.ids.map(reviewDetails).filter((item) => item !== undefined)
+    const details = reviewDetails(review.target)
+    const node = details && findNode(root, review.target)
+    const { previous, next } = reviewNeighbors(review)
+    reviewBar.show({
+      current:
+        details && node
+          ? {
+              id: review.target,
+              label:
+                details.name ?? selectionPathLabel(node, node === root, opts.i18n, opts.richText),
+              details,
+            }
+          : undefined,
+      selected: navigation.current() === review.target,
+      done: entries.filter((item) => item.completed).length,
+      total: entries.length,
+      canMoveBack: previous !== undefined,
+      canMoveNext: next !== undefined,
+    })
+  }
+
+  function startBookmarkReview(
+    ids: readonly string[],
+    target: string,
+    keepCurrentViewport: boolean,
+    returnToList?: (trigger: HTMLElement, target: string) => boolean,
+  ) {
+    const available = ids.filter((id) => {
+      const details = reviewDetails(id)
+      return details && !details.completed
+    })
+    if (!available.includes(target)) return false
+    const previous = bookmarkReview
+    bookmarkReview = {
+      rootId: engine.getTree().id,
+      ids: available,
+      target,
+      keepCurrentViewport,
+      returnToList,
+    }
+    reviewBar.reset()
+    refreshBookmarkReview()
+    if (pickBookmark(target, keepCurrentViewport)) return true
+    bookmarkReview = previous
+    refreshBookmarkReview()
+    return false
+  }
+
+  function moveBookmarkReview(direction: -1 | 0 | 1) {
+    const review = bookmarkReview
+    if (!review) return
+    navigation.syncPins()
+    const neighbors = reviewNeighbors(review)
+    const target =
+      direction === 0 ? review.target : direction < 0 ? neighbors.previous : neighbors.next
+    if (
+      target &&
+      reviewDetails(target) &&
+      pickBookmark(target, review.keepCurrentViewport, () => !!reviewDetails(target))
+    ) {
+      review.target = target
+      reviewBar.clearNotice()
+    }
+    refreshBookmarkReview()
+  }
+
+  function completeBookmarkReview(item: { id: string; details: SelectionPinDetails }) {
+    const review = bookmarkReview
+    const { id, details } = item
+    const { note, name } = details
+    if (!review || id !== review.target || engine.getSelection() !== id || !note) return
+    navigation.syncPins()
+    const index = review.ids.indexOf(id)
+    const pending = (candidate: string) => {
+      const details = reviewDetails(candidate)
+      return details && !details.completed
+    }
+    const target =
+      review.ids.slice(index + 1).find(pending) ?? review.ids.slice(0, index).find(pending) ?? id
+    let changed = false
+    if (
+      pickBookmark(target, review.keepCurrentViewport || target === id, () => {
+        changed =
+          bookmarkReview !== review ||
+          (target !== id && !pending(target)) ||
+          !navigation.updatePinDetails(id, details, name ?? '', note, true)
+        return !changed
+      })
+    ) {
+      review.target = target
+      reviewBar.clearNotice()
+    } else if (changed) reviewBar.changed()
+    refreshBookmarkReview()
+  }
+
   function pinLabel(pinned: boolean) {
     return pinned
       ? uiText(opts.i18n, 'path.unpin_current_selection', '取消固定目前元件')
@@ -692,18 +988,24 @@ export function createSelectionPath(
         (active && active !== doc.body ? active : compact ? trigger : desktopRecent.button)
       const fromPath = dialog.open
       const pathScroll = dialog.scrollTop
+      const reviewRootId = engine.getTree().id
+      let startedReview = false
       if (fromPath) closeDialog(false)
       recentDialog = openRecentSelectionDialog(container, {
         i18n: opts.i18n,
         richText: opts.richText,
         initiallyPinned: pinned,
+        review: recentReview?.rootId === reviewRootId ? recentReview.state : undefined,
         root: () => engine.getTree(),
         current: navigation.current,
         recent: () => navigation.recent(),
         pinned: navigation.pinned,
-        pinnedName: navigation.pinnedName,
-        renamePin(id, previous, draft) {
-          const changed = visible && !destroyed && navigation.renamePin(id, previous, draft)
+        pinnedDetails: navigation.pinnedDetails,
+        updatePinDetails(id, previous, name, note, completed, tags) {
+          const changed =
+            visible &&
+            !destroyed &&
+            navigation.updatePinDetails(id, previous, name, note, completed, tags)
           flushNavigation()
           return changed
         },
@@ -726,25 +1028,19 @@ export function createSelectionPath(
           return position
         },
         label: (node, root) => selectionPathLabel(node, root, opts.i18n, opts.richText),
-        pick(id, keepCurrentViewport) {
-          navigation.syncPins()
-          const rootId = engine.getTree().id
-          return selectTarget(
-            id,
-            () => navigation.hasDestination(id),
-            () => {
-              const selected = navigation.selectRecent(id)
-              if (!selected || destroyed || !visible || engine.getTree().id !== rootId) return null
-              const viewport = navigation.pinnedViewport(selected)
-              if (!keepCurrentViewport && viewport && engine.getSelection() === selected)
-                opts.pinViewport?.restore(viewport)
-              return selected
-            },
-          )
+        pick: pickBookmark,
+        startReview(ids, first, keepCurrentViewport) {
+          startedReview = startBookmarkReview(ids, first, keepCurrentViewport)
+          return startedReview
         },
-        onClose(picked) {
+        onClose(picked, review) {
           recentDialog = undefined
+          if (review) recentReview = { rootId: reviewRootId, state: review }
           if (!visible || destroyed) return
+          if (startedReview) {
+            reviewBar.focus()
+            return
+          }
           if (!picked && fromPath && compact && !nav.hidden) {
             openPathDialog()
             dialog.scrollTop = pathScroll
@@ -802,12 +1098,35 @@ export function createSelectionPath(
         return parent
     }
     if (!hasBrowsableChildren(readBranch(), opts)) return
-    function canPick(id: string, includeNested: boolean) {
+    function canPick(id: string, scopeId: string, includeNested: boolean) {
       const parent = readBranch()
       if (!parent) return false
-      if (!includeNested) return !!parent.children?.some((child) => child.id === id)
       const path = findComponentPath(parent, id)
-      return path.length > 1 && path.slice(0, -1).every((node) => hasBrowsableChildren(node, opts))
+      const scopeIndex = path.findIndex((node) => node.id === scopeId)
+      return (
+        scopeIndex >= 0 &&
+        scopeIndex < path.length - 1 &&
+        (includeNested || scopeIndex === path.length - 2) &&
+        path.slice(0, -1).every((node) => hasBrowsableChildren(node, opts))
+      )
+    }
+    const childBatch = opts.childLayerBatch
+    function batchGroups({ scopeId, ids, includeNested }: ChildLayerBatch) {
+      const parent = readBranch()
+      if (!parent || !childBatch?.available() || ids.length < 2) return []
+      const path = findComponentPath(engine.getTree(), scopeId)
+      if (
+        !path.includes(parent) ||
+        !path.every((node) => acceptsFlowComponents(node, opts.richText))
+      )
+        return []
+      return groupMatchingLayers(
+        path.at(-1)!,
+        ids,
+        false,
+        opts.richText,
+        includeNested ? 'subtree' : 'children',
+      )
     }
     const fromPath = dialog.open
     const scroll = dialog.scrollTop
@@ -818,19 +1137,30 @@ export function createSelectionPath(
       root: parentId === rootId,
       fromPath,
       branch: readBranch,
-      pick: (id, includeNested) =>
+      batch: childBatch && {
+        groups: batchGroups,
+        prepare: (batch) =>
+          opts.beforeNavigate?.() !== false &&
+          batchGroups(batch).some(
+            ({ members }) =>
+              members.length === batch.ids.length &&
+              members.every(({ id }, index) => id === batch.ids[index]),
+          ),
+      },
+      pick: (id, scopeId, includeNested) =>
         selectTarget(
           id,
-          () => canPick(id, includeNested),
+          () => canPick(id, scopeId, includeNested),
           () => {
             engine.select(id)
             return id
           },
         ),
-      onClose(picked) {
+      onClose(picked, batch) {
         childrenDialog = undefined
         if (!visible || destroyed || nav.hidden) return
-        if (!picked && fromPath && compact) {
+        if (batch && childBatch?.select(batch.ids)) return
+        if ((!picked || batch) && fromPath && compact) {
           openPathDialog()
           dialog.scrollTop = scroll
           ;(mobileChildren.hidden ? close : mobileChildren).focus({ preventScroll: true })
@@ -882,6 +1212,7 @@ export function createSelectionPath(
       mobile.button.hidden = !id
     }
     showControls()
+    refreshBookmarkReview()
     if (focused && !navigation.target(focused.direction) && !nav.hidden) {
       const opposite = controls.find(({ direction }) => navigation.target(direction))
       const next = dialog.open
@@ -1009,6 +1340,7 @@ export function createSelectionPath(
   }
 
   function translate() {
+    bookmarkDestinations.clear()
     const label = uiText(opts.i18n, 'path.title', '元件路徑')
     title.textContent = trigger.textContent = label
     nav.setAttribute('aria-label', label)
@@ -1161,6 +1493,8 @@ export function createSelectionPath(
     )
       recentDialog.refresh()
     updatePath(event)
+    if (bookmarkReview && !navigationChanged && !navigating && event.type !== 'history')
+      refreshBookmarkReview()
     flushNavigation()
     if (event.type !== 'history') {
       if (!navigating) childrenDialog?.refresh()
@@ -1175,6 +1509,11 @@ export function createSelectionPath(
   return {
     canOpenRecent,
     openRecent,
+    hasPaletteBookmarks: () => visible && !destroyed && navigation.pinned().length > 0,
+    paletteBookmarks,
+    paletteBookmarkLocation,
+    selectPaletteBookmark,
+    startPaletteBookmarkReview,
     pinAction,
     canNavigate,
     navigate,
@@ -1217,6 +1556,7 @@ export function createSelectionPath(
       navigation.destroy()
       unsubscribeLocale()
       closeDialog(false)
+      reviewElement.remove()
       nav.remove()
       style.remove()
     },

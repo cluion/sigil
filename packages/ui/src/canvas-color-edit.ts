@@ -57,10 +57,8 @@ function createCanvasColorDraft<Property extends 'background-color' | 'color'>(
     protected: () => controlled,
     canInherit: () => !controlled && preview.canInheritScope(),
     comparison: preview.comparison,
-    projectedColor: () =>
-      preview.comparison.showingOriginal
-        ? undefined
-        : preview.projectStyles({ [property]: pending }),
+    projectedColor: (value = pending) =>
+      preview.comparison.showingOriginal ? undefined : preview.projectStyles({ [property]: value }),
     set(_scope: Property, raw: string): AppearanceResult {
       if (!preview.valid() || controlled || preview.comparison.showingOriginal) return 'unchanged'
       inheriting = false
@@ -81,9 +79,13 @@ function createCanvasColorDraft<Property extends 'background-color' | 'color'>(
       inheriting = false
       preview.show({ [property]: pending })
     },
-    apply() {
+    apply(onApplied?: (value: string) => void) {
       if (inheriting) return preview.applyInheritance() === 'applied'
-      return !!pending && accepts(pending) && preview.apply({ [property]: pending }) === 'applied'
+      const value = pending
+      if (!value || !accepts(value) || preview.apply({ [property]: value }) !== 'applied')
+        return false
+      onApplied?.(value)
+      return true
     },
     valid: preview.valid,
     destroy: preview.destroy,
@@ -223,13 +225,20 @@ export function createPaletteColorField(
 }
 
 export function createCanvasBackgroundColorControls(
-  options: AppearanceControlsOptions<'background-color'> & CanvasColorPaletteOptions,
+  options: AppearanceControlsOptions<'background-color'> &
+    CanvasColorPaletteOptions & { contrast: CanvasColorContrastOptions },
 ) {
   return createCanvasAppearanceControls({
     ...options,
     name: 'background-color',
     primary: 'background-color',
     labels: backgroundLabels,
+    feedback: (choose) =>
+      createCanvasColorContrast(
+        { ...options.contrast, background: true },
+        choose,
+        options.acceptsColorValue,
+      ),
     compactInheritance: true,
     presets: [{ value: transparent, label: ['透明', 'Transparent'] }],
     valueField: (doc, onInput) => createPaletteColorField(doc, onInput, options),
@@ -248,7 +257,8 @@ export function createCanvasTextColorControls(
     name: 'text-color',
     primary: 'color',
     labels: textLabels,
-    feedback: createCanvasColorContrast(options.contrast),
+    feedback: (choose) =>
+      createCanvasColorContrast(options.contrast, choose, options.acceptsColorValue),
     compactInheritance: true,
     presets: [],
     valueField: (doc, onInput) => createPaletteColorField(doc, onInput, options),

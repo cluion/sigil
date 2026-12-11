@@ -1,23 +1,11 @@
-import { reusableColorKey } from './page-colors.js'
+import { colorPinName, describeColorPin, type ColorPin } from './color-pin-values.js'
+import { createRecentItems } from './recent-blocks.js'
+import { createSavedColorPairs } from './saved-color-pairs.js'
+
+export { describeColorPin, MAX_COLOR_PIN_NAME_LENGTH, type ColorPin } from './color-pin-values.js'
 
 const maxPins = 24
-const maxLength = 512
-export const MAX_COLOR_PIN_NAME_LENGTH = 48
-
-type ColorPin = { key: string; value: string; name?: string }
-
-export function describeColorPin(raw: string) {
-  const value = raw.trim()
-  const key = value.length <= maxLength ? reusableColorKey(value) : undefined
-  return key ? { value, key } : undefined
-}
-
-function colorPinName(raw: string): string | undefined {
-  const name = raw.trim().normalize('NFC')
-  return name.length <= MAX_COLOR_PIN_NAME_LENGTH && !/[\p{Cc}\p{Cs}]/u.test(name)
-    ? name
-    : undefined
-}
+const maxTransferLength = 32_768
 
 function readColorPin(raw: string): ColorPin | undefined {
   if (!raw.startsWith('{')) return describeColorPin(raw)
@@ -32,9 +20,47 @@ function readColorPin(raw: string): ColorPin | undefined {
   }
 }
 
+export function formatColorPins(colors: readonly ColorPin[]): string {
+  return colors
+    .map(({ name, value }) => (name ?? '') + '\t' + value.replace(/[\t\n\f\r]+/g, ' '))
+    .join('\n')
+}
+
+export function planColorPinImport(text: string, current: readonly ColorPin[]) {
+  if (text.length > maxTransferLength) return { status: 'too_long' } as const
+  const seen = new Set(current.map(({ key }) => key))
+  const entries: ColorPin[] = []
+  const lines = text.split(/\r\n?|\n/)
+  let skipped = 0
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue
+    const columns = line.split('\t')
+    const value = columns.at(-1)!
+    const color = describeColorPin(value)
+    const name = colorPinName(columns.length === 2 ? columns[0]! : '')
+    if (columns.length > 2 || !color || name === undefined)
+      return { status: 'invalid_line', line: index + 1 } as const
+    if (seen.has(color.key)) {
+      skipped++
+      continue
+    }
+    seen.add(color.key)
+    entries.push(name ? { ...color, name } : color)
+  }
+  return { status: 'ready', entries, skipped, room: Math.max(0, maxPins - current.length) } as const
+}
+
+function storeColorPin(storage: Storage | undefined, storageKey: string, color: ColorPin) {
+  const { name, value } = color
+  storage?.setItem(storageKey, name ? JSON.stringify({ value, name }) : value)
+}
+
 export function createColorPins(win: Window, scope: string | false) {
   const prefix = scope === false ? false : 'sigil:color-pin:' + JSON.stringify(scope) + ':'
   const listeners = new Set<() => void>()
+  const recentListeners = new Set<() => void>()
+  const history = createRecentItems(win, 'sigil:recent-color:', scope, notifyRecent)
+  const pairs = createSavedColorPairs(win, scope)
   let values = new Map<string, ColorPin>()
 
   function read(storage: Storage): Map<string, ColorPin> {
@@ -70,10 +96,7 @@ export function createColorPins(win: Window, scope: string | false) {
         if (!previous) return 'missing'
         const { name } = action
         const next = { key: color.key, value: previous.value, ...(name && { name }) }
-        storage?.setItem(
-          storageKey,
-          name ? JSON.stringify({ value: next.value, name }) : next.value,
-        )
+        storeColorPin(storage, storageKey, next)
         values.set(color.key, next)
       } else if (action === 'pin' && !previous) {
         if (values.size >= maxPins) return 'full'
@@ -91,6 +114,34 @@ export function createColorPins(win: Window, scope: string | false) {
     return 'saved'
   }
 
+  function importColors(text: string) {
+    let added = 0
+    try {
+      const storage = prefix === false ? undefined : win.localStorage
+      if (storage) values = read(storage)
+      const plan = planColorPinImport(text, Array.from(values.values()))
+      if (plan.status !== 'ready') return plan
+      if (plan.entries.length > plan.room) return { status: 'full' } as const
+      let { skipped } = plan
+      for (const entry of plan.entries) {
+        const storageKey = prefix === false ? '' : prefix + entry.key
+        const existing = storage?.getItem(storageKey)
+        if (existing && readColorPin(existing)?.key === entry.key) {
+          skipped++
+          continue
+        }
+        storeColorPin(storage, storageKey, entry)
+        values.set(entry.key, entry)
+        added++
+      }
+      return { status: 'saved', added, skipped } as const
+    } catch {
+      return { status: 'storage', added } as const
+    } finally {
+      if (added) notify()
+    }
+  }
+
   function notify() {
     for (const listener of listeners) listener()
   }
@@ -98,8 +149,12 @@ export function createColorPins(win: Window, scope: string | false) {
   function onStorage(event: StorageEvent) {
     if (prefix !== false && (event.key === null || event.key.startsWith(prefix))) notify()
   }
+  function notifyRecent() {
+    for (const listener of recentListeners) listener()
+  }
 
   return {
+    pairs,
     list() {
       refresh()
       return Array.from(values.values(), (color) => ({ ...color })).sort((a, b) =>
@@ -108,6 +163,7 @@ export function createColorPins(win: Window, scope: string | false) {
     },
     pin: (value: string) => change(value, 'pin'),
     unpin: (value: string) => change(value, 'unpin'),
+    importColors,
     rename(value: string, rawName: string) {
       const name = colorPinName(rawName)
       return name === undefined ? 'invalid_name' : change(value, { name })
@@ -119,6 +175,32 @@ export function createColorPins(win: Window, scope: string | false) {
         listeners.delete(listener)
         if (prefix !== false && !listeners.size) win.removeEventListener('storage', onStorage)
       }
+    },
+    recent(): ColorPin[] {
+      const seen = new Set<string>()
+      return history.ids().flatMap((value) => {
+        const color = describeColorPin(value)
+        if (!color || seen.has(color.key)) return []
+        seen.add(color.key)
+        return [color]
+      })
+    },
+    recordRecent(value: string) {
+      const color = describeColorPin(value)
+      if (!color) return
+      history.record(color.value)
+      notifyRecent()
+    },
+    subscribeRecent(listener: () => void) {
+      recentListeners.add(listener)
+      return () => recentListeners.delete(listener)
+    },
+    destroy() {
+      if (prefix !== false && listeners.size) win.removeEventListener('storage', onStorage)
+      listeners.clear()
+      recentListeners.clear()
+      history.destroy()
+      pairs.destroy()
     },
   }
 }

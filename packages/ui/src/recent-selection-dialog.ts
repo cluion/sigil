@@ -7,10 +7,17 @@ import {
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { createRecentSelectionSection } from './recent-selection-section.js'
+import { highlightSearchText, normalizeSearchText, searchExcerpt } from './search-excerpt.js'
 import { describeSelectionDestination } from './selection-navigation-label.js'
 import {
+  MAX_SELECTION_PIN_NOTE_LENGTH,
+  MAX_SELECTION_PIN_TAG_LENGTH,
+  MAX_SELECTION_PIN_TAGS,
+  normalizeSelectionPinNote,
+  normalizeSelectionPinTags,
   samePinViewport,
-  type SelectionPinName,
+  sameSelectionPinContent,
+  type SelectionPinDetails,
   type SelectionPinViewport,
 } from './selection-pins.js'
 import { deviceLabel } from './style-device.js'
@@ -19,16 +26,33 @@ import {
   normalizeViewportPresetName,
 } from './viewport-preset-names.js'
 
+const reviewStatuses = ['all', 'pending', 'completed'] as const
+type ReviewStatus = (typeof reviewStatuses)[number]
+
+export interface SelectionBookmarkReview {
+  status: ReviewStatus
+  query: string
+  tag?: string
+}
+
 interface Options {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   initiallyPinned?: boolean
+  review?: SelectionBookmarkReview
   root(): ComponentNode
   current(): string | null
   recent(): readonly string[]
   pinned(): readonly string[]
-  pinnedName(id: string): SelectionPinName | undefined
-  renamePin(id: string, previous: SelectionPinName, draft: string): boolean
+  pinnedDetails(id: string): SelectionPinDetails | undefined
+  updatePinDetails(
+    id: string,
+    previous: SelectionPinDetails,
+    name: string,
+    note: string,
+    completed: boolean,
+    tags?: readonly string[],
+  ): boolean
   pinnedViewport(id: string): SelectionPinViewport | undefined
   currentViewport?(): SelectionPinViewport
   setPinnedViewport(id: string, viewport?: SelectionPinViewport): boolean
@@ -37,7 +61,8 @@ interface Options {
   movePin(id: string, direction: -1 | 1): number | undefined
   label(node: ComponentNode, root: boolean): string
   pick(id: string, keepCurrentViewport: boolean): boolean
-  onClose(picked: boolean): void
+  startReview(ids: readonly string[], first: string, keepCurrentViewport: boolean): boolean
+  onClose(picked: boolean, review?: SelectionBookmarkReview): void
 }
 
 const styles = `
@@ -48,7 +73,11 @@ const styles = `
   max-block-size: min(34rem, calc(100dvh - 2rem));
   overflow: hidden;
 }
-.sigil-recent-dialog input:is([type='search'], [type='text']) {
+.sigil-recent-dialog .sigil-recent-start-review:not([hidden]) {
+  flex:none;align-self:start;margin:0 12px 8px;min-block-size:44px;
+  background:var(--sigil-color-accent-soft,var(--chrome-tint,#e8eaff));
+}
+.sigil-recent-dialog :is(input[type='search'], input[type='text'], textarea) {
   box-sizing: border-box;
   flex: none;
   min-inline-size: 0;
@@ -67,7 +96,7 @@ const styles = `
   color: inherit;
   cursor: pointer;
 }
-.sigil-recent-dialog :is(button, input:not([type='checkbox']), [role='listbox']):focus-visible {
+.sigil-recent-dialog :is(button, input:not([type='checkbox']), select, textarea, [role='listbox']):focus-visible {
   outline: 2px solid var(--sigil-color-focus, var(--chrome-accent, #4f46e5));
   outline-offset: -2px;
 }
@@ -121,7 +150,30 @@ const styles = `
 }
 .sigil-recent-viewport { justify-content: flex-start; }
 .sigil-recent-viewport small { flex-basis: 100%; }
-.sigil-recent-keep-size {
+.sigil-recent-filters:has(label:not([hidden])) {
+  display:flex;flex-wrap:wrap;gap:8px;margin:0 12px 8px;
+}
+.sigil-recent-filters:not(:has(label:not([hidden]))) {display:none;}
+.sigil-recent-filter {
+  display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px;
+  flex:1 1 12rem;min-inline-size:0;overflow-wrap:anywhere;
+}
+.sigil-recent-filter select {
+  flex:1; min-inline-size:0; min-block-size:44px; max-inline-size:100%;
+  padding:4px 8px; border:1px solid var(--sigil-color-border-strong, var(--chrome-line, #94a3b8));
+  border-radius:6px; color:inherit; background:var(--sigil-color-surface, var(--chrome-surface, #fff));
+  font:inherit; font-size:1rem;
+}
+.sigil-recent-bookmark-tags {display:flex;flex-wrap:wrap;gap:4px;}
+.sigil-recent-bookmark-tags small {
+  padding:1px 6px;border:1px solid var(--sigil-color-border,var(--chrome-line,#cbd5e1));
+  border-radius:6px;max-inline-size:100%;overflow-wrap:anywhere;
+}
+@media (max-width:380px) {
+  .sigil-recent-filter {display:grid;gap:4px;flex-basis:100%;min-inline-size:0;}
+  .sigil-recent-filter select {inline-size:100%;}
+}
+.sigil-recent-check {
   box-sizing: border-box;
   display: flex;
   flex: none;
@@ -135,17 +187,17 @@ const styles = `
   overflow-wrap: anywhere;
   cursor: pointer;
 }
-.sigil-recent-keep-size input {
+.sigil-recent-check input {
   flex: none;
   inline-size: 1rem;
   block-size: 1rem;
   margin: 0;
   accent-color: var(--sigil-color-accent, var(--chrome-accent, #4f46e5));
 }
-.sigil-recent-keep-size:has(input:checked) {
+.sigil-recent-check:has(input:checked) {
   background: var(--sigil-color-accent-soft, var(--chrome-tint, #eef2ff));
 }
-.sigil-recent-keep-size:has(input:focus-visible) {
+.sigil-recent-check:has(input:focus-visible) {
   outline: 2px solid var(--sigil-color-focus, var(--chrome-accent, #4f46e5));
 }
 .sigil-recent-keep-size kbd {
@@ -208,6 +260,23 @@ const styles = `
 .sigil-recent-empty {
   color: var(--sigil-color-muted, var(--chrome-muted, #475569));
 }
+.sigil-recent-bookmark-note {
+  display:-webkit-box;
+  -webkit-box-orient:vertical;
+  -webkit-line-clamp:2;
+  overflow:hidden;
+}
+:is(.sigil-recent-bookmark-note,.sigil-recent-bookmark-tags) mark {
+  color:inherit;
+  background:var(--sigil-color-accent-soft, var(--chrome-tint, #eef2ff));
+  font-weight:700;
+  text-decoration:underline;
+}
+.sigil-recent-review-status {
+  margin-inline-start:auto; padding:1px 5px; border:1px solid currentColor;
+  border-radius:4px;
+}
+.sigil-recent-review-status[data-completed] {border-color:transparent;}
 .sigil-recent-notice {
   position: absolute;
   inline-size: 1px;
@@ -221,17 +290,19 @@ const styles = `
   white-space: normal;
 }
 .sigil-recent-storage-note { margin: 0 12px 8px; font-size: .875em; }
-.sigil-recent-dialog[data-renaming-pin] > :is(input,.sigil-recent-pin,.sigil-recent-actions,.sigil-recent-keep-size,[role='listbox'],.sigil-recent-empty,.sigil-recent-storage-note) { display: none; }
-.sigil-pin-name-form { display:grid;gap:8px;padding:12px;overflow:auto; }
-.sigil-pin-name-form input { margin:0;inline-size:100%; }
-.sigil-pin-name-form p { margin:0;overflow-wrap:anywhere; }
-.sigil-pin-name-form .sigil-recent-actions { padding:0; }
-.sigil-pin-name-form [role='alert'] { color:var(--sigil-color-danger, var(--chrome-danger, #b91c1c)); }
-`
-
-function normalize(text: string) {
-  return text.normalize('NFKC').toLowerCase().trim()
+.sigil-recent-dialog[data-editing-bookmark] > :is(input,.sigil-recent-pin,.sigil-recent-actions,.sigil-recent-keep-size,.sigil-recent-filters,[role='listbox'],.sigil-recent-empty,.sigil-recent-storage-note) { display: none; }
+.sigil-pin-details-form { display:flex;flex-direction:column;min-block-size:0; }
+.sigil-pin-details-fields {display:grid;gap:8px;padding:12px;overflow:auto;min-block-size:0;}
+.sigil-recent-dialog .sigil-pin-details-form :is(input, textarea) { margin:0;inline-size:100%; }
+.sigil-pin-details-form textarea { resize:vertical; min-block-size:5rem; }
+.sigil-pin-details-form .sigil-recent-check {margin:0; padding-inline:0;}
+.sigil-pin-details-form .sigil-recent-check input {inline-size:1rem;}
+.sigil-pin-details-form p { margin:0;overflow-wrap:anywhere; }
+.sigil-pin-details-form .sigil-recent-actions {
+  flex:none;padding:8px 12px;border-block-start:1px solid var(--sigil-color-border,var(--chrome-line,#cbd5e1));
 }
+.sigil-pin-details-form [role='alert'] { color:var(--sigil-color-danger, var(--chrome-danger, #b91c1c)); }
+`
 
 export function openRecentSelectionDialog(container: HTMLElement, opts: Options) {
   const doc = container.ownerDocument
@@ -273,9 +344,12 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   saveViewport.setAttribute('aria-describedby', viewportSummary.id)
   const clearViewport = doc.createElement('button')
   clearViewport.type = 'button'
-  viewportActions.append(viewportSummary, saveViewport, clearViewport)
+  const markReview = doc.createElement('button')
+  markReview.type = 'button'
+  markReview.setAttribute('aria-describedby', pinTarget.id)
+  viewportActions.append(viewportSummary, saveViewport, clearViewport, markReview)
   const keepSize = doc.createElement('label')
-  keepSize.className = 'sigil-recent-keep-size'
+  keepSize.className = 'sigil-recent-keep-size sigil-recent-check'
   keepSize.hidden = true
   const keepSizeCheck = doc.createElement('input')
   keepSizeCheck.type = 'checkbox'
@@ -290,8 +364,8 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   const arrange = doc.createElement('button')
   arrange.type = 'button'
   arrange.className = 'sigil-recent-arrange'
-  const namePins = doc.createElement('button')
-  namePins.type = 'button'
+  const editPins = doc.createElement('button')
+  editPins.type = 'button'
   const earlier = doc.createElement('button')
   earlier.type = 'button'
   const later = doc.createElement('button')
@@ -302,7 +376,7 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   onlyPinned.setAttribute('aria-pressed', String(showingPins))
   const actions = doc.createElement('div')
   actions.className = 'sigil-recent-actions'
-  actions.append(onlyPinned, manage, earlier, later, arrange, namePins)
+  actions.append(onlyPinned, manage, earlier, later, arrange, editPins)
   const list = doc.createElement('div')
   list.setAttribute('role', 'listbox')
   list.id = prefix + '-list'
@@ -310,8 +384,37 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   input.setAttribute('aria-controls', list.id)
   manage.setAttribute('aria-controls', list.id)
   arrange.setAttribute('aria-controls', list.id)
-  namePins.setAttribute('aria-controls', list.id)
+  editPins.setAttribute('aria-controls', list.id)
   onlyPinned.setAttribute('aria-controls', list.id)
+  const reviewFilter = doc.createElement('label')
+  reviewFilter.className = 'sigil-recent-filter'
+  const reviewLabel = doc.createElement('span')
+  const reviewSelect = doc.createElement('select')
+  reviewSelect.setAttribute('aria-controls', list.id)
+  const reviewOptions = reviewStatuses.map((status) => {
+    const option = doc.createElement('option')
+    option.value = status
+    reviewSelect.append(option)
+    return { status, option }
+  })
+  let reviewStatus = opts.review?.status ?? 'all'
+  let selectedTag = opts.review?.tag ?? ''
+  if (showingPins && (reviewStatus !== 'all' || selectedTag)) input.value = opts.review?.query ?? ''
+  reviewSelect.value = reviewStatus
+  reviewFilter.append(reviewLabel, reviewSelect)
+  const tagFilter = doc.createElement('label')
+  tagFilter.className = 'sigil-recent-filter'
+  const tagFilterLabel = doc.createElement('span')
+  const tagSelect = doc.createElement('select')
+  tagSelect.setAttribute('aria-controls', list.id)
+  tagFilter.append(tagFilterLabel, tagSelect)
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-recent-filters'
+  filters.append(reviewFilter, tagFilter)
+  const startReview = doc.createElement('button')
+  startReview.type = 'button'
+  startReview.className = 'sigil-recent-start-review'
+  startReview.hidden = true
   const empty = doc.createElement('p')
   empty.className = 'sigil-recent-empty'
   empty.setAttribute('role', 'status')
@@ -321,10 +424,12 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   const storageNote = doc.createElement('p')
   storageNote.className = 'sigil-recent-storage-note'
   storageNote.setAttribute('role', 'status')
-  const nameForm = doc.createElement('form')
-  nameForm.className = 'sigil-pin-name-form'
-  nameForm.hidden = true
-  const nameTarget = doc.createElement('p')
+  const detailsForm = doc.createElement('form')
+  detailsForm.className = 'sigil-pin-details-form'
+  detailsForm.hidden = true
+  const detailsFields = doc.createElement('div')
+  detailsFields.className = 'sigil-pin-details-fields'
+  const detailsTarget = doc.createElement('p')
   const nameField = doc.createElement('input')
   nameField.type = 'text'
   nameField.id = prefix + '-name'
@@ -339,14 +444,64 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   nameError.setAttribute('role', 'alert')
   nameError.hidden = true
   nameField.setAttribute('aria-describedby', nameHint.id + ' ' + nameError.id)
-  const nameActions = doc.createElement('div')
-  nameActions.className = 'sigil-recent-actions'
-  const cancelName = doc.createElement('button')
-  cancelName.type = 'button'
-  const saveName = doc.createElement('button')
-  saveName.type = 'submit'
-  nameActions.append(cancelName, saveName)
-  nameForm.append(nameTarget, nameLabel, nameField, nameHint, nameError, nameActions)
+  const noteField = doc.createElement('textarea')
+  noteField.id = prefix + '-note'
+  noteField.dir = 'auto'
+  noteField.rows = 3
+  noteField.maxLength = MAX_SELECTION_PIN_NOTE_LENGTH
+  const noteLabel = doc.createElement('label')
+  noteLabel.htmlFor = noteField.id
+  const noteHint = doc.createElement('p')
+  noteHint.id = prefix + '-note-hint'
+  const noteError = doc.createElement('p')
+  noteError.id = prefix + '-note-error'
+  noteError.setAttribute('role', 'alert')
+  noteError.hidden = true
+  noteField.setAttribute('aria-describedby', noteHint.id + ' ' + noteError.id)
+  const tagField = doc.createElement('input')
+  tagField.type = 'text'
+  tagField.id = prefix + '-tags'
+  tagField.autocomplete = 'off'
+  tagField.dir = 'auto'
+  const tagLabel = doc.createElement('label')
+  tagLabel.htmlFor = tagField.id
+  const tagHint = doc.createElement('p')
+  tagHint.id = prefix + '-tags-hint'
+  const tagError = doc.createElement('p')
+  tagError.id = prefix + '-tags-error'
+  tagError.setAttribute('role', 'alert')
+  tagError.hidden = true
+  tagField.setAttribute('aria-describedby', tagHint.id + ' ' + tagError.id)
+  const completeNote = doc.createElement('label')
+  completeNote.className = 'sigil-recent-check'
+  const completeCheck = doc.createElement('input')
+  completeCheck.type = 'checkbox'
+  const completeLabel = doc.createElement('span')
+  completeNote.append(completeCheck, completeLabel)
+  const detailsActions = doc.createElement('div')
+  detailsActions.className = 'sigil-recent-actions'
+  const cancelDetails = doc.createElement('button')
+  cancelDetails.type = 'button'
+  const saveDetails = doc.createElement('button')
+  saveDetails.type = 'submit'
+  detailsActions.append(cancelDetails, saveDetails)
+  detailsFields.append(
+    detailsTarget,
+    nameLabel,
+    nameField,
+    nameHint,
+    nameError,
+    noteLabel,
+    noteField,
+    noteHint,
+    noteError,
+    tagLabel,
+    tagField,
+    tagHint,
+    tagError,
+    completeNote,
+  )
+  detailsForm.append(detailsFields, detailsActions)
   dialog.append(
     style,
     header,
@@ -354,11 +509,13 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     pin,
     viewportActions,
     keepSize,
+    filters,
+    startReview,
     list,
     empty,
     storageNote,
     actions,
-    nameForm,
+    detailsForm,
     notice,
   )
   container.append(dialog)
@@ -367,6 +524,9 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   type Entry = {
     destination: Destination
     name?: string
+    note?: string
+    completed?: true
+    tags?: readonly string[]
     title: string
     context: string
     pinned: boolean
@@ -378,8 +538,8 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   let active: string | undefined
   let managingPins = false
   let arrangingPins = false
-  let namingPins = false
-  let nameDraft: { id: string; previous: SelectionPinName } | undefined
+  let editingPins = false
+  let detailsDraft: { id: string; previous: SelectionPinDetails } | undefined
   let pinDestination: Destination | undefined
   let composing = false
   let imeTimer: ReturnType<typeof setTimeout> | undefined
@@ -433,7 +593,7 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
       current &&
       !managingPins &&
       !arrangingPins &&
-      !namingPins &&
+      !editingPins &&
       results.some((id) => {
         const saved = opts.pinnedViewport(id)
         return saved && !samePinViewport(saved, current)
@@ -446,17 +606,75 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     }
   }
 
-  function filter(initial = false) {
-    const query = arrangingPins ? [] : normalize(input.value).split(/\s+/u).filter(Boolean)
-    results = [...entries]
-      .filter(([, entry]) => {
-        if ((showingPins || arrangingPins) && !entry.pinned) return false
-        const text = normalize(
-          `${entry.title} ${entry.viewport} ${entry.viewport.replace(' px', 'px')}`,
-        )
-        return query.every((word) => text.includes(word))
+  function canFilterReviews(): boolean {
+    return showingPins && !arrangingPins && !managingPins
+  }
+
+  function renderTagOptions(
+    tags: ReadonlyMap<string, { name: string; count: number }>,
+    enabled: boolean,
+    all: number,
+  ) {
+    const first = doc.createElement('option')
+    first.value = ''
+    first.textContent = pinText('all_pin_tags', '所有標籤', 'All tags') + ' (' + all + ')'
+    const options = [...tags]
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name))
+      .map(([key, tag]) => {
+        const option = doc.createElement('option')
+        option.value = key
+        option.textContent = tag.name + ' (' + tag.count + ')'
+        return option
       })
-      .map(([id]) => id)
+    tagSelect.replaceChildren(first, ...options)
+    tagSelect.value = selectedTag
+    tagFilter.hidden = !enabled || !tags.size
+    if (tagFilter.hidden && doc.activeElement === tagSelect) input.focus({ preventScroll: true })
+  }
+
+  function filter(initial = false) {
+    const query = arrangingPins ? [] : normalizeSearchText(input.value).split(' ').filter(Boolean)
+    const canFilterReview = canFilterReviews()
+    const status = canFilterReview ? reviewStatus : 'all'
+    const tag = canFilterReview ? selectedTag : ''
+    reviewFilter.hidden =
+      !canFilterReview ||
+      (reviewStatus === 'all' && ![...entries.values()].some((entry) => entry.note))
+    if (reviewFilter.hidden && doc.activeElement === reviewSelect)
+      input.focus({ preventScroll: true })
+    const counts = { all: 0, pending: 0, completed: 0 }
+    const tagged = new Map<string, { name: string; count: number }>()
+    let allTags = 0
+    results = []
+    for (const [id, entry] of entries) {
+      if ((showingPins || arrangingPins) && !entry.pinned) continue
+      const tags = new Set<string>()
+      for (const name of entry.tags ?? []) {
+        const key = normalizeSearchText(name)
+        tags.add(key)
+        if (!tagged.has(key)) tagged.set(key, { name, count: 0 })
+      }
+      const text = normalizeSearchText(
+        `${entry.title} ${entry.viewport} ${entry.viewport.replace(' px', 'px')} ${entry.note ?? ''} ${entry.tags?.join(' ') ?? ''}`,
+      )
+      if (!query.every((word) => text.includes(word))) continue
+      const progress = entry.note ? (entry.completed ? 'completed' : 'pending') : undefined
+      if (status === 'all' || status === progress) {
+        allTags++
+        for (const key of tags) tagged.get(key)!.count++
+      }
+      if (tag && !tags.has(tag)) continue
+      counts.all++
+      if (progress) counts[progress]++
+      if (status === 'all' || status === progress) results.push(id)
+    }
+    for (const { status, option } of reviewOptions)
+      option.textContent = `${reviewCaption(status)} (${counts[status]})`
+    if (tag && !tagged.has(tag)) tagged.set(tag, { name: tag, count: 0 })
+    renderTagOptions(tagged, canFilterReview, allTags)
+    startReview.hidden = status !== 'pending' || editingPins || !results.length
+    if (startReview.hidden && doc.activeElement === startReview)
+      input.focus({ preventScroll: true })
     updateKeepSize()
     const rows = results.map((id, index) => {
       const entry = entries.get(id)!
@@ -486,33 +704,83 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
         label += ' · ' + marker.textContent
         heading.append(marker)
       }
+      if (entry.note && !arrangingPins && !managingPins) {
+        const caption = reviewCaption(entry.completed ? 'completed' : 'pending')
+        label += ' · ' + caption
+        if (status === 'all') {
+          const progress = doc.createElement('small')
+          progress.className = 'sigil-recent-review-status'
+          progress.textContent = caption
+          progress.toggleAttribute('data-completed', !!entry.completed)
+          heading.append(progress)
+        }
+      }
       row.setAttribute('aria-label', label)
       row.append(heading)
+      const descriptions: string[] = []
       if (entry.context) {
         const path = doc.createElement('small')
         path.textContent = entry.context
         row.append(path)
       }
+      if (entry.note) {
+        const note = doc.createElement('small')
+        note.className = 'sigil-recent-bookmark-note'
+        note.id = row.id + '-note'
+        note.dir = 'auto'
+        const excerpt = searchExcerpt(entry.note, query)
+        highlightSearchText(note, excerpt, query)
+        descriptions.push(note.id)
+        row.append(note)
+      }
+      if (entry.tags?.length) {
+        const chips = doc.createElement('span')
+        chips.id = row.id + '-tags'
+        chips.className = 'sigil-recent-bookmark-tags'
+        for (const label of entry.tags) {
+          const chip = doc.createElement('small')
+          chip.dir = 'auto'
+          highlightSearchText(chip, label, query)
+          chips.append(chip)
+        }
+        descriptions.push(chips.id)
+        row.append(chips)
+      }
+      if (descriptions.length) row.setAttribute('aria-describedby', descriptions.join(' '))
       return row
     })
     list.replaceChildren(...rows)
     empty.hidden = !!results.length
     empty.textContent =
-      showingPins && !opts.pinned().length
-        ? uiText(opts.i18n, 'path.no_pinned_selections', '尚無已固定的元件')
-        : query.length || entries.size
-          ? uiText(opts.i18n, 'path.no_recent_matches', '找不到符合的元件')
-          : uiText(opts.i18n, 'path.no_recent_selections', '尚無最近選取的元件')
+      status === 'pending'
+        ? pinText('no_pending_reviews', '沒有符合的待校稿書籤。', 'No pending reviews match.')
+        : status === 'completed'
+          ? pinText('no_completed_reviews', '沒有符合的已完成書籤。', 'No completed reviews match.')
+          : showingPins && !opts.pinned().length
+            ? uiText(opts.i18n, 'path.no_pinned_selections', '尚無已固定的元件')
+            : query.length || entries.size
+              ? uiText(opts.i18n, 'path.no_recent_matches', '找不到符合的元件')
+              : uiText(opts.i18n, 'path.no_recent_selections', '尚無最近選取的元件')
     const retained = active && results.includes(active) ? active : undefined
-    highlight(initial ? results[0] : (retained ?? (arrangingPins ? results[0] : undefined)))
+    highlight(
+      initial
+        ? results[0]
+        : (retained ?? (arrangingPins || status !== 'all' || tag ? results[0] : undefined)),
+    )
+  }
+
+  function reviewCaption(status: ReviewStatus): string {
+    if (status === 'pending') return pinText('review_pending', '待校稿', 'Pending review')
+    if (status === 'completed') return pinText('review_completed', '已完成', 'Completed')
+    return pinText('review_all', '全部書籤', 'All bookmarks')
   }
 
   function labelScope() {
-    const pinnedView = namingPins || (opts.initiallyPinned && showingPins)
-    title.textContent = nameDraft
-      ? pinText('pin_name_title', '設定書籤名稱', 'Set bookmark name')
-      : namingPins
-        ? pinText('pin_names_title', '命名固定元件', 'Name pinned components')
+    const pinnedView = editingPins || (opts.initiallyPinned && showingPins)
+    title.textContent = detailsDraft
+      ? pinText('pin_details_title', '編輯書籤', 'Edit bookmark')
+      : editingPins
+        ? pinText('edit_pins', '編輯固定書籤', 'Edit pinned bookmarks')
         : pinnedView
           ? uiText(opts.i18n, 'path.pinned', '已固定的元件')
           : uiText(opts.i18n, 'path.recent', '最近選取')
@@ -531,6 +799,11 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
       onlyPinned.textContent = uiText(opts.i18n, 'path.only_pinned', '只看已固定')
       earlier.textContent = uiText(opts.i18n, 'path.pin_move_up', '上移')
       later.textContent = uiText(opts.i18n, 'path.pin_move_down', '下移')
+      startReview.textContent = pinText(
+        'start_canvas_review',
+        '開始畫布校稿',
+        'Start canvas review',
+      )
       storageNote.textContent = uiText(
         opts.i18n,
         'path.pins_session_only',
@@ -542,22 +815,39 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
         '留空即可沿用元件名稱。',
         'Leave blank to use the component name.',
       )
-      cancelName.textContent = pinText('pin_name_cancel', '取消', 'Cancel')
-      saveName.textContent = pinText('pin_name_save', '儲存名稱', 'Save name')
+      noteLabel.textContent = pinText('pin_note', '書籤備註', 'Bookmark note')
+      tagLabel.textContent = pinText('pin_tags', '書籤標籤', 'Bookmark tags')
+      tagHint.textContent = pinText(
+        'pin_tags_hint',
+        '用逗號分隔標籤，例如「報名流程，手機版」。',
+        'Separate tags with commas, for example “Registration, Mobile”.',
+      )
+      tagFilterLabel.textContent = pinText('pin_filter_tag', '標籤', 'Bookmark tag')
+      reviewLabel.textContent = pinText('review_status', '校稿狀態', 'Review status')
+      completeLabel.textContent = pinText('complete_note', '標記校稿完成', 'Mark review complete')
+      noteHint.textContent = pinText(
+        'pin_note_hint',
+        '可記下待辦事項，之後用關鍵字找回這個元件。',
+        'Write a reminder you can search for later.',
+      )
+      cancelDetails.textContent = pinText('pin_name_cancel', '取消', 'Cancel')
+      saveDetails.textContent = pinText('pin_details_save', '儲存書籤', 'Save bookmark')
       keepSizeText.textContent = pinText('pin_keep_size', '沿用目前尺寸', 'Keep current size')
     }
     const root = opts.root()
     const current = opts.current()
     const pinned = new Set(opts.pinned())
+    const focusedReview = canFilterReviews() && reviewStatus !== 'all'
     const filterFocused = doc.activeElement === onlyPinned
-    onlyPinned.hidden = namingPins || arrangingPins || (!showingPins && !pinned.size)
+    onlyPinned.hidden =
+      editingPins || arrangingPins || focusedReview || (!showingPins && !pinned.size)
     if (onlyPinned.hidden && filterFocused) input.focus({ preventScroll: true })
     storageNote.hidden = !opts.hasSessionPins()
     const pinFocused = doc.activeElement === pin
-    pin.hidden = current === null || arrangingPins || namingPins
+    pin.hidden = current === null || arrangingPins || editingPins || focusedReview
+    if (pin.hidden && pinFocused) input.focus({ preventScroll: true })
     if (current === null) {
       pinDestination = undefined
-      if (pinFocused) input.focus({ preventScroll: true })
     } else {
       pinDestination = describeSelectionDestination(
         root,
@@ -570,21 +860,25 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     }
     pin.setAttribute('aria-pressed', String(current !== null && pinned.has(current)))
     const viewport = current === null ? undefined : opts.pinnedViewport(current)
-    viewportActions.hidden =
-      !opts.currentViewport ||
-      current === null ||
-      !pinned.has(current) ||
-      arrangingPins ||
-      managingPins ||
-      namingPins
-    viewportSummary.hidden = !viewport
+    const currentDetails = current === null ? undefined : opts.pinnedDetails(current)
+    const currentActions =
+      current !== null && pinned.has(current) && !arrangingPins && !managingPins && !editingPins
+    saveViewport.hidden = !currentActions || !opts.currentViewport || focusedReview
+    markReview.hidden = !currentActions || !focusedReview || !currentDetails?.note
+    markReview.textContent = currentDetails?.completed
+      ? pinText('reopen_current_review', '重新開啟目前校稿', 'Reopen current review')
+      : pinText('complete_current_review', '完成目前校稿', 'Complete current review')
+    viewportActions.hidden = saveViewport.hidden && markReview.hidden
+    viewportSummary.hidden = saveViewport.hidden || !viewport
     viewportSummary.textContent = viewportCaption(viewport)
-    clearViewport.hidden = !viewport
+    clearViewport.hidden = viewportSummary.hidden
     saveViewport.textContent = viewport
       ? pinText('update_pin_viewport', '使用目前尺寸', 'Use current size')
       : pinText('save_pin_viewport', '記住目前尺寸', 'Remember current size')
     clearViewport.textContent = pinText('clear_pin_viewport', '清除固定尺寸', 'Clear saved size')
     if (viewportActions.hidden && viewportActions.contains(doc.activeElement))
+      input.focus({ preventScroll: true })
+    else if (markReview.hidden && doc.activeElement === markReview)
       input.focus({ preventScroll: true })
     else if (clearViewport.hidden && doc.activeElement === clearViewport)
       saveViewport.focus({ preventScroll: true })
@@ -601,11 +895,14 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
       )
       if (!item.steps.length) continue
       const path = contextFor(item)
-      const name = opts.pinnedName(id)?.name
+      const { name, note, completed, tags } = opts.pinnedDetails(id) ?? {}
       const componentTitle = [path, item.name].filter(Boolean).join(' › ')
       next.set(id, {
         destination: item,
         name,
+        note,
+        completed,
+        tags,
         context: name ? componentTitle : path,
         title: name ? `${name} › ${componentTitle}` : componentTitle,
         pinned: pinned.has(id),
@@ -620,14 +917,15 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
         return (
           before[i] !== id ||
           previous?.title !== item.title ||
-          previous.name !== item.name ||
+          !sameSelectionPinContent(previous, item) ||
           previous.pinned !== item.pinned ||
           previous.viewport !== item.viewport
         )
       })
     entries = next
     const manageFocused = doc.activeElement === manage
-    manage.hidden = namingPins || arrangingPins || (!managingPins && !entries.size)
+    manage.hidden =
+      editingPins || arrangingPins || focusedReview || (!managingPins && !entries.size)
     if (manage.hidden && manageFocused) input.focus({ preventScroll: true })
     if (modeChanged || translate) {
       manage.textContent = managingPins
@@ -637,25 +935,27 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
       arrange.textContent = arrangingPins
         ? uiText(opts.i18n, 'path.finish_pin_order', '完成排序')
         : uiText(opts.i18n, 'path.arrange_pins', '調整順序')
-      namePins.textContent = namingPins
-        ? pinText('finish_pin_names', '完成命名', 'Done naming pins')
-        : pinText('name_pins', '命名固定元件', 'Name pinned components')
+      editPins.textContent = editingPins
+        ? pinText('finish_editing_pins', '完成編輯', 'Done editing bookmarks')
+        : pinText('edit_pins', '編輯固定書籤', 'Edit pinned bookmarks')
     }
     const arrangeFocused = doc.activeElement === arrange
     arrange.hidden =
-      !arrangingPins && (namingPins || managingPins || !showingPins || pinned.size < 2)
+      !arrangingPins &&
+      (editingPins || managingPins || focusedReview || !showingPins || pinned.size < 2)
     if (arrange.hidden && arrangeFocused) input.focus({ preventScroll: true })
     earlier.hidden = later.hidden = !arrangingPins
-    namePins.hidden = !namingPins && (arrangingPins || managingPins || !showingPins || !pinned.size)
-    if (namePins.hidden && doc.activeElement === namePins) input.focus({ preventScroll: true })
+    editPins.hidden =
+      !editingPins && (arrangingPins || managingPins || !showingPins || !pinned.size)
+    if (editPins.hidden && doc.activeElement === editPins) input.focus({ preventScroll: true })
     if (changed || translate || modeChanged) filter(!dialog.open)
     else updateKeepSize()
   }
 
-  function setNamingPins(next: boolean) {
-    namingPins = next
+  function setEditingPins(next: boolean) {
+    editingPins = next
     notice.textContent = next
-      ? pinText('pin_names_help', '選擇要命名的固定元件。', 'Choose a pinned component to name.')
+      ? pinText('edit_pins_help', '選擇一筆書籤來編輯。', 'Choose a bookmark to edit.')
       : ''
     labelScope()
     refresh(false, true)
@@ -663,27 +963,35 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     input.focus({ preventScroll: true })
   }
 
-  function startNamingPin(id: string, entry: Entry) {
-    const previous = opts.pinnedName(id)
+  function startEditingPin(id: string, entry: Entry) {
+    const previous = opts.pinnedDetails(id)
     if (!previous) return
-    nameDraft = { id, previous }
+    detailsDraft = { id, previous }
     nameField.value = previous.name ?? ''
-    nameTarget.textContent = [contextFor(entry.destination), entry.destination.name]
+    noteField.value = previous.note ?? ''
+    tagField.value = previous.tags?.join(', ') ?? ''
+    completeNote.hidden = !previous.note
+    completeCheck.checked = previous.completed === true
+    detailsTarget.textContent = [contextFor(entry.destination), entry.destination.name]
       .filter(Boolean)
       .join(' › ')
     nameError.hidden = true
     nameField.removeAttribute('aria-invalid')
-    nameForm.hidden = false
-    dialog.setAttribute('data-renaming-pin', '')
+    noteError.hidden = true
+    noteField.removeAttribute('aria-invalid')
+    tagError.hidden = true
+    tagField.removeAttribute('aria-invalid')
+    detailsForm.hidden = false
+    dialog.setAttribute('data-editing-bookmark', '')
     labelScope()
     nameField.select()
     nameField.focus({ preventScroll: true })
   }
 
-  function stopNamingPin() {
-    nameDraft = undefined
-    nameForm.hidden = true
-    dialog.removeAttribute('data-renaming-pin')
+  function stopEditingPin() {
+    detailsDraft = undefined
+    detailsForm.hidden = true
+    dialog.removeAttribute('data-editing-bookmark')
     labelScope()
     input.focus({ preventScroll: true })
   }
@@ -736,15 +1044,24 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     clearTimeout(imeTimer)
     if (dialog.open) dialog.close()
     dialog.remove()
-    opts.onClose(picked)
+    opts.onClose(
+      picked,
+      showingPins
+        ? {
+            status: reviewStatus,
+            query: reviewStatus === 'all' && !selectedTag ? '' : input.value,
+            ...(selectedTag && { tag: selectedTag }),
+          }
+        : undefined,
+    )
   }
 
   function activate(id: string, keepCurrentViewport = keepSizeCheck.checked) {
     if (finished || composing || imeTimer !== undefined) return
     const entry = entries.get(id)
     if (!entry) return
-    if (namingPins) {
-      startNamingPin(id, entry)
+    if (editingPins) {
+      startEditingPin(id, entry)
       return
     }
     if (arrangingPins) {
@@ -796,16 +1113,26 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     endComposition()
     filter(true)
   })
-  nameField.addEventListener('compositionstart', startComposition)
-  nameField.addEventListener('compositionend', endComposition)
-  nameField.addEventListener('input', () => {
-    nameError.hidden = true
-    nameField.removeAttribute('aria-invalid')
+  for (const field of [nameField, noteField, tagField]) {
+    field.addEventListener('compositionstart', startComposition)
+    field.addEventListener('compositionend', endComposition)
+    field.addEventListener('input', () => {
+      nameError.hidden = noteError.hidden = tagError.hidden = true
+      nameField.removeAttribute('aria-invalid')
+      noteField.removeAttribute('aria-invalid')
+      tagField.removeAttribute('aria-invalid')
+    })
+  }
+  noteField.addEventListener('input', () => {
+    completeNote.hidden = !noteField.value.trim()
+    if (completeNote.hidden) completeCheck.checked = false
   })
-  nameForm.addEventListener('submit', (event) => {
+  detailsForm.addEventListener('submit', (event) => {
     event.preventDefault()
-    if (!nameDraft || finished || composing || imeTimer !== undefined) return
+    if (!detailsDraft || finished || composing || imeTimer !== undefined) return
     const name = normalizeViewportPresetName(nameField.value)
+    const note = normalizeSelectionPinNote(noteField.value)
+    const tags = normalizeSelectionPinTags(tagField.value.split(/[,，、]/u))
     if (name === undefined) {
       nameField.setAttribute('aria-invalid', 'true')
       nameError.textContent = pinText(
@@ -813,18 +1140,45 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
         '請輸入有效的書籤名稱。',
         'Enter a valid bookmark name.',
       )
-    } else if (!opts.renamePin(nameDraft.id, nameDraft.previous, name)) {
+    } else if (note === undefined) {
+      noteField.setAttribute('aria-invalid', 'true')
+      noteError.textContent = pinText(
+        'pin_note_invalid',
+        `請輸入 ${MAX_SELECTION_PIN_NOTE_LENGTH} 字元以內的備註。`,
+        `Enter a valid note of up to ${MAX_SELECTION_PIN_NOTE_LENGTH} characters.`,
+      )
+      noteError.hidden = false
+      noteField.focus()
+      return
+    } else if (tags === undefined) {
+      tagField.setAttribute('aria-invalid', 'true')
+      tagError.textContent = pinText(
+        'pin_tags_invalid',
+        `請輸入最多 ${MAX_SELECTION_PIN_TAGS} 個標籤，每個不超過 ${MAX_SELECTION_PIN_TAG_LENGTH} 字元。`,
+        `Enter up to ${MAX_SELECTION_PIN_TAGS} tags of ${MAX_SELECTION_PIN_TAG_LENGTH} characters each.`,
+      )
+      tagError.hidden = false
+      tagField.focus()
+      return
+    } else if (
+      !opts.updatePinDetails(
+        detailsDraft.id,
+        detailsDraft.previous,
+        name,
+        note,
+        completeCheck.checked,
+        tags,
+      )
+    ) {
       nameError.textContent = pinText(
         'pin_name_stale',
         '這筆固定元件已變更，請返回清單後重新開啟。',
         'This bookmark changed. Return to the list and reopen it.',
       )
     } else {
-      stopNamingPin()
+      stopEditingPin()
       refresh(false, true)
-      notice.textContent = name
-        ? pinText('pin_name_saved', '已儲存書籤名稱。', 'Bookmark name saved.')
-        : pinText('pin_name_cleared', '已恢復元件名稱。', 'The component name was restored.')
+      notice.textContent = pinText('pin_details_saved', '已儲存書籤。', 'Bookmark saved.')
       return
     }
     nameError.hidden = false
@@ -836,11 +1190,15 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   })
   dialog.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229 || composing || imeTimer !== undefined) return
-    if (event.key === 'Escape') {
+    if (detailsDraft && event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
       event.preventDefault()
       event.stopPropagation()
-      if (nameDraft) stopNamingPin()
-      else if (namingPins) setNamingPins(false)
+      detailsForm.requestSubmit()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      if (detailsDraft) stopEditingPin()
+      else if (editingPins) setEditingPins(false)
       else if (arrangingPins) setArrangingPins(false)
       else if (managingPins) setManagingPins(false, true)
       else close()
@@ -878,8 +1236,8 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
     if (!composing && imeTimer === undefined) {
-      if (nameDraft) stopNamingPin()
-      else if (namingPins) setNamingPins(false)
+      if (detailsDraft) stopEditingPin()
+      else if (editingPins) setEditingPins(false)
       else if (arrangingPins) setArrangingPins(false)
       else close()
     }
@@ -897,6 +1255,18 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     filter(true)
     if (event.detail === 0) input.focus({ preventScroll: true })
   })
+  reviewSelect.addEventListener('change', () => {
+    const status = reviewStatuses.find((choice) => choice === reviewSelect.value)
+    if (!status || composing || imeTimer !== undefined || reviewFilter.hidden || finished) return
+    reviewStatus = status
+    refresh(false, true)
+    if (!active) highlight(results[0])
+  })
+  tagSelect.addEventListener('change', () => {
+    if (composing || imeTimer !== undefined || tagFilter.hidden || finished) return
+    selectedTag = tagSelect.value
+    filter(true)
+  })
   manage.addEventListener('click', (event) => {
     if (!finished && !composing && imeTimer === undefined)
       setManagingPins(!managingPins, event.detail === 0)
@@ -904,10 +1274,10 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   arrange.addEventListener('click', () => {
     if (!finished && !composing && imeTimer === undefined) setArrangingPins(!arrangingPins)
   })
-  namePins.addEventListener('click', () => {
-    if (!finished && !composing && imeTimer === undefined) setNamingPins(!namingPins)
+  editPins.addEventListener('click', () => {
+    if (!finished && !composing && imeTimer === undefined) setEditingPins(!editingPins)
   })
-  cancelName.addEventListener('click', stopNamingPin)
+  cancelDetails.addEventListener('click', stopEditingPin)
   earlier.addEventListener('click', () => movePin(-1))
   later.addEventListener('click', () => movePin(1))
   pin.addEventListener('click', () => {
@@ -916,7 +1286,7 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
     if (id && opts.togglePin(id)) refresh()
   })
   function setViewport(clear: boolean) {
-    if (finished || composing || imeTimer !== undefined || viewportActions.hidden) return
+    if (finished || composing || imeTimer !== undefined || saveViewport.hidden) return
     const id = opts.current()
     if (id === null) return
     const viewport = clear ? undefined : opts.currentViewport?.()
@@ -930,6 +1300,34 @@ export function openRecentSelectionDialog(container: HTMLElement, opts: Options)
   }
   saveViewport.addEventListener('click', () => setViewport(false))
   clearViewport.addEventListener('click', () => setViewport(true))
+  startReview.addEventListener('click', () => {
+    if (finished || composing || imeTimer !== undefined || startReview.hidden || !results.length)
+      return
+    if (opts.startReview(results, active ?? results[0]!, keepSizeCheck.checked)) close(true)
+    else if (!finished)
+      notice.textContent = uiText(opts.i18n, 'canvas.command_failed', '無法執行此操作')
+  })
+  markReview.addEventListener('click', () => {
+    if (finished || composing || imeTimer !== undefined || markReview.hidden) return
+    const id = opts.current()
+    if (id === null) return
+    const previous = opts.pinnedDetails(id)
+    if (!previous?.note) return
+    const completed = !previous.completed
+    if (!opts.updatePinDetails(id, previous, previous.name ?? '', previous.note, completed)) {
+      refresh()
+      notice.textContent = pinText(
+        'pin_review_changed',
+        '書籤已更新，請重新核對。',
+        'The bookmark changed. Review it again.',
+      )
+      return
+    }
+    refresh()
+    notice.textContent = completed
+      ? pinText('pin_review_done', '已完成目前書籤的校稿。', 'Current review marked complete.')
+      : pinText('pin_review_reopened', '目前書籤已回到待校稿。', 'Current review reopened.')
+  })
   refresh(true)
   dialog.showModal()
   input.focus({ preventScroll: true })

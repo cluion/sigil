@@ -11,9 +11,11 @@ import { subscribeLocale, uiText } from './i18n.js'
 import { openLayerLinkDialog } from './layer-link-dialog.js'
 import { openLayerLinkOpeningDialog } from './layer-link-opening-dialog.js'
 import { createLinkRepairPreview } from './link-repair-preview.js'
+import { readLinkPathPrefix } from './link-origin.js'
 import {
   collectPageLinkBatches,
   groupPageLinkOrigins,
+  groupPageLinkPath,
   type PageLinkBatch,
   type PageLinkBatchLocation,
 } from './page-link-batches.js'
@@ -38,6 +40,17 @@ const copy = {
   matchBy: ['比對方式', 'Match by'],
   address: ['完整網址', 'Full address'],
   origin: ['網站來源', 'Website origin'],
+  path: ['網址路徑前綴', 'URL path prefix'],
+  oldPath: ['原網址路徑前綴', 'Original URL path prefix'],
+  pathHint: [
+    '例如 /events/old 或 https://example.com/events/old',
+    'For example, /events/old or https://example.com/events/old',
+  ],
+  invalidPath: [
+    '請輸入站內路徑或 HTTP／HTTPS 網址前綴。查詢參數與錨點會隨各連結保留。',
+    'Enter a site-relative path or HTTP(S) address prefix. Query strings and fragments stay with each link.',
+  ],
+  noPath: ['找不到使用這個路徑前綴的連結。', 'No links use this path prefix.'],
   all: ['所有裝置', 'All devices'],
   desktop: ['桌面', 'Desktop'],
   tablet: ['平板', 'Tablet'],
@@ -52,6 +65,7 @@ const copy = {
   ],
   uses: ['使用此網址的連結', 'Links using this address'],
   usesOrigin: ['使用此網站來源的連結', 'Links using this website origin'],
+  usesPath: ['使用此路徑前綴的連結', 'Links using this path prefix'],
   more: ['顯示更多', 'Show more'],
   unnamed: ['未命名連結', 'Unnamed link'],
   locked: ['已鎖定', 'Locked'],
@@ -67,8 +81,10 @@ const copy = {
   changed: ['頁面已有更新，請核對目前的連結。', 'The page changed. Review the current links.'],
   back: ['返回網址清單', 'Back to addresses'],
   backToOrigins: ['返回網站清單', 'Back to website origins'],
+  backToPath: ['返回路徑前綴', 'Back to path prefix'],
   next: ['設定新目的地', 'Set new destination'],
   nextOrigin: ['設定新網站來源', 'Set new website origin'],
+  nextPath: ['設定新路徑前綴', 'Set new path prefix'],
   opening: ['設定開啟方式', 'Set opening behavior'],
 } as const
 
@@ -91,14 +107,14 @@ const styles = `
 .sigil-page-link-batch-body {min-block-size:0;overflow:auto;overscroll-behavior:contain;padding:12px 14px;display:grid;align-content:start;gap:8px;}
 .sigil-page-link-batch-body :is(section,ul) {display:grid;gap:8px;}
 .sigil-page-link-batch-body ul {list-style:none;padding:0;gap:4px;}
-.sigil-page-link-batch :is(button,input[type=search],select) {box-sizing:border-box;min-height:44px;min-width:0;
+.sigil-page-link-batch :is(button,input[type=search],input[type=text],select) {box-sizing:border-box;min-height:44px;min-width:0;
   padding:6px 10px;background:var(--pl-surface);color:inherit;font:inherit;border:1px solid var(--pl-line);border-radius:6px;}
 .sigil-page-link-batch :is(button,input,select):focus-visible {outline:2px solid var(--pl-focus);outline-offset:-2px;}
 .sigil-page-link-batch button:not(:disabled) {cursor:pointer;}
 .sigil-page-link-batch button:disabled {opacity:.55;}
 .sigil-page-link-batch .sigil-link-batch-next:not(:disabled) {background:var(--sigil-color-accent,#4338ca);color:var(--sigil-color-on-accent,#fff);}
 .sigil-page-link-batch.sigil-theme-dark .sigil-link-batch-next:not(:disabled) {color:var(--sigil-color-on-accent,#111827);background:var(--sigil-color-accent,#a5b4fc);}
-.sigil-page-link-batch input[type=search] {width:100%;font-size:16px;}
+.sigil-page-link-batch :is(input[type=search],input[type=text]) {width:100%;font-size:16px;}
 .sigil-page-link-batch-location-search {display:grid;gap:4px;min-width:0;}
 .sigil-page-link-batch select {font-size:16px;}
 .sigil-page-link-batch small {display:block;color:var(--pl-muted);overflow-wrap:anywhere;}
@@ -170,13 +186,27 @@ export function openPageLinkBatchDialog(options: {
   matchField.className = 'sigil-page-link-batch-field'
   const matchCaption = doc.createElement('span')
   const matchBy = doc.createElement('select')
-  const matchChoices = (['address', 'origin'] as const).map((value) => {
+  const matchChoices = (['address', 'origin', 'path'] as const).map((value) => {
     const option = doc.createElement('option')
     option.value = value
     matchBy.append(option)
     return { option, value }
   })
   matchField.append(matchCaption, matchBy)
+  const pathField = doc.createElement('label')
+  pathField.className = 'sigil-page-link-batch-location-search'
+  const pathCaption = doc.createElement('span')
+  const pathInput = doc.createElement('input')
+  pathInput.type = 'text'
+  pathInput.spellcheck = false
+  pathInput.autocapitalize = 'off'
+  pathInput.autocomplete = 'off'
+  pathInput.inputMode = 'url'
+  pathInput.dir = 'ltr'
+  const pathHint = doc.createElement('small')
+  pathHint.id = title.id + '-path-hint'
+  pathInput.setAttribute('aria-describedby', pathHint.id + ' ' + title.id + '-status')
+  pathField.append(pathCaption, pathInput, pathHint)
   const deviceField = doc.createElement('label')
   deviceField.className = 'sigil-page-link-batch-field'
   const deviceCaption = doc.createElement('span')
@@ -215,7 +245,7 @@ export function openPageLinkBatchDialog(options: {
   list.id = title.id + '-locations'
   locationSearch.setAttribute('aria-controls', list.id)
   const more = button()
-  picker.append(search, matchField, deviceField)
+  picker.append(search, matchField, pathField, deviceField)
   details.append(sourceLabel, locationSearchLabel, selectAllLabel)
   body.append(picker, details, status, list, more)
   const footer = doc.createElement('footer')
@@ -233,6 +263,9 @@ export function openPageLinkBatchDialog(options: {
   const rootId = snapshot.id
   let groups = collectPageLinkBatches(snapshot, richText)
   let origins: PageLinkBatch[] | undefined
+  let groupedPath:
+    | { input: string; prefix: ReturnType<typeof readLinkPathPrefix>; group?: PageLinkBatch }
+    | undefined
   let activeHref: string | undefined
   let selected = new Set<string>()
   let limit = pageSize
@@ -261,8 +294,12 @@ export function openPageLinkBatchDialog(options: {
   }
 
   function scopedGroups(): PageLinkBatch[] {
-    const available =
-      matchBy.value === 'origin' ? (origins ??= groupPageLinkOrigins(groups)) : groups
+    let available = groups
+    if (matchBy.value === 'origin') available = origins ??= groupPageLinkOrigins(groups)
+    if (matchBy.value === 'path') {
+      const { group } = pathGroup()
+      available = group ? [group] : []
+    }
     const scope = pageDevices.find((key) => key === device.value)
     return scope
       ? available.flatMap((group) => {
@@ -272,6 +309,18 @@ export function openPageLinkBatchDialog(options: {
       : available
   }
 
+  function pathGroup() {
+    const input = pathInput.value
+    if (groupedPath?.input === input) return groupedPath
+    const prefix = readLinkPathPrefix(input)
+    groupedPath = { input, prefix, group: prefix && groupPageLinkPath(groups, prefix) }
+    return groupedPath
+  }
+
+  function focusPicker() {
+    ;(matchBy.value === 'path' ? pathInput : search).focus({ preventScroll: true })
+  }
+
   function selectedGroup() {
     return activeHref === undefined
       ? undefined
@@ -279,6 +328,7 @@ export function openPageLinkBatchDialog(options: {
   }
 
   function matchingGroups() {
+    if (matchBy.value === 'path') return scopedGroups()
     const terms = normalizeSearchText(search.value).split(' ').filter(Boolean)
     const matchingOrigins = matchBy.value === 'origin'
     return scopedGroups().filter((group) => {
@@ -505,9 +555,15 @@ export function openPageLinkBatchDialog(options: {
   function paint() {
     const group = selectedGroup()
     const matchingOrigins = matchBy.value === 'origin'
+    const matchingPaths = matchBy.value === 'path'
     picker.hidden = !!group
+    search.hidden = matchingPaths
+    pathField.hidden = !matchingPaths
     details.hidden = footer.hidden = !group
-    list.setAttribute('aria-label', t(group ? (matchingOrigins ? 'usesOrigin' : 'uses') : 'title'))
+    list.setAttribute(
+      'aria-label',
+      t(group ? (matchingPaths ? 'usesPath' : matchingOrigins ? 'usesOrigin' : 'uses') : 'title'),
+    )
     title.textContent = t('title')
     closeButton.textContent = t('close')
     search.placeholder = t('search')
@@ -515,11 +571,17 @@ export function openPageLinkBatchDialog(options: {
     locationCaption.textContent = t('locationSearch')
     locationSearch.placeholder = t('locationHint')
     matchCaption.textContent = t('matchBy')
+    pathCaption.textContent = t('oldPath')
+    pathHint.textContent = t('pathHint')
+    pathInput.setAttribute(
+      'aria-invalid',
+      String(matchingPaths && !!pathInput.value.trim() && !pathGroup().prefix),
+    )
     for (const { option, value } of matchChoices) option.textContent = t(value)
     deviceCaption.textContent = t('device')
     for (const { option, value } of choices) option.textContent = t(value)
-    back.textContent = t(matchingOrigins ? 'backToOrigins' : 'back')
-    next.textContent = t(matchingOrigins ? 'nextOrigin' : 'next')
+    back.textContent = t(matchingPaths ? 'backToPath' : matchingOrigins ? 'backToOrigins' : 'back')
+    next.textContent = t(matchingPaths ? 'nextPath' : matchingOrigins ? 'nextOrigin' : 'next')
     opening.textContent = t('opening')
     opening.hidden =
       !engine.updateLinkOpenings || !group?.locations.some((row) => row.canChangeOpening)
@@ -553,7 +615,7 @@ export function openPageLinkBatchDialog(options: {
           .join(' · ')
         info.append(name, path)
         const descriptions = [path.id]
-        if (matchingOrigins) {
+        if (matchingOrigins || matchingPaths) {
           const address = doc.createElement('small')
           const url = doc.createElement('bdi')
           address.id = path.id + '-href'
@@ -605,9 +667,17 @@ export function openPageLinkBatchDialog(options: {
       }
       more.hidden = matches.length <= limit
       paintStatus(
-        matches.length
-          ? t(matchingOrigins ? 'originCount' : 'groupCount', matches.length)
-          : t(matchingOrigins ? 'noOrigins' : 'empty'),
+        matchingPaths
+          ? matches.length
+            ? t('locations', matches[0]!.locations.length)
+            : pathGroup().prefix
+              ? t('noPath')
+              : pathInput.value.trim()
+                ? t('invalidPath')
+                : ''
+          : matches.length
+            ? t(matchingOrigins ? 'originCount' : 'groupCount', matches.length)
+            : t(matchingOrigins ? 'noOrigins' : 'empty'),
       )
     }
     list.replaceChildren(rows)
@@ -624,6 +694,7 @@ export function openPageLinkBatchDialog(options: {
     snapshot = current
     groups = collectPageLinkBatches(current, richText)
     origins = undefined
+    groupedPath = undefined
     const group = selectedGroup()
     const returnedToPicker = activeHref !== undefined && !group
     if (!group) activeHref = undefined
@@ -633,7 +704,7 @@ export function openPageLinkBatchDialog(options: {
     notice = { kind: 'changed' }
     paint()
     sourceReview?.refresh()
-    if (returnedToPicker && !closeDestination) search.focus({ preventScroll: true })
+    if (returnedToPicker && !closeDestination) focusPicker()
     return true
   }
 
@@ -644,7 +715,7 @@ export function openPageLinkBatchDialog(options: {
     limit = pageSize
     paint()
     body.scrollTop = 0
-    search.focus()
+    focusPicker()
   }
 
   function filter() {
@@ -684,11 +755,17 @@ export function openPageLinkBatchDialog(options: {
     else close()
   })
   search.addEventListener('input', filter)
-  search.addEventListener('keydown', (event) => {
+  pathInput.addEventListener('input', (event) => {
+    if (!(event as InputEvent).isComposing) filter()
+  })
+  pathInput.addEventListener('compositionend', filter)
+  function enterGroup(event: KeyboardEvent) {
     if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
     const matches = matchingGroups()
     if (matches.length === 1) choose(matches[0]!)
-  })
+  }
+  search.addEventListener('keydown', enterGroup)
+  pathInput.addEventListener('keydown', enterGroup)
   locationSearch.addEventListener('input', filter)
   locationSearch.addEventListener('keydown', (event) => {
     if (
@@ -704,7 +781,10 @@ export function openPageLinkBatchDialog(options: {
     filter()
   })
   device.addEventListener('change', filter)
-  matchBy.addEventListener('change', filter)
+  matchBy.addEventListener('change', () => {
+    filter()
+    if (matchBy.value === 'path') focusPicker()
+  })
   back.addEventListener('click', resetPicker)
   more.addEventListener('click', () => {
     if (refresh()) return
@@ -732,6 +812,8 @@ export function openPageLinkBatchDialog(options: {
       row.target && selected.has(row.id) ? [row.target] : [],
     )
     if (!group || !links?.length) return
+    const sourcePathPrefix = matchBy.value === 'path' ? pathGroup().prefix : undefined
+    if (matchBy.value === 'path' && !sourcePathPrefix) return
     const start = {
       engine,
       trigger: changeOpening ? opening : next,
@@ -742,7 +824,7 @@ export function openPageLinkBatchDialog(options: {
         closeDestination = undefined
         if (closed) return
         if (!count) {
-          if (activeHref === undefined) search.focus()
+          if (activeHref === undefined) focusPicker()
           return
         }
         if (options.fromLink) {
@@ -752,7 +834,7 @@ export function openPageLinkBatchDialog(options: {
         refresh()
         notice = { kind: changeOpening ? 'updatedOpening' : 'updated', count }
         paint()
-        if (activeHref === undefined) search.focus()
+        if (activeHref === undefined) focusPicker()
         else if (start.trigger.disabled) back.focus()
       },
     }
@@ -761,6 +843,7 @@ export function openPageLinkBatchDialog(options: {
       : openLayerLinkDialog({
           ...start,
           sourceOrigin: matchBy.value === 'origin' ? group.href : undefined,
+          sourcePathPrefix,
           initialAddress:
             matchBy.value === 'address' && group.href === options.fromLink?.href
               ? options.fromLink.draft

@@ -68,7 +68,7 @@ export function createTransferSearch(
     dispose: () => win.clearTimeout(compositionTimer),
     bind(
       input: HTMLInputElement,
-      select: HTMLSelectElement,
+      select: Pick<HTMLSelectElement, 'disabled' | 'value' | 'focus'>,
       next: HTMLSelectElement | HTMLButtonElement,
       update: () => void,
     ) {

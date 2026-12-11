@@ -26,6 +26,7 @@ import {
   editableLayoutContainer,
   gapEditorCss,
   openCanvasGapEditor,
+  type TouchGapMeasure,
 } from './canvas-layout-gap-edit.js'
 import {
   fitDockedLayoutPreview,
@@ -45,13 +46,13 @@ import { deviceLabel } from './style-device.js'
 
 export const layoutGuideFrameCss = `
   ${equalWidthFrameCss}
-  [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]),
-  [data-sigil-layout-guides] > picture[data-mobile-picture="v1"] > img[data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-grid-placement-overlap="preview"]),
-  [data-sigil-layout-guides] > [data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-grid-placement-overlap="preview"]) {
+  [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-layer-highlight]),
+  [data-sigil-layout-guides] > picture[data-mobile-picture="v1"] > img[data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-layer-highlight],[data-sigil-grid-placement-overlap="preview"]),
+  [data-sigil-layout-guides] > [data-sigil-id]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-layer-highlight],[data-sigil-grid-placement-overlap="preview"]) {
     outline: 1px dashed #0369a1 !important;
     outline-offset: -1px !important;
   }
-  [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview]) {
+  [data-sigil-layout-guides]:not([data-sigil-selected],[data-sigil-hover],[data-sigil-batch-selected],[data-sigil-locked],[data-sigil-layer-preview],[data-sigil-layer-highlight]) {
     outline-width: 2px !important;
   }
   ${gridPlacementOverlapFrameCss}
@@ -78,8 +79,11 @@ const panelCss = `
 .sigil-layout-guide-readout[hidden] { display:none; }
 .sigil-layout-guide-readout dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:6px; margin:0; }
 .sigil-layout-guide-readout dl > div { min-inline-size:0; padding:3px 6px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:5px; }
-.sigil-layout-guide-readout dl > div[aria-current=true] { border-color:var(--sigil-color-accent,#4338ca); background:var(--sigil-color-accent-soft,#eef2ff); }
-.sigil-layout-guide-readout dt { color:var(--sigil-color-muted,#475569); font-size:12px; }
+.sigil-layout-guide-readout dl > div[aria-current=true] {
+  border-color:var(--chrome-accent,var(--sigil-color-accent,#4338ca));
+  background:color-mix(in srgb,currentColor 12%,transparent);
+}
+.sigil-layout-guide-readout dt { font-size:12px; font-weight:500; }
 .sigil-layout-guide-readout dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
 .sigil-layout-guides button { pointer-events:auto; flex:none; min-width:36px; min-height:36px; }
 .sigil-layout-guides button[hidden] { display:none; }
@@ -146,6 +150,8 @@ const copy = {
   measured_original: ['原版面', 'Original'],
   measured_preview: ['試排', 'Preview'],
   measured_pending: ['等待量測', 'Waiting for measurement'],
+  measured_meets_gap: ['達到 {min} px', 'Meets {min} px'],
+  measured_below_gap: ['低於 {min} px', 'Below {min} px'],
   normal: ['預設', 'default'],
   show_original: ['查看原版面', 'View original'],
   resume_preview: ['回到試排', 'Back to preview'],
@@ -180,10 +186,11 @@ type ShortcutEdit = Exclude<GuideEdit, 'gaps'>
 interface MeasuredGapTarget {
   element: HTMLElement
   direction?: 'x' | 'y'
+  touchSpacing?: TouchGapMeasure
   initialReading: string
   canContinue(): boolean
   onPreview(): void
-  onClose(restoreFocus: boolean): void
+  onClose(restoreFocus: boolean): boolean | undefined
 }
 interface LayoutShortcut {
   trigger?: HTMLElement
@@ -398,12 +405,13 @@ export function createCanvasLayoutGuides(
       renderedTracks = tracks
       widths = renderedGridColumnWidths(tracks)
     }
-    if (!widths.length) {
+    const showWidths = widths.length > 0 && !draft?.shortcut?.measured?.touchSpacing
+    if (!showWidths) {
       if (!panel.hidden && (doc.activeElement === widthsButton || doc.activeElement === widthsList))
         close.focus({ preventScroll: true })
       widthsOpen = false
     }
-    widthsButton.hidden = !widths.length
+    widthsButton.hidden = !showWidths
     widthsButton.setAttribute('aria-expanded', String(widthsOpen))
     widthsList.hidden = !widthsOpen
     if (widthsOpen && displayedWidths !== widths) {
@@ -759,7 +767,12 @@ export function createCanvasLayoutGuides(
     options.beforeEdit?.()
     const open = {
       gaps: (editorOptions: CanvasLayoutEditorOptions) =>
-        openCanvasGapEditor(editorOptions, iframe, shortcut?.measured?.direction),
+        openCanvasGapEditor(
+          editorOptions,
+          iframe,
+          shortcut?.measured?.direction,
+          shortcut?.measured?.touchSpacing,
+        ),
       columns: (editorOptions: CanvasLayoutEditorOptions) =>
         openCanvasGridColumnsEditor(
           editorOptions,
@@ -830,8 +843,8 @@ export function createCanvasLayoutGuides(
           enabled = false
           sync()
         }
-        shortcut?.measured?.onClose(restoreFocus)
-        if (restoreFocus && shortcut) {
+        const restored = shortcut?.measured?.onClose(restoreFocus)
+        if (restoreFocus && shortcut && !restored) {
           const trigger = shortcut.trigger
           if (
             trigger?.isConnected &&
@@ -840,7 +853,7 @@ export function createCanvasLayoutGuides(
           ) {
             trigger.focus({ preventScroll: true })
           } else options.resumeCanvas()
-        } else if (restoreFocus && !panel.hidden && canEdit(id)) {
+        } else if (restoreFocus && !shortcut && !panel.hidden && canEdit(id)) {
           const trigger =
             kind === 'equalize'
               ? equalize
@@ -960,9 +973,14 @@ export function createCanvasLayoutGuides(
   return {
     canAdjustItem,
     canAdjustMeasuredGaps,
-    reportMeasuredSpacing(value: string) {
+    reportMeasuredSpacing(value: string, distance?: number) {
       if (!draft?.measurements) return
       const key = draft.editor.comparison.showingOriginal ? 'original' : 'preview'
+      const minimum = draft.shortcut?.measured?.touchSpacing?.minimum
+      if (key === 'preview' && minimum !== undefined && distance !== undefined) {
+        const outcome = t(distance >= minimum ? 'measured_meets_gap' : 'measured_below_gap')
+        value += ' · ' + outcome.replace('{min}', String(minimum))
+      }
       if (draft.measurements[key] === value) return
       draft.measurements[key] = value
       refresh()

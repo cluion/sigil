@@ -5,16 +5,33 @@ import {
   type I18n,
   type ReactiveI18n,
 } from '@cluion/sigil-core'
+import type { ColorPins } from './color-pins.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { createImageUrlForm } from './image-url-form.js'
 import {
   createMediaResults,
   indexAsset,
+  mediaFormatName,
+  mediaFormats,
   mediaShapes,
+  meetsMediaMinimumSize,
+  type MediaMinimumSize,
+  type MediaFormat,
   type MediaOrder,
+  type MediaPreviewResult,
+  type MediaResultControl,
   type MediaShape,
 } from './media-results.js'
+import { createMediaSizeFilter } from './media-size-filter.js'
+import { createMediaFilterPresets, type MediaFilterState } from './media-filter-presets.js'
+import {
+  createMediaFilterPresetPanel,
+  mediaFilterPresetStyles,
+} from './media-filter-preset-panel.js'
+import type { ImageSize } from './image-crop-geometry.js'
 import { createMediaPreview } from './media-preview.js'
+import { createItemPins } from './block-pins.js'
+import { createRecentItems } from './recent-blocks.js'
 import type { PrepareImageSourceReview } from './image-source-replacement-dialog.js'
 import { createMediaUploadBatch, describeUploadError } from './media-upload-batch.js'
 import { createMediaDroppedReview } from './media-dropped-review.js'
@@ -72,6 +89,8 @@ interface AlbumPosition {
 }
 
 export interface MediaPickerOptions {
+  /** Workspace swatches that sampled image colors can be pinned to. */
+  colorPins?: ColorPins
   assets?: AssetStore
   /** Use the native modal stack when choosing an image from another modal. */
   modalMount?: HTMLElement
@@ -84,6 +103,8 @@ export interface MediaPickerOptions {
   preparePageImageLocation?: PreparePageImageLocation
   /** Optional confirmation for the current crop or a replacement across reviewed uses. */
   prepareSourceReview?: PrepareImageSourceReview
+  /** Initial canvas content box, offered as a size filter when replacing an image. */
+  frameSize?: ImageSize
   /** 提供此回呼以顯示可預覽的圖片網址表單。 */
   onInsertUrl?: (url: string, alt: string) => void
   /** 插入有序相簿。回傳 false 或使用者可讀的錯誤訊息會保留草稿。 */
@@ -122,6 +143,7 @@ type AlbumDestinationPicker = Omit<MediaPickerOptions, 'onPick'> &
 type ListSource = 'library' | 'page'
 type Source = ListSource | 'url'
 type UsageFilter = 'all' | 'used' | 'unused'
+type FormatFilter = 'all' | MediaFormat
 const SHAPE_LABELS = {
   all: ['不限', 'Any'],
   landscape: ['橫幅', 'Landscape'],
@@ -134,6 +156,7 @@ const ORDER_LABELS = {
   name: ['名稱', 'Name'],
   resolution: ['解析度優先', 'Highest resolution'],
   usage: ['本頁使用次數', 'Most used on page'],
+  frame: ['最接近畫框比例', 'Closest to frame ratio'],
 } as const satisfies Record<MediaOrder, readonly [string, string]>
 const SOURCE_LABELS = {
   library: ['media.library', '素材庫'],
@@ -145,6 +168,8 @@ interface SourceState {
   items: ReturnType<typeof indexAsset>[]
   query: string
   shape: MediaShape
+  format: FormatFilter
+  minimumSize?: MediaMinimumSize
   order: MediaOrder
   rendered: number
   scrollTop: number
@@ -156,6 +181,7 @@ function emptySource(): SourceState {
     items: [],
     query: '',
     shape: 'all',
+    format: 'all',
     order: 'default',
     rendered: 0,
     scrollTop: 0,
@@ -220,11 +246,29 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   const previousFocus = document.activeElement
   const destination = opts.onInsertGallery && opts.galleryDestination
   let closed = false
+  const frameSize =
+    opts.frameSize &&
+    [opts.frameSize.width, opts.frameSize.height].every(
+      (value) => Number.isFinite(value) && value > 0,
+    )
+      ? opts.frameSize
+      : undefined
   const lifetime = new AbortController()
   lifetime.signal.addEventListener('abort', close)
   const sources = { library: emptySource(), page: emptySource() }
+  const formatCounts = new WeakMap<SourceState['items'], Map<MediaFormat, number>>()
+  function countsByFormat(items: SourceState['items']) {
+    const cached = formatCounts.get(items)
+    if (cached) return cached
+    const counts = new Map<MediaFormat, number>()
+    for (const { format } of items) counts.set(format, (counts.get(format) ?? 0) + 1)
+    formatCounts.set(items, counts)
+    return counts
+  }
   let pageUsage: Map<string, PageImage> | undefined
   let usageFilter: UsageFilter = 'all'
+  let pinnedOnly = false
+  let recentOnly = false
   const available: Source[] = []
   if (opts.assets) available.push('library')
   if (opts.pageImages) available.push('page')
@@ -244,7 +288,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   backdrop.setAttribute('aria-modal', 'true')
   backdrop.tabIndex = -1
   const style = document.createElement('style')
-  style.textContent = mediaPickerStyles
+  style.textContent = mediaPickerStyles + (opts.assets ? mediaFilterPresetStyles : '')
   backdrop.append(style)
 
   const panel = document.createElement('div')
@@ -293,7 +337,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   head.append(title, closeBtn)
 
   let previewIndex: number | undefined
-  let returnToPreviewButton = true
+  let returnControl: MediaResultControl = 'preview'
   let batchPhotos: { item: AssetItem; trigger: HTMLButtonElement }[] | undefined
   let batchListChanged = false
   let listPanelScroll = 0
@@ -326,8 +370,18 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       !album?.size() &&
       !batch?.hasWaiting() &&
       uploadState !== 'loading'
-    )
-      return opts.prepareSourceReview?.(item, scope, preview)
+    ) {
+      const review = opts.prepareSourceReview?.(item, scope, preview)
+      if (!review || active !== 'library') return review
+      return {
+        ...review,
+        apply(...args) {
+          const applied = review.apply(...args)
+          if (applied) recordRecentPhotos([item.id])
+          return applied
+        },
+      }
+    }
   }
   const results = createMediaResults(
     opts.currentUrl,
@@ -437,7 +491,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         event.shiftKey
       )
         return
-      if (results.focusResult(0, false)) event.preventDefault()
+      if (results.focusResult(0, 'card')) event.preventDefault()
     },
     { signal: lifetime.signal },
   )
@@ -467,6 +521,56 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       )
         return
       usageFilter = choice.filter
+      refreshFilters('library')
+    },
+    { signal: lifetime.signal },
+  )
+  const pins =
+    opts.assets &&
+    createItemPins(
+      document.defaultView,
+      'sigil:asset-pin:',
+      opts.assets.pinStorageKey || false,
+      refreshPins,
+      opts.assets,
+    )
+  function listenForRecentPhotos(onChange: () => void) {
+    if (opts.assets)
+      return createRecentItems(
+        document.defaultView,
+        'sigil:recent-asset:',
+        opts.assets.recentStorageKey || false,
+        onChange,
+        opts.assets,
+      )
+  }
+  const recents = listenForRecentPhotos(refreshRecents)
+  const pinnedFilter = document.createElement('button')
+  pinnedFilter.type = 'button'
+  pinnedFilter.className = 'sigil-btn sigil-media-pinned-filter'
+  pinnedFilter.setAttribute('aria-controls', results.grid.id)
+  pinnedFilter.hidden = true
+  pinnedFilter.addEventListener(
+    'click',
+    () => {
+      if (closed || active !== 'library' || previewIndex !== undefined || pinnedFilter.hidden)
+        return
+      pinnedOnly = !pinnedOnly
+      refreshFilters('library')
+    },
+    { signal: lifetime.signal },
+  )
+  const recentFilter = document.createElement('button')
+  recentFilter.type = 'button'
+  recentFilter.className = 'sigil-btn sigil-media-recent-filter'
+  recentFilter.setAttribute('aria-controls', results.grid.id)
+  recentFilter.hidden = true
+  recentFilter.addEventListener(
+    'click',
+    () => {
+      if (closed || active !== 'library' || previewIndex !== undefined || recentFilter.hidden)
+        return
+      recentOnly = !recentOnly
       refreshFilters('library')
     },
     { signal: lifetime.signal },
@@ -519,7 +623,61 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     },
     { signal: lifetime.signal },
   )
-  let noMatches = false
+  const formatField = document.createElement('label')
+  formatField.className = 'sigil-media-filter sigil-media-format'
+  formatField.hidden = true
+  const formatCaption = document.createElement('span')
+  const formatSelect = document.createElement('select')
+  formatSelect.setAttribute('aria-controls', results.grid.id)
+  formatField.append(formatCaption, formatSelect)
+  const formatOptions = (['all', ...mediaFormats] as const).map((format) => {
+    const option = document.createElement('option')
+    option.value = format
+    formatSelect.append(option)
+    return { format, option }
+  })
+  formatSelect.addEventListener(
+    'change',
+    () => {
+      if (closed || active === 'url' || previewIndex !== undefined || formatField.hidden) return
+      const choice = formatOptions.find(({ option }) => option.selected && !option.disabled)
+      if (!choice) return
+      sources[active].format = choice.format
+      refreshFilters(active)
+    },
+    { signal: lifetime.signal },
+  )
+  const sizeFilter = createMediaSizeFilter({
+    doc: document,
+    t: mediaText,
+    frameSize,
+    resultsId: results.grid.id,
+    onChange(next) {
+      if (closed || active === 'url' || previewIndex !== undefined || reviewingAlbum) return false
+      sources[active].minimumSize = next
+      refreshFilters(active)
+      return true
+    },
+  })
+  const presetStore =
+    opts.assets &&
+    createMediaFilterPresets(document.defaultView!, opts.assets, () => presetPanel?.refresh())
+  const presetPanel =
+    presetStore &&
+    createMediaFilterPresetPanel({
+      doc: document,
+      store: presetStore,
+      t: mediaText,
+      current: currentLibraryFilters,
+      describe: describeLibraryFilters,
+      apply: applyLibraryFilters,
+      focusFallback: resultsFallback,
+      onOpen: () => sizeFilter.close(),
+    })
+  sizeFilter.trigger.addEventListener('click', () => presetPanel?.close(), {
+    signal: lifetime.signal,
+  })
+  let matchedCount = 0
   let listIssue: 'rejected' | 'changed' | undefined
   search.addEventListener(
     'input',
@@ -549,10 +707,28 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     'click',
     () => {
       if (closed || active === 'url' || previewIndex !== undefined || resetUsage.hidden) return
+      const hadMinimum = !!sources[active].minimumSize
+      const hadFormat = sources[active].format !== 'all'
       sources[active].shape = 'all'
-      if (active === 'library') usageFilter = 'all'
+      sources[active].format = 'all'
+      sources[active].minimumSize = undefined
+      sizeFilter.reset()
+      if (active === 'library') {
+        usageFilter = 'all'
+        pinnedOnly = false
+        recentOnly = false
+      }
       refreshFilters(active)
-      const focus = usageField.hidden ? shapeSelect : usageSelect
+      const focus =
+        [
+          hadMinimum ? sizeFilter.trigger : undefined,
+          hadFormat ? formatSelect : undefined,
+          usageSelect,
+          shapeSelect,
+          pinnedFilter,
+          recentFilter,
+          search,
+        ].find((control) => control && !control.closest('[hidden]')) ?? closeBtn
       focus.focus({ preventScroll: true })
     },
     { signal: lifetime.signal },
@@ -564,7 +740,16 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   tools.className = 'sigil-media-tools'
   const filters = document.createElement('div')
   filters.className = 'sigil-media-filters'
-  filters.append(usageField, shapeField, orderField)
+  filters.append(
+    usageField,
+    shapeField,
+    orderField,
+    formatField,
+    recentFilter,
+    pinnedFilter,
+    sizeFilter.trigger,
+  )
+  if (presetPanel) filters.append(presetPanel.trigger)
   tools.append(search, filters, actions)
   const feedback = document.createElement('div')
   feedback.className = 'sigil-media-feedback'
@@ -751,6 +936,8 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   const listControls = [
     ...(intake ? [intake.element] : []),
     tools,
+    sizeFilter.form,
+    ...(presetPanel ? [presetPanel.panel, presetPanel.notice] : []),
     referenceSummary,
     ...uploadControls,
     listStatus,
@@ -821,8 +1008,13 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       onBack: returnFromAlbum,
       onSubmit(...args) {
         if (closed || !reviewingAlbum || !opts.onInsertGallery) return false
+        const usedAssets = args[0].flatMap(({ item }) => {
+          const id = librarySelections.get(item.url)
+          return id ? [id] : []
+        })
         const result = opts.onInsertGallery(...args)
         if (result === false || typeof result === 'string') return result
+        recordRecentPhotos(usedAssets)
         close()
         return true
       },
@@ -1020,14 +1212,16 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     batch?.add(files)
   }
 
-  function previewAt(index: number) {
+  function previewAt(index: number): MediaPreviewResult | undefined {
     if (!batchPhotos) return results.previewAt(index)
     const item = batchPhotos[index]?.item
-    if (item)
-      return { item, index, total: batchPhotos.length, filename: galleryImageFilename(item.url) }
+    if (item) {
+      const { filename, format } = indexAsset(item)
+      return { item, index, total: batchPhotos.length, filename, format }
+    }
   }
 
-  function showPreview(index: number, returnToPreview = true): void {
+  function showPreview(index: number, control: MediaResultControl = 'preview'): void {
     if (closed || reviewingAlbum || active === 'url') return
     const entry = previewAt(index)
     if (!entry || !stillAvailable(entry.item)) return
@@ -1037,7 +1231,15 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     pickUploadOnFinish = false
     preview ??= createMediaPreview({
       doc: panel.ownerDocument,
+      colorPins: opts.colorPins,
       currentUrl: opts.currentUrl,
+      pinState(item) {
+        if (active === 'library' && pins) return pins.has(item.id)
+      },
+      onTogglePin(item) {
+        if (!closed && active === 'library' && previewIndex !== undefined && stillAvailable(item))
+          pins?.toggle(item.id)
+      },
       prepareSourceReview,
       preparePageImageLocation(location, url) {
         if (
@@ -1053,9 +1255,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         if (!destination) return
         return {
           ...destination,
-          reveal() {
+          reveal(point) {
             close()
-            destination.reveal()
+            destination.reveal(point)
           },
         }
       },
@@ -1085,7 +1287,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       onBack: returnToResults,
     })
     if (opening) {
-      returnToPreviewButton = returnToPreview
+      returnControl = control
       listPanelScroll = panel.scrollTop
       sources[active].scrollTop = results.grid.scrollTop
       sources[active].rendered = results.grid.childElementCount
@@ -1094,7 +1296,8 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (destinationNote) panel.append(destinationNote.el)
       panel.append(preview.el)
     }
-    preview.show(entry)
+    const openUsage = control === 'usage' && !!entry.locations?.length
+    preview.show(entry, openUsage)
     if (opening) {
       panel.scrollTop = 0
       preview.focus()
@@ -1138,8 +1341,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (batch?.focusPreview(item)) return
     }
     const index = item ? results.indexOf(item) : -1
-    if (!results.focusResult(index, returnToPreviewButton))
-      (search.hidden ? closeBtn : search).focus()
+    if (!results.focusResult(index, returnControl)) {
+      resultsFallback().focus()
+    }
   }
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -1149,7 +1353,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (previewIndex !== undefined) returnToResults()
       else if (reviewingAlbum) {
         if (!album?.closePreview() && !album?.cancelDrag()) returnFromAlbum()
-      } else close()
+      } else if (!presetPanel?.close(true) && !sizeFilter.close(true)) close()
       return
     }
     trapFocus(event, backdrop)
@@ -1183,7 +1387,10 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       button.tabIndex = key === active ? 0 : -1
       if (key === active) content.setAttribute('aria-labelledby', button.id)
     }
-    if (active === 'url') return
+    if (active === 'url') {
+      presetPanel?.setVisible(false)
+      return
+    }
     const referenceCaption = preview?.getReferenceCaption() ?? ''
     referenceSummary.hidden = !referenceCaption
     if (referenceName.textContent !== referenceCaption) referenceName.textContent = referenceCaption
@@ -1215,6 +1422,10 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       closeBtn.focus()
     }
     const hasDimensions = source.items.some(({ dimensions }) => dimensions)
+    const minimum = source.minimumSize
+    const noMatches = source.items.length > 0 && matchedCount === 0
+    sizeFilter.setVisible(source.status === 'ready' && (hasDimensions || !!minimum))
+    sizeFilter.translate()
     if (hasDimensions) {
       search.placeholder =
         library && pageUsage
@@ -1232,7 +1443,12 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
         : uiText(opts.i18n, 'media.search_page', '搜尋本頁圖片')
     }
     search.setAttribute('aria-label', search.placeholder)
-    search.hidden = source.items.length < (library ? 2 : 1)
+    search.hidden = source.items.length < (library ? 2 : 1) && !source.query
+    if (
+      sizeFilter.trigger.hidden &&
+      (focused === sizeFilter.trigger || sizeFilter.form.contains(focused))
+    )
+      (search.hidden ? closeBtn : search).focus({ preventScroll: true })
     usageField.hidden = !library || !pageUsage || source.status !== 'ready' || !source.items.length
     if (!usageField.hidden) {
       usageCaption.textContent = mediaText('page_usage', '本頁使用情況', 'Page usage')
@@ -1251,7 +1467,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       }
       usageSelect.value = usageFilter
     }
-    shapeField.hidden = source.status !== 'ready' || source.items.length < 2 || !hasDimensions
+    shapeField.hidden =
+      source.status !== 'ready' ||
+      (source.shape === 'all' && (source.items.length < 2 || !hasDimensions))
     if (!shapeField.hidden) {
       shapeCaption.textContent = mediaText('orientation', '圖片方向', 'Image orientation')
       for (const { shape, option } of shapeOptions) {
@@ -1266,25 +1484,94 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       orderCaption.textContent = mediaText('order', '排序', 'Sort by')
       for (const { order, option } of orderOptions) {
         const [zh, en] = ORDER_LABELS[order]
-        const text = mediaText('order_' + order, zh, en)
+        const text =
+          library && recentOnly && order === 'default'
+            ? mediaText('order_recent', '最近選用順序', 'Most recently chosen')
+            : mediaText('order_' + order, zh, en)
         if (option.textContent !== text) option.textContent = text
         option.hidden = option.disabled =
-          (order === 'resolution' && !hasDimensions) || (order === 'usage' && !pageUsage)
+          (order === 'resolution' && !hasDimensions) ||
+          (order === 'usage' && !pageUsage) ||
+          (order === 'frame' && (!frameSize || !hasDimensions))
       }
       orderSelect.value = source.order
     }
+    const formats = countsByFormat(source.items)
+    formatField.hidden = source.status !== 'ready' || (formats.size < 2 && source.format === 'all')
+    if (!formatField.hidden) {
+      formatCaption.textContent = mediaText('format', '圖片格式', 'Image format')
+      for (const { format, option } of formatOptions) {
+        const count = format === 'all' ? source.items.length : (formats.get(format) ?? 0)
+        option.hidden = option.disabled = !count && format !== 'all' && format !== source.format
+        const label =
+          format === 'all'
+            ? mediaText('format_all', '所有格式', 'All formats')
+            : format === 'unknown'
+              ? mediaText('format_unknown', '格式未標註', 'Format unknown')
+              : (mediaFormatName(format) ??
+                mediaText('format_other', '其他圖片格式', 'Other image formats'))
+        const text = `${label} (${count})`
+        if (option.textContent !== text) option.textContent = text
+      }
+      formatSelect.value = source.format
+    } else if (focused === formatSelect)
+      (search.hidden ? closeBtn : search).focus({ preventScroll: true })
+    const pinnedCount =
+      library && pins && source.status === 'ready'
+        ? source.items.filter(({ item }) => pins.has(item.id)).length
+        : 0
+    pinnedFilter.hidden =
+      !library || !pins || source.status !== 'ready' || (!pinnedOnly && !pinnedCount)
+    pinnedFilter.textContent =
+      mediaText('pinned_filter', '已釘選', 'Pinned') + ' (' + pinnedCount + ')'
+    pinnedFilter.setAttribute('aria-pressed', String(pinnedOnly))
+    const recentIds = new Set(library && source.status === 'ready' ? recents?.ids() : [])
+    const recentCount = recentIds.size
+      ? source.items.filter(({ item }) => recentIds.has(item.id)).length
+      : 0
+    recentFilter.hidden =
+      !library || !recents || source.status !== 'ready' || (!recentOnly && !recentCount)
+    recentFilter.textContent =
+      mediaText('recent_filter', '最近選用', 'Recent picks') + ' (' + recentCount + ')'
+    recentFilter.setAttribute('aria-pressed', String(recentOnly))
+    const pinsFiltered = !pinnedFilter.hidden && pinnedOnly
+    const recentFiltered = !recentFilter.hidden && recentOnly
     const shapeFiltered = !shapeField.hidden && source.shape !== 'all'
+    const formatFiltered = !formatField.hidden && source.format !== 'all'
     const usageFiltered = !usageField.hidden && usageFilter !== 'all'
-    filters.hidden = usageField.hidden && shapeField.hidden && orderField.hidden
+    presetPanel?.setVisible(library && source.status === 'ready')
+    filters.hidden =
+      usageField.hidden &&
+      shapeField.hidden &&
+      orderField.hidden &&
+      formatField.hidden &&
+      pinnedFilter.hidden &&
+      recentFilter.hidden &&
+      sizeFilter.trigger.hidden &&
+      (presetPanel?.trigger.hidden ?? true)
     actions.hidden = !library
     tools.hidden = search.hidden && filters.hidden && (!library || !uploadBtn)
-    resetUsage.hidden = !(shapeFiltered || usageFiltered) || !noMatches
-    resetUsage.textContent = shapeFiltered
-      ? mediaText('filter_reset', '清除篩選', 'Clear filters')
-      : mediaText('usage_reset', '顯示所有素材', 'Show all assets')
+    resetUsage.hidden =
+      !(
+        shapeFiltered ||
+        formatFiltered ||
+        usageFiltered ||
+        pinsFiltered ||
+        recentFiltered ||
+        minimum
+      ) || !noMatches
+    resetUsage.textContent =
+      shapeFiltered || formatFiltered || pinsFiltered || recentFiltered || minimum
+        ? mediaText('filter_reset', '清除篩選', 'Clear filters')
+        : mediaText('usage_reset', '顯示所有素材', 'Show all assets')
     feedback.hidden = !library || uploadState === 'idle'
     listStatus.hidden =
-      !listIssue && source.status === 'ready' && source.items.length > 0 && !noMatches
+      !listIssue &&
+      source.status === 'ready' &&
+      source.items.length > 0 &&
+      !noMatches &&
+      !minimum &&
+      !formatFiltered
     if (listIssue === 'changed')
       listStatus.textContent = uiText(
         opts.i18n,
@@ -1307,7 +1594,15 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       listStatus.textContent = !resetUsage.hidden
         ? mediaText('usage_empty', '這個範圍沒有符合的圖片。', 'No images match these filters.')
         : uiText(opts.i18n, 'media.empty_search', '沒有符合的圖片，請試試其他名稱。')
-    else if (source.status === 'ready') listStatus.textContent = ''
+    else if (source.status === 'ready')
+      listStatus.textContent =
+        minimum || formatFiltered
+          ? mediaText(
+              'minimum_size_matches',
+              '符合篩選的圖片共 {n} 張',
+              'Images matching the filters: {n}',
+            ).replace('{n}', String(matchedCount))
+          : ''
     else listStatus.textContent = uiText(opts.i18n, 'media.loading', '正在載入媒體…')
     listRetry.hidden = source.status !== 'error'
     listRetry.textContent = uiText(opts.i18n, 'media.retry', '重試')
@@ -1349,6 +1644,7 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
   }
 
   function showSource(): void {
+    sizeFilter.reset(active === 'url' ? undefined : sources[active].minimumSize)
     urlForm?.setActive(active === 'url')
     if (active === 'url') {
       content.replaceChildren(urlForm!.el)
@@ -1356,19 +1652,138 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       return
     }
     if (tools.parentElement !== content) content.replaceChildren(...listControls)
+    if (active === 'page' && sources.page.status === 'ready') indexPageImages()
     search.value = sources[active].query
     renderItems(active)
     if (sources[active].status === 'idle') void loadItems(active)
   }
 
   function refreshFilters(key: ListSource): void {
+    if (key === 'library') presetPanel?.clearNotice()
     listIssue = undefined
     sources[key].rendered = 0
     sources[key].scrollTop = 0
     renderItems(key)
   }
 
-  function renderItems(key: ListSource): void {
+  function currentLibraryFilters(): MediaFilterState {
+    const { query, shape, format, order, minimumSize } = sources.library
+    return {
+      query,
+      shape,
+      format,
+      order,
+      usage: usageFilter,
+      pinned: pinnedOnly,
+      recent: recentOnly,
+      minimum: minimumSize,
+    }
+  }
+
+  function describeLibraryFilters(filters: MediaFilterState) {
+    const parts: string[] = []
+    if (filters.query) parts.push(`“${filters.query}”`)
+    if (filters.usage === 'used') parts.push(mediaText('usage_used', '本頁已使用', 'Used here'))
+    if (filters.usage === 'unused')
+      parts.push(mediaText('usage_unused', '本頁未使用', 'Unused here'))
+    if (filters.shape !== 'all') {
+      const [zh, en] = SHAPE_LABELS[filters.shape]
+      parts.push(mediaText('orientation_' + filters.shape, zh, en))
+    }
+    if (filters.format !== 'all') {
+      parts.push(
+        mediaFormatName(filters.format) ??
+          (filters.format === 'other'
+            ? mediaText('format_other', '其他圖片格式', 'Other image formats')
+            : mediaText('format_unknown', '格式未知', 'Unknown format')),
+      )
+    }
+    if (filters.order !== 'default') {
+      const [zh, en] = ORDER_LABELS[filters.order]
+      parts.push(mediaText('order_' + filters.order, zh, en))
+    }
+    if (filters.pinned) parts.push(mediaText('pinned_filter', '已釘選', 'Pinned'))
+    if (filters.recent) parts.push(mediaText('recent_filter', '最近選用', 'Recent picks'))
+    if (filters.minimum) {
+      const { width, height, minFrameCoverage, includeUnknown } = filters.minimum
+      if (width || height) parts.push(`≥ ${width ?? '–'} × ${height ?? '–'} px`)
+      if (minFrameCoverage)
+        parts.push(
+          mediaText('size_coverage_active', '保留至少 {n}%', 'Retain at least {n}%').replace(
+            '{n}',
+            String(Math.round(minFrameCoverage * 100)),
+          ),
+        )
+      if (includeUnknown)
+        parts.push(mediaText('include_unknown_sizes', '包含尺寸未知', 'Include unknown sizes'))
+    }
+    return parts.join(' · ')
+  }
+
+  function applyLibraryFilters(filters: MediaFilterState) {
+    const source = sources.library
+    if (
+      closed ||
+      active !== 'library' ||
+      previewIndex !== undefined ||
+      reviewingAlbum ||
+      source.status !== 'ready'
+    )
+      return
+    const { query, shape, format, usage, order, minimum, pinned, recent } = filters
+    const hasDimensions = source.items.some(({ dimensions }) => dimensions)
+    const usableOrder =
+      (order === 'resolution' && !hasDimensions) ||
+      (order === 'frame' && (!frameSize || !hasDimensions)) ||
+      (order === 'usage' && !pageUsage)
+        ? 'default'
+        : order
+    const { minFrameCoverage, width, height, includeUnknown } = minimum ?? {}
+    const coverage = frameSize ? minFrameCoverage : undefined
+    usageFilter = pageUsage ? usage : 'all'
+    pinnedOnly = pinned
+    recentOnly = recent
+    source.query = search.value = query
+    source.shape = shape
+    source.format = format
+    source.order = usableOrder
+    source.minimumSize =
+      width || height || coverage
+        ? { width, height, minFrameCoverage: coverage, includeUnknown }
+        : undefined
+    sizeFilter.reset(source.minimumSize)
+    refreshFilters('library')
+    return {
+      adapted: usableOrder !== order || usageFilter !== usage || coverage !== minFrameCoverage,
+      focusTarget: search.hidden ? resultsFallback() : search,
+    }
+  }
+
+  function refreshPins(): void {
+    if (closed || active !== 'library') return
+    if (pinnedOnly) {
+      if (previewIndex === undefined) sources.library.scrollTop = results.grid.scrollTop
+      renderItems('library', true)
+    }
+    refreshText()
+    preview?.refreshLocale()
+  }
+
+  function refreshRecents(): void {
+    if (closed || active !== 'library') return
+    if (recentOnly) {
+      if (previewIndex === undefined) sources.library.scrollTop = results.grid.scrollTop
+      renderItems('library', true)
+    } else refreshText()
+  }
+
+  function resultsFallback(): HTMLElement {
+    if (active === 'library' && recentOnly && !recentFilter.hidden) return recentFilter
+    if (active === 'library' && pinnedOnly && !pinnedFilter.hidden) return pinnedFilter
+    return search.hidden ? closeBtn : search
+  }
+
+  function renderItems(key: ListSource, keepFocus = false): void {
     if (reviewingAlbum) {
       refreshAfterAlbum = true
       return
@@ -1380,40 +1795,58 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       return
     }
     const source = sources[key]
-    const focused = document.activeElement
-    const card =
-      key === 'library' &&
-      batchListChanged &&
-      focused instanceof HTMLElement &&
-      results.grid.contains(focused)
-        ? focused
+    const focused =
+      keepFocus || (key === 'library' && batchListChanged)
+        ? results.controlAt(document.activeElement)
         : undefined
-    const focusedItem =
-      card &&
-      results.previewAt(Number(card.dataset.mediaPreviewIndex ?? card.dataset.mediaIndex))?.item
     if (key === 'library') batchListChanged = false
     const usage = key === 'library' && pageUsage ? usageFilter : 'all'
     const shape = source.shape
+    const format = source.format
+    const minimum = source.minimumSize
+    const onlyPinned = key === 'library' && pinnedOnly && pins
+    let available = source.items
+    if (key === 'library' && recentOnly && recents) {
+      const byId = new Map(available.map((entry) => [entry.item.id, entry]))
+      available = recents.ids().flatMap((id) => {
+        const entry = byId.get(id)
+        return entry ? [entry] : []
+      })
+    }
     const items =
-      usage === 'all' && shape === 'all'
-        ? source.items
-        : source.items.filter(
+      usage === 'all' && shape === 'all' && format === 'all' && !onlyPinned && !minimum
+        ? available
+        : available.filter(
             (entry) =>
+              (!onlyPinned || onlyPinned.has(entry.item.id)) &&
               (usage === 'all' || !!entry.uses === (usage === 'used')) &&
-              (shape === 'all' || entry.shape === shape),
+              (shape === 'all' || entry.shape === shape) &&
+              (format === 'all' || entry.format === format) &&
+              meetsMediaMinimumSize(entry.dimensions, minimum, frameSize),
           )
-    const count = results.render(items, source.query, source.rendered, source.order)
-    noMatches = source.items.length > 0 && count === 0
+    matchedCount = results.render(
+      items,
+      source.query,
+      source.rendered,
+      source.order,
+      source.order === 'frame' || minimum?.minFrameCoverage !== undefined ? frameSize : undefined,
+    )
     results.grid.scrollTop = source.scrollTop
     refreshText()
-    if (
-      focusedItem &&
-      !results.focusResult(
-        results.indexOf(focusedItem),
-        card!.dataset.mediaPreviewIndex !== undefined,
-      )
-    )
-      (search.hidden ? closeBtn : search).focus()
+    if (focused && !results.focusResult(results.indexOf(focused.item), focused.control)) {
+      resultsFallback().focus()
+    }
+  }
+
+  function recordRecentPhotos(ids: readonly string[]): void {
+    if (!ids.length || !recents) return
+    // Applying an edit can close this picker before the host returns.
+    const writer = closed ? listenForRecentPhotos(() => {}) : recents
+    try {
+      for (const id of ids) writer?.record(id)
+    } finally {
+      if (writer !== recents) writer?.destroy()
+    }
   }
 
   function pick(item: AssetItem): void {
@@ -1430,7 +1863,11 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     }
     if (closed) return
     try {
-      opts.onPick?.(item)
+      if (opts.onPick) {
+        const libraryPick = active === 'library'
+        opts.onPick(item)
+        if (libraryPick) recordRecentPhotos([item.id])
+      }
     } finally {
       close()
     }
@@ -1490,6 +1927,27 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     }
   }
 
+  function indexPageImages(): void {
+    if (!pageUsage) return
+    const catalogSizes = new Map(
+      sources.library.items.flatMap(({ item, dimensions }) =>
+        dimensions ? [[item.url, dimensions] as const] : [],
+      ),
+    )
+    const catalogTypes = new Map(
+      sources.library.items.flatMap(({ item }) =>
+        item.mimeType ? [[item.url, item.mimeType] as const] : [],
+      ),
+    )
+    sources.page.items = Array.from(pageUsage.values(), (item) => {
+      const mimeType = item.mimeType ?? catalogTypes.get(item.url)
+      return indexAsset(mimeType ? { ...item, mimeType } : item, {
+        ...item,
+        ...catalogSizes.get(item.url),
+      })
+    })
+  }
+
   async function loadItems(key: ListSource): Promise<void> {
     const source = sources[key]
     if (closed || source.status === 'loading') return
@@ -1509,12 +1967,13 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
             ]
           : assets
         source.items = items.map((item) => indexAsset(item, pageUsage?.get(item.url)))
+        indexPageImages()
         pendingLibraryItems.clear()
       } else {
         const images = opts.pageImages?.() ?? []
         if (closed) return
         pageUsage = new Map(images.map((image) => [image.url, image]))
-        source.items = images.map((item) => indexAsset(item, item))
+        indexPageImages()
         sources.library.items = sources.library.items.map(({ item }) =>
           indexAsset(item, pageUsage?.get(item.url)),
         )
@@ -1524,7 +1983,11 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
       if (closed) return
       source.status = 'error'
     }
-    if (key !== active) return
+    if (key !== active) {
+      if (key === 'library' && source.status === 'ready' && active === 'page')
+        renderItems('page', true)
+      return
+    }
     if (openUrlIfEmpty && source.status === 'ready' && !source.items.length) {
       selectSource('url')
     } else {
@@ -1555,6 +2018,9 @@ export function openMediaPicker(opts: MediaPickerOptions | AlbumDestinationPicke
     lifetime.abort()
     failedUpload = null
     batch?.destroy()
+    pins?.destroy()
+    recents?.destroy()
+    presetStore?.destroy()
     album?.destroy()
     preview?.destroy()
     urlForm?.destroy()

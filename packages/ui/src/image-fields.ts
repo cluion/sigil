@@ -10,14 +10,16 @@ import {
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import type { ColorPins } from './color-pins.js'
 import { supportsImageFraming } from './image-framing.js'
 import { attribute, attributeKey } from './link-destination.js'
-import { isOpaqueComponent } from './component-name.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { openMediaPicker } from './media-picker.js'
 import { collectPageImages, type PreparePageImageLocation } from './page-images.js'
 import { reviewDecorativeImageEdits } from './page-image-alt.js'
 import { createResponsiveImageField } from './mobile-image-field.js'
 import {
+  droppedImageReplacementLabel,
   planImageSourceReplacement,
   renderedImageSourceId,
   type ImageSourceReplacementRow,
@@ -43,11 +45,13 @@ export type ReplaceImage = (
   id: string,
   trigger: HTMLElement,
   source?: 'default' | ImageSourceDevice,
+  droppedFile?: File,
 ) => (() => void) | undefined
 interface ImageOptions extends MobileImageOptions {
   canvasFrame?: HTMLIFrameElement
   acceptsStyleDeclaration?(property: string, value: string): boolean
   assets?: AssetStore
+  colorPins?: ColorPins
   i18n?: I18n
   preparePageImageLocation?: PreparePageImageLocation
 }
@@ -59,7 +63,12 @@ export function createImageReplacement(
 ) {
   let close: (() => void) | undefined
   let destroyed = false
-  function open(id: string, trigger: HTMLElement, mode: 'default' | 'legacy' | ImageSourceDevice) {
+  function open(
+    id: string,
+    trigger: HTMLElement,
+    mode: 'default' | 'legacy' | ImageSourceDevice,
+    droppedFile?: File,
+  ) {
     const deviceSource = mode === 'default' || mode === 'legacy' ? undefined : mode
     const responsiveSource = () =>
       deviceSource ? readResponsiveImageSourceState(engine.getTree(), id, deviceSource, opts) : null
@@ -84,7 +93,7 @@ export function createImageReplacement(
         return node
     }
     const node = target()
-    if (!node) return
+    if (!node || (droppedFile && !opts?.assets?.upload)) return
     if (close) return close
     trigger.focus({ preventScroll: true })
     const panel = deviceSource ? trigger.closest('.sigil-mobile-image')?.parentElement : null
@@ -92,9 +101,22 @@ export function createImageReplacement(
       deviceSource ? (responsiveSource()?.url ?? undefined) : attribute(image, 'src')
     const url = sourceUrl(node)
     const original = engine.getTree()
+    const canvasFrame = opts?.canvasFrame
+    const imageOnCanvas = () =>
+      canvasFrame?.contentDocument?.querySelector<HTMLImageElement>(
+        'img[data-sigil-id="' + CSS.escape(id) + '"]',
+      )
+    const displayed = imageOnCanvas()
+    const initialSourceId = droppedFile && displayed ? renderedImageSourceId(displayed) : undefined
     let plan: ReturnType<typeof planImageSourceReplacement> | null | undefined
+    const batchSelection: NonNullable<ImageSourceReview['batchSelection']> = {}
     let blockedDecoration: 'name-required' | 'other-name' | null | undefined
     function currentTarget() {
+      if (droppedFile && engine.getTree() !== original) return
+      if (initialSourceId) {
+        const current = imageOnCanvas()
+        if (!current || renderedImageSourceId(current) !== initialSourceId) return
+      }
       const image = target()
       return image && sourceUrl(image) === url ? image : undefined
     }
@@ -109,15 +131,39 @@ export function createImageReplacement(
       else if (url !== nextUrl)
         engine.update(id, { attributes: { [attributeKey(current, 'src')]: nextUrl } })
     }
+    const viewportObserver =
+      initialSourceId && canvasFrame && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (!currentTarget()) close?.()
+          })
+        : undefined
+    if (viewportObserver && canvasFrame) viewportObserver.observe(canvasFrame)
+    const frameSize =
+      displayed && previewSectionAvailable(displayed)
+        ? measureCanvasImage(displayed)?.frame
+        : undefined
     close = openMediaPicker({
       assets: opts?.assets,
+      colorPins: opts?.colorPins,
+      ...(droppedFile && {
+        droppedFiles: { files: [droppedFile], ignored: 0 },
+        title: () =>
+          droppedImageReplacementLabel(
+            componentDisplayName(node, { i18n: opts?.i18n, richText: opts?.richText }),
+            deviceSource ?? 'default',
+            trigger.ownerDocument,
+            opts?.i18n,
+          ),
+      }),
       pageImages: () => collectPageImages(engine.getTree(), opts?.richText),
       preparePageImageLocation: opts?.preparePageImageLocation,
       i18n: opts?.i18n,
       currentUrl: url,
+      frameSize,
       prepareSourceReview(item, scope, preview) {
         if (
           !engine.replaceImageSources ||
+          (droppedFile && scope !== 'current') ||
           !url ||
           item.url === url ||
           engine.getTree() !== original ||
@@ -130,7 +176,6 @@ export function createImageReplacement(
         if (!plan || (scope !== 'current' && plan.targetCount < 2)) return
         const { item: current } = plan
         let rows = plan.rows
-        const canvasFrame = opts?.canvasFrame
         const device = getDevice?.()
         const acceptsFocus = ({ x, y }: { x: number; y: number }) =>
           opts?.acceptsStyleDeclaration?.('object-position', `${x}% ${y}%`) !== false
@@ -213,10 +258,20 @@ export function createImageReplacement(
           }
           return { sourceId }
         }
-        function prepareLayout(
-          ids: ReadonlySet<string>,
-          single?: { sourceId: string; frame: ReturnType<typeof measureCanvasImage> },
-        ): ImageSourceLayout | undefined {
+        function* readSelectedFrames(ids: ReadonlySet<string>) {
+          const doc = canvasFrame?.contentDocument
+          if (!doc || engine.getTree() !== original || getDevice?.() !== device) return
+          const images = canvasImages(doc)
+          const concealed = new Map<Element, boolean>()
+          for (const row of rows) {
+            if (!row.sources.some(({ target }) => target && ids.has(target[0]))) continue
+            const measured = readFrame(row, images, concealed)
+            if (measured?.frame && ids.has(measured.sourceId)) {
+              yield { row, sourceId: measured.sourceId, frame: measured.frame }
+            }
+          }
+        }
+        function prepareLayout(ids: ReadonlySet<string>): ImageSourceLayout | undefined {
           const canvasDoc = canvasFrame?.contentDocument
           const viewportWidth = canvasFrame?.contentWindow?.innerWidth
           if (!device || !canvasFrame?.isConnected || !canvasDoc || !viewportWidth) return
@@ -226,21 +281,26 @@ export function createImageReplacement(
           const still = preview && decoded ? { image: preview, decoded } : undefined
           const draftImageSources = new Map<string, CompareImageSourceChange>()
           const projected: ImageSourceReplacementRow[] = []
-          const images = single ? undefined : canvasImages(canvasDoc)
-          const concealed = new Map<Element, boolean>()
+          const images = canvasImages(canvasDoc)
+          const safeOriginal = compareImageUrl(source, canvasDoc.baseURI, origin)
           for (const row of rows) {
-            if (!row.sources.some(({ target }) => target && ids.has(target[0]))) continue
-            const measured = single ?? readFrame(row, images, concealed)
-            if (!measured?.frame || !ids.has(measured.sourceId)) continue
-            const slot = row.sources.find(({ target }) => target?.[0] === measured.sourceId)
-            if (!slot) continue
+            const slots = row.sources.filter(({ target }) => target && ids.has(target[0]))
+            const image = images.get(row.componentId)
+            if (!slots.length || !image) continue
+            if (!safeOriginal) {
+              const originalStill = decodedCompareImage(image, origin)
+              if (!compareImageUrl(source, image.baseURI, origin, originalStill)) continue
+            }
             projected.push(row)
-            draftImageSources.set(measured.sourceId, {
-              imageId: row.componentId,
-              attribute: slot.variant === 'default' ? 'src' : 'srcset',
-              url: item.url,
-              still,
-            })
+            for (const { variant, target } of slots) {
+              if (!target) continue
+              draftImageSources.set(target[0], {
+                imageId: row.componentId,
+                attribute: variant === 'default' ? 'src' : 'srcset',
+                url: item.url,
+                still,
+              })
+            }
           }
           if (!draftImageSources.size) return
           return {
@@ -273,7 +333,7 @@ export function createImageReplacement(
           const single = { row: currentRow, sourceId: measured.sourceId, frame: measured.frame }
           if (hasFramedSize(measured.frame)) singleFrame = single
           else {
-            const layout = prepareLayout(new Set([measured.sourceId]), measured)
+            const layout = prepareLayout(new Set([measured.sourceId]))
             if (!layout) return
             singleLayout = { ...single, ...layout }
           }
@@ -304,12 +364,14 @@ export function createImageReplacement(
           rows,
           singleFrame,
           singleLayout,
+          batchSelection: single ? undefined : batchSelection,
           prepareLayout: !single && device && canvasFrame ? prepareLayout : undefined,
           canvasSources:
             !single && canvasFrame ? { frame: canvasFrame, read: readCanvasSources } : undefined,
           description,
           ...(device && { focus: { device, accepts: acceptsFocus } }),
           readFrame,
+          readSelectedFrames: !single && device && canvasFrame ? readSelectedFrames : undefined,
           apply(ids, positions, alt) {
             if (
               !currentTarget() ||
@@ -374,6 +436,7 @@ export function createImageReplacement(
         (!deviceSource || name !== 'src' || isMobileImageUrl(value)) &&
         opts?.acceptsImageAttribute?.(name, value) !== false,
       onClose() {
+        viewportObserver?.disconnect()
         unsubscribe()
         close = undefined
         if (panel)
@@ -398,7 +461,8 @@ export function createImageReplacement(
       id: string,
       trigger: HTMLElement,
       source: 'default' | ImageSourceDevice = 'default',
-    ) => open(id, trigger, source),
+      droppedFile?: File,
+    ) => open(id, trigger, source, droppedFile),
     replaceImageAttributes: (
       id: string,
       trigger: HTMLElement,

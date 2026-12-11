@@ -14,6 +14,7 @@ import {
 } from '@cluion/sigil-core'
 import { BLOCK_PREVIEW_DEVICE_WIDTHS, createBlockPreviewFrame } from './block-preview-frame.js'
 import { copyPlainText } from './clipboard-text.js'
+import { readComponentMarkdown } from './component-export-markdown.js'
 import { readComponentText } from './component-export-text.js'
 import { componentDisplayName } from './component-name.js'
 import { downloadFile, downloadFilename } from './download-file.js'
@@ -28,9 +29,10 @@ import {
 type HtmlParts = { styles: string; html: string }
 
 const copy = {
-  title: ['匯出元件 HTML', 'Export component HTML'],
+  title: ['匯出元件', 'Export component'],
   source: ['HTML 片段', 'HTML fragment'],
   text: ['純文字', 'Plain text'],
+  markdown: ['Markdown', 'Markdown'],
   textContext: ['取自開啟匯出時的畫布內容。', 'From the canvas when this export was opened.'],
   preview: ['版面預覽', 'Layout preview'],
   view: ['檢視方式', 'View'],
@@ -58,12 +60,16 @@ const copy = {
   ],
   copy: ['複製 HTML', 'Copy HTML'],
   copyText: ['複製純文字', 'Copy plain text'],
+  copyMarkdown: ['複製 Markdown', 'Copy Markdown'],
   copied: ['已複製 HTML。', 'HTML copied.'],
   copiedText: ['已複製純文字。', 'Plain text copied.'],
+  copiedMarkdown: ['已複製 Markdown。', 'Markdown copied.'],
   manual: ['請複製已選取的 HTML。', 'Copy the selected HTML.'],
   manualText: ['請複製已選取的純文字。', 'Copy the selected plain text.'],
+  manualMarkdown: ['請複製已選取的 Markdown。', 'Copy the selected Markdown.'],
   download: ['下載 .html', 'Download .html'],
   downloadText: ['下載 .txt', 'Download .txt'],
+  downloadMarkdown: ['下載 .md', 'Download .md'],
   preparing: ['正在準備下載…', 'Preparing download…'],
   downloaded: ['已開始下載。', 'Download started.'],
   downloadFailed: [
@@ -78,6 +84,10 @@ const copy = {
   downloadTextFailed: [
     '無法下載純文字。可重試或複製文字。',
     'Could not download the text. Retry or copy the text.',
+  ],
+  downloadMarkdownFailed: [
+    '無法下載 Markdown。可重試或複製 Markdown。',
+    'Could not download the Markdown. Retry or copy the Markdown.',
   ],
   close: ['關閉', 'Close'],
 } as const
@@ -119,6 +129,7 @@ const styles = `
 .sigil-component-export-controls {
   display:flex;align-items:center;flex-wrap:wrap;gap:4px;
 }
+.sigil-component-export-views {gap:8px;}
 .sigil-component-export-width {
   margin-inline-start:auto;display:flex;align-items:center;gap:4px;
   color:var(--sigil-color-muted,var(--chrome-muted,#475569));white-space:nowrap;
@@ -157,8 +168,11 @@ const styles = `
 @media(max-width:480px){
   .sigil-component-export :is(header,section,footer){padding:8px;}
   .sigil-component-export footer{gap:4px;}
+  .sigil-component-export footer > button{flex:1 1 0;}
+  .sigil-component-export footer > [data-primary]{flex-basis:100%;}
   .sigil-component-export :is(footer, .sigil-component-export-devices) button{padding-inline:6px;}
   .sigil-component-export-width input{width:51px;}
+  .sigil-component-export-views {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
 }
 `
 
@@ -178,7 +192,31 @@ export function openComponentExportDialog(options: {
 }): { close(): void } {
   const { mount, trigger, i18n, node } = options
   const doc = mount.ownerDocument
-  const plainText = options.canvasFrame ? readComponentText(options.canvasFrame, node.id) : ''
+  const { canvasFrame } = options
+  const textFormats = {
+    text: {
+      label: 'text',
+      value: canvasFrame ? readComponentText(canvasFrame, node.id) : '',
+      copy: 'copyText',
+      copied: 'copiedText',
+      manual: 'manualText',
+      download: 'downloadText',
+      failed: 'downloadTextFailed',
+      extension: 'txt',
+      mediaType: 'text/plain',
+    },
+    markdown: {
+      label: 'markdown',
+      value: canvasFrame ? readComponentMarkdown(canvasFrame, node.id) : '',
+      copy: 'copyMarkdown',
+      copied: 'copiedMarkdown',
+      manual: 'manualMarkdown',
+      download: 'downloadMarkdown',
+      failed: 'downloadMarkdownFailed',
+      extension: 'md',
+      mediaType: 'text/markdown',
+    },
+  } as const
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-component-export'
   const style = doc.createElement('style')
@@ -221,14 +259,15 @@ export function openComponentExportDialog(options: {
   cleanField.append(clean, cleanLabel)
   dependencies.append(refsLabel, refsList, cleanField, cleanHelp)
   const views = doc.createElement('div')
-  views.className = 'sigil-component-export-controls'
+  views.className = 'sigil-component-export-controls sigil-component-export-views'
   views.setAttribute('role', 'group')
   const sourceButton = doc.createElement('button')
   const textButton = doc.createElement('button')
+  const markdownButton = doc.createElement('button')
   const previewButton = doc.createElement('button')
-  sourceButton.type = textButton.type = previewButton.type = 'button'
-  textButton.hidden = !options.canvasFrame
-  views.append(sourceButton, textButton, previewButton)
+  sourceButton.type = textButton.type = markdownButton.type = previewButton.type = 'button'
+  textButton.hidden = markdownButton.hidden = !canvasFrame
+  views.append(sourceButton, previewButton, textButton, markdownButton)
   const textContext = doc.createElement('p')
   textContext.id = title.id + '-text-context'
   const source = doc.createElement('textarea')
@@ -293,7 +332,7 @@ export function openComponentExportDialog(options: {
   let notice: keyof typeof copy | undefined
   let preparing: AbortController | undefined
   let revision = 0
-  let view: 'source' | 'text' | 'preview' = 'source'
+  let view: 'source' | 'text' | 'markdown' | 'preview' = 'source'
   const initialWidth = options.initialViewportWidth ?? 0
   let viewportWidth = isViewportWidth(initialWidth)
     ? initialWidth
@@ -316,8 +355,12 @@ export function openComponentExportDialog(options: {
       stylesheets: include.checked ? options.document.stylesheets : undefined,
     }
   }
+  function textFormat() {
+    return view === 'text' || view === 'markdown' ? textFormats[view] : undefined
+  }
   function render() {
-    const showingText = view === 'text'
+    const format = textFormat()
+    const showingText = !!format
     title.textContent = t('title')
     name.textContent = componentDisplayName(node, { i18n, richText: options.richText })
     cssField.hidden = showingText || !hasPageCss
@@ -335,15 +378,17 @@ export function openComponentExportDialog(options: {
     sourceButton.textContent = t('source')
     sourceButton.setAttribute('aria-pressed', String(view === 'source'))
     textButton.textContent = t('text')
-    textButton.setAttribute('aria-pressed', String(showingText))
+    textButton.setAttribute('aria-pressed', String(view === 'text'))
+    markdownButton.textContent = t('markdown')
+    markdownButton.setAttribute('aria-pressed', String(view === 'markdown'))
     textContext.textContent = t('textContext')
     textContext.hidden = !showingText
-    source.setAttribute('aria-label', t(showingText ? 'text' : 'source'))
+    source.setAttribute('aria-label', t(format?.label ?? 'source'))
     if (showingText) source.setAttribute('aria-describedby', textContext.id)
     else source.removeAttribute('aria-describedby')
     source.dir = showingText ? 'auto' : 'ltr'
     source.hidden = view === 'preview'
-    const value = showingText ? plainText : htmlSource
+    const value = format?.value ?? htmlSource
     if (source.value !== value) source.value = value
     previewButton.textContent = t('preview')
     previewButton.setAttribute('aria-pressed', String(view === 'preview'))
@@ -352,9 +397,10 @@ export function openComponentExportDialog(options: {
     widthField.setAttribute('aria-label', t('width'))
     renderPreviewWidth()
     dismiss.textContent = t('close')
-    copyButton.textContent = t(showingText ? 'copyText' : 'copy')
-    download.textContent = t(preparing ? 'preparing' : showingText ? 'downloadText' : 'download')
+    copyButton.textContent = t(format?.copy ?? 'copy')
+    download.textContent = t(preparing ? 'preparing' : (format?.download ?? 'download'))
     textButton.disabled = !!preparing
+    markdownButton.disabled = !!preparing
     include.disabled = !!preparing
     clean.disabled = !!preparing
     download.disabled = !!preparing || !value
@@ -413,19 +459,19 @@ export function openComponentExportDialog(options: {
     renderPreviewWidth()
   }
   function setView(next: typeof view) {
-    if (view === next || (next === 'text' && preparing)) return
-    const switchingText = view === 'text' || next === 'text'
+    if (view === next || (preparing && (next === 'text' || next === 'markdown'))) return
+    const previousFormat = textFormat()
     view = next
-    if (switchingText) {
+    const format = textFormat()
+    if (previousFormat !== format) {
       revision++
-      notice =
-        view === 'text'
-          ? plainText
-            ? undefined
-            : 'noText'
-          : data?.html
-            ? undefined
-            : 'unavailable'
+      notice = format
+        ? format.value
+          ? undefined
+          : 'noText'
+        : data?.html
+          ? undefined
+          : 'unavailable'
     }
     if (view !== 'preview') clearPreview()
     updatePreview()
@@ -460,11 +506,11 @@ export function openComponentExportDialog(options: {
   async function copySource() {
     if (!source.value) return
     const version = revision
-    const copyingText = view === 'text'
+    const format = textFormat()
     const copied = await copyPlainText(doc, source.value)
     if (closed || revision !== version) return
     if (!copied && view === 'preview') setView('source')
-    notice = copyingText ? (copied ? 'copiedText' : 'manualText') : copied ? 'copied' : 'manual'
+    notice = copied ? (format?.copied ?? 'copied') : (format?.manual ?? 'manual')
     render()
     if (!copied) {
       source.focus()
@@ -472,14 +518,15 @@ export function openComponentExportDialog(options: {
     }
   }
   async function downloadFileSource() {
-    if (view === 'text') {
-      if (!plainText || preparing) return
+    const format = textFormat()
+    if (format) {
+      if (!format.value || preparing) return
       const success = downloadFile(
         mount,
-        new Blob([plainText], { type: 'text/plain;charset=utf-8' }),
-        downloadFilename(name.textContent, 'component', 'txt'),
+        new Blob([format.value], { type: `${format.mediaType};charset=utf-8` }),
+        downloadFilename(name.textContent, 'component', format.extension),
       )
-      notice = success ? 'downloaded' : 'downloadTextFailed'
+      notice = success ? 'downloaded' : format.failed
       render()
       return
     }
@@ -549,6 +596,7 @@ export function openComponentExportDialog(options: {
   })
   sourceButton.addEventListener('click', () => setView('source'))
   textButton.addEventListener('click', () => setView('text'))
+  markdownButton.addEventListener('click', () => setView('markdown'))
   previewButton.addEventListener('click', () => setView('preview'))
   include.addEventListener('change', updateSource)
   clean.addEventListener('change', () => {

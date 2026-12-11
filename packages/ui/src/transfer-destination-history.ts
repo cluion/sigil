@@ -1,10 +1,12 @@
 import type { ComponentNode, Engine, I18n, ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
+import type { LayerPastePlacement } from './layer-clipboard.js'
 import type { Destination } from './move-destinations.js'
 
 interface SavedDestinations {
   rootId: string
   recent: string[]
+  lastPlacement?: LayerPastePlacement
   pinned: Set<string>
 }
 
@@ -52,12 +54,17 @@ function readDestinations(engine: Engine, rootId: string): SavedDestinations {
   return active?.rootId === rootId ? active : { rootId, recent: [], pinned: new Set() }
 }
 
-export function rememberTransferDestination(engine: Engine, destinationId: string) {
+export function rememberTransferDestination(
+  engine: Engine,
+  destinationId: string,
+  placement?: LayerPastePlacement,
+) {
   const state = readDestinations(engine, engine.getTree().id)
   state.recent = [destinationId, ...state.recent.filter((id) => id !== destinationId)].slice(
     0,
     recentDestinationLimit,
   )
+  state.lastPlacement = placement?.edge === 'end' ? undefined : placement
   destinationHistory.set(engine, state)
 }
 
@@ -66,12 +73,14 @@ export function createTransferDestinationHistory(
   engine: Engine,
   i18n: I18n | undefined,
   caption: HTMLLabelElement,
-  choose: (id: string) => void,
+  choose: (id: string, placement?: LayerPastePlacement) => void,
+  describeAnchor: (node: ComponentNode, target: Destination) => string | undefined,
 ) {
   const element = doc.createElement('div')
   element.className = 'sigil-transfer-destination-history'
   element.hidden = true
-  const last = destinationButton()
+  let lastPlacement: LayerPastePlacement | undefined
+  const last = destinationButton((id) => choose(id, lastPlacement))
   last.classList.add('sigil-transfer-last-destination')
   const pinned = destinationList('pinned')
   const recent = destinationList('recent')
@@ -99,13 +108,13 @@ export function createTransferDestinationHistory(
     pin.focus({ preventScroll: true })
   })
 
-  function destinationButton() {
+  function destinationButton(select = choose) {
     const button = doc.createElement('button')
     button.type = 'button'
     button.className = 'sigil-btn sigil-btn--ghost'
     button.addEventListener('click', () => {
       const id = button.dataset.transferDestination
-      if (id && button.isConnected && !button.closest('[hidden]')) choose(id)
+      if (id && button.isConnected && !button.closest('[hidden]')) select(id)
     })
     return button
   }
@@ -173,12 +182,12 @@ export function createTransferDestinationHistory(
     const pinnedHadFocus = pinned.details.contains(active)
     const state = readDestinations(engine, tree.id)
     const findTarget = (id: string) => targets.find(({ node }) => node.id === id)
-    const available = state.recent.flatMap((id) => {
+    const lastId = state.recent[0]
+    const lastTarget = lastId ? findTarget(lastId) : undefined
+    const older = state.recent.slice(1).flatMap((id) => {
       const target = id !== selectedId && findTarget(id)
       return target ? [target] : []
     })
-    const latest = available.find(({ node }) => node.id === state.recent[0])
-    const older = latest ? available.slice(1) : available
     const pinnedTargets = [...state.pinned].flatMap((id) => {
       const target = findTarget(id)
       return target ? [target] : []
@@ -187,6 +196,24 @@ export function createTransferDestinationHistory(
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     const english = /^en(?:-|$)/i.test(locale)
     const label = uiText(i18n, 'move.last_destination', english ? 'Last destination' : '上次目的地')
+    const saved = state.lastPlacement
+    const anchor =
+      saved && 'anchorId' in saved
+        ? lastTarget?.node.children?.find((node) => node.id === saved.anchorId)
+        : undefined
+    const anchorName = anchor && lastTarget && describeAnchor(anchor, lastTarget)
+    lastPlacement = saved && (!('anchorId' in saved) || anchorName) ? saved : undefined
+    let placementLabel: string | undefined
+    if (lastPlacement?.edge === 'start')
+      placementLabel = uiText(i18n, 'move.first', english ? 'Beginning' : '開頭')
+    if (anchorName && lastPlacement && 'anchorId' in lastPlacement) {
+      const before = lastPlacement.edge === 'before'
+      const pattern = before
+        ? uiText(i18n, 'move.recent_before', english ? 'Before {anchor}' : '在「{anchor}」之前')
+        : uiText(i18n, 'move.recent_after', english ? 'After {anchor}' : '在「{anchor}」之後')
+      placementLabel = pattern.replace('{anchor}', () => anchorName)
+    }
+    const latest = lastTarget && (lastId !== selectedId || placementLabel) ? lastTarget : undefined
     current = findTarget(selectedId) ? { tree, targets, id: selectedId } : undefined
     pin.hidden = !current
     const isPinned = state.pinned.has(selectedId)
@@ -200,7 +227,13 @@ export function createTransferDestinationHistory(
     last.hidden = !latest
     if (latest) {
       last.dataset.transferDestination = latest.node.id
-      last.textContent = label + ' · ' + latest.path
+      last.textContent = placementLabel
+        ? [
+            uiText(i18n, 'move.last_placement', english ? 'Last placement' : '上次放置位置'),
+            latest.path,
+            placementLabel,
+          ].join(' · ')
+        : label + ' · ' + latest.path
       last.title = last.textContent
     }
     pinned.render(

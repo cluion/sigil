@@ -102,6 +102,25 @@ function reviewSession(nodes: ComponentNode[], initialQuery = '春天', initialM
 }
 
 describe('尋找與取代對話框', () => {
+  it('返回原搜尋時，保留當時關閉的全半形比對', () => {
+    let back: ReturnToPageTextResults | undefined
+    let resumed: ReturnType<typeof fixture> | undefined
+    const ui = fixture([{ id: 'codes', type: 'text', content: 'Ａ０３ A03' }], {
+      initialQuery: 'A03',
+      onEditMatch(_match, returnToResults) {
+        back = returnToResults
+        return true
+      },
+      onResume(point) {
+        resumed = fixture([], { engine: ui.engine, resume: point, initialFoldWidth: true })
+      },
+    })
+    ui.button('edit').click()
+    back!()
+    expect(resumed?.rows()).toHaveLength(1)
+    expect(resumed?.rows()[0]?.querySelector('mark')?.textContent).toBe('A03')
+  })
+
   it('直接校稿只在原容器內前進，略過鎖定與無法編輯的命中', () => {
     const engine = createEngine({
       doc: {

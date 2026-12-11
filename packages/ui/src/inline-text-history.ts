@@ -1,7 +1,7 @@
 import type { ComponentNode } from '@cluion/sigil-core'
 import type { TextSelection } from './plain-text-selection.js'
 
-export interface MarkSelection {
+export interface InlineTextHistorySelection {
   id: string
   range: Pick<TextSelection, 'text' | 'start' | 'end' | 'backward'>
 }
@@ -10,11 +10,11 @@ interface Transition {
   tree: WeakRef<ComponentNode>
   changedId: string
   from: string
-  to: MarkSelection
+  to: InlineTextHistorySelection
 }
 
-/** Restore the selected words and repaint their branch when revisiting a formatting edit. */
-export function createInlineMarkHistory() {
+/** Restore the editing selection and repaint its branch when revisiting a structural text edit. */
+export function createInlineTextHistory() {
   const undo = new WeakMap<ComponentNode, Transition>()
   const redo = new WeakMap<ComponentNode, Transition>()
   return {
@@ -22,8 +22,8 @@ export function createInlineMarkHistory() {
       before: ComponentNode,
       after: ComponentNode,
       changedId: string,
-      from: MarkSelection,
-      to: MarkSelection,
+      from: InlineTextHistorySelection,
+      to: InlineTextHistorySelection,
     ) {
       const replaced = redo.get(before)?.tree.deref()
       if (replaced) undo.delete(replaced)

@@ -2,6 +2,7 @@ import { createI18n, type ComponentNode } from '@cluion/sigil-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createPageLinksPanel } from '../src/page-links.js'
 import { pageTargets } from '../src/link-destination.js'
+import { collectPageLinkTargets } from '../src/page-link-targets.js'
 
 const cleanups: Array<() => void> = []
 afterEach(() => {
@@ -53,6 +54,40 @@ function mount(doc: ComponentNode, options?: Parameters<typeof createPageLinksPa
 }
 
 describe('匯出快照的頁面連結', () => {
+  it('compares destination visibility against the actual source or its shared link', () => {
+    const photo: ComponentNode = { id: 'photo', type: 'image', hiddenOn: ['mobile'] }
+    const doc = root([
+      { ...link('cover', '#schedule'), children: [photo] },
+      {
+        ...target('schedule', 'schedule'),
+        responsiveStyles: { mobile: { display: 'none' } },
+      },
+      {
+        id: 'raw-hidden',
+        type: 'section',
+        attributes: { style: 'visibility: hidden' },
+        children: [
+          target('raw-target', 'raw-target'),
+          { ...target('shown-child', 'shown-child'), style: { visibility: 'visible' } },
+        ],
+      },
+      {
+        id: 'heading',
+        type: 'text',
+        tagName: 'h2',
+        content: 'Another schedule',
+        hiddenOn: ['desktop'],
+      },
+    ])
+    expect(collectPageLinkTargets(doc, 'photo').unavailableOn('schedule')).toEqual([])
+    const picker = collectPageLinkTargets(doc, 'photo', undefined, 'cover')
+    expect(picker.unavailableOn('schedule')).toEqual(['mobile'])
+    expect(picker.unavailableOn('raw-target')).toEqual(['desktop', 'tablet', 'mobile'])
+    expect(picker.unavailableOn('shown-child')).toEqual([])
+    expect(picker.newHeadings.has('heading')).toBe(true)
+    expect(picker.unavailableOn('heading')).toEqual(['desktop'])
+  })
+
   it('只略過在所有裝置都看不到的來源和目的地，包括父子隱藏設定的組合', () => {
     const doc = root([
       link('public', '#never'),

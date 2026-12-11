@@ -111,55 +111,211 @@ export interface PasteOrigin {
   column: number
 }
 
-export function planRangePaste(draft: DataTableDraft, rows: string[][], origin: PasteOrigin) {
-  const { row, column } = origin
-  const columns = draft.headers.length
-  if (!Number.isInteger(row) || row < 0 || row > draft.rows.length) {
-    return { ok: false, reason: 'startRow', limit: draft.rows.length + 1 } as const
-  }
-  const lastColumn = column + rows[0]!.length - 1
-  if (!Number.isInteger(column) || column < 0 || lastColumn >= columns) {
-    return { ok: false, reason: 'tooWide', available: Math.max(0, columns - column) } as const
-  }
-  const lastRow = row + rows.length - 1
-  const addedRows = Math.max(0, lastRow + 1 - draft.rows.length)
+function validStartRow(draft: DataTableDraft, row: number) {
+  return Number.isInteger(row) && row >= 0 && row <= draft.rows.length
+}
+
+function startRowError(draft: DataTableDraft) {
+  return { ok: false, reason: 'startRow', limit: draft.rows.length + 1 } as const
+}
+
+function planCells(
+  draft: DataTableDraft,
+  source: string[][],
+  destinationRows: number[],
+  columns: number[],
+  keepBlanks = false,
+) {
+  const rows = keepBlanks
+    ? source.map((cells, index) =>
+        cells.map(
+          (value, column) =>
+            value || (draft.rows[destinationRows[index]!]?.cells[columns[column]!] ?? ''),
+        ),
+      )
+    : source
+  let addedRows = 0
   let changed = 0
   let cleared = 0
   for (const [offset, cells] of rows.entries()) {
-    const previous = draft.rows[row + offset]
-    if (!previous) break
-    for (const [offset, value] of cells.entries()) {
-      if (previous.cells[column + offset] === value) continue
+    const previous = draft.rows[destinationRows[offset]!]
+    if (!previous) {
+      addedRows++
+      continue
+    }
+    for (const [column, value] of cells.entries()) {
+      if (previous.cells[columns[column]!] === value) continue
       changed++
       if (value === '') cleared++
     }
   }
-  return { ok: true, origin, rows, lastRow, lastColumn, addedRows, changed, cleared } as const
+  const origin = { row: destinationRows[0]!, column: columns[0]! }
+  return {
+    ok: true,
+    origin,
+    rows,
+    columns,
+    destinationRows,
+    lastRow: destinationRows.at(-1)!,
+    lastColumn: columns.at(-1)!,
+    addedRows,
+    changed,
+    cleared,
+  } as const
 }
 
-export function useRangePaste(
+export function planRangePaste(draft: DataTableDraft, rows: string[][], origin: PasteOrigin) {
+  const { row, column } = origin
+  if (!validStartRow(draft, row)) return startRowError(draft)
+  const count = rows[0]!.length
+  if (!Number.isInteger(column) || column < 0 || column + count > draft.headers.length) {
+    return {
+      ok: false,
+      reason: 'tooWide',
+      available: Math.max(0, draft.headers.length - column),
+    } as const
+  }
+  return planCells(
+    draft,
+    rows,
+    rows.map((_, offset) => row + offset),
+    Array.from({ length: count }, (_, offset) => column + offset),
+  )
+}
+
+export function matchPasteColumns(headers: readonly string[], draft: DataTableDraft) {
+  const normalize = (name: string) => name.normalize('NFKC').trim().toLowerCase()
+  const keys = headers.map(normalize)
+  const inputCounts = new Map<string, number>()
+  for (const key of keys) inputCounts.set(key, (inputCounts.get(key) ?? 0) + 1)
+  const targets = new Map<string, number | null>()
+  for (const [index, header] of draft.headers.entries()) {
+    const key = normalize(header.text)
+    if (key) targets.set(key, targets.has(key) ? null : index)
+  }
+  return keys.map((key) => (inputCounts.get(key) === 1 ? (targets.get(key) ?? null) : null))
+}
+
+function mappedPasteColumns(draft: DataTableDraft, mapping: readonly (number | null)[]) {
+  const columns = mapping.flatMap((column, source) => (column === null ? [] : [{ column, source }]))
+  if (!columns.length) return { ok: false, reason: 'noMapping' } as const
+  const assigned = new Set<number>()
+  for (const { column } of columns) {
+    if (!Number.isInteger(column) || column < 0 || column >= draft.headers.length)
+      return { ok: false, reason: 'noMapping' } as const
+    if (assigned.has(column)) return { ok: false, reason: 'duplicateMapping' } as const
+    assigned.add(column)
+  }
+  columns.sort((a, b) => a.column - b.column)
+  return { ok: true, columns } as const
+}
+
+export function planMappedPaste(
   draft: DataTableDraft,
-  plan: Extract<ReturnType<typeof planRangePaste>, { ok: true }>,
+  rows: string[][],
+  row: number,
+  mapping: readonly (number | null)[],
+  keepBlanks: boolean,
+) {
+  if (!validStartRow(draft, row)) return startRowError(draft)
+  const mapped = mappedPasteColumns(draft, mapping)
+  if (!mapped.ok) return mapped
+  const { columns } = mapped
+  return planCells(
+    draft,
+    rows.map((cells) => columns.map(({ source }) => cells[source]!)),
+    rows.map((_, offset) => row + offset),
+    columns.map(({ column }) => column),
+    keepBlanks,
+  )
+}
+
+type SkippedPasteRow = 'emptyKey' | 'duplicateSourceKey' | 'duplicateDestinationKey' | 'missingKey'
+
+export type KeyedPasteMatch = { source: number; key: string } & (
+  { row: number } | { reason: SkippedPasteRow }
+)
+
+export function planKeyedPaste(
+  draft: DataTableDraft,
+  rows: string[][],
+  keyColumn: number,
+  mapping: readonly (number | null)[],
+  keepBlanks: boolean,
+) {
+  const mapped = mappedPasteColumns(draft, mapping)
+  if (!mapped.ok) return mapped
+  const keySource = mapping.indexOf(keyColumn)
+  if (keySource < 0) return { ok: false, reason: 'keyNotMapped' } as const
+  const columns = mapped.columns.filter(({ column }) => column !== keyColumn)
+  if (!columns.length) return { ok: false, reason: 'noKeyUpdates' } as const
+
+  const values = rows.map((cells) => cells[keySource]!.trim())
+  const sourceCounts = new Map<string, number>(),
+    destinations = new Map<string, number | null>()
+  for (const key of values) sourceCounts.set(key, (sourceCounts.get(key) ?? 0) + 1)
+  for (const [row, entry] of draft.rows.entries()) {
+    const key = entry.cells[keyColumn]!.trim()
+    if (key) destinations.set(key, destinations.has(key) ? null : row)
+  }
+  const matches = values.map((key, source): KeyedPasteMatch => {
+    const entry = { source, key }
+    if (!key) return { ...entry, reason: 'emptyKey' }
+    if (sourceCounts.get(key)! > 1) return { ...entry, reason: 'duplicateSourceKey' }
+    const row = destinations.get(key)
+    if (row === null) return { ...entry, reason: 'duplicateDestinationKey' }
+    if (row === undefined) return { ...entry, reason: 'missingKey' }
+    return { ...entry, row }
+  })
+  const matched = matches.filter((entry) => 'row' in entry)
+  const updates = matched.filter(({ row, source }) =>
+    columns.some(({ column, source: sourceColumn }) => {
+      const value = rows[source]![sourceColumn]!
+      return (!keepBlanks || value !== '') && draft.rows[row]!.cells[column] !== value
+    }),
+  )
+  const plan = updates.length
+    ? planCells(
+        draft,
+        updates.map(({ source }) => columns.map(({ source: column }) => rows[source]![column]!)),
+        updates.map(({ row }) => row),
+        columns.map(({ column }) => column),
+        keepBlanks,
+      )
+    : undefined
+  return { ok: true, matches, plan, matched: matched.length } as const
+}
+
+export function useCellPaste(
+  draft: DataTableDraft,
+  plan: ReturnType<typeof planCells>,
 ): DataTableDraft {
-  const rows = draft.rows.slice()
+  let rows: DataTableDraft['rows'] | undefined
   for (const [offset, values] of plan.rows.entries()) {
-    const index = plan.origin.row + offset
-    const previous = rows[index]
-    if (previous && values.every((value, i) => value === previous.cells[plan.origin.column + i]))
-      continue
+    const index = plan.destinationRows[offset]!
+    const previous = draft.rows[index]
+    if (previous && values.every((value, i) => value === previous.cells[plan.columns[i]!])) continue
     const cells = previous?.cells.slice() ?? draft.headers.map(() => '')
-    for (const [i, value] of values.entries()) cells[plan.origin.column + i] = value
+    for (const [i, value] of values.entries()) cells[plan.columns[i]!] = value
+    rows ??= draft.rows.slice()
     rows[index] = { ...previous, cells }
   }
-  return { ...draft, rows }
+  return rows ? { ...draft, rows } : draft
 }
 
 export function useTablePaste(
   draft: DataTableDraft,
   pasted: Extract<TablePaste, { ok: true }>,
 ): DataTableDraft {
+  if (
+    pasted.headers.length === draft.headers.length &&
+    pasted.rows.length === draft.rows.length &&
+    pasted.headers.every((text, i) => text === draft.headers[i]!.text) &&
+    pasted.rows.every((cells, i) => cells.every((text, j) => text === draft.rows[i]!.cells[j]))
+  )
+    return draft
   return {
-    caption: draft.caption,
+    ...draft,
     headers: pasted.headers.map((text, i) => ({ ...draft.headers[i], text })),
     rows: pasted.rows.map((cells, i) => ({ ...draft.rows[i], cells })),
   }

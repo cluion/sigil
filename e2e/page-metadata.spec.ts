@@ -79,7 +79,33 @@ for (const touch of [false, true]) {
       const preview = metadata.getByRole('region', { name: '分享卡片預覽', exact: true })
       expect(loads).toBe(0)
       await use(button(preview, '查看分享圖片'))
-      await expect(preview.getByRole('img', { name: '米色背景上的版畫作品' })).toBeVisible()
+      const photo = preview.getByRole('img', { name: '米色背景上的版畫作品' })
+      const imageView = preview.getByRole('combobox', { name: '圖片檢視', exact: true })
+      await expect(photo).toBeVisible()
+      await expect(imageView).toHaveValue('wide')
+      if (!touch) await expect(imageView).toBeFocused()
+      await expect(preview.getByText('原圖 96 × 48 px', { exact: true })).toBeVisible()
+      const ratio = () =>
+        photo.evaluate((element) => {
+          const { width, height } = element.getBoundingClientRect()
+          return width / height
+        })
+      await expect.poll(ratio).toBeCloseTo(1.91, 2)
+      await imageView.selectOption('square')
+      await expect(photo).toHaveCSS('object-fit', 'cover')
+      await expect.poll(ratio).toBeCloseTo(1, 2)
+      await expect(photo).toBeInViewport({ ratio: 0.98 })
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('share-image-square-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await imageView.selectOption('original')
+      await expect(photo).toHaveCSS('object-fit', 'contain')
+      await expect.poll(ratio).toBeCloseTo(2, 2)
+      expect(loads).toBe(1)
+      await expect(image).toHaveValue(imageUrl)
       await expect(preview).toContainText('版畫 & 報名')
       await expect(preview).toContainText(published)
       await expect(apply).toBeInViewport({ ratio: 1 })

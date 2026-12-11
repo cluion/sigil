@@ -243,6 +243,7 @@ export function createLayoutGapField(
       element: el,
       property: axis + '-gap',
       label: axisTitle(axis),
+      readValue: () => readLayoutGap(current, device, axis),
       reveal: () => {
         if (fields.hidden) show(true)
         return controls[index]?.input

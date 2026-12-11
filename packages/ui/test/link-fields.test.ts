@@ -1,11 +1,31 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createEngine, findNode, renameHtmlAnchor, type ComponentNode } from '@cluion/sigil-core'
 import { createInspector, type InspectorOptions } from '../src/inspector.js'
+import { previewWebDestination } from '../src/link-destination.js'
 import { createLinkFields, isNativeLink } from '../src/link-fields.js'
 import { createPropsPanel } from '../src/props.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => cleanups.splice(0).forEach((cleanup) => cleanup()))
+
+it('offers a preview tab only for a valid web URL or a path with a public origin', () => {
+  const published = 'https://published.example/workshop'
+  expect(previewWebDestination('https://tickets.example/new')).toBe('https://tickets.example/new')
+  expect(previewWebDestination('/schedule#morning', published)).toBe(
+    'https://published.example/schedule#morning',
+  )
+  expect(previewWebDestination('/schedule')).toBeUndefined()
+  expect(previewWebDestination('/schedule', '/workshop')).toBeUndefined()
+  for (const href of [
+    '//tickets.example',
+    'mailto:team@example.org',
+    'tel:123',
+    '#morning',
+    'https://user@tickets.example',
+  ]) {
+    expect(previewWebDestination(href, published)).toBeUndefined()
+  }
+})
 
 function setup(
   extra: ComponentNode[] = [],

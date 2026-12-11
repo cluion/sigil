@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
+import { responsiveImageSourceMedia } from '@cluion/sigil-core'
 import { pathToFileURL } from 'node:url'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
 import { registrationCardPage } from './copy-destination'
@@ -10,6 +11,55 @@ import { enforcedPolicy } from './security-policy'
 import { expectSessionLayout, workshopSessions } from './responsive-wrap'
 
 const canvas = (page: Page) => page.frameLocator('iframe[title="編輯畫布"]')
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 匯出原始碼' : '匯出原始碼鍵盤操作', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 740 }, hasTouch: touch })
+
+    test('完整 HTML 原始碼與下載檔一致，切回片段可檢視原始網址', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const button = (owner: Page | Locator, name: string) =>
+        owner.getByRole('button', { name, exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/activity/')
+      if (touch) await use(button(page, '更多工具'))
+      await use(button(page, '匯出'))
+      const exporter = page.getByRole('dialog', { name: '匯出 HTML', exact: true })
+      await use(exporter.getByText('HTML 原始碼', { exact: true }))
+      const format = exporter.getByRole('combobox', { name: 'HTML 格式', exact: true })
+      const fragment = exporter.getByRole('textbox', { name: 'HTML 片段', exact: true })
+      const originalFragment = await fragment.inputValue()
+      expect(originalFragment).toContain('workshop-printmaking.webp')
+      await format.selectOption('page')
+      await expect(button(exporter, '複製完整 HTML')).toBeEnabled()
+      const full = exporter.getByRole('textbox', { name: '完整 HTML', exact: true })
+      await expect(full).toHaveValue(/^<!doctype html>/)
+      await expect(full).toBeInViewport({ ratio: 0.35 })
+      await expect(exporter.getByText(/目前使用原始資源網址/)).toBeVisible()
+      const filename = exporter.getByRole('textbox', { name: '下載檔名', exact: true })
+      await filename.fill('完整網頁核對')
+      const pending = page.waitForEvent('download')
+      await use(button(exporter, '下載 .html'))
+      const download = await pending
+      expect(download.suggestedFilename()).toBe('完整網頁核對.html')
+      const file = await readFile((await download.path())!, 'utf8')
+      expect(file).toContain('data:image/webp;base64,')
+      await expect(exporter.getByText('顯示最近一次下載的 完整網頁核對.html。')).toBeVisible()
+      expect(await full.inputValue()).toBe(file)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('export-html-source-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await format.selectOption('fragment')
+      expect(await fragment.inputValue()).toBe(originalFragment)
+      await expect(button(exporter, '複製')).toBeEnabled()
+      if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 // Check the painted text after ancestor clipping, including a drawer transition or line clamp.
 async function highlightedTextIsVisible(highlight: Locator): Promise<boolean> {
@@ -76,7 +126,7 @@ async function pasteCanvasClipboard(
 async function dragCanvasFiles(
   target: Locator,
   stage: 'hover' | 'drop',
-  side: 'before' | 'after',
+  side: 'before' | 'after' | 'center',
   files: ClipboardFile[],
 ) {
   if (stage === 'hover') await target.scrollIntoViewIfNeeded()
@@ -85,7 +135,12 @@ async function dragCanvasFiles(
       const rect = element.getBoundingClientRect()
       const inset = Math.min(4, rect.height / 4)
       const x = rect.left + rect.width / 2
-      const y = side === 'before' ? rect.top + inset : rect.bottom - inset
+      const y =
+        side === 'center'
+          ? rect.top + rect.height / 2
+          : side === 'before'
+            ? rect.top + inset
+            : rect.bottom - inset
       const frame = window.frameElement as HTMLIFrameElement
       const box = frame.getBoundingClientRect()
       const scaleX = box.width / frame.offsetWidth
@@ -2980,6 +3035,121 @@ for (const unavailable of ['拒絕存取', '草稿格式損壞'] as const) {
   })
 }
 
+test('單張圖片拖到畫布圖片中央可核對換圖並復原', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const image = canvas(page).locator('img[data-sigil-id="activity-image"]')
+  const original = await image.getAttribute('src')
+  const alt = await image.getAttribute('alt')
+  const files = [
+    { name: photoFile.name, type: photoFile.mimeType, bytes: photoFile.buffer.toString('base64') },
+  ]
+  const marker = page.locator('.sigil-image-drop-line')
+  await dragCanvasFiles(image, 'hover', 'before', files)
+  await expect(marker).toBeVisible()
+  await expect(marker).not.toHaveAttribute('data-replace')
+  await dragCanvasFiles(image, 'hover', 'center', [...files, { ...files[0]!, name: '另一張.png' }])
+  await expect(marker).not.toHaveAttribute('data-replace')
+  const picker = page.getByRole('dialog', { name: /^更換「.*」的圖片$/ })
+  const upload = picker.getByRole('button', { name: '上傳所列圖片', exact: true })
+  async function drop() {
+    await dragCanvasFiles(image, 'hover', 'center', files)
+    await expect(marker).toHaveAttribute('data-replace', '')
+    await expect(page.locator('.sigil-image-drop-label')).toHaveText(/^更換「.*」的圖片$/)
+    await dragCanvasFiles(image, 'drop', 'center', files)
+    await expect(marker).toBeHidden()
+    await expect(upload).toBeFocused()
+    await expect(image).toHaveAttribute('src', original!)
+  }
+  await drop()
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('drop-replacement-review.png') })
+  await page.keyboard.press('Escape')
+  await expect(picker).toBeHidden()
+  const undo = page.getByRole('button', { name: '復原', exact: true })
+  await expect(undo).toBeDisabled()
+  await drop()
+  await upload.click()
+  const batch = picker.locator('.sigil-media-batch-row').filter({ hasText: photoFile.name })
+  await expect(batch).toHaveAttribute('data-upload-state', 'done')
+  await expect(image).toHaveAttribute('src', original!)
+  await batch.getByRole('button', { name: '查看大圖 ' + photoFile.name, exact: true }).click()
+  await picker.getByRole('button', { name: '使用這張圖片', exact: true }).click()
+  await expect(picker).toBeHidden()
+  await expect(image).toHaveJSProperty('naturalWidth', 3)
+  await expect(image).toHaveAttribute('alt', alt!)
+  await undo.click()
+  await expect(image).toHaveAttribute('src', original!)
+  await expect(undo).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('SDK 窄版可拖入新照片並只更換目前顯示的手機圖源', async ({ page }, info) => {
+  await page.setViewportSize({ width: 320, height: 760 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?responsive-source&canvas-upload&sections')
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  const image = frame.locator('img[data-sigil-id="art-photo"]')
+  const source = frame.locator('source[data-sigil-id="small-cover-source"]')
+  const files = [
+    { name: photoFile.name, type: photoFile.mimeType, bytes: photoFile.buffer.toString('base64') },
+  ]
+  const marker = page.locator('.sigil-image-drop-line')
+  await page.getByRole('button', { name: 'Mobile', exact: true }).click()
+  await page.getByRole('combobox', { name: 'Editing zoom', exact: true }).selectOption('fit')
+  const original = await image.getAttribute('src')
+  const originalMobile = await source.getAttribute('srcset')
+  await dragCanvasFiles(image, 'hover', 'center', files)
+  await expect(marker).not.toHaveAttribute('data-replace')
+  await page.evaluate((media) => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    const cover = engine.getTree().children?.find(({ id }) => id === 'art-directed-cover')
+    const [mobile, image] = cover?.children ?? []
+    engine.update(cover!.id, {
+      children: [
+        {
+          ...mobile!,
+          type: 'section',
+          attributes: { ...mobile!.attributes, media, 'data-mobile-image': 'v1' },
+        },
+        image!,
+      ],
+    })
+  }, responsiveImageSourceMedia.mobile)
+  await dragCanvasFiles(image, 'hover', 'center', files)
+  await expect(marker).toHaveAttribute('data-replace', '')
+  await expect(page.locator('.sigil-image-drop-label')).toHaveText(
+    'Replace mobile image “Responsive cover”',
+  )
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('drop-mobile-source-marker-320.png') })
+  await dragCanvasFiles(image, 'drop', 'center', files)
+  const picker = page.getByRole('dialog', {
+    name: 'Replace mobile image “Responsive cover”',
+    exact: true,
+  })
+  const host = page.locator('html')
+  await expect(host).not.toHaveAttribute('data-canvas-uploads')
+  await picker.getByRole('button', { name: 'Upload listed images', exact: true }).click()
+  await expect(host).toHaveAttribute('data-canvas-uploads', '1')
+  await expect(source).toHaveAttribute('srcset', originalMobile!)
+  await picker
+    .locator('.sigil-media-batch-row')
+    .getByRole('button', { name: 'View full image ' + photoFile.name, exact: true })
+    .click()
+  const apply = picker.getByRole('button', { name: 'Use image', exact: true })
+  await expect(apply).toBeEnabled()
+  await apply.click()
+  await expect(picker).toBeHidden()
+  await expect(source).toHaveAttribute('srcset', /#upload-1$/)
+  await expect(image).toHaveAttribute('src', original!)
+  await expect(image).toHaveAttribute('alt', 'Workshop artwork')
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  await expect(source).toHaveAttribute('srcset', originalMobile!)
+  expect(errors).toEqual([])
+})
+
 test('從畫布拖曳圖片可檢查落點、取消或確認插入', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)
@@ -4235,8 +4405,19 @@ test.describe('本機活動頁觸控', () => {
     await expect(settings.getByRole('textbox', { name: '元件內部 ID', exact: true })).toHaveValue(
       'activity-hero',
     )
-    await settings.getByRole('textbox', { name: 'class', exact: true }).fill('workshop-hero')
+    await settings.getByRole('textbox', { name: '類別名稱', exact: true }).fill('workshop-hero')
+    await settings.getByRole('button', { name: '套用類別', exact: true }).tap()
     await expect(hero).toHaveClass('workshop-hero')
+    await settings.getByText('重用本頁類別', { exact: true }).tap()
+    await settings
+      .getByRole('button', { name: '查找使用類別 workshop-hero 的圖層', exact: true })
+      .tap()
+    const classSearch = settings.getByRole('searchbox', { name: '搜尋圖層', exact: true })
+    await expect(classSearch).toBeFocused()
+    await expect(classSearch).toHaveValue('class:workshop-hero')
+    await expect(settings.locator('[data-layer-result="activity-hero"]')).toBeVisible()
+    await expect(hero).toHaveAttribute('data-sigil-selected', '1')
+    await settings.getByRole('button', { name: '元件設定', exact: true }).tap()
     await trigger.tap()
     await dialog.getByRole('button', { name: '關閉', exact: true }).tap()
     await expect(trigger).toBeFocused()
@@ -4727,7 +4908,7 @@ test.describe('本機活動頁觸控', () => {
       })
     await search.fill('藍色與橙色')
     await expect(drawer.getByRole('button', { name: /活動圖片/ })).toBeVisible()
-    await drawer.getByRole('button', { name: '清除搜尋', exact: true }).tap()
+    await drawer.getByRole('button', { name: '清除關鍵字', exact: true }).tap()
     await expect(search).toHaveValue('')
     await expect(search).toBeFocused()
     await expect(tabs).toBeHidden()
@@ -4759,7 +4940,7 @@ test.describe('本機活動頁觸控', () => {
     await expect(search).toHaveValue('油墨滾筒')
     await expect(result).toBeFocused()
     await expect(highlight).toHaveText('油墨滾筒')
-    await drawer.getByRole('button', { name: '清除搜尋', exact: true }).tap()
+    await drawer.getByRole('button', { name: '清除關鍵字', exact: true }).tap()
     await expect(drawer.getByRole('treeitem', { name: '工具說明', exact: true })).toHaveAttribute(
       'aria-selected',
       'true',

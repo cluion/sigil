@@ -2,10 +2,12 @@ import {
   createId,
   findNode,
   findParent,
+  matchShortcut,
   type Engine,
   type EngineEvent,
   type ComponentNode,
   type I18n,
+  type PageLinkCatalog,
   type Patch,
   type ReactiveI18n,
   type ResponsiveDevice,
@@ -15,6 +17,7 @@ import { subscribeLocale, uiText } from './i18n.js'
 import { createLayerRenameForm } from './layer-rename.js'
 import { createLayerDrag, type LayerDropTarget, type StartLayerMove } from './layer-drag.js'
 import { createLayerBatch, type LayerSelection } from './layer-batch.js'
+import { createLayerComparePicker } from './layer-compare-picker.js'
 import type { ColorPins } from './color-pins.js'
 import type { LayerClipboard } from './layer-clipboard.js'
 import {
@@ -23,7 +26,7 @@ import {
   type LayerSearchViewport,
   type SavedLayerSearchCommand,
 } from './layer-search.js'
-import { createHeadingOutline } from './heading-outline.js'
+import { createHeadingOutline, type HeadingOutlineReorderRequest } from './heading-outline.js'
 import { findComponentPath } from './component-path.js'
 import {
   componentDisplayName,
@@ -32,14 +35,35 @@ import {
 } from './component-name.js'
 import { attribute } from './link-destination.js'
 import type { CommandPaletteItem } from './command-palette.js'
-import { someChangedChild, sameOwnFields, singleChangedNode } from './single-changed-node.js'
+import {
+  someChangedChild,
+  sameOwnFields,
+  singleChangedNode,
+  singleChildChange,
+} from './single-changed-node.js'
 import { inlineSectionChange } from './inline-section-rendering.js'
 import { figureCaptionHistoryChange } from './figure-caption-history.js'
 import type { AcceptsTypographyValue } from './typography.js'
+import type { StyleTransferSnapshot } from './style-transfer-targets.js'
 import type { FocusedLayerBranch } from './canvas-layer-branch.js'
+import { normalizeSearchText } from './search-excerpt.js'
 
 type InsertPatch = Extract<Patch, { type: 'insert' }>
 type TreeEvent = Extract<EngineEvent, { type: 'tree' }>
+type LayerBranchScope = {
+  rootId: string
+  id: string
+  expansion: Set<string>
+  previous?: LayerBranchScope
+}
+
+const layerSearchTypingWindow = 900
+
+function normalizeLayerPrefix(value: string): string {
+  return normalizeSearchText(value)
+    .normalize('NFD')
+    .replace(/(\p{Script=Latin})\p{M}+/gu, '$1')
+}
 
 export interface LayersPanelOptions {
   i18n?: I18n
@@ -58,12 +82,15 @@ export interface LayersPanelOptions {
   onActivateHeading?: (id: string, device: ResponsiveDevice) => void
   /** 加入可供讀者點選的頁面目錄。 */
   onInsertTableOfContents?: (trigger: HTMLButtonElement) => void
+  onReorderHeading?: (request: HeadingOutlineReorderRequest) => boolean
   /** 辨識由宿主管理的內容，供圖層名稱、搜尋與標題大綱使用。 */
   richText?: Pick<RichTextResolver, 'supports'>
   /** 選擇結果後保留查詢、已展開的結果頁和目前結果。 */
   preserveSearchOnActivate?: () => boolean
   /** 定位鍵盤焦點所在的搜尋結果，無法顯示時回傳 false。離開傳入 null，確認選取傳入 keepScroll。 */
   onPreviewLayer?: (id: string | null, options?: { keepScroll?: boolean }) => boolean | void
+  /** Highlight a focused or hovered tree row on the canvas without revealing it. */
+  onHighlightLayer?: (id: string | null) => void
   onFocusedBranch?: (branch: FocusedLayerBranch | null) => void
   /** 點選圖層或按 Enter、空白鍵確認選取後觸發。 */
   onActivate?: (id: string) => void
@@ -85,8 +112,10 @@ export interface LayersPanelOptions {
   acceptsImageAttribute?(name: 'src' | 'alt', value: string): boolean
   /** Reuse the workspace's pinned colors in batch appearance. */
   colorPins?: ColorPins
+  readCopiedStyles?: () => StyleTransferSnapshot | undefined
   /** Share copied layers between pages or editor instances. */
   layerClipboard?: LayerClipboard
+  linkPages?: PageLinkCatalog
   /** Start saving the selected layers as a template. */
   saveSelectionAsTemplate?(): void
 }
@@ -108,6 +137,9 @@ export function createLayersPanel(
   revealSelection: () => boolean
   /** Focus a heading in the outline while keeping the canvas selection. */
   revealOutlineSection: (id: string) => boolean
+  canChangeBranchExpansion: (id: string, open: boolean) => boolean
+  /** Change the expansion of a container and its descendants without selecting a layer. */
+  changeBranchExpansion: (id: string, open: boolean) => boolean
   canCollapseOtherBranches: () => boolean
   /** Keep the selected path open and offer to restore the previous expansion. */
   collapseOtherBranches: () => boolean
@@ -120,10 +152,15 @@ export function createLayersPanel(
   canSearchWithin: (id: string) => boolean
   /** 顯示容器內的搜尋結果，保留原查詢與畫布選取。 */
   searchWithin: (id: string) => boolean
+  /** Find an authored CSS class across the page while keeping the canvas selection. */
+  searchClass: (name: string) => boolean
   /** Build palette entries for the current document's saved layer searches. */
   savedSearchCommands: () => readonly SavedLayerSearchCommand[]
   /** Find named layers from the workspace command palette. */
   paletteLayers: () => readonly CommandPaletteItem[]
+  canCompareWithLayer: () => boolean
+  compareWithLayer: (trigger: HTMLElement) => boolean
+  closeLayerComparison: () => void
   /** 將焦點移回目前檢視的控制項，或直接移到其搜尋欄。 */
   focus: (target?: 'previous' | 'search') => void
   /** 面板隱藏時延後更新搜尋與大綱，再次顯示時同步。 */
@@ -193,7 +230,7 @@ export function createLayersPanel(
   let renderedTree = engine.getTree()
   let expanded = initialExpansion(renderedTree)
   let savedExpansion: { rootId: string; branches: Set<string> } | undefined
-  let focusedBranch: { rootId: string; id: string; expansion: Set<string> } | undefined
+  let focusedBranch: LayerBranchScope | undefined
   const rows = new Map<string, HTMLElement>()
   let tabStop: HTMLElement | null = null
   let selectedId = engine.getSelection()
@@ -201,12 +238,26 @@ export function createLayersPanel(
   let lastControl: HTMLElement | null = null
   let lastSearchControl: HTMLElement | null = null
   let pendingSelection = false
+  let highlightedRow: HTMLElement | undefined
+  let highlightSource: 'pointer' | 'focus' | undefined
+  let typing: { prefix: string; lastKeyAt: number } | undefined
+  let keyboardSearchOrigin: { id: string; rootId: string } | undefined
   const doc = container.ownerDocument
   let picking = false
   let destroyed = false
   let editing:
     | { id: string; selection: string | null; form: ReturnType<typeof createLayerRenameForm> }
     | undefined
+  const layerComparison = createLayerComparePicker({
+    engine,
+    i18n: opts?.i18n,
+    richText: opts?.richText,
+    acceptsStyleDeclaration: opts?.acceptsStyleDeclaration,
+    canvasDocument: () => opts?.getCanvasDocument?.(),
+    device: () => opts?.getDevice?.() ?? 'desktop',
+    items: paletteLayers,
+    canChoose: () => !destroyed && !editing && !picking,
+  })
   let returnPoint:
     | {
         outline: boolean
@@ -230,11 +281,18 @@ export function createLayersPanel(
   branchBar.className = 'sigil-layer-branch-scope'
   branchBar.hidden = true
   const branchLabel = doc.createElement('span')
+  const branchActions = doc.createElement('div')
+  branchActions.className = 'sigil-layer-branch-actions'
+  const backToBranch = doc.createElement('button')
+  backToBranch.type = 'button'
+  backToBranch.className = 'sigil-btn'
+  backToBranch.hidden = true
   const exitBranch = doc.createElement('button')
   exitBranch.type = 'button'
   exitBranch.className = 'sigil-btn'
   exitBranch.setAttribute('aria-keyshortcuts', 'Escape')
-  branchBar.append(branchLabel, exitBranch)
+  branchActions.append(backToBranch, exitBranch)
+  branchBar.append(branchLabel, branchActions)
   const picker = doc.createElement('button')
   picker.type = 'button'
   picker.className = 'sigil-btn sigil-layer-rename-picker'
@@ -247,8 +305,20 @@ export function createLayersPanel(
   const controlStyles = doc.createElement('style')
   controlStyles.textContent = `
 .sigil-layers-panel .sigil-layer-label { overflow:hidden;white-space:nowrap;text-overflow:ellipsis; }
-.sigil-layer-search-controls {gap:4px;}
-.sigil-layer-search-field {position:relative;display:flex;flex:1;min-inline-size:0;}
+.sigil-layer-search {--layer-search-control-size:32px;}
+:is(.sigil-app--compact,.sigil-sdk-panels[data-compact]) .sigil-layer-search {--layer-search-control-size:44px;}
+@media(pointer:coarse) {.sigil-layer-search {--layer-search-control-size:44px;}}
+.sigil-layer-search-controls {container:sigil-layer-controls / inline-size;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:4px;}
+.sigil-layer-search-field {
+  position:relative;display:flex;flex:1 1 10rem;min-inline-size:min(100%,10rem);
+}
+.sigil-layer-search-field > .sigil-layer-search-clear {
+  box-sizing:border-box;position:absolute;inset-block:0;inset-inline-end:0;
+  inline-size:var(--layer-search-control-size);padding:0;
+}
+.sigil-layer-search-field:has(> .sigil-layer-search-clear:not([hidden])) > .sigil-layer-search-input {
+  padding-inline-end:var(--layer-search-control-size);
+}
 .sigil-layer-search-disclosure {flex:none;min-inline-size:44px;min-block-size:44px;white-space:nowrap;}
 .sigil-layer-search-disclosure[hidden],.sigil-layer-search-options[hidden] {display:none;}
 .sigil-layer-search-disclosure[data-active-filters] {font-weight:700;color:var(--sigil-color-accent,#4338ca);}
@@ -259,13 +329,25 @@ export function createLayersPanel(
 }
 .sigil-layer-active-filters .sigil-btn:focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;}
 .sigil-layer-search-options {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sigil-space-2,6px);min-inline-size:0;}
+.sigil-layer-search-reset-filters:not([hidden]) {
+  justify-self:start;min-block-size:var(--layer-search-control-size);max-inline-size:100%;
+  white-space:normal;text-align:start;overflow-wrap:anywhere;
+}
 .sigil-layer-search-filters {
-  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);align-items:end;gap:4px 8px;
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));align-items:end;gap:6px 8px;
 }
 .sigil-layer-search-filters .sigil-layer-search-filter {
-  display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-inline-size:0;
+  position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:4px;min-inline-size:0;
 }
-.sigil-layer-search-filters .sigil-layer-search-filter > select {inline-size:100%;min-inline-size:0;}
+.sigil-layer-search-filters .sigil-layer-search-filter > select {
+  appearance:none;inline-size:100%;min-inline-size:0;block-size:var(--layer-search-control-size);
+  padding-inline:6px 22px;
+}
+.sigil-layer-search-filters > label::after {
+  content:'';position:absolute;inset-inline-end:9px;inset-block-end:calc(var(--layer-search-control-size)/2 - 2px);
+  pointer-events:none;inline-size:6px;block-size:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;
+  transform:rotate(45deg);
+}
 :is(.sigil-app,.sigil-sdk) .sigil-layers-panel :is([data-layer-action=visibility],[data-layer-action=lock]) {
   position:relative;font-size:0;
 }
@@ -366,13 +448,36 @@ export function createLayersPanel(
   border-radius:6px;background:var(--sigil-color-surface-2,#f1f5f9);}
 .sigil-theme-dark .sigil-layer-branch-scope {background:var(--sigil-color-surface-2,#27364a);}
 .sigil-layer-branch-scope span {flex:1 1 8rem;min-inline-size:0;overflow-wrap:anywhere;}
-.sigil-layer-branch-scope button {min-block-size:32px;}
+.sigil-layer-branch-actions {display:flex;flex-wrap:wrap;gap:6px;max-inline-size:100%;}
+.sigil-layer-branch-scope button {min-block-size:32px;max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;}
+.sigil-layer-branch-scope button[hidden] {display:none;}
 @media(pointer:coarse),(max-width:900px){.sigil-layer-branch-scope button {min-block-size:44px;}}
 @media(pointer:coarse),(max-width:900px){ .sigil-layer-restore-branches { min-height:44px; min-width:44px; } }
 .sigil-layer-reveal-back[hidden] { display:none; }
 .sigil-layer-reveal-back:not([hidden]) { position:sticky; inset-block-start:0; z-index:1; flex:none; min-height:32px; max-width:100%; padding-inline:8px; color:var(--sigil-color-text,var(--layer-text,CanvasText)); background:var(--sigil-color-surface,var(--layer-surface,Canvas)); cursor:pointer; }
 @media(pointer:coarse),(max-width:900px){.sigil-layer-reveal-back:not([hidden]) { min-height:44px; }}
 .sigil-heading-outline-label {min-width:0;overflow-wrap:anywhere;}
+.sigil-heading-outline .sigil-heading-outline-controls {
+  display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;
+}
+.sigil-heading-outline .sigil-heading-outline-controls > .sigil-heading-outline-search {
+  width:100%;min-width:0;padding-inline:8px 28px;
+}
+.sigil-heading-outline .sigil-heading-outline-back {grid-column:1 / -1;justify-self:start;}
+.sigil-heading-outline-filter-toggle {min-height:32px;padding-inline:6px;}
+.sigil-heading-outline-result-header {display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;}
+.sigil-heading-outline-result-header > .sigil-heading-outline-status {flex:1 1 6rem;min-inline-size:0;}
+.sigil-heading-outline-result-header[data-reordering] > .sigil-heading-outline-status {flex-basis:100%;}
+.sigil-heading-outline-reorder:not([hidden]) {min-block-size:32px;max-inline-size:100%;}
+.sigil-heading-outline-reorder[aria-pressed=true] {
+  color:var(--sigil-color-accent,#4338ca);
+  background:var(--sigil-color-accent-soft,#eef2ff);
+  border-color:var(--sigil-color-accent,#4338ca);font-weight:700;
+}
+.sigil-heading-outline-reorder:focus-visible {
+  outline:2px solid var(--sigil-color-focus,var(--layer-focus,Highlight));outline-offset:-2px;
+}
+.sigil-heading-outline-controls > [hidden] {display:none;}
 .sigil-heading-outline-filters:not([hidden]) {
   display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,6rem),1fr));gap:6px 8px;flex:none;
   --outline-filter-height:32px;
@@ -389,6 +494,8 @@ export function createLayersPanel(
 }
 @media (pointer:coarse),(max-width:600px) {
   .sigil-heading-outline-filters:not([hidden]) {--outline-filter-height:44px;}
+  .sigil-heading-outline-filter-toggle {min-height:44px;}
+  .sigil-heading-outline-reorder:not([hidden]) {min-block-size:44px;}
   .sigil-heading-outline .sigil-heading-outline-filters select {font-size:16px;}
 }
 .sigil-heading-outline-filters > label::after {
@@ -454,7 +561,43 @@ export function createLayersPanel(
 .sigil-layer-saved-rename:not([hidden]) { display:grid; gap:4px; margin-block:8px; }
 .sigil-layer-saved-rename input { min-inline-size:0; width:100%; min-block-size:44px; }
 .sigil-layer-saved-rename > div { display:flex; flex-wrap:wrap; gap:4px; }
-.sigil-layer-search-source-result {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:4px;}
+.sigil-layer-search-result-row {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:8px;}
+.sigil-layer-search-result-with-thumb {grid-template-columns:44px minmax(0,1fr);align-items:start;gap:8px;}
+.sigil-layer-search-result-copy {display:grid;min-inline-size:0;}
+.sigil-layer-search .sigil-layer-search-result-with-thumb .sigil-layer-search-heading {
+  display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 6px;
+}
+.sigil-layer-search-thumb {
+  display:grid;place-items:center;position:relative;overflow:hidden;box-sizing:border-box;
+  inline-size:44px;block-size:44px;border-radius:6px;
+  color:var(--sigil-color-muted,#475569);border:1px solid var(--sigil-color-border,#cbd5e1);
+  background:var(--sigil-color-surface-2,#f1f5f9);
+}
+.sigil-layer-search-thumb:not([data-ready])::before {
+  content:'';inline-size:18px;block-size:14px;border:1.5px solid currentColor;border-radius:3px;
+  background:radial-gradient(circle at 5px 4px,currentColor 1px,transparent 1.5px);
+}
+.sigil-layer-search-thumb:not([data-ready])::after {
+  content:'';position:absolute;inline-size:14px;block-size:8px;inset-block-start:17px;
+  background:currentColor;clip-path:polygon(0 100%,30% 35%,50% 70%,76% 5%,100% 100%);
+}
+.sigil-layer-search-thumb > canvas {inline-size:100%;block-size:100%;object-fit:contain;pointer-events:none;}
+.sigil-layer-search-result-actions {display:flex;flex-direction:column;align-items:end;gap:8px;}
+.sigil-layer-search-result-actions > .sigil-layer-search-container {
+  position:relative;box-sizing:border-box;inline-size:var(--layer-search-control-size);
+  min-block-size:var(--layer-search-control-size);padding:0;
+}
+.sigil-layer-search-container::before,.sigil-layer-search-container::after {
+  content:'';position:absolute;box-sizing:border-box;pointer-events:none;
+  inset-inline-start:calc(50% - 8px);border:1.5px solid currentColor;
+}
+.sigil-layer-search-container::before {
+  inset-block-start:calc(50% - 4px);inline-size:16px;block-size:11px;border-radius:2px;
+}
+.sigil-layer-search-container::after {
+  inset-block-start:calc(50% - 7px);inline-size:7px;block-size:4px;
+  border-block-end:0;border-radius:2px 2px 0 0;
+}
 .sigil-layer-search-source {max-inline-size:100%;min-block-size:44px;white-space:normal;overflow-wrap:anywhere;}
 .sigil-layer-search-actions:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-block:4px;}
 .sigil-layer-search-actions > button {max-inline-size:100%;min-block-size:36px;white-space:normal;}
@@ -538,6 +681,7 @@ export function createLayersPanel(
   }
   function startRenaming(id: string, pick = false): boolean {
     if (!canRename() || !findNode(engine.getTree(), id)) return false
+    highlightRow()
     if (editing?.id === id) {
       editing.form.focus()
       return true
@@ -591,6 +735,7 @@ export function createLayersPanel(
     return true
   }
   function activate(id: string, revealInTree = false) {
+    keyboardSearchOrigin = undefined
     if (picking) {
       startRenaming(id, true)
       return
@@ -605,6 +750,7 @@ export function createLayersPanel(
         document: container.ownerDocument,
         onReviewHeadingLevels: opts.onReviewHeadingLevels,
         onInsertTableOfContents: opts.onInsertTableOfContents,
+        onReorderHeading: opts.onReorderHeading,
         i18n: opts.i18n,
         richText: opts.richText,
         deviceScope: !!opts.onActivateHeading,
@@ -635,7 +781,10 @@ export function createLayersPanel(
     label: typeLabel,
     startMove: opts?.startMove,
     batchFor: (id) => batch?.batchFor(id),
-    onStart: () => opts?.onPreviewLayer?.(null, { keepScroll: true }),
+    onStart() {
+      highlightRow()
+      opts?.onPreviewLayer?.(null, { keepScroll: true })
+    },
     onMoved: focusMovedLayer,
     onCopied({ placedIds, selectedId }) {
       if (batch?.canvasSelection.selectPlaced?.(placedIds)) {
@@ -673,7 +822,11 @@ export function createLayersPanel(
           acceptsImageAttribute: opts?.acceptsImageAttribute,
           colorPins: opts?.colorPins,
           clipboard: opts?.layerClipboard,
+          linkPages: opts?.linkPages,
           saveSelectionAsTemplate: opts?.saveSelectionAsTemplate,
+          saveSelectionAsSearch: opts?.searchable
+            ? (ids, name): boolean => search?.saveSelection(ids, name) ?? false
+            : undefined,
           canChoose: () =>
             !destroyed &&
             visible &&
@@ -707,6 +860,7 @@ export function createLayersPanel(
         onSearchWithin: searchWithin,
         onPreviewLayer: opts.onPreviewLayer,
         onShowTree: syncPendingSelection,
+        onEscapeToTree: returnFromKeyboardSearch,
         onActivate: activate,
         onRevealStateResult: (id) => activate(id, true),
         onRevealConstraintSource(id) {
@@ -716,10 +870,13 @@ export function createLayersPanel(
         },
         canEditMatches:
           engine.renameLayers ||
+          engine.restorePageFields ||
           engine.updateLayersVisibility ||
           engine.updateLinkDestinations ||
           engine.updateLinkOpenings ||
           engine.updateImageAltTexts ||
+          engine.updateHeadingLevels ||
+          engine.updateStyles ||
           engine.setLayersLocked
             ? canRename
             : undefined,
@@ -727,7 +884,12 @@ export function createLayersPanel(
         canEditImageDescriptions: !!engine.updateImageAltTexts,
         canLockMatches: !!engine.setLayersLocked,
         getCanvasDocument: opts.getCanvasDocument,
+        acceptsSpacingValue: opts.acceptsSpacingValue,
+        acceptsTypographyValue: opts.acceptsTypographyValue,
+        acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
         acceptsImageAttribute: opts.acceptsImageAttribute,
+        colorPins: opts.colorPins,
+        readCopiedStyles: opts.readCopiedStyles,
         batch: batch && {
           groups(ids, unlocking) {
             if (canRename()) return batch.searchGroups(ids, unlocking)
@@ -738,12 +900,20 @@ export function createLayersPanel(
             revealSelection()
             refreshBatchVisibility()
           },
+          canSelectSaved: batch.canSelectSavedLayers,
+          selectSaved(ids) {
+            if (!canRename() || !batch.selectSavedLayers(ids)) return false
+            revealSelection()
+            refreshBatchVisibility()
+            return true
+          },
           unlock(ids, key, trigger, onApplied) {
             if (canRename()) batch.unlockSearchMatches(ids, key, trigger, onApplied)
           },
         },
       })
     : undefined
+  search?.input.setAttribute('aria-keyshortcuts', '/')
   const stopSearchDevice = search && opts?.subscribeDevice?.(() => search.refreshDevice())
 
   function refreshBatchVisibility() {
@@ -782,6 +952,8 @@ export function createLayersPanel(
     refreshBatchVisibility()
     search?.setVisible(visible && !showingOutline)
     if (!next) {
+      typing = keyboardSearchOrigin = undefined
+      highlightRow()
       drag.cancel()
       stopRenaming()
       setPicking(false)
@@ -799,12 +971,23 @@ export function createLayersPanel(
     return search.searchWithin(id)
   }
 
+  function searchClass(name: string): boolean {
+    if (destroyed || !search) return false
+    stopRenaming()
+    leaveRevealedTree()
+    setPicking(false)
+    if (showingOutline) setOutlineActive(false)
+    return search.searchClass(name)
+  }
+
   function syncPendingSelection(): void {
     if (pendingSelection && visible && !showingOutline && !treeView.hidden) syncSelection()
   }
 
   function setOutlineActive(next: boolean): void {
     if (!views || showingOutline === next) return
+    typing = keyboardSearchOrigin = undefined
+    highlightRow()
     if (next) stopRenaming()
     showingOutline = next
     views.setOutlineActive(next)
@@ -952,6 +1135,16 @@ export function createLayersPanel(
     if (node?.children?.length) return node
   }
 
+  function previousBranch(root = engine.getTree()) {
+    if (!focusedBranch?.previous || root.id !== focusedBranch.rootId) return
+    const ancestors = findComponentPath(root, focusedBranch.id).slice(0, -1)
+    for (let scope = focusedBranch; scope.previous; scope = scope.previous) {
+      const previous = scope.previous
+      const node = ancestors.find((ancestor) => ancestor.id === previous.id)
+      if (node) return { scope: previous, node, expansion: scope.expansion }
+    }
+  }
+
   function showBranchLabel(node: ComponentNode | undefined) {
     branchBar.hidden = !node || treeView.hidden
     restoreBranches.hidden = !!node || !savedExpansion
@@ -963,17 +1156,30 @@ export function createLayersPanel(
       'Container: {name}',
     ).replace('{name}', () => name)
     if (branchLabel.textContent !== label) branchLabel.textContent = label
+    const previous = previousBranch()
+    const previousName = previous ? typeLabel(previous.node) : ''
+    const hadBackFocus = doc.activeElement === backToBranch
+    backToBranch.hidden = !previous
+    backToBranch.textContent = renameCaption(
+      'layers.previous_scope',
+      '上一個範圍',
+      'Previous scope',
+    )
+    backToBranch.title = previousName
+    if (hadBackFocus && !previous) exitBranch.focus({ preventScroll: true })
     exitBranch.textContent = renameCaption('layers.exit_branch', '查看全部圖層', 'Show all layers')
     opts?.onFocusedBranch?.({
       id: node.id,
       name,
       exitDisabled: exitBranch.disabled,
       exit: exitBranchFromCanvas,
+      previous: previous && { name: previousName, back: backToBranchFromCanvas },
     })
   }
 
   function setBranchExitDisabled(disabled: boolean) {
     if (exitBranch.disabled === disabled) return
+    backToBranch.disabled = disabled
     exitBranch.disabled = disabled
     if (focusedBranch) showBranchLabel(currentBranch())
   }
@@ -987,7 +1193,8 @@ export function createLayersPanel(
     focusedBranch = {
       rootId: root.id,
       id: node.id,
-      expansion: focusedBranch?.expansion ?? expanded,
+      expansion: expanded,
+      previous: focusedBranch,
     }
     expanded = new Set(expanded)
     expanded.add(node.id)
@@ -998,9 +1205,27 @@ export function createLayersPanel(
 
   function clearBranchFocus(root: ComponentNode) {
     if (!focusedBranch) return
-    expanded = focusedBranch.rootId === root.id ? focusedBranch.expansion : initialExpansion(root)
+    let first = focusedBranch
+    while (first.previous) first = first.previous
+    expanded = first.rootId === root.id ? first.expansion : initialExpansion(root)
     focusedBranch = undefined
     opts?.onFocusedBranch?.(null)
+  }
+
+  function backToBranchFromCanvas() {
+    restorePreviousBranch(false)
+  }
+
+  function restorePreviousBranch(restoreFocus = true) {
+    if (!focusedBranch || destroyed || (restoreFocus && !canRename()) || editing || picking) return
+    const previous = previousBranch()
+    if (!previous) return
+    const selection = engine.getSelection() ?? focusedBranch.id
+    drag.cancel()
+    focusedBranch = previous.scope
+    expanded = previous.expansion
+    render(true)
+    if (restoreFocus) focusLayerRow(selection)
   }
 
   function exitBranchFromCanvas() {
@@ -1124,6 +1349,7 @@ export function createLayersPanel(
     button.title = name
     button.setAttribute('aria-label', name)
     row.setAttribute('aria-expanded', String(open))
+    row.setAttribute('aria-keyshortcuts', 'Shift+ArrowRight Shift+ArrowLeft')
   }
 
   function renderNode(
@@ -1193,12 +1419,56 @@ export function createLayersPanel(
       }
       if (group.contains(document.activeElement)) row.focus({ preventScroll: true })
       if (group.contains(tabStop)) setTabStop(row)
+      if (highlightedRow && group.contains(highlightedRow)) highlightRow()
       for (const child of group.querySelectorAll<HTMLElement>('[role="treeitem"]'))
         rows.delete(child.dataset.layerId!)
       group.remove()
       row.removeAttribute('aria-owns')
     }
     paintDisclosure(row, typeLabel(node))
+  }
+
+  function branchNeedingExpansion(id: string, open: boolean): ComponentNode | undefined {
+    if (destroyed || editing || picking) return
+    const root = engine.getTree()
+    const node = findNode(currentBranch(root) ?? root, id)
+    function needsChange(branch: ComponentNode): boolean {
+      if (!branch.children?.length) return false
+      return expanded.has(branch.id) !== open || branch.children.some(needsChange)
+    }
+    if (node?.children?.length && (needsChange(node) || (open && !rows.has(id)))) return node
+  }
+
+  function changeBranchExpansion(id: string, open: boolean): boolean {
+    if (!canRename() || !container.isConnected) return false
+    const node = branchNeedingExpansion(id, open)
+    if (!node) return false
+    drag.cancel()
+    showTreeFromCurrentView(engine.getTree().id)
+    reveal(id)
+    if (!rows.has(id)) return false
+
+    function markUnmountedBranches(branch: ComponentNode) {
+      for (const child of branch.children ?? []) {
+        if (!child.children?.length) continue
+        if (open) expanded.add(child.id)
+        else expanded.delete(child.id)
+        markUnmountedBranches(child)
+      }
+    }
+
+    function applyBranchExpansion(branch: ComponentNode) {
+      if (!branch.children?.length) return
+      if (!open || !expanded.has(branch.id)) {
+        markUnmountedBranches(branch)
+        toggleBranch(branch, open)
+      } else {
+        branch.children.forEach(applyBranchExpansion)
+      }
+    }
+
+    applyBranchExpansion(node)
+    return focusLayerRow(id)
   }
 
   function reveal(id: string): void {
@@ -1271,6 +1541,7 @@ export function createLayersPanel(
       if (toggle === doc.activeElement) row.focus({ preventScroll: true })
       toggle.replaceWith(leafSpacer())
       row.removeAttribute('aria-expanded')
+      row.removeAttribute('aria-keyshortcuts')
     }
     paintRow(row, node)
     return true
@@ -1530,6 +1801,21 @@ export function createLayersPanel(
     return true
   }
 
+  function refreshSingleChildChange(deletedId?: string): boolean {
+    const tree = engine.getTree()
+    const change = singleChildChange(renderedTree, tree)
+    if (
+      !change ||
+      (deletedId !== undefined && (change.patch.type !== 'remove' || change.patch.id !== deletedId))
+    )
+      return false
+    return refreshChildTransfer({
+      type: 'tree',
+      tree,
+      childChanges: { from: renderedTree, parentIds: [change.parentId], patches: [change.patch] },
+    })
+  }
+
   function refreshNavigationUpdate(event: TreeEvent): boolean {
     const change = event.linkedNavigationUpdate
     if (!change || change.from !== renderedTree || event.tree !== engine.getTree()) return false
@@ -1684,6 +1970,7 @@ export function createLayersPanel(
   }
 
   function render(revealSelection: boolean): void {
+    highlightRow()
     const focused = doc.activeElement
     const formFocus =
       focused instanceof HTMLElement && editing?.form.el.contains(focused) ? focused : null
@@ -1717,6 +2004,62 @@ export function createLayersPanel(
     return row && container.contains(row) ? row : undefined
   }
 
+  function highlightRow(row?: HTMLElement, source: 'pointer' | 'focus' = 'focus'): void {
+    if (!opts?.onHighlightLayer) return
+    const next =
+      row &&
+      visible &&
+      !destroyed &&
+      !showingOutline &&
+      !editing &&
+      !picking &&
+      !row.closest('[hidden],[inert]')
+        ? row
+        : undefined
+    highlightSource = next ? source : undefined
+    if (next === highlightedRow) return
+    highlightedRow = next
+    opts.onHighlightLayer(next?.dataset.layerId ?? null)
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return
+    if (!event.buttons) highlightRow(rowFor(event.target), 'pointer')
+  }
+
+  function onPointerOut(event: PointerEvent): void {
+    if (event.pointerType !== 'mouse' && event.pointerType !== 'pen') return
+    const row = rowFor(event.target)
+    if (
+      highlightSource === 'pointer' &&
+      row &&
+      row === highlightedRow &&
+      rowFor(event.relatedTarget) !== row
+    )
+      highlightRow()
+  }
+
+  function onFocusOut(event: FocusEvent): void {
+    const row = rowFor(event.target)
+    const next = rowFor(event.relatedTarget)
+    if (row && row === highlightedRow && next !== row) highlightRow()
+    if (row && !next) typing = undefined
+    if (
+      keyboardSearchOrigin &&
+      event.target instanceof Node &&
+      search?.el.contains(event.target) &&
+      event.relatedTarget instanceof Node &&
+      !search.el.contains(event.relatedTarget)
+    )
+      keyboardSearchOrigin = undefined
+  }
+
+  let touchActivation = false
+  function onPointerDown(event: PointerEvent): void {
+    touchActivation = event.pointerType === 'touch'
+    drag.pointerDown(event)
+  }
+
   function onClick(event: MouseEvent): void {
     if (drag.consumeClick(event)) {
       event.stopPropagation()
@@ -1728,6 +2071,10 @@ export function createLayersPanel(
     }
     if (event.target === restoreBranches) {
       restoreBranchExpansion()
+      return
+    }
+    if (event.target === backToBranch) {
+      restorePreviousBranch()
       return
     }
     if (event.target === exitBranch) {
@@ -1756,6 +2103,7 @@ export function createLayersPanel(
     }
     const row = rowFor(event.target)
     if (!row) return
+    typing = undefined
     const id = row.dataset.layerId!
     const action =
       event.target instanceof Element
@@ -1788,11 +2136,11 @@ export function createLayersPanel(
     }
     row.focus()
     engine.select(id)
-    if (event.detail < 2) opts?.onActivate?.(id)
+    if (touchActivation || event.detail < 2) opts?.onActivate?.(id)
   }
 
   function onDoubleClick(event: MouseEvent): void {
-    if (batch?.active()) return
+    if (touchActivation || batch?.active()) return
     const row = rowFor(event.target)
     if (!row || (event.target instanceof Element && event.target.closest('button,form'))) return
     event.preventDefault()
@@ -1812,6 +2160,36 @@ export function createLayersPanel(
     engine.select(row.dataset.layerId!)
     row.focus({ preventScroll: true })
     opts.onContextMenu(row.dataset.layerId!, event.clientX, event.clientY)
+  }
+
+  function returnFromKeyboardSearch(reset: () => void): boolean {
+    const origin = keyboardSearchOrigin
+    keyboardSearchOrigin = undefined
+    if (!origin || engine.getTree().id !== origin.rootId) return false
+    reset()
+    const row = rows.get(origin.id) ?? tabStop
+    if (row?.isConnected) {
+      row.focus({ preventScroll: true })
+      row.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+      highlightRow(row)
+    }
+    return true
+  }
+
+  function prefixMatch(row: HTMLElement, key: string, time: number): HTMLElement | undefined {
+    const letter = normalizeLayerPrefix(key)
+    const previous =
+      typing && time - typing.lastKeyAt < layerSearchTypingWindow ? typing.prefix : ''
+    const continuing = !!previous && previous !== letter
+    const prefix = continuing ? previous + letter : letter
+    typing = { prefix, lastKeyAt: time }
+    const ordered = [...treeView.querySelectorAll<HTMLElement>('[role="treeitem"]')]
+    const start = ordered.indexOf(row) + (continuing ? 0 : 1)
+    for (let offset = 0; offset < ordered.length; offset++) {
+      const candidate = ordered[(start + offset) % ordered.length]!
+      if (normalizeLayerPrefix(candidate.getAttribute('aria-label') ?? '').startsWith(prefix))
+        return candidate
+    }
   }
 
   function onKeyDown(event: KeyboardEvent): void {
@@ -1861,8 +2239,8 @@ export function createLayersPanel(
       !event.ctrlKey &&
       !event.metaKey &&
       !event.shiftKey &&
-      (event.target === exitBranch ||
-        (event.target instanceof Node && treeView.contains(event.target)))
+      event.target instanceof Node &&
+      (branchBar.contains(event.target) || treeView.contains(event.target))
     ) {
       event.preventDefault()
       event.stopPropagation()
@@ -1888,6 +2266,31 @@ export function createLayersPanel(
     if (!row || row !== event.target) return
     const id = row.dataset.layerId!
     const key = event.key
+    if (matchShortcut('mod+a', event) && batch?.selectSiblings(id)) {
+      typing = undefined
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
+    const canType =
+      !editing &&
+      !picking &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !row.closest('[hidden],[inert]')
+    const isPrefixKey = canType && /^[\p{L}\p{N}]$/u.test(key)
+    if (!isPrefixKey) typing = undefined
+    if (canType && key === '/' && search) {
+      event.preventDefault()
+      event.stopPropagation()
+      if (returnPoint) focus('search')
+      else {
+        keyboardSearchOrigin = { id, rootId: engine.getTree().id }
+        search.input.focus()
+      }
+      return
+    }
     if (opts?.stepLayer && event.altKey && (key === 'ArrowUp' || key === 'ArrowDown')) {
       if (
         !event.ctrlKey &&
@@ -1947,7 +2350,10 @@ export function createLayersPanel(
       case 'ArrowLeft': {
         const right = event.key === 'ArrowRight'
         const state = row.getAttribute('aria-expanded')
-        if ((right && state === 'false') || (!right && state === 'true')) {
+        if (state !== null && event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+          changeBranchExpansion(id, right)
+          event.stopPropagation()
+        } else if ((right && state === 'false') || (!right && state === 'true')) {
           const node = findNode(engine.getTree(), id)
           if (node) toggleBranch(node, right)
         } else if (right && state === 'true') {
@@ -1970,10 +2376,15 @@ export function createLayersPanel(
         break
       }
       default:
-        return
+        if (!isPrefixKey) return
+        event.stopPropagation()
+        next = prefixMatch(row, key, event.timeStamp)
     }
     event.preventDefault()
-    if (next) next.focus()
+    if (next) {
+      next.focus()
+      if (doc.activeElement === next) highlightRow(next)
+    }
   }
 
   function onFocus(event: FocusEvent): void {
@@ -1983,6 +2394,7 @@ export function createLayersPanel(
     }
     const row = rowFor(event.target)
     if (row) setTabStop(row)
+    if (row === event.target && row.matches(':focus-visible')) highlightRow(row)
   }
 
   function focus(target: 'previous' | 'search' = 'previous'): void {
@@ -2024,20 +2436,27 @@ export function createLayersPanel(
   function searchVisibility() {
     refreshBatchVisibility()
     branchBar.hidden = treeView.hidden || !focusedBranch
-    if (treeView.hidden) drag.cancel()
+    if (treeView.hidden) {
+      highlightRow()
+      drag.cancel()
+    }
     if (treeView.hidden && revealedId) markRevealed(null)
     if (treeView.hidden && editing) stopRenaming()
   }
   container.addEventListener('input', searchVisibility)
   container.addEventListener('change', searchVisibility)
   container.addEventListener('compositionend', searchVisibility)
-  container.addEventListener('pointerdown', drag.pointerDown)
+  container.addEventListener('pointerdown', onPointerDown)
   container.addEventListener('click', onClick)
   container.addEventListener('dblclick', onDoubleClick)
   container.addEventListener('contextmenu', onContextMenu)
   container.addEventListener('keydown', onKeyDown)
   container.addEventListener('focusin', onFocus)
+  container.addEventListener('focusout', onFocusOut)
+  treeView.addEventListener('pointermove', onPointerMove)
+  treeView.addEventListener('pointerout', onPointerOut)
   const unsub = engine.subscribe((event) => {
+    if (event.type === 'selection' || highlightedRow?.isConnected === false) highlightRow()
     if (savedExpansion && engine.getTree().id !== savedExpansion.rootId) {
       savedExpansion = undefined
       restoreBranches.hidden = true
@@ -2077,8 +2496,10 @@ export function createLayersPanel(
         const tree = engine.getTree()
         const branch = currentBranch(tree)
         if (selectedId !== engine.getSelection()) syncSelection()
-        else if (branch && branch === currentBranch(renderedTree)) renderedTree = tree
-        else render(true)
+        else if (branch && branch === currentBranch(renderedTree)) {
+          renderedTree = tree
+          if (focusedBranch.previous) showBranchLabel(branch)
+        } else render(true)
         return
       }
       if (
@@ -2157,7 +2578,8 @@ export function createLayersPanel(
           refreshWrap(event) ||
           refreshUnwrap(event) ||
           refreshChangedNode() ||
-          refreshCaptionStructure())
+          refreshCaptionStructure() ||
+          refreshSingleChildChange())
       )
         return
       if (event.type === 'patch') {
@@ -2167,7 +2589,11 @@ export function createLayersPanel(
         )
           return
         if (event.patch.type === 'insert' && refreshInsert(event.patch)) return
-        if (event.patch.type === 'remove' && refreshCaptionStructure()) return
+        if (
+          event.patch.type === 'remove' &&
+          (refreshCaptionStructure() || refreshSingleChildChange(event.patch.id))
+        )
+          return
       }
       render(!!(selectedId && rows.has(selectedId)))
     }
@@ -2206,6 +2632,8 @@ export function createLayersPanel(
     canRevealSelection,
     revealSelection,
     revealOutlineSection,
+    canChangeBranchExpansion: (id, open) => !!branchNeedingExpansion(id, open),
+    changeBranchExpansion,
     canCollapseOtherBranches: () => !!selectedBranchExpansion(),
     collapseOtherBranches,
     canRestoreBranchExpansion,
@@ -2214,7 +2642,11 @@ export function createLayersPanel(
     focusBranch,
     canSearchWithin: (id) => search?.canSearchWithin(id) ?? false,
     searchWithin,
+    searchClass,
     paletteLayers,
+    canCompareWithLayer: layerComparison.canOpen,
+    compareWithLayer: layerComparison.open,
+    closeLayerComparison: layerComparison.close,
     savedSearchCommands: () =>
       (search?.savedSearchCommands() ?? []).map((item) => ({
         ...item,
@@ -2235,6 +2667,8 @@ export function createLayersPanel(
     destroy() {
       if (destroyed) return
       destroyed = true
+      layerComparison.close()
+      highlightRow()
       if (focusedBranch) {
         focusedBranch = undefined
         opts?.onFocusedBranch?.(null)
@@ -2252,7 +2686,7 @@ export function createLayersPanel(
       container.removeEventListener('input', searchVisibility)
       container.removeEventListener('change', searchVisibility)
       container.removeEventListener('compositionend', searchVisibility)
-      container.removeEventListener('pointerdown', drag.pointerDown)
+      container.removeEventListener('pointerdown', onPointerDown)
       outline?.destroy()
       search?.destroy()
       views?.el.remove()
@@ -2265,6 +2699,9 @@ export function createLayersPanel(
       container.removeEventListener('contextmenu', onContextMenu)
       container.removeEventListener('keydown', onKeyDown)
       container.removeEventListener('focusin', onFocus)
+      container.removeEventListener('focusout', onFocusOut)
+      treeView.removeEventListener('pointermove', onPointerMove)
+      treeView.removeEventListener('pointerout', onPointerOut)
     },
   }
 }

@@ -3,15 +3,24 @@ import { uiText } from './i18n.js'
 
 const captions = {
   title: ['排列已釘選區塊', 'Arrange pinned blocks'],
+  templates_title: ['排列已釘選範本', 'Arrange pinned templates'],
   done: ['完成', 'Done'],
   earlier: ['上移「{name}」', 'Move {name} earlier'],
   later: ['下移「{name}」', 'Move {name} later'],
   moved: ['「{name}」已移至第 {position} 項。', 'Moved {name} to position {position}.'],
   empty: ['至少釘選兩個區塊即可排序。', 'Pin at least two blocks to change their order.'],
+  templates_empty: [
+    '至少釘選兩份範本即可排序。',
+    'Pin at least two templates to change their order.',
+  ],
 } as const
 
-export function blockPinOrderTitle(i18n: I18n | undefined, doc: Document): string {
-  return caption(i18n, doc, 'title')
+export function blockPinOrderTitle(
+  i18n: I18n | undefined,
+  doc: Document,
+  templates = false,
+): string {
+  return caption(i18n, doc, templates ? 'templates_title' : 'title')
 }
 
 function caption(i18n: I18n | undefined, doc: Document, key: keyof typeof captions): string {
@@ -63,13 +72,14 @@ export function openBlockPinOrder(options: {
   mount: HTMLElement
   trigger: HTMLButtonElement
   i18n?: I18n
+  templates?: boolean
   read(): readonly PinOrderEntry[]
   move(id: string, direction: -1 | 1): { position: number } | undefined
   onMove(): void
   onClose(): void
   restoreFocus(): void
 }) {
-  const { mount, trigger, i18n } = options
+  const { mount, trigger, i18n, templates } = options
   const doc = mount.ownerDocument
   const t = (key: keyof typeof captions) => caption(i18n, doc, key)
   const dialog = doc.createElement('dialog')
@@ -107,7 +117,7 @@ export function openBlockPinOrder(options: {
     const activeId = active?.dataset.pinOrderId
     const activeDirection = active?.dataset.direction
     const entries = options.read()
-    title.textContent = t('title')
+    title.textContent = blockPinOrderTitle(i18n, doc, templates)
     done.textContent = t('done')
     buttons = new Map()
     list.replaceChildren(
@@ -159,7 +169,7 @@ export function openBlockPinOrder(options: {
       lastMove && entries[lastMove.position - 1]?.id === lastMove.id ? lastMove : undefined
     const message =
       entries.length < 2
-        ? t('empty')
+        ? t(templates ? 'templates_empty' : 'empty')
         : moved
           ? t('moved')
               .replace('{position}', String(moved.position))

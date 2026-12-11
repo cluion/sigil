@@ -1,4 +1,5 @@
 import type { ComponentNode, SigilDoc, Style } from '../model/types.js'
+import { findComponentPath, findNode } from '../model/tree.js'
 import { sameValue } from './history.js'
 import { siblingMoves } from './reorder.js'
 
@@ -163,8 +164,57 @@ function documentFields(before: SigilDoc, after: SigilDoc): PageChangeField[] {
   return changes
 }
 
-/** Compare document values by component ID and report the roots of added or removed branches. */
-export function comparePageDocuments(before: SigilDoc, after: SigilDoc): readonly PageChange[] {
+function locateComponent(root: ComponentNode, id: string): PageChangeLocation | undefined {
+  let location: PageChangeLocation | undefined
+  for (const node of findComponentPath(root, id)) {
+    location = {
+      node,
+      parent: location,
+      position: location?.node.children?.indexOf(node) ?? 0,
+    }
+  }
+  return location
+}
+
+function crossedSibling(before: PageChangeLocation, after: PageChangeLocation): boolean {
+  const left = before.parent?.node.children
+  const right = after.parent?.node.children
+  if (!left || !right || left === right) return false
+  if (left.length === right.length && left.every((child, i) => child.id === right[i]?.id))
+    return false
+
+  const positions = new Map(left.map((child, index) => [child.id, index]))
+  return right.some((child, index) => {
+    const original = positions.get(child.id)
+    return original !== undefined && original < before.position !== index < after.position
+  })
+}
+
+function compareComponent(before: ComponentNode, after: ComponentNode, id: string): PageChange[] {
+  if (before === after) return []
+  const prior = locateComponent(before, id)
+  const next = locateComponent(after, id)
+  if (!prior) return next ? [{ id, after: next, kinds: ['added'], fields: [], revealId: id }] : []
+  if (!next) {
+    let parent = prior.parent
+    while (parent && !findNode(after, parent.node.id)) parent = parent.parent
+    return [{ id, before: prior, kinds: ['removed'], fields: [], revealId: parent?.node.id }]
+  }
+  const fields = nodeFields(prior.node, next.node)
+  const kinds: PageChangeKind[] = []
+  if (prior.parent?.node.id !== next.parent?.node.id || crossedSibling(prior, next))
+    kinds.push('moved')
+  if (fields.length) kinds.push('edited')
+  return kinds.length ? [{ id, before: prior, after: next, kinds, fields, revealId: id }] : []
+}
+
+/** Compare snapshots, optionally tracking one component even inside an added or removed branch. */
+export function comparePageDocuments(
+  before: SigilDoc,
+  after: SigilDoc,
+  options?: { componentId: string },
+): readonly PageChange[] {
+  if (options) return compareComponent(before.root, after.root, options.componentId)
   const previous = index(before.root)
   const current = index(after.root)
   const reordered = movedWithinParent(previous, current)

@@ -1,8 +1,352 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Locator } from '@playwright/test'
 import type { HistoryEngine, SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
 import { readFile } from 'node:fs/promises'
 import { prepareDemo } from './demo-fixture'
+
+for (const touch of [false, true]) {
+  test.describe(touch ? 'Focus finder at 320px' : 'Focus finder with the keyboard', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 740 }, hasTouch: touch })
+    test('finds a named control without adding a synthetic tab step', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'morning',
+              type: 'section',
+              children: [
+                { id: 'morning-title', type: 'text', tagName: 'h2', content: 'Morning sessions' },
+                ...Array.from({ length: 18 }, (_, i) => ({
+                  id: 'morning-' + i,
+                  type: 'button',
+                  content: i === 0 ? 'Reserve' : 'Morning option ' + i,
+                })),
+              ],
+            },
+            {
+              id: 'evening',
+              type: 'section',
+              children: [
+                { id: 'evening-title', type: 'text', tagName: 'h2', content: 'Evening sessions' },
+                { id: 'evening-reserve', type: 'button', content: 'Reserve' },
+                { id: 'evening-confirm', type: 'button', content: 'Confirm' },
+              ],
+            },
+          ],
+        })
+      })
+      await use(page.getByRole('button', { name: 'Preview', exact: true }))
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const reserve = frame.locator('[data-sigil-id="evening-reserve"]')
+      await reserve.evaluate((el) => {
+        const doc = el.ownerDocument
+        const button = (name: string) => {
+          const node = doc.createElement('button')
+          node.textContent = name
+          return node
+        }
+        const disabled = button('Hidden test disabled')
+        disabled.disabled = true
+        const negative = button('Hidden test negative')
+        negative.tabIndex = -1
+        const details = doc.createElement('details')
+        const summary = doc.createElement('summary')
+        summary.textContent = 'More information'
+        details.append(summary, button('Hidden test inside closed details'))
+        const label = doc.createElement('label')
+        label.append('Feedback')
+        const field = doc.createElement('textarea')
+        field.defaultValue = 'PreviewOnlyDraftValue'
+        label.append(field)
+        const temporary = button('Temporary option')
+        temporary.id = 'temporary-node'
+        el.parentElement!.append(disabled, negative, details, label, temporary)
+        doc.querySelector('[data-sigil-id="morning-0"]')!.setAttribute('tabindex', '3')
+      })
+      await use(page.getByRole('button', { name: 'Keyboard focus audit', exact: true }))
+      const panel = page.getByRole('region', { name: 'Keyboard focus audit' })
+      const find = panel.getByRole('button', { name: 'Find focus targets' })
+      await use(find)
+      const finder = page.getByRole('dialog', { name: 'Find focus targets' })
+      const search = finder.getByRole('searchbox')
+      const results = finder.getByRole('list')
+      await expect(search).toBeFocused()
+      await expect(results.getByRole('listitem')).toHaveCount(16)
+      await expect(results.getByText('tabindex="3"', { exact: false })).toBeVisible()
+      await use(finder.getByRole('button', { name: 'Next page' }))
+      await expect(results.getByRole('button', { name: /^Reserve Evening sessions/ })).toBeVisible()
+      await expect(results.getByRole('button', { name: /^Confirm Evening sessions/ })).toBeVisible()
+      for (const query of ['Hidden test', 'PreviewOnlyDraftValue']) {
+        await search.fill(query)
+        await expect(finder.getByRole('status')).toHaveText('No matching focus targets.')
+      }
+      await search.fill('Feedback')
+      await expect(results.getByRole('button')).toHaveAccessibleName(/Feedback/)
+      await search.fill('Temporary option')
+      await frame.locator('#temporary-node').evaluate((el) => el.remove())
+      await use(results.getByRole('button'))
+      await expect(finder.getByRole('status')).toContainText('The list was refreshed.')
+
+      await search.fill('evening reserve')
+      await expect(results.getByRole('button')).toHaveAccessibleName(/Reserve.*Evening sessions/)
+      await expect(finder.getByRole('status')).toHaveText('1 target')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('focus-finder-320.png'),
+          animations: 'disabled',
+        })
+      await search.press('Escape')
+      await expect(finder).toBeHidden()
+      await expect(find).toBeFocused()
+      await use(find)
+      await expect(search).toHaveValue('evening reserve')
+      if (touch) await use(results.getByRole('button'))
+      else {
+        await search.press('ArrowDown')
+        await expect(results.getByRole('button')).toBeFocused()
+        await page.keyboard.press('Enter')
+      }
+      await expect(finder).toBeHidden()
+      await expect(reserve).toBeFocused()
+      await expect(reserve).toHaveAttribute('data-sigil-preview-focus-audit', '')
+      await expect(panel.getByRole('status')).toHaveText('Continue from here · Reserve')
+      await expect(panel.getByText('Recent focus steps')).toBeHidden()
+      await page.keyboard.press('Tab')
+      await expect(frame.locator('[data-sigil-id="evening-confirm"]')).toBeFocused()
+      await expect(panel.getByRole('status')).toHaveText('1. Tab · Confirm')
+      expect(errors).toEqual([])
+    })
+
+    test('finds positive focus priorities and restores document order without losing focus', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const baseline = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'first', type: 'button', content: 'First question' },
+            {
+              id: 'review',
+              type: 'section',
+              tagName: 'div',
+              name: 'Review details',
+              attributes: { tabindex: '2', 'aria-label': 'Review details' },
+              children: [{ id: 'notes', type: 'text', content: 'Registration notes' }],
+            },
+            {
+              id: 'locked',
+              type: 'button',
+              content: 'Locked shortcut',
+              locked: true,
+              attributes: { tabindex: '1' },
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      await use(page.getByRole('button', { name: 'Preview', exact: true }))
+      await use(page.getByRole('button', { name: 'Keyboard focus audit', exact: true }))
+      const audit = page.getByRole('region', { name: 'Keyboard focus audit' })
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const review = frame.locator('[data-sigil-id="review"]')
+      const locked = frame.getByRole('button', { name: 'Locked shortcut', exact: true })
+      const find = audit.getByRole('button', { name: 'Find focus targets' })
+      const reset = audit.getByRole('button', { name: 'Use document order', exact: true })
+      const finder = page.getByRole('dialog', { name: 'Find focus targets' })
+      const search = finder.getByRole('searchbox')
+      const filter = finder.getByRole('checkbox', { name: 'Prioritized targets only' })
+      const results = finder.getByRole('list')
+
+      await use(find)
+      await filter.check()
+      await expect(results.getByRole('listitem')).toHaveCount(2)
+      await expect(results.getByRole('listitem').first()).toContainText('Locked shortcut')
+      const lockedResult = results.getByRole('button', { name: /^Locked shortcut/ })
+      await use(lockedResult)
+      await expect(locked).toBeFocused()
+      await expect(audit.getByRole('status')).toContainText('Focus priority tabindex="1"')
+      await expect(reset).toBeHidden()
+
+      await page.keyboard.press('Tab')
+      await expect(review).toBeFocused()
+      await expect(audit.getByRole('status')).toContainText('Focus priority tabindex="2"')
+      await expect(reset).toBeVisible()
+      if (touch && info.project.name === 'chromium') {
+        await reset.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('focus-priority-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(reset)
+      await expect(review).toBeFocused()
+      await expect(review).toHaveAttribute('tabindex', '0')
+      await expect(audit.getByRole('status')).toHaveText(
+        '“Review details” now follows document order.',
+      )
+      await expect(reset).toBeHidden()
+      const updated = await read()
+      expect(updated.root.children?.[1]?.attributes).toEqual({
+        tabindex: '0',
+        'aria-label': 'Review details',
+      })
+      expect(updated.root.children?.[2]).toEqual(baseline.root.children?.[2])
+      await use(audit.getByText('Recent focus steps', { exact: true }))
+      await expect(audit.getByRole('listitem')).toHaveCount(1)
+      if (!touch) {
+        const pendingDownload = page.waitForEvent('download')
+        await use(audit.getByRole('button', { name: 'Download focus history', exact: true }))
+        const download = await pendingDownload
+        expect(await readFile((await download.path())!, 'utf8')).toContain(
+          '1. Tab · Review details · Focus priority tabindex="2"',
+        )
+      }
+
+      await use(find)
+      await expect(filter).toBeChecked()
+      await search.fill('Review details')
+      await expect(finder.getByRole('status')).toHaveText('No matching prioritized targets.')
+      await filter.uncheck()
+      await expect(results.getByRole('button')).toHaveAccessibleName(/^Review details/)
+      await use(finder.getByRole('button', { name: 'Close', exact: true }))
+      await use(audit.getByRole('button', { name: 'Restart at the top' }))
+      await page.keyboard.press('Tab')
+      await expect(locked).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(frame.getByRole('button', { name: 'First question', exact: true })).toBeFocused()
+      await page.keyboard.press('Tab')
+      await expect(review).toBeFocused()
+      await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        ;(editor.engine as HistoryEngine).undo()
+      })
+      await expect(review).toHaveAttribute('tabindex', '2')
+      expect(await read()).toEqual(baseline)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const position of ['fixed', 'sticky'] as const) {
+  test(`focus audit flags an opaque ${position} header and keeps the original finding on revisit`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 320, height: 740 })
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const original = await page.evaluate((position) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      const root = engine.getTree()
+      engine.update(root.id, {
+        style: { ...root.style, position: 'relative', 'min-height': '440px' },
+        children: [
+          {
+            id: 'nav-cover',
+            type: 'section',
+            tagName: 'header',
+            attributes: { 'aria-label': 'Schedule navigation' },
+            style: { position, top: '0', left: '0', width: '100%', 'z-index': '10' },
+            children: [
+              {
+                id: 'cover-paint',
+                type: 'section',
+                style: { height: '110px', 'background-color': '#17233c', color: '#fff' },
+                children: [
+                  { id: 'nav-title', type: 'text', tagName: 'h2', content: 'Workshop schedule' },
+                ],
+              },
+            ],
+          },
+          {
+            id: 'occluded-button',
+            type: 'button',
+            content: 'Choose morning',
+            style: { position: 'absolute', top: '54px', left: '20px' },
+          },
+          {
+            id: 'visible-button',
+            type: 'button',
+            content: 'Choose afternoon',
+            style: { position: 'absolute', top: '165px', left: '20px' },
+          },
+        ],
+      })
+      return engine.toJSON()
+    }, position)
+
+    await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter')
+    const frame = page.frameLocator('.sigil-canvas-iframe')
+    const first = frame.getByRole('button', { name: 'Choose morning' })
+    const second = frame.getByRole('button', { name: 'Choose afternoon' })
+    const cover = frame.locator('[data-sigil-id="nav-cover"]')
+    await expect(cover).toHaveCSS('position', position)
+    await expect(cover).toHaveCSS('z-index', '10')
+    await expect(frame.locator('[data-sigil-id="cover-paint"]')).toHaveCSS(
+      'background-color',
+      'rgb(23, 35, 60)',
+    )
+    const trigger = page.getByRole('button', { name: 'Keyboard focus audit', exact: true })
+    const audit = page.getByRole('region', { name: 'Keyboard focus audit' })
+    const status = audit.getByRole('status')
+    const warning = 'Focus may be covered by Schedule navigation'
+    await trigger.press('Enter')
+    await page.keyboard.press('Tab')
+    await expect(first).toBeFocused()
+    await expect(status).toHaveText(`1. Tab · Choose morning ${warning}`)
+    await page.keyboard.press('Shift+F8')
+    await expect(status).toContainText(warning)
+    await expect(first).not.toHaveAttribute('data-sigil-preview-focus-audit')
+
+    if (position === 'sticky' && info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('focus-obstruction-320.png') })
+
+    await page.keyboard.press('Tab')
+    await expect(second).toBeFocused()
+    await expect(status).toHaveText('2. Tab · Choose afternoon')
+    await audit.getByText('Recent focus steps').press('Enter')
+    const visits = audit.getByRole('listitem')
+    await expect(visits).toHaveCount(2)
+    await expect(visits.first()).toContainText(warning)
+    await expect(
+      audit.getByRole('button', { name: 'Tab · Choose morning' }),
+    ).toHaveAccessibleDescription(warning)
+    await expect(visits.last()).not.toContainText(warning)
+
+    await cover.evaluate((element: HTMLElement) => (element.style.opacity = '0.35'))
+    await audit.getByRole('button', { name: 'Tab · Choose morning', exact: true }).press('Enter')
+    await expect(first).toBeFocused()
+    await expect(status).toHaveText('Continue from here · Choose morning')
+    await expect(visits.first()).toContainText(warning)
+    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
+    await expect(status).toHaveText('4. Shift+Tab · Choose morning')
+    await expect(visits.last()).not.toContainText(warning)
+
+    const pending = page.waitForEvent('download')
+    await audit.getByRole('button', { name: 'Download focus history' }).press('Enter')
+    const download = await pending
+    const report = await readFile((await download.path())!, 'utf8')
+    expect(report).toContain(`1. Tab · Choose morning · ${warning}`)
+    expect(report).toContain('4. Shift+Tab · Choose morning\n')
+    expect(report.match(/Focus may be covered/g)).toHaveLength(1)
+    expect(
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON(),
+      ),
+    ).toEqual(original)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+}
 
 test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', async ({ page }, info) => {
   await page.setViewportSize({ width: 320, height: 740 })
@@ -33,6 +377,8 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   const panel = page.getByRole('region', { name: '鍵盤焦點檢查' })
   const status = panel.getByRole('status')
   const downloadHistory = panel.getByRole('button', { name: '下載焦點紀錄', exact: true })
+  const withPriority = (step: string, value: number, separator = ' ') =>
+    `${step}${separator}焦點優先值 tabindex="${value}"`
   async function readReport() {
     const pending = page.waitForEvent('download')
     await downloadHistory.press('Enter')
@@ -58,21 +404,31 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   await expect(trigger).toBeInViewport({ ratio: 1 })
   await expect(downloadHistory).toBeHidden()
 
+  await panel.getByRole('button', { name: '尋找焦點元件' }).press('Enter')
+  const finder = page.getByRole('dialog', { name: '尋找焦點元件' })
+  const findControl = finder.getByRole('searchbox', { name: '搜尋名稱、區段或 HTML 標籤' })
+  await findControl.fill('參加者')
+  await findControl.press('Enter')
+  await expect(textbox).toBeFocused()
+  await expect(status).toHaveText('從此處繼續 · 參加者姓名')
+  await expect(downloadHistory).toBeHidden()
+  await panel.getByRole('button', { name: '從頁首重來' }).press('Enter')
   await page.keyboard.press('Tab')
   await expect(register).toBeFocused()
   await expect(register).toHaveAttribute(marker, '')
-  await expect(status).toHaveText('1. Tab · 報名')
+  await expect(status).toHaveText(withPriority('1. Tab · 報名', 1))
+  await expect(panel.getByRole('button', { name: '改用文件順序' })).toBeHidden()
   await page.keyboard.press('Tab')
   await expect(schedule).toBeFocused()
   await expect(register).not.toHaveAttribute(marker)
-  await expect(status).toHaveText('2. Tab · 場次')
+  await expect(status).toHaveText(withPriority('2. Tab · 場次', 2))
   await page.keyboard.press('Tab')
   await expect(textbox).toBeFocused()
   await textbox.fill('只留在預覽的內容')
   await expect(status).toHaveText('3. Tab · 參加者姓名')
   await page.keyboard.press('Shift+Tab')
   await expect(schedule).toBeFocused()
-  await expect(status).toHaveText('4. Shift+Tab · 場次')
+  await expect(status).toHaveText(withPriority('4. Shift+Tab · 場次', 2))
 
   await panel.getByText('最近的焦點紀錄').click()
   await expect(panel.getByRole('button', { name: /^(Tab|Shift\+Tab) · / })).toHaveText([
@@ -89,10 +445,10 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
     '鍵盤焦點檢查',
     expect.stringMatching(new RegExp(`^(桌面|平板|手機) · ${width} px$`)),
     '',
-    '1. Tab · 報名',
-    '2. Tab · 場次',
+    withPriority('1. Tab · 報名', 1, ' · '),
+    withPriority('2. Tab · 場次', 2, ' · '),
     '3. Tab · 參加者姓名',
-    '4. Shift+Tab · 場次',
+    withPriority('4. Shift+Tab · 場次', 2, ' · '),
     '',
   ])
   expect(report).not.toContain('只留在預覽的內容')
@@ -107,14 +463,14 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   await expect(register).toBeFocused()
   await expect(register).toHaveAttribute(marker, '')
   await expect(resume.locator('xpath=ancestor::li')).toHaveAttribute('aria-current', 'step')
-  await expect(status).toHaveText('從此處繼續 · 報名')
+  await expect(status).toHaveText(withPriority('從此處繼續 · 報名', 1))
   await expect(panel.getByRole('listitem')).toHaveCount(4)
   await page.keyboard.press('Tab')
   await expect(schedule).toBeFocused()
-  await expect(status).toHaveText('5. Tab · 場次')
+  await expect(status).toHaveText(withPriority('5. Tab · 場次', 2))
 
   await register.click()
-  await expect(status).toHaveText('5. Tab · 場次')
+  await expect(status).toContainText('5. Tab · 場次')
   await expect(register).not.toHaveAttribute(marker)
   await textbox.evaluate((element) => element.remove())
   const removedStep = panel.getByRole('button', { name: 'Tab · 參加者姓名', exact: true })
@@ -126,13 +482,13 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   for (let move = 0; move < 50; move++) {
     await page.keyboard.press(move % 2 === 0 ? 'Shift+Tab' : 'Tab')
   }
-  await expect(status).toHaveText('55. Tab · 場次')
+  await expect(status).toHaveText(withPriority('55. Tab · 場次', 2))
   await expect(panel.getByRole('listitem')).toHaveCount(50)
   const limited = (await readReport()).trimEnd().split('\n')
   expect(limited[2]).toBe('以下為最近 50 筆，共 55 次焦點移動。')
   expect(limited.slice(4)).toHaveLength(50)
-  expect(limited[4]).toBe('6. Shift+Tab · 報名')
-  expect(limited.at(-1)).toBe('55. Tab · 場次')
+  expect(limited[4]).toBe(withPriority('6. Shift+Tab · 報名', 1, ' · '))
+  expect(limited.at(-1)).toBe(withPriority('55. Tab · 場次', 2, ' · '))
 
   await panel.getByRole('button', { name: '編輯元件 場次', exact: true }).last().press('Enter')
   const returnToAudit = page.getByRole('button', { name: '返回鍵盤焦點檢查', exact: true })
@@ -141,13 +497,13 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   await expect(panel.getByRole('listitem')).toHaveCount(50)
   await expect(panel.getByRole('listitem').last()).toHaveAttribute('aria-current', 'step')
   await page.keyboard.press('Shift+Tab')
-  await expect(status).toHaveText('56. Shift+Tab · 報名')
+  await expect(status).toHaveText(withPriority('56. Shift+Tab · 報名', 1))
   await expect(panel.getByRole('listitem')).toHaveCount(50)
 
   await panel.getByRole('button', { name: '從頁首重來' }).press('Enter')
   await expect(status).toContainText('按 Tab 前進')
   await page.keyboard.press('Tab')
-  await expect(status).toHaveText('1. Tab · 報名')
+  await expect(status).toHaveText(withPriority('1. Tab · 報名', 1))
 
   await panel.getByRole('button', { name: '關閉檢查' }).press('Enter')
   await expect(panel).toHaveCount(0)
@@ -165,7 +521,9 @@ test('Studio 記錄並下載實際 Tab 順序、返回方向與表單標籤', as
   await returnToAudit.press('Enter')
   const editedButton = frame.getByRole('button', { name: '立即報名' })
   await expect(editedButton).toBeFocused()
-  await expect(status).toHaveText('從此處繼續 · 立即報名')
+  const priority = await editedButton.evaluate((element: HTMLElement) => element.tabIndex)
+  const resumed = '從此處繼續 · 立即報名'
+  await expect(status).toHaveText(priority > 0 ? withPriority(resumed, priority) : resumed)
   await expect(panel.getByRole('listitem')).toHaveCount(1)
   await expect(panel.getByRole('button', { name: 'Tab · 報名', exact: true })).toBeVisible()
   if (info.project.name === 'chromium') {
@@ -411,7 +769,9 @@ test('embedded audit cleans up when resizing, picking or editing', async ({ page
   await page.getByRole('button', { name: 'Preview', exact: true }).press('Enter')
   await trigger.press('Enter')
   await page.locator('.sigil-viewport-width-trigger').press('Enter')
-  const width = page.getByRole('dialog', { name: 'Canvas width' }).getByRole('spinbutton')
+  const width = page
+    .getByRole('dialog', { name: 'Canvas width' })
+    .getByRole('spinbutton', { name: 'Width (px)' })
   await width.fill('500')
   await width.press('Enter')
   await expect(panel).toHaveCount(0)

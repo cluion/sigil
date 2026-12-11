@@ -194,6 +194,56 @@ describe('openContextMenu', () => {
     expect(document.activeElement).toBe(outside)
   })
 
+  it('用斜線進入操作搜尋，等輸入法完成後篩選並能用鍵盤回到清除按鈕', () => {
+    const trigger = document.createElement('button')
+    document.body.append(trigger)
+    const appearance = vi.fn()
+    const close = openContextMenu({
+      anchor: trigger,
+      items: [
+        { id: 'rename', label: '命名', run: vi.fn() },
+        { id: 'appearance', label: '調整外觀', keywords: ['圓角'], run: appearance },
+      ],
+      search: { label: '搜尋批次操作', empty: '找不到相符的操作', clear: '清除操作搜尋' },
+    })
+    try {
+      const input = document.querySelector<HTMLInputElement>('.sigil-context-menu-search')!
+      const clear = document.querySelector<HTMLButtonElement>('[aria-label="清除操作搜尋"]')!
+      const press = (key: string, init: KeyboardEventInit = {}) =>
+        document.activeElement!.dispatchEvent(
+          new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }),
+        )
+      const visible = () =>
+        [...document.querySelectorAll('[role=menuitem]:not([hidden])')].map(
+          (item) => item.textContent,
+        )
+      press('/')
+      expect(document.activeElement).toBe(input)
+      expect(input.value).toBe('')
+      expect(clear.hidden).toBe(true)
+      input.dispatchEvent(new CompositionEvent('compositionstart'))
+      input.value = '圓角'
+      input.dispatchEvent(new InputEvent('input', { isComposing: true }))
+      expect(visible()).toEqual(['命名', '調整外觀'])
+      press('Enter')
+      expect(appearance).not.toHaveBeenCalled()
+      input.dispatchEvent(new CompositionEvent('compositionend'))
+      expect(visible()).toEqual(['調整外觀'])
+      expect(clear.hidden).toBe(false)
+      press('Tab')
+      expect(document.activeElement).toBe(clear)
+      press('Tab', { shiftKey: true })
+      expect(document.activeElement).toBe(input)
+      clear.click()
+      expect(document.activeElement).toBe(input)
+      expect(input.value).toBe('')
+      expect(clear.hidden).toBe(true)
+      expect(visible()).toEqual(['命名', '調整外觀'])
+    } finally {
+      close()
+    }
+  })
+
   it('close 可重複呼叫且只通知一次', () => {
     const onClose = vi.fn()
     const close = openContextMenu({

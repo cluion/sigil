@@ -1,4 +1,5 @@
 export { createCanvas } from './canvas.js'
+export { activatePreviewButtonOnTap } from './preview-search-navigation.js'
 export { readAuthoredPageTexts } from './page-text-search.js'
 export { normalizeSearchText, searchExcerpt, highlightSearchText } from './search-excerpt.js'
 export { downloadFile, downloadFilename } from './download-file.js'
@@ -11,6 +12,7 @@ export type {
   CanvasMode,
   CanvasViewportMethods,
 } from './canvas.js'
+export type { PreviewTextMatching } from './preview-sections.js'
 export {
   createViewportWidthControl,
   type ViewportWidthControlOptions,
@@ -32,6 +34,7 @@ export { createImageInsertion } from './image-insertion.js'
 export { createEmptyCanvasGuide } from './empty-canvas-guide.js'
 export { createColorPins, type ColorPins } from './color-pins.js'
 export { openShortcutReference } from './shortcut-reference.js'
+export { createCommandShortcuts } from './command-shortcuts.js'
 export {
   createCommandRecents,
   createCommandPins,
@@ -39,7 +42,11 @@ export {
   type CommandPaletteItem,
   type CommandPaletteOptions,
   type CommandPaletteSearch,
+  type CommandPaletteSelection,
 } from './command-palette.js'
+export { createCommandSearchHistory } from './command-search-history.js'
+export { workspaceCommandPaletteState } from './workspace-command-availability.js'
+export { workspaceCommandCategory } from './workspace-command-categories.js'
 export {
   canSaveTemplateSource,
   getTemplateSource,
@@ -77,6 +84,7 @@ export {
   createReadOnlyPagePreview,
 } from './read-only-page-preview.js'
 export { createPageColorAction } from './page-color-action.js'
+export { openWorkspaceSwatchDialog } from './workspace-swatch-dialog.js'
 export {
   openPageImageAltDialog,
   type PageImageAltDialogOptions,
@@ -84,6 +92,8 @@ export {
 } from './page-image-alt-dialog.js'
 export { openPageQualityDialog, type PageQualityDialogOptions } from './page-quality-dialog.js'
 export { openPageMetadataDialog, type PageMetadataDialogOptions } from './page-metadata-dialog.js'
+export { openPageStylesheetsDialog } from './page-stylesheets-dialog.js'
+export { openClassRenameDialog } from './class-rename-dialog.js'
 export type { MediaPickerOptions } from './media-picker.js'
 export type { MediaAlbumPhoto } from './media-album.js'
 export type { MediaAlbumLayout } from './photo-album-layout.js'
@@ -92,7 +102,7 @@ export { collectPageImages, type PageImage } from './page-images.js'
 export { createPropForm } from './form.js'
 export type { FormOptions, PropFormHandle } from './form.js'
 export { createBlocksPanel } from './blocks-panel.js'
-export type { BlockPlacementPosition } from './block-placement.js'
+export type { BlockInsertionAnchor, BlockPlacementPosition } from './block-placement.js'
 export { createLayersPanel } from './layers.js'
 export type { LayerSelection, LayerSelectionState } from './layer-batch.js'
 export {
@@ -111,6 +121,7 @@ export { createImageReviewVisit } from './image-review-visit.js'
 export {
   createContrastReviewVisit,
   createIdReferenceReviewVisit,
+  createQualityFindingsVisit,
   createLinkNameReviewVisit,
   createPageTextReviewVisit,
 } from './page-review-visit.js'
@@ -141,7 +152,7 @@ export {
   type TableOfContentsUpdateDialogOptions,
 } from './table-of-contents-update-dialog.js'
 export { openLinkRepairDialog, type LinkRepairDialogOptions } from './link-repair-dialog.js'
-export { canShareSectionLink } from './section-link.js'
+export { canShareSectionLink, collectLinkPageSections } from './section-link.js'
 export { canEditDataTable } from './data-table-model.js'
 export { openDataTableDialog, type DataTableDialogOptions } from './data-table-dialog.js'
 export { canInspectAnchorReferences } from './anchor-references.js'

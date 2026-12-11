@@ -30,7 +30,12 @@ import {
   compareOverlapBounds,
   createCompareOverlapMarker,
 } from './device-compare-overlap-marker.js'
-import { readTouchTargets } from './device-compare-touch.js'
+import {
+  isTouchTarget,
+  readTouchPair,
+  readTouchSpacing,
+  readTouchTargets,
+} from './device-compare-touch.js'
 import { createComparePosition, type DeviceComparePosition } from './device-compare-position.js'
 import { createCompareReading, type DeviceCompareReading } from './device-compare-reading.js'
 import { COMPARE_DEVICE_WIDTHS } from './viewport-width.js'
@@ -46,15 +51,32 @@ import { compareSpacingProperties, type CompareSpacing } from './device-compare-
 import { getImageObjectCrop, type ImageCrop, type ImageSize } from './image-crop-geometry.js'
 import { measureCanvasImage } from './image-framing-preview.js'
 import { supportsImageFraming } from './image-framing.js'
-import type { TextComparisonMetric, TextWrapMeasurement } from './device-compare-wrap-report.js'
+import {
+  typographyProperties,
+  type TextComparisonMetric,
+  type TextWrapMeasurement,
+  type TypographyProperty,
+  type TypographyReading,
+} from './device-compare-wrap-report.js'
 import { canEditComponentOnDevice } from './device-compare-target.js'
 import type { VisibilityStyleProperty } from './device-visibility.js'
 import { componentReportLocation } from './component-report-location.js'
 import { indexLayerSections } from './layer-section.js'
+import { acceptsFlowComponents } from './flow-container.js'
 
 export type { DeviceComparePosition } from './device-compare-position.js'
 
 export type DeviceCompareZoom = 'fit' | number
+
+function readTypographyValue(
+  value: string | undefined,
+  property: TypographyProperty,
+): TypographyReading | undefined {
+  if (property === 'letter-spacing' && value === 'normal') return value
+  if (!value?.endsWith('px')) return
+  const pixels = Number.parseFloat(value)
+  if (Number.isFinite(pixels)) return pixels
+}
 
 export interface CompareImageCrop {
   pixels: HTMLImageElement | HTMLCanvasElement
@@ -88,6 +110,8 @@ export interface DeviceCompareFrameView {
   )[]
 }
 
+export type CompareDisclosure = { id: string; title: string; open: boolean }
+
 export interface CompareImageSourceChange {
   imageId: string
   attribute: 'src' | 'srcset'
@@ -103,14 +127,19 @@ interface FrameOptions {
   viewportWidth?: number
   viewportHeight?: number
   draftStyles?: ReadonlyMap<string, Style>
-  draftStyleLayers?: ReadonlyMap<string, Pick<ComponentUpdate, 'style' | 'responsiveStyles'>>
+  draftStyleLayers?: ReadonlyMap<
+    string,
+    Pick<ComponentUpdate, 'style' | 'responsiveStyles' | 'appendStyleDeclarations'>
+  >
   draftVisibility?: ReadonlyMap<string, Pick<ComponentNode, 'hidden' | 'hiddenOn'>>
+  draftClasses?: ReadonlyMap<string, string>
   draftImageSources?: ReadonlyMap<string, CompareImageSourceChange>
   initialDraftActive?: boolean
   title: string
   stylesheets?: SigilDoc['stylesheets']
   unavailableLabel?: string
   onReady?: () => void
+  onUnavailable?: () => void
   onEscape?: () => void
   onReadingScroll?: () => void
   onPick?(id: string): void
@@ -126,7 +155,7 @@ const htmlTags = new Set(
     'div section main nav header footer aside article address h1 h2 h3 h4 h5 h6 p br wbr hr ' +
     'span strong em b i u s sub sup small mark abbr time code pre kbd samp var bdi bdo blockquote q ' +
     'cite ins del dfn ruby rt rp ul ol li dl dt dd table caption colgroup col thead tbody tfoot ' +
-    'tr th td figure figcaption a label button select option optgroup textarea fieldset legend ' +
+    'tr th td figure figcaption a label button form select option optgroup textarea fieldset legend ' +
     'output meter progress details summary dialog picture style'
   ).split(' '),
 )
@@ -201,14 +230,17 @@ function copyElement(
   host: Document,
   parent: ParentNode,
   decoded?: DecodedCompareImage,
+  keepImageSource = false,
 ): Element | undefined {
   const tag = source.localName
   if (tag === 'source' && source.namespaceURI === htmlNamespace && parent.nodeName === 'PICTURE') {
+    const authored = source.getAttribute('srcset') ?? ''
     const srcset = compareImageSrcset(
-      source.getAttribute('srcset') ?? '',
+      authored,
       source.baseURI,
       host.location.origin,
       decoded,
+      keepImageSource,
     )
     if (!srcset) return
     const copy = doc.createElement('source')
@@ -252,12 +284,13 @@ function copyElement(
   if (source.namespaceURI === htmlNamespace && tag === 'input') {
     const input = doc.createElement('input')
     const original = source as HTMLInputElement
-    copyBox(source, input)
-    input.type = original.type === 'image' ? 'button' : original.type
+    for (const name of original.getAttributeNames())
+      if (name !== 'value' && !/^on/i.test(name) && !omitAttributes.has(name.toLowerCase()))
+        input.setAttribute(name, original.getAttribute(name)!)
+    if (original.type === 'image') input.type = 'button'
     if (original.type !== 'password' && original.type !== 'file') input.value = original.value
     input.checked = original.checked
-    input.placeholder = original.placeholder
-    input.disabled = true
+    input.tabIndex = -1
     return input
   }
   if (!(
@@ -289,7 +322,6 @@ function copyElement(
     copy.setAttribute('tabindex', '-1')
     copy.setAttribute('aria-disabled', 'true')
   } else if (tag === 'select' || tag === 'textarea') {
-    copy.setAttribute('disabled', '')
     copy.setAttribute('tabindex', '-1')
   } else if (tag === 'summary') {
     copy.setAttribute('tabindex', '-1')
@@ -300,6 +332,17 @@ function copyElement(
   if (tag === 'textarea')
     (copy as HTMLTextAreaElement).value = (source as HTMLTextAreaElement).value
   return copy
+}
+
+function preventCompareFormInteraction(event: Event): void {
+  if (event.type === 'submit') {
+    event.preventDefault()
+    return
+  }
+  const target = event.target as Element | null
+  if (!target?.closest?.('input,select,textarea,label')) return
+  if (event.type === 'keydown' && ['Tab', 'Escape'].includes((event as KeyboardEvent).key)) return
+  event.preventDefault()
 }
 
 export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions) {
@@ -319,6 +362,10 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
   frame.referrerPolicy = 'no-referrer'
   frame.style.cssText =
     'position:absolute;inset:0 auto auto 0;display:block;border:0;max-width:none;max-height:none;transform-origin:top left;color-scheme:light;background:white;pointer-events:none'
+  if (opts.viewportWidth && opts.viewportHeight) {
+    frame.style.width = opts.viewportWidth + 'px'
+    frame.style.height = opts.viewportHeight + 'px'
+  }
   // WebKit scrolls a nested frame through pointer-events:none unless a sibling receives the wheel.
   const surface = host.createElement('div')
   surface.setAttribute('aria-hidden', 'true')
@@ -359,7 +406,11 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
   const deferImagePixels = (draftImageSources?.size ?? 0) > 1
   let photos = createCompareImageOverlay(stage, frame, () => scale, deferImagePixels)
   const marker =
-    opts.draftStyles || opts.draftStyleLayers || opts.draftVisibility || draftImageSources?.size
+    opts.draftStyles ||
+    opts.draftStyleLayers ||
+    opts.draftVisibility ||
+    opts.draftClasses?.size ||
+    draftImageSources?.size
       ? createStylePreviewMarker(stage, () => scale)
       : undefined
   let layoutMarker: ReturnType<typeof createStylePreviewMarker> | undefined
@@ -455,7 +506,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     element: HTMLElement
     node: ComponentNode
     base: string
-    changes?: Pick<ComponentUpdate, 'style' | 'responsiveStyles'>
+    changes?: Pick<ComponentUpdate, 'style' | 'responsiveStyles' | 'appendStyleDeclarations'>
   }
   const presentations = new Map<string, Presentation>()
   const draftPresentations: Presentation[] = []
@@ -472,6 +523,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     }
   >()
 
+  function fitScale() {
+    const width = viewportWidth ?? COMPARE_DEVICE_WIDTHS[device]
+    const widthFit = (view.clientWidth || width) / width
+    const heightFit =
+      viewportHeight === null || !view.clientHeight ? 1 : view.clientHeight / viewportHeight
+    return Math.min(1, widthFit, heightFit)
+  }
+
   function size(): void {
     if (view.closest('[hidden]')) return
     const scroll = frame.contentDocument?.scrollingElement
@@ -482,9 +541,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
           Math.abs(scroll.scrollHeight - scroll.scrollTop - frame.clientHeight) <= 1))
     const width = viewportWidth ?? COMPARE_DEVICE_WIDTHS[device]
     const room = Math.max(1, view.clientHeight)
-    const widthFit = (view.clientWidth || width) / width
-    const heightFit = viewportHeight === null || !view.clientHeight ? 1 : room / viewportHeight
-    scale = zoom === 'fit' ? Math.min(1, widthFit, heightFit) : zoom
+    scale = zoom === 'fit' ? fitScale() : zoom
     const height = viewportHeight ?? Math.max(1, Math.ceil(room / scale))
     const stageHeight = viewportHeight === null ? room : Math.max(room, Math.ceil(height * scale))
     maxStageOffset = stageHeight - room
@@ -504,14 +561,16 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     photos.refresh()
   }
 
-  function setZoom(next: DeviceCompareZoom): void {
+  function setZoom(next: DeviceCompareZoom, preservePosition = false): void {
     if (destroyed || next === zoom) return
+    const saved = preservePosition ? (pendingPosition ?? position.capture()) : undefined
     const left = view.scrollLeft / scale
     stopRestoring()
     cancelReadingRequest()
     zoom = next
+    pendingPosition = saved
     size()
-    view.scrollLeft = next === 'fit' ? 0 : left * scale
+    if (!saved) view.scrollLeft = next === 'fit' ? 0 : left * scale
     scrolling.fromFrame()
     picker?.refresh()
   }
@@ -546,11 +605,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       element.style.cssText = base
       let projected = comparedStyles.get(node.id) ?? node
       if (changes && draftActive) {
+        const append = changes.appendStyleDeclarations ?? true
         projected = {
           ...projected,
-          style: changes.style ? mergeStyle(projected.style, changes.style, true) : projected.style,
+          style: changes.style
+            ? mergeStyle(projected.style, changes.style, append)
+            : projected.style,
           responsiveStyles: changes.responsiveStyles
-            ? mergeResponsiveStyles(projected.responsiveStyles, changes.responsiveStyles, true)
+            ? mergeResponsiveStyles(projected.responsiveStyles, changes.responsiveStyles, append)
             : projected.responsiveStyles,
         }
       }
@@ -588,6 +650,15 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     }
   }
 
+  const classPresentations = new Map<Element, { original: string | null; replacement: string }>()
+  function presentClasses(): void {
+    for (const [element, { original, replacement }] of classPresentations) {
+      const value = draftActive ? replacement || null : original
+      if (value === null) element.removeAttribute('class')
+      else element.setAttribute('class', value)
+    }
+  }
+
   function render(): void {
     if (destroyed) return
     const inner = frame.contentDocument
@@ -601,6 +672,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     ) {
       view.hidden = true
       notice.hidden = false
+      opts.onUnavailable?.()
       return
     }
     const syncReading = () => {
@@ -632,6 +704,8 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       photos = createCompareImageOverlay(stage, frame, () => scale, deferImagePixels)
     }
     rendered = inner
+    for (const event of ['click', 'keydown', 'beforeinput', 'submit'])
+      inner.addEventListener(event, preventCompareFormInteraction, true)
     inner.documentElement.toggleAttribute('data-sigil-compare-linked', linked)
     view.hidden = false
     notice.hidden = true
@@ -644,7 +718,8 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     inner.head.append(csp)
     const defaults = inner.createElement('style')
     defaults.textContent =
-      'html{color-scheme:light;background:white;scrollbar-width:none} :where(a[role="link"]){color:LinkText;text-decoration:underline} :where(html:not([data-sigil-compare-picking],[data-sigil-compare-linked]) :is(summary,button,a,input,select,textarea,label)){pointer-events:none}' +
+      'html{color-scheme:light;background:white;scrollbar-width:none} :where(a[role="link"]){color:LinkText;text-decoration:underline}' +
+      ':where(html:not([data-sigil-compare-picking],[data-sigil-compare-linked],[data-sigil-compare-measuring-touch]) :is(summary,button,a,input,select,textarea,label)){pointer-events:none}' +
       'html[data-sigil-compare-picking] [data-sigil-preview-candidate]{outline:3px solid #4338ca!important;outline-offset:-2px!important;box-shadow:inset 0 0 0 4px white!important}'
     inner.head.append(defaults)
     const pageStyles = sourceDoc.head.querySelectorAll<HTMLStyleElement>(
@@ -673,6 +748,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     draftPresentations.length = 0
     imagePresentations.clear()
     imageSourcePresentations.clear()
+    classPresentations.clear()
     marker?.show()
     clearLayoutIssue()
     function snapshot(
@@ -680,6 +756,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       parent: ParentNode,
       ownerId?: string,
       pictureImage?: DecodedCompareImage,
+      keepImageSource = false,
     ): void {
       if (original.nodeType === 3) {
         parent.append(inner!.createTextNode(original.textContent ?? ''))
@@ -696,7 +773,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         : pictureImage
       const copy = image
         ? imageSnapshot(image, inner!, host.location.origin, decoded)
-        : copyElement(source, inner!, host, parent, decoded)
+        : copyElement(source, inner!, host, parent, decoded, keepImageSource)
       if (!copy) return
       const id = source.getAttribute('data-sigil-id')
       const entry = id ? model.get(id) : undefined
@@ -712,6 +789,12 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         )
           copy.setAttribute('data-sigil-compare-excluded', '')
         elements.set(node.id, copy)
+        const classes = opts.draftClasses?.get(node.id)
+        if (classes !== undefined)
+          classPresentations.set(copy, {
+            original: copy.getAttribute('class'),
+            replacement: classes,
+          })
         if (image && draftImageTargets.has(node.id)) (copy as HTMLImageElement).loading = 'eager'
         const sourceChange = draftImageSources?.get(node.id)
         if (sourceChange) {
@@ -730,12 +813,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
             })
           }
         }
-        if (
-          source.matches('button, a[href]') &&
-          !source.matches(':disabled') &&
-          !source.closest('[aria-disabled="true" i]')
-        )
-          touchTargets.set(node.id, copy)
+        if (isTouchTarget(source)) touchTargets.set(node.id, copy)
         const style = opts.draftStyles?.get(node.id)
         const changes =
           opts.draftStyleLayers?.get(node.id) ??
@@ -767,12 +845,16 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       const picture = source.namespaceURI === htmlNamespace && source.localName === 'picture'
       const fallback = picture ? source.querySelector<HTMLImageElement>(':scope > img') : null
       const family = fallback ? decodedCompareImage(fallback, host.location.origin) : undefined
-      for (const child of source.childNodes) snapshot(child, copy, node?.id ?? ownerId, family)
+      const keepSources =
+        !!fallback?.dataset.sigilId && draftImageTargets.has(fallback.dataset.sigilId)
+      for (const child of source.childNodes)
+        snapshot(child, copy, node?.id ?? ownerId, family, keepSources)
     }
     const content = inner.createDocumentFragment()
     snapshot(root, content)
     present()
     presentImageSources()
+    presentClasses()
     inner.body.replaceChildren(content)
     size()
     picker?.refresh()
@@ -781,6 +863,17 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       win?.requestAnimationFrame(() => {
         if (!destroyed && rendered === inner) opts.onReady?.()
       })
+    }
+  }
+
+  function measureTouch<T>(doc: Document, read: () => T): T {
+    // Use authored pointer behavior while the outer preview keeps receiving gestures.
+    const root = doc.documentElement
+    root.setAttribute('data-sigil-compare-measuring-touch', '')
+    try {
+      return read()
+    } finally {
+      root.removeAttribute('data-sigil-compare-measuring-touch')
     }
   }
 
@@ -879,7 +972,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     const unmeasuredCropIds = new Set<string>()
     let pendingImages = 0
     for (const [id, image] of visibleCropImages()) {
-      const crop = measureImageCrop(image)
+      const crop = image.complete ? measureImageCrop(image) : undefined
       if (!crop) {
         unmeasuredCropIds.add(id)
         if (mayLoadImage(image) && (!image.complete || image.loading === 'lazy')) pendingImages++
@@ -1173,6 +1266,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
     presentations.clear()
     draftPresentations.length = 0
     imageSourcePresentations.clear()
+    classPresentations.clear()
     imagePresentations.clear()
     comparedStyles.clear()
     model.clear()
@@ -1182,6 +1276,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
   function title(label: string): void {
     frame.title = label
     view.setAttribute('aria-label', label)
+  }
+  function disclosure(id: string, concealed?: Map<Element, boolean>) {
+    const target = elements.get(id)
+    if (destroyed || view.hidden || target?.localName !== 'details') return
+    const summary = Array.from(target.children).find((child) => child.localName === 'summary')
+    const anchor = summary ?? target
+    if (!previewSectionAvailable(anchor, concealed)) return
+    return { target: target as HTMLDetailsElement, anchor }
   }
   function captureView(anchorId?: string): DeviceCompareFrameView {
     return {
@@ -1198,6 +1300,12 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       }),
     }
   }
+  function pageScroll() {
+    const root = !destroyed && !view.hidden ? rendered?.scrollingElement : undefined
+    if (!root) return
+    const distance = root.scrollHeight - root.clientHeight
+    if (distance > 0) return { root, distance }
+  }
   title(opts.title)
   try {
     render()
@@ -1208,12 +1316,32 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
   }
   return {
     frame,
+    readPagePosition(): number | undefined {
+      const scroll = pageScroll()
+      if (scroll)
+        return Math.round(Math.min(1, Math.max(0, scroll.root.scrollTop / scroll.distance)) * 100)
+    },
+    jumpToPagePosition(percent: number): boolean {
+      if (!Number.isFinite(percent) || percent < 0 || percent > 100 || !pageScroll()) return false
+      cancelReadingRequest()
+      readingPort = undefined
+      stopRestoring()
+      size()
+      const scroll = pageScroll()
+      if (!scroll) return false
+      keepPageEnd = percent === 100
+      if (percent === 0) view.scrollTop = 0
+      scroll.root.scrollTop = Math.round((scroll.distance * percent) / 100)
+      scrolling.fromFrame()
+      return true
+    },
     setDraftStyles(active: boolean): void {
       if (destroyed || active === draftActive) return
       const previous = locatedStyleId ? position.capture(locatedStyleId) : undefined
       draftActive = active
       present(draftPresentations)
       presentImageSources()
+      presentClasses()
       // Follow a visible card displaced by earlier cards; keep a reader's deliberate pan elsewhere.
       if (previous?.anchor) {
         const id = previous.anchor.id
@@ -1236,6 +1364,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         opts.draftStyleLayers?.has(id) ||
         opts.draftStyles?.has(id) ||
         opts.draftVisibility?.has(id) ||
+        opts.draftClasses?.has(id) ||
         draftImageTargets.has(id)
       if (!changed || !text || !elements.get(id)?.contains(text.range.commonAncestorContainer))
         text = undefined
@@ -1250,7 +1379,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       )
       locatedStyleId = visible ? id : undefined
       marker.show(visible ? target : undefined, visible ? text : undefined)
-      if (!visible && !keepScroll && opts.draftVisibility?.has(id))
+      if (!visible && !keepScroll && (opts.draftVisibility?.has(id) || opts.draftClasses?.has(id)))
         revealVisibilityContext(id, fitTarget)
       return visible
     },
@@ -1261,7 +1390,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       if (!active) cancelReadingRequest()
     },
     readScrollAnchor(componentId?: string): DeviceCompareReading | undefined {
-      if (destroyed || !linked || !rendered || view.hidden) return
+      if (destroyed || !rendered || view.hidden) return
       return reading.capture(readingPort, componentId)
     },
     followScrollAnchor(anchor: DeviceCompareReading): boolean {
@@ -1273,6 +1402,34 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       return true
     },
     retryAfterImageLayout,
+    readDisclosures(): CompareDisclosure[] {
+      const concealed = new Map<Element, boolean>()
+      const entries: CompareDisclosure[] = []
+      for (const item of rendered?.querySelectorAll<HTMLDetailsElement>('details[data-sigil-id]') ??
+        []) {
+        const id = item.dataset.sigilId
+        if (!id || elements.get(id) !== item) continue
+        const entry = disclosure(id, concealed)
+        const node = model.get(id)?.node
+        if (!entry || !node) continue
+        const title =
+          (entry.anchor === item ? '' : previewElementText(entry.anchor)) ||
+          entry.anchor.getAttribute('aria-label')?.trim() ||
+          opts.getPickLabel?.(id, node) ||
+          id
+        entries.push({ id, title, open: item.open })
+      }
+      return entries
+    },
+    revealDisclosure(id: string, open: boolean): boolean {
+      const entry = disclosure(id)
+      if (!entry) return false
+      cancelReadingRequest()
+      readingPort = undefined
+      openCanvasDisclosures(entry.anchor)
+      entry.target.open = open
+      return reveal(id, false, entry.anchor)
+    },
     captureView,
     captureReadingView: () => captureView(reading.capture(readingPort)?.points[0]?.id),
     capturePosition: position.capture,
@@ -1358,6 +1515,8 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       picker?.refresh()
     },
     setFit: (fit: boolean) => setZoom(fit ? 'fit' : 1),
+    fitScale,
+    getZoom: () => zoom,
     setZoom,
     hasHeading: (id: string, concealed?: Map<Element, boolean>) => !!headingTarget(id, concealed),
     readSearchComponent(id: string, concealed: Map<Element, boolean>, readCopy: boolean) {
@@ -1406,12 +1565,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         return
       return style.getPropertyValue('text-wrap-style') || undefined
     },
-    readTypographyPixels(id: string, property: 'font-size' | 'line-height'): number | undefined {
+    readTypography(id: string, property: TypographyProperty): TypographyReading | undefined {
       const target = elements.get(id)
       if (destroyed || !target) return
       const computed = target.ownerDocument.defaultView?.getComputedStyle(target)
-      const value = computed?.getPropertyValue(property)
-      if (value?.endsWith('px')) return Number(Number.parseFloat(value).toFixed(2))
+      const value = readTypographyValue(computed?.getPropertyValue(property), property)
+      return typeof value === 'number' && property !== 'letter-spacing'
+        ? Number(value.toFixed(2))
+        : value
     },
     readImageCrop(id: string): CompareImageCrop | undefined {
       const target = elements.get(id)
@@ -1484,15 +1645,7 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
           const fontSize = Number.parseFloat(style.fontSize)
           const lineHeight =
             style.lineHeight === 'normal' ? 'normal' : Number.parseFloat(style.lineHeight)
-          const spacingPixels = style.letterSpacing?.endsWith('px')
-            ? Number.parseFloat(style.letterSpacing)
-            : NaN
-          const letterSpacing =
-            style.letterSpacing === 'normal'
-              ? 'normal'
-              : Number.isFinite(spacingPixels)
-                ? spacingPixels
-                : undefined
+          const letterSpacing = readTypographyValue(style.letterSpacing, 'letter-spacing')
           if (Number.isFinite(fontSize) && (lineHeight === 'normal' || Number.isFinite(lineHeight)))
             return {
               kind: 'box',
@@ -1559,14 +1712,14 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
           continue
         const { text, lines } = measurePreviewHeading(target, metric === 'lines')
         if (!text) continue
-        let value = lines
+        let value: TypographyReading | undefined = lines
         if (metric !== 'lines') {
           if (!target.getClientRects().length) continue
-          const computed = target.ownerDocument.defaultView!.getComputedStyle(target)[metric]
-          if (computed.endsWith('px')) value = Number.parseFloat(computed)
+          const style = target.ownerDocument.defaultView!.getComputedStyle(target)
+          const property = typographyProperties[metric]
+          value = readTypographyValue(style.getPropertyValue(property), property)
         }
-        if (value === undefined || !Number.isFinite(value) || (metric === 'lines' && !value))
-          continue
+        if (value === undefined || (metric === 'lines' && !value)) continue
         measurements.push({
           id,
           name: opts.getPickLabel?.(id, node) ?? node.name ?? node.type,
@@ -1578,30 +1731,104 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       return measurements
     },
     readLayoutIssues(check: LayoutCheck): LayoutReport | undefined {
-      if (destroyed || view.hidden || !rendered) return
+      const doc = rendered
+      if (destroyed || view.hidden || !doc) return
       if (stage.clientHeight !== view.clientHeight) size()
+      const concealed = new Map<Element, boolean>()
+      function canAdjustContainer(id: string) {
+        const entry = model.get(id)
+        return (
+          id !== opts.root.id &&
+          !!opts.onPick &&
+          !!entry &&
+          acceptsFlowComponents(entry.node, opts.richText)
+        )
+      }
+      function canConstrainWidth(id: string, target: Element | undefined): boolean {
+        const parent = target?.parentElement
+        const view = doc?.defaultView
+        if (!target || !parent || !view || !canAdjustContainer(id)) return false
+        const style = view.getComputedStyle(target)
+        if (style.position !== 'static' && style.position !== 'relative') return false
+        const containing = view.getComputedStyle(parent)
+        const available =
+          parent.clientWidth -
+          (Number.parseFloat(containing.paddingLeft) || 0) -
+          (Number.parseFloat(containing.paddingRight) || 0)
+        const width = Number.parseFloat(style.width)
+        const minimum = style.minWidth.endsWith('px') ? Number.parseFloat(style.minWidth) : 0
+        return (
+          available > 0 &&
+          width > available + 1 &&
+          minimum <= available &&
+          canEditComponentOnDevice(opts.root, id, device)
+        )
+      }
       const report =
-        check === 'touch'
-          ? readTouchTargets(rendered, touchTargets)
+        check === 'touch' || check === 'spacing'
+          ? measureTouch(doc, () =>
+              check === 'spacing'
+                ? readTouchSpacing(doc, touchTargets)
+                : readTouchTargets(doc, touchTargets),
+            )
           : check === 'clipping'
-            ? readTextClipping(rendered, elements)
+            ? readTextClipping(doc, elements)
             : check === 'overlap'
-              ? readGridOverlaps(rendered, elements)
+              ? readGridOverlaps(doc, elements)
               : check === 'crop'
                 ? readCropReport()
-                : readHorizontalOverflow(rendered, elements)
+                : readHorizontalOverflow(doc, elements, canAdjustContainer)
       if (!report) return
-      const concealed = new Map<Element, boolean>()
+      const containerNames = new Map<string, string | undefined>()
+      function editableContainerName(id: string) {
+        if (containerNames.has(id)) return containerNames.get(id)
+        const node = model.get(id)?.node
+        const name =
+          node && canEditComponentOnDevice(opts.root, id, device) && searchableTarget(id, concealed)
+            ? (opts.getPickLabel?.(id, node) ?? node.name ?? node.type)
+            : undefined
+        containerNames.set(id, name)
+        return name
+      }
       return {
         ...report,
         targets: report.targets.flatMap((target) => {
           const node = model.get(target.id)?.node
           if (!node) return []
-          const box = visibleTarget(target.id)?.getBoundingClientRect()
+          const element = visibleTarget(target.id)
+          const box = element?.getBoundingClientRect()
           const related = 'relatedId' in target ? model.get(target.relatedId)?.node : undefined
+          const containerId = 'containerId' in target ? target.containerId : undefined
+          const containerName =
+            containerId && target.cause === 'box' ? editableContainerName(containerId) : undefined
+          const touchContainerId =
+            target.cause === 'touch-spacing' &&
+            'touchGapLayout' in report &&
+            canEditComponentOnDevice(opts.root, target.id, device) &&
+            canEditComponentOnDevice(opts.root, target.relatedId, device)
+              ? report.touchGapLayout(target.id, target.relatedId)
+              : undefined
+          const touchContainerName =
+            touchContainerId && canAdjustContainer(touchContainerId)
+              ? editableContainerName(touchContainerId)
+              : undefined
           return [
             {
               ...target,
+              ...(check === 'overflow' &&
+                target.cause === 'box' &&
+                canConstrainWidth(target.id, element) && { canTryMaxWidth: true }),
+              ...(containerId &&
+                containerName && {
+                  overflowContainer: {
+                    id: containerId,
+                    name: containerName,
+                  },
+                }),
+              ...(touchContainerId &&
+                touchContainerName && {
+                  touchContainer: { id: touchContainerId, name: touchContainerName },
+                }),
               name: opts.getPickLabel?.(target.id, node) ?? node.name ?? node.type,
               location: reportLocation(target.id),
               relatedName: related
@@ -1617,15 +1844,46 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
         }),
       }
     },
-    locateLayoutIssue(id: string, relatedId?: string): boolean {
-      const target = visibleTarget(id)
-      if (!target || destroyed) return false
+    locateLayoutIssue(
+      id: string,
+      relatedId?: string,
+      options?: { openDisclosures?: boolean; showPair?: boolean },
+    ): boolean {
+      if (options?.openDisclosures) {
+        const element = elements.get(id)
+        if (!element || !previewSectionAvailable(element)) return false
+        openCanvasDisclosures(element)
+      }
+      const primary = visibleTarget(id)
+      if (!primary || destroyed) return false
       if (stage.clientHeight !== view.clientHeight) size()
       cancelReadingRequest()
       readingPort = undefined
-      const related = relatedId ? visibleTarget(relatedId) : undefined
-      const partner = related && compareOverlapBounds(target, related) ? related : undefined
-      const overlapBounds = partner ? () => compareOverlapBounds(target, partner) : undefined
+      const second = relatedId ? visibleTarget(relatedId) : undefined
+      const doc = rendered
+      const measuredPair =
+        options?.showPair && second && doc
+          ? measureTouch(doc, () => readTouchPair(doc, primary, second))
+          : undefined
+      const target = measuredPair?.first ?? primary
+      const related = measuredPair?.second ?? second
+      const partner =
+        related && (options?.showPair || compareOverlapBounds(target, related))
+          ? related
+          : undefined
+      const overlapBounds = partner
+        ? options?.showPair
+          ? () => {
+              const a = target.getBoundingClientRect()
+              const b = partner.getBoundingClientRect()
+              const left = Math.min(a.left, b.left)
+              const top = Math.min(a.top, b.top)
+              const right = Math.max(a.right, b.right)
+              const bottom = Math.max(a.bottom, b.bottom)
+              return { left, top, right, bottom, width: right - left, height: bottom - top }
+            }
+          : () => compareOverlapBounds(target, partner)
+        : undefined
       if (!reveal(id, false, target, undefined, { overlapBounds, fitTarget: !!partner }))
         return false
       const page = target.ownerDocument.scrollingElement

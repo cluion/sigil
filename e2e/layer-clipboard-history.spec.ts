@@ -24,6 +24,13 @@ function card(id: string, name: string, title: string): ComponentNode {
         attributes: { href: '#legacy' },
       },
       {
+        id: `${id}-details`,
+        type: 'link',
+        tagName: 'a',
+        content: 'Arrival details',
+        attributes: { href: '#legacy' },
+      },
+      {
         id: `${id}-jump`,
         type: 'link',
         tagName: 'a',
@@ -66,9 +73,14 @@ for (const studio of [true, false]) {
   test.describe(studio ? 'Studio 鍵盤' : 'SDK 320 px 觸控', () => {
     test.use({ viewport: { width: studio ? 1360 : 320, height: 800 }, hasTouch: !studio })
 
-    test('可換用先前複製的圖層並保留目前落點，連結核對會按新批次更新', async ({ page }, info) => {
+    test('可換用先前複製的圖層，並在貼上前將失效連結改指向其他頁面', async ({ page }, info) => {
       const errors = await prepareDemo(page)
-      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+      const externalRequests: string[] = []
+      await page.route('https://example.org/**', (route) => {
+        externalRequests.push(route.request().url())
+        return route.abort()
+      })
+      await page.goto(studio ? '/?link-pages' : '/fixtures/viewport-sdk.html?sections&link-pages')
       await page.evaluate((nodes) => {
         const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
         engine.update(engine.getTree().id, { children: nodes })
@@ -129,8 +141,30 @@ for (const studio of [true, false]) {
       await expect(target).toHaveValue('venue')
       await expect(edge).toHaveValue('after')
       await expect(anchor).toHaveValue('check-in')
-      if (!studio && info.project.name === 'chromium')
-        await page.screenshot({ path: info.outputPath('clipboard-history-320.png') })
+
+      const choosePage = t('選擇其他頁面', 'Choose another page')
+      const launch = button(dialog, choosePage)
+      await expect(launch).toHaveAccessibleDescription('#legacy')
+      await use(launch)
+      const picker = page.getByRole('dialog', { name: choosePage, exact: true })
+      await picker.getByRole('searchbox').fill('#交通方式')
+      await expect(picker.getByRole('listitem')).toHaveCount(1)
+      if (!studio && info.project.name === 'chromium') {
+        expect(await picker.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(true)
+        await page.screenshot({ path: info.outputPath('clipboard-choose-page-320.png') })
+      }
+      await page.keyboard.press('Escape')
+      await expect(picker).toBeHidden()
+      await expect(launch).toBeFocused()
+      await expect(link).toHaveValue('')
+
+      await use(launch)
+      await picker.getByRole('searchbox').fill('#交通方式')
+      await use(picker.getByRole('button', { name: new RegExp(t('^交通資訊', '^Getting here')) }))
+      const address = 'https://example.org/workshop?day=1#' + encodeURIComponent('交通方式')
+      await expect(picker).toBeHidden()
+      await expect(link.locator('option:checked')).toHaveText(address)
+      await expect(link).toBeFocused()
 
       await use(button(dialog, t('預覽版面', 'Preview layout')))
       const preview = dialog.locator('.sigil-move-layout-viewport iframe')
@@ -142,6 +176,10 @@ for (const studio of [true, false]) {
           ),
         )
         .toContain('Original morning schedule')
+      const changes = dialog.getByRole('list', {
+        name: t('連結新目的地', 'New link destinations'),
+      })
+      await expect(changes.getByRole('listitem')).toHaveText('#legacy → ' + address)
       expect(await documentState(page)).toEqual(before)
       await use(button(dialog, t('貼上', 'Paste')))
       await expect(dialog).toBeHidden()
@@ -154,7 +192,11 @@ for (const studio of [true, false]) {
       )
       await expect(
         targetFrame.getByRole('link', { name: 'Registration', exact: true }),
-      ).toHaveAttribute('href', '#legacy')
+      ).toHaveAttribute('href', address)
+      await expect(targetFrame.getByRole('link', { name: 'Arrival details' })).toHaveAttribute(
+        'href',
+        address,
+      )
       await expect(targetFrame.getByRole('link', { name: 'Back to heading' })).toHaveAttribute(
         'href',
         '#morning-heading-copy',
@@ -163,6 +205,7 @@ for (const studio of [true, false]) {
         (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
       )
       expect(await documentState(page)).toEqual(before)
+      expect(externalRequests).toEqual([])
       expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
     })
   })

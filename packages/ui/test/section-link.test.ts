@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   applySectionLink,
   canShareSectionLink,
+  collectLinkPageSections,
   inspectSectionLink,
   readerSectionLink,
   sameSectionLinkTarget,
@@ -36,6 +37,31 @@ function setup(...siblings: ComponentNode[]) {
   engine.select('print')
   return { tree, engine, target: inspectSectionLink(tree, 'print')! }
 }
+
+it('catalogs existing readable section IDs without offering ambiguous or hidden destinations', () => {
+  const tree = section('root', [
+    {
+      ...group([{ ...titled, attributes: { ID: '套印/示範' }, hiddenOn: ['mobile'] }]),
+      attributes: { id: 'schedule' },
+    },
+    { ...heading('unanchored', '待命名') },
+    { ...heading('duplicate', '重複'), attributes: { id: 'duplicate' } },
+    {
+      ...section('hidden', [{ ...heading('nested', '隱藏'), attributes: { id: 'hidden' } }]),
+      attributes: { style: 'display: none' },
+    },
+    { ...heading('inert', '無法到達'), attributes: { id: 'inert', inert: '' } },
+    { id: 'other', type: 'text', tagName: 'p', attributes: { ID: 'duplicate' } },
+    { ...heading('literal', '字面編碼'), attributes: { id: '%E6%9C%AC' } },
+    { ...heading('unicode', '同一片段'), attributes: { id: '本' } },
+  ])
+  expect(collectLinkPageSections(tree)).toEqual([
+    { anchor: 'schedule', title: '課程流程' },
+    { anchor: '套印/示範', title: '套印 示範' },
+    { anchor: '%E6%9C%AC', title: '字面編碼' },
+  ])
+  expect(tree.children?.[1]?.attributes).toBeUndefined()
+})
 
 describe('share links to selected native components', () => {
   it('suggests a readable unique name across existing IDs and named anchors', () => {

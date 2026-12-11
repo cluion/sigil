@@ -7,10 +7,10 @@ import {
 import type { CanvasHandle } from './canvas.js'
 import { pageDevices } from './component-path.js'
 import { uiText } from './i18n.js'
-import { attribute } from './link-destination.js'
+import { authoredLinkTargetVisibility } from './page-link-targets.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import { deviceLabel } from './style-device.js'
-import { summaryVisibility, type SummaryVisibility } from './template-card-summary.js'
+import type { SummaryVisibility } from './template-card-summary.js'
 
 export type LinkTargetViewport = Pick<CanvasHandle, 'getDevice' | 'subscribeDevice'>
 
@@ -19,12 +19,7 @@ function visibleDevice(engine: Engine, id: string, device: ResponsiveDevice) {
   if (!path.length) return
   let visibility: SummaryVisibility | undefined
   for (const node of path) {
-    if (
-      (node.tagName?.toLowerCase() === 'dialog' && attribute(node, 'open') === undefined) ||
-      attribute(node, 'inert') !== undefined
-    )
-      return
-    visibility = summaryVisibility(node, visibility)
+    visibility = authoredLinkTargetVisibility(node, visibility)
     if (!visibility.devices.length) return
   }
   const devices = visibility?.textDevices ?? []
@@ -43,6 +38,7 @@ export function createLinkTargetReveal(options: {
   kind: LinkTargetVisit['kind']
   sourceId: string
   query(): string
+  reachableOnly?(): boolean
   canReveal(): boolean
   onReveal?: (visit: LinkTargetVisit) => void
 }) {
@@ -92,6 +88,7 @@ export function createLinkTargetReveal(options: {
         sourceId: options.sourceId,
         targetId,
         query: options.query(),
+        reachableOnly: options.reachableOnly?.(),
         kind: options.kind,
         device,
       }

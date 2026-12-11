@@ -19,6 +19,8 @@ import {
   type PageImageAltOptions,
 } from './page-image-alt.js'
 import { createPageImageDraftReview } from './page-image-draft-review.js'
+import { createPageImageWorksheetView } from './page-image-worksheet-view.js'
+import type { ImageWorksheetDraft } from './page-image-worksheet.js'
 import {
   checkPageImageSources,
   pageImageDeviceSource,
@@ -154,6 +156,7 @@ const captions = {
   review_drafts: ['核對草稿（{n}）', 'Review drafts ({n})'],
   saved_drafts: ['已套用 {n} 份圖片描述', 'Applied {n} image descriptions'],
   blank_draft: ['請先填寫草稿描述。', 'Enter a draft description first.'],
+  worksheet: ['試算表編輯', 'Spreadsheet editing'],
 } as const
 type Caption = keyof typeof captions
 const pageSize = 24
@@ -443,11 +446,38 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
   const retry = doc.createElement('button')
   retry.type = 'button'
   retry.addEventListener('click', () => refresh(), { signal })
-  const reviewTrigger = button(summary, 'review-drafts', openDraftReview)
+  const reviewTrigger = button(summary, 'review-drafts', () => openDraftReview())
   const sourceCheckTrigger = button(summary, 'check-sources', () => {
     void checkSources()
   })
   const browse = part(doc.createElement('div'), 'browse')
+  const worksheet =
+    !imageId && engine.updateImageAltTexts
+      ? createPageImageWorksheetView({
+          doc,
+          i18n: opts.i18n,
+          matches: () => matches,
+          images: byId,
+          drafts,
+          unavailable: () => failed || signal.aborted || hostUnavailable(),
+          onBack() {
+            worksheet?.close()
+            browse.hidden = false
+            refresh()
+            ;(worksheetTrigger && !worksheetTrigger.disabled ? worksheetTrigger : search).focus()
+          },
+          onStage: stageWorksheet,
+        })
+      : undefined
+  const worksheetTrigger =
+    worksheet &&
+    button(summary, 'worksheet', () => {
+      if (composing || saving || hostUnavailable() || browse.hidden) return
+      refresh()
+      if (failed) return
+      browse.hidden = true
+      worksheet.open()
+    })
   const draftReview = createPageImageDraftReview({
     doc,
     i18n: opts.i18n,
@@ -458,6 +488,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
   work.append(results, editor)
   browse.append(tools, summary, sourceCheckStatus, work, feedback, retry)
   el.append(style, browse, draftReview.el)
+  if (worksheet) el.append(worksheet.el)
   if (imageId) tools.hidden = summary.hidden = true
 
   const hostUnavailable = () => !el.isConnected || !!el.closest('[hidden],[inert]')
@@ -907,6 +938,8 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       failed = true
     }
     filterItems(true, continueAt)
+    if (worksheetTrigger) worksheetTrigger.disabled = failed || !items.length
+    worksheet?.refresh()
     if (!draftReview.el.hidden)
       draftReview.update(draftRows(), failed, reviewMessage ? t(reviewMessage) : '')
   }
@@ -984,12 +1017,40 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
   function openDraftReview() {
     if (composing || saving || hostUnavailable() || !engine.updateImageAltTexts || !drafts.size)
       return
-    reviewMessage = undefined
-    rejectedDrafts.clear()
     refresh()
     if (failed) return
+    showDraftReview()
+  }
+
+  function showDraftReview(checked?: ReadonlySet<string>) {
+    reviewMessage = undefined
+    rejectedDrafts.clear()
     browse.hidden = true
-    draftReview.open(draftRows())
+    draftReview.open(draftRows(), checked)
+  }
+
+  function stageWorksheet(changes: readonly ImageWorksheetDraft[]) {
+    if (!worksheet || worksheet.el.hidden || composing || saving || hostUnavailable()) return false
+    const root = engine.getTree()
+    refresh()
+    if (failed || engine.getTree() !== root) return false
+    const checked = new Set<string>()
+    for (const { expected } of changes) {
+      const current = byId.get(expected.id)
+      if (
+        !current ||
+        current.locked ||
+        current.alt !== expected.alt ||
+        drafts.has(current.id) ||
+        !samePageImageSource(current, expected)
+      )
+        return false
+      checked.add(current.id)
+    }
+    for (const change of changes) drafts.set(change.expected.id, change)
+    worksheet.close(true)
+    showDraftReview(checked)
+    return true
   }
 
   function showBrowse(id?: string) {
@@ -1188,6 +1249,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
     reload.textContent = t('reload')
     keepDraft.textContent = t('keepDraft')
     retry.textContent = t('retry')
+    if (worksheetTrigger) worksheetTrigger.textContent = t('worksheet')
     refresh()
   }
   const stop = engine.subscribe((event) => {
@@ -1224,7 +1286,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       }
     },
     hasDraft() {
-      return drafts.size > 0
+      return drafts.size > 0 || !!(worksheet && worksheet.hasInput())
     },
     destroy() {
       events.abort()
@@ -1232,6 +1294,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       stop()
       stopLocale()
       draftReview.destroy()
+      if (worksheet) worksheet.destroy()
       drafts.clear()
       picture.replaceChildren()
       el.remove()

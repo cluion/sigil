@@ -53,6 +53,7 @@ import {
   type ResponsiveDevice,
   type ShortcodeResolver,
   type CommandContext,
+  type CommandCategory,
 } from '@cluion/sigil-core'
 import {
   collectPageImages,
@@ -95,6 +96,9 @@ import {
   type MediaAlbumPhoto,
   openHistoryDialog,
   openCommandPalette,
+  createCommandSearchHistory,
+  workspaceCommandCategory,
+  workspaceCommandPaletteState,
   openDeviceCompareDialog,
   createDeviceCompareControl,
   type DeviceCompareControlOptions,
@@ -498,10 +502,15 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
   openComparison().close()
   const historyDialog = openHistoryDialog(historyOptions)
   historyDialog.close()
-  const entries: CommandPaletteItem[] = [{ id: 'edit-history', label: 'History' }]
+  const category: CommandCategory = workspaceCommandCategory('edit-history')
+  const entries: CommandPaletteItem[] = [
+    { id: 'edit-history', label: 'History', category },
+    { id: 'host-edit', label: 'Edit item', disabled: true, unavailableReason: 'Select an item.' },
+  ]
   const paletteOptions: CommandPaletteOptions = {
     mount: document.body,
     getCommands: () => entries,
+    searchHistory: createCommandSearchHistory(),
     run(id) {
       void app.runCommand(id)
     },
@@ -783,6 +792,11 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
     rendererOptions: { htmlPolicy: policy },
     richText,
     selectionCommands,
+    imageFileDrop: {
+      available: () => true,
+      open: () => false,
+      replace: (id, trigger, source, file) => inspector.replaceImage?.(id, trigger, source, file),
+    },
     onInsertBlock(id, trigger) {
       blocksPanel.beginInsertAt?.(id, (inserted) => {
         if (inserted) canvas.revealSelection?.()
@@ -926,7 +940,12 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
   const transformed: Promise<SigilDoc> = runBeforeSave(hooks, doc, engine)
   const notification: Promise<void> = runAfterSave(hooks, doc, engine)
   const errorNotification: Promise<void> = runOnSaveError(hooks, new Error('failure'), doc, engine)
-  const command = defineCommand({ id: 'host-save', run: (context) => context.save?.() })
+  const command = defineCommand({
+    id: 'host-save',
+    paletteCategory: 'page',
+    paletteUnavailableReason: ({ save }) => (save ? undefined : 'Open a writable project.'),
+    run: (context) => context.save?.(),
+  })
   const context: CommandContext = {
     engine,
     getDoc: () => doc,
@@ -941,6 +960,7 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
     },
   }
   const executed: Promise<boolean> = createCommandRegistry([command]).run(command.id, context)
+  void workspaceCommandPaletteState(command, context, { hostCommand: true })
   const html: string = toHTML(doc, { mode: 'static', richTextResolver, sanitize })
   const parts: { styles: string; html: string } = toHTMLParts(doc, { mode: 'hydrated' })
   void save

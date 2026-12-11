@@ -1,4 +1,10 @@
-import { createId, isValidComponentName, type ComponentNode, type Style } from '@cluion/sigil-core'
+import {
+  cloneWithNewIds,
+  createId,
+  isValidComponentName,
+  type ComponentNode,
+  type Style,
+} from '@cluion/sigil-core'
 import type { BlockDefinition } from './index.js'
 
 export interface HighlightCardOptions {
@@ -142,4 +148,5 @@ export const highlightsBlockDef: BlockDefinition = {
   keywords: ['highlights', 'features', 'cards', '亮點', '特色', '賣點', '活動'],
   preview: blockHighlights,
   create: blockHighlights,
+  createFromTemplate: cloneWithNewIds,
 }

@@ -89,6 +89,11 @@ const copy = {
   loadShareImage: ['查看分享圖片', 'Preview share image'],
   loadingShareImage: ['正在載入分享圖片…', 'Loading share image…'],
   shareImageError: ['未能載入圖片，請核對圖片網址。', 'Could not load the image. Check its URL.'],
+  shareImageView: ['圖片檢視', 'Image view'],
+  shareWide: ['寬版裁切', 'Landscape crop'],
+  shareSquare: ['方形裁切', 'Square crop'],
+  shareOriginal: ['完整圖片', 'Full image'],
+  shareImageDimensions: ['原圖 {width} × {height} px', 'Original {width} × {height} px'],
   urlInvalid: [
     '請輸入不含錨點的完整 HTTP 或 HTTPS 網址。',
     'Enter a complete HTTP or HTTPS URL without a fragment.',
@@ -167,8 +172,16 @@ const styles = `
 .sigil-page-sharing > summary:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:-2px; }
 .sigil-page-sharing-fields { display:grid; gap:10px; padding:2px 10px 10px; }
 .sigil-page-sharing-fields small { justify-self:start; }
-.sigil-page-sharing img { display:block; width:100%; max-block-size:14rem; aspect-ratio:1.91; object-fit:cover; border-radius:4px; }
+.sigil-page-sharing .sigil-page-share-image {
+  display:block; inline-size:min(100%,26.74rem); max-block-size:14rem; margin:6px auto;
+  aspect-ratio:1.91; object-fit:cover; border-radius:4px;
+}
+.sigil-page-share-image[data-view='square'] { inline-size:min(100%,14rem); aspect-ratio:1; }
+.sigil-page-share-image[data-view='original'] { inline-size:100%; aspect-ratio:auto; object-fit:contain; }
 .sigil-page-sharing img[hidden] { display:none; }
+.sigil-page-share-view:not([hidden]) { display:grid; gap:4px; margin-block:6px; }
+.sigil-page-share-view label { display:grid; gap:4px; font-weight:600; }
+.sigil-page-share-view small { color:var(--sigil-color-muted,#475569); }
 .sigil-page-sharing [data-share-url] { direction:ltr; display:block; overflow-wrap:anywhere; }
 .sigil-page-sharing .sigil-page-metadata-preview button { margin-block-start:6px; }
 .sigil-page-share-picker { justify-self:start; }
@@ -283,8 +296,35 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
     sampleTitle.id = id + '-share-preview'
     sample.setAttribute('aria-labelledby', sampleTitle.id)
     const photo = doc.createElement('img')
+    photo.className = 'sigil-page-share-image'
     photo.referrerPolicy = 'no-referrer'
     photo.hidden = true
+    const view = doc.createElement('div')
+    view.className = 'sigil-page-share-view'
+    view.hidden = true
+    const viewField = doc.createElement('label')
+    const viewLabel = doc.createElement('span')
+    const imageView = doc.createElement('select')
+    const viewOptions = [
+      ['wide', 'shareWide'],
+      ['square', 'shareSquare'],
+      ['original', 'shareOriginal'],
+    ] as const
+    const choices = viewOptions.map(([value, key]) => {
+      const choice = doc.createElement('option')
+      choice.value = value
+      imageView.append(choice)
+      return { choice, key }
+    })
+    const dimensions = doc.createElement('small')
+    dimensions.id = id + '-share-image-dimensions'
+    imageView.setAttribute('aria-describedby', dimensions.id)
+    viewField.append(viewLabel, imageView)
+    view.append(viewField, dimensions)
+    imageView.addEventListener('change', () => {
+      photo.dataset.view = imageView.value
+      if (!photo.hidden) photo.scrollIntoView({ block: 'nearest' })
+    })
     const cardTitle = doc.createElement('strong')
     const cardDescription = doc.createElement('p')
     const cardUrl = doc.createElement('bdi')
@@ -293,22 +333,37 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
     load.type = 'button'
     const imageStatus = doc.createElement('p')
     imageStatus.setAttribute('aria-live', 'polite')
-    sample.append(sampleTitle, photo, cardTitle, cardDescription, cardUrl, load, imageStatus)
+    sample.append(sampleTitle, view, photo, cardTitle, cardDescription, cardUrl, load, imageStatus)
     wrap.append(note, sample)
     details.append(caption, wrap)
     body.append(details)
     let requested: string | undefined
     let imageIssue: 'loadingShareImage' | 'shareImageError' | undefined
-    const paintImageStatus = () => {
+    function paintImage() {
+      const visible = !photo.hidden
+      const hasUrl = !!readPageMetadataUrl(image.input.value.trim())
+      const restore = doc.activeElement === load && visible
+      view.hidden = !visible
+      dimensions.textContent = visible
+        ? text('shareImageDimensions')
+            .replace('{width}', String(photo.naturalWidth))
+            .replace('{height}', String(photo.naturalHeight))
+        : ''
+      load.hidden = visible || !hasUrl
+      load.setAttribute('aria-disabled', String(imageIssue === 'loadingShareImage'))
       imageStatus.textContent = imageIssue ? text(imageIssue) : ''
       imageStatus.hidden = !imageIssue
+      if (restore) {
+        imageView.focus({ preventScroll: true })
+        photo.scrollIntoView({ block: 'nearest' })
+      }
     }
     function requestImage() {
       const url = readPageMetadataUrl(image.input.value.trim())
       if (!url || (requested === url && imageIssue !== 'shareImageError')) return
       requested = url
       imageIssue = 'loadingShareImage'
-      paintImageStatus()
+      paintImage()
       photo.src = url
     }
     load.addEventListener('click', requestImage)
@@ -348,14 +403,14 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
       if (!requested || photo.src !== requested || !photo.naturalWidth) return
       photo.hidden = false
       imageIssue = undefined
-      paintImageStatus()
+      paintImage()
     })
     photo.addEventListener('error', () => {
       if (!requested || photo.src !== requested) return
       photo.hidden = true
       imageIssue = 'shareImageError'
       photo.removeAttribute('src')
-      paintImageStatus()
+      paintImage()
     })
     return {
       controls: fields.map(({ input }) => input),
@@ -373,6 +428,8 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
         sampleTitle.textContent = text('sharePreview')
         load.textContent = text('loadShareImage')
         browse.textContent = text('chooseShareImage')
+        viewLabel.textContent = text('shareImageView')
+        for (const { choice, key } of choices) choice.textContent = text(key)
       },
       draft(): PageMetadataPatch {
         const patch: PageMetadataPatch = {}
@@ -402,7 +459,6 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
         cardDescription.hidden = !description
         cardUrl.textContent = publicUrl ?? ''
         cardUrl.hidden = !publicUrl
-        load.hidden = !imageUrl
         if (requested !== imageUrl) {
           requested = undefined
           imageIssue = undefined
@@ -410,7 +466,7 @@ export function openPageMetadataDialog(options: PageMetadataDialogOptions): { cl
           photo.removeAttribute('src')
         }
         photo.alt = alt.input.value.trim()
-        paintImageStatus()
+        paintImage()
         if (!valid) return 'urlInvalid'
         if (!altValid) return 'invalid'
       },

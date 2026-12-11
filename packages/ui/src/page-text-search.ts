@@ -8,24 +8,38 @@ import {
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
-import { findComponentPath, hasDocumentChildren } from './component-path.js'
+import { findComponentPath, hasDocumentChildren, pageDevices } from './component-path.js'
 import { attribute } from './link-destination.js'
 import { layerKindForTag } from './layer-kind.js'
+import { indexLayerSections } from './layer-section.js'
 
 export const pageTextKinds = ['heading', 'link', 'button', 'other'] as const
 export type PageTextKind = (typeof pageTextKinds)[number]
 
+export const pageTextExactVisibilityScopes = [
+  ...pageDevices.map((device) => `${device}-only` as const),
+  'shared',
+] as const
+export type PageTextExactVisibility = (typeof pageTextExactVisibilityScopes)[number]
+
 export interface PageTextSearchOptions {
   matchCase?: boolean
   wholeWord?: boolean
+  foldWidth?: boolean
   richText?: Pick<RichTextResolver, 'supports'>
   registry?: Pick<TypeRegistry, 'get'>
   device?: ResponsiveDevice
   devices?: readonly ResponsiveDevice[]
+  /** Evaluate all device variants before filtering to an exclusive or shared scope. */
+  exactVisibility?: PageTextExactVisibility
   scopeId?: string
+  chapterId?: string
   textKind?: PageTextKind
   highlightedOnly?: boolean
+  lockStatus?: PageTextLockStatus
 }
+
+export type PageTextLockStatus = 'unlocked' | 'locked'
 
 type PageTextReplaceOptions = PageTextSearchOptions & { preserveCase?: boolean }
 
@@ -43,6 +57,15 @@ export interface PageTextMatch {
 const defaultRegistry = createTypeRegistry()
 const nonPageText = new Set(['head', 'datalist', 'canvas', 'audio', 'video', 'object'])
 
+export function matchesPageTextExactVisibility(
+  visibleOn: readonly ResponsiveDevice[],
+  scope: PageTextExactVisibility,
+): boolean {
+  return scope === 'shared'
+    ? pageDevices.every((device) => visibleOn.includes(device))
+    : visibleOn.length === 1 && scope === `${visibleOn[0]}-only`
+}
+
 export function visitPageText(
   root: ComponentNode,
   options: PageTextSearchOptions,
@@ -54,9 +77,27 @@ export function visitPageText(
   ) => boolean | void,
 ): void {
   const registry = options.registry ?? defaultRegistry
-  const devices = options.devices ? [...new Set(options.devices)] : [options.device ?? 'desktop']
+  const { exactVisibility } = options
+  const devices = exactVisibility
+    ? pageDevices
+    : options.devices
+      ? [...new Set(options.devices)]
+      : [options.device ?? 'desktop']
   const scopePath = options.scopeId === undefined ? [] : findComponentPath(root, options.scopeId)
   if (options.scopeId !== undefined && !scopePath.length) return
+  const { chapterId } = options
+  const chapter =
+    chapterId === undefined
+      ? undefined
+      : indexLayerSections(root, options.richText, { includeHeading: true })
+  if (chapterId !== undefined && !chapter?.headingTitles.has(chapterId)) return
+  function inChapter(id: string): boolean {
+    if (!chapter) return true
+    for (let section = chapter.sections.get(id); section; section = section.parent) {
+      if (section.id === chapterId) return true
+    }
+    return false
+  }
   function visit(
     node: ComponentNode,
     ancestorLocked: boolean,
@@ -66,7 +107,8 @@ export function visitPageText(
     ancestorKind?: PageTextKind,
     ancestorHighlighted = false,
   ): boolean {
-    if (node.hidden) return false
+    const locked = ancestorLocked || !!node.locked
+    if (node.hidden || (locked && options.lockStatus === 'unlocked')) return false
     const availableDevices = node.hiddenOn?.length
       ? ancestorDevices.filter((device) => !isHiddenOnDevice(node, device))
       : ancestorDevices
@@ -120,7 +162,6 @@ export function visitPageText(
       if (shown) visible.push(device)
     }
     if (!branch.length) return false
-    const locked = ancestorLocked || !!node.locked
     const highlighted = ancestorHighlighted || tag === 'mark'
     let textKind = ancestorKind
     if (options.textKind) {
@@ -133,8 +174,11 @@ export function visitPageText(
     if (
       visible.length &&
       node.content &&
+      inChapter(node.id) &&
       (!options.textKind || options.textKind === (textKind ?? 'other')) &&
       (!options.highlightedOnly || highlighted) &&
+      (options.lockStatus !== 'locked' || locked) &&
+      (!exactVisibility || matchesPageTextExactVisibility(visible, exactVisibility)) &&
       visitor(node, node.content, locked, visible)
     )
       return true
@@ -148,8 +192,26 @@ export function visitPageText(
 
 let wordSegmenter: Intl.Segmenter | undefined
 
-function createLiteralMatcher(query: string, { matchCase, wholeWord }: PageTextSearchOptions) {
-  const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+function foldFullwidthAscii(text: string): string {
+  // Each mapping spans one UTF-16 code unit, so match offsets still address the authored text.
+  return text.replace(/[\u3000\uFF01-\uFF5E]/g, (character) => {
+    const code = character.charCodeAt(0)
+    return code === 0x3000 ? ' ' : String.fromCharCode(code - 0xfee0)
+  })
+}
+
+export function createLiteralMatcher(
+  query: string,
+  {
+    matchCase,
+    wholeWord,
+    foldWidth,
+  }: Pick<PageTextSearchOptions, 'matchCase' | 'wholeWord' | 'foldWidth'>,
+) {
+  const escaped = (foldWidth ? foldFullwidthAscii(query) : query).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    '\\$&',
+  )
   const segmenter =
     wholeWord && typeof Intl.Segmenter === 'function'
       ? (wordSegmenter ??= new Intl.Segmenter(undefined, { granularity: 'word' }))
@@ -163,20 +225,21 @@ function createLiteralMatcher(query: string, { matchCase, wholeWord }: PageTextS
       : escaped
   const pattern = new RegExp(source, matchCase ? 'gu' : 'giu')
   return function* matchesIn(content: string) {
+    const searchable = foldWidth ? foldFullwidthAscii(content) : content
     let segments: Intl.Segments | undefined
     let consumed = 0
-    for (const match of content.matchAll(pattern)) {
+    for (const match of searchable.matchAll(pattern)) {
       const start = match.index
       const text = segmenter ? match[1]! : match[0]
       const end = start + text.length
       if (segmenter) {
         if (start < consumed) continue
-        segments ??= segmenter.segment(content)
+        segments ??= segmenter.segment(searchable)
         if (segments.containing(start)?.index !== start) continue
         if (end < content.length && segments.containing(end)?.index !== end) continue
         consumed = end
       }
-      yield { start, end, text }
+      yield { start, end, text: foldWidth ? content.slice(start, end) : text }
     }
   }
 }
@@ -223,7 +286,7 @@ export function searchPageText(
         start,
         end,
         locked,
-        ...(options.devices && { visibleOn }),
+        ...((options.devices || options.exactVisibility) && { visibleOn }),
       })
     }
   })

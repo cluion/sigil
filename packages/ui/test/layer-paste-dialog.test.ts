@@ -46,6 +46,7 @@ it('reviews duplicate anchors on pasted links and leaves locked references intac
     },
     onClose: vi.fn(),
     validatePaste,
+    linkPages: { list: () => [{ url: '/workshop', title: '工作坊' }] },
   })
   try {
     const dialog = document.querySelector<HTMLDialogElement>('.sigil-layer-paste')!
@@ -53,6 +54,10 @@ it('reviews duplicate anchors on pasted links and leaves locked references intac
     report.open = true
     expect(report.textContent).toContain('目的頁有重複錨點')
     expect(report.querySelector('select[data-link-fragment="locked-target"]')).toBeNull()
+    expect(report.querySelector('button[data-link-fragment="locked-target"]')).toBeNull()
+    expect(report.querySelector('button[data-link-fragment="old"]')?.textContent).toBe(
+      '選擇其他頁面',
+    )
     expect(report.textContent).not.toContain('#external')
     const target = report.querySelector<HTMLSelectElement>('select[data-link-fragment="old"]')!
     target.value = 'replacement'
@@ -65,6 +70,58 @@ it('reviews duplicate anchors on pasted links and leaves locked references intac
     expect(copy.children?.[1]?.children?.[0]?.attributes?.href).toBe('#locked-target')
     expect(children[3]?.attributes?.href).toBe('#external')
     expect(validatePaste).toHaveBeenCalledExactlyOnceWith(engine.toJSON())
+  } finally {
+    close()
+    trigger.remove()
+    engine.destroy()
+  }
+})
+
+it('closes the page catalog on destination edits and ignores its pending result', async () => {
+  const engine = createEngine({
+    doc: {
+      version: 1,
+      root: {
+        id: 'page',
+        type: 'section',
+        children: [{ id: 'intro', type: 'text', content: '報到資訊' }],
+      },
+    },
+  })
+  const trigger = document.body.appendChild(document.createElement('button'))
+  let request: AbortSignal | undefined
+  let complete: (() => void) | undefined
+  const close = openLayerPasteDialog({
+    engine,
+    trigger,
+    snapshot: {
+      anchorIndex: 0,
+      nodes: [{ id: 'copy', type: 'text', tagName: 'a', attributes: { href: '#arrival' } }],
+    },
+    initialPlacement: { targetId: 'page', placement: { edge: 'end' } },
+    linkPages: {
+      list(signal) {
+        request = signal
+        return new Promise((resolve) => {
+          complete = () => resolve([{ url: '/other', title: '另一活動' }])
+        })
+      },
+    },
+    onClose: vi.fn(),
+  })
+  try {
+    const report = document.querySelector<HTMLDetailsElement>('.sigil-layer-paste-links')!
+    report.open = true
+    report.querySelector<HTMLButtonElement>('button[data-link-fragment="arrival"]')!.click()
+    expect(document.querySelector('.sigil-page-link-picker')).not.toBeNull()
+    engine.update('intro', { attributes: { id: 'arrival' } })
+    expect(request?.aborted).toBe(true)
+    expect(document.querySelector('.sigil-page-link-picker')).toBeNull()
+    complete!()
+    await Promise.resolve()
+    expect(report.hidden).toBe(true)
+    document.querySelector<HTMLButtonElement>('.sigil-layer-paste-confirm')!.click()
+    expect(engine.getTree().children?.at(-1)?.attributes?.href).toBe('#arrival')
   } finally {
     close()
     trigger.remove()

@@ -12,6 +12,7 @@ import { mountActivityRename } from './activity-rename-dialog'
 import {
   acceptsColorValue,
   acceptsCustomGridTracks,
+  acceptsDocumentStylesheets,
   acceptsGalleryCaption,
   acceptsImageAttribute,
   acceptsSpacingValue,
@@ -339,6 +340,7 @@ function mountDocument(doc: SigilDoc, savedDocument = doc): void {
     acceptsColorValue,
     acceptsSpacingValue,
     acceptsStyleDeclaration,
+    acceptsDocumentStylesheets,
     acceptsTypographyValue,
     locale: 'zh',
     renderPageNavigation() {

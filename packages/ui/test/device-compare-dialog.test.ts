@@ -28,6 +28,8 @@ beforeEach(() => {
       const capturePosition = vi.fn(() => ({ top: 0, left: 0, scrollers: [] }))
       return {
         frame,
+        readPagePosition: vi.fn(() => undefined),
+        jumpToPagePosition: vi.fn(() => false),
         setDraftStyles: vi.fn(),
         locateStyleTarget: vi.fn(() => false),
         setDevice: vi.fn((device, title) => {
@@ -35,6 +37,8 @@ beforeEach(() => {
           frame.title = title
         }),
         setFit: vi.fn(),
+        fitScale: vi.fn(() => 1),
+        getZoom: vi.fn(() => 'fit' as const),
         setZoom: vi.fn(),
         setScrollLinked: vi.fn(),
         readScrollAnchor: vi.fn(() => ({
@@ -51,7 +55,7 @@ beforeEach(() => {
         hasHiddenStyle: vi.fn(() => false),
         setComparedStyles: vi.fn(),
         readWrappingStyle: vi.fn(() => undefined),
-        readTypographyPixels: vi.fn(() => undefined),
+        readTypography: vi.fn(() => undefined),
         readImageCrop: vi.fn(() => undefined),
         pendingCropImages: vi.fn(() => []),
         observeImageSource: vi.fn(() => undefined),
@@ -66,6 +70,8 @@ beforeEach(() => {
         revealSearchComponent: vi.fn(() => false),
         revealHeading: vi.fn(() => false),
         retryAfterImageLayout: vi.fn(() => undefined),
+        readDisclosures: vi.fn(() => []),
+        revealDisclosure: vi.fn(() => false),
         capturePosition,
         captureView: vi.fn(() => ({ position: capturePosition(), disclosures: [] })),
         captureReadingView: vi.fn(() => ({ position: capturePosition(), disclosures: [] })),

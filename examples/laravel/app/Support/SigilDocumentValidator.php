@@ -20,7 +20,7 @@ final class SigilDocumentValidator
     public const TAGS = [
         'section', 'div', 'article', 'header', 'footer', 'main', 'nav', 'aside',
         'p', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'strong', 'em', 'u', 's', 'mark', 'b', 'i',
-        'small', 'blockquote', 'cite', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'a', 'button',
+        'sup', 'sub', 'small', 'blockquote', 'cite', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'a', 'button',
         'table', 'caption', 'thead', 'tbody', 'tr', 'th', 'td',
         'img', 'picture', 'source', 'figure', 'figcaption', 'details', 'summary', 'hr', 'br',
     ];

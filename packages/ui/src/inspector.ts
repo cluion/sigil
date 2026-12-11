@@ -42,6 +42,7 @@ import {
 } from './box-spacing-field.js'
 import { boxSides, readBoxSpacing, setBoxShorthand, type BoxProperty } from './box-spacing.js'
 import { createAnchorField } from './anchor-field.js'
+import { createComponentClassesField } from './component-classes-field.js'
 import { createGridColumns, supportsGridColumns } from './grid-columns.js'
 import { createGridItem } from './grid-item.js'
 import { createFlexWrapField, readFlexDirection, setFlexDirection } from './flex-wrap-field.js'
@@ -55,6 +56,7 @@ import {
 import { setUniformGap } from './layout-gap.js'
 import { bindStyleDraft } from './style-draft.js'
 import {
+  createStyleSearchPreferences,
   mountStyleSearch,
   type StyleSearchField,
   type StyleSearchPreferences,
@@ -89,6 +91,7 @@ import {
   type PrepareStyleBrush,
   type StylePresetCommands,
 } from './style-transfer.js'
+import type { StyleTransferSnapshot } from './style-transfer-targets.js'
 import {
   decorateStyleControl,
   deviceLabel,
@@ -119,6 +122,8 @@ export interface InspectorOptions {
   prepareStyleBrush?: PrepareStyleBrush
   /** 樣式預設的本機儲存範圍，false 僅保留在目前面板。 */
   stylePresetStorageKey?: string | false
+  /** 樣式欄位釘選的本機儲存範圍。省略或設為 false 時保留於目前面板。 */
+  styleFieldPinStorageKey?: string | false
   onStylePresetsChange?(): void
   /** 檢查文字樣式是否可在宿主儲存。 */
   acceptsTypographyValue?: AcceptsTypographyValue
@@ -134,6 +139,9 @@ export interface InspectorOptions {
   linkTargetViewport?: LinkTargetViewport
   linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
+  onFindClassUsage?: (name: string) => boolean
+  onEditDocumentStylesheets?: (trigger: HTMLElement, className?: string) => boolean
+  onRenameClass?: (trigger: HTMLElement, className: string) => boolean
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
   mayReloadListFrames?: (listId: string) => boolean
   /** 從清單內容欄選取項目或返回清單時，在畫布捲動至選取處。 */
@@ -161,6 +169,7 @@ export interface InspectorOptions {
 export interface InspectorHandle {
   setDevice(device: ResponsiveDevice): void
   stylePresetCommands?: StylePresetCommands
+  readCopiedStyles?: () => StyleTransferSnapshot | undefined
   /** Show responsive styles and optionally focus the search or a CSS property. */
   openStyles?: (id: string, focus?: 'search' | 'visibility' | { property: string }) => void
   openDeclarationComparison?: (id: string, trigger: HTMLButtonElement) => void
@@ -173,6 +182,7 @@ export interface InspectorHandle {
   openImageSource?: (id: string, device: ResponsiveDevice) => void
   openImageLink?: (id: string) => void
   openLeadingText?: (id: string) => void
+  openAnchor?: (id: string) => void
   openFormFieldSettings?: (
     id: string,
     settings?: 'field' | 'submission' | 'submit-button',
@@ -275,14 +285,23 @@ export function createInspector(
   }
 
   const openStyleSections = new Set(['layout'])
-  const styleSearchPreferences: StyleSearchPreferences = {
-    recent: [],
-    pinned: new Set(),
-    pinnedExpanded: true,
-  }
+  const styleSearchPreferences = createStyleSearchPreferences(
+    container.ownerDocument.defaultView,
+    opts?.styleFieldPinStorageKey,
+  )
   const styleTransfer = createStyleTransfer(engine, opts)
   const list = createListFields(engine, opts)
   const faqTools = createFAQTools(engine, container, opts)
+  const componentClasses = createComponentClassesField(
+    container.ownerDocument,
+    engine,
+    opts?.i18n,
+    {
+      findUses: opts?.onFindClassUsage,
+      editCss: opts?.onEditDocumentStylesheets,
+      renameClass: opts?.onRenameClass,
+    },
+  )
   const contentDisposers: (() => void)[] = []
   const contentLocaleRefreshers: (() => void)[] = []
   let rename: { id: string; form: ReturnType<typeof createLayerRenameForm> } | undefined
@@ -320,6 +339,14 @@ export function createInspector(
     if (opts?.richText?.supports(node)) return
     tabBtns.content.click()
     body.querySelector<HTMLInputElement>('input[data-leading-text]:enabled')?.focus()
+  }
+
+  function openAnchor(id: string): void {
+    if (destroyed || engine.getSelection() !== id) return
+    tabBtns.advanced.click()
+    const field = body.querySelector<HTMLElement>('.sigil-anchor-field')
+    const target = field?.querySelector<HTMLElement>('[data-anchor-name]:enabled, button:enabled')
+    ;(target ?? tabBtns.advanced).focus()
   }
 
   function openTypography(id: string): void {
@@ -376,7 +403,9 @@ export function createInspector(
   function render(): void {
     if (destroyed) return
     const id = engine.getSelection()
-    const node = id ? findNode(engine.getTree(), id) : null
+    const root = engine.getTree()
+    styleSearchPreferences.updateTarget(root.id, id)
+    const node = id ? findNode(root, id) : null
     const refocusCaption = figureCaption.preserveFocus()
     const refocusInteraction =
       preserveInteractionFeedbackFocus(body, id) ?? preserveKeyboardFocusRingField(body, id)
@@ -458,14 +487,7 @@ export function createInspector(
         )
       }
       if (hasAnchorShortcut(node)) {
-        addShortcut('sigil-anchor-action', 'anchor.edit', '編輯頁內錨點', () => {
-          tabBtns.advanced.click()
-          const field = body.querySelector<HTMLElement>('.sigil-anchor-field')
-          ;(
-            field?.querySelector<HTMLElement>('[data-anchor-name]:enabled, button:enabled') ??
-            tabBtns.advanced
-          ).focus()
-        })
+        addShortcut('sigil-anchor-action', 'anchor.edit', '編輯頁內錨點', () => openAnchor(node.id))
       }
     } else if (tab === 'style') {
       declarations = renderStyle(
@@ -516,7 +538,9 @@ export function createInspector(
         contentDisposers.push(anchor.destroy)
         contentLocaleRefreshers.push(anchor.refreshLocale)
       }
-      renderAdvanced(body, engine, node, opts?.i18n, (refresh) =>
+      componentClasses.bind(node.id)
+      contentLocaleRefreshers.push(componentClasses.refreshLocale)
+      renderAdvanced(body, engine, node, componentClasses.element, opts?.i18n, (refresh) =>
         contentLocaleRefreshers.push(refresh),
       )
     }
@@ -525,9 +549,8 @@ export function createInspector(
   const unsub = engine.subscribe((ev) => {
     if (ev.type === 'selection' && ev.id !== declarationComparison.current?.nodeId)
       declarationComparison.current = undefined
-    if (ev.type === 'selection' || ev.type === 'tree') {
-      render()
-    } else if (ev.type === 'patch') {
+    if (ev.type === 'selection' || ev.type === 'tree') render()
+    else if (ev.type === 'patch') {
       const selection = engine.getSelection()
       if (ev.patch.type === 'replace' && selection && findNode(ev.patch.node, selection)) render()
       else if (
@@ -570,6 +593,7 @@ export function createInspector(
   return {
     replaceImage: imageReplacement.replaceImage,
     stylePresetCommands: styleTransfer.presetCommands(container.ownerDocument),
+    readCopiedStyles: styleTransfer.readCopiedStyles,
     canAddAlbumPhotos: albumActions.canAdd,
     addAlbumPhotos: albumActions.addPhotos,
     openStyles(id, focus) {
@@ -602,6 +626,7 @@ export function createInspector(
     },
     openImageLink,
     openLeadingText,
+    openAnchor,
     openFormFieldSettings(id, settings) {
       if (destroyed || engine.getSelection() !== id) return false
       tabBtns.content.click()
@@ -622,12 +647,14 @@ export function createInspector(
       if (destroyed) return
       destroyed = true
       faqTools.destroy()
+      componentClasses.destroy()
       stopRenaming()
       imageReplacement.destroy()
       figureCaption.destroy()
       albumActions.destroy()
       styleTransfer.destroy()
       disposeContent()
+      styleSearchPreferences.pinned.destroy()
       list.destroy()
       unsub()
       unsubLocale()
@@ -986,6 +1013,7 @@ function renderStyle(
       refresh(value)
       describe(value)
       if (value.gap) {
+        if (value.gap.mixed || value.gap.sources.length > 1) input.dataset.styleEffective = ''
         const source = control.querySelector<HTMLElement>('[data-style-source-label]')
         const reset = control.querySelector<HTMLButtonElement>('[data-style-reset]')
         if (reset) {
@@ -1341,6 +1369,7 @@ function renderStyle(
     nestedSearchFields,
     styleSearchPreferences,
     signal,
+    device,
     i18n,
   )
   watch(styleSearch.refresh)
@@ -1370,6 +1399,7 @@ function renderAdvanced(
   container: HTMLElement,
   engine: Engine,
   node: ComponentNode,
+  classes: HTMLElement,
   i18n: I18n | undefined,
   registerLocaleRefresh: (refresh: () => void) => void,
 ): void {
@@ -1394,13 +1424,7 @@ function renderAdvanced(
     input.readOnly = true
     return input
   })
-  field(container, 'class', () => {
-    const input = document.createElement('input')
-    input.className = 'sigil-input'
-    input.value = node.className ?? ''
-    input.addEventListener('input', () => engine.update(node.id, { className: input.value }))
-    return input
-  })
+  container.append(classes)
   if (node.id !== engine.getTree().id) {
     const del = document.createElement('button')
     del.type = 'button'

@@ -1,5 +1,6 @@
 import {
   createId,
+  findComponentPath,
   type ComponentNode,
   type I18n,
   type ReactiveI18n,
@@ -14,7 +15,9 @@ import {
   readBlockCopyFields,
   type BlockCopyDraft,
 } from './block-copy-editor.js'
+import { readBlockReplacementLinks, type BlockLinkChoices } from './block-link-reuse.js'
 import {
+  BLOCK_PREVIEW_DEVICE_WIDTHS,
   createBlockPreviewFrame,
   createBlockPreviewReadingLink,
   type BlockPreviewContext,
@@ -29,8 +32,12 @@ import {
   type BlockPagePreviewPhase,
 } from './block-page-preview-controls.js'
 import type { BlockPlacementPosition } from './block-placement.js'
+import { createBlockPhotoChoices } from './block-photo-choices.js'
+import { prepareBlockPhotoReuse } from './block-photo-reuse.js'
 import type { BlockReplacementIssue } from './block-replacement.js'
 import { createBlockPlacementControl } from './block-placement-control.js'
+import { createBlockPinButton, paintBlockPinButton } from './block-pins.js'
+import { componentDisplayName } from './component-name.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import {
   blockTargetPickerStyles,
@@ -40,6 +47,8 @@ import {
   type BlockTargetDetails,
   type BlockTargetShortcuts,
 } from './block-target-picker.js'
+import { createViewportWidthControl } from './viewport-width-control.js'
+import { deviceForViewportWidth } from './viewport-width.js'
 
 interface PlacementOrder {
   parent: string
@@ -63,11 +72,24 @@ interface PreviewBlock {
   description?: () => string | undefined
 }
 
+export interface BlockPreviewViewport {
+  device: ResponsiveDevice
+  viewportWidth?: number
+  comparisonDevice?: ResponsiveDevice
+  comparisonWidth?: number
+  linkedScrolling?: boolean
+}
+
 interface BlockPreviewDialogOptions {
   mount: HTMLElement
   block: PreviewBlock
   browse?: { results: readonly PreviewBlock[]; sameNames: boolean }
   isCurrent?(id: string): boolean
+  pins?: {
+    has(id: string): boolean
+    toggle(id: string): void
+    hasSessionChanges(): boolean
+  }
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   registry?: TypeRegistry
@@ -79,12 +101,12 @@ interface BlockPreviewDialogOptions {
     count(): number
     add(
       id: string,
-      device: ResponsiveDevice,
+      viewport: BlockPreviewViewport,
       pageMode: BlockPagePreviewMode,
       draft?: BlockCopyDraft,
     ): boolean
     review(
-      device: ResponsiveDevice,
+      viewport: BlockPreviewViewport,
       pageMode: BlockPagePreviewMode,
       position?: BlockPlacementPosition,
     ): void
@@ -92,18 +114,25 @@ interface BlockPreviewDialogOptions {
   replacement?: {
     name: string
     source: ComponentNode
+    acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
     only?: boolean
     available(id: string): boolean
     preview(
       id: string,
       sample: ComponentNode,
       phase: BlockPagePreviewPhase,
+      links: BlockLinkChoices,
     ): { context: BlockPreviewContext } | { issue: BlockReplacementIssue }
-    replace(id: string, sample: ComponentNode): true | BlockReplacementIssue
+    replace(
+      id: string,
+      sample: ComponentNode,
+      links: BlockLinkChoices,
+    ): true | BlockReplacementIssue
   }
   placement?: {
     position: BlockPlacementPosition
     initialTargetChosen?: boolean
+    relativeToTarget?: boolean
     searchTargets?(
       query: string,
       id: string,
@@ -139,6 +168,10 @@ interface BlockPreviewDialogOptions {
 const labels = {
   title: ['區塊預覽', 'Block preview'],
   device: ['預覽裝置', 'Preview device'],
+  preview_width: ['預覽寬度', 'Preview width'],
+  comparison_width: ['對照寬度', 'Comparison width'],
+  primary_preview: ['主預覽 · {size}', 'Primary preview · {size}'],
+  reference_preview: ['對照預覽 · {size}', 'Comparison preview · {size}'],
   desktop: ['桌面', 'Desktop'],
   tablet: ['平板', 'Tablet'],
   mobile: ['手機', 'Mobile'],
@@ -159,6 +192,16 @@ const labels = {
   use_variant: ['選用這份', 'Use this version'],
   edit_copy: ['編輯插入文案', 'Edit insertion copy'],
   edit_replacement_copy: ['編輯替換文案', 'Edit replacement copy'],
+  copy_location: ['已定位「{field}」', 'Located “{field}”'],
+  copy_location_unavailable: [
+    '目前的預覽看不到「{field}」。',
+    '“{field}” is unavailable in the current preview.',
+  ],
+  return_to_copy: ['返回文案欄位', 'Back to text field'],
+  keep_original_photo: ['沿用原區塊圖片', 'Keep original photo'],
+  reuse_original_links: ['沿用原區塊連結', 'Reuse original links'],
+  keep_template_link: ['保留範本連結', 'Keep template link'],
+  opens_in_new_tab: ['在新分頁開啟', 'Opens in a new tab'],
   insert_variant: ['插入已選版本', 'Insert selected version'],
   results: ['瀏覽區塊結果', 'Browse block results'],
   previous_result: ['上一個結果', 'Previous result'],
@@ -186,6 +229,10 @@ const labels = {
   replace_incompatible: [
     '這份範本無法放入原區塊的容器。',
     'This template cannot be placed in the original block’s container.',
+  ],
+  replace_link_destination: [
+    '選取的原連結在替換後無法使用。請選其他原連結，或保留範本連結。',
+    'A selected original link has no usable destination after replacement. Choose another original link or keep the template link.',
   ],
   insert: ['插入區塊', 'Insert block'],
   insert_more: ['插入並繼續新增', 'Insert and keep adding'],
@@ -266,10 +313,39 @@ ${blockCopyEditorStyles}
 .sigil-block-preview-variant-tools .sigil-block-preview-sync-status {flex:1 0 100%;}
 .sigil-block-preview-dialog .sigil-block-preview-reference-device {display:flex;align-items:center;gap:6px;flex:0 1 auto;margin:0;}
 .sigil-block-preview-dialog .sigil-block-preview-reference-device select {inline-size:auto;min-inline-size:6rem;}
+.sigil-block-preview-pane-head .sigil-viewport-width-trigger {justify-self:start;}
 .sigil-block-preview-batch {display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;margin-block-start:10px;}
 .sigil-block-preview-dialog .sigil-block-preview-batch button {border-color:var(--bp-line);}
 .sigil-block-preview-dialog .sigil-block-preview-replacement {margin-block-end:10px;}
 .sigil-block-preview-dialog .sigil-block-preview-replacement button {border-color:var(--bp-line);}
+.sigil-block-preview-photo-choice:not([hidden]) {
+  display:flex;align-items:center;gap:8px;box-sizing:border-box;inline-size:fit-content;max-inline-size:100%;
+  min-block-size:44px;padding-inline:8px;margin-block-end:8px;cursor:pointer;
+}
+.sigil-block-preview-photo-choice:has(input:checked) {
+  border-radius:6px;background:var(--bp-soft);color:var(--bp-accent);
+}
+.sigil-block-preview-photo-choice input {margin:0;inline-size:1rem;block-size:1rem;accent-color:var(--bp-accent);}
+.sigil-block-preview-reuse-controls {min-inline-size:0;}
+.sigil-block-preview-reuse-controls:not(:has(> :not([hidden]))) {display:none;}
+.sigil-block-preview-links {margin-block-end:8px;border:1px solid var(--bp-line);border-radius:7px;max-inline-size:40rem;}
+.sigil-block-preview-links summary {box-sizing:border-box;min-block-size:44px;padding:11px 10px;cursor:pointer;font-weight:550;}
+.sigil-block-preview-links[open] summary {background:var(--bp-soft);border-radius:6px 6px 0 0;}
+.sigil-block-preview-links > div {display:grid;gap:8px;padding:8px 10px;max-block-size:clamp(115px,28dvh,240px);overflow:auto;}
+.sigil-block-preview-links label {display:grid;gap:3px;min-inline-size:0;overflow-wrap:anywhere;font-weight:550;}
+.sigil-block-preview-link-select {position:relative;min-inline-size:0;}
+.sigil-block-preview-link-select::after {content:'';pointer-events:none;position:absolute;inset-inline-end:13px;inset-block-end:19px;
+  width:6px;height:6px;border-right:2px solid var(--bp-muted);border-bottom:2px solid var(--bp-muted);transform:rotate(45deg);}
+.sigil-block-preview-links select {font-weight:400;}
+.sigil-block-preview-links :is(summary,select):focus-visible {outline:2px solid var(--bp-accent);outline-offset:-2px;}
+.sigil-block-preview-links label > small {color:var(--bp-muted);font-weight:400;}
+.sigil-block-preview-photos [role=status] {margin:0;color:var(--bp-muted);}
+@container sigil-block-preview (min-width:720px) {
+  .sigil-block-preview-panes:not([data-comparing]) > section:has(> .sigil-block-preview-reuse-controls > details[open]:not([hidden])) {
+    display:grid;grid-template-columns:minmax(230px,.85fr) minmax(0,1.4fr);gap:0 12px;align-items:start;
+  }
+  .sigil-block-preview-panes:not([data-comparing]) .sigil-block-preview-links[open] > div {max-block-size:clamp(180px,46dvh,440px);}
+}
 .sigil-block-preview-batch p {flex:0 0 100%;margin:0;color:var(--bp-muted);overflow-wrap:anywhere;}
 .sigil-block-preview-batch p:empty {display:none;}
 .sigil-block-preview-panes[data-comparing] {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start;}
@@ -278,6 +354,18 @@ ${blockCopyEditorStyles}
 .sigil-block-preview-pane-head {display:grid;gap:4px;margin-block-end:6px;overflow-wrap:anywhere;}
 .sigil-block-preview-pane-head h3,.sigil-block-preview-pane-head p {margin:0;font-size:inherit;}
 .sigil-block-preview-pane-head p {color:var(--bp-muted);}
+.sigil-block-preview-dialog :is(.sigil-block-preview-label,.sigil-block-preview-pane-head):has(> .sigil-block-preview-pin:not([hidden])) {
+  display:grid;grid-template-columns:minmax(0,1fr) 44px;align-items:center;column-gap:6px;
+}
+.sigil-block-preview-dialog :is(.sigil-block-preview-label,.sigil-block-preview-pane-head) > .sigil-block-preview-pin {
+  grid-column:2;grid-row:1 / span 2;align-self:center;display:grid;place-items:center;
+  inline-size:44px;padding:0;border-color:var(--bp-line);
+}
+.sigil-block-preview-dialog .sigil-block-preview-pin[aria-pressed=true] {
+  background:var(--bp-soft);color:var(--bp-accent);border-color:currentColor;
+}
+.sigil-block-preview-dialog .sigil-block-preview-pin[hidden] {display:none;}
+.sigil-block-preview-pin-notice {margin-block:0 8px;color:var(--bp-muted);}
 .sigil-block-preview-panes > section > button {justify-self:start;margin-block-start:6px;}
 .sigil-block-preview-panes[data-comparing] .sigil-block-preview-frame-host {
   margin-inline:0;--sigil-block-preview-height:clamp(128px,34dvh,360px);
@@ -287,7 +375,7 @@ ${blockCopyEditorStyles}
   padding-block-end:4px;background:var(--bp-bg);
 }
 .sigil-block-preview-dialog .sigil-block-preview-variant-view button {
-  flex:1 1 0;padding-inline:4px;border-color:var(--bp-line);
+  flex:1 1 auto;padding-inline:4px;border-color:var(--bp-line);
 }
 .sigil-block-preview-dialog .sigil-block-preview-variant-view button[aria-pressed=true] {
   background:var(--bp-soft);color:var(--bp-accent);border-color:currentColor;
@@ -364,6 +452,9 @@ ${blockTargetPickerStyles}
   .sigil-block-preview-dialog[data-order-preview] .sigil-block-preview-frame-host {--bp-order-height:120px;}
   .sigil-block-preview-order li {flex-basis:100%;}
   .sigil-block-preview-dialog .sigil-block-placement-control {flex-basis:100%;max-inline-size:none;}
+  .sigil-block-preview-dialog[data-template-comparison] .sigil-block-placement-control:not([hidden]) {
+    display:grid;grid-template-columns:fit-content(33%) minmax(0,1fr);align-items:center;gap:6px;
+  }
   .sigil-block-preview-panes[data-comparing] {grid-template-columns:minmax(0,1fr);}
   .sigil-block-preview-panes[data-comparing] .sigil-block-preview-frame-host {--sigil-block-preview-height:clamp(112px,18dvh,150px);}
   .sigil-block-preview-dialog[data-template-comparison] .sigil-block-preview-panes:not([data-single-variant]) .sigil-block-preview-frame-host {
@@ -392,6 +483,14 @@ ${blockTargetPickerStyles}
       padding-inline:6px;line-height:1.2;
     }
   }
+  @container sigil-block-preview (min-width:340px) and (max-width:480px) {
+    .sigil-block-preview-tools:has(> .sigil-block-preview-compare-action:not([hidden])):has(> .sigil-block-copy-toggle:not([hidden])) {
+      grid-template-columns:max-content minmax(0,1fr) minmax(0,1.3fr);
+    }
+    .sigil-block-preview-tools:has(> .sigil-block-preview-compare-action:not([hidden])) > .sigil-block-copy-toggle {
+      grid-column:auto;padding-inline:4px;line-height:1.2;
+    }
+  }
 }
 `
 
@@ -399,6 +498,7 @@ ${blockTargetPickerStyles}
 export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   close(): void
   refreshPlacement?(): void
+  refreshPins?(): void
 } {
   const { mount, trigger, i18n, browse } = opts
   let block = opts.block
@@ -433,15 +533,16 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   tools.className = 'sigil-block-preview-tools'
   const label = doc.createElement('div')
   label.className = 'sigil-block-preview-label'
-  label.id = title.id + '-name'
   const name = doc.createElement('strong')
+  name.id = title.id + '-name'
   name.textContent = block.label
   name.setAttribute('aria-live', 'polite')
   label.append(name)
   const detail = doc.createElement('small')
   detail.id = title.id + '-detail'
   label.append(detail)
-  dialog.setAttribute('aria-describedby', label.id)
+  dialog.setAttribute('aria-describedby', name.id + ' ' + detail.id)
+  const previewPin = createPreviewPin(label, () => (comparing ? undefined : block))
   const devices = doc.createElement('div')
   devices.className = 'sigil-block-preview-devices'
   devices.setAttribute('role', 'group')
@@ -461,13 +562,40 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   compareDevices.className = 'sigil-block-preview-compare-action'
   const copyToggle = button(tools)
   copyToggle.className = 'sigil-block-copy-toggle'
-  const copyEditor = createBlockCopyEditor(doc, title.id + '-copy', i18n, updateCopy)
+  const copyEditor = createBlockCopyEditor(doc, title.id + '-copy', i18n, updateSample, {
+    onLocate: locateCopyField,
+  })
   copyToggle.setAttribute('aria-controls', copyEditor.element.id)
   const stage = doc.createElement('div')
   stage.className = 'sigil-block-preview-frame-host'
   const orderPreview = opts.placement && createOrderPreview()
   body.append(tools)
+  const pinNotice = doc.createElement('p')
+  pinNotice.className = 'sigil-block-preview-pin-notice'
+  pinNotice.setAttribute('role', 'status')
+  pinNotice.hidden = true
+  if (opts.pins) body.append(pinNotice)
   const replacement = opts.replacement
+  const photoChoice = doc.createElement('label')
+  photoChoice.className = 'sigil-block-preview-photo-choice'
+  photoChoice.hidden = true
+  const keepPhoto = doc.createElement('input')
+  keepPhoto.type = 'checkbox'
+  const photoCaption = doc.createTextNode('')
+  photoChoice.append(keepPhoto, photoCaption)
+  const photoChoices = createBlockPhotoChoices(doc, i18n, {
+    signal,
+    canChange: () =>
+      live() && replacing && !photoChoices.element.hidden && !!replacement?.available(block.id),
+    onTarget: locatePhotoChoice,
+    onChange: updatePhotos,
+  })
+  const linkChoicesPanel = doc.createElement('details')
+  linkChoicesPanel.className = 'sigil-block-preview-links'
+  linkChoicesPanel.hidden = true
+  const linkChoicesTitle = doc.createElement('summary')
+  const linkChoicesList = doc.createElement('div')
+  linkChoicesPanel.append(linkChoicesTitle, linkChoicesList)
   const replacementControls =
     replacement &&
     createBlockPagePreviewControls(doc, i18n, (mode) => {
@@ -493,8 +621,29 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     replacementControls.element.classList.add('sigil-block-preview-replacement')
     body.append(replacementControls.element)
   }
+  let device: ResponsiveDevice = 'desktop'
+  let viewportWidth: number | undefined
+  let frame: ReturnType<typeof createBlockPreviewFrame> | undefined
+  let secondaryDevice: ResponsiveDevice = 'mobile'
+  let secondaryWidth: number | undefined
+  const widthControl = createViewportWidthControl({
+    mount: dialog,
+    i18n,
+    getTitle: () => t('preview_width'),
+    getViewportWidth: () => viewportWidth ?? null,
+    getCurrentWidth: () => frame?.getViewportWidth() ?? BLOCK_PREVIEW_DEVICE_WIDTHS[device],
+    setViewportWidth: (width) => setDevice(deviceForViewportWidth(width), width),
+    resetViewportWidth: () => setDevice(device),
+  })
+  devices.append(widthControl.button)
   const variantControl = browse?.sameNames ? createVariantControl(browse.results) : undefined
   const comparison = createComparison()
+  if (replacementControls) {
+    const reuseControls = doc.createElement('div')
+    reuseControls.className = 'sigil-block-preview-reuse-controls'
+    reuseControls.append(photoChoice, photoChoices.element, linkChoicesPanel)
+    stage.before(reuseControls)
+  }
   if (variantControl) {
     const variantTools = doc.createElement('div')
     variantTools.className = 'sigil-block-preview-variant-tools'
@@ -504,7 +653,18 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   if (orderPreview && !opts.placement?.searchTargets) body.append(orderPreview.element)
   const content = doc.createElement('div')
   content.className = 'sigil-block-preview-content'
-  content.append(copyEditor.element, comparison.view, comparison.element)
+  const copyPreviews = doc.createElement('div')
+  copyPreviews.className = 'sigil-block-copy-previews'
+  const copyLocationBar = doc.createElement('div')
+  copyLocationBar.className = 'sigil-block-copy-location'
+  copyLocationBar.hidden = true
+  const copyLocationStatus = doc.createElement('p')
+  copyLocationStatus.setAttribute('role', 'status')
+  copyLocationBar.append(copyLocationStatus)
+  const backToCopy = button(copyLocationBar)
+  backToCopy.addEventListener('click', returnToCopyField, { signal })
+  copyPreviews.append(copyLocationBar, comparison.view, comparison.element)
+  content.append(copyEditor.element, copyPreviews)
   body.append(content)
   const batch = opts.batch
   const batchActions = batch && doc.createElement('div')
@@ -529,6 +689,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     createBlockPlacementControl({
       document: doc,
       i18n,
+      relativeToTarget: opts.placement.relativeToTarget,
       onChange(next) {
         if (!live() || inserting || error === 'unavailable') return
         position = next
@@ -580,14 +741,26 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     footer.append(targetPicker.use)
   }
   mount.append(dialog)
-  let device: ResponsiveDevice = 'desktop'
   let error: 'unavailable' | 'insert_failed' | undefined
-  let frame: ReturnType<typeof createBlockPreviewFrame> | undefined
   let layout: PreviewLayout | undefined
   let sample: ComponentNode | undefined
   let originalSample: ComponentNode | undefined
+  let photoReuse: ReturnType<typeof prepareBlockPhotoReuse>
+  let photoProjection: ReturnType<NonNullable<typeof photoReuse>['project']>
   const copyDrafts = new WeakMap<PreviewBlock, Map<string, string>>()
   const replacementDrafts = new WeakMap<PreviewBlock, Map<string, string>>()
+  const photoDrafts = new WeakMap<PreviewBlock, Map<string, string>>()
+  let photoEdits = new Map<string, string>()
+  const linkDrafts = new WeakMap<PreviewBlock, Map<string, string>>()
+  type ReplacementLink = ReturnType<typeof readBlockReplacementLinks>[number]
+  let linkChoices = new Map<string, string>()
+  let linkControls: {
+    template: ReplacementLink
+    caption: HTMLElement
+    select: HTMLSelectElement
+    destination: HTMLElement
+    choices: { option: HTMLOptionElement; source?: ReplacementLink }[]
+  }[] = []
   const samplePositions = new WeakMap<
     PreviewBlock,
     { position: BlockPreviewPosition; bodyTop: number; preserveComponentIds: boolean }
@@ -595,6 +768,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   let copyEdits = new Map<string, string>()
   let hasCopy = false
   let copyOpen = false
+  let copyLocation: { id: string; name: string; viewport?: HTMLElement } | undefined
   let copyUpdate = 0
   let pageMode: BlockPagePreviewMode = replacement?.only ? 'after' : 'sample'
   let insertionPageMode: BlockPagePreviewMode = 'sample'
@@ -602,7 +776,6 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
   let replacementIssue: BlockReplacementIssue | undefined
   let comparing = false
   let comparingDevices = false
-  let secondaryDevice: ResponsiveDevice = 'mobile'
   let pageUnavailable = false
   let closed = false
   let inserting = false
@@ -613,6 +786,50 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     return uiText(i18n, 'block_preview.' + key, labels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0])
+  }
+  function createPreviewPin(parent: HTMLElement, readTarget: () => PreviewBlock | undefined) {
+    const pins = opts.pins
+    if (!pins) return
+    const control = createBlockPinButton(doc)
+    control.classList.add('sigil-block-preview-pin')
+    control.hidden = true
+    parent.append(control)
+    control.addEventListener(
+      'click',
+      () => {
+        const target = readTarget()
+        if (!live() || !target || opts.isCurrent?.(target.id) === false) return
+        control.focus({ preventScroll: true })
+        pins.toggle(target.id)
+        if (live()) refreshPins()
+      },
+      { signal },
+    )
+    return {
+      control,
+      refresh() {
+        const target = readTarget()
+        control.hidden = !target
+        if (!target) return
+        control.disabled = opts.isCurrent?.(target.id) === false
+        const description = target.description?.()
+        const caption =
+          description && description !== target.label
+            ? target.label + ' · ' + description
+            : target.label
+        paintBlockPinButton(control, caption, pins.has(target.id), i18n)
+      },
+    }
+  }
+  function refreshPins() {
+    if (!opts.pins) return
+    previewPin?.refresh()
+    comparison.refreshPins()
+    pinNotice.hidden = !opts.pins.hasSessionChanges()
+    const message = pinNotice.hidden
+      ? ''
+      : uiText(i18n, 'blocks.pins_session_only', '釘選變更僅保留於目前工作階段。')
+    if (pinNotice.textContent !== message) pinNotice.textContent = message
   }
   function saveSamplePosition() {
     if (!layout || layout.page) return
@@ -840,6 +1057,8 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     const otherStage = doc.createElement('div')
     otherStage.className = 'sigil-block-preview-frame-host'
     const other = pane('other', otherStage)
+    const selectedPin = createPreviewPin(primary.header, () => (comparing ? block : undefined))
+    const referencePin = createPreviewPin(other.header, () => (comparing ? compared : undefined))
     const view = doc.createElement('div')
     view.className = 'sigil-block-preview-variant-view'
     view.setAttribute('role', 'group')
@@ -878,6 +1097,27 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     let otherFrame: ReturnType<typeof createBlockPreviewFrame> | undefined
     const referencePositions = new WeakMap<PreviewBlock, BlockPreviewPosition>()
     let otherDevice: typeof device | undefined
+    let otherWidth: number | undefined
+    const comparisonWidthControl = createViewportWidthControl({
+      mount: dialog,
+      i18n,
+      getTitle: () => t('comparison_width'),
+      getViewportWidth: () => secondaryWidth ?? null,
+      getCurrentWidth: () =>
+        otherFrame?.getViewportWidth() ?? BLOCK_PREVIEW_DEVICE_WIDTHS[secondaryDevice],
+      setViewportWidth(width) {
+        if (!live() || !comparingDevices) return
+        secondaryDevice = deviceForViewportWidth(width)
+        secondaryWidth = width
+        render()
+      },
+      resetViewportWidth() {
+        if (!live() || !comparingDevices) return
+        secondaryWidth = undefined
+        render()
+      },
+    })
+    other.header.append(comparisonWidthControl.button)
     let attempted = false
     let comparedLayout: PreviewLayout | undefined
     let comparedSample: ComponentNode | undefined
@@ -989,6 +1229,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       otherFrame?.destroy()
       otherFrame = undefined
       otherDevice = undefined
+      otherWidth = undefined
       attempted = false
       compared = undefined
       comparedLayout = undefined
@@ -1013,10 +1254,22 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
         : target.label
     }
     function showDeviceComparison(current: PreviewLayout) {
-      if (secondaryDevice === device) secondaryDevice = device === 'mobile' ? 'desktop' : 'mobile'
-      primary.caption.textContent = t(device)
+      const bothPresets = viewportWidth === undefined && secondaryWidth === undefined
+      if (secondaryDevice === device && bothPresets)
+        secondaryDevice = device === 'mobile' ? 'desktop' : 'mobile'
+      const caption = (mode: ResponsiveDevice, width?: number) =>
+        width === undefined ? t(mode) : `${t(mode)} · ${width} px`
+      const mainName = caption(device, viewportWidth)
+      const otherName = caption(secondaryDevice, secondaryWidth)
+      const sameSize = mainName === otherName
+      primary.caption.textContent = sameSize
+        ? t('primary_preview').replace('{size}', () => mainName)
+        : mainName
       primary.summary.hidden = other.summary.hidden = true
-      other.caption.textContent = t(secondaryDevice)
+      other.caption.textContent = sameSize
+        ? t('reference_preview').replace('{size}', () => otherName)
+        : otherName
+      comparisonWidthControl.button.hidden = false
       choiceLabel.textContent = t('comparison_device')
       choice.hidden = false
       useOther.hidden = true
@@ -1035,12 +1288,16 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       if (choice.nextElementSibling !== sync) choice.after(sync)
       if (element.lastElementChild !== syncStatus) element.append(syncStatus)
       for (const [index, mode] of deviceModes.entries()) {
-        select.options[index]!.disabled = mode === device
+        select.options[index]!.disabled = mode === device && bothPresets
         select.options[index]!.textContent = t(mode)
       }
       select.value = secondaryDevice
       const keepFocus = doc.activeElement === otherFrame?.viewport
-      if (current !== comparedLayout || otherDevice !== secondaryDevice) {
+      if (
+        current !== comparedLayout ||
+        otherDevice !== secondaryDevice ||
+        otherWidth !== secondaryWidth
+      ) {
         try {
           if (
             otherFrame &&
@@ -1048,16 +1305,19 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
             comparedLayout.page === current.page &&
             comparedLayout.preserveComponentIds === current.preserveComponentIds
           ) {
-            otherFrame.setNode(current.root)
-            otherFrame.setDevice(secondaryDevice)
+            if (current !== comparedLayout) otherFrame.setNode(current.root)
+            otherFrame.setDevice(secondaryDevice, secondaryWidth)
           } else {
             clear()
             otherFrame = createBlockPreviewFrame(otherStage, current.root, {
               device: secondaryDevice,
+              viewportWidth: secondaryWidth,
               i18n,
               canvasFrame: opts.canvasFrame,
               page: current.page,
               preserveComponentIds: current.preserveComponentIds,
+              locateSourceComponents: !!block.editableCopy,
+              keepLocatedComponentInView: !!block.editableCopy,
             })
           }
         } catch {
@@ -1065,7 +1325,9 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
         }
         comparedLayout = current
         otherDevice = secondaryDevice
+        otherWidth = secondaryWidth
       }
+      comparisonWidthControl.refresh()
       if (keepFocus) (otherFrame?.viewport ?? compareDevices).focus({ preventScroll: true })
       showNotice()
       updateReadingLink()
@@ -1075,8 +1337,9 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       () => {
         if (comparingDevices) {
           const next = deviceModes.find((mode) => mode === select.value)
-          if (!next || next === device) return
+          if (!next) return
           secondaryDevice = next
+          secondaryWidth = undefined
         } else {
           alternativeId = select.value
           readingLink.setSource('primary')
@@ -1113,9 +1376,26 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       element,
       view,
       toggle,
-      clear,
+      destroy() {
+        comparisonWidthControl.destroy()
+        clear()
+      },
+      linkedScrolling: () => devicesLinked,
+      showEditablePreview() {
+        if (visibleVariant === 'other') {
+          variantView = 'selected'
+          fitViewMode()
+        }
+      },
+      locateDeviceCopy(id?: string) {
+        if (comparingDevices && otherFrame?.locateComponent?.(id)) return otherFrame.viewport
+      },
       fitViewMode,
       saveReferencePosition,
+      refreshPins() {
+        selectedPin?.refresh()
+        referencePin?.refresh()
+      },
       footerAction: () =>
         useOther.parentNode === footer && !useOther.disabled && !useOther.hidden
           ? useOther
@@ -1166,6 +1446,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
           return
         }
         if (comparedLayout) clear()
+        comparisonWidthControl.button.hidden = true
         if (compareDevices.nextElementSibling !== sync) compareDevices.after(sync)
         if (sync.nextElementSibling !== syncStatus) sync.after(syncStatus)
         const next = alternatives.find((item) => item.id === alternativeId) ?? alternatives[0]!
@@ -1216,6 +1497,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
               comparedSample = edits ? projectBlockCopy(original, edits) : original
               otherFrame = createBlockPreviewFrame(otherStage, comparedSample, {
                 device,
+                viewportWidth,
                 i18n,
                 canvasFrame: opts.canvasFrame,
                 preserveComponentIds: true,
@@ -1223,10 +1505,12 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
               const position = referencePositions.get(next)
               if (position) otherFrame.restorePosition(position)
               otherDevice = device
+              otherWidth = viewportWidth
             }
-          } else if (otherFrame && otherDevice !== device) {
-            otherFrame.setDevice(device)
+          } else if (otherFrame && (otherDevice !== device || otherWidth !== viewportWidth)) {
+            otherFrame.setDevice(device, viewportWidth)
             otherDevice = device
+            otherWidth = viewportWidth
           }
         } catch {
           otherFrame?.destroy()
@@ -1311,12 +1595,22 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     const current = opts.isCurrent?.(block.id) !== false
     const alternatives = comparisonOptions()
     if (!current || !sample || !alternatives.length) comparing = false
-    const canEditCopy =
+    const canEditSample =
       current &&
       !!sample &&
-      hasCopy &&
       error !== 'unavailable' &&
       (!replacing || replacement?.available(block.id))
+    const canEditCopy = canEditSample && hasCopy
+    const showPhotoChoices = !!(replacing && !picking && canEditSample)
+    const photoHadFocus = photoChoices.element.contains(doc.activeElement)
+    const keepPhotoHadFocus = doc.activeElement === keepPhoto
+    photoChoice.hidden = !(showPhotoChoices && photoReuse?.single)
+    keepPhoto.checked = !photoChoice.hidden && !!photoEdits.size
+    photoCaption.data = t('keep_original_photo')
+    const photosShown = photoChoices.render(showPhotoChoices)
+    if ((!photosShown && photoHadFocus) || (photoChoice.hidden && keepPhotoHadFocus))
+      dismiss.focus({ preventScroll: true })
+    renderLinkChoices(!!(replacing && !picking && canEditSample))
     const showCopy = canEditCopy && copyOpen && !comparing
     const copyHadFocus =
       doc.activeElement === copyToggle || copyEditor.element.contains(doc.activeElement)
@@ -1324,6 +1618,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     copyToggle.textContent = t(replacing ? 'edit_replacement_copy' : 'edit_copy')
     copyToggle.setAttribute('aria-expanded', String(showCopy))
     copyEditor.element.hidden = !showCopy
+    if (!showCopy) clearCopyLocation()
     content.toggleAttribute('data-copy-open', showCopy)
     if (canEditCopy) copyEditor.refresh()
     else if (!picking && copyHadFocus) dismiss.focus({ preventScroll: true })
@@ -1420,6 +1715,8 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       deviceButtons[mode].textContent = t(mode)
       deviceButtons[mode].setAttribute('aria-pressed', String(device === mode))
     }
+    widthControl.button.disabled = !frame || loading
+    widthControl.refresh()
     message.textContent =
       replacementIssue && replacing
         ? t(`replace_${replacementIssue}`)
@@ -1438,6 +1735,8 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     const canCompareDevices = !devices.hidden && !!frame
     const compareHadFocus = doc.activeElement === compareDevices
     comparison.render(alternatives, canCompareDevices)
+    refreshCopyLocation()
+    refreshPins()
     if (!picking && compareHadFocus && compareDevices.hidden) dismiss.focus({ preventScroll: true })
     targetPicker?.render(picking)
   }
@@ -1473,7 +1772,8 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     hostObserver.disconnect()
     stopLocale()
     frame?.destroy()
-    comparison.clear()
+    widthControl.destroy()
+    comparison.destroy()
     if (dialog.open) dialog.close()
     dialog.remove()
     if (
@@ -1497,9 +1797,86 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       opts.onReturnToResults(id)
     } else close()
   }
-  function updateCopy() {
+  function editedSample(original: ComponentNode) {
+    const base = replacing ? photoProjection?.sample : undefined
+    return projectBlockCopy(base ?? original, copyEdits)
+  }
+
+  function updatePhotos(control: HTMLElement) {
+    photoProjection = photoReuse?.project(photoEdits)
+    updateSample(control)
+  }
+
+  function locatePhotoChoice(id: string) {
+    if (replacing && pageMode === 'after' && id) frame?.locateComponent?.(copyPreviewId(id))
+  }
+
+  function copyPreviewId(id: string) {
+    if (!layout?.page) return id
+    const path = sample && findComponentPath(sample, id)
+    if (!path?.length) return
+    // The contextual preview clones the block, retaining its child order and assigning new IDs.
+    let target = layout.page.incoming?.[0]
+    for (let index = 1; target && index < path.length; index++) {
+      const childIndex = path[index - 1]?.children?.indexOf(path[index]!) ?? -1
+      target = target.children?.[childIndex]
+    }
+    return target?.id
+  }
+
+  function refreshCopyLocation() {
+    copyLocationBar.hidden = !copyLocation
+    if (!copyLocation) return
+    const target = copyPreviewId(copyLocation.id)
+    const primary = frame?.locateComponent?.(target) ? frame.viewport : undefined
+    const secondary = comparison.locateDeviceCopy(target)
+    copyLocation.viewport = primary ?? secondary
+    const message = t(
+      copyLocation.viewport ? 'copy_location' : 'copy_location_unavailable',
+    ).replace('{field}', () => copyLocation?.name ?? '')
+    if (copyLocationStatus.textContent !== message) copyLocationStatus.textContent = message
+    backToCopy.textContent = t('return_to_copy')
+  }
+
+  function clearCopyLocation() {
+    if (!copyLocation) return
+    copyLocation = undefined
+    frame?.locateComponent?.()
+    comparison.locateDeviceCopy()
+  }
+
+  function locateCopyField(id: string, name: string) {
+    if (!live() || copyEditor.element.hidden || !sample || opts.isCurrent?.(block.id) === false)
+      return
+    comparison.showEditablePreview()
+    copyLocation = { id, name }
+    if (pageMode === 'before' && !comparing) {
+      pageMode = 'after'
+      showLayout()
+    } else refreshCopyLocation()
+    const viewport = copyLocation?.viewport
+    if (viewport) {
+      const pane = viewport.closest('.sigil-block-preview-panes > section')
+      const top = (pane ?? viewport).getBoundingClientRect().top
+      const box = viewport.getBoundingClientRect()
+      const bounds = body.getBoundingClientRect()
+      const visibleTop = bounds.top + copyLocationBar.offsetHeight + 6
+      if (top < visibleTop || box.bottom > bounds.bottom) body.scrollTop += top - visibleTop
+    } else copyLocationBar.scrollIntoView({ block: 'nearest' })
+    backToCopy.focus({ preventScroll: true })
+  }
+
+  function returnToCopyField() {
+    if (!copyLocation || copyEditor.element.hidden) return
+    const { id } = copyLocation
+    clearCopyLocation()
+    refreshCopyLocation()
+    copyEditor.focus(id)
+  }
+
+  function updateSample(control?: HTMLElement) {
     if (!originalSample || !live() || opts.isCurrent?.(block.id) === false) return
-    sample = projectBlockCopy(originalSample, copyEdits)
+    sample = editedSample(originalSample)
     if (replacing) {
       pageMode = 'after'
       insert.disabled = true
@@ -1518,6 +1895,14 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
         }
       }
       showLayout()
+      if (control && photoChoices.element.contains(control))
+        locatePhotoChoice(photoChoices.targetId())
+      if (replacing && control?.isConnected && frame && dialog.clientWidth <= 480) {
+        const viewport = frame.viewport.getBoundingClientRect()
+        const bodyBounds = body.getBoundingClientRect()
+        if (bodyBounds.bottom - viewport.top < Math.min(viewport.height, 160))
+          body.scrollTop += Math.max(0, control.getBoundingClientRect().top - bodyBounds.top - 8)
+      }
     })
   }
   function loadCopy() {
@@ -1530,8 +1915,72 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     if (hasCopy) drafts.set(block, copyEdits)
     const source =
       replacing && replacement ? readBlockCopyFields(replacement.source, options) : undefined
-    copyEditor.load(fields, copyEdits, source)
-    sample = projectBlockCopy(originalSample, copyEdits)
+    copyEditor.load(fields, copyEdits, { source, fromTemplate: !!block.template })
+    photoReuse =
+      replacing && replacement
+        ? prepareBlockPhotoReuse(replacement.source, originalSample, {
+            ...options,
+            acceptsImageAttribute: replacement.acceptsImageAttribute,
+          })
+        : undefined
+    photoEdits = photoDrafts.get(block) ?? new Map()
+    if (photoReuse) photoDrafts.set(block, photoEdits)
+    photoChoices.load(photoReuse, photoEdits)
+    photoProjection = photoReuse?.project(photoEdits)
+    loadLinkChoices(originalSample)
+    sample = editedSample(originalSample)
+  }
+  function loadLinkChoices(template: ComponentNode) {
+    const sources =
+      replacing && replacement ? readBlockReplacementLinks(replacement.source, opts) : []
+    const targets = sources.length ? readBlockReplacementLinks(template, opts) : []
+    linkChoices = linkDrafts.get(block) ?? new Map()
+    if (targets.length) linkDrafts.set(block, linkChoices)
+    linkChoicesList.replaceChildren()
+    linkControls = targets.map((template, index) => {
+      const label = doc.createElement('label')
+      const caption = doc.createElement('span')
+      const selectWrap = doc.createElement('span')
+      selectWrap.className = 'sigil-block-preview-link-select'
+      const select = doc.createElement('select')
+      const destination = doc.createElement('small')
+      caption.id = title.id + '-link-label-' + index
+      destination.id = title.id + '-link-' + index
+      select.setAttribute('aria-labelledby', caption.id)
+      select.setAttribute('aria-describedby', destination.id)
+      const choices = [undefined, ...sources].map((source) => {
+        const option = doc.createElement('option')
+        option.value = source?.node.id ?? ''
+        select.append(option)
+        return { option, source }
+      })
+      select.value = linkChoices.get(template.path) ?? ''
+      selectWrap.append(select)
+      label.append(caption, selectWrap, destination)
+      linkChoicesList.append(label)
+      return { template, caption, select, destination, choices }
+    })
+  }
+  function renderLinkChoices(allowed: boolean) {
+    const hadFocus = linkChoicesPanel.contains(doc.activeElement)
+    linkChoicesPanel.hidden = !allowed || !linkControls.length
+    if (linkChoicesPanel.hidden) {
+      if (!picking && hadFocus) dismiss.focus({ preventScroll: true })
+      return
+    }
+    linkChoicesTitle.textContent = t('reuse_original_links')
+    const label = (link: ReplacementLink) => componentDisplayName(link.node, opts)
+    const destinationLabel = (link: ReplacementLink) =>
+      link.target === '_blank' ? link.href + ' · ' + t('opens_in_new_tab') : link.href
+    for (const control of linkControls) {
+      control.caption.textContent = label(control.template)
+      for (const { option, source } of control.choices)
+        option.textContent = source
+          ? label(source) + ' · ' + destinationLabel(source)
+          : t('keep_template_link')
+      const selected = control.choices[control.select.selectedIndex]?.source ?? control.template
+      control.destination.textContent = destinationLabel(selected)
+    }
   }
   function showLayout() {
     const focusViewport = frame?.viewport === doc.activeElement
@@ -1545,10 +1994,15 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     if (!comparisonOptions().length || opts.isCurrent?.(block.id) === false) comparing = false
     if (replacing && replacement && pageMode !== 'sample') {
       try {
-        const result = replacement.preview(block.id, sample, pageMode)
+        const result = replacement.preview(block.id, sample, pageMode, linkChoices)
         if ('issue' in result) replacementIssue = result.issue
         else {
-          frame = mountLayout(result.context.root, result.context.page)
+          const page = result.context.page
+          const reuse = pageMode === 'after' && photoProjection
+          frame = mountLayout(
+            result.context.root,
+            reuse ? { ...page, reusedImageSources: reuse.sourceUrls } : page,
+          )
         }
       } catch {
         replacementIssue = 'unavailable'
@@ -1586,22 +2040,31 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     const preserveComponentIds = comparing || (!page && block.template === true)
     const preview = createBlockPreviewFrame(stage, root, {
       device,
+      viewportWidth,
       i18n,
       canvasFrame: opts.canvasFrame,
       page,
       preserveComponentIds,
+      locateSourceComponents: !!block.editableCopy || !!photoReuse,
+      keepLocatedComponentInView: !!block.editableCopy || !!photoReuse,
     })
     layout = { root, page, preserveComponentIds }
     return preview
   }
   function loadPreview() {
     loading = true
+    copyLocation = undefined
     win.cancelAnimationFrame(copyUpdate)
     frame?.destroy()
     frame = undefined
     layout = undefined
     sample = undefined
     originalSample = undefined
+    photoReuse = undefined
+    photoProjection = undefined
+    photoChoices.element.open = false
+    linkChoicesPanel.open = false
+    linkControls = []
     hasCopy = false
     error = undefined
     try {
@@ -1622,12 +2085,22 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       if (live()) render()
     }
   }
-  function setDevice(next: typeof device) {
-    if (!live() || !frame || next === device) return
+  function setDevice(next: typeof device, width?: number) {
+    if (!live() || !frame || (next === device && width === viewportWidth)) return
     try {
-      frame.setDevice(next)
-      if (comparingDevices && next === secondaryDevice) secondaryDevice = device
+      frame.setDevice(next, width)
+      if (
+        comparingDevices &&
+        next !== device &&
+        next === secondaryDevice &&
+        width === undefined &&
+        secondaryWidth === undefined
+      ) {
+        secondaryDevice = device
+        secondaryWidth = viewportWidth
+      }
       device = next
+      viewportWidth = width
     } catch {
       error = 'unavailable'
       frame.destroy()
@@ -1650,7 +2123,54 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     },
     { signal },
   )
+  keepPhoto.addEventListener(
+    'change',
+    () => {
+      const single = photoReuse?.single
+      if (!live() || photoChoice.hidden || !single || !replacement?.available(block.id)) return
+      photoEdits.clear()
+      if (keepPhoto.checked) for (const [target, source] of single) photoEdits.set(target, source)
+      updatePhotos(photoChoice)
+    },
+    { signal },
+  )
+  linkChoicesList.addEventListener(
+    'change',
+    (event) => {
+      if (!live() || linkChoicesPanel.hidden || !replacement?.available(block.id)) return
+      const control = linkControls.find(({ select }) => select === event.target)
+      if (!control) return
+      const { template, select } = control
+      if (select.value) linkChoices.set(template.path, select.value)
+      else linkChoices.delete(template.path)
+      updateSample(select)
+    },
+    { signal },
+  )
+  for (const panel of [linkChoicesPanel, photoChoices.element]) {
+    panel.addEventListener(
+      'toggle',
+      () => {
+        if (!panel.open || panel.hidden || dialog.clientWidth > 480) return
+        const top = panel.getBoundingClientRect().top - body.getBoundingClientRect().top
+        if (top + panel.offsetHeight + 100 > body.clientHeight)
+          body.scrollTop += Math.max(0, top - 8)
+      },
+      { signal },
+    )
+  }
   dismiss.addEventListener('click', dismissPreview, { signal })
+  function readViewport(): BlockPreviewViewport {
+    return {
+      device,
+      viewportWidth,
+      ...(comparingDevices && {
+        comparisonDevice: secondaryDevice,
+        comparisonWidth: secondaryWidth,
+        linkedScrolling: comparison.linkedScrolling(),
+      }),
+    }
+  }
   batchAdd?.addEventListener(
     'click',
     () => {
@@ -1660,7 +2180,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
         originalSample && copyEdits.size
           ? { original: originalSample, edits: copyEdits }
           : undefined
-      const added = batch.add(block.id, device, pageMode, draft)
+      const added = batch.add(block.id, readViewport(), pageMode, draft)
       batchStatus.textContent = added
         ? t('added_to_batch').replace('{name}', () => block.label)
         : t('add_to_batch_failed')
@@ -1672,8 +2192,9 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     'click',
     () => {
       if (!batch || !live() || picking || loading || inserting || !batch.count()) return
+      const viewport = readViewport()
       finish(false)
-      batch.review(device, pageMode, position)
+      batch.review(viewport, pageMode, position)
     },
     { signal },
   )
@@ -1685,7 +2206,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
       if (replacing && replacement) {
         let replaced: true | BlockReplacementIssue
         try {
-          replaced = sample ? replacement.replace(block.id, sample) : 'unavailable'
+          replaced = sample ? replacement.replace(block.id, sample, linkChoices) : 'unavailable'
         } catch {
           replaced = 'unavailable'
         }
@@ -1739,6 +2260,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
         if ((e.target as Element | null)?.closest('select')) return
         e.preventDefault()
         if (picking) setPicking(false)
+        else if (copyLocation && copyPreviews.contains(e.target as Node)) returnToCopyField()
         else if (copyOpen && copyEditor.element.contains(e.target as Node)) {
           copyOpen = false
           render()
@@ -1749,7 +2271,11 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
           picking && targetPicker
             ? targetPicker.search
             : (navigation?.first ??
-              (devices.hidden ? (visibleVariantControl() ?? dismiss) : deviceButtons.desktop))
+              (previewPin?.control && !previewPin.control.hidden && !previewPin.control.disabled
+                ? previewPin.control
+                : devices.hidden
+                  ? (visibleVariantControl() ?? dismiss)
+                  : deviceButtons.desktop))
         const last =
           picking && targetPicker && !targetPicker.use.disabled
             ? targetPicker.use
@@ -1790,6 +2316,7 @@ export function openBlockPreviewDialog(opts: BlockPreviewDialogOptions): {
     ).focus({ preventScroll: true })
   return {
     close,
+    refreshPins,
     refreshPlacement() {
       if (!live() || loading || inserting) return
       if (!picking && pageMode !== 'sample' && (!comparing || !comparisonOptions().length))

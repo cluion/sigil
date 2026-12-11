@@ -59,6 +59,9 @@ export const settingsPanelStyles = `
 .sigil-sdk-panels:not([data-compact]) > .sigil-sdk-settings > .sigil-sdk-layers:has(.sigil-layer-tree-view:not([hidden]) .sigil-layer-search) {
   flex-basis:clamp(10rem,45%,22.5rem);
 }
+.sigil-sdk-panels:not([data-compact]) > .sigil-sdk-settings > .sigil-sdk-layers:has(.sigil-layer-tree-view:not([hidden]) .sigil-layer-search-results:not([hidden]) [data-layer-result]) {
+  flex-basis:auto;block-size:auto;max-block-size:clamp(10rem,82%,42rem);
+}
 .sigil-sdk-settings .sigil-layer-views {display:flex;flex-wrap:wrap;gap:4px;padding:6px;}
 .sigil-sdk-settings .sigil-layer-row {
   min-block-size:32px;min-inline-size:0;gap:4px;padding-inline-end:4px;

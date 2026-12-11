@@ -38,7 +38,10 @@ export function createComparedStyleTrial(
 }
 
 export function createComparedStyleDeclarationsTrial(
-  options: CompareStyleTrialOptions & { supports(node: ComponentNode): boolean },
+  options: CompareStyleTrialOptions & {
+    supports(node: ComponentNode): boolean
+    appendDeclarations?: boolean
+  },
 ) {
   const { engine, id } = options
   let expectedRoot = options.expectedRoot
@@ -77,9 +80,15 @@ export function createComparedStyleDeclarationsTrial(
     if (!values?.size) return { style: node?.style, responsiveStyles: node?.responsiveStyles }
     const patch = makePatch(values)
     return {
-      style: patch.style ? mergeStyle(node?.style, patch.style) : node?.style,
+      style: patch.style
+        ? mergeStyle(node?.style, patch.style, options.appendDeclarations)
+        : node?.style,
       responsiveStyles: patch.responsiveStyles
-        ? mergeResponsiveStyles(node?.responsiveStyles, patch.responsiveStyles)
+        ? mergeResponsiveStyles(
+            node?.responsiveStyles,
+            patch.responsiveStyles,
+            options.appendDeclarations,
+          )
         : node?.responsiveStyles,
     }
   }
@@ -158,7 +167,12 @@ export function createComparedStyleDeclarationsTrial(
     }
     if (engine.getTree() !== expectedRoot) return 'stale'
     const patch = makePatch(pending)
-    engine.batch(() => engine.update(id, patch))
+    engine.batch(() =>
+      engine.update(
+        id,
+        options.appendDeclarations ? { ...patch, appendStyleDeclarations: true } : patch,
+      ),
+    )
     const latest = engine.getTree()
     const current = findNode(latest, id)
     if (!current || latest === expectedRoot) return 'stale'

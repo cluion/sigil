@@ -2,7 +2,7 @@ import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import type { BlockDef } from './blocks-panel.js'
 import { uiText } from './i18n.js'
 
-const allBlocks = 'all-blocks'
+export const allBlocksScope = 'all-blocks'
 const allTemplates = 'all-templates'
 export const galleryViewScope = 'gallery-view'
 
@@ -11,7 +11,7 @@ function catalogCategoryScope(def: BlockDef): string {
 }
 
 export function matchesCatalogScope(def: BlockDef, scope: string): boolean {
-  return scope === allBlocks || scope === catalogCategoryScope(def)
+  return scope === allBlocksScope || scope === catalogCategoryScope(def)
 }
 
 function templateCategoryScope(def: BlockDef): string {
@@ -20,35 +20,38 @@ function templateCategoryScope(def: BlockDef): string {
 
 export function matchesTemplateScope(def: BlockDef, scope: string): boolean {
   return (
-    scope === allBlocks ||
+    scope === allBlocksScope ||
     (!!def.templateSource && (scope === allTemplates || scope === templateCategoryScope(def)))
   )
 }
 
+const librarySelect =
+  ':is(.sigil-template-category-filter,.sigil-block-category-filter,.sigil-template-sort)'
+
 export const templateCategoryFilterStyles = `
-:is(.sigil-template-category-filter,.sigil-block-category-filter):not([hidden]) {
+${librarySelect}:not([hidden]) {
   position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;
   min-inline-size:0;font-size:.8125rem;
 }
-:is(.sigil-template-category-filter,.sigil-block-category-filter):not([hidden])::after {
+${librarySelect}:not([hidden])::after {
   content:'';position:absolute;inset-inline-end:11px;inset-block-start:calc(50% - 5px);
   inline-size:6px;block-size:6px;border-right:1.5px solid;border-bottom:1.5px solid;
   transform:rotate(45deg);pointer-events:none;
 }
-:is(.sigil-template-category-filter,.sigil-block-category-filter) > select {
+${librarySelect} > select {
   appearance:none;box-sizing:border-box;inline-size:100%;min-inline-size:0;min-block-size:32px;
   padding-inline:8px 26px;border:1px solid var(--sigil-color-border-strong,#64748b);
   border-radius:6px;background:var(--sigil-color-surface,#fff);color:inherit;font:inherit;
   text-overflow:ellipsis;
 }
-.sigil-theme-dark :is(.sigil-template-category-filter,.sigil-block-category-filter) > select {
+.sigil-theme-dark ${librarySelect} > select {
   background:var(--sigil-color-surface,#1e293b);color-scheme:dark;
 }
-:is(.sigil-template-category-filter,.sigil-block-category-filter) > select:focus-visible {
+${librarySelect} > select:focus-visible {
   outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:1px;
 }
 @media (pointer:coarse),(max-width:480px) {
-  :is(.sigil-template-category-filter,.sigil-block-category-filter) > select {min-block-size:44px;font-size:16px;}
+  ${librarySelect} > select {min-block-size:44px;font-size:16px;}
 }
 `
 
@@ -70,7 +73,7 @@ export function createBlockCategoryFilter(
   let previousLocale: string | undefined
   const catalog = options?.mode === 'catalog' ? options : undefined
   const batch = options?.mode === 'template-batch'
-  const allCategories = catalog ? allBlocks : allTemplates
+  const allCategories = catalog ? allBlocksScope : allTemplates
   const categoryScope = catalog ? catalogCategoryScope : templateCategoryScope
 
   function refresh(defs: readonly BlockDef[]) {
@@ -96,7 +99,7 @@ export function createBlockCategoryFilter(
       choices.push(option)
     }
     if (batch) {
-      addOption(allBlocks, text('batch_all_blocks', '所有區塊', 'All blocks'))
+      addOption(allBlocksScope, text('batch_all_blocks', '所有區塊', 'All blocks'))
       if (options.galleryView) addOption(galleryViewScope, options.galleryView())
     }
     addOption(

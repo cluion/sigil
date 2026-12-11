@@ -10,12 +10,15 @@ import {
   type SigilDoc,
 } from '@cluion/sigil-core'
 import {
+  BLOCK_PREVIEW_DEVICE_WIDTHS,
   createBlockPreviewFrame,
   createBlockPreviewReadingLink,
   type BlockPreviewPage,
 } from './block-preview-frame.js'
 import { componentDisplayName } from './component-name.js'
 import { createStylePreviewJump, type jumpCaptions } from './style-preview-jump.js'
+import { createViewportWidthControl } from './viewport-width-control.js'
+import { deviceForViewportWidth, isViewportWidth } from './viewport-width.js'
 
 const devices = ['desktop', 'tablet', 'mobile'] as const
 type Caption =
@@ -23,6 +26,7 @@ type Caption =
   | 'saved'
   | 'current'
   | 'preview_device'
+  | 'previewWidth'
   | 'preview_missing'
   | 'preview_failed'
   | 'previewSync'
@@ -48,6 +52,11 @@ export type PageChangePreviewTarget =
       layers: ReadonlyMap<string, PageChangeLocation>
       describePath(location: PageChangeLocation): string
     }
+
+export interface PageChangePreviewViewport {
+  device: ResponsiveDevice
+  widths: readonly (readonly [ResponsiveDevice, number])[]
+}
 
 const searchCaptions = {
   jump: 'previewJump',
@@ -98,9 +107,10 @@ export function openPageChangePreview(
     reference: SigilDoc
     current: SigilDoc
     context?: { canvasFrame?: HTMLIFrameElement; device?: ResponsiveDevice; viewportWidth?: number }
-    initialDevice?: ResponsiveDevice
+    initialViewport?: PageChangePreviewViewport
     initialTarget?: { id: string; index: number }
     linkedScroll?: boolean
+    keepFocusInView?: boolean
     i18n?: I18n
     richText?: Pick<RichTextResolver, 'supports'>
     text(key: Caption): string
@@ -113,6 +123,8 @@ export function openPageChangePreview(
   toolbar.className = 'sigil-page-change-preview-toolbar'
   const tools = doc.createElement('div')
   tools.className = 'sigil-page-change-preview-tools'
+  const sizeTools = doc.createElement('div')
+  sizeTools.className = 'sigil-page-change-preview-size'
   const controls = doc.createElement('div')
   controls.className = 'sigil-page-change-preview-devices'
   controls.setAttribute('role', 'group')
@@ -124,9 +136,12 @@ export function openPageChangePreview(
   syncStatus.className = 'sigil-page-change-sync-status sigil-page-change-muted'
   syncStatus.setAttribute('role', 'status')
   syncStatus.hidden = true
-  const readingLink = createBlockPreviewReadingLink((matched) => {
-    syncStatus.hidden = matched
-  })
+  const readingLink = createBlockPreviewReadingLink(
+    (matched) => {
+      syncStatus.hidden = matched
+    },
+    { alignOnConnect: false },
+  )
   let linked = options.linkedScroll ?? false
   const targets = layers ? batchTargets(reference.root, layers.keys()) : []
   let targetIndex = 0
@@ -136,9 +151,16 @@ export function openPageChangePreview(
       matching < 0 ? Math.min(options.initialTarget.index, targets.length - 1) : matching
   }
   let device =
-    options.initialDevice ??
+    options.initialViewport?.device ??
     context?.device ??
     (doc.documentElement.clientWidth <= 480 ? 'mobile' : 'desktop')
+  const sourceWidth = context?.viewportWidth
+  const canvasWidth =
+    sourceWidth !== undefined && isViewportWidth(sourceWidth) ? sourceWidth : undefined
+  const widths = new Map<ResponsiveDevice, number>(options.initialViewport?.widths)
+  if (!options.initialViewport && canvasWidth !== undefined && context?.device)
+    widths.set(context.device, canvasWidth)
+  const currentWidth = () => widths.get(device) ?? BLOCK_PREVIEW_DEVICE_WIDTHS[device]
   const panes = [
     pane('saved', reference, change?.before, change?.after, targets),
     pane(
@@ -149,7 +171,26 @@ export function openPageChangePreview(
       layers ? batchTargets(current.root, layers.keys()) : [],
     ),
   ]
-  tools.append(controls, sync)
+  const widthControl = createViewportWidthControl({
+    mount: mount.closest('dialog') ?? mount,
+    i18n,
+    getTitle: () => text('previewWidth'),
+    observeWidthOf: mount,
+    getCurrentWidth: currentWidth,
+    getViewportWidth: () => widths.get(device) ?? null,
+    getReferenceWidth: () => canvasWidth ?? null,
+    setViewportWidth(width) {
+      const next = deviceForViewportWidth(width)
+      widths.set(next, width)
+      setViewport(next)
+    },
+    resetViewportWidth() {
+      widths.delete(device)
+      setViewport(device)
+    },
+  })
+  sizeTools.append(controls, widthControl.button)
+  tools.append(sizeTools, sync)
   toolbar.append(tools)
   mount.replaceChildren(toolbar, syncStatus, layout)
   const navigation =
@@ -158,12 +199,7 @@ export function openPageChangePreview(
     const button = doc.createElement('button')
     button.type = 'button'
     button.addEventListener('click', () => {
-      if (size === device) return
-      device = size
-      for (const side of panes) side.show(device)
-      updateReadingLink()
-      readingLink.align()
-      translate()
+      if (size !== device) setViewport(size)
     })
     controls.append(button)
     return { size, button }
@@ -171,7 +207,16 @@ export function openPageChangePreview(
   sync.addEventListener('click', () => {
     linked = !linked
     updateReadingLink()
+    readingLink.align()
   })
+
+  function setViewport(next: ResponsiveDevice) {
+    device = next
+    for (const side of panes) side.show(device, currentWidth())
+    updateReadingLink()
+    readingLink.align()
+    translate()
+  }
 
   function updateReadingLink() {
     const [referencePane, currentPane] = panes
@@ -287,7 +332,7 @@ export function openPageChangePreview(
     layout.append(section)
     const [node, ...others] = members
     const focus = node
-      ? { node, others, outline: true }
+      ? { node, others, outline: true, openDisclosures: options.keepFocusInView }
       : focusTarget(snapshot.root, location, counterpart)
     const indexes = new Map(members.map((member, index) => [member.id, index]))
     let frame: ReturnType<typeof createBlockPreviewFrame> | undefined
@@ -305,23 +350,23 @@ export function openPageChangePreview(
         status.textContent = frame ? '' : text('preview_failed')
         status.hidden = !!frame
       },
-      show(size: ResponsiveDevice) {
+      show(size: ResponsiveDevice, width: number) {
         try {
-          if (frame) frame.setDevice(size)
+          if (frame) frame.setDevice(size, width)
           else {
             frame = createBlockPreviewFrame(surface, snapshot.root, {
               device: size,
+              viewportWidth: width,
               i18n,
               canvasFrame: context?.canvasFrame,
               preserveComponentIds: true,
+              keepLocatedComponentInView: options.keepFocusInView,
               onReadingInteraction() {
                 readingLink.setSource(version === 'saved' ? 'primary' : 'secondary')
               },
               page: {
                 meta: snapshot.meta,
                 stylesheets: snapshot.stylesheets,
-                viewportDevice: context?.device,
-                viewportWidth: context?.viewportWidth,
                 focus,
               },
               ...(targets.length > 1 && {
@@ -335,6 +380,7 @@ export function openPageChangePreview(
               }),
             })
             if (targets.length > 1) locate(targets[targetIndex]!.id)
+            else if (options.keepFocusInView && focus) frame.locateComponent?.(focus.node.id)
           }
         } catch {
           frame?.destroy()
@@ -358,13 +404,16 @@ export function openPageChangePreview(
     }
     navigation?.translate()
     for (const side of panes) side.translate()
+    widthControl.refresh()
   }
 
-  for (const side of panes) side.show(device)
+  for (const side of panes) side.show(device, currentWidth())
   updateReadingLink()
   translate()
   return {
-    getDevice: () => device,
+    readViewport(): PageChangePreviewViewport {
+      return { device, widths: [...widths] }
+    },
     isScrollLinked: () => linked,
     getTarget() {
       const target = targets[targetIndex]
@@ -375,6 +424,7 @@ export function openPageChangePreview(
     },
     translate,
     destroy() {
+      widthControl.destroy()
       navigation?.destroy()
       readingLink.disconnect()
       for (const side of panes) side.destroy()

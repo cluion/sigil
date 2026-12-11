@@ -8,17 +8,5 @@ export default defineConfig({
   clean: true,
   // 產出 ESM 與型別
   outExtensions: () => ({ js: '.js', dts: '.d.ts' }),
-  inputOptions: { preserveEntrySignatures: 'allow-extension' },
-  outputOptions: {
-    codeSplitting: {
-      groups: [
-        {
-          name: 'device-compare',
-          // 畫布和其他檢查共用的模組留在工作區的程式區塊。
-          test: /[/\\]src[/\\]device-compare-(?:dialog|component-size|overflow-dialog|width-pairs-dialog|wrap-report|splitter|style-trial|image-focus)\.ts$/,
-          includeDependenciesRecursively: false,
-        },
-      ],
-    },
-  },
+  inputOptions: { preserveEntrySignatures: 'strict' },
 })

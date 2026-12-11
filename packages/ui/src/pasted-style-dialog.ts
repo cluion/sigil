@@ -20,12 +20,16 @@ import {
   type PastedStyleDeclaration,
   type StylePasteIssue,
 } from './pasted-style-declarations.js'
+import { laterShorthandDeclarations } from './style-declaration-order.js'
+import { declarationSearchWords, matchesDeclarationSearch } from './style-declaration-search.js'
 import { deviceLabel } from './style-device.js'
 import {
   createStyleChangesPreviewPanel,
   previewCaptions,
   styleChangesPreviewStyles,
+  type StylePreviewView,
 } from './style-transfer-preview-panel.js'
+import { COMPARE_DEVICE_WIDTHS, deviceForViewportWidth } from './viewport-width.js'
 
 const labels = {
   title: ['貼上 CSS 宣告', 'Paste CSS declarations'],
@@ -42,6 +46,33 @@ const labels = {
   apply: ['套用宣告', 'Apply declarations'],
   current: ['目前值', 'Current value'],
   pending: ['將套用的值', 'Value to apply'],
+  pasted: ['貼上的值', 'Pasted value'],
+  search: ['搜尋 CSS 屬性或值', 'Search CSS properties or values'],
+  clearSearch: ['清除搜尋', 'Clear search'],
+  selectAll: ['全選宣告', 'Select all declarations'],
+  selectMatches: ['全選搜尋結果', 'Select all results'],
+  showSelected: ['只看已選', 'Show selected'],
+  backToSearch: ['返回搜尋', 'Back to search'],
+  moveUp: ['上移', 'Move up'],
+  moveDown: ['下移', 'Move down'],
+  moved: ['{property} 已移到第 {position} 項', '{property} moved to position {position}'],
+  selected: ['已選 {count}／{total} 項', '{count} of {total} selected'],
+  noSelection: ['目前沒有勾選的宣告。', 'Nothing is selected.'],
+  noMatches: ['沒有相符的宣告', 'No matching declarations'],
+  outsideSearch: ['{count} 項在搜尋範圍外', '{count} outside search'],
+  moveLast: ['移到目前裝置宣告的最後', 'Move to end of device declarations'],
+  moveReview: [
+    '套用時會將這筆移到目前裝置宣告的最後。',
+    'This declaration will be applied last on this device.',
+  ],
+  laterShorthand: [
+    '後面的 {property} 也會設定此屬性。',
+    'Later shorthand {property} also sets this property.',
+  ],
+  selectedShorthand: [
+    '後續簡寫 {property} 在此屬性的展開值為 {value}。',
+    'Later shorthand {property} expands to {value} for this property.',
+  ],
   unset: ['未設定', 'Not set'],
   inherited: ['沿用{device}的 {value}', 'Inheriting {value} from {device}'],
   inheritedFrom: ['沿用{device}', 'From {device}'],
@@ -91,14 +122,86 @@ ${cssDeclarationDialogStyles}
 ${styleChangesPreviewStyles}
 .sigil-css-paste-dialog[data-previewing] {inline-size:min(52rem,calc(100% - 20px));}
 .sigil-css-paste-dialog[data-editing-value] textarea {min-block-size:4rem;}
+.sigil-css-paste-dialog .sigil-css-paste-order {margin-block:6px;}
+.sigil-css-paste-dialog .sigil-css-paste-order label {
+  display:flex;align-items:center;gap:8px;min-block-size:44px;cursor:pointer;font-weight:400;
+}
+.sigil-css-paste-dialog .sigil-css-paste-order input {
+  inline-size:1rem;block-size:1rem;flex:none;margin:0;padding:0;accent-color:var(--st-accent);
+}
+.sigil-css-paste-dialog .sigil-css-paste-order p,.sigil-css-paste-dialog .sigil-css-paste-order-note {
+  color:var(--st-muted);font-size:.875em;margin-block:4px;
+}
 .sigil-css-paste-dialog ul {padding:0;margin:0;max-block-size:min(44dvh,22rem);overflow:auto;list-style:none;border:1px solid var(--st-line);border-radius:7px;}
 .sigil-css-paste-dialog li {padding:8px 10px;overflow-wrap:anywhere;}
 .sigil-css-paste-dialog li + li {border-block-start:1px solid var(--st-line);}
+.sigil-css-paste-dialog .sigil-css-paste-search {
+  display:grid;grid-template-columns:minmax(0,1fr);row-gap:4px;align-items:end;
+}
+.sigil-css-paste-dialog .sigil-css-paste-search:has(> button:not([hidden])) {
+  grid-template-columns:minmax(0,1fr) auto;column-gap:8px;
+}
+.sigil-css-paste-dialog .sigil-css-paste-search label {grid-column:1/-1;}
+.sigil-css-paste-dialog .sigil-css-paste-search input {
+  min-block-size:44px;font-family:inherit;appearance:textfield;
+}
+.sigil-css-paste-dialog .sigil-css-paste-search input::-webkit-search-cancel-button {display:none;}
+.sigil-css-paste-dialog .sigil-css-paste-selection {display:flex;align-items:center;flex-wrap:wrap;gap:0 12px;}
+.sigil-css-paste-dialog .sigil-css-paste-selection [role=status] {color:var(--st-muted);font-size:.875em;}
+.sigil-css-paste-dialog .sigil-css-paste-selection button {margin-inline-start:auto;}
+.sigil-css-paste-dialog .sigil-css-paste-selection:not(:has(> button[hidden])) {margin-block-end:6px;}
+.sigil-css-paste-dialog .sigil-css-paste-shorthand {
+  color:var(--st-muted);font-size:.875em;margin-block-start:6px;
+}
+.sigil-css-paste-dialog label.sigil-css-paste-choice {
+  display:flex;align-items:center;gap:8px;min-block-size:44px;cursor:pointer;
+}
+.sigil-css-paste-dialog .sigil-css-paste-row-header {
+  display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:0 8px;
+}
+.sigil-css-paste-dialog .sigil-css-paste-row-order {display:flex;flex-wrap:wrap;gap:4px;}
+.sigil-css-paste-dialog .sigil-css-paste-row-order button {min-inline-size:44px;padding-inline:6px;}
+.sigil-css-paste-dialog .sigil-css-paste-choice input {
+  inline-size:1rem;block-size:1rem;flex:none;margin:0;padding:0;accent-color:var(--st-accent);
+}
 .sigil-css-paste-dialog dl {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 8px;margin:4px 0 0;}
 .sigil-css-paste-dialog dt {color:var(--st-muted);font-size:.875em;}
 .sigil-css-paste-dialog dd {margin:0;}
 .sigil-css-paste-dialog .sigil-style-target-preview {block-size:clamp(180px,50dvh,440px);}
+.sigil-css-paste-dialog .sigil-style-target-preview:has(.sigil-style-preview-panes[data-comparing]) {
+  block-size:clamp(340px,65dvh,520px);
+}
+@media (max-width:620px) {
+  .sigil-css-paste-dialog .sigil-style-target-preview:has(.sigil-style-preview-panes[data-comparing]) {
+    block-size:clamp(440px,76dvh,560px);
+  }
+}
+@media (max-width:520px) {
+  .sigil-css-paste-dialog .sigil-style-preview-toolbar {gap:4px;}
+  .sigil-css-paste-dialog .sigil-style-preview-toolbar button {min-inline-size:44px;}
+  .sigil-css-paste-dialog .sigil-style-preview-switch button {padding-inline:6px;}
+  .sigil-css-paste-dialog .sigil-style-preview-toolbar > :is(.sigil-style-preview-size,.sigil-style-preview-sync,.sigil-style-differences-trigger) {
+    padding-inline:3px;
+  }
+}
+.sigil-css-paste-dialog .sigil-style-preview-location {display:none;}
+.sigil-css-paste-dialog .sigil-style-preview-device select {min-block-size:44px;font-family:inherit;}
 `
+
+interface PasteReview {
+  root: ComponentNode
+  declarations: PastedStyleDeclaration[]
+  before: Style
+  append: boolean
+  movedLast: boolean
+}
+
+interface PastePlan extends PasteReview {
+  selected: PastedStyleDeclaration[]
+  update: ComponentUpdate
+  expected: Style
+  changed: boolean
+}
 
 export function openPastedStyleDialog(options: {
   engine: Engine
@@ -107,7 +210,9 @@ export function openPastedStyleDialog(options: {
   trigger: HTMLButtonElement
   signal: AbortSignal
   canvasFrame?: HTMLIFrameElement
-  previewWidth?: number
+  canvasDevice?: ResponsiveDevice
+  initialPreviewDevice?: ResponsiveDevice
+  comparisonProperty?: string
   i18n?: I18n
   property?: string
   createOverride?: boolean
@@ -188,9 +293,52 @@ export function openPastedStyleDialog(options: {
   error.setAttribute('role', 'alert')
   field.setAttribute('aria-describedby', creating ? `${origin.id} ${error.id}` : error.id)
   entry.append(caption, field, origin)
+  const order = doc.createElement('div')
+  order.className = 'sigil-css-paste-order'
+  const orderLabel = doc.createElement('label')
+  const moveLast = doc.createElement('input')
+  moveLast.type = 'checkbox'
+  moveLast.disabled = true
+  const orderHint = doc.createElement('p')
+  orderHint.id = id + '-order-hint'
+  orderHint.hidden = true
+  orderLabel.append(moveLast, t('moveLast'))
+  order.append(orderHint, orderLabel)
+  const orderNote = doc.createElement('p')
+  orderNote.className = 'sigil-css-paste-order-note'
+  orderNote.textContent = t('moveReview')
+  const searchTools = doc.createElement('div')
+  searchTools.className = 'sigil-css-paste-search'
+  const searchLabel = doc.createElement('label')
+  const search = doc.createElement('input')
+  search.type = 'search'
+  search.id = id + '-search'
+  search.autocomplete = 'off'
+  search.spellcheck = false
+  searchLabel.htmlFor = search.id
+  searchLabel.textContent = t('search')
+  const clearSearch = doc.createElement('button')
+  clearSearch.type = 'button'
+  clearSearch.textContent = t('clearSearch')
+  searchTools.append(searchLabel, search, clearSearch)
+  const selection = doc.createElement('div')
+  selection.className = 'sigil-css-paste-selection'
+  const selectedStatus = doc.createElement('p')
+  selectedStatus.setAttribute('role', 'status')
+  const all = doc.createElement('input')
+  all.type = 'checkbox'
+  const allLabel = doc.createElement('label')
+  allLabel.className = 'sigil-css-paste-choice'
+  const allCaption = doc.createElement('span')
+  allLabel.append(all, allCaption)
+  const showSelected = doc.createElement('button')
+  showSelected.type = 'button'
   const list = doc.createElement('ul')
+  list.id = id + '-declarations'
   list.setAttribute('aria-label', t('review'))
   list.tabIndex = 0
+  showSelected.setAttribute('aria-controls', list.id)
+  selection.append(allLabel, selectedStatus, showSelected)
   const previewMount = doc.createElement('div')
   previewMount.className = 'sigil-style-target-preview'
   const footer = doc.createElement('footer')
@@ -209,19 +357,42 @@ export function openPastedStyleDialog(options: {
   const review = button('review', reviewSource)
   const apply = button('apply', applyPlan)
   for (const primary of [review, apply]) primary.setAttribute('data-css-dialog-primary', '')
-  dialog.append(style, title, context, entry, list, previewMount, error, footer)
+  dialog.append(
+    style,
+    title,
+    context,
+    entry,
+    order,
+    orderNote,
+    searchTools,
+    selection,
+    list,
+    previewMount,
+    error,
+    footer,
+  )
 
-  let plan:
-    | {
-        root: ComponentNode
-        declarations: PastedStyleDeclaration[]
-        update: ComponentUpdate
-        expected: Style
-      }
-    | undefined
+  let plan: PastePlan | undefined
+  const omitted = new Map<string, string>()
+  const choices = new Map<
+    PastedStyleDeclaration,
+    {
+      checkbox: HTMLInputElement
+      row: HTMLElement
+      hint: HTMLParagraphElement
+      orderControls: HTMLElement
+      up: HTMLButtonElement
+      down: HTMLButtonElement
+    }
+  >()
+  let selectedOnly = false
+  let arranged: { source: string; declarations: PastedStyleDeclaration[] } | undefined
+  let orderMessage = ''
   let preview: ReturnType<typeof createStyleChangesPreviewPanel> | undefined
+  let previewView: StylePreviewView | undefined
   let applying = false
   let closed = false
+  let checkedLayer: Style | undefined
 
   function setError(message = '', issue?: StylePasteIssue) {
     error.textContent = message
@@ -233,15 +404,88 @@ export function openPastedStyleDialog(options: {
   function render() {
     dialog.toggleAttribute('data-previewing', !!preview)
     entry.hidden = review.hidden = !!plan
+    order.hidden = !!plan || moveLast.disabled
+    orderNote.hidden = !plan?.movedLast
     list.hidden = !plan || !!preview
     previewMount.hidden = !preview
     edit.hidden = !plan || !!preview
     apply.hidden = !plan
+    apply.disabled = !plan?.changed
     back.hidden = !preview
     previewAction.hidden = !plan || !!preview || !canvasFrame
+    previewAction.disabled = !plan?.changed
+    selection.hidden = !plan || !choices.size
+    searchTools.hidden = selection.hidden || !!preview || selectedOnly
+    clearSearch.hidden = !search.value
+    allLabel.hidden = !!preview || selectedOnly
+    showSelected.hidden = !!preview
+    if (plan && choices.size) renderSelection(plan)
+  }
+
+  function renderSelection(staged: PastePlan) {
+    const count = staged.selected.length
+    const total = staged.declarations.length
+    const words = preview || selectedOnly ? [] : declarationSearchWords(search.value)
+    let visible = 0
+    let checked = 0
+    if (!preview) {
+      const pending =
+        device === 'desktop' ? staged.update.style : staged.update.responsiveStyles?.[device]
+      const shorthands =
+        selectedOnly && pending ? laterShorthandDeclarations(doc, pending) : undefined
+      const positions = selectedOnly && new Map(staged.selected.map((item, index) => [item, index]))
+      for (const [item, { checkbox, row, hint, orderControls, up, down }] of choices) {
+        row.hidden = selectedOnly
+          ? !checkbox.checked
+          : !!words.length &&
+            !matchesDeclarationSearch(words, [
+              item.property,
+              item.value,
+              staged.before[item.property],
+            ])
+        const shorthand = !row.hidden && shorthands?.get(item.property)
+        hint.hidden = !shorthand
+        if (shorthand) {
+          hint.textContent = t('selectedShorthand')
+            .replace('{property}', () => shorthand.property)
+            .replace('{value}', () => shorthand.value)
+          checkbox.setAttribute('aria-describedby', hint.id)
+        } else checkbox.removeAttribute('aria-describedby')
+        const position = positions ? positions.get(item) : undefined
+        orderControls.hidden = position === undefined || count < 2
+        up.disabled = position === undefined || position === 0
+        down.disabled = position === undefined || position === count - 1
+        if (!row.hidden) {
+          visible++
+          if (checkbox.checked) checked++
+        }
+      }
+      list.hidden = !visible
+      all.disabled = !visible
+      all.checked = visible > 0 && checked === visible
+      all.indeterminate = checked > 0 && !all.checked
+      const caption = t(words.length ? 'selectMatches' : 'selectAll')
+      if (allCaption.textContent !== caption) allCaption.textContent = caption
+      showSelected.textContent = t(selectedOnly ? 'backToSearch' : 'showSelected')
+      showSelected.disabled = !selectedOnly && !count
+    }
+    const outside = words.length && count - checked
+    const status = [
+      words.length && !visible ? t('noMatches') : '',
+      count
+        ? t('selected').replace('{count}', String(count)).replace('{total}', String(total))
+        : t('noSelection'),
+      outside ? t('outsideSearch').replace('{count}', String(outside)) : '',
+      count && !staged.changed ? t('unchanged') : '',
+      selectedOnly && !preview ? orderMessage : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    if (selectedStatus.textContent !== status) selectedStatus.textContent = status
   }
 
   function stopPreview(restoreFocus = true) {
+    if (preview) previewView = preview.captureView()
     preview?.destroy()
     preview = undefined
     render()
@@ -251,6 +495,7 @@ export function openPastedStyleDialog(options: {
   function showSource(message = '') {
     plan = undefined
     stopPreview(false)
+    if (previewView) previewView.after = true
     setError(message)
     field.focus({ preventScroll: true })
   }
@@ -271,6 +516,98 @@ export function openPastedStyleDialog(options: {
     return device === 'desktop' ? { style: values } : { responsiveStyles: { [device]: values } }
   }
 
+  function makePlan(review: PasteReview): PastePlan {
+    const selected = review.declarations.filter((item) => omitted.get(item.property) !== item.value)
+    const values = Object.fromEntries(
+      selected.map((item) => [property ?? item.property, item.value]),
+    )
+    const expected = mergeStyle(review.before, values, review.append)
+    const update = layerPatch(values)
+    if (review.append) update.appendStyleDeclarations = true
+    return {
+      ...review,
+      selected,
+      update,
+      expected,
+      changed: !!selected.length && JSON.stringify(expected) !== JSON.stringify(review.before),
+    }
+  }
+
+  function updateChoice(item: PastedStyleDeclaration, checked: boolean) {
+    if (checked) omitted.delete(item.property)
+    else omitted.set(item.property, item.value)
+  }
+
+  function moveDeclaration(item: PastedStyleDeclaration, direction: -1 | 1) {
+    if (!plan || preview || !selectedOnly) return
+    const position = plan.selected.indexOf(item)
+    const adjacent = plan.selected[position + direction]
+    const choice = choices.get(item)
+    const neighbor = adjacent && choices.get(adjacent)
+    if (position < 0 || !adjacent || !choice || !neighbor) return
+    const declarations = [...plan.declarations]
+    declarations[declarations.indexOf(item)] = adjacent
+    declarations[plan.declarations.indexOf(adjacent)] = item
+    arranged = { source: field.value, declarations }
+    plan = makePlan({ ...plan, declarations })
+    const earlier = direction < 0 ? neighbor.row : choice.row
+    const later = direction < 0 ? choice.row : neighbor.row
+    const following = later.nextSibling
+    list.insertBefore(later, earlier)
+    list.insertBefore(earlier, following)
+    orderMessage = t('moved')
+      .replace('{position}', String(position + direction + 1))
+      .replace('{property}', () => item.property)
+    render()
+    const preferred = direction < 0 ? choice.up : choice.down
+    const other = direction < 0 ? choice.down : choice.up
+    ;(preferred.disabled ? other : preferred).focus()
+  }
+
+  all.addEventListener('change', () => {
+    if (!plan || preview || selectedOnly) return
+    for (const [item, { checkbox, row }] of choices) {
+      if (row.hidden) continue
+      checkbox.checked = all.checked
+      updateChoice(item, checkbox.checked)
+    }
+    plan = makePlan(plan)
+    render()
+  })
+
+  function filterSearch() {
+    render()
+    list.scrollTop = 0
+  }
+
+  function resetSearch() {
+    search.value = ''
+    filterSearch()
+    search.focus({ preventScroll: true })
+  }
+
+  function toggleSelectedOnly() {
+    orderMessage = ''
+    selectedOnly = !selectedOnly
+    filterSearch()
+    if (!selectedOnly) search.focus({ preventScroll: true })
+  }
+
+  showSelected.addEventListener('click', toggleSelectedOnly)
+
+  search.addEventListener('input', (event: Event) => {
+    if (!(event as InputEvent).isComposing) filterSearch()
+  })
+  search.addEventListener('compositionend', filterSearch)
+  search.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || !search.value || event.isComposing || event.keyCode === 229)
+      return
+    event.preventDefault()
+    event.stopPropagation()
+    resetSearch()
+  })
+  clearSearch.addEventListener('click', resetSearch)
+
   function syncOrigin(value: ReturnType<typeof inherited>) {
     origin.hidden = !value
     const message = value
@@ -279,6 +616,26 @@ export function openPastedStyleDialog(options: {
           .replace('{value}', () => value.value)
       : ''
     if (origin.textContent !== message) origin.textContent = message
+  }
+
+  function syncDeclarationOrder(node: ComponentNode | undefined): void {
+    if (!property || creating) return
+    const layer = node && ownDeviceStyle(node, device)
+    if (layer === checkedLayer) return
+    checkedLayer = layer
+    const declarations = Object.entries(layer ?? {})
+    const index = declarations.findIndex(([key]) => key === property)
+    const later = index === -1 ? [] : declarations.slice(index + 1)
+    moveLast.disabled = later.length === 0
+    if (moveLast.disabled) moveLast.checked = false
+    order.hidden = !!plan || moveLast.disabled
+    const shorthand = layer && laterShorthandDeclarations(doc, layer).get(property)?.property
+    orderHint.hidden = !shorthand
+    orderHint.textContent = shorthand
+      ? t('laterShorthand').replace('{property}', () => shorthand)
+      : ''
+    if (shorthand) moveLast.setAttribute('aria-describedby', orderHint.id)
+    else moveLast.removeAttribute('aria-describedby')
   }
 
   function blocked(node: ComponentNode | undefined, fallback: ReturnType<typeof inherited>) {
@@ -323,21 +680,31 @@ export function openPastedStyleDialog(options: {
       )
       return
     }
-    const declarations = parsed.declarations
-    const values = property ? { [property]: chosen.value } : parsed.values
-    const issue = rejected(declarations)
+    const issue = rejected(parsed.declarations)
     if (issue) return reportIssue(issue)
     if (closed || !dialog.open) return
     if (engine.getTree() !== root || !target(root)) return showSource(t('stale'))
-    const append = !property || creating
-    const expected = mergeStyle(before, values, append)
-    if (JSON.stringify(expected) === JSON.stringify(before))
+    const declarations =
+      arranged?.source === field.value ? arranged.declarations : parsed.declarations
+    const movedLast = !moveLast.disabled && moveLast.checked
+    const append = !property || creating || movedLast
+    const selectable = !property && declarations.length > 1
+    if (!selectable) {
+      omitted.clear()
+      selectedOnly = false
+    }
+    for (const [name, value] of omitted) {
+      if (parsed.values[name] !== value) omitted.delete(name)
+    }
+    const reviewed = makePlan({ root, declarations, before, append, movedLast })
+    if (!reviewed.changed && !selectable)
       return setError(t(property ? 'unchangedValue' : 'unchanged'))
-    const update = layerPatch(values)
-    if (append) update.appendStyleDeclarations = true
-    plan = { root, declarations, update, expected }
+    plan = reviewed
+    orderMessage = ''
+    choices.clear()
     list.replaceChildren(
-      ...declarations.map(({ property: name, value }) => {
+      ...declarations.map((item, index) => {
+        const { property: name, value } = item
         const key = property ?? name
         const row = doc.createElement('li')
         const heading = doc.createElement('strong')
@@ -352,7 +719,7 @@ export function openPastedStyleDialog(options: {
               : t('current'),
             fallback?.value ?? before[key] ?? t('unset'),
           ],
-          [t('pending'), value],
+          [t(selectable ? 'pasted' : 'pending'), value],
         ] as const) {
           const column = doc.createElement('div')
           const term = doc.createElement('dt')
@@ -364,19 +731,62 @@ export function openPastedStyleDialog(options: {
           column.append(term, description)
           comparison.append(column)
         }
-        row.append(heading, comparison)
+        if (selectable) {
+          const label = doc.createElement('label')
+          label.className = 'sigil-css-paste-choice'
+          const choice = doc.createElement('input')
+          choice.type = 'checkbox'
+          choice.checked = omitted.get(name) !== value
+          const hint = doc.createElement('p')
+          hint.className = 'sigil-css-paste-shorthand'
+          hint.id = `${id}-shorthand-${index}`
+          hint.hidden = true
+          const header = doc.createElement('div')
+          header.className = 'sigil-css-paste-row-header'
+          const orderControls = doc.createElement('div')
+          orderControls.className = 'sigil-css-paste-row-order'
+          function moveButton(direction: -1 | 1, key: 'moveUp' | 'moveDown') {
+            const control = doc.createElement('button')
+            control.type = 'button'
+            control.textContent = t(key)
+            control.setAttribute('aria-label', `${t(key)} · ${name}`)
+            control.addEventListener('click', () => moveDeclaration(item, direction))
+            orderControls.append(control)
+            return control
+          }
+          const up = moveButton(-1, 'moveUp')
+          const down = moveButton(1, 'moveDown')
+          choices.set(item, { checkbox: choice, row, hint, orderControls, up, down })
+          choice.addEventListener('change', () => {
+            if (!plan || preview || choices.get(item)?.checkbox !== choice) return
+            let next: HTMLElement | undefined
+            if (selectedOnly && !choice.checked) {
+              const position = plan.selected.indexOf(item)
+              const neighbor = plan.selected[position + 1] ?? plan.selected[position - 1]
+              next = (neighbor && choices.get(neighbor)?.checkbox) ?? showSelected
+            }
+            updateChoice(item, choice.checked)
+            plan = makePlan(plan)
+            orderMessage = ''
+            render()
+            next?.focus()
+          })
+          label.append(choice, heading)
+          header.append(label, orderControls)
+          row.append(header, comparison, hint)
+        } else row.append(heading, comparison)
         return row
       }),
     )
     setError()
     render()
-    list.focus({ preventScroll: true })
+    ;(list.hidden ? (selectedOnly ? showSelected : search) : list).focus({ preventScroll: true })
   }
 
   function currentPlan() {
     const staged = plan
-    if (!staged || closed || !dialog.open) return
-    const issue = rejected(staged.declarations)
+    if (!staged?.changed || closed || !dialog.open) return
+    const issue = rejected(staged.selected)
     if (closed || plan !== staged) return
     if (issue) reportIssue(issue)
     else if (engine.getTree() !== staged.root || !target()) showSource(t('stale'))
@@ -389,6 +799,14 @@ export function openPastedStyleDialog(options: {
     if (!staged) return
     const { style, responsiveStyles } =
       property && !creating ? layerPatch(staged.expected) : staged.update
+    const canvasDevice = options.canvasDevice ?? device
+    const canvasWidth = canvasFrame.contentWindow?.innerWidth || canvasFrame.clientWidth
+    const viewportWidth =
+      canvasWidth > 0 && deviceForViewportWidth(canvasWidth) === canvasDevice
+        ? canvasWidth
+        : COMPARE_DEVICE_WIDTHS[canvasDevice]
+    const comparisonProperties = new Set(staged.selected.map((item) => item.property))
+    if (options.comparisonProperty) comparisonProperties.add(options.comparisonProperty)
     previewMount.hidden = false
     dialog.setAttribute('data-previewing', '')
     try {
@@ -396,8 +814,14 @@ export function openPastedStyleDialog(options: {
         canvasFrame,
         root: staged.root,
         stylesheets: engine.toJSON().stylesheets,
-        device,
-        viewportWidth: options.previewWidth,
+        device: canvasDevice,
+        viewportWidth,
+        initialPreviewDevice: options.initialPreviewDevice ?? device,
+        initialView: previewView,
+        previewDeviceLabel: (item) => deviceLabel(item, i18n),
+        applyingDevices: [device],
+        widthControl: { mount: dialog, i18n },
+        comparisonProperties: [...comparisonProperties],
         styleLayers: new Map([[nodeId, { style, responsiveStyles }]]),
         targets: [{ id: nodeId, path: context.textContent ?? '' }],
         text: (key) => uiText(i18n, 'style.bulk_' + key, previewCaptions[key][language]),
@@ -438,11 +862,13 @@ export function openPastedStyleDialog(options: {
   let observedValue = initialStored
   let observedFallback = initialFallback
   syncOrigin(observedFallback)
+  syncDeclarationOrder(initial)
   const unsubscribe = engine.subscribe(() => {
     if (applying || closed) return
     const node = target()
     const fallback = node && inherited(node)
     const unavailable = blocked(node, fallback)
+    syncDeclarationOrder(node)
     if (plan && (engine.getTree() !== plan.root || !node)) showSource(t(unavailable ?? 'stale'))
     if (!property) return
     const value = node && ownDeviceStyle(node, device)?.[property]
@@ -476,11 +902,14 @@ export function openPastedStyleDialog(options: {
   }
   signal.addEventListener('abort', abort, { once: true })
   field.addEventListener('input', () => {
+    if (arranged?.source !== field.value) arranged = undefined
     if (!creating || !review.disabled) setError()
   })
+  moveLast.addEventListener('change', () => setError())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
     if (preview) stopPreview()
+    else if (plan && selectedOnly) toggleSelectedOnly()
     else if (plan) showSource()
     else finish()
   })

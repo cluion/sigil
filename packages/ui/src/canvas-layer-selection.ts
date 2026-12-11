@@ -34,6 +34,7 @@ const styles = `
 .sigil-canvas-layer-selection-readout { display:flex; flex:1 1 7rem; align-items:center; gap:4px; min-width:0; }
 .sigil-canvas-layer-selection-result[data-pair] .sigil-canvas-layer-selection-readout { flex-basis:10.5rem; }
 .sigil-canvas-layer-selection-gap { margin-inline-start:auto; }
+.sigil-canvas-layer-selection-overview-short { display:none; }
 .sigil-canvas-layer-selection-reading {
   display:grid; gap:2px; flex:1 1 0; min-width:0;
   font-variant-numeric:tabular-nums; line-height:1.2; overflow-wrap:anywhere;
@@ -54,6 +55,15 @@ const styles = `
 @media (pointer:coarse), (max-width:480px) {
   .sigil-canvas-layer-selection button { min-height:44px; min-width:44px; }
 }
+@media (max-width:480px) {
+  .sigil-canvas-layer-selection-result[data-pair] {display:grid;grid-template-columns:minmax(0,1fr) auto auto;}
+  .sigil-canvas-layer-selection-result[data-pair]:not(:has(.sigil-canvas-layer-selection-gap:not([hidden]))) {
+    grid-template-columns:minmax(0,1fr) auto;
+  }
+  .sigil-canvas-layer-selection-pair {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .sigil-canvas-layer-selection-overview-long {display:none;}
+  .sigil-canvas-layer-selection-overview-short {display:inline;}
+}
 `
 
 export function createCanvasLayerSelection(
@@ -68,6 +78,7 @@ export function createCanvasLayerSelection(
     adjustGap(trigger: HTMLButtonElement): void
     measure(): void
     stepMeasurement(direction: -1 | 1): void
+    openMeasurementOverview(trigger: HTMLButtonElement): void
     boxSelect(): void
     clear(): void
   },
@@ -126,9 +137,18 @@ export function createCanvasLayerSelection(
   adjustGap.classList.add('sigil-canvas-layer-selection-gap')
   adjustGap.hidden = true
   adjustGap.addEventListener('click', () => options.adjustGap(adjustGap))
+  const overview = button()
+  overview.hidden = true
+  overview.setAttribute('aria-haspopup', 'dialog')
+  const overviewLabel = doc.createElement('span')
+  overviewLabel.className = 'sigil-canvas-layer-selection-overview-long'
+  const compactLabel = doc.createElement('span')
+  compactLabel.className = 'sigil-canvas-layer-selection-overview-short'
+  overview.append(overviewLabel, compactLabel)
+  overview.addEventListener('click', () => options.openMeasurementOverview(overview))
   reading.append(pairLabel, measurement)
   readout.append(previousPair, reading, nextPair)
-  result.append(readout, adjustGap)
+  result.append(readout, overview, adjustGap)
   measure.setAttribute('aria-controls', result.id)
   measure.addEventListener('click', options.measure)
   const clear = button()
@@ -276,12 +296,18 @@ export function createCanvasLayerSelection(
       align.hidden = boxSelecting || !settings.canAlign
       const hadPairFocus = doc.activeElement === previousPair || doc.activeElement === nextPair
       const hadGapFocus = doc.activeElement === adjustGap
+      const hadOverviewFocus = doc.activeElement === overview
       measure.textContent = text('measure', '量測距離', 'Measure spacing')
       measure.hidden = boxSelecting || !settings.canMeasure
       measure.setAttribute('aria-pressed', String(settings.measuring))
       result.hidden = !settings.measuring
       const pair = settings.measurementPair
       result.toggleAttribute('data-pair', !!pair)
+      overviewLabel.textContent = text('overview_short', '總覽', 'Overview')
+      compactLabel.textContent = text('overview_compact', '總覽', 'All')
+      overview.title = text('overview', '距離總覽', 'Spacing overview')
+      overview.setAttribute('aria-label', overview.title)
+      overview.hidden = !pair || result.hidden
       adjustGap.textContent = text('gap', '間距', 'Gaps')
       adjustGap.title = text('adjust_gap', '調整容器間距', 'Adjust container gaps')
       adjustGap.setAttribute('aria-label', adjustGap.title)
@@ -294,7 +320,10 @@ export function createCanvasLayerSelection(
             .replace('{count}', String(pair.count)) +
           ' · ' +
           pair.names.join(' ↔ ')
-        if (pairLabel.textContent !== caption) pairLabel.textContent = caption
+        if (pairLabel.textContent !== caption) {
+          pairLabel.textContent = caption
+          pairLabel.title = caption
+        }
         previousPair.title = text('measure_previous', '上一組距離', 'Previous pair')
         nextPair.title = text('measure_next', '下一組距離', 'Next pair')
         previousPair.setAttribute('aria-label', previousPair.title)
@@ -314,7 +343,11 @@ export function createCanvasLayerSelection(
         const fallback = !actions.hidden && !actions.disabled ? actions : clear
         if (!fallback.hidden) fallback.focus({ preventScroll: true })
       }
-      if ((!pair && hadPairFocus) || (adjustGap.hidden && hadGapFocus)) {
+      if (
+        (!pair && hadPairFocus) ||
+        (adjustGap.hidden && hadGapFocus) ||
+        (overview.hidden && hadOverviewFocus)
+      ) {
         const fallback = measure.hidden ? clear : measure
         if (!fallback.hidden) fallback.focus({ preventScroll: true })
       }

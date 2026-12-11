@@ -32,6 +32,8 @@ const tags = new Set([
   'u',
   's',
   'mark',
+  'sup',
+  'sub',
   'b',
   'i',
   'small',
@@ -587,6 +589,15 @@ function assertStylesheets(value: unknown): void {
       }
       remaining = remaining.slice(rule[0].length)
     }
+  }
+}
+
+export function acceptsDocumentStylesheets(stylesheets: unknown): boolean {
+  try {
+    assertStylesheets(stylesheets)
+    return true
+  } catch {
+    return false
   }
 }
 

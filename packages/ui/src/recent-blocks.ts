@@ -109,7 +109,7 @@ function createGroup(view: Window | null, prefix: string) {
   }
 }
 
-const windows = new WeakMap<Window, Map<string, ReturnType<typeof createGroup>>>()
+const recentScopes = new WeakMap<object, Map<string, ReturnType<typeof createGroup>>>()
 
 export function createRecentBlocks(
   view: Window | null,
@@ -129,13 +129,15 @@ export function createRecentItems(
   namespace: string,
   storageKey: string | false,
   onExternalChange: () => void,
+  sessionOwner?: object,
 ) {
   const owner = storageKey === false ? null : view
+  const scopeOwner = owner ?? sessionOwner
   const prefix = namespace + JSON.stringify(storageKey) + ':'
-  let scopes = owner ? windows.get(owner) : undefined
-  if (owner && !scopes) {
+  let scopes = scopeOwner ? recentScopes.get(scopeOwner) : undefined
+  if (scopeOwner && !scopes) {
     scopes = new Map()
-    windows.set(owner, scopes)
+    recentScopes.set(scopeOwner, scopes)
   }
   const group = scopes?.get(prefix) ?? createGroup(owner, prefix)
   scopes?.set(prefix, group)
@@ -149,7 +151,7 @@ export function createRecentItems(
     destroy() {
       if (!group.listeners.delete(listener) || group.listeners.size) return
       group.stop()
-      scopes?.delete(prefix)
+      if (owner) scopes?.delete(prefix)
     },
   }
 }

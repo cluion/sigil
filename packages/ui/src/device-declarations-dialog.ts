@@ -11,6 +11,7 @@ import {
 } from '@cluion/sigil-core'
 import { componentDisplayName } from './component-name.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { declarationSearchWords, matchesDeclarationSearch } from './style-declaration-search.js'
 import { deviceLabel } from './style-device.js'
 import {
   createStyleChangesPreviewPanel,
@@ -421,23 +422,21 @@ export function openDeviceDeclarationsDialog(options: {
     return rows.filter(([property]) => checked.has(property))
   }
 
-  function filterWords(value: string) {
-    return value.normalize('NFKC').toLowerCase().trim().split(/\s+/).filter(Boolean)
-  }
-
   function matchingRows(words: string[]) {
     if (selectedOnly) return selectedRows()
     if (!words.length) return rows
     const destinations = [...destinationRows.values()].map((declarations) => new Map(declarations))
-    return rows.filter(([property, source]) => {
-      const values = [property, source, ...destinations.map((layer) => layer.get(property))]
-      const normalized = values.map((value) => value?.normalize('NFKC').toLowerCase())
-      return words.every((word) => normalized.some((value) => value?.includes(word)))
-    })
+    return rows.filter(([property, source]) =>
+      matchesDeclarationSearch(words, [
+        property,
+        source,
+        ...destinations.map((layer) => layer.get(property)),
+      ]),
+    )
   }
 
   function refreshChoices(editable: boolean, unchanged: boolean) {
-    const words = selectedOnly ? [] : filterWords(search.value)
+    const words = selectedOnly ? [] : declarationSearchWords(search.value)
     const active = doc.activeElement
     const previousIndex =
       active && list.contains(active)

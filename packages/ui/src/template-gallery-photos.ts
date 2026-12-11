@@ -51,12 +51,17 @@ function photoUrl(value: string, doc: Document, origin: string): string | undefi
   }
 }
 
-function draw(host: HTMLElement, tile: Tile, pixels: HTMLImageElement | HTMLCanvasElement) {
+function draw(
+  host: HTMLElement,
+  tile: Tile,
+  pixels: HTMLImageElement | HTMLCanvasElement,
+  maxSize: number,
+) {
   const width = 'naturalWidth' in pixels ? pixels.naturalWidth : pixels.width
   const height = 'naturalHeight' in pixels ? pixels.naturalHeight : pixels.height
   if (!width || !height) return
   const canvas = host.ownerDocument.createElement('canvas')
-  const scale = Math.min(1, 384 / Math.max(width, height))
+  const scale = Math.min(1, maxSize / Math.max(width, height))
   canvas.width = Math.max(1, Math.round(width * scale))
   canvas.height = Math.max(1, Math.round(height * scale))
   try {
@@ -90,7 +95,7 @@ function release(host: HTMLElement, tile: Tile) {
 }
 
 /** Show already available photo pixels only while their template cards are visible. */
-export function createGalleryPhotos(frame?: HTMLIFrameElement) {
+export function createGalleryPhotos(frame?: HTMLIFrameElement, maxSize = 384) {
   const owner = frame?.ownerDocument ?? document
   const win = owner.defaultView
   const origin = owner.location?.origin ?? ''
@@ -108,7 +113,7 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
     image.decoding = 'async'
     tile.loading = image
     image.onload = () => {
-      if (tile.loading === image && visible.has(host)) draw(host, tile, image)
+      if (tile.loading === image && visible.has(host)) draw(host, tile, image, maxSize)
       image.onload = image.onerror = null
       tile.loading = undefined
     }
@@ -139,7 +144,8 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
           release(host, tile)
           showCanvasPhoto(host, tile)
         }
-      } else if (url && !tile.canvas && !tile.loading && tile.url === url) draw(host, tile, image)
+      } else if (url && !tile.canvas && !tile.loading && tile.url === url)
+        draw(host, tile, image, maxSize)
     }
   }
 
@@ -150,7 +156,7 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
       if (
         !image?.isConnected ||
         !image.complete ||
-        image.getAttribute('src')?.trim() !== tile.source
+        (image.getAttribute('src')?.trim() ?? '') !== tile.source
       )
         return
       const src = image.currentSrc || image.src
@@ -160,7 +166,7 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
         embeddedRaster(src) ||
         (origin !== 'null' && src.startsWith('blob:' + origin + '/'))
       ) {
-        draw(host, tile, image)
+        draw(host, tile, image, maxSize)
       }
       return
     }
@@ -168,12 +174,12 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
     if (!tile.url) return
     const image = decoded.get(tile.url)?.deref()
     if (image && (image.currentSrc || image.src) === tile.url) {
-      draw(host, tile, image)
+      draw(host, tile, image, maxSize)
       return
     }
     const previous = previewPhotoPixels(indexed, tile.url)
     if (typeof previous === 'string') loadEmbedded(host, tile, previous)
-    else if (previous) draw(host, tile, previous)
+    else if (previous) draw(host, tile, previous, maxSize)
   }
 
   function indexFrame() {
@@ -247,7 +253,7 @@ export function createGalleryPhotos(frame?: HTMLIFrameElement) {
 
   return {
     observe(host: HTMLElement, source: string, imageId?: string) {
-      if (destroyed || !source) return
+      if (destroyed || (!source && !imageId)) return
       if (imageId && !trackMounted) {
         trackMounted = true
         if (indexed) {

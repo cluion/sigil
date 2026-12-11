@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { createTypeRegistry, type ComponentNode } from '@cluion/sigil-core'
-import { templateCardSummary } from '../src/template-card-summary.js'
+import { templateCardContent, templateCardSummary } from '../src/template-card-summary.js'
 
 function node(tagName: string, props: Partial<ComponentNode> = {}): ComponentNode {
   return { id: tagName, type: 'section', tagName, ...props }
@@ -78,6 +78,34 @@ it('keeps a linked responsive cover and uses the photo alt for an image-only sum
     desktop,
     alt: '封面',
   })
+})
+
+it('indexes secondary visible text and photos while keeping the first image as the cover', () => {
+  const tree = node('article', {
+    children: [
+      node('h2', { content: 'Spring classes' }),
+      node('p', { content: 'An introductory session' }),
+      photo('/class.png', 'Tools on a bench'),
+      node('p', { content: 'Reserved seats open Friday' }),
+      picture('/rack-mobile.webp?unused-name=private', photo('/rack.webp', 'Paper drying rack')),
+      node('aside', {
+        hidden: true,
+        children: [photo('/hidden.png', 'Internal notice'), node('p', { content: 'Hidden copy' })],
+      }),
+    ],
+  })
+  const { summary, terms } = templateCardContent(tree)
+  expect(summary).toEqual(templateCardSummary(tree))
+  expect(summary.image?.desktop).toBe('/class.png')
+  expect(terms).toEqual(
+    expect.arrayContaining([
+      'Reserved seats open Friday',
+      'Paper drying rack',
+      'rack.webp',
+      'rack-mobile.webp',
+    ]),
+  )
+  expect(terms.join(' ')).not.toMatch(/Hidden copy|Internal notice|hidden\.png|unused-name/)
 })
 
 it('ignores missing sources and excludes opaque, hidden and non-page branches', () => {

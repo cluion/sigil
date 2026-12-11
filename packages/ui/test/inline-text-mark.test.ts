@@ -92,7 +92,7 @@ describe('native inline text emphasis', () => {
     expect(engine.getTree()).toBe(before)
     expect(engine.canUndo()).toBe(false)
   })
-  it.each(['strong', 'em', 'u', 's', 'mark'] as const)(
+  it.each(['strong', 'em', 'u', 's', 'mark', 'sup', 'sub'] as const)(
     'formats a selected part of a draft with <%s> and keeps the authored element and undo point',
     (mark) => {
       const tail: ComponentNode = {
@@ -112,6 +112,8 @@ describe('native inline text emphasis', () => {
         u: 'off',
         s: 'off',
         mark: 'off',
+        sup: 'off',
+        sub: 'off',
       })
       const result = applyInlineTextMark(engine, title.id, selection, mark)!
       expect(result.changedId).toBe(title.id)
@@ -162,6 +164,8 @@ describe('native inline text emphasis', () => {
       u: 'off',
       s: 'off',
       mark: 'off',
+      sup: 'off',
+      sub: 'off',
     })
     const cleared = applyInlineTextMark(engine, italic.id, italic.selection, 'strong')!
     expect(cleared.changedId).toBe(bold.id)
@@ -172,6 +176,8 @@ describe('native inline text emphasis', () => {
       u: 'off',
       s: 'off',
       mark: 'off',
+      sup: 'off',
+      sub: 'off',
     })
     expect(findNode(engine.getTree(), title.id)!.attributes).toEqual(anchor.attributes)
     expect(toHTML(engine.toJSON())).toContain(
@@ -185,9 +191,51 @@ describe('native inline text emphasis', () => {
       u: 'off',
       s: 'off',
       mark: 'off',
+      sup: 'off',
+      sub: 'off',
     })
     engine.undo()
     expect(toHTML(engine.toJSON())).toContain('<em>報名說明</em>')
+  })
+
+  it('switches the position of an inherited script only for the selected text', () => {
+    const raised: ComponentNode = { id: 'raised', type: 'text', tagName: 'sup', children: [marked] }
+    const link: ComponentNode = {
+      id: 'link',
+      type: 'text',
+      tagName: 'a',
+      attributes: { href: '#formula', id: 'reference' },
+      children: [raised],
+    }
+    const engine = setup(link)
+    engine.select(marked.id)
+    const before = engine.getTree()
+    const lowered = applyInlineTextMark(engine, marked.id, pick(marked.content!, 1, 3), 'sub')!
+    expect(lowered.selection).toEqual(pick('乙丙'))
+    expect(inlineTextMarkStates(lowered.after, lowered.id, lowered.selection)).toMatchObject({
+      strong: 'on',
+      sup: 'off',
+      sub: 'on',
+    })
+    expect(findNode(lowered.after, link.id)?.attributes).toBe(link.attributes)
+    expect(toHTML(engine.toJSON())).toContain('<sup>甲</sup><sub>乙丙</sub><sup>丁</sup>')
+    engine.select(lowered.id)
+    const switched = applyInlineTextMark(engine, lowered.id, lowered.selection, 'sup')!
+    expect(switched.id).toBe(lowered.id)
+    expect(findNode(switched.after, switched.id)?.tagName).toBe('sup')
+    engine.select(switched.id)
+    const cleared = applyInlineTextMark(engine, switched.id, switched.selection, 'clear')!
+    expect(inlineTextMarkStates(cleared.after, cleared.id, cleared.selection)).toMatchObject({
+      strong: 'off',
+      sup: 'off',
+      sub: 'off',
+    })
+    engine.undo()
+    expect(engine.getTree()).toBe(switched.after)
+    engine.undo()
+    expect(engine.getTree()).toBe(lowered.after)
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
   })
 
   it('clears only selected letters inside an inherited mark and preserves authored formatting, anchors, and neighboring branches', () => {
@@ -263,6 +311,8 @@ describe('native inline text emphasis', () => {
       u: 'off',
       s: 'off',
       mark: 'off',
+      sup: 'off',
+      sub: 'off',
     })
     expect(findNode(cleared.after, owner.id)).toMatchObject({ tagName: 'span', className: 'lead' })
     expect(findNode(cleared.after, source.id)?.attributes).toBe(source.attributes)
@@ -319,6 +369,8 @@ describe('native inline text emphasis', () => {
         u: undefined,
         s: undefined,
         mark: undefined,
+        sup: undefined,
+        sub: undefined,
       })
       expect(applyInlineTextMark(engine, title.id, range, 'em')).toBeUndefined()
     }

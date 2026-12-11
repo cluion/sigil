@@ -1,6 +1,9 @@
 import type { ComponentNode, SigilDoc } from './model/types.js'
 import type { Engine } from './engine/types.js'
 
+export type CommandCategory =
+  'insert' | 'content' | 'style' | 'canvas' | 'page' | 'workspace' | 'other'
+
 /**
  * 命令執行上下文 — run 內可操作 engine／存檔／剪貼簿
  */
@@ -37,6 +40,10 @@ export interface CommandDefinition {
    * - end：最右側操作區
    */
   toolbarGroup?: 'history' | 'main' | 'end'
+  /** Where the command appears when browsing the command palette by purpose. */
+  paletteCategory?: CommandCategory
+  /** Explain how to make the command available when its `when` check fails. */
+  paletteUnavailableReason?: string | ((ctx: CommandContext) => string | undefined)
   /** 回傳 false 時不執行 */
   when?: (ctx: CommandContext) => boolean
   /** 執行時若無法完成操作，可回傳 false。 */

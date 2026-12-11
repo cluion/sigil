@@ -156,6 +156,10 @@ test('畫布試色量測成品背景並標示需要人工核對的漸層', async
   await field.fill('#000000')
   await field.fill('#aaaaaa')
   await expect(contrast).toHaveText('Preview contrast 2.32:1 · Minimum 4.5:1 · Needs adjustment')
+  const suggestion = button(panel, 'Preview passing color #767676')
+  await suggestion.tap()
+  await expect(contrast).toContainText('Preview contrast 4.54:1')
+  await expect(suggestion).toBeHidden()
   await button(panel, 'Cancel').tap()
   await expect(page.locator('.sigil-appearance-contrast-source')).toHaveCount(0)
   await page.evaluate(() => {
@@ -166,6 +170,7 @@ test('畫布試色量測成品背景並標示需要人工核對的漸層', async
   await expect(contrast).toHaveText('Manual review · Image or gradient background')
   await panel.getByRole('textbox', { name: 'Text color', exact: true }).fill('#444')
   await expect(contrast).toHaveText('Manual review · Image or gradient background')
+  await expect(panel.getByRole('button', { name: /Preview passing color/ })).toHaveCount(0)
   await button(panel, 'Cancel').tap()
   await expect(page.locator('.sigil-appearance-contrast-source')).toHaveCount(0)
   expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])

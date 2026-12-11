@@ -8,6 +8,8 @@ export interface StylePreset {
   readonly pinned?: true
 }
 
+export type StylePresetData = Pick<StylePreset, 'name' | 'device' | 'values'>
+
 export type StylePresetResult =
   | { ok: true; id: string; persistent: boolean }
   | {
@@ -21,7 +23,7 @@ type PresetUpdate =
   | { type: 'pin'; id: string; pinned: boolean }
 type Mutation =
   | PresetUpdate
-  | { type: 'add'; preset: StylePreset }
+  | { type: 'add'; presets: readonly [StylePreset, ...StylePreset[]] }
   | { type: 'remove'; id: string; expectedName?: string }
 
 const database = 'sigil-style-presets'
@@ -34,7 +36,7 @@ function validName(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)
 }
 
-function nameKey(value: string): string {
+export function stylePresetNameKey(value: string): string {
   return value.trim().normalize('NFKC').toLowerCase()
 }
 
@@ -118,7 +120,7 @@ function readEntries(db: IDBDatabase, scope: string): Promise<StylePreset[]> {
       const items: StylePreset[] = []
       for (const raw of request.result) {
         const preset = decodeStylePreset(raw)
-        if (preset && raw.nameKey === nameKey(preset.name)) items.push(preset)
+        if (preset && raw.nameKey === stylePresetNameKey(preset.name)) items.push(preset)
       }
       resolve(items)
     }
@@ -129,7 +131,7 @@ function commit(db: IDBDatabase, scope: string, change: Mutation): Promise<Style
   return new Promise((resolve) => {
     const transaction = db.transaction(table, 'readwrite')
     const store = transaction.objectStore(table)
-    const id = change.type === 'add' ? change.preset.id : change.id
+    const id = change.type === 'add' ? change.presets[0].id : change.id
     let result: StylePresetResult = { ok: true, id, persistent: true }
     transaction.oncomplete = () => resolve(result)
     transaction.onabort = () =>
@@ -138,7 +140,12 @@ function commit(db: IDBDatabase, scope: string, change: Mutation): Promise<Style
         reason: transaction.error?.name === 'ConstraintError' ? 'name-conflict' : 'storage',
       })
     if (change.type === 'add') {
-      store.add({ ...change.preset, scope, nameKey: nameKey(change.preset.name) })
+      try {
+        for (const preset of change.presets)
+          store.add({ ...preset, scope, nameKey: stylePresetNameKey(preset.name) })
+      } catch {
+        transaction.abort()
+      }
       return
     }
     const request = store.get([scope, id])
@@ -156,7 +163,7 @@ function commit(db: IDBDatabase, scope: string, change: Mutation): Promise<Style
           if (change.type === 'remove') store.delete([scope, id])
           else {
             const next = updatePreset(current, change)
-            store.put({ ...next, scope, nameKey: nameKey(next.name) })
+            store.put({ ...next, scope, nameKey: stylePresetNameKey(next.name) })
           }
         } catch {
           transaction.abort()
@@ -279,20 +286,26 @@ function createGroup(view: Window | null, scope: string) {
       }
     }
     if (mode !== 'session') return { ok: false, reason: 'storage' }
-    const id = change.type === 'add' ? change.preset.id : change.id
+    if (change.type === 'add') {
+      const existing = new Set(records.map(({ name }) => stylePresetNameKey(name)))
+      if (change.presets.some(({ name }) => existing.has(stylePresetNameKey(name))))
+        return { ok: false, reason: 'name-conflict' }
+      publish([...records, ...change.presets])
+      return { ok: true, id: change.presets[0].id, persistent: false }
+    }
+    const { id } = change
     const current = records.find((item) => item.id === id)
-    if (change.type !== 'add' && !current) return { ok: false, reason: 'missing' }
+    if (!current) return { ok: false, reason: 'missing' }
     if (
-      change.type !== 'add' &&
       change.type !== 'pin' &&
       change.expectedName !== undefined &&
-      current?.name !== change.expectedName
+      current.name !== change.expectedName
     )
       return { ok: false, reason: 'changed' }
     const keep = records.filter((item) => item.id !== id)
     if (change.type !== 'remove') {
-      const next = change.type === 'add' ? change.preset : updatePreset(current!, change)
-      if (keep.some((item) => nameKey(item.name) === nameKey(next.name)))
+      const next = updatePreset(current, change)
+      if (keep.some((item) => stylePresetNameKey(item.name) === stylePresetNameKey(next.name)))
         return { ok: false, reason: 'name-conflict' }
       keep.push(next)
     }
@@ -335,6 +348,23 @@ export function createStylePresets(
     await group.start()
     return group.listeners.has(listener) ? group.write(change) : { ok: false, reason: 'storage' }
   }
+  /** Write the batch together and return the first imported preset's ID. */
+  async function addMany(items: readonly StylePresetData[]): Promise<StylePresetResult> {
+    const presets: StylePreset[] = []
+    const names = new Set<string>()
+    for (const { name, device, values } of items) {
+      if (!validName(name)) return { ok: false, reason: 'invalid-name' }
+      const key = stylePresetNameKey(name)
+      if (names.has(key)) return { ok: false, reason: 'name-conflict' }
+      const preset = decodeStylePreset({ id: createId(), name, device, values })
+      if (!preset) return { ok: false, reason: 'invalid-style' }
+      names.add(key)
+      presets.push(preset)
+    }
+    const [first, ...rest] = presets
+    if (!first) return { ok: false, reason: 'invalid-style' }
+    return write({ type: 'add', presets: [first, ...rest] })
+  }
   return {
     get ready() {
       return group.listeners.has(listener) ? group.start() : Promise.resolve()
@@ -357,11 +387,9 @@ export function createStylePresets(
       if (!group.listeners.has(listener) || group.mode() === 'unavailable') return
       return latest?.find((preset) => preset.id === id)
     },
-    async add(name: string, device: ResponsiveDevice, values: Style): Promise<StylePresetResult> {
-      if (!validName(name)) return { ok: false, reason: 'invalid-name' }
-      const preset = decodeStylePreset({ id: createId(), name, device, values })
-      return preset ? write({ type: 'add', preset }) : { ok: false, reason: 'invalid-style' }
-    },
+    add: (name: string, device: ResponsiveDevice, values: Style) =>
+      addMany([{ name, device, values }]),
+    addMany,
     async rename(id: string, name: string, expectedName?: string): Promise<StylePresetResult> {
       if (!validName(name)) return { ok: false, reason: 'invalid-name' }
       return write({ type: 'rename', id, name: name.trim(), expectedName })

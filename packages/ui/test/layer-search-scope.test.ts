@@ -170,6 +170,104 @@ it('已固定的容器可清除條件、翻頁、移動、改名、清空與回�
   expect(box.querySelector<HTMLElement>('.sigil-layer-tree')!.hidden).toBe(false)
 })
 
+it('可選擇任一上層容器，搜尋條件與選取不變，移動後依新路徑重新提供選項', () => {
+  const cards = ['a', 'b'].map((id) => ({
+    ...card(id),
+    children: [{ ...card(id + '-sub'), name: '備註區' }],
+  }))
+  const outer = {
+    id: 'outer',
+    type: 'section',
+    name: '排程',
+    children: [
+      ...cards,
+      { id: 'extra', type: 'button', name: '額外項目', content: '報名', locked: true },
+    ],
+  }
+  const { engine, panel, box, input, ids, query, choose, filter } = mount([
+    outer,
+    { ...card('c'), name: '隔壁容器' },
+  ])
+  const state = box.querySelector<HTMLSelectElement>('.sigil-layer-search-state-filter')!
+  const parents = box.querySelector<HTMLButtonElement>(
+    '.sigil-layer-search-scope button[aria-haspopup=menu]',
+  )!
+  const menu = () => document.querySelector<HTMLElement>('[role=menu][aria-label="搜尋上層"]')
+  const items = () => [...(menu()?.querySelectorAll<HTMLButtonElement>('[role=menuitem]') ?? [])]
+  engine.select('extra')
+  expect(panel.searchWithin('b-sub')).toBe(true)
+  query('報名')
+  choose('button')
+  expect(ids()).toEqual(['b-sub0'])
+  expect(parents.hidden).toBe(false)
+  const before = engine.getTree()
+  parents.focus()
+  parents.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+  expect(items().map((item) => item.textContent)).toEqual([
+    '活動頁 › 排程 › 活動卡 (2/2)',
+    '活動頁 › 排程',
+  ])
+  expect(document.activeElement).toBe(items()[0])
+  items()[1]!.click()
+  expect(ids()).toEqual(['a-sub0', 'b-sub0', 'extra'])
+  expect(input.value).toBe('報名')
+  expect(filter.value).toBe('button')
+  expect(state.value).toBe('all')
+  expect(parents.hidden).toBe(true)
+  expect(document.activeElement).toBe(input)
+  expect(engine.getSelection()).toBe('extra')
+  expect(engine.getTree()).toBe(before)
+
+  expect(panel.searchWithin('b-sub')).toBe(true)
+  parents.click()
+  expect(menu()).not.toBeNull()
+  engine.move('b-sub', 'c', 0)
+  expect(menu()).toBeNull()
+  expect(document.activeElement).toBe(parents)
+  parents.click()
+  expect(items().map((item) => item.textContent)).toEqual(['活動頁 › 隔壁容器'])
+  items()[0]!.click()
+  expect(ids()).toEqual(['b-sub0', 'c0'])
+})
+
+it('直接搜尋結果所在容器，更新後保留按鈕焦點並拒絕已移除的控制項', () => {
+  const { engine, box, input, filter, ids, query, choose, name, status, exit, onActivate } = mount([
+    card('a'),
+    card('b'),
+    { id: 'top', type: 'button', name: '報名' },
+  ])
+  const actionFor = (id: string) =>
+    box.querySelector<HTMLButtonElement>(`[data-layer-container-for="${id}"]`)
+  engine.select('top')
+  query('報名')
+  choose('button')
+  expect(actionFor('top')).toBeNull()
+  const original = actionFor('b0')!
+  original.focus()
+  engine.update('b', { name: '晚間場' })
+  expect(actionFor('b0')).not.toBe(original)
+  expect(document.activeElement).toBe(actionFor('b0'))
+  expect(actionFor('b0')?.getAttribute('aria-label')).toContain('晚間場')
+  original.click()
+  expect(ids()).toEqual(['a0', 'b0', 'top'])
+
+  const before = engine.getTree()
+  actionFor('b0')!.click()
+  expect(ids()).toEqual(['b0'])
+  expect(name.textContent).toBe('搜尋範圍：晚間場')
+  expect(input.value).toBe('報名')
+  expect(filter.value).toBe('button')
+  expect(document.activeElement).toBe(input)
+  expect(actionFor('b0')).toBeNull()
+  expect(engine.getSelection()).toBe('top')
+  expect(engine.getTree()).toBe(before)
+  expect(onActivate).not.toHaveBeenCalled()
+  expect(status.textContent).toContain('1')
+  exit.click()
+  expect(ids()).toEqual(['a0', 'b0', 'top'])
+  expect(actionFor('b0')).not.toBeNull()
+})
+
 it('同名容器依同層順序標示，可識別同名上層，重排或改名後保留搜尋游標', () => {
   const cards = ['a', 'b'].map((id) => ({
     ...card(id),

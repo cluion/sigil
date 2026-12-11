@@ -1,12 +1,23 @@
 import { createId, type I18n } from '@cluion/sigil-core'
+import { compactBlockLibraryMedia } from './block-placement-control.js'
 import { uiText } from './i18n.js'
 import { galleryImageFilename } from './page-images.js'
+import { contentSearchExcerpt, highlightSearchText, normalizeSearchText } from './search-excerpt.js'
 import type { TemplateCardSummary } from './template-card-summary.js'
 import { templateCategoryFilterStyles } from './template-category-filter.js'
 import type { createGalleryPhotos } from './template-gallery-photos.js'
 
 export const galleryStyles = `
 ${templateCategoryFilterStyles}
+.sigil-gallery-controls:not([hidden]) {
+  display:grid;grid-template-columns:auto minmax(0,1fr);gap:4px 8px;margin-block-end:4px;
+}
+.sigil-gallery-controls > label:not([hidden]) {grid-column:1/-1;grid-template-columns:subgrid;}
+@media ${compactBlockLibraryMedia} {
+  .sigil-gallery-controls:not([hidden]) {grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);}
+  .sigil-gallery-controls > label:not([hidden]) {grid-column:auto;grid-template-columns:minmax(0,1fr);}
+  .sigil-gallery-controls > label > span {position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);}
+}
 .sigil-blocks-panel .sigil-blocks-list[data-gallery] {
   --gallery-border:var(--library-line,var(--sigil-color-border,#cbd5e1));
   --gallery-muted:var(--library-muted,var(--sigil-color-muted,#475569));
@@ -52,6 +63,10 @@ ${templateCategoryFilterStyles}
 .sigil-gallery-description .sigil-gallery-detail,.sigil-gallery-description .sigil-gallery-category {
   color:var(--gallery-muted);font:inherit;font-size:12px;line-height:1.5;
 }
+.sigil-gallery-description .sigil-gallery-match {font-size:12px;line-height:1.5;}
+.sigil-gallery-match mark {
+  background:var(--library-active,var(--sigil-color-accent-soft,#eef2ff));color:inherit;font-weight:650;
+}
 .sigil-gallery-description > .sigil-gallery-accessible {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
 .sigil-gallery-more,.sigil-blocks-panel [data-gallery] > .sigil-muted {grid-column:1/-1;}
 .sigil-blocks-panel button.sigil-gallery-more {min-height:44px;border:1px solid var(--gallery-border);border-radius:5px;color:inherit;background:var(--gallery-paper);font:inherit;cursor:pointer;}
@@ -70,7 +85,11 @@ export function renderGalleryCard(
   summary: TemplateCardSummary,
   photos: ReturnType<typeof createGalleryPhotos>,
   i18n?: I18n,
-  identity?: { parts: readonly string[]; text: string },
+  options?: {
+    identity?: { parts: readonly string[]; text: string }
+    queryTerms: readonly string[]
+    content: readonly string[]
+  },
 ): string | undefined {
   const doc = item.ownerDocument
   function span(className: string, text?: string) {
@@ -112,6 +131,7 @@ export function renderGalleryCard(
   label.append(mark)
   item.append(label)
   const description = span('sigil-gallery-description')
+  const identity = options?.identity
   const shown = new Set([name])
   function add(className: string, value?: string) {
     if (!value || shown.has(value)) return
@@ -128,6 +148,17 @@ export function renderGalleryCard(
   add('sigil-gallery-detail', detail)
   add('sigil-gallery-detail', image?.alt)
   add('sigil-gallery-category', category)
+  if (options?.queryTerms.length) {
+    const visible = normalizeSearchText([...shown].join(' '))
+    const missing = options.queryTerms.filter((term) => !visible.includes(term))
+    const match = contentSearchExcerpt(options.content, missing)
+    if (match) {
+      const line = span('sigil-gallery-match')
+      highlightSearchText(line, match.text, missing)
+      description.append(line)
+      shown.add(match.text)
+    }
+  }
   if (image?.mobile && !image.tablet) {
     add('sigil-gallery-accessible', uiText(i18n, 'blocks.gallery_pair', '含桌面與手機圖片'))
   }

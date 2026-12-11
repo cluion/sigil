@@ -28,7 +28,11 @@ import { componentDisplayName } from './component-name.js'
 import { findComponentPath, pageDevices, visibleOnDevices } from './component-path.js'
 import { planDraftBlockAdoption } from './draft-block-adoption.js'
 import { subscribeLocale, uiText } from './i18n.js'
-import { openPageChangePreview, type PageChangePreviewTarget } from './page-change-preview.js'
+import {
+  openPageChangePreview,
+  type PageChangePreviewTarget,
+  type PageChangePreviewViewport,
+} from './page-change-preview.js'
 
 export interface PageChangeReviewOptions {
   mount: HTMLElement
@@ -51,7 +55,14 @@ type SnapshotComparisonOptions = Pick<
 }
 
 type HistoryStepComparisonOptions = SnapshotComparisonOptions & {
+  componentScope?: { componentId: string }
   usesPreviousStep: boolean
+  comparesCurrentDraft?: boolean
+  usesKeptSnapshot?: boolean
+  restore?: {
+    engine: HistoryEngine
+    step: Pick<HistoryFieldReviewOptions['step'], 'id' | 'snapshot' | 'isCurrent'>
+  }
   describeSteps(): { reference: string; selected: string }
 }
 
@@ -62,6 +73,11 @@ export interface DraftComparisonReviewState {
   limit: number
   scrollTop: number
   queued?: readonly { id: string | undefined; fields: readonly PageChangeField[] }[]
+  preview?: {
+    change?: PageChangePreviewViewport
+    batch?: PageChangePreviewViewport
+    linked: boolean
+  }
 }
 
 export type DraftComparisonReviewOptions = SnapshotComparisonOptions & {
@@ -86,12 +102,12 @@ type HistoryFieldReviewOptions = Pick<
   'mount' | 'i18n' | 'richText' | 'trigger' | 'preview' | 'onClose'
 > & {
   engine: HistoryEngine
-  step: { id: number; snapshot: SigilDoc; describe(): string }
+  step: { id: number; snapshot: SigilDoc; describe(): string; isCurrent?(): boolean }
+  componentScope?: { componentId: string }
 }
 
 type BatchFieldReview = {
   target: { id: string; index: number }
-  device: ResponsiveDevice
   listScroll: number
 }
 
@@ -100,6 +116,7 @@ const copy = {
   historyTitle: ['比較歷程步驟', 'Compare history steps'],
   draftTitle: ['草稿差異', 'Draft differences'],
   restoreHistoryTitle: ['還原歷程欄位', 'Restore fields from history'],
+  restoreComponentTitle: ['還原元件欄位', 'Restore component fields'],
   search: ['搜尋變更', 'Search changes'],
   placeholder: ['圖層、區段或文字', 'Layer, section, or text'],
   filter: ['變更類型', 'Change type'],
@@ -121,6 +138,7 @@ const copy = {
   comparedDraft: ['比較稿', 'Comparison draft'],
   previousStep: ['上一步', 'Previous step'],
   referenceStep: ['基準步驟', 'Reference step'],
+  referenceSnapshot: ['保留的快照', 'Kept snapshot'],
   restoreHistoryStep: ['來源步驟', 'Source step'],
   selectedStep: ['選取的步驟', 'Selected step'],
   entry: ['{name} · {kinds}', '{name} · {kinds}'],
@@ -129,6 +147,26 @@ const copy = {
   historyUnchanged: ['這兩個步驟的頁面內容相同。', 'The page matches in both steps.'],
   draftsUnchanged: ['這兩份草稿的頁面內容相同。', 'The page matches in both drafts.'],
   historyDraftUnchanged: ['目前草稿與來源步驟相同。', 'The draft matches the source step.'],
+  historyComponentUnchanged: [
+    '這個元件的欄位與來源步驟相同。',
+    'This component’s fields match the source step.',
+  ],
+  historyComponentMissingSource: [
+    '來源步驟未包含這個元件。',
+    'This component is absent from the source step.',
+  ],
+  historyComponentMissingDraft: [
+    '目前草稿已沒有這個元件。',
+    'This component is absent from the current draft.',
+  ],
+  historyComponentLocked: [
+    '目前草稿中的元件或上層圖層已鎖定。',
+    'The component or its containing layer is locked in the current draft.',
+  ],
+  historyComponentStale: [
+    '目前草稿已更新。請重新整理，再核對要還原的欄位。',
+    'The current draft changed. Refresh and review the fields before restoring.',
+  ],
   historySourceLost: [
     '來源步驟已變更或離開歷程。請返回歷程選擇其他步驟。',
     'The source step changed or left history. Return to history to choose another step.',
@@ -165,6 +203,10 @@ const copy = {
   back: ['返回修改清單', 'Back to changes'],
   preview: ['預覽修改前後', 'Preview before and after'],
   preview_back: ['返回欄位差異', 'Back to field changes'],
+  matchingChanges: ['瀏覽相符變更', 'Browse matching changes'],
+  previousChange: ['上一筆變更', 'Previous change'],
+  nextChange: ['下一筆變更', 'Next change'],
+  changePosition: ['第 {index}／{total} 筆', '{index} of {total} changes'],
   previewBatch: ['預覽整批採用', 'Preview selected fields'],
   previewRestore: ['預覽還原結果', 'Preview restore result'],
   previewEditFields: ['調整此圖層勾選', 'Edit this layer’s selections'],
@@ -176,6 +218,7 @@ const copy = {
     'Review the selected fields to preview them.',
   ],
   preview_device: ['預覽裝置', 'Preview device'],
+  previewWidth: ['預覽寬度', 'Preview width'],
   previewSync: ['同步捲動', 'Sync scrolling'],
   previewSyncMissing: [
     '另一側找不到對應的閱讀位置。',
@@ -207,6 +250,10 @@ const copy = {
   editCurrentDraft: ['回目前草稿編輯', 'Edit in current draft'],
   revealCurrentContainer: ['前往目前草稿的容器', 'Locate container in current draft'],
   restoreHint: ['勾選要恢復為參照版本的欄位。', 'Choose fields to restore their reference values.'],
+  restoreComponentHint: [
+    '勾選要從來源步驟取回的欄位。',
+    'Choose which fields to restore from the source step.',
+  ],
   restoreField: ['還原「{field}」', 'Restore “{field}”'],
   restore: ['還原所選欄位', 'Restore selected fields'],
   restoreCount: ['還原所選欄位（{count}）', 'Restore selected fields ({count})'],
@@ -421,6 +468,11 @@ const styles = `
 .sigil-page-change-muted,.sigil-page-change-review input::placeholder { color:var(--page-change-muted); opacity:1; }
 .sigil-page-change-review footer { display:flex; flex-wrap:wrap; gap:6px; justify-content:flex-end; border-block-start:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-page-change-detail { display:grid; gap:10px; }
+.sigil-page-change-overview[data-navigable] { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:8px; text-align:center; }
+.sigil-page-change-overview button { min-inline-size:44px; min-block-size:44px; font-size:1.125rem; }
+.sigil-page-change-overview button:dir(rtl) { transform:scaleX(-1); }
+.sigil-page-change-overview button[aria-disabled=true] { opacity:.55; }
+.sigil-page-change-overview small { font-variant-numeric:tabular-nums; }
 .sigil-page-change-detail dl { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
 .sigil-page-change-detail dl > div { padding:8px 10px; border-radius:6px; border:1px solid var(--sigil-color-border,#cbd5e1); min-width:0; }
 .sigil-page-change-detail dt { font-size:.875em; font-weight:600; }
@@ -443,6 +495,7 @@ const styles = `
 .sigil-page-change-review[data-previewing] { width:min(62rem,calc(100% - 24px)); container:sigil-page-change / inline-size; }
 .sigil-page-change-preview-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-block-end:10px; }
 .sigil-page-change-preview-tools { display:flex; flex-wrap:wrap; gap:6px; }
+.sigil-page-change-preview-size { display:flex; gap:6px; max-inline-size:100%; }
 .sigil-page-change-preview-devices { display:flex; flex-wrap:wrap; gap:6px; }
 .sigil-page-change-preview-nav { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:6px; max-inline-size:100%; }
 .sigil-page-change-preview-position { display:flex; flex-wrap:wrap; justify-content:center; align-items:baseline; gap:0 8px; padding-inline:4px; text-align:center; }
@@ -485,6 +538,12 @@ const styles = `
   .sigil-page-change-preview-panes section > div { --sigil-block-preview-height:clamp(112px,22dvh,210px); }
   [data-draft-comparison]:has(footer .sigil-page-change-primary:not([hidden]))
     .sigil-page-change-preview-panes section > div { --sigil-block-preview-height:clamp(104px,19dvh,185px); }
+}
+@container sigil-page-change (max-width:420px) {
+  .sigil-page-change-preview-tools { inline-size:100%; }
+  .sigil-page-change-preview-size { display:grid; flex-basis:100%; grid-template-columns:minmax(0,1fr) auto; }
+  .sigil-page-change-preview-devices { flex-wrap:nowrap; gap:4px; }
+  .sigil-page-change-preview-devices button { flex:1 1 auto; padding-inline:3px; font-size:.9375em; overflow-wrap:anywhere; }
 }
 @container sigil-page-change (max-width:360px) {
   [data-restore-preview] .sigil-page-change-preview-panes section > div {
@@ -616,9 +675,11 @@ function openChangeReview(
   const comparison = 'snapshots' in options ? options : undefined
   const historical = 'describeSteps' in options ? options : undefined
   const drafts = 'draftNames' in options ? options : undefined
-  const historyRestore = 'step' in options ? options : undefined
+  const fieldReview = 'step' in options ? options : undefined
+  const historyRestore = fieldReview ?? historical?.restore
+  const componentRestore = fieldReview?.componentScope
   const draftApply = drafts?.apply?.engine.restorePageFields ? drafts.apply : undefined
-  const engine = draftApply?.engine ?? ('engine' in options ? options.engine : undefined)
+  const engine = draftApply?.engine ?? historyRestore?.engine ?? saved?.engine
   const canQueue = !!engine?.restorePageFields
   const canPreviewBatch = canQueue && !!engine?.previewPageFields
   const batchPreviewLabel = draftApply ? 'previewBatch' : 'previewRestore'
@@ -655,7 +716,7 @@ function openChangeReview(
   const search = field(doc.createElement('input'))
   search.control.type = 'search'
   const filter = field(doc.createElement('select'))
-  const defaultFilter = historyRestore ? 'restorable' : 'all'
+  const defaultFilter = fieldReview ? 'restorable' : 'all'
   const filters = [
     ...(historyRestore ? (['restorable'] as const) : []),
     'all',
@@ -683,8 +744,22 @@ function openChangeReview(
   list.setAttribute('role', 'list')
   const detail = doc.createElement('div')
   detail.className = 'sigil-page-change-detail'
+  const overview = doc.createElement('div')
+  overview.className = 'sigil-page-change-overview'
+  overview.setAttribute('role', 'group')
+  const currentChange = doc.createElement('div')
+  currentChange.setAttribute('aria-live', 'polite')
+  currentChange.setAttribute('aria-atomic', 'true')
   const detailTitle = doc.createElement('h3')
   detailTitle.tabIndex = -1
+  const changePosition = doc.createElement('small')
+  changePosition.className = 'sigil-page-change-muted'
+  currentChange.append(detailTitle, changePosition)
+  const previousChange = button()
+  const nextChange = button()
+  previousChange.textContent = '←'
+  nextChange.textContent = '→'
+  overview.append(previousChange, currentChange, nextChange)
   const structuralHint = doc.createElement('p')
   structuralHint.id = 'sigil-draft-block-' + createId()
   structuralHint.className = 'sigil-page-change-muted'
@@ -696,7 +771,7 @@ function openChangeReview(
   detailBody.className = 'sigil-page-change-detail'
   const previewHost = doc.createElement('div')
   previewHost.hidden = true
-  detail.append(detailTitle, structuralHint, removalWarning, detailBody, previewHost)
+  detail.append(overview, structuralHint, removalWarning, detailBody, previewHost)
   viewport.append(list, detail)
 
   function button() {
@@ -738,7 +813,9 @@ function openChangeReview(
   let selected: PageChange | undefined
   let listScroll = 0
   let previewReturnScroll = 0
-  let previewScrollLinked = false
+  let previewScrollLinked = drafts?.resume?.preview?.linked ?? false
+  let batchPreviewViewport = drafts?.resume?.preview?.batch
+  let changePreviewViewport = drafts?.resume?.preview?.change
   let visual: ReturnType<typeof openPageChangePreview> | undefined
   let batchPreview = false
   let batchFieldReview: BatchFieldReview | undefined
@@ -765,16 +842,13 @@ function openChangeReview(
     return /^en(?:-|$)/i.test(locale) ? 1 : 0
   }
   function t(key: Copy) {
-    if (historical)
-      key =
-        key === 'saved'
-          ? historical.usesPreviousStep
-            ? 'previousStep'
-            : 'referenceStep'
-          : (historyCopy[key] ?? key)
-    else if (drafts) key = draftCopy[key] ?? key
+    if (historical) {
+      if (key === 'saved') key = historical.usesPreviousStep ? 'previousStep' : 'referenceStep'
+      else if (key === 'unchanged' && historical.comparesCurrentDraft) key = 'historyDraftUnchanged'
+      else if (key !== 'current' || !historical.comparesCurrentDraft) key = historyCopy[key] ?? key
+    } else if (drafts) key = draftCopy[key] ?? key
     else if (historyRestore) {
-      if (key === 'title') key = 'restoreHistoryTitle'
+      if (key === 'title') key = componentRestore ? 'restoreComponentTitle' : 'restoreHistoryTitle'
       if (key === 'saved') key = 'restoreHistoryStep'
       if (key === 'unchanged') key = 'historyDraftUnchanged'
       if (key === 'close') key = 'historyBack'
@@ -810,6 +884,25 @@ function openChangeReview(
     updateView()
     viewport.scrollTop = 0
     detailTitle.focus()
+  }
+  function moveChange(direction: -1 | 1) {
+    notifyChange()
+    if (!selected || stale || applying || batchFieldReview) return
+    const index = visible.indexOf(selected)
+    const nextIndex = index + direction
+    const next = index >= 0 ? visible[nextIndex] : undefined
+    if (!next) return
+    const previewing = !!visual
+    if (previewing) closeVisual()
+    if (!canQueue) checked.clear()
+    feedback = ''
+    selected = next
+    if (nextIndex >= limit) limit = (Math.floor(nextIndex / pageSize) + 1) * pageSize
+    viewport.scrollTop = 0
+    if (previewing) showSelectedPreview(true)
+    else updateView()
+    const control = direction === -1 ? previousChange : nextChange
+    control.focus({ preventScroll: true })
   }
   function renderList() {
     const query = search.control.value
@@ -899,8 +992,9 @@ function openChangeReview(
   }
   function updateBatchPreviewButton() {
     const adjusting = !!batchFieldReview
-    previewBatch.hidden =
-      !canPreviewBatch || (!adjusting && (!!selected || !!visual || !checked.size))
+    const canReview =
+      !visual && !!checked.size && (!selected || !!componentRestore || !!historical?.restore)
+    previewBatch.hidden = !canPreviewBatch || (!adjusting && !canReview)
     previewBatch.disabled = !checked.size || stale || applying
     previewBatch.classList.toggle('sigil-page-change-primary', adjusting)
     previewBatch.textContent = t(adjusting ? 'previewReturnToBatch' : batchPreviewLabel)
@@ -977,6 +1071,10 @@ function openChangeReview(
       return t(value)
     return value
   }
+  function locked(location: PageChangeLocation | undefined): boolean {
+    for (let item = location; item; item = item.parent) if (item.node.locked) return true
+    return false
+  }
   function canRestore(change: PageChange, { field, key }: PageChangeField): boolean {
     if (!engine) return false
     if (change.id === undefined) {
@@ -1010,13 +1108,7 @@ function openChangeReview(
       }
     }
     const { before, after } = change
-    if (!before || !after) return false
-    for (
-      let item: PageChangeLocation | undefined = draftApply ? before : after;
-      item;
-      item = item.parent
-    )
-      if (item.node.locked) return false
+    if (!before || !after || locked(draftApply ? before : after)) return false
     if (styleFields.has(field))
       return (!!engine.restoreComponentChanges || canQueue) && key !== '__proto__'
     if (!engine.restoreComponentFields && !engine.restoreComponentChanges && !canQueue) return false
@@ -1033,14 +1125,13 @@ function openChangeReview(
   }
   function renderDetail(change: PageChange) {
     detailBody.replaceChildren()
-    detailTitle.textContent = nameFor(change.after ?? change.before)
     if ((!restore.hidden || batchFieldReview) && !stale) {
       const hint = doc.createElement('p')
       hint.className = 'sigil-page-change-muted'
-      hint.textContent = t('restoreHint')
+      hint.textContent = t(componentRestore ? 'restoreComponentHint' : 'restoreHint')
       detailBody.append(hint)
     }
-    if (change.kinds.some((kind) => kind !== 'edited'))
+    if (!componentRestore && change.kinds.some((kind) => kind !== 'edited'))
       pair(
         t('position'),
         position(change.before) ?? t('missingLayer'),
@@ -1056,13 +1147,15 @@ function openChangeReview(
         )
     }
     for (const field of change.fields) {
+      const restorable = canRestore(change, field)
+      if (componentRestore && !restorable) continue
       const plain = fieldLabels[field.field]?.[localeIndex()] ?? field.field
       const label = field.key ? plain + ' · ' + field.key : plain
       pair(
         label,
         displayValue(field.field, field.before),
         displayValue(field.field, field.after),
-        canRestore(change, field) ? { change, field } : undefined,
+        restorable ? { change, field } : undefined,
       )
     }
   }
@@ -1140,14 +1233,19 @@ function openChangeReview(
     dialog.toggleAttribute('data-previewing', !!visual)
     previewHost.toggleAttribute('data-restore-preview', batchPreview && !draftApply)
     const inspecting = !!selected || !!visual
-    tools.hidden = list.hidden = inspecting
-    if (steps) steps.hidden = inspecting
-    detail.hidden = back.hidden = !inspecting
+    tools.hidden = list.hidden = inspecting || !!componentRestore
+    if (steps) steps.hidden = componentRestore ? !!visual : inspecting
+    detail.hidden = !inspecting
+    back.hidden = componentRestore ? !visual : !inspecting
     detailBody.hidden = !!visual
     previewHost.hidden = !visual
-    preview.hidden = !!visual || !selected || !reference || !!batchFieldReview
+    preview.hidden = !!componentRestore || !!visual || !selected || !reference || !!batchFieldReview
     preview.disabled = stale || applying
-    editPreviewFields.hidden = !batchPreview || !visual?.getTarget()
+    const previewTarget = batchPreview && visual?.getTarget()
+    editPreviewFields.hidden =
+      !!componentRestore ||
+      !previewTarget ||
+      (checked.size === 1 && selected?.id === previewTarget.id)
     editPreviewFields.disabled = stale || applying
     back.disabled = applying
     const sourceLost = !!historyRestore && !readHistorySource()
@@ -1160,7 +1258,11 @@ function openChangeReview(
     const activeChange = selected
     const removal = updateBlockAction(batchFieldReview ? undefined : blockAdoption(activeChange))
     back.textContent = t(
-      !visual || batchPreview ? 'back' : removal ? 'removalPreviewBack' : 'preview_back',
+      !visual || (batchPreview && !selected && !componentRestore)
+        ? 'back'
+        : removal
+          ? 'removalPreviewBack'
+          : 'preview_back',
     )
     preview.textContent = t(removal ? 'previewRemoval' : 'preview')
     restore.hidden =
@@ -1170,7 +1272,27 @@ function openChangeReview(
     updateRestoreButton(removal && !visual && !stale)
     updateBatchPreviewButton()
     more.hidden = inspecting || visible.length <= limit
-    if (batchPreview) detailTitle.textContent = t(batchPreviewLabel)
+    const index = selected ? visible.indexOf(selected) : -1
+    const canBrowse = index >= 0 && visible.length > 1 && !batchPreview && !batchFieldReview
+    overview.toggleAttribute('data-navigable', canBrowse)
+    previousChange.hidden = nextChange.hidden = changePosition.hidden = !canBrowse
+    previousChange.setAttribute('aria-disabled', String(stale || applying || index <= 0))
+    nextChange.setAttribute(
+      'aria-disabled',
+      String(stale || applying || index >= visible.length - 1),
+    )
+    if (canBrowse) {
+      const position = t('changePosition')
+        .replace('{index}', String(index + 1))
+        .replace('{total}', String(visible.length))
+      if (changePosition.textContent !== position) changePosition.textContent = position
+    }
+    const name = batchPreview
+      ? t(batchPreviewLabel)
+      : selected
+        ? nameFor(selected.after ?? selected.before)
+        : ''
+    if (detailTitle.textContent !== name) detailTitle.textContent = name
     if (selected && !visual) {
       renderDetail(selected)
       reveal.textContent = t(selected.after ? 'reveal' : 'revealParent')
@@ -1180,6 +1302,20 @@ function openChangeReview(
     visual?.translate()
     renderStatus()
   }
+  function componentRestoreStatus(scope: { componentId: string }): string {
+    if (selected || visual || feedback) return ''
+    const change = changes[0]
+    if (!change) {
+      return t(
+        reference && findComponentPath(reference.root, scope.componentId).length
+          ? 'historyComponentUnchanged'
+          : 'historyComponentMissingSource',
+      )
+    }
+    if (!change.before) return t('historyComponentMissingSource')
+    if (!change.after) return t('historyComponentMissingDraft')
+    return t(locked(change.after) ? 'historyComponentLocked' : 'noRestorable')
+  }
   function renderStatus() {
     const sourceLost = !!historyRestore && !readHistorySource()
     const query = search.control.value.trim()
@@ -1187,26 +1323,34 @@ function openChangeReview(
     const message = sourceLost
       ? t('historySourceLost')
       : stale
-        ? t(canQueue && checked.size ? 'staleQueued' : 'stale')
+        ? t(
+            componentRestore
+              ? 'historyComponentStale'
+              : canQueue && checked.size
+                ? 'staleQueued'
+                : 'stale',
+          )
         : !reference
           ? t('noReference')
-          : !changes.length
-            ? t('unchanged')
-            : batchFieldReview && !checked.size
-              ? t('noQueued')
-              : selected || batchPreview
-                ? ''
-                : !visible.length
-                  ? t(
-                      !query && kind === 'restorable'
-                        ? 'noRestorable'
-                        : !query && kind === 'queued'
-                          ? 'noQueued'
-                          : 'empty',
-                    )
-                  : t('tally')
-                      .replace('{visible}', String(Math.min(limit, visible.length)))
-                      .replace('{total}', String(changes.length))
+          : componentRestore
+            ? componentRestoreStatus(componentRestore)
+            : !changes.length
+              ? t('unchanged')
+              : batchFieldReview && !checked.size
+                ? t('noQueued')
+                : selected || batchPreview
+                  ? ''
+                  : !visible.length
+                    ? t(
+                        !query && kind === 'restorable'
+                          ? 'noRestorable'
+                          : !query && kind === 'queued'
+                            ? 'noQueued'
+                            : 'empty',
+                      )
+                    : t('tally')
+                        .replace('{visible}', String(Math.min(limit, visible.length)))
+                        .replace('{total}', String(changes.length))
     const staged =
       !stale && checked.size > 1
         ? t('queuedStatus')
@@ -1224,6 +1368,7 @@ function openChangeReview(
       savedVersion = saved?.getSavedDocumentVersion()
       reference = saved ? saved.getSavedDocument() : readHistorySource()
     }
+    updateStepDescription()
     stale = false
     selected = undefined
     batchFieldReview = undefined
@@ -1231,7 +1376,12 @@ function openChangeReview(
     feedback = ''
     limit = pageSize
     names = new WeakMap()
-    changes = reference ? comparePageDocuments(reference, current) : []
+    changes = reference
+      ? comparePageDocuments(reference, current, componentRestore ?? historical?.componentScope)
+      : []
+    if (componentRestore) {
+      selected = changes.find((change) => change.fields.some((field) => canRestore(change, field)))
+    }
     let dropped = 0
     if (canQueue && staged?.length) {
       const byId = new Map(changes.map((change) => [change.id, change]))
@@ -1263,6 +1413,7 @@ function openChangeReview(
   function readHistorySource() {
     if (!historyRestore) return
     const { step, engine } = historyRestore
+    if (step.isCurrent) return step.isCurrent() ? step.snapshot : undefined
     const live = engine.getHistoryDocument?.(step.id)
     const recorded = step.snapshot
     if (
@@ -1291,6 +1442,7 @@ function openChangeReview(
     const restoreFocus =
       !!visual ||
       doc.activeElement === previewBatch ||
+      !!componentRestore ||
       (draftApply && (doc.activeElement === restore || doc.activeElement === adoptBlock))
     stale = true
     closeVisual()
@@ -1298,15 +1450,20 @@ function openChangeReview(
     if (sourceLost) cancel.focus({ preventScroll: true })
     else if (restoreFocus) refresh.focus({ preventScroll: true })
   }
-  function translate() {
-    title.textContent = t('title')
+  function updateStepDescription() {
     const description = historical?.describeSteps() ?? drafts?.draftNames
     if (description && referenceStep && selectedStep) {
-      referenceStep.textContent = t('saved') + ' · ' + description.reference
+      referenceStep.textContent =
+        t(historical?.usesKeptSnapshot ? 'referenceSnapshot' : 'saved') +
+        ' · ' +
+        description.reference
       selectedStep.textContent = t('current') + ' · ' + description.selected
-    }
-    if (historyRestore && referenceStep)
-      referenceStep.textContent = t('saved') + ' · ' + historyRestore.step.describe()
+    } else if (fieldReview && referenceStep)
+      referenceStep.textContent = t('saved') + ' · ' + fieldReview.step.describe()
+  }
+  function translate() {
+    title.textContent = t('title')
+    updateStepDescription()
     search.name.textContent = t('search')
     search.control.placeholder = t('placeholder')
     filter.name.textContent = t('filter')
@@ -1315,6 +1472,9 @@ function openChangeReview(
     })
     refresh.textContent = t('refresh')
     more.textContent = t('more')
+    overview.setAttribute('aria-label', t('matchingChanges'))
+    previousChange.setAttribute('aria-label', t('previousChange'))
+    nextChange.setAttribute('aria-label', t('nextChange'))
     editPreviewFields.textContent = t('previewEditFields')
     cancel.textContent = t('close')
     names = new WeakMap()
@@ -1338,8 +1498,10 @@ function openChangeReview(
     updateView()
     viewport.scrollTop = listScroll
     const row = previous && rowActions.get(previous)
-    if (row) row.focus({ preventScroll: true })
-    else search.control.focus()
+    if (row) {
+      row.focus({ preventScroll: true })
+      row.scrollIntoView?.({ block: 'nearest' })
+    } else search.control.focus()
   }
   function filterChanged() {
     feedback = ''
@@ -1353,13 +1515,18 @@ function openChangeReview(
       event.type === 'tree' ||
       event.type === 'patch' ||
       event.type === 'metadata' ||
+      event.type === 'stylesheets' ||
       (historyRestore && event.type === 'history')
     )
       notifyChange()
   })
   const stopLocale = subscribeLocale(i18n, translate)
   function closeVisual() {
-    if (visual) previewScrollLinked = visual.isScrollLinked()
+    if (visual) {
+      previewScrollLinked = visual.isScrollLinked()
+      if (batchPreview) batchPreviewViewport = visual.readViewport()
+      else changePreviewViewport = visual.readViewport()
+    }
     visual?.destroy()
     visual = undefined
     batchPreview = false
@@ -1381,6 +1548,8 @@ function openChangeReview(
   function draftReviewState(preserveChecked = false): DraftComparisonReviewState {
     const filterValue = filter.control.value as DraftComparisonReviewState['filter']
     const queued = preserveChecked && checked.size ? snapshotChecked() : undefined
+    const change = visual && !batchPreview ? visual.readViewport() : changePreviewViewport
+    const batch = visual && batchPreview ? visual.readViewport() : batchPreviewViewport
     return {
       search: search.control.value,
       filter: filterValue === 'queued' && !queued ? 'all' : filterValue,
@@ -1388,6 +1557,9 @@ function openChangeReview(
       limit,
       scrollTop: selected ? listScroll : viewport.scrollTop,
       ...(queued && { queued }),
+      ...(change || batch
+        ? { preview: { change, batch, linked: visual?.isScrollLinked() ?? previewScrollLinked } }
+        : {}),
     }
   }
 
@@ -1404,15 +1576,17 @@ function openChangeReview(
       return
     }
     reload()
-    search.control.focus()
+    focusReview()
   })
   back.addEventListener('click', goBack)
+  previousChange.addEventListener('click', () => moveChange(-1))
+  nextChange.addEventListener('click', () => moveChange(1))
   function startPreview(
     baseline: SigilDoc,
     projection: SigilDoc,
     target: PageChangePreviewTarget,
     captions?: { saved?: Copy; current: Copy },
-    resume?: BatchFieldReview,
+    { resume, keepFocus }: { resume?: BatchFieldReview; keepFocus?: boolean } = {},
   ) {
     previewReturnScroll = resume?.listScroll ?? viewport.scrollTop
     detail.hidden = false
@@ -1425,21 +1599,22 @@ function openChangeReview(
       current: projection,
       ...target,
       context: options.preview,
-      initialDevice: resume?.device,
+      initialViewport: batchPreview ? batchPreviewViewport : changePreviewViewport,
       initialTarget: resume?.target,
       linkedScroll: previewScrollLinked,
+      keepFocusInView: !!componentRestore,
       i18n,
       richText,
       text: (key) => t((key === 'saved' || key === 'current' ? captions?.[key] : undefined) ?? key),
     })
     updateView()
     viewport.scrollTop = 0
+    if (keepFocus) return
     if (resume && !editPreviewFields.hidden) editPreviewFields.focus({ preventScroll: true })
     else visual.focus()
   }
-  preview.addEventListener('click', () => {
-    notifyChange()
-    if (stale || !selected || !reference || visual || closed || batchFieldReview) return
+  function showSelectedPreview(keepFocus = false) {
+    if (!selected || !reference) return
     const action = blockAdoption(selected)
     const removal = action && 'kind' in action && action.kind === 'remove' ? action : undefined
     startPreview(
@@ -1447,7 +1622,13 @@ function openChangeReview(
       removal ? { ...reference, root: removal.root } : current,
       { change: selected },
       removal ? { current: 'removalPreviewResult' } : undefined,
+      { keepFocus },
     )
+  }
+  preview.addEventListener('click', () => {
+    notifyChange()
+    if (stale || visual || closed || batchFieldReview) return
+    showSelectedPreview()
   })
   previewBatch.addEventListener('click', () => {
     notifyChange()
@@ -1495,7 +1676,7 @@ function openChangeReview(
             saved: 'current',
             current: 'previewRestoreResult',
           },
-      resume,
+      { resume },
     )
   })
   editPreviewFields.addEventListener('click', () => {
@@ -1505,8 +1686,7 @@ function openChangeReview(
     if (!target) return
     const change = changes.find((entry) => entry.id === target.id)
     if (!change || !checked.has(change)) return
-    const device = visual.getDevice()
-    batchFieldReview = { target, device, listScroll: previewReturnScroll }
+    batchFieldReview = { target, listScroll: previewReturnScroll }
     closeVisual()
     select(change, batchFieldReview.listScroll)
   })
@@ -1522,7 +1702,8 @@ function openChangeReview(
     if (stale || batchFieldReview) return
     const draftTarget = currentDraftTarget(selected)
     if (draftTarget && selected?.id !== undefined) {
-      const preferred = visual?.getDevice() ?? options.preview?.device
+      const preferred =
+        visual?.readViewport().device ?? changePreviewViewport?.device ?? options.preview?.device
       const devices = draftTarget.path.reduce(
         (inherited, node) => visibleOnDevices(node, inherited),
         pageDevices,
@@ -1650,15 +1831,19 @@ function openChangeReview(
     feedback = applied
       ? t(count === 1 ? 'restoredOne' : 'restored').replace('{count}', String(count))
       : t('restoreFailed')
-    if (activeChange) selected = changes.find((entry) => entry.id === activeChange.id)
+    if (activeChange && !componentRestore)
+      selected = changes.find((entry) => entry.id === activeChange.id)
     updateView()
-    if (selected) detailTitle.focus()
-    else search.control.focus()
+    focusReview()
   })
+  function focusReview() {
+    const target = selected ? detailTitle : componentRestore ? cancel : search.control
+    target.focus()
+  }
   cancel.addEventListener('click', () => close())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if ((selected || visual) && !applying) goBack()
+    if ((visual || (selected && !componentRestore)) && !applying) goBack()
     else close()
   })
   const resume = drafts?.resume
@@ -1676,7 +1861,7 @@ function openChangeReview(
     resume?.selectedId !== undefined &&
     visible.find((change) => (change.id ?? null) === resume.selectedId)
   if (entry) select(entry)
-  else search.control.focus()
+  else focusReview()
   if (dropped) {
     feedback = t(dropped === 1 ? 'draftUncheckedOne' : 'draftUnchecked').replace(
       '{count}',

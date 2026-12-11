@@ -6,11 +6,14 @@ import { attribute } from './link-destination.js'
 import { galleryImageFilename } from './page-images.js'
 import { normalizeSearchText } from './search-excerpt.js'
 import { createGalleryPhotos } from './template-gallery-photos.js'
+import { createAlbumCaptionSheetView } from './album-caption-sheet-view.js'
+import type { AlbumCaptionSheetChange } from './album-caption-sheet.js'
 
 const labels = {
   title: ['編輯相簿圖說', 'Edit album captions'],
   search: ['搜尋照片或圖說', 'Search photos or captions'],
   missing: ['只看待補圖說', 'Missing captions only'],
+  worksheet: ['試算表編輯', 'Spreadsheet editing'],
   photo: ['照片 {number}', 'Photo {number}'],
   readOnly: ['這張照片的圖說無法編輯。', 'This caption cannot be edited.'],
   clear: ['清空文字即可移除圖說。', 'Clear the text to remove a caption.'],
@@ -48,23 +51,24 @@ const css = `
 .sigil-album-captions > footer {inset-block-end:0;border-block-start:1px solid var(--sigil-color-border-strong,#94a3b8);display:grid;gap:4px;}
 .sigil-album-captions :is(h2,p,ul) {margin:0;overflow-wrap:anywhere;}
 .sigil-album-captions h2 {font-size:1.15rem;}
-.sigil-album-captions :is(button,input,textarea) {box-sizing:border-box;min-width:0;color:inherit;font:inherit;}
-.sigil-album-captions :is(button,input[type=search],textarea) {min-height:44px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:6px;background:var(--sigil-color-surface,#fff);padding:6px 8px;}
-.sigil-theme-dark.sigil-album-captions :is(button,input[type=search],textarea) {background:var(--sigil-color-surface,#1e293b);}
-.sigil-album-captions :is(button,input,textarea):focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:1px;}
+.sigil-album-captions :is(button,input,textarea,select) {box-sizing:border-box;min-width:0;color:inherit;font:inherit;}
+.sigil-album-captions :is(button,input[type=search],textarea,select) {min-height:44px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:6px;background:var(--sigil-color-surface,#fff);padding:6px 8px;}
+.sigil-theme-dark.sigil-album-captions :is(button,input[type=search],textarea,select) {background:var(--sigil-color-surface,#1e293b);}
+.sigil-album-captions :is(button,input,textarea,select):focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:1px;}
 .sigil-album-captions button:enabled {cursor:pointer;}
 .sigil-album-captions button:disabled {opacity:.55;}
-.sigil-album-captions textarea,.sigil-album-captions input[type=search] {width:100%;font-size:16px;}
+.sigil-album-captions :is(textarea,input[type=search],select) {width:100%;font-size:16px;}
 .sigil-album-captions textarea {display:block;resize:vertical;}
-.sigil-caption-body,.sigil-caption-detail {padding:12px;display:grid;gap:8px;}
+.sigil-caption-body,.sigil-caption-detail,.sigil-caption-sheet {padding:12px;display:grid;gap:8px;}
 .sigil-caption-body > label {display:grid;gap:4px;}
-.sigil-caption-body > label:has([type=checkbox]) {display:flex;align-items:center;min-height:44px;}
+.sigil-caption-options {display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;}
+.sigil-caption-options label,.sigil-caption-sheet li label {display:flex;align-items:center;gap:6px;min-height:44px;}
 .sigil-caption-body ul {padding:0;display:grid;gap:8px;list-style:none;}
 .sigil-caption-body li {padding:8px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:8px;display:grid;gap:5px;}
 .sigil-caption-photo {display:flex;align-items:center;gap:8px;overflow-wrap:anywhere;}
 .sigil-caption-item-head,.sigil-caption-detail-head {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
 .sigil-caption-item-head > label,.sigil-caption-detail h3 {flex:1 1 10rem;min-width:0;}
-.sigil-caption-detail h3 {margin:0;font-size:1rem;overflow-wrap:anywhere;}
+.sigil-caption-detail h3,.sigil-caption-sheet h3 {margin:0;font-size:1rem;overflow-wrap:anywhere;}
 .sigil-caption-thumb {inline-size:54px;block-size:40px;flex:none;overflow:hidden;border-radius:4px;background:var(--sigil-color-surface-2,#e2e8f0);}
 .sigil-caption-thumb canvas {inline-size:100%;block-size:100%;object-fit:cover;}
 .sigil-caption-detail nav {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
@@ -74,8 +78,16 @@ const css = `
 .sigil-caption-detail-photo canvas {inline-size:100%;block-size:100%;max-block-size:100%;min-inline-size:0;min-block-size:0;object-fit:contain;}
 .sigil-caption-detail-photo[data-ready=true] p {display:none;}
 .sigil-caption-detail-field {display:grid;gap:4px;}
-.sigil-album-captions footer > div {display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;}
-.sigil-album-captions footer button:last-child:enabled {background:var(--sigil-color-accent,#4338ca);color:var(--sigil-color-on-accent,#fff);}
+.sigil-caption-sheet > button {justify-self:start;}
+.sigil-caption-sheet > label {display:grid;gap:4px;}
+.sigil-caption-sheet textarea {font-family:ui-monospace,monospace;white-space:pre;tab-size:3;overflow:auto;}
+.sigil-caption-sheet ul {display:grid;gap:6px;list-style:none;padding:0;}
+.sigil-caption-sheet li {padding:8px;border:1px solid var(--sigil-color-border,#94a3b8);border-radius:6px;overflow-wrap:anywhere;white-space:pre-wrap;}
+.sigil-caption-sheet li p + p {margin-block-start:4px;}
+.sigil-caption-sheet-actions {position:sticky;inset-block-end:0;padding-block:6px;background:var(--sigil-color-surface,#fff);}
+.sigil-theme-dark .sigil-caption-sheet-actions {background:var(--sigil-color-surface,#1e293b);}
+.sigil-album-captions footer > div,.sigil-caption-sheet-actions {display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;}
+.sigil-album-captions :is(footer,.sigil-caption-sheet-actions) button:last-child:enabled {background:var(--sigil-color-accent,#4338ca);color:var(--sigil-color-on-accent,#fff);}
 .sigil-album-captions [role=alert] {color:var(--sigil-color-danger,#b42318);}
 .sigil-theme-dark.sigil-album-captions [role=alert] {color:var(--sigil-color-danger,#fca5a5);}
 `
@@ -132,11 +144,16 @@ export function openAlbumCaptionsDialog(
   const missingLabel = doc.createElement('label')
   const missingText = doc.createElement('span')
   missingLabel.append(missing, missingText)
+  const openWorksheet = doc.createElement('button')
+  openWorksheet.type = 'button'
+  const controls = doc.createElement('div')
+  controls.className = 'sigil-caption-options'
+  controls.append(missingLabel, openWorksheet)
   const list = doc.createElement('ul')
   const empty = doc.createElement('p')
   const more = doc.createElement('button')
   more.type = 'button'
-  body.append(searchLabel, missingLabel, list, empty, more)
+  body.append(searchLabel, controls, list, empty, more)
   const detail = doc.createElement('section')
   detail.className = 'sigil-caption-detail'
   detail.hidden = true
@@ -181,9 +198,25 @@ export function openAlbumCaptionsDialog(
   cancel.type = apply.type = 'button'
   buttons.append(cancel, apply)
   footer.append(hint, status, error, buttons)
-  dialog.append(style, header, body, detail, footer)
-
   const drafts = new Map<string, string>()
+  const initialPhotos = new Map(photos.map((photo) => [photo.image.id, photo]))
+  const sheetPhoto = (photo: Photo) => ({
+    id: photo.image.id,
+    name: photoName(photo),
+    state: photo.state,
+  })
+  const worksheet = createAlbumCaptionSheetView({
+    doc,
+    i18n: opts.i18n,
+    scope: () => editableMatches.map(sheetPhoto),
+    photos: () => new Map(photos.map((photo) => [photo.image.id, sheetPhoto(photo)])),
+    drafts,
+    onExit: closeWorksheet,
+    onStage: stageWorksheet,
+  })
+  worksheet.el.id = title.id + '-worksheet'
+  openWorksheet.setAttribute('aria-controls', worksheet.el.id)
+  dialog.append(style, header, body, detail, worksheet.el, footer)
   const reviewButtons = new Map<string, HTMLButtonElement>()
   const gallery = opts.canvasFrame && createGalleryPhotos(opts.canvasFrame)
   let thumbnails: HTMLElement[] = []
@@ -193,6 +226,7 @@ export function openAlbumCaptionsDialog(
   let limit = pageSize
   let closed = false
   let applying = false
+  let listScroll = 0
 
   function updateCount() {
     const message = drafts.size ? t('changes').replace('{count}', String(drafts.size)) : ''
@@ -209,11 +243,15 @@ export function openAlbumCaptionsDialog(
     return name ? `${number} · ${name}` : number
   }
 
-  function editDraft(photo: Photo, input: HTMLTextAreaElement) {
+  function setDraft(photo: Photo, value: string) {
     if (!photo.state) return
-    const value = input.value.trim() ? input.value : ''
-    if (value === photo.state.text) drafts.delete(photo.image.id)
-    else drafts.set(photo.image.id, value)
+    const text = value.trim() ? value : ''
+    if (text === photo.state.text) drafts.delete(photo.image.id)
+    else drafts.set(photo.image.id, text)
+  }
+
+  function editDraft(photo: Photo, input: HTMLTextAreaElement) {
+    setDraft(photo, input.value)
     if (input === detailInput) {
       const field = doc.getElementById(title.id + '-' + photo.index) as HTMLTextAreaElement | null
       if (field) field.value = input.value
@@ -310,6 +348,43 @@ export function openAlbumCaptionsDialog(
     ;(reviewButtons.get(photo.image.id) ?? search).focus()
   }
 
+  function closeWorksheet(clear = false) {
+    worksheet.close(clear)
+    body.hidden = footer.hidden = false
+    if (clear) render()
+    dialog.scrollTop = listScroll
+    openWorksheet.focus({ preventScroll: true })
+  }
+
+  function stageWorksheet(changes: readonly AlbumCaptionSheetChange[]): boolean {
+    if (closed || !canEdit() || engine.getSelection() !== id || !changes.length) return false
+    const liveRoot = engine.getTree()
+    if (liveRoot !== root) {
+      const current = readAlbumCaptions(liveRoot, target.imageId, opts)
+      if (current?.target.albumId !== target.albumId) return false
+      const currentStates = new Map(current.photos.map((photo) => [photo.image.id, photo.state]))
+      const eligible = changes.every(({ id }) => {
+        const before = initialPhotos.get(id)?.state
+        const latest = currentStates.get(id)
+        return (
+          before &&
+          latest &&
+          before.figureId === latest.figureId &&
+          before.imageSource === latest.imageSource &&
+          before.captionId === latest.captionId &&
+          before.text === latest.text
+        )
+      })
+      if (!eligible) return false
+    }
+    if (engine.getTree() !== liveRoot || engine.getSelection() !== id) return false
+    if (changes.some(({ id }) => !initialPhotos.get(id)?.state || drafts.has(id))) return false
+    for (const { id, text } of changes) setDraft(initialPhotos.get(id)!, text)
+    error.hidden = true
+    closeWorksheet(true)
+    return true
+  }
+
   function render(append = false) {
     const query = normalizeSearchText(search.value)
     matches = photos.filter(({ image, caption, figure, state }) => {
@@ -347,6 +422,7 @@ export function openAlbumCaptionsDialog(
     title.textContent = t('title')
     searchText.textContent = t('search')
     missingText.textContent = t('missing')
+    openWorksheet.textContent = t('worksheet')
     empty.textContent = t('empty')
     more.textContent = t('more')
     back.textContent = t('back')
@@ -359,6 +435,7 @@ export function openAlbumCaptionsDialog(
     hint.textContent = t('clear')
     cancel.textContent = t('cancel')
     apply.textContent = t('apply')
+    worksheet.refresh()
     const active = doc.activeElement?.id
     render()
     if (active && active.startsWith(title.id + '-')) doc.getElementById(active)?.focus()
@@ -380,6 +457,12 @@ export function openAlbumCaptionsDialog(
   }
   search.addEventListener('input', filter)
   missing.addEventListener('change', filter)
+  openWorksheet.addEventListener('click', () => {
+    listScroll = dialog.scrollTop
+    body.hidden = footer.hidden = true
+    worksheet.open()
+    dialog.scrollTop = 0
+  })
   back.addEventListener('click', closePhoto)
   previous.addEventListener('click', () => movePhoto(-1))
   next.addEventListener('click', () => movePhoto(1))
@@ -399,12 +482,14 @@ export function openAlbumCaptionsDialog(
   cancel.addEventListener('click', close)
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (focused) closePhoto()
+    if (!worksheet.el.hidden) {
+      if (!worksheet.composing()) closeWorksheet()
+    } else if (focused) closePhoto()
     else close()
   })
   dialog.addEventListener('close', close)
   apply.addEventListener('click', () => {
-    if (applying || closed || !drafts.size) return
+    if (applying || closed || !drafts.size || !worksheet.el.hidden) return
     applying = true
     const edits = photos.flatMap(({ image, state }) => {
       const text = drafts.get(image.id)

@@ -37,7 +37,9 @@ function open(options: Partial<MediaPickerOptions> = {}) {
 
 it('直接選圖補入既有相簿，審閱、預覽與切換語言時保留相對位置及草稿', async () => {
   const i18n = createI18n({ zh: {}, en: {} })
+  const assets = { list: () => [old] }
   const { button, dialog, field, onPick, onInsertGallery } = open({
+    assets,
     i18n,
     galleryDestination: { albumName: '春季 {photo} 展', photoLabel: '試印 $& <一>' },
   })
@@ -79,14 +81,23 @@ it('直接選圖補入既有相簿，審閱、預覽與切換語言時保留相�
   expect(submit.textContent).toBe('Add photos')
   onInsertGallery.mockReturnValueOnce(false)
   submit.click()
-  expect(dialog.querySelector('[role=alert]')?.textContent).toContain('Could not add the photos')
+  expect(onInsertGallery).toHaveBeenCalledOnce()
+  expect(dialog.querySelector('[data-media-album-review] [role=alert]')?.textContent).toContain(
+    'Could not add the photos',
+  )
   expect(caption.value).toBe('First proof')
   expect(onPick).not.toHaveBeenCalled()
+  button('[data-album-action=back]').click()
+  expect(button('.sigil-media-recent-filter').hidden).toBe(true)
+  review.click()
   submit.click()
   expect(onInsertGallery.mock.lastCall?.[0]).toEqual([
     { item: old, alt: '', caption: 'First proof' },
   ])
   expect(dialog.isConnected).toBe(false)
+  const reopened = open({ assets, i18n })
+  await vi.waitFor(() => expect(reopened.button('.sigil-media-recent-filter').hidden).toBe(false))
+  expect(reopened.button('.sigil-media-recent-filter').textContent).toBe('Recent picks (1)')
 })
 
 it('既有相簿僅有網址來源也可選照片，取消審閱及關閉會回到原入口', () => {

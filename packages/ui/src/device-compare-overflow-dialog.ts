@@ -3,11 +3,25 @@ import {
   type I18n,
   type ReactiveI18n,
   type ResponsiveBreakpoint,
+  type ResponsiveDevice,
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
+import { copyPlainText } from './clipboard-text.js'
+import { formatDeviceReviewText } from './device-compare-review-text.js'
 import type { OverflowCause } from './device-compare-overflow.js'
 import type { ClippingAmounts, ClippingCause } from './device-compare-clipping.js'
-import { TOUCH_TARGET_SIZE, type TouchCause } from './device-compare-touch.js'
+import {
+  createLayoutIssueMarks,
+  layoutIssueReviewLabels,
+  type LayoutIssueReviewFilter,
+} from './device-compare-issue-marks.js'
+import {
+  roundedTouchGap,
+  TOUCH_TARGET_GAP,
+  TOUCH_TARGET_SIZE,
+  type TouchCause,
+  type TouchSpacingCause,
+} from './device-compare-touch.js'
 import {
   changedOverlapPartners,
   type GridOverlapCause,
@@ -28,6 +42,7 @@ import {
   compareTextWrapping,
   renderTextWrapReport,
   textComparisonMetrics,
+  typographyProperties,
   type TextComparisonMetric,
   type TextDifferenceSelection,
   type TextWrapPane,
@@ -36,9 +51,11 @@ import {
   type TypographyReview,
 } from './device-compare-wrap-report.js'
 
-export type LayoutCheck = 'overflow' | 'clipping' | 'touch' | 'overlap' | 'crop'
+export const layoutChecks = ['overflow', 'clipping', 'touch', 'spacing', 'overlap', 'crop'] as const
+export type LayoutCheck = (typeof layoutChecks)[number]
 export type LayoutReportView = LayoutCheck | 'wrap'
 export type LayoutIssueScope = 'all' | 'unique' | 'different'
+export type LayoutIssueMinimums = Readonly<Partial<Record<LayoutCheck, number>>>
 
 type OverflowTarget = {
   id: string
@@ -49,9 +66,14 @@ type OverflowTarget = {
   editable: boolean
   locatable: boolean
   canTryFocus?: boolean
-  cause: OverflowCause | ClippingCause | TouchCause | GridOverlapCause | 'image-crop'
+  canTryMaxWidth?: boolean
+  overflowContainer?: { id: string; name: string }
+  touchContainer?: { id: string; name: string }
+  cause:
+    OverflowCause | ClippingCause | TouchCause | TouchSpacingCause | GridOverlapCause | 'image-crop'
   relatedId?: string
   relatedName?: string
+  gap?: number
   overlapCount?: number
   size?: { width: number; height: number }
   clipping?: ClippingAmounts
@@ -60,7 +82,7 @@ type IssueRef = { side: number; id: string }
 type OverlapSelection = { origin: IssueRef; name: string; size: GridOverlapPartner['size'] }
 export type LayoutIssue = Omit<
   OverflowTarget,
-  'locatable' | 'size' | 'clipping' | 'canTryFocus' | 'location'
+  'locatable' | 'size' | 'clipping' | 'canTryFocus' | 'canTryMaxWidth' | 'location'
 > & {
   side: number
   paneExcess: number
@@ -72,8 +94,10 @@ export interface LayoutIssueNavigation {
   issues: readonly LayoutIssue[]
   index: number
 }
+export type LayoutCorrection =
+  'edit' | 'try-wrap' | 'try-max-width' | 'try-overflow' | 'try-touch-gap'
 type LayoutAction =
-  | { action: 'edit' | 'try-wrap'; issue: LayoutIssue }
+  | { action: LayoutCorrection; issue: LayoutIssue }
   | { action: 'locate'; navigation: LayoutIssueNavigation }
 export interface LayoutCheckReview {
   side: number
@@ -84,12 +108,14 @@ export interface LayoutCheckReview {
   targetExcess: number
   check?: LayoutCheck
   overlapPair?: { id: string; name: string; before: GridOverlapPartner['size'] }
+  spacingPair?: { id: string; name: string; before: number }
   cropFocus?: readonly { side: number; before: FocusPoint; after: FocusPoint }[]
 }
 export interface LayoutReport extends Partial<GridOverlapMeasurements> {
   excess: number
   checked?: number
   targets: readonly OverflowTarget[]
+  touchGap?(id: string, relatedId: string): number | undefined
   measuredCropIds?: ReadonlySet<string>
   unmeasuredCropIds?: ReadonlySet<string>
   pendingImages?: number
@@ -99,8 +125,10 @@ interface OverflowPane {
   side: number
   label: string
   device: string
+  responsiveDevice?: ResponsiveDevice
   width: number
   height?: number
+  fixedHeight?: number
   report?: LayoutReport
 }
 
@@ -111,14 +139,23 @@ interface ExportPane extends OverflowPane {
   remaining?: OverflowTarget
   otherAmounts?: ReadonlyMap<string, number>
   compareOverlapPartners?: boolean
+  reviewedIds: ReadonlySet<string>
 }
 
 const labels = {
   layout_title: ['版面檢查', 'Layout checks'],
   comparison_options: ['比較選項', 'Comparison options'],
   horizontal: ['橫向溢出', 'Horizontal overflow'],
+  scan_widths: ['掃描多個寬度', 'Scan widths'],
+  scan_overview: ['掃描所有檢查', 'Scan all checks'],
+  scan_unavailable: [
+    '無法開始掃描。請重新開啟裝置比較。',
+    'Could not start the scan. Reopen the device comparison.',
+  ],
   clipping: ['文字裁切', 'Clipped text'],
   touch: ['觸控尺寸', 'Touch targets'],
+  spacing: ['觸控間距', 'Touch spacing'],
+  touch_results: ['跳到量測結果', 'Go to measurement results'],
   overlap: ['格線重疊', 'Grid overlaps'],
   crop: ['圖片裁切', 'Image crops'],
   wrap: ['換行差異', 'Wrapping differences'],
@@ -129,6 +166,7 @@ const labels = {
   wrap_metric_lines: ['行數', 'Line count'],
   wrap_metric_fontSize: ['字級', 'Font size'],
   wrap_metric_lineHeight: ['行高', 'Line height'],
+  wrap_metric_letterSpacing: ['字距', 'Letter spacing'],
   crop_guide: [
     '依各欄實際使用的圖片計算裁去的原圖比例，裁切越多越靠前。',
     'Ranks crops by the percentage of the original removed, using the image selected in each preview.',
@@ -174,6 +212,13 @@ const labels = {
   mobile_edge: ['手機至平板', 'Mobile to tablet'],
   tablet_edge: ['平板至桌面', 'Tablet to desktop'],
   issue_scope: ['問題範圍', 'Issue scope'],
+  ...layoutIssueReviewLabels,
+  review_all: ['所有問題', 'All issues'],
+  review_all_text: ['所有差異', 'All differences'],
+  review_marked: ['已將「{name}」標為已檢視。', 'Marked {name} reviewed.'],
+  review_reopened: ['已將「{name}」改為待檢視。', 'Reopened review for {name}.'],
+  no_pending_reviews: ['沒有符合篩選的待檢視問題。', 'No pending issues match these filters.'],
+  no_reviewed_issues: ['沒有符合篩選的已檢視問題。', 'No reviewed issues match these filters.'],
   scope_unique: ['單欄獨有', 'Unique to one preview'],
   scope_different: ['兩欄程度不同', 'Different measurements'],
   one_preview_count: ['只有本欄出現的問題：{count}', 'Unique to this preview: {count}'],
@@ -201,8 +246,8 @@ const labels = {
   search_count: ['找到 {count} 筆相符的問題。', '{count} matching issues.'],
   search_empty: ['沒有符合搜尋的問題。', 'No issues match your search.'],
   touch_guide: [
-    '獨立按鈕和連結的建議尺寸為 {size} × {size} px。',
-    'Suggested size for standalone buttons and links is {size} × {size} px.',
+    '建議尺寸為 {size} × {size} px。量測獨立按鈕、連結及表單欄位，勾選項目的關聯標籤也會納入。',
+    'Suggested size: {size} × {size} px for standalone buttons, links, and form fields. Checkbox and radio labels also count.',
   ],
   touch_count: [
     '{count} 個尺寸偏小，共檢查 {checked} 個',
@@ -212,11 +257,34 @@ const labels = {
     '已檢查 {checked} 個，皆符合建議尺寸',
     'Checked {checked} · all meet the suggested size',
   ],
-  touch_empty: ['沒有可量測的獨立按鈕或連結', 'No standalone buttons or links to measure'],
+  touch_empty: ['沒有可量測的按鈕、連結或表單欄位', 'No buttons, links, or form fields to measure'],
+  spacing_guide: [
+    '建議保留至少 {size} px 間距。每筆列出該控制項最近的相鄰目標。',
+    'Suggested separation: at least {size} px. Each result names the closest nearby target.',
+  ],
+  spacing_count: [
+    '{count} 個間距不足，共檢查 {checked} 個',
+    '{count} too close · {checked} checked',
+  ],
+  spacing_pass: ['已檢查 {checked} 個，間距均符合建議', 'Checked {checked} · no nearby targets'],
+  spacing_empty: ['沒有可量測的觸控目標', 'No touch targets to measure'],
+  spacing_with: ['靠近 {name}', 'Near {name}'],
+  spacing_gap: ['間距 {gap} px', '{gap} px gap'],
   download: ['下載版面檢查報告', 'Download layout check report'],
   download_short: ['TSV', 'TSV'],
   downloading: ['已開始下載 TSV。', 'TSV download started.'],
   download_failed: ['無法下載版面檢查報告。', 'Could not download the layout check report.'],
+  copy_report: ['複製檢查摘要', 'Copy layout review'],
+  copy_short: ['複製', 'Copy'],
+  copied: ['已複製檢查摘要。', 'Layout review copied.'],
+  copy_manual: [
+    '剪貼簿無法使用。請複製已選取的文字。',
+    'Clipboard access is unavailable. Copy the selected text to continue.',
+  ],
+  copy_output: ['檢查摘要', 'Layout review text'],
+  copy_page: ['頁面「{title}」', 'Page “{title}”'],
+  copy_included_one: ['列出 1 筆問題', '1 finding included'],
+  copy_included: ['列出 {count} 筆問題', '{count} findings included'],
   report_record: ['列類型', 'Record type'],
   report_check: ['檢查項目', 'Check'],
   report_scope: ['範圍', 'Scope'],
@@ -224,6 +292,12 @@ const labels = {
   report_unique: ['只出現在單欄的問題', 'Only issues in one preview'],
   report_different: ['兩欄程度不同的問題', 'Only issues with different measurements'],
   report_query: ['搜尋「{query}」', 'Search “{query}”'],
+  minimum_px: ['最小問題量 (px)', 'Minimum issue amount (px)'],
+  minimum_crop: ['最小裁切比例 (%)', 'Minimum crop (%)'],
+  minimum_invalid: ['請輸入有效的最小量。', 'Enter a valid minimum.'],
+  minimum_empty: ['沒有符合篩選的問題。', 'No issues match these filters.'],
+  report_minimum_px: ['問題量至少 {amount} px', 'Minimum issue amount: {amount} px'],
+  report_minimum_crop: ['裁切比例至少 {amount}%', 'Minimum crop: {amount}%'],
   report_pane: ['預覽欄', 'Preview pane'],
   report_device: ['裝置', 'Device'],
   report_viewport_width: ['預覽寬度 (px)', 'Viewport width (px)'],
@@ -236,6 +310,7 @@ const labels = {
   report_overflow_amount: ['超出量 (px)', 'Overflow (px)'],
   report_clipping_amount: ['裁切量 (px)', 'Clipped amount (px)'],
   report_touch_amount: ['尺寸差距 (px)', 'Size shortfall (px)'],
+  report_spacing_amount: ['間距差距 (px)', 'Gap shortfall (px)'],
   report_overlap_amount: ['重疊短邊 (px)', 'Shorter overlap edge (px)'],
   report_crop_amount: ['裁去的比例 (%)', 'Crop (%)'],
   report_previous_amount: ['修正前 (px)', 'Before edit (px)'],
@@ -268,10 +343,22 @@ const labels = {
   edit_next_touch: ['編輯下一筆：{name}', 'Edit next: {name}'],
   edit_next: ['編輯下一筆：{name}', 'Edit next: {name}'],
   edit_next_other: ['編輯 {pane} 的下一筆：{name}', 'Edit next in {pane}: {name}'],
+  try_next_gap: ['試調下一對 · {name} 與 {partner}', 'Try next gap · {name} and {partner}'],
+  try_next_gap_other: [
+    '試調 {pane} 的下一對 · {name} 與 {partner}',
+    'Try next gap in {pane} · {name} and {partner}',
+  ],
   edit_crop: ['調整 {name} 的構圖', 'Adjust framing for {name}'],
   try_crop: ['試調焦點', 'Try focus'],
   try_wrap: ['試排換行', 'Try wrapping'],
   try_wrap_for: ['試排「{name}」的換行 · {pane}', 'Try wrapping for {name} · {pane}'],
+  try_max_width: ['試排限制寬度', 'Try width limit'],
+  try_max_width_for: ['試排「{name}」的寬度限制 · {pane}', 'Try width limit for {name} · {pane}'],
+  try_overflow: ['試排容器溢出', 'Try container overflow'],
+  try_overflow_for: ['試排「{name}」的溢出 · {pane}', 'Try overflow for {name} · {pane}'],
+  try_touch_gap: ['試調間距', 'Try gap'],
+  try_touch_gap_for: ['試調「{name}」的間距 · {pane}', 'Try gap for {name} · {pane}'],
+  overflow_source: ['溢出來源：{name}', 'Overflow source: {name}'],
   try_crop_for: ['在 {pane} 試調 {name} 的焦點', 'Try focus for {name} · {pane}'],
   try_crop_unavailable: [
     '目前無法試調這張圖片。',
@@ -297,6 +384,7 @@ const labels = {
   'touch-width': ['增加最小寬度', 'Increase the minimum width'],
   'touch-height': ['增加最小高度', 'Increase the minimum height'],
   'touch-display': ['先調整顯示方式', 'Change display before sizing'],
+  'touch-spacing': ['增加觸控間距', 'Increase space between targets'],
   recheck: ['重新檢查結果', 'Recheck result'],
   other_recheck: ['另一欄重測', 'Other preview recheck'],
   other_recheck_clear: ['這一欄沒有列出此問題', 'This issue is not listed here'],
@@ -312,6 +400,15 @@ const labels = {
   clipping_remaining: ['仍列在文字裁切清單中', 'Still listed as clipped text'],
   touch_cleared: ['已不在尺寸偏小的清單中', 'No longer flagged at this width'],
   touch_remaining: ['尺寸仍低於建議值', 'Still below the suggested size'],
+  spacing_cleared: ['間距已符合建議', 'No longer flagged for spacing'],
+  spacing_remaining: ['間距仍低於建議值', 'Still too close to another target'],
+  spacing_pair_cleared: [
+    '這一對已達建議間距，仍有其他相鄰目標過近',
+    'This pair meets the spacing target. Another target is still too close.',
+  ],
+  spacing_recheck_pair: ['與 {name} 的間距 · {gap}', 'Gap to {name} · {gap}'],
+  spacing_recheck_unavailable: ['目前無法量測這一對', 'No measurement for this pair'],
+  spacing_shortfall: ['距建議間距還差 {width} px', '{width} px below the suggested gap'],
   overlap_cleared: ['已不在格線重疊清單中', 'No longer listed as overlapping'],
   overlap_remaining: ['仍有格線重疊', 'Still overlaps another grid item'],
   overlap_measure: ['重疊短邊 {width} px', '{width} px on the shorter overlap edge'],
@@ -347,6 +444,14 @@ const labels = {
     '本欄最大尺寸差距 {before} px → {after} px',
     'Largest shortfall {before} px → {after} px',
   ],
+  spacing_target_change: [
+    '間距差距 {before} px → {after} px',
+    'Gap shortfall {before} px → {after} px',
+  ],
+  spacing_pane_change: [
+    '本欄最大間距差距 {before} px → {after} px',
+    'Largest gap shortfall {before} px → {after} px',
+  ],
   overlap_target_change: [
     '元件重疊短邊 {before} px → {after} px',
     'Shorter overlap edge {before} px → {after} px',
@@ -359,9 +464,41 @@ const labels = {
   crop_pane_change: ['本欄最大裁切 {before}% → {after}%', 'Largest crop {before}% → {after}%'],
 } as const
 
-function measuredAmount(check: LayoutCheck, value: number): number {
+export function measuredAmount(check: LayoutCheck, value: number): number {
   if (check === 'crop') return Number(value.toFixed(1))
-  return check === 'touch' ? Math.ceil(value * 10) / 10 : Math.round(value)
+  return check === 'touch' || check === 'spacing' ? Math.ceil(value * 10) / 10 : Math.round(value)
+}
+
+function reviewIdentity(check: LayoutCheck, pane: OverflowPane, target: OverflowTarget) {
+  return JSON.stringify([
+    check,
+    pane.responsiveDevice ?? pane.device,
+    pane.width,
+    pane.fixedHeight ?? null,
+    target.id,
+  ])
+}
+
+function reviewMeasurement(check: LayoutCheck, pane: OverflowPane, target: OverflowTarget) {
+  const rounded = (value?: number) => (value === undefined ? null : Number(value.toFixed(1)))
+  const partners =
+    check === 'overlap' && pane.report?.overlapPartners
+      ? [...pane.report.overlapPartners(target.id)]
+          .map(({ id, size }) => [id, rounded(size.width), rounded(size.height)])
+          .sort(([left], [right]) => String(left).localeCompare(String(right)))
+      : undefined
+  return JSON.stringify([
+    target.cause,
+    rounded(target.excess),
+    target.overflowContainer?.id,
+    target.relatedId,
+    rounded(target.size?.width),
+    rounded(target.size?.height),
+    rounded(target.clipping?.horizontal),
+    rounded(target.clipping?.vertical),
+    target.overlapCount,
+    partners,
+  ])
 }
 
 function comparedAmount(template: string, here: number, other?: number): string {
@@ -438,6 +575,8 @@ function clippingBreakdown(target: OverflowTarget, t: (key: keyof typeof labels)
 
 function finding(target: OverflowTarget, t: (key: keyof typeof labels) => string): string {
   const reason = issueReason(target, t)
+  if (target.gap !== undefined)
+    return reason + ' · ' + t('spacing_gap').replace('{gap}', String(roundedTouchGap(target.gap)))
   const breakdown = clippingBreakdown(target, t)
   return breakdown ? reason + ' · ' + breakdown : reason
 }
@@ -446,7 +585,12 @@ function issueReason(target: OverflowTarget, t: (key: keyof typeof labels) => st
   const { relatedName, cause } = target
   if (cause === 'image-crop')
     return t('crop_kept').replace('{amount}', String(Number((100 - target.excess).toFixed(1))))
-  return relatedName ? t('overlap_with').replace('{name}', () => relatedName) : t(cause)
+  return relatedName
+    ? t(cause === 'touch-spacing' ? 'spacing_with' : 'overlap_with').replace(
+        '{name}',
+        () => relatedName,
+      )
+    : t(cause)
 }
 
 function otherRecheckFinding(
@@ -473,8 +617,34 @@ function otherRecheckFinding(
           ? 'overlap_measure'
           : check === 'crop'
             ? 'crop_measure'
-            : 'touch_shortfall'
+            : check === 'spacing'
+              ? 'spacing_shortfall'
+              : 'touch_shortfall'
   return t(label).replace('{width}', String(measuredAmount(check, target.excess)))
+}
+
+function spacingRecheck(
+  pane: OverflowPane,
+  review: LayoutCheckReview,
+  t: (key: keyof typeof labels) => string,
+) {
+  const pair = review.spacingPair
+  if (!pair) return
+  const gap = pane.report?.touchGap?.(review.id, pair.id)
+  const pixels = (value: number) => `${roundedTouchGap(value)} px`
+  const amount =
+    gap === undefined
+      ? t('spacing_recheck_unavailable')
+      : pane.side === review.side
+        ? pixels(pair.before) + ' → ' + pixels(gap)
+        : pixels(gap)
+  return {
+    measured: gap !== undefined,
+    shortfall: gap === undefined ? undefined : Math.max(0, TOUCH_TARGET_GAP - gap),
+    text: t('spacing_recheck_pair')
+      .replace('{gap}', amount)
+      .replace('{name}', () => pair.name),
+  }
 }
 
 function focusChange(
@@ -494,9 +664,13 @@ function layoutCheckTsv(
   check: LayoutCheck,
   issueScope: LayoutIssueScope,
   query: string,
+  minimum: number,
+  reviewFilter: LayoutIssueReviewFilter,
   panes: readonly ExportPane[],
   t: (key: keyof typeof labels) => string,
 ) {
+  const includeReview =
+    reviewFilter !== 'all' || panes.some(({ reviewedIds }) => reviewedIds.size > 0)
   const rows = [
     [
       t('report_record'),
@@ -518,15 +692,11 @@ function layoutCheckTsv(
       t('report_context'),
       ...(check === 'overlap' ? [t('report_overlap_partners')] : []),
       t('report_viewport_height'),
+      ...(includeReview ? [t('issue_review')] : []),
     ],
   ]
   const checkLabel = t(check === 'overflow' ? 'horizontal' : check)
-  const scope = [
-    t(`report_${issueScope}`),
-    query && t('report_query').replace('{query}', () => query),
-  ]
-    .filter(Boolean)
-    .join(' · ')
+  const scope = layoutCheckScope(check, issueScope, query, minimum, reviewFilter, t)
   const prefix = check === 'overflow' ? '' : (`${check}_` as const)
   const amount = (value?: number) =>
     value === undefined ? '' : String(measuredAmount(check, value))
@@ -552,9 +722,11 @@ function layoutCheckTsv(
       '',
       ...(check === 'overlap' ? [''] : []),
       height,
+      ...(includeReview ? [''] : []),
     ])
     if (review) {
       const pair = readOverlapRecheck(pane, review)
+      const touchPair = spacingRecheck(pane, review, t)
       const size = pair ? pair.size : remaining?.size
       const excess = pair
         ? pair.size
@@ -562,10 +734,14 @@ function layoutCheckTsv(
           : pair.measured
             ? 0
             : undefined
-        : remaining?.excess
+        : touchPair
+          ? touchPair.shortfall
+          : remaining?.excess
       const previous = pair ? Math.min(pair.before.width, pair.before.height) : review.targetExcess
       const outcome = remaining ? 'remaining' : 'cleared'
-      const measured = check === 'crop' ? report?.measuredCropIds?.has(review.id) : !!report
+      const measured =
+        touchPair?.measured ??
+        (check === 'crop' ? report?.measuredCropIds?.has(review.id) : !!report)
       const result = pair
         ? [
             t('overlap_recheck_partner').replace('{name}', () => pair.name),
@@ -579,7 +755,9 @@ function layoutCheckTsv(
               review.cropFocus
                 ? 'crop_focus_applied'
                 : measured
-                  ? `${prefix}${outcome}`
+                  ? remaining && touchPair?.shortfall === 0
+                    ? 'spacing_pair_cleared'
+                    : `${prefix}${outcome}`
                   : 'unavailable',
             )
           : otherRecheckFinding(check, pane, review.id, remaining, t)
@@ -588,7 +766,7 @@ function layoutCheckTsv(
         ...context,
         review.id,
         remaining?.name ?? review.name,
-        [result, focusChange(review, side, t)].filter(Boolean).join(' · '),
+        [result, touchPair?.text, focusChange(review, side, t)].filter(Boolean).join(' · '),
         amount(excess ?? (check === 'crop' && measured ? 0 : undefined)),
         amount(editedHere ? previous : undefined),
         size ? measuredDimension(size.width) : '',
@@ -599,6 +777,7 @@ function layoutCheckTsv(
         remaining?.context ?? review.context ?? '',
         ...(check === 'overlap' ? [String(remaining?.overlapCount ?? '')] : []),
         height,
+        ...(includeReview ? [''] : []),
       ])
     }
     for (const issue of entries) {
@@ -628,10 +807,77 @@ function layoutCheckTsv(
         issue.context ?? '',
         ...(check === 'overlap' ? [String(issue.overlapCount ?? '')] : []),
         height,
+        ...(includeReview
+          ? [t(pane.reviewedIds.has(issue.id) ? 'review_reviewed' : 'review_pending')]
+          : []),
       ])
     }
   }
   return writeTsvRows(rows)
+}
+
+function layoutCheckScope(
+  check: LayoutCheck,
+  issueScope: LayoutIssueScope,
+  query: string,
+  minimum: number,
+  reviewFilter: LayoutIssueReviewFilter,
+  t: (key: keyof typeof labels) => string,
+) {
+  return [
+    t(`report_${issueScope}`),
+    query && t('report_query').replace('{query}', () => query),
+    reviewFilter !== 'all' && t(`review_${reviewFilter}`),
+    minimum > 0 &&
+      t(check === 'crop' ? 'report_minimum_crop' : 'report_minimum_px').replace(
+        '{amount}',
+        String(minimum),
+      ),
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+function layoutCheckText(
+  check: LayoutCheck,
+  scope: string,
+  panes: readonly ExportPane[],
+  t: (key: keyof typeof labels) => string,
+) {
+  const unit = check === 'crop' ? '%' : ' px'
+  return formatDeviceReviewText(
+    `${t('layout_title')} · ${t(check === 'overflow' ? 'horizontal' : check)}`,
+    scope,
+    panes.map(
+      ({ label, summary, entries, reviewedIds, otherAmounts, compareOverlapPartners, report }) => ({
+        heading: label,
+        summary: report
+          ? `${summary} · ${t(entries.length === 1 ? 'copy_included_one' : 'copy_included').replace('{count}', String(entries.length))}`
+          : summary,
+        findings: entries.map((target) => {
+          const amount = measuredAmount(check, target.excess)
+          const other = otherAmounts?.get(target.id)
+          return [
+            target.name,
+            target.context,
+            `${t(`report_${check}_amount`).replace(/ \((?:px|%)\)$/, '')} ${amount}${unit}`,
+            target.size && (check === 'touch' || check === 'overlap')
+              ? formatDimensions(target.size)
+              : '',
+            finding(target, t),
+            compareOverlapPartners
+              ? t('overlap_changed')
+              : comparedAmount(
+                  t(check === 'crop' ? 'compared_crop_amount' : 'compared_amount'),
+                  amount,
+                  other,
+                ),
+            t(reviewedIds.has(target.id) ? 'review_reviewed' : 'review_pending'),
+          ]
+        }),
+      }),
+    ),
+  )
 }
 
 const css = `
@@ -649,7 +895,12 @@ const css = `
   margin-block-start:-12px;padding-block:12px 6px;
 }
 .sigil-compare-overflow header button {flex:none;}
-.sigil-compare-overflow-header-actions {display:flex;gap:4px;}
+.sigil-compare-overflow-header-actions {display:flex;flex:0 0 auto;flex-wrap:wrap;justify-content:flex-end;gap:4px;max-inline-size:100%;}
+.sigil-compare-overflow .sigil-compare-copy-output {
+  box-sizing:border-box;inline-size:100%;max-inline-size:100%;min-block-size:7rem;resize:vertical;
+  margin-block-end:8px;padding:8px;color:inherit;background:var(--dc-well);border:1px solid var(--dc-line);
+  border-radius:6px;font:inherit;
+}
 .sigil-compare-overflow h2 {margin:0;font-size:1.125rem;line-height:1.2;overflow-wrap:anywhere;}
 @media(max-width:500px) {
   .sigil-compare-overflow[data-focused-touch] {scroll-padding-block-start:5.75rem;}
@@ -669,6 +920,13 @@ const css = `
 @media(max-width:500px) {.sigil-compare-checks {grid-template-columns:repeat(2,minmax(0,1fr));}}
 .sigil-compare-checks > button {min-block-size:44px;padding-inline:6px;overflow-wrap:anywhere;}
 .sigil-compare-checks > button[aria-pressed="true"] {background:var(--dc-well);border-color:var(--dc-accent);color:var(--dc-text);}
+.sigil-compare-results-jump {display:none;}
+@media(max-width:500px) {
+  .sigil-compare-results-jump:not([hidden]) {
+    display:block;inline-size:100%;min-block-size:44px;margin-block-end:8px;
+  }
+  .sigil-compare-checks > .sigil-compare-results-jump {margin-block-end:0;}
+}
 .sigil-compare-check-settings {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));
   column-gap:12px;row-gap:4px;align-items:end;margin-block-end:8px;}
 .sigil-compare-check-settings[hidden],.sigil-compare-check-settings [hidden] {display:none;}
@@ -676,19 +934,24 @@ const css = `
 .sigil-compare-check-settings select {width:100%;min-height:44px;font:inherit;line-height:1.2;}
 .sigil-compare-check-widths {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:6px;}
 .sigil-compare-check-widths button {min-block-size:44px;}
+.sigil-overflow-width-scan:not([hidden]) {display:flex;flex-wrap:wrap;gap:8px;margin-block-end:8px;}
+.sigil-overflow-scan-status {flex-basis:100%;margin:0;color:var(--dc-muted);}
+.sigil-overflow-scan-status:empty {display:none;}
 .sigil-overflow-search {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:4px 6px;margin-block-end:8px;}
 .sigil-overflow-search label,.sigil-overflow-search p {grid-column:1/-1;}
 .sigil-overflow-search p:empty,.sigil-overflow-search [hidden] {display:none;}
-.sigil-overflow-search input {
+.sigil-overflow-search input,.sigil-layout-minimum input {
   -webkit-appearance:none;appearance:none;box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:6px 8px;font:inherit;
   border:1px solid var(--dc-line);border-radius:6px;background:var(--dc-bg);color:var(--dc-text);
 }
-.sigil-overflow-search input:focus-visible {outline:2px solid var(--dc-accent);outline-offset:1px;}
+.sigil-overflow-search input:focus-visible,.sigil-layout-minimum input:focus-visible {outline:2px solid var(--dc-accent);outline-offset:1px;}
+.sigil-layout-minimum input[aria-invalid=true] {border-color:var(--sigil-color-danger,#c03d3d);}
+.sigil-layout-minimum p:empty {display:none;}
 .sigil-overflow-search input::placeholder {color:var(--dc-muted);}
 .sigil-overflow-search input::-webkit-search-cancel-button {-webkit-appearance:none;appearance:none;}
 .sigil-overflow-search button {min-inline-size:44px;min-block-size:44px;}
 .sigil-compare-overflow mark {background:var(--dc-accent);color:var(--dc-bg);}
-@media(pointer:coarse),(max-width:560px) {.sigil-overflow-search input {font-size:16px;}}
+@media(pointer:coarse),(max-width:560px) {.sigil-overflow-search input,.sigil-layout-minimum input {font-size:16px;}}
 .sigil-compare-overflow .sigil-compare-touch-guide {font-size:.875rem;margin-block:0 8px;}
 .sigil-compare-crop-load {min-block-size:44px;margin-block-end:8px;}
 .sigil-compare-overflow .sigil-compare-crop-status:empty {margin:0;}
@@ -703,17 +966,23 @@ const css = `
 .sigil-compare-overflow .sigil-overflow-locate {min-inline-size:44px;min-block-size:44px;}
 .sigil-overflow-row-actions {display:flex;gap:4px;}
 .sigil-overflow-row-actions button {min-block-size:44px;}
-.sigil-compare-overflow[data-check=touch] ul {gap:8px;}
-.sigil-compare-overflow[data-check=touch] li {
+.sigil-overflow-row-actions[data-review-actions] {flex-wrap:wrap;min-inline-size:0;justify-content:end;}
+.sigil-overflow-row-actions .sigil-overflow-mark {min-inline-size:44px;white-space:normal;overflow-wrap:anywhere;}
+.sigil-overflow-name .sigil-overflow-reviewed {color:var(--dc-text);font-weight:600;}
+.sigil-overflow-review-status:empty {display:none;}
+.sigil-overflow-container-trial {display:grid;align-content:center;gap:2px;max-inline-size:12rem;text-align:start;}
+.sigil-overflow-container-trial small {color:var(--dc-muted);overflow-wrap:anywhere;}
+.sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) ul {gap:8px;}
+.sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) li {
   border:1px solid var(--dc-line);border-radius:6px;padding:6px 8px;column-gap:12px;
 }
-.sigil-compare-overflow[data-check=touch] li > p {margin:0;color:var(--dc-text);}
-.sigil-compare-overflow[data-check=touch] .sigil-overflow-name > span {font-weight:600;}
-.sigil-compare-overflow[data-check=touch] .sigil-overflow-row-actions {gap:8px;}
+.sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) li > p {margin:0;color:var(--dc-text);}
+.sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) .sigil-overflow-name > span {font-weight:600;}
+.sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) .sigil-overflow-row-actions {gap:8px;}
 .sigil-compare-overflow .sigil-overflow-touch-edit {min-inline-size:44px;border-color:var(--dc-accent);}
 @media(max-width:500px) {
   .sigil-overflow-row-actions {grid-column:1 / -1;justify-content:end;}
-  .sigil-compare-overflow[data-check=touch] li > p {grid-column:1 / -1;}
+  .sigil-compare-overflow:is([data-check=touch],[data-check=spacing]) li > p {grid-column:1 / -1;}
 }
 .sigil-compare-overflow li > p {display:flex;justify-content:space-between;gap:6px;}
 .sigil-compare-overflow li small {color:var(--dc-muted);}
@@ -727,6 +996,10 @@ const css = `
 .sigil-overflow-review p {margin:0;}
 .sigil-overflow-review small {color:var(--dc-muted);font-variant-numeric:tabular-nums;}
 .sigil-overflow-review > button {min-inline-size:0;min-block-size:44px;white-space:normal;overflow-wrap:anywhere;}
+.sigil-compare-overflow .sigil-overflow-review > [data-next-gap] {
+  background:var(--dc-accent);color:var(--dc-bg);border-color:var(--dc-accent);
+}
+.sigil-compare-overflow .sigil-overflow-review > [data-next-gap]:focus-visible {outline-color:var(--dc-bg);}
 .sigil-overflow-path {overflow-wrap:anywhere;}
 .sigil-compare-overflow .sigil-overlap-partners {grid-column:1/-1;min-inline-size:0;margin:0;}
 .sigil-overlap-partners dl {margin:4px 0 0;}
@@ -742,6 +1015,8 @@ const css = `
   .sigil-overlap-partners[data-compare] dd {justify-content:space-between;}
 }
 @media(max-width:420px) {
+  .sigil-compare-overflow li[data-container-trial] {grid-template-columns:minmax(0,1fr);}
+  .sigil-compare-overflow li[data-container-trial] .sigil-overflow-row-actions {flex-wrap:wrap;}
   .sigil-compare-overflow li[data-context] > button:not(.sigil-overflow-locate),
   .sigil-compare-overflow li[data-context] > p {
     display:grid;grid-template-columns:minmax(0,1fr);gap:2px;
@@ -759,6 +1034,8 @@ const css = `
 .sigil-wrap-results td small {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;
   color:var(--dc-muted);margin-block-start:4px;}
 .sigil-wrap-results td button {min-block-size:44px;text-align:start;max-inline-size:100%;overflow-wrap:anywhere;}
+.sigil-wrap-results .sigil-overflow-mark {margin-block-start:4px;min-inline-size:44px;}
+.sigil-wrap-results .sigil-overflow-reviewed {color:var(--dc-text);font-weight:600;}
 .sigil-wrap-results td:not(:first-child) {font-variant-numeric:tabular-nums;}
 .sigil-compare-overflow .sigil-wrap-status:empty {margin:0;}
 .sigil-wrap-review-panes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-block:4px;}
@@ -773,11 +1050,18 @@ export type LayoutReportRows = Readonly<Partial<Record<number | 'text', number>>
 export function openCompareOverflow(options: {
   mount: HTMLElement
   i18n?: I18n
+  pageTitle?: string
   initialCheck: LayoutReportView
   focusTouchTargets?: boolean
   initialFocus?: IssueRef & { partnerId?: string }
   query?: string
   onQueryChange(query: string): void
+  minimums: LayoutIssueMinimums
+  onMinimumChange(check: LayoutCheck, amount: number): void
+  issueMarks?: ReturnType<typeof createLayoutIssueMarks>
+  reviewFilter?: LayoutIssueReviewFilter
+  onReviewFilterChange?(filter: LayoutIssueReviewFilter): void
+  onReviewMarksChange?(): void
   expandedRows(group: keyof LayoutReportRows): number
   onExpandRows(group: keyof LayoutReportRows, count: number): void
   read(check: LayoutCheck): readonly OverflowPane[]
@@ -795,6 +1079,9 @@ export function openCompareOverflow(options: {
   pendingCropImages?(loadLazy: boolean): readonly HTMLImageElement[]
   onTryCrop?(issue: LayoutIssue, origin: HTMLButtonElement): boolean
   allowTextWrapTrial?: boolean
+  allowMaxWidthTrial?: boolean
+  allowOverflowTrial?: boolean
+  allowTouchGapTrial?: boolean
   onCheckChange(check: LayoutReportView): void
   issueScope: LayoutIssueScope
   onFilterChange(scope: LayoutIssueScope): void
@@ -803,15 +1090,17 @@ export function openCompareOverflow(options: {
     select(breakpoint?: ResponsiveBreakpoint): void
   }
   onOpenWidthPairs?(trigger: HTMLButtonElement): void
+  onScanWidths?(check: LayoutCheck | 'overview', trigger: HTMLButtonElement): boolean
   review?(): LayoutCheckReview | undefined
   onReturnToPageReview?(): void
   onClose(target?: LayoutAction): void
 }): {
   close(): void
-  recheck(focusReview?: boolean | 'preserve'): void
+  recheck(focusReview?: boolean | 'preserve', loadLazy?: boolean): void
+  showCheck(check: LayoutCheck): void
   textSelection(id: string): TextDifferenceSelection | undefined
 } {
-  const { mount, i18n } = options
+  const { mount, i18n, pageTitle } = options
   const doc = mount.ownerDocument
   const focusedTouch =
     options.focusTouchTargets ??
@@ -830,26 +1119,34 @@ export function openCompareOverflow(options: {
   dismiss.type = 'button'
   const download = doc.createElement('button')
   download.type = 'button'
+  const copy = doc.createElement('button')
+  copy.type = 'button'
   const headerActions = doc.createElement('div')
   headerActions.className = 'sigil-compare-overflow-header-actions'
-  headerActions.append(download, dismiss)
+  headerActions.append(copy, download, dismiss)
   header.append(title, headerActions)
   const downloadStatus = doc.createElement('p')
   downloadStatus.className = 'sigil-compare-download-status'
   downloadStatus.setAttribute('role', 'status')
+  const copyOutput = doc.createElement('textarea')
+  copyOutput.className = 'sigil-compare-copy-output'
+  copyOutput.dir = 'auto'
+  copyOutput.readOnly = true
+  copyOutput.hidden = true
   const choices = doc.createElement('div')
   choices.className = 'sigil-compare-checks'
   choices.setAttribute('role', 'group')
   choices.setAttribute('aria-labelledby', title.id)
-  const checkButtons = (['overflow', 'clipping', 'touch', 'overlap', 'crop', 'wrap'] as const).map(
-    (kind) => {
-      const control = doc.createElement('button')
-      control.type = 'button'
-      control.addEventListener('click', () => select(kind))
-      choices.append(control)
-      return { kind, control }
-    },
-  )
+  const availableChecks = focusedTouch
+    ? (['touch', 'spacing'] as const)
+    : ([...layoutChecks, 'wrap'] as const)
+  const checkButtons = availableChecks.map((kind) => {
+    const control = doc.createElement('button')
+    control.type = 'button'
+    control.addEventListener('click', () => select(kind))
+    choices.append(control)
+    return { kind, control }
+  })
   const measurementGuide = doc.createElement('p')
   measurementGuide.className = 'sigil-compare-touch-guide'
   const cropLoad = doc.createElement('button')
@@ -880,6 +1177,18 @@ export function openCompareOverflow(options: {
   sizePairs.setAttribute('aria-haspopup', 'dialog')
   sizePairs.addEventListener('click', () => options.onOpenWidthPairs?.(sizePairs))
   widthOptions.append(widthLabel, sizePairs)
+  const scanAction = doc.createElement('div')
+  scanAction.className = 'sigil-overflow-width-scan'
+  const scanWidths = doc.createElement('button')
+  scanWidths.type = 'button'
+  scanWidths.setAttribute('aria-haspopup', 'dialog')
+  const scanOverview = doc.createElement('button')
+  scanOverview.type = 'button'
+  scanOverview.setAttribute('aria-haspopup', 'dialog')
+  const scanStatus = doc.createElement('p')
+  scanStatus.className = 'sigil-overflow-scan-status'
+  scanStatus.setAttribute('role', 'status')
+  scanAction.append(scanWidths, scanOverview, scanStatus)
   const filter = doc.createElement('label')
   const filterName = doc.createElement('span')
   const issueScopeControl = doc.createElement('select')
@@ -891,6 +1200,36 @@ export function openCompareOverflow(options: {
   })
   let requestedScope = options.issueScope
   filter.append(filterName, issueScopeControl)
+  const reviewFilter = doc.createElement('label')
+  const reviewFilterName = doc.createElement('span')
+  const reviewSelect = doc.createElement('select')
+  const reviewOptions = (['all', 'pending', 'reviewed'] as const).map((filter) => {
+    const option = doc.createElement('option')
+    option.value = filter
+    reviewSelect.append(option)
+    return { filter, option }
+  })
+  let requestedReview = options.reviewFilter ?? 'all'
+  const issueMarks = options.issueMarks ?? createLayoutIssueMarks()
+  reviewFilter.append(reviewFilterName, reviewSelect)
+  let minimums = options.minimums
+  const minimumField = doc.createElement('div')
+  minimumField.className = 'sigil-layout-minimum'
+  const minimumLabel = doc.createElement('label')
+  const minimumName = doc.createElement('span')
+  const minimumInput = doc.createElement('input')
+  minimumInput.type = 'number'
+  minimumInput.min = '0'
+  minimumInput.step = 'any'
+  minimumInput.inputMode = 'decimal'
+  minimumInput.placeholder = '0'
+  const minimumError = doc.createElement('p')
+  minimumError.id = title.id + '-minimum-error'
+  minimumError.setAttribute('role', 'status')
+  minimumInput.setAttribute('aria-describedby', minimumError.id)
+  minimumLabel.append(minimumName, minimumInput)
+  minimumField.append(minimumLabel, minimumError)
+  let minimumErrorMessage = ''
   const textMetricLabel = doc.createElement('label')
   const textMetricName = doc.createElement('span')
   const textMetricControl = doc.createElement('select')
@@ -902,7 +1241,7 @@ export function openCompareOverflow(options: {
   })
   let textMetric = options.textMetric
   textMetricLabel.append(textMetricName, textMetricControl)
-  settings.append(widthOptions, filter, textMetricLabel)
+  settings.append(widthOptions, filter, minimumField, reviewFilter, textMetricLabel)
   const comparisonOptions = focusedTouch ? doc.createElement('details') : undefined
   const comparisonSummary = doc.createElement('summary')
   comparisonOptions?.append(comparisonSummary, settings)
@@ -919,17 +1258,43 @@ export function openCompareOverflow(options: {
   clearSearch.textContent = '×'
   const found = doc.createElement('p')
   found.setAttribute('role', 'status')
+  const reviewStatus = doc.createElement('p')
+  reviewStatus.className = 'sigil-overflow-review-status'
+  reviewStatus.setAttribute('role', 'status')
   searchBar.append(searchLabel, search, clearSearch, found)
   const reports = doc.createElement('div')
   reports.id = title.id + '-reports'
+  const jumpToResults = doc.createElement('button')
+  jumpToResults.className = 'sigil-compare-results-jump'
+  jumpToResults.type = 'button'
+  jumpToResults.setAttribute('aria-controls', reports.id)
+  jumpToResults.addEventListener('click', () => {
+    if (activeCheck === 'wrap') {
+      const target = reviewFocus ?? firstResult
+      if (!target) return
+      target.focus({ preventScroll: true })
+      ;(reviewFocus ?? reports.querySelector('table') ?? target).scrollIntoView({ block: 'start' })
+      return
+    }
+    const heading = reports.querySelector('h3')
+    if (!heading) return
+    heading.tabIndex = -1
+    heading.focus({ preventScroll: true })
+    heading.scrollIntoView({ block: 'start' })
+  })
   search.setAttribute('aria-controls', reports.id)
+  minimumInput.setAttribute('aria-controls', reports.id)
   dialog.append(
     style,
     header,
     downloadStatus,
-    ...(focusedTouch ? [] : [choices]),
+    copyOutput,
+    choices,
+    jumpToResults,
     comparisonOptions ?? settings,
+    scanAction,
     searchBar,
+    reviewStatus,
     measurementGuide,
     cropLoad,
     cropStatus,
@@ -941,9 +1306,13 @@ export function openCompareOverflow(options: {
   let closed = false
   let reviewFocus: HTMLElement | undefined
   let resultFocus: HTMLButtonElement | undefined
+  let nextMarkFocus: { side: number; index: number } | undefined
+  let nextTextMarkIndex: number | undefined
   let initialFocus = options.initialFocus
   let firstResult: HTMLButtonElement | undefined
   let downloadReport: (() => void) | undefined
+  let copyReport: { create(): string; t(key: keyof typeof labels): string } | undefined
+  let copying = false
   let measured: readonly OverflowPane[] = []
   let wrapping: ReturnType<typeof compareTextWrapping>
   let selectTextResult: ((id: string) => TextDifferenceSelection | undefined) | undefined
@@ -958,6 +1327,7 @@ export function openCompareOverflow(options: {
   }
   function measure(loadLazy = false) {
     stopLoadingCrop()
+    reviewStatus.textContent = ''
     const win = doc.defaultView
     if (activeCheck === 'crop' && win) {
       const images = options.pendingCropImages?.(loadLazy) ?? []
@@ -993,7 +1363,7 @@ export function openCompareOverflow(options: {
     check: LayoutCheck,
     pair?: OverlapSelection,
   ): LayoutIssue {
-    const { id, name, context, excess, cause, editable, relatedId, relatedName } = target
+    const { id, name, context, excess, cause, editable, relatedId, relatedName, gap } = target
     return {
       side: pane.side,
       id,
@@ -1003,12 +1373,20 @@ export function openCompareOverflow(options: {
       cause,
       relatedId: pair?.origin.id ?? relatedId,
       relatedName: pair?.name ?? relatedName,
+      gap,
       overlapSize: pair?.size ?? (check === 'overlap' ? target.size : undefined),
       overlapOrigin: pair?.origin,
       editable,
+      overflowContainer: target.overflowContainer,
+      touchContainer: target.touchContainer,
       check,
       paneExcess: pane.report!.excess,
     }
+  }
+
+  function gapTrialContainer(check: LayoutCheck, target: OverflowTarget) {
+    if (options.allowTouchGapTrial && check === 'spacing' && target.editable)
+      return target.touchContainer
   }
 
   function locate(
@@ -1056,15 +1434,29 @@ export function openCompareOverflow(options: {
       )
     const clips = check === 'clipping'
     const touch = check === 'touch'
+    const spacing = check === 'spacing'
+    const touchReport = touch || spacing
     const overlaps = check === 'overlap'
     const crops = check === 'crop'
     const wraps = check === 'wrap'
+    const savedMinimum = wraps ? 0 : (minimums[check] ?? 0)
+    const minimum =
+      Number.isFinite(savedMinimum) && savedMinimum > 0 && (!crops || savedMinimum <= 100)
+        ? savedMinimum
+        : 0
     dialog.dataset.check = check
-    title.textContent = t(focusedTouch ? 'touch' : 'layout_title')
+    title.textContent = t(focusedTouch ? (spacing ? 'spacing' : 'touch') : 'layout_title')
     dismiss.textContent = t(options.onReturnToPageReview ? 'return_page_review' : 'close')
     download.textContent = t('download_short')
     download.title = t('download')
     download.setAttribute('aria-label', download.title)
+    copy.textContent = t('copy_short')
+    copy.title = t('copy_report')
+    copy.setAttribute('aria-label', copy.title)
+    copyOutput.setAttribute('aria-label', t('copy_output'))
+    const returnFromCopy = doc.activeElement === copyOutput
+    copyOutput.hidden = true
+    copyOutput.value = ''
     downloadStatus.textContent = ''
     const query = search.value.trim()
     const searchTerms = parseViewportSearch(query)
@@ -1078,14 +1470,20 @@ export function openCompareOverflow(options: {
       control.textContent = t(kind === 'overflow' ? 'horizontal' : kind)
       control.setAttribute('aria-pressed', String(kind === check))
     }
-    measurementGuide.hidden = !touch && !overlaps && !crops
+    measurementGuide.hidden = !touchReport && !overlaps && !crops
+    jumpToResults.hidden = !touchReport || focusedTouch
+    jumpToResults.textContent = t('touch_results')
+    if (wraps && jumpToResults.parentElement !== choices) choices.append(jumpToResults)
+    if (!wraps && jumpToResults.parentElement === choices) choices.after(jumpToResults)
     measurementGuide.textContent = touch
       ? t('touch_guide').replaceAll('{size}', String(TOUCH_TARGET_SIZE))
-      : overlaps
-        ? t('overlap_guide')
-        : crops
-          ? t('crop_guide')
-          : ''
+      : spacing
+        ? t('spacing_guide').replace('{size}', String(TOUCH_TARGET_GAP))
+        : overlaps
+          ? t('overlap_guide')
+          : crops
+            ? t('crop_guide')
+            : ''
     if (remeasure) {
       if (wraps)
         wrapping = compareTextWrapping(options.readWrapping?.(textMetric) ?? [], textMetric)
@@ -1141,16 +1539,56 @@ export function openCompareOverflow(options: {
           .replace('{second}', String(secondWidth)),
       )
     else sizePairs.removeAttribute('aria-description')
+    const canScan = check !== 'wrap' && !!options.onScanWidths && hasReport
+    const canScanOverview = !focusedTouch && !!options.onScanWidths
+    scanAction.hidden = !canScan && !canScanOverview
+    scanWidths.hidden = !canScan
+    scanWidths.textContent = t('scan_widths')
+    scanWidths.onclick = canScan
+      ? () => {
+          scanStatus.textContent = options.onScanWidths?.(check, scanWidths)
+            ? ''
+            : t('scan_unavailable')
+        }
+      : null
+    scanOverview.hidden = !canScanOverview
+    scanOverview.textContent = t('scan_overview')
+    scanOverview.onclick = canScanOverview
+      ? () => {
+          scanStatus.textContent = options.onScanWidths?.('overview', scanOverview)
+            ? ''
+            : t('scan_unavailable')
+        }
+      : null
+    if (scanAction.hidden) scanStatus.textContent = ''
     widthOptions.hidden = widthLabel.hidden && !hasWidthPairs
     filter.hidden = wraps || !canCompare
+    minimumField.hidden = wraps || !hasReport
+    reviewFilter.hidden = wraps ? !wrapping : !hasReport
     textMetricLabel.hidden = !wraps || !canCompare
-    settings.hidden = widthOptions.hidden && filter.hidden && textMetricLabel.hidden
+    settings.hidden =
+      widthOptions.hidden &&
+      filter.hidden &&
+      minimumField.hidden &&
+      reviewFilter.hidden &&
+      textMetricLabel.hidden
     if (comparisonOptions) {
       comparisonOptions.hidden = settings.hidden
       comparisonSummary.textContent = t('comparison_options')
     }
     widthName.textContent = t('breakpoint')
     filterName.textContent = t('issue_scope')
+    reviewFilterName.textContent = t('issue_review')
+    reviewSelect.value = requestedReview
+    minimumName.textContent = t(crops ? 'minimum_crop' : 'minimum_px')
+    minimumErrorMessage = t('minimum_invalid')
+    if (crops) minimumInput.max = '100'
+    else minimumInput.removeAttribute('max')
+    if (minimumInput.dataset.check !== check || doc.activeElement !== minimumInput) {
+      minimumInput.dataset.check = check
+      minimumInput.value = minimum > 0 ? String(minimum) : ''
+    }
+    showMinimumError(!minimumInput.validity.valid)
     textMetricName.textContent = t('wrap_metric')
     for (const { metric, option } of metricOptions) option.textContent = t(`wrap_metric_${metric}`)
     textMetricControl.value = textMetric
@@ -1177,6 +1615,21 @@ export function openCompareOverflow(options: {
           }
         : undefined
     }
+    function prepareCopy(create?: () => string) {
+      copy.disabled = !create
+      copyReport = create ? { create, t } : undefined
+      if (returnFromCopy) (copy.disabled ? dismiss : copy).focus({ preventScroll: true })
+    }
+    const copyScope = (scope: string) =>
+      [pageTitle && t('copy_page').replace('{title}', () => pageTitle), scope]
+        .filter(Boolean)
+        .join(' · ')
+    function updateReviewOptions(counts: Record<LayoutIssueReviewFilter, number>) {
+      for (const { filter, option } of reviewOptions) {
+        const label = t(wraps && filter === 'all' ? 'review_all_text' : `review_${filter}`)
+        option.textContent = `${label} (${counts[filter]})`
+      }
+    }
     if (wraps) {
       const report = renderTextWrapReport({
         mount: reports,
@@ -1189,18 +1642,42 @@ export function openCompareOverflow(options: {
         expandedRows: options.expandedRows('text'),
         onExpandRows: (count) => options.onExpandRows('text', count),
         onCompare: options.onCompareWrap,
+        reviewProgress: {
+          marks: issueMarks,
+          filter: requestedReview,
+          nextIndex: nextTextMarkIndex,
+          label: t,
+          onToggle(index, name, marked) {
+            options.onReviewMarksChange?.()
+            nextTextMarkIndex = index
+            render(false)
+            reviewStatus.textContent = t(marked ? 'review_marked' : 'review_reopened').replace(
+              '{name}',
+              () => name,
+            )
+          },
+        },
       })
+      if (report.reviewCounts) updateReviewOptions(report.reviewCounts)
       firstResult = report.firstResult
       reviewFocus = report.reviewFocus
+      jumpToResults.hidden = !firstResult && !reviewFocus
       selectTextResult = report.selectionFor
       if (found.textContent !== (report.found ?? '')) found.textContent = report.found ?? ''
-      const filename =
-        textMetric === 'fontSize'
-          ? 'font-size'
-          : textMetric === 'lineHeight'
-            ? 'line-height'
-            : 'wrap'
+      const filename = textMetric === 'lines' ? 'wrap' : typographyProperties[textMetric]
       prepareDownload(report.download, `sigil-layout-${filename}.tsv`)
+      const copyText = report.copyText
+      const scope = [
+        query && t('report_query').replace('{query}', () => query),
+        requestedReview !== 'all' && t(`review_${requestedReview}`),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      prepareCopy(copyText && (() => copyText(copyScope(scope))))
+      if (nextTextMarkIndex !== undefined) {
+        nextTextMarkIndex = undefined
+        ;(report.markFocus ?? reviewSelect).focus()
+      }
       return
     }
     const issueCheck: LayoutCheck = check
@@ -1236,6 +1713,8 @@ export function openCompareOverflow(options: {
       ? panes.map(({ report }) => report?.targets.find(({ id }) => id === review.id))
       : []
     const exportPanes: ExportPane[] = []
+    const reviewCounts = { all: 0, pending: 0, reviewed: 0 }
+    const markButtons: { side: number; index: number; control: HTMLButtonElement }[] = []
     let continuation: { recheck: HTMLElement; before: HTMLElement | null } | undefined
     let matches = 0
     reports.replaceChildren()
@@ -1248,10 +1727,10 @@ export function openCompareOverflow(options: {
       group.setAttribute('aria-labelledby', heading.id)
       const summary = doc.createElement('p')
       if (!report) summary.textContent = t('unavailable')
-      else if (touch || overlaps || crops) {
+      else if (touchReport || overlaps || crops) {
         const count = report.targets.length
         summary.textContent = t(
-          `${touch ? 'touch' : overlaps ? 'overlap' : 'crop'}_${count ? 'count' : report.checked ? 'pass' : 'empty'}`,
+          `${touch ? 'touch' : spacing ? 'spacing' : overlaps ? 'overlap' : 'crop'}_${count ? 'count' : report.checked ? 'pass' : 'empty'}`,
         )
           .replace('{count}', String(count))
           .replace('{checked}', String(report.checked ?? 0))
@@ -1303,8 +1782,18 @@ export function openCompareOverflow(options: {
             return otherAmount !== measuredAmount(check, excess)
           })
         : targets
-      const inViewports = sizeTerms.every((term) => matchesViewportTerm(term, pane)) ? scope : []
-      const matching = issueTerms.length
+      const byAmount =
+        minimum > 0
+          ? scope.filter(
+              ({ id, excess }) =>
+                Math.max(
+                  measuredAmount(check, excess),
+                  issueScope === 'different' ? (otherAmounts?.get(id) ?? 0) : 0,
+                ) >= minimum,
+            )
+          : scope
+      const inViewports = sizeTerms.every((term) => matchesViewportTerm(term, pane)) ? byAmount : []
+      const searchMatches = issueTerms.length
         ? inViewports.filter((target) => {
             const { id, name, cause, context } = target
             const text = normalizeSearchText(
@@ -1336,6 +1825,24 @@ export function openCompareOverflow(options: {
             return true
           })
         : inViewports
+      const reviewedIds = new Set(
+        searchMatches
+          .filter((target) =>
+            issueMarks.has(reviewIdentity(check, pane, target), () =>
+              reviewMeasurement(check, pane, target),
+            ),
+          )
+          .map(({ id }) => id),
+      )
+      reviewCounts.all += searchMatches.length
+      reviewCounts.reviewed += reviewedIds.size
+      reviewCounts.pending += searchMatches.length - reviewedIds.size
+      const matching =
+        requestedReview === 'all'
+          ? searchMatches
+          : searchMatches.filter(
+              ({ id }) => reviewedIds.has(id) === (requestedReview === 'reviewed'),
+            )
       matches += matching.length
       const entries =
         editedHere && remaining && matching.includes(remaining)
@@ -1352,6 +1859,7 @@ export function openCompareOverflow(options: {
         remaining,
         otherAmounts: issueScope === 'different' ? otherAmounts : undefined,
         compareOverlapPartners: !!overlapChanges,
+        reviewedIds,
       })
       if (editedHere && review) {
         const recheck = doc.createElement('div')
@@ -1363,7 +1871,9 @@ export function openCompareOverflow(options: {
         name.textContent = remaining?.name ?? review.name
         const state = doc.createElement('p')
         const outcome = remaining ? 'remaining' : 'cleared'
-        const measuredNow = crops ? report?.measuredCropIds?.has(review.id) : !!report
+        const touchPair = spacingRecheck(pane, review, t)
+        const measuredNow =
+          touchPair?.measured ?? (crops ? report?.measuredCropIds?.has(review.id) : !!report)
         const pair = readOverlapRecheck(pane, review)
         state.textContent = pair
           ? pair.measured && !pair.size && !remaining
@@ -1376,7 +1886,9 @@ export function openCompareOverflow(options: {
                   ? crops
                     ? 'crop_hidden_measurement'
                     : 'unavailable'
-                  : `${prefix}${outcome}`,
+                  : remaining && touchPair?.shortfall === 0
+                    ? 'spacing_pair_cleared'
+                    : `${prefix}${outcome}`,
             )
         recheck.append(name)
         const context = remaining?.context ?? review.context
@@ -1392,6 +1904,11 @@ export function openCompareOverflow(options: {
           recheck.append(partner)
         }
         recheck.append(state)
+        if (touchPair) {
+          const detail = doc.createElement('small')
+          detail.textContent = touchPair.text
+          recheck.append(detail)
+        }
         const shifted = focusChange(review, side, t)
         if (shifted) {
           const point = doc.createElement('small')
@@ -1410,7 +1927,7 @@ export function openCompareOverflow(options: {
             detail.textContent = t('overlap_other_count').replace('{count}', String(otherCount))
             recheck.append(detail)
           }
-        } else if (remaining || (crops && measuredNow)) {
+        } else if (!touchPair && (remaining || (crops && measuredNow))) {
           const difference = doc.createElement('small')
           const after = remaining?.excess ?? 0
           difference.textContent =
@@ -1421,7 +1938,7 @@ export function openCompareOverflow(options: {
         }
         if (
           report &&
-          ((!review.cropFocus && !pair) ||
+          ((!review.cropFocus && !pair && !touchPair) ||
             measurement(report.excess) !== measurement(review.paneExcess))
         ) {
           const difference = doc.createElement('small')
@@ -1432,7 +1949,11 @@ export function openCompareOverflow(options: {
           child.id = heading.id + '-recheck-' + index
           return child.id
         })
-        const resolved = pair ? pair.measured && !pair.size : measuredNow && !remaining
+        const resolved = pair
+          ? pair.measured && !pair.size
+          : touchPair
+            ? touchPair.shortfall === 0
+            : measuredNow && !remaining
         if (!crops && resolved) continuation = { recheck, before: null }
         const other = panes[1 - index]
         if (other) {
@@ -1444,11 +1965,15 @@ export function openCompareOverflow(options: {
           caption.textContent = t('other_recheck') + ' · ' + other.label
           const result = doc.createElement('p')
           const otherPair = readOverlapRecheck(other, review)
+          const otherTouchPair = spacingRecheck(other, review, t)
           result.id = caption.id + '-result'
           result.textContent = [
             otherPair
               ? otherOverlapRecheckFinding(otherPair, t)
-              : otherRecheckFinding(check, other, review.id, otherTarget, t),
+              : otherTouchPair && !otherTarget
+                ? ''
+                : otherRecheckFinding(check, other, review.id, otherTarget, t),
+            otherTouchPair?.text,
             focusChange(review, other.side, t),
           ]
             .filter(Boolean)
@@ -1618,7 +2143,7 @@ export function openCompareOverflow(options: {
       function appendBatch(start: number, focus: boolean, count = limit) {
         const end = Math.min(start + count, entries.length)
         let firstAction: HTMLButtonElement | undefined
-        for (const target of entries.slice(start, end)) {
+        for (const [offset, target] of entries.slice(start, end).entries()) {
           const { id, name, context, excess, editable, locatable, size } = target
           const row = doc.createElement('li')
           row.toggleAttribute('data-context', !!context)
@@ -1643,6 +2168,13 @@ export function openCompareOverflow(options: {
             information.append(path)
           }
           information.append(reason)
+          const reviewed = reviewedIds.has(id)
+          if (reviewed && requestedReview === 'all') {
+            const state = doc.createElement('small')
+            state.className = 'sigil-overflow-reviewed'
+            state.textContent = t('review_reviewed')
+            information.append(state)
+          }
           const comparison =
             !overlapChanges && issueScope === 'different'
               ? comparedAmount(
@@ -1659,20 +2191,40 @@ export function openCompareOverflow(options: {
           const amount = doc.createElement('small')
           amount.className = 'sigil-overflow-amount'
           amount.hidden = !!breakdown || (!!comparison && !size)
-          amount.textContent = size
-            ? formatDimensions(size)
-            : crops
-              ? spill(excess)
-              : '+' + Math.round(excess) + ' px'
+          amount.textContent =
+            target.gap !== undefined
+              ? t('spacing_gap').replace('{gap}', String(roundedTouchGap(target.gap)))
+              : size
+                ? formatDimensions(size)
+                : crops
+                  ? spill(excess)
+                  : '+' + Math.round(excess) + ' px'
           const tryCrop = crops && target.canTryFocus && options.onTryCrop
           const tryWrap =
             options.allowTextWrapTrial &&
             issueCheck === 'overflow' &&
             editable &&
             (target.cause === 'nowrap' || target.cause === 'text')
-          const rowActions = tryCrop || tryWrap || touch ? doc.createElement('div') : row
+          const tryWidth =
+            options.allowMaxWidthTrial &&
+            issueCheck === 'overflow' &&
+            editable &&
+            target.canTryMaxWidth
+          const overflowContainer =
+            options.allowOverflowTrial && issueCheck === 'overflow' && editable
+              ? target.overflowContainer
+              : undefined
+          const gapContainer = gapTrialContainer(issueCheck, target)
+          const container = overflowContainer ?? gapContainer
+          row.toggleAttribute('data-container-trial', !!container || !!tryWidth)
+          const canMark = requestedReview !== 'all'
+          const rowActions =
+            tryCrop || tryWrap || tryWidth || container || touchReport || canMark
+              ? doc.createElement('div')
+              : row
           if (rowActions !== row) rowActions.className = 'sigil-overflow-row-actions'
-          if (!editable || touch) {
+          if (canMark) rowActions.setAttribute('data-review-actions', '')
+          if (!editable || touchReport) {
             const text = doc.createElement('p')
             text.append(information, amount)
             row.append(text)
@@ -1683,11 +2235,14 @@ export function openCompareOverflow(options: {
             edit.title = t(crops ? 'edit_crop' : 'edit').replace('{name}', () => name)
             edit.setAttribute('aria-label', edit.title)
             const description = [reason.textContent]
-            if (!amount.hidden) description.push(size ? amount.textContent : spill(excess))
+            if (!amount.hidden)
+              description.push(
+                size || target.gap !== undefined ? amount.textContent : spill(excess),
+              )
             if (comparison) description.push(comparison)
             if (context) description.push(context)
             edit.setAttribute('aria-description', description.join(' · '))
-            if (touch) {
+            if (touchReport) {
               edit.className = 'sigil-overflow-touch-edit'
               edit.textContent = t('edit_short')
             } else edit.append(information, amount)
@@ -1695,7 +2250,7 @@ export function openCompareOverflow(options: {
               close({ action: 'edit', issue: issueFromTarget(target, pane, issueCheck) }),
             )
             firstAction ??= edit
-            if (touch) rowActions.append(edit)
+            if (touchReport) rowActions.append(edit)
             else row.append(edit)
           }
           if (tryCrop) {
@@ -1716,13 +2271,13 @@ export function openCompareOverflow(options: {
             firstAction ??= trial
             rowActions.append(trial)
           }
-          if (tryWrap) {
+          if (tryWrap || tryWidth) {
             const trial = doc.createElement('button')
             trial.type = 'button'
-            trial.textContent = t('try_wrap')
+            trial.textContent = t(tryWidth ? 'try_max_width' : 'try_wrap')
             trial.setAttribute(
               'aria-label',
-              t('try_wrap_for')
+              t(tryWidth ? 'try_max_width_for' : 'try_wrap_for')
                 .replace('{pane}', () => pane.label)
                 .replace('{name}', () => name),
             )
@@ -1731,7 +2286,42 @@ export function openCompareOverflow(options: {
               [findingText, context].filter(Boolean).join(' · '),
             )
             trial.addEventListener('click', () =>
-              close({ action: 'try-wrap', issue: issueFromTarget(target, pane, issueCheck) }),
+              close({
+                action: tryWidth ? 'try-max-width' : 'try-wrap',
+                issue: issueFromTarget(target, pane, issueCheck),
+              }),
+            )
+            rowActions.append(trial)
+          }
+          if (container) {
+            const trial = doc.createElement('button')
+            trial.type = 'button'
+            trial.className = 'sigil-overflow-container-trial'
+            const targetName = doc.createElement('small')
+            targetName.textContent = container.name
+            trial.append(t(gapContainer ? 'try_touch_gap' : 'try_overflow'), targetName)
+            trial.setAttribute(
+              'aria-label',
+              t(gapContainer ? 'try_touch_gap_for' : 'try_overflow_for')
+                .replace('{pane}', () => pane.label)
+                .replace('{name}', () => container.name),
+            )
+            trial.setAttribute(
+              'aria-description',
+              [
+                gapContainer
+                  ? finding(target, t)
+                  : t('overflow_source').replace('{name}', () => name),
+                context,
+              ]
+                .filter(Boolean)
+                .join(' · '),
+            )
+            trial.addEventListener('click', () =>
+              close({
+                action: gapContainer ? 'try-touch-gap' : 'try-overflow',
+                issue: issueFromTarget(target, pane, issueCheck),
+              }),
             )
             rowActions.append(trial)
           }
@@ -1747,6 +2337,33 @@ export function openCompareOverflow(options: {
             firstAction ??= control
             rowActions.append(control)
             if (focusIndex >= 0 && entries[focusIndex]?.id === id) resultFocus = control
+          }
+          if (canMark) {
+            const control = doc.createElement('button')
+            control.type = 'button'
+            control.className = 'sigil-overflow-mark'
+            control.textContent = t(reviewed ? 'reopen_review' : 'mark_reviewed')
+            control.setAttribute(
+              'aria-label',
+              t(reviewed ? 'reopen_review_for' : 'mark_reviewed_for').replace('{name}', () => name),
+            )
+            if (context) control.setAttribute('aria-description', context)
+            const index = start + offset
+            control.addEventListener('click', () => {
+              const marked = issueMarks.toggle(reviewIdentity(issueCheck, pane, target), () =>
+                reviewMeasurement(issueCheck, pane, target),
+              )
+              options.onReviewMarksChange?.()
+              nextMarkFocus = { side, index }
+              render(false)
+              reviewStatus.textContent = t(marked ? 'review_marked' : 'review_reopened').replace(
+                '{name}',
+                () => name,
+              )
+            })
+            markButtons.push({ side, index, control })
+            firstAction ??= control
+            rowActions.append(control)
           }
           if (rowActions !== row && rowActions.childElementCount) row.append(rowActions)
           const partners = overlapDetails(target)
@@ -1770,50 +2387,103 @@ export function openCompareOverflow(options: {
     if (continuation && review) {
       const editedPane = exportPanes.find(({ side }) => side === review.side)
       const otherPane = exportPanes.find(({ side }) => side !== review.side)
-      const localIssue = editedPane?.entries.find(({ editable }) => editable)
+      const nextTrial = (pane?: ExportPane) =>
+        spacing && options.allowTouchGapTrial
+          ? pane?.entries.find((target) => gapTrialContainer(check, target))
+          : undefined
+      const localIssue =
+        nextTrial(editedPane) ?? editedPane?.entries.find(({ editable }) => editable)
       const nextPane = localIssue ? editedPane : otherPane
       const nextIssue =
-        localIssue ?? otherPane?.entries.find(({ editable, id }) => editable && id !== review.id)
+        localIssue ??
+        nextTrial(otherPane) ??
+        otherPane?.entries.find(({ editable, id }) => editable && id !== review.id)
       if (nextPane && nextIssue) {
         const editNext = doc.createElement('button')
         editNext.type = 'button'
+        const canTryGap = !!gapTrialContainer(check, nextIssue) && !!nextIssue.relatedName
+        editNext.toggleAttribute('data-next-gap', canTryGap)
         const nextOverlap =
           review.overlapPair && localIssue?.id === review.id ? localIssue.relatedName : undefined
-        editNext.textContent = t(
-          nextOverlap
-            ? 'edit_next_overlap'
-            : localIssue
-              ? touch
-                ? 'edit_next_touch'
-                : 'edit_next'
-              : 'edit_next_other',
-        ).replace(/\{(pane|name)\}/g, (_, key: string) =>
-          key === 'pane' ? nextPane.label : (nextOverlap ?? nextIssue.name),
+        const editLabel = nextOverlap
+          ? 'edit_next_overlap'
+          : localIssue
+            ? touch
+              ? 'edit_next_touch'
+              : 'edit_next'
+            : 'edit_next_other'
+        const gapLabel = localIssue ? 'try_next_gap' : 'try_next_gap_other'
+        editNext.textContent = t(canTryGap ? gapLabel : editLabel).replace(
+          /\{(pane|name|partner)\}/g,
+          (_, key: string) => {
+            if (key === 'pane') return nextPane.label
+            if (key === 'partner') return nextIssue.relatedName ?? ''
+            return nextOverlap ?? nextIssue.name
+          },
         )
-        if (nextIssue.context) editNext.setAttribute('aria-description', nextIssue.context)
+        const description = [canTryGap ? finding(nextIssue, t) : '', nextIssue.context]
+          .filter(Boolean)
+          .join(' · ')
+        if (description) editNext.setAttribute('aria-description', description)
         editNext.addEventListener('click', () =>
-          close({ action: 'edit', issue: issueFromTarget(nextIssue, nextPane, check) }),
+          close({
+            action: canTryGap ? 'try-touch-gap' : 'edit',
+            issue: issueFromTarget(nextIssue, nextPane, check),
+          }),
         )
         continuation.recheck.insertBefore(editNext, continuation.before)
       }
     }
+    updateReviewOptions(reviewCounts)
+    if (nextMarkFocus) {
+      const { side, index } = nextMarkFocus
+      nextMarkFocus = undefined
+      const samePane = markButtons.filter((item) => item.side === side)
+      const next = samePane.find((item) => item.index >= index) ?? samePane.at(-1) ?? markButtons[0]
+      ;(next?.control ?? reviewSelect).focus()
+    }
     const searchSummary =
-      (sizeTerms.length || issueTerms.length) && hasReport
+      (sizeTerms.length || issueTerms.length || minimum > 0 || requestedReview !== 'all') &&
+      hasReport
         ? matches
           ? matches === 1
             ? t('search_one')
             : t('search_count').replace('{count}', String(matches))
-          : t('search_empty')
+          : t(
+              requestedReview === 'pending'
+                ? 'no_pending_reviews'
+                : requestedReview === 'reviewed'
+                  ? 'no_reviewed_issues'
+                  : minimum > 0
+                    ? 'minimum_empty'
+                    : 'search_empty',
+            )
         : ''
     if (found.textContent !== searchSummary) found.textContent = searchSummary
     prepareDownload(
-      hasReport ? () => layoutCheckTsv(check, issueScope, query, exportPanes, t) : undefined,
+      hasReport
+        ? () => layoutCheckTsv(check, issueScope, query, minimum, requestedReview, exportPanes, t)
+        : undefined,
       `sigil-layout-${check}.tsv`,
+    )
+    prepareCopy(
+      hasReport
+        ? () =>
+            layoutCheckText(
+              issueCheck,
+              copyScope(
+                layoutCheckScope(issueCheck, issueScope, query, minimum, requestedReview, t),
+              ),
+              exportPanes,
+              t,
+            )
+        : undefined,
     )
   }
   const unsubscribe = subscribeLocale(i18n, () => {
     render()
-    if (doc.activeElement !== search) dismiss.focus({ preventScroll: true })
+    if (doc.activeElement !== search && doc.activeElement !== minimumInput)
+      dismiss.focus({ preventScroll: true })
   })
   function close(target?: LayoutAction) {
     if (closed) return
@@ -1829,11 +2499,15 @@ export function openCompareOverflow(options: {
     close()
     options.onReturnToPageReview?.()
   }
-  function select(next: LayoutReportView) {
+  function setActiveCheck(next: LayoutReportView) {
     if (activeCheck === next) return
     activeCheck = next
+    reviewStatus.textContent = ''
     options.onCheckChange(next)
-    measure()
+    return true
+  }
+  function select(next: LayoutReportView) {
+    if (setActiveCheck(next)) measure()
   }
   widths.addEventListener('change', () => {
     const next = breakpointOptions.find(({ breakpoint }) => breakpoint === widths.value)
@@ -1843,6 +2517,29 @@ export function openCompareOverflow(options: {
   issueScopeControl.addEventListener('change', () => {
     requestedScope = scopeOptions.find(({ option }) => option.selected)?.scope ?? 'all'
     options.onFilterChange(requestedScope)
+    render(false)
+  })
+  reviewSelect.addEventListener('change', () => {
+    requestedReview = reviewOptions.find(({ option }) => option.selected)?.filter ?? 'all'
+    reviewStatus.textContent = ''
+    options.onReviewFilterChange?.(requestedReview)
+    render(false)
+  })
+  function showMinimumError(invalid: boolean) {
+    minimumInput.setAttribute('aria-invalid', String(invalid))
+    if (minimumError.textContent !== (invalid ? minimumErrorMessage : ''))
+      minimumError.textContent = invalid ? minimumErrorMessage : ''
+  }
+  minimumInput.addEventListener('input', () => {
+    const check = activeCheck
+    if (check === 'wrap') return
+    const invalid = !minimumInput.validity.valid
+    showMinimumError(invalid)
+    if (invalid) return
+    const amount = minimumInput.value ? minimumInput.valueAsNumber : 0
+    if ((minimums[check] ?? 0) === amount) return
+    minimums = { ...minimums, [check]: amount }
+    options.onMinimumChange(check, amount)
     render(false)
   })
   textMetricControl.addEventListener('change', () => {
@@ -1885,6 +2582,23 @@ export function openCompareOverflow(options: {
   cropLoad.addEventListener('click', () => measure(true))
   dismiss.addEventListener('click', dismissReport)
   download.addEventListener('click', () => downloadReport?.())
+  copy.addEventListener('click', async () => {
+    const report = copyReport
+    if (closed || copying || !report) return
+    copying = true
+    const content = report.create()
+    const copied = await copyPlainText(doc, content)
+    copying = false
+    if (closed || report !== copyReport) return
+    downloadStatus.textContent = report.t(copied ? 'copied' : 'copy_manual')
+    copyOutput.hidden = copied
+    copyOutput.value = copied ? '' : content
+    if (!copied) {
+      copyOutput.focus()
+      copyOutput.select()
+      copyOutput.scrollTop = 0
+    }
+  })
   dialog.addEventListener('close', () => close())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
@@ -1905,9 +2619,15 @@ export function openCompareOverflow(options: {
   return {
     close,
     textSelection: (id) => selectTextResult?.(id),
-    recheck(focusReview = true) {
+    showCheck(check) {
       if (closed) return
-      measure()
+      setActiveCheck(check)
+      measure(check === 'crop')
+      search.focus()
+    },
+    recheck(focusReview = true, loadLazy = false) {
+      if (closed) return
+      measure(loadLazy)
       if (focusReview !== 'preserve') ((focusReview && reviewFocus) || search).focus()
     },
   }

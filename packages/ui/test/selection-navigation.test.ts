@@ -517,12 +517,14 @@ describe('selection navigation', () => {
     const trail = createSelectionNavigation(engine, vi.fn(), storage)
     const other = createSelectionNavigation(engine, vi.fn(), storage)
     const original = { savedAt: 7, name: undefined }
-    expect(trail.pinnedName('a')).toEqual(original)
+    expect(trail.pinnedDetails('a')).toEqual(original)
     engine.select('b')
     expect(trail.setPinnedViewport('a', { device: 'mobile', width: 420 })).toBe(true)
-    expect(trail.renamePin('a', original, '  川岸早場  ')).toBe(true)
-    expect(trail.renamePin('a', { savedAt: 7, name: '川岸早場' }, 'a'.repeat(41))).toBe(false)
-    expect(other.renamePin('a', original, '過期的草稿')).toBe(false)
+    expect(trail.updatePinDetails('a', original, '  川岸早場  ', '')).toBe(true)
+    expect(trail.updatePinDetails('a', { savedAt: 7, name: '川岸早場' }, 'a'.repeat(41), '')).toBe(
+      false,
+    )
+    expect(other.updatePinDetails('a', original, '過期的草稿', '')).toBe(false)
     expect(window.localStorage.getItem(pinKey)).toBe('7')
     expect(engine.getSelection()).toBe('b')
     expect(engine.canUndo()).toBe(false)
@@ -531,20 +533,147 @@ describe('selection navigation', () => {
 
     const restored = createSelectionNavigation(engine, vi.fn(), storage)
     const named = { savedAt: 7, name: '川岸早場' }
-    expect(restored.pinnedName('a')).toEqual(named)
+    expect(restored.pinnedDetails('a')).toEqual(named)
     expect(restored.pinnedViewport('a')).toEqual({ device: 'mobile', width: 420 })
-    expect(restored.renamePin('a', named, '')).toBe(true)
-    expect(restored.pinnedName('a')).toEqual(original)
+    expect(restored.updatePinDetails('a', named, '', '')).toBe(true)
+    expect(restored.pinnedDetails('a')).toEqual(original)
     engine.select('a')
     expect(restored.togglePin('a')).toBe(true)
     expect(restored.togglePin('a')).toBe(true)
-    expect(restored.renamePin('a', original, '過期的書籤')).toBe(false)
+    expect(restored.updatePinDetails('a', original, '過期的書籤', '')).toBe(false)
     window.localStorage.setItem(oldNameKey, '舊名稱')
     restored.syncPins()
-    expect(restored.pinnedName('a')).toMatchObject({ name: undefined })
+    expect(restored.pinnedDetails('a')).toMatchObject({ name: undefined })
     restored.togglePin('a')
     restored.destroy()
     window.localStorage.removeItem(oldNameKey)
+  })
+
+  it('preserves legacy names and rejects stale notes without writing to the document', () => {
+    const engine = setup()
+    const key = 'bookmark-note-navigation-test'
+    const scope = JSON.stringify([key, 'page'])
+    const pinKey = `sigil:selection-pin:${scope}:a`
+    const bookmark = JSON.stringify(['a', 7])
+    const oldNameKey = `sigil:selection-pin-name:${scope}:${bookmark}`
+    const detailsKey = `sigil:selection-pin-details:${scope}:${bookmark}`
+    window.localStorage.setItem(pinKey, '7')
+    window.localStorage.setItem(oldNameKey, '早場報名')
+    const trail = createSelectionNavigation(engine, vi.fn(), { key, view: window })
+    const other = createSelectionNavigation(engine, vi.fn(), { key, view: window })
+    const original = { savedAt: 7, name: '早場報名' }
+    const selected = engine.getSelection()
+    const doc = engine.toJSON()
+    try {
+      expect(trail.pinnedDetails('a')).toEqual(original)
+      expect(trail.updatePinDetails('a', original, '早場報名', '確認報名日期\r\n核對手機版')).toBe(
+        true,
+      )
+      const updated = { ...original, note: '確認報名日期\n核對手機版' }
+      expect(trail.pinnedDetails('a')).toEqual(updated)
+      expect(other.updatePinDetails('a', original, '其他名稱', '過期備註')).toBe(false)
+      expect(other.pinnedDetails('a')).toEqual(updated)
+      expect(other.updatePinDetails('a', updated, '其他名稱', 'x'.repeat(501))).toBe(false)
+      expect(other.pinnedDetails('a')).toEqual(updated)
+      expect(trail.updatePinDetails('a', updated, '', '')).toBe(true)
+      other.syncPins()
+      expect(other.pinnedDetails('a')).toEqual({ savedAt: 7, name: undefined })
+      expect(engine.toJSON()).toEqual(doc)
+      expect(engine.getSelection()).toBe(selected)
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      trail.destroy()
+      other.destroy()
+      for (const storageKey of [pinKey, oldNameKey, detailsKey])
+        window.localStorage.removeItem(storageKey)
+    }
+  })
+
+  it('persists review completion for existing note records and rejects a stale status change', () => {
+    const engine = setup()
+    const key = 'bookmark-review-navigation-test'
+    const scope = JSON.stringify([key, 'page'])
+    const pinKey = `sigil:selection-pin:${scope}:a`
+    const detailsKey = `sigil:selection-pin-details:${scope}:${JSON.stringify(['a', 7])}`
+    const pending = { savedAt: 7, name: '早場報名', note: '核對手機版' }
+    window.localStorage.setItem(pinKey, '7')
+    window.localStorage.setItem(detailsKey, JSON.stringify([pending.name, pending.note]))
+    const storage = { key, view: window }
+    const first = createSelectionNavigation(engine, vi.fn(), storage)
+    const other = createSelectionNavigation(engine, vi.fn(), storage)
+    const doc = engine.toJSON()
+    try {
+      expect(first.pinnedDetails('a')).toEqual(pending)
+      expect(first.updatePinDetails('a', pending, pending.name, pending.note, true)).toBe(true)
+      const completed = { ...pending, completed: true } as const
+      expect(first.pinnedDetails('a')).toEqual(completed)
+      expect(other.updatePinDetails('a', pending, pending.name, '過期校稿', false)).toBe(false)
+      expect(other.pinnedDetails('a')).toEqual(completed)
+      expect(other.updatePinDetails('a', completed, pending.name, pending.note, false)).toBe(true)
+      first.syncPins()
+      expect(first.pinnedDetails('a')).toEqual(pending)
+      expect(first.updatePinDetails('a', pending, pending.name, '', true)).toBe(true)
+      expect(first.pinnedDetails('a')).toEqual({ savedAt: 7, name: pending.name })
+      expect(engine.toJSON()).toEqual(doc)
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      first.destroy()
+      other.destroy()
+      window.localStorage.removeItem(pinKey)
+      window.localStorage.removeItem(detailsKey)
+    }
+  })
+
+  it('keeps tag groups through review changes and rejects stale tag edits across editors', () => {
+    const engine = setup()
+    const key = 'bookmark-tag-navigation-test'
+    const scope = JSON.stringify([key, 'page'])
+    const pinKey = `sigil:selection-pin:${scope}:a`
+    const detailsKey = `sigil:selection-pin-details:${scope}:${JSON.stringify(['a', 7])}`
+    const pending = { savedAt: 7, name: '早場報名', note: '核對尺寸' }
+    window.localStorage.setItem(pinKey, '7')
+    window.localStorage.setItem(detailsKey, JSON.stringify([pending.name, pending.note]))
+    const storage = { key, view: window }
+    const first = createSelectionNavigation(engine, vi.fn(), storage)
+    const other = createSelectionNavigation(engine, vi.fn(), storage)
+    const original = engine.toJSON()
+    try {
+      expect(first.pinnedDetails('a')).toEqual(pending)
+      expect(
+        first.updatePinDetails('a', pending, pending.name, pending.note, false, [
+          ' Mobile ',
+          'ＭＯＢＩＬＥ',
+          '報名流程',
+        ]),
+      ).toBe(true)
+      const tagged = { ...pending, tags: ['Mobile', '報名流程'] }
+      expect(first.pinnedDetails('a')).toEqual(tagged)
+      expect(
+        other.updatePinDetails('a', pending, pending.name, pending.note, false, ['Other']),
+      ).toBe(false)
+      expect(other.updatePinDetails('a', tagged, pending.name, pending.note, true)).toBe(true)
+      first.syncPins()
+      const completed = { ...tagged, completed: true } as const
+      expect(first.pinnedDetails('a')).toEqual(completed)
+      expect(
+        first.updatePinDetails('a', completed, pending.name, pending.note, true, ['a'.repeat(33)]),
+      ).toBe(false)
+      expect(first.updatePinDetails('a', completed, pending.name, pending.note, true, [])).toBe(
+        true,
+      )
+      expect(JSON.parse(window.localStorage.getItem(detailsKey)!)).toEqual([
+        pending.name,
+        pending.note,
+        true,
+      ])
+      expect(engine.toJSON()).toEqual(original)
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      first.destroy()
+      other.destroy()
+      window.localStorage.removeItem(pinKey)
+      window.localStorage.removeItem(detailsKey)
+    }
   })
 
   it('keeps options usable during a failed storage write and across a refresh of the open list', () => {
@@ -575,13 +704,21 @@ describe('selection navigation', () => {
       trail.syncPins()
       expect(trail.pinned()).toEqual(['b'])
       expect(trail.hasSessionPins()).toBe(true)
-      expect(trail.renamePin('b', trail.pinnedName('b')!, 'Session bookmark')).toBe(true)
+      expect(
+        trail.updatePinDetails(
+          'b',
+          trail.pinnedDetails('b')!,
+          'Session bookmark',
+          'Check the link',
+        ),
+      ).toBe(true)
       engine.select('a')
       trail.togglePin('a')
       expect(trail.movePin('b', -1)).toBe(1)
       trail.syncPins()
       expect(trail.pinned()).toEqual(['b', 'a'])
-      expect(trail.pinnedName('b')?.name).toBe('Session bookmark')
+      expect(trail.pinnedDetails('b')?.name).toBe('Session bookmark')
+      expect(trail.pinnedDetails('b')?.note).toBe('Check the link')
       expect(trail.selectRecent('b')).toBe('b')
       expect(engine.canUndo()).toBe(false)
     } finally {

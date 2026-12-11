@@ -1,5 +1,8 @@
 import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
-import { previewDuplicateDataTableRows } from './data-table-duplicate-rows.js'
+import {
+  previewBlankDataTableRows,
+  previewDuplicateDataTableRows,
+} from './data-table-duplicate-rows.js'
 import type { DataTableDraft } from './data-table-model.js'
 import { uiText } from './i18n.js'
 
@@ -16,9 +19,16 @@ const words = {
   summary: ['{groups} · {selection}。', '{groups} · {selection}.'],
   group: ['1 組重複', '1 duplicate group'],
   groups: ['{count} 組重複', '{count} duplicate groups'],
+  blankCountOne: ['1 列空白', '1 blank row'],
+  blankCount: ['{count} 列空白', '{count} blank rows'],
   selectedRow: ['已勾選 1 列', '1 row selected'],
   selectedRows: ['已勾選 {count} 列', '{count} rows selected'],
   empty: ['沒有重複的資料列。', 'No duplicate rows.'],
+  noBlank: ['沒有空白資料列。', 'No blank rows.'],
+  keepsFirst: [
+    '表格至少需要一列，會保留第 1 列。',
+    'The table needs at least one row. Row 1 will be kept.',
+  ],
   blankRow: ['略過 1 列空白比對值。', 'Skipped 1 row with a blank match value.'],
   blanks: ['略過 {count} 列空白比對值。', 'Skipped {count} rows with blank match values.'],
   referencedOne: [
@@ -29,11 +39,22 @@ const words = {
     '移除所選列會讓 {count} 處頁內參照失去目標。請保留含錨點的列，或切換保留順序。',
     'Removing the selected rows would break {count} page references. Keep the rows with anchors or change which row to keep.',
   ],
+  blankReferencedOne: [
+    '移除所選列會讓 1 處頁內參照失去目標。請取消勾選含錨點的列。',
+    'Removing the selected rows would break 1 page reference. Deselect the rows with anchors.',
+  ],
+  blankReferenced: [
+    '移除所選列會讓 {count} 處頁內參照失去目標。請取消勾選含錨點的列。',
+    'Removing the selected rows would break {count} page references. Deselect the rows with anchors.',
+  ],
   showReferenced: ['查看被參照的第 {row} 列', 'Show referenced row {row}'],
   selectAll: ['勾選全部重複列', 'Select all duplicate rows'],
+  selectBlank: ['勾選可移除的空白列', 'Select all removable blank rows'],
   clear: ['取消全選', 'Clear selection'],
   list: ['重複資料列', 'Duplicate rows'],
+  blankList: ['空白資料列', 'Blank rows'],
   row: ['移除資料列 {row}，保留資料列 {kept}', 'Remove row {row}, keep row {kept}'],
+  removeBlank: ['移除空白列 {row}', 'Remove blank row {row}'],
   difference: ['查看 1 欄差異', 'Review 1 differing column'],
   differences: ['查看 {count} 欄差異', 'Review {count} differing columns'],
   dropping: ['移除的值', 'Remove value'],
@@ -41,11 +62,14 @@ const words = {
   blank: ['空白', 'Blank'],
   previous: ['上一批重複列', 'Previous duplicate rows'],
   next: ['下一批重複列', 'Next duplicate rows'],
+  previousBlank: ['上一批空白列', 'Previous blank rows'],
+  nextBlank: ['下一批空白列', 'Next blank rows'],
   range: ['第 {from}–{to} 筆，共 {total} 筆', 'Matches {from}–{to} of {total}'],
 } as const
 
 const pageSize = 6
-type Candidate = NonNullable<ReturnType<typeof previewDuplicateDataTableRows>>['candidates'][number]
+type Candidate = { row: number; retained?: number }
+export type DataTableRowReview = 'duplicates' | 'blank'
 
 export function createDataTableDuplicateView({
   doc,
@@ -91,6 +115,7 @@ export function createDataTableDuplicateView({
   const summary = doc.createElement('div')
   summary.className = 'sigil-dt-duplicate-summary'
   const status = doc.createElement('p')
+  status.tabIndex = -1
   status.setAttribute('role', 'status')
   status.setAttribute('aria-atomic', 'true')
   const toggle = doc.createElement('button')
@@ -119,7 +144,9 @@ export function createDataTableDuplicateView({
 
   let source: DataTableDraft
   let columns: number[] = []
-  let preview: ReturnType<typeof previewDuplicateDataTableRows>
+  let mode: DataTableRowReview = 'duplicates'
+  let preview:
+    ReturnType<typeof previewDuplicateDataTableRows> | ReturnType<typeof previewBlankDataTableRows>
   let selected = new Set<number>()
   let page = 0
   let firstReferenced = -1
@@ -144,7 +171,11 @@ export function createDataTableDuplicateView({
       if (id) ids.add(id)
     }
     const { count, rows } = references(ids)
-    const notice = count ? t(count === 1 ? 'referencedOne' : 'referenced', { count }) : ''
+    const messages =
+      mode === 'blank'
+        ? (['blankReferencedOne', 'blankReferenced'] as const)
+        : (['referencedOne', 'referenced'] as const)
+    const notice = count ? t(messages[count === 1 ? 0 : 1], { count }) : ''
     warning.hidden = !count
     if (warning.textContent !== notice) warning.textContent = notice
     firstReferenced =
@@ -155,19 +186,33 @@ export function createDataTableDuplicateView({
         row: preview!.candidates[firstReferenced]!.row + 1,
       })
     }
-    const message = preview?.candidates.length
-      ? t('summary', {
+    const selection = t(selected.size === 1 ? 'selectedRow' : 'selectedRows', {
+      count: selected.size,
+    })
+    let message = t('empty')
+    let detail = ''
+    if (preview && 'keepsFirst' in preview) {
+      const count = preview.candidates.length + Number(preview.keepsFirst)
+      message = count
+        ? t('summary', {
+            groups: t(count === 1 ? 'blankCountOne' : 'blankCount', { count }),
+            selection,
+          })
+        : t('noBlank')
+      if (preview.keepsFirst) detail = t('keepsFirst')
+    } else if (preview) {
+      if (preview.candidates.length)
+        message = t('summary', {
           groups: t(preview.count === 1 ? 'group' : 'groups', { count: preview.count }),
-          selection: t(selected.size === 1 ? 'selectedRow' : 'selectedRows', {
-            count: selected.size,
-          }),
+          selection,
         })
-      : t('empty')
-    const text = preview?.blank
-      ? `${message} ${t(preview.blank === 1 ? 'blankRow' : 'blanks', { count: preview.blank })}`
-      : message
+      if (preview.blank)
+        detail = t(preview.blank === 1 ? 'blankRow' : 'blanks', { count: preview.blank })
+    }
+    const text = detail ? `${message} ${detail}` : message
     if (status.textContent !== text) status.textContent = text
-    toggle.textContent = t(selected.size === preview?.candidates.length ? 'clear' : 'selectAll')
+    const selectAll = mode === 'blank' ? 'selectBlank' : 'selectAll'
+    toggle.textContent = t(selected.size === preview?.candidates.length ? 'clear' : selectAll)
     toggle.hidden = !preview?.candidates.length
     const ready = !!selected.size && !count && canStage()
     onReady(ready)
@@ -178,8 +223,6 @@ export function createDataTableDuplicateView({
     return text.length > 48 ? text.slice(0, 47) + '…' : text
   }
   function result({ row, retained }: Candidate) {
-    const cells = source.rows[row]!.cells
-    const retainedCells = source.rows[retained]!.cells
     const item = doc.createElement('li')
     const label = doc.createElement('label')
     const check = doc.createElement('input')
@@ -187,11 +230,11 @@ export function createDataTableDuplicateView({
     check.checked = selected.has(row)
     const copy = doc.createElement('span')
     const title = doc.createElement('strong')
-    title.textContent = t('row', { row: row + 1, kept: retained + 1 })
-    const keys = columns.length ? columns.map((col) => cells[col] ?? '') : cells
-    const sample = doc.createElement('small')
-    sample.textContent = keys.map(excerpt).filter(Boolean).slice(0, 3).join(' · ')
-    copy.append(title, sample)
+    title.textContent =
+      retained === undefined
+        ? t('removeBlank', { row: row + 1 })
+        : t('row', { row: row + 1, kept: retained + 1 })
+    copy.append(title)
     label.append(check, copy)
     item.append(label)
     check.addEventListener('change', () => {
@@ -200,6 +243,13 @@ export function createDataTableDuplicateView({
       refreshSummary()
     })
 
+    if (retained === undefined) return item
+    const cells = source.rows[row]!.cells
+    const retainedCells = source.rows[retained]!.cells
+    const keys = columns.length ? columns.map((col) => cells[col] ?? '') : cells
+    const sample = doc.createElement('small')
+    sample.textContent = keys.map(excerpt).filter(Boolean).slice(0, 3).join(' · ')
+    copy.append(sample)
     const differences = cells.flatMap((value, column) =>
       value !== retainedCells[column] ? [{ column, value, kept: retainedCells[column] ?? '' }] : [],
     )
@@ -229,20 +279,17 @@ export function createDataTableDuplicateView({
     const entries = preview?.candidates ?? []
     const from = page * pageSize
     const to = Math.min(from + pageSize, entries.length)
-    list.setAttribute('aria-label', t('list'))
+    list.setAttribute('aria-label', t(mode === 'blank' ? 'blankList' : 'list'))
     list.replaceChildren(...entries.slice(from, to).map(result))
     list.hidden = !entries.length
     paging.hidden = entries.length <= pageSize
     range.textContent = t('range', { from: from + 1, to, total: entries.length })
-    previous.setAttribute('aria-label', t('previous'))
-    next.setAttribute('aria-label', t('next'))
+    previous.setAttribute('aria-label', t(mode === 'blank' ? 'previousBlank' : 'previous'))
+    next.setAttribute('aria-label', t(mode === 'blank' ? 'nextBlank' : 'next'))
     previous.disabled = page === 0
     next.disabled = to === entries.length
   }
-  function updateRules(reset: boolean) {
-    const draft = getDraft()
-    if (draft !== source) reset = true
-    source = draft
+  function updateDuplicateRules(draft: DataTableDraft) {
     const choices = draft.headers.map<[string, string]>((_, index) => [
       String(index),
       columnLabel(index),
@@ -267,11 +314,23 @@ export function createDataTableDuplicateView({
     second.caption.textContent = t('second')
     keep.caption.textContent = t('keep')
     columns = [main.control.value, second.control.value].filter(Boolean).map(Number)
-    preview = previewDuplicateDataTableRows(
+    return previewDuplicateDataTableRows(
       draft,
       columns,
       keep.control.value === 'last' ? 'last' : 'first',
     )
+  }
+  function updateRules(reset: boolean) {
+    const draft = getDraft()
+    if (draft !== source) reset = true
+    source = draft
+    fields.hidden = mode === 'blank'
+    if (mode === 'blank') {
+      columns = []
+      preview = previewBlankDataTableRows(draft)
+    } else {
+      preview = updateDuplicateRules(draft)
+    }
     if (reset) {
       selected = new Set(preview?.candidates.map(({ row }) => row))
       page = 0
@@ -307,23 +366,32 @@ export function createDataTableDuplicateView({
 
   return {
     el,
-    open() {
+    open(review: DataTableRowReview) {
+      mode = review
       main.control.value = second.control.value = ''
       keep.control.value = 'first'
       updateRules(true)
-      main.control.focus({ preventScroll: true })
+      const firstControl = mode === 'blank' ? (list.querySelector('input') ?? status) : main.control
+      firstControl.focus({ preventScroll: true })
     },
     refresh: () => updateRules(false),
     refreshReferences: refreshSummary,
     stage(row: number, column: number) {
       if (getDraft() !== source || !refreshSummary()) return
       const rows = source.rows.filter((_, index) => !selected.has(index))
-      const kept = selected.has(row)
-        ? preview?.candidates.find((entry) => entry.row === row)?.retained
-        : row
+      let kept = source.rows[row]
+      if (selected.has(row)) {
+        const candidate: Candidate | undefined = preview?.candidates.find(
+          (entry) => entry.row === row,
+        )
+        kept =
+          candidate?.retained === undefined
+            ? (source.rows.find((_, index) => index > row && !selected.has(index)) ?? rows.at(-1))
+            : source.rows[candidate.retained]
+      }
       return {
         draft: { ...source, rows },
-        row: Math.max(0, rows.indexOf(source.rows[kept ?? 0]!)),
+        row: kept ? rows.indexOf(kept) : 0,
         column: columns[0] ?? column,
       }
     },

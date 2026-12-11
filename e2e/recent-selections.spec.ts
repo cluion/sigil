@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { SigilApp } from '@cluion/sigil-app'
@@ -57,6 +58,7 @@ const node = (page: Page, id: string) =>
 const button = (host: Locator | Page, name: string) =>
   host.getByRole('button', { name, exact: true })
 const dialog = (page: Page, name = '最近選取') => page.getByRole('dialog', { name, exact: true })
+const bookmarkOptions = (owner: Locator) => owner.getByRole('listbox').getByRole('option')
 
 async function visit(page: Page, id: string, touch = false) {
   const item = node(page, id)
@@ -384,7 +386,7 @@ test('以鍵盤排序固定元件，保留搜尋與選取並在重新整理後�
   expect(errors).toEqual([])
 })
 
-test('以鍵盤命名固定元件，重新開啟後可搜尋或清除書籤名稱', async ({ page }, info) => {
+test('以鍵盤編輯固定書籤，重新開啟後可依備註跳轉或清除內容', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openStudio(page)
   const trail = page.getByRole('navigation', { name: '元件路徑' })
@@ -396,47 +398,87 @@ test('以鍵盤命名固定元件，重新開啟後可搜尋或清除書籤名�
   }
 
   const pinned = dialog(page, '已固定的元件')
-  const naming = dialog(page, '命名固定元件')
-  const form = dialog(page, '設定書籤名稱')
+  const pinnedQuery = pinned.getByRole('combobox', { name: '搜尋已固定的元件' })
+  const naming = dialog(page, '編輯固定書籤')
+  const form = dialog(page, '編輯書籤')
   const field = form.getByRole('textbox', { name: '書籤名稱' })
+  const note = form.getByRole('textbox', { name: '書籤備註' })
+  const firstLine = '檢查其他場次的報名資訊。'.repeat(9)
+  const keyword = '確認無障礙動線'
   await button(trail, '已固定的元件').press('Enter')
-  await button(pinned, '命名固定元件').press('Enter')
+  await button(pinned, '編輯固定書籤').press('Enter')
   const query = naming.getByRole('combobox', { name: '搜尋已固定的元件' })
   await query.fill('河岸館')
   await query.press('Enter')
   await expect(field).toBeFocused()
   await field.fill('取消的名稱')
-  await field.press('Escape')
+  await note.fill('取消的備註')
+  await note.press('Escape')
   await expect(query).toHaveValue('河岸館')
   await query.press('Enter')
   await expect(field).toHaveValue('')
+  await expect(note).toHaveValue('')
   await field.fill('早場入口')
-  await field.press('Enter')
+  await note.fill(firstLine)
+  await note.press('End')
+  await note.press('Enter')
+  await page.keyboard.insertText(keyword)
+  await expect(note).toHaveValue(`${firstLine}\n${keyword}`)
+  await note.press('ControlOrMeta+Enter')
   await expect(query).toBeFocused()
   await expect(query).toHaveValue('河岸館')
   const named = /^早場入口.*河岸館.*預約體驗/
-  await expect(naming.getByRole('option')).toHaveAccessibleName(named)
+  await expect(bookmarkOptions(naming)).toHaveAccessibleName(named)
   await expect(node(page, 'night-signup')).toHaveAttribute('data-sigil-selected', '1')
-  await button(naming, '完成命名').press('Enter')
+  await button(naming, '完成編輯').press('Enter')
 
   await page.reload()
   await button(trail, '已固定的元件').press('Enter')
-  await pinned.getByRole('combobox').fill('早場入口')
-  await expect(pinned.getByRole('option')).toHaveAccessibleName(named)
+  await pinnedQuery.fill('早場入口')
+  await expect(bookmarkOptions(pinned)).toHaveAccessibleName(named)
+  await pinnedQuery.fill(keyword)
+  await expect(bookmarkOptions(pinned)).toHaveCount(1)
+  await expect(bookmarkOptions(pinned).locator('mark')).toHaveText(keyword)
+  await expect(bookmarkOptions(pinned)).toHaveAccessibleDescription(new RegExp(keyword))
   if (info.project.name === 'chromium')
     await page.screenshot({ path: info.outputPath('named-pin-studio.png'), animations: 'disabled' })
-  await pinned.getByRole('combobox').press('Enter')
+  await pinnedQuery.press('Enter')
   await expectDestination(page, 'morning-signup')
 
+  await visit(page, 'night-signup')
+  await button(page, '搜尋指令').press('Enter')
+  const commandPalette = dialog(page, '指令面板')
+  const commandQuery = commandPalette.getByRole('combobox', { name: '搜尋指令' })
+  await commandQuery.fill(keyword)
+  await expect(commandPalette.getByRole('option', { name: '早場入口', exact: true })).toBeVisible()
+  await commandQuery.press('Enter')
+  await expectDestination(page, 'morning-signup')
+
+  await button(page, '匯出').press('Enter')
+  const exporter = dialog(page, '匯出 HTML')
+  const pending = page.waitForEvent('download')
+  await button(exporter, '下載 .html').press('Enter')
+  const html = await readFile(await (await pending).path(), 'utf8')
+  expect(html).toContain('地方工藝散步')
+  expect(html).not.toContain(keyword)
+  await button(exporter, '下載 .html').press('Escape')
+  await expect(exporter).toBeHidden()
+
   await button(trail, '已固定的元件').press('Enter')
-  await button(pinned, '命名固定元件').press('Enter')
+  await button(pinned, '編輯固定書籤').press('Enter')
   await query.fill('早場入口')
   await query.press('Enter')
   await field.fill('')
   await field.press('Enter')
-  await expect(naming.getByRole('option')).toHaveCount(0)
+  await expect(bookmarkOptions(naming)).toHaveCount(0)
+  await query.fill(keyword)
+  await query.press('Enter')
+  await expect(note).toHaveValue(`${firstLine}\n${keyword}`)
+  await note.fill('')
+  await note.press('ControlOrMeta+Enter')
+  await expect(bookmarkOptions(naming)).toHaveCount(0)
   await query.fill('預約體驗')
-  await expect(naming.getByRole('option')).toHaveCount(2)
+  await expect(bookmarkOptions(naming)).toHaveCount(2)
   await expect(button(page, '復原')).toBeDisabled()
   await expect(button(page, '存檔')).toBeDisabled()
   expect(errors).toEqual([])
@@ -541,10 +583,462 @@ test('以 Shift+Enter 跳到固定元件並沿用目前畫布尺寸', async ({ p
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320px 書籤校稿' : '鍵盤書籤校稿', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1440, height: touch ? 640 : 900 },
+      hasTouch: touch,
+    })
+
+    test('指令面板可搜尋及預覽書籤位置並選擇畫布尺寸', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&selection-pin-scope=command-bookmarks',
+        {
+          waitUntil: 'domcontentloaded',
+        },
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const path = dialog(page, 'Component path')
+      const desktopPath = page.getByRole('navigation', { name: 'Component path' })
+      const recent = dialog(page, 'Recent selections')
+      const pinned = dialog(page, 'Pinned components')
+      const editing = dialog(page, 'Edit pinned bookmarks')
+      const form = dialog(page, 'Edit bookmark')
+      const palette = dialog(page, 'Command palette')
+      await use(page.locator('.sigil-viewport-width-trigger'))
+      const width = dialog(page, 'Canvas width').getByRole('spinbutton')
+      await width.fill('420')
+      await width.press('Enter')
+      await visit(page, 'reserve-0', touch)
+      if (touch) {
+        await use(button(page.locator('.sigil-sdk-footer'), 'Component path'))
+        await use(button(path, 'Pin current component'))
+        await use(button(path, 'Pinned components'))
+      } else {
+        await use(button(desktopPath, 'Recent selections'))
+        await use(button(recent, 'Pin current component'))
+        await use(button(recent, 'Close'))
+        await use(button(desktopPath, 'Pinned components'))
+      }
+      await use(button(pinned, 'Remember current size'))
+      await use(button(pinned, 'Edit pinned bookmarks'))
+      if (touch) await bookmarkOptions(editing).tap()
+      else await editing.getByRole('combobox', { name: 'Search pinned components' }).press('Enter')
+      await form.getByRole('textbox', { name: 'Bookmark name' }).fill('Morning sign-up bookmark')
+      await form
+        .getByRole('textbox', { name: 'Bookmark tags' })
+        .fill('Registration workflow, Mobile')
+      await form.getByRole('textbox', { name: 'Bookmark note' }).fill('Verify the north entrance.')
+      await use(button(form, 'Save bookmark'))
+      await use(button(editing, 'Done editing bookmarks'))
+      await use(button(pinned, 'Close'))
+      if (touch && (await path.isVisible())) await use(button(path, 'Close'))
+
+      await use(button(page, 'Tablet'))
+      await visit(page, 'reserve-1', touch)
+      const frame = page.locator('.sigil-canvas-iframe')
+      const readWidth = () =>
+        frame.evaluate((el: HTMLIFrameElement) => el.contentWindow!.innerWidth)
+      const readScroll = () => frame.evaluate((el: HTMLIFrameElement) => el.contentWindow!.scrollY)
+      const currentWidth = await readWidth()
+      const initialScroll = await readScroll()
+      expect(currentWidth).not.toBe(420)
+      await use(button(page, 'Search commands'))
+      const global = palette.getByRole('combobox', { name: 'Search commands', exact: true })
+      const hit = palette.getByRole('option', { name: 'Morning sign-up bookmark', exact: true })
+      await expect(hit).toHaveCount(0)
+      await global.fill('registration north')
+      await expect(hit).toBeVisible()
+      await expect(hit).toHaveAccessibleDescription(/Bookmark.*420 px.*Morning session/)
+      await use(button(palette, 'Component bookmarks'))
+      const query = palette.getByRole('combobox', { name: 'Search component bookmarks' })
+      await expect(query).toHaveValue('registration north')
+      await query.fill('420px')
+      await expect(hit).toBeVisible()
+      await query.fill('')
+      await expect(palette.getByRole('listbox').getByRole('option')).toHaveCount(1)
+      await query.fill('registration')
+      const target = node(page, 'reserve-0')
+      const preview = dialog(page, 'Morning sign-up bookmark')
+      if (touch) {
+        await use(button(palette, 'Preview location'))
+        await hit.tap()
+      } else await query.press('Alt+Enter')
+      await expect(preview.getByText('Previewing at the current canvas size.')).toBeVisible()
+      await expect(preview.getByText('Verify the north entrance.')).toBeVisible()
+      await expect(target).toHaveAttribute('data-sigil-layer-preview', '')
+      await expect(node(page, 'reserve-1')).toHaveAttribute('data-sigil-selected', '1')
+      expect(await readWidth()).toBe(currentWidth)
+      if (info.project.name === 'chromium' && touch)
+        await page.screenshot({
+          path: info.outputPath('palette-bookmark-preview.png'),
+          animations: 'disabled',
+        })
+      if (touch) await use(button(preview, 'Back to results'))
+      else await page.keyboard.press('Escape')
+      await expect(query).toBeFocused()
+      await expect(query).toHaveValue('registration')
+      await expect(target).not.toHaveAttribute('data-sigil-layer-preview')
+      await expect.poll(readScroll).toBe(initialScroll)
+      if (touch) {
+        await hit.tap()
+        await use(button(preview, 'Keep current size'))
+      } else await query.press('Shift+Enter')
+      await expect(palette).toBeHidden()
+      await expectDestination(page, 'reserve-0')
+      await expect.poll(readWidth).toBe(currentWidth)
+
+      await visit(page, 'reserve-1', touch)
+      await use(button(page, 'Search commands'))
+      await global.fill('Morning sign-up bookmark')
+      if (touch) {
+        await use(button(palette, 'Preview location'))
+        await hit.tap()
+      } else await global.press('Alt+Enter')
+      await use(button(preview, 'Use bookmark size'))
+      await expect(palette).toBeHidden()
+      await expectDestination(page, 'reserve-0')
+      await expect.poll(readWidth).toBe(420)
+
+      await use(button(page, 'Search commands'))
+      await global.fill('registration north')
+      await use(button(palette, 'Component bookmarks'))
+      const reviewFilter = palette.getByRole('combobox', { name: 'Review status' })
+      await reviewFilter.selectOption('pending')
+      await expect(hit).toHaveAccessibleDescription(/Pending review/)
+      if (info.project.name === 'chromium' && touch)
+        await page.screenshot({ path: info.outputPath('palette-review-filter.png') })
+      await use(button(palette, 'Start canvas review'))
+      await expect(palette).toBeHidden()
+      const bar = page.getByRole('region', { name: 'Bookmark review' })
+      await expect(bar).toContainText('Verify the north entrance.')
+      const complete = button(bar, 'Complete this review')
+      await expect(complete).toBeFocused()
+      await use(complete)
+      await expect(bar).toContainText('1 of 1 complete')
+      await use(button(bar, 'Back to review list'))
+      await expect(query).toHaveValue('registration north')
+      await expect(reviewFilter).toHaveValue('pending')
+      await expect(hit).toHaveCount(0)
+      await expect(button(palette, 'Start canvas review')).toBeDisabled()
+      await query.fill('')
+      await expect(palette.getByRole('status')).toHaveText('No matching component bookmarks.')
+      await reviewFilter.selectOption('completed')
+      await expect(hit).toHaveAccessibleDescription(/Completed/)
+      expect(errors).toEqual([])
+    })
+
+    test('畫布校稿沿用標籤篩選並逐項完成書籤', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&selection-pin-scope=canvas-review', {
+        waitUntil: 'domcontentloaded',
+      })
+      const use = async (control: Locator) => {
+        await expect(control).toBeEnabled()
+        return touch ? control.tap() : control.press('Enter')
+      }
+      const path = dialog(page, 'Component path')
+      const desktopPath = page.getByRole('navigation', { name: 'Component path' })
+      const picker = dialog(page, 'Pinned components')
+      const editing = dialog(page, 'Edit pinned bookmarks')
+      const form = dialog(page, 'Edit bookmark')
+      const bar = page.getByRole('region', { name: 'Bookmark review' })
+      const query = picker.getByRole('combobox', { name: 'Search pinned components' })
+      const status = picker.getByRole('combobox', { name: 'Review status' })
+      const tag = picker.getByRole('combobox', { name: 'Bookmark tag', exact: true })
+      const openPath = () => use(button(page.locator('.sigil-sdk-footer'), 'Component path'))
+      async function openPinned() {
+        if (touch) await openPath()
+        await use(button(touch ? path : desktopPath, 'Pinned components'))
+      }
+      const select = (id: string) =>
+        page.evaluate((id) => {
+          ;(window as unknown as { __sigil: SigilEditor }).__sigil.engine.select(id)
+        }, id)
+      const readDocument = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const before = await readDocument()
+      const bookmarks = [
+        {
+          id: 'reserve-0',
+          name: 'Morning access',
+          note: 'Confirm the north entrance.',
+          tags: 'Accessibility，Mobile',
+        },
+        {
+          id: 'reserve-1',
+          name: 'Evening access',
+          note: 'Confirm the south entrance.',
+          tags: 'accessibility',
+        },
+        {
+          id: 'session-1',
+          name: 'Heading wording',
+          note: 'Check the session title and access.',
+          tags: 'Content',
+        },
+      ]
+      for (const { id } of bookmarks) {
+        await select(id)
+        if (touch) {
+          await openPath()
+          await use(button(path, 'Pin current component'))
+          await use(button(path, 'Close'))
+        } else {
+          await use(button(desktopPath, 'Recent selections'))
+          const recent = dialog(page, 'Recent selections')
+          await use(button(recent, 'Pin current component'))
+          await use(button(recent, 'Close'))
+        }
+      }
+      await openPinned()
+      await use(button(picker, 'Edit pinned bookmarks'))
+      for (const { id, name, note, tags } of bookmarks) {
+        const option = editing.locator(`[data-component-id="${id}"]`)
+        if (touch) await option.tap()
+        else await option.click()
+        await form.getByRole('textbox', { name: 'Bookmark name' }).fill(name)
+        await form.getByRole('textbox', { name: 'Bookmark note' }).fill(note)
+        const tagField = form.getByRole('textbox', { name: 'Bookmark tags' })
+        if (id === 'reserve-0') {
+          await tagField.fill('x'.repeat(33))
+          await use(button(form, 'Save bookmark'))
+          await expect(tagField).toHaveAttribute('aria-invalid', 'true')
+        }
+        await tagField.fill(tags)
+        await use(button(form, 'Save bookmark'))
+      }
+      await use(button(editing, 'Done editing bookmarks'))
+      await status.selectOption('pending')
+      await query.fill('access')
+      await expect(bookmarkOptions(picker)).toHaveCount(3)
+      await expect(tag.locator('option[value="accessibility"]')).toHaveText(/accessibility \(2\)/i)
+      await tag.selectOption('accessibility')
+      await expect(bookmarkOptions(picker)).toHaveCount(2)
+      await expect(bookmarkOptions(picker).last()).toHaveAccessibleDescription(/Mobile/)
+      if (info.project.name === 'chromium' && touch)
+        await page.screenshot({
+          path: info.outputPath('bookmark-tag-filter.png'),
+          animations: 'disabled',
+        })
+      const first = bookmarks[1]!
+      const second = bookmarks[0]!
+      const earlier = button(bar, 'Previous review bookmark')
+      const later = button(bar, 'Next review bookmark')
+      const completeNext = button(bar, 'Complete and go to next')
+      await use(button(picker, 'Start canvas review'))
+      await expect(picker).toBeHidden()
+      await expect(bar).toContainText('0 of 2 complete')
+      await expect(bar).toContainText(first.note)
+      await expect(completeNext).toBeFocused()
+      await expectDestination(page, first.id)
+      expect(await bar.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(1)
+      if (touch) expect((await completeNext.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('canvas-bookmark-review.png'),
+          animations: 'disabled',
+        })
+
+      await use(later)
+      await expect(bar).toContainText(second.note)
+      await use(earlier)
+      await expect(bar).toContainText(first.note)
+      await select('session-1')
+      await expect(completeNext).toBeHidden()
+      await use(button(bar, 'Return to this bookmark'))
+      await expectDestination(page, first.id)
+      await use(completeNext)
+      await expect(bar).toContainText('1 of 2 complete')
+      await expect(bar).toContainText(second.note)
+      await expectDestination(page, second.id)
+      await use(button(bar, 'Back to review list'))
+      await expect(query).toHaveValue('access')
+      await expect(status).toHaveValue('pending')
+      await expect(tag).toHaveValue('accessibility')
+      await expect(bookmarkOptions(picker)).toHaveCount(1)
+      await use(button(picker, 'Close'))
+      await use(button(bar, 'Complete this review'))
+      await expect(bar).toContainText('2 of 2 complete')
+      await expect(button(bar, 'Review complete')).toBeDisabled()
+      await use(earlier)
+      await expect(bar).toContainText(first.note)
+      await use(button(bar, 'End review'))
+      await expect(bar).toBeHidden()
+      expect(await readDocument()).toEqual(before)
+
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await openPinned()
+      await status.selectOption('completed')
+      await expect(bookmarkOptions(picker)).toHaveCount(2)
+      await query.fill('Mobile')
+      await expect(bookmarkOptions(picker)).toHaveCount(1)
+      await expect(bookmarkOptions(picker).first()).toHaveAccessibleName(/Morning access/)
+      await query.fill('')
+      await status.selectOption('pending')
+      await expect(bookmarkOptions(picker)).toHaveCount(1)
+      await expect(bookmarkOptions(picker).first()).toHaveAccessibleName(/Heading wording/)
+      expect(errors).toEqual([])
+    })
+
+    test('校稿清單可接續搜尋、完成目前項目並重新開啟', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&selection-pin-scope=workshop-review')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const path = dialog(page, 'Component path')
+      const picker = dialog(page, 'Pinned components')
+      const editing = dialog(page, 'Edit pinned bookmarks')
+      const form = dialog(page, 'Edit bookmark')
+      const desktopPath = page.getByRole('navigation', { name: 'Component path' })
+      const openPath = () => use(button(page.locator('.sigil-sdk-footer'), 'Component path'))
+      async function openPinned() {
+        if (touch) await openPath()
+        await use(button(touch ? path : desktopPath, 'Pinned components'))
+      }
+      const search = (owner: Locator) =>
+        owner.getByRole('combobox', { name: 'Search pinned components' })
+      const status = (owner: Locator) => owner.getByRole('combobox', { name: 'Review status' })
+      const option = (owner: Locator, name: RegExp) => owner.getByRole('option', { name })
+
+      for (const id of ['reserve-0', 'reserve-1']) {
+        await visit(page, id, touch)
+        if (touch) {
+          await openPath()
+          await use(button(path, 'Pin current component'))
+          await use(button(path, 'Close'))
+        } else {
+          await use(button(desktopPath, 'Recent selections'))
+          const recent = dialog(page, 'Recent selections')
+          await use(button(recent, 'Pin current component'))
+          await use(button(recent, 'Close'))
+        }
+      }
+
+      await openPinned()
+      await expect(status(picker)).toBeHidden()
+      await use(button(picker, 'Edit pinned bookmarks'))
+      for (const [session, note] of [
+        ['Morning session', 'Check access at the north entrance'],
+        ['Evening session', 'Check access at the south entrance'],
+      ] as const) {
+        await search(editing).fill(session)
+        if (touch) await option(editing, new RegExp(session)).tap()
+        else await search(editing).press('Enter')
+        await form.getByRole('textbox', { name: 'Bookmark note' }).fill(note)
+        await use(button(form, 'Save bookmark'))
+      }
+      await use(button(editing, 'Done editing bookmarks'))
+      await status(picker).selectOption('pending')
+      await search(picker).fill('access north')
+      await expect(option(picker, /Morning session.*Pending review/)).toHaveCount(1)
+      await expect(
+        status(picker).getByRole('option', { name: 'Pending review (1)' }),
+      ).toBeAttached()
+      if (touch) await option(picker, /Morning session.*Pending review/).tap()
+      else await search(picker).press('Enter')
+      await expectDestination(page, 'reserve-0')
+
+      await openPinned()
+      await expect(search(picker)).toHaveValue('access north')
+      await expect(status(picker)).toHaveValue('pending')
+      await use(button(picker, 'Complete current review'))
+      await expect(picker.getByRole('listbox').getByRole('option')).toHaveCount(0)
+      await expect(picker.getByText('No pending reviews match.', { exact: true })).toBeVisible()
+      await expect(search(picker)).toHaveValue('access north')
+      await status(picker).selectOption('completed')
+      await expect(option(picker, /Morning session.*Completed/)).toBeInViewport({ ratio: 1 })
+      expect(await picker.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('completed-bookmark-review-320.png'),
+          animations: 'disabled',
+        })
+
+      await page.reload()
+      await visit(page, 'reserve-0', touch)
+      await openPinned()
+      await status(picker).selectOption('completed')
+      await expect(option(picker, /Morning session.*Completed/)).toHaveAccessibleDescription(
+        /north entrance/,
+      )
+      await use(button(picker, 'Reopen current review'))
+      await expect(picker.getByText('No completed reviews match.', { exact: true })).toBeVisible()
+      await status(picker).selectOption('pending')
+      await expect(picker.getByRole('listbox').getByRole('option')).toHaveCount(2)
+      await use(button(picker, 'Edit pinned bookmarks'))
+      await search(editing).fill('Evening session')
+      if (touch) await option(editing, /Evening session.*Pending review/).tap()
+      else await search(editing).press('Enter')
+      await form.getByRole('checkbox', { name: 'Mark review complete' }).check()
+      await use(button(form, 'Save bookmark'))
+      await status(editing).selectOption('completed')
+      await expect(option(editing, /Evening session.*Completed/)).toHaveCount(1)
+      await expect(node(page, 'reserve-0')).toHaveAttribute('data-sigil-selected', '1')
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.canUndo(),
+        ),
+      ).toBe(false)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('Studio 可從指令面板開始校稿並在預覽後接續', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    draft,
+  )
+  await page.goto('/activity/', { waitUntil: 'domcontentloaded' })
+  await visit(page, 'morning-signup')
+  const trail = page.getByRole('navigation', { name: '元件路徑' })
+  const pinned = dialog(page, '已固定的元件')
+  const naming = dialog(page, '編輯固定書籤')
+  const bar = page.getByRole('region', { name: '書籤校稿' })
+  await button(trail, '最近選取').press('Enter')
+  await button(dialog(page), '固定目前元件').press('Enter')
+  await dialog(page).getByRole('combobox').press('Escape')
+  await button(trail, '已固定的元件').press('Enter')
+  await button(pinned, '編輯固定書籤').press('Enter')
+  await naming.getByRole('combobox', { name: '搜尋已固定的元件' }).press('Enter')
+  const note = dialog(page, '編輯書籤').getByRole('textbox', { name: '書籤備註' })
+  await note.fill('確認無障礙動線')
+  await note.press('ControlOrMeta+Enter')
+  await button(naming, '完成編輯').press('Enter')
+  await pinned.getByRole('combobox', { name: '搜尋已固定的元件' }).press('Escape')
+  await button(page, '搜尋指令').press('Enter')
+  const palette = dialog(page, '指令面板')
+  await button(palette, '元件書籤').press('Enter')
+  const query = palette.getByRole('combobox', { name: '搜尋元件書籤' })
+  await query.fill('無障礙')
+  const status = palette.getByRole('combobox', { name: '校稿狀態' })
+  await status.selectOption('pending')
+  await button(palette, '開始畫布校稿').press('Enter')
+  await expect(bar).toContainText('確認無障礙動線')
+  await button(page, '預覽').press('Enter')
+  await expect(bar).toBeHidden()
+  await button(page, '編輯').press('Enter')
+  await expect(bar).toContainText('確認無障礙動線')
+  await button(bar, '完成此項').press('Enter')
+  await expect(bar).toContainText('已完成 1 / 1')
+  await expect(button(bar, '此項已完成')).toBeDisabled()
+  await button(bar, '返回校稿清單').press('Enter')
+  await expect(query).toHaveValue('無障礙')
+  await expect(status).toHaveValue('pending')
+  await expect(palette.getByRole('listbox').getByRole('option')).toHaveCount(0)
+  await query.press('Escape')
+  await button(bar, '結束校稿').press('Enter')
+  await expect(bar).toBeHidden()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
 
-  test('觸控可命名固定元件並提示其他分頁已儲存的變更', async ({ page, context }, info) => {
+  test('觸控可編輯書籤備註並保留其他分頁更新時的備註草稿', async ({ page, context }, info) => {
     const errors = await prepareDemo(page)
     const fixture = '/fixtures/viewport-sdk.html?sections&selection-pin-scope=workshop-labels'
     const openRecent = async (host: Page) => {
@@ -552,21 +1046,25 @@ test.describe('320px 觸控', () => {
       await button(dialog(host, 'Component path'), 'Recent selections').tap()
       return dialog(host, 'Recent selections')
     }
-    const startNaming = async (host: Page, picker: Locator) => {
+    const startEditing = async (host: Page, picker: Locator) => {
       await button(picker, 'Only pinned').tap()
-      await button(picker, 'Name pinned components').tap()
-      await dialog(host, 'Name pinned components')
+      await button(picker, 'Edit pinned bookmarks').tap()
+      await dialog(host, 'Edit pinned bookmarks')
         .getByRole('option', { name: /Morning session.*Pinned/ })
         .tap()
-      return dialog(host, 'Set bookmark name')
+      return dialog(host, 'Edit bookmark')
     }
     await page.goto(fixture)
     await visit(page, 'reserve-0', true)
     const picker = await openRecent(page)
     await button(picker, 'Pin current component').tap()
-    const firstForm = await startNaming(page, picker)
+    const firstForm = await startEditing(page, picker)
     await firstForm.getByRole('textbox', { name: 'Bookmark name' }).fill('River Hall CTA')
-    for (const control of [button(firstForm, 'Cancel'), button(firstForm, 'Save name')]) {
+    await firstForm
+      .getByRole('textbox', { name: 'Bookmark note' })
+      .fill('Check wheelchair access\nConfirm the reservation date')
+    await firstForm.getByRole('textbox', { name: 'Bookmark tags' }).fill('Accessibility, Venue')
+    for (const control of [button(firstForm, 'Cancel'), button(firstForm, 'Save bookmark')]) {
       await expect(control).toBeInViewport({ ratio: 1 })
       const box = (await control.boundingBox())!
       expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
@@ -582,21 +1080,39 @@ test.describe('320px 觸控', () => {
       const otherErrors = await prepareDemo(other)
       await other.goto(fixture)
       await visit(other, 'reserve-1', true)
-      const otherForm = await startNaming(other, await openRecent(other))
-      const stale = otherForm.getByRole('textbox', { name: 'Bookmark name' })
+      const otherForm = await startEditing(other, await openRecent(other))
+      const stale = otherForm.getByRole('textbox', { name: 'Bookmark note' })
       await stale.fill('Stale draft')
-      await button(firstForm, 'Save name').tap()
-      await button(otherForm, 'Save name').tap()
+      await button(firstForm, 'Save bookmark').tap()
+      await button(otherForm, 'Save bookmark').tap()
       await expect(otherForm.getByRole('alert')).toContainText('This bookmark changed.')
       await expect(stale).toHaveValue('Stale draft')
       await expect(node(other, 'reserve-1')).toHaveAttribute('data-sigil-selected', '1')
       await button(otherForm, 'Cancel').tap()
-      const naming = dialog(other, 'Name pinned components')
-      await expect(naming.getByRole('option')).toHaveAccessibleName(
-        /River Hall CTA.*Morning session/,
-      )
-      await button(naming, 'Done naming pins').tap()
-      await dialog(other, 'Recent selections').getByRole('option').tap()
+      const naming = dialog(other, 'Edit pinned bookmarks')
+      await expect(bookmarkOptions(naming)).toHaveAccessibleName(/River Hall CTA.*Morning session/)
+      await expect(bookmarkOptions(naming)).toHaveAccessibleDescription(/Accessibility.*Venue/)
+      await button(naming, 'Done editing bookmarks').tap()
+      const recent = dialog(other, 'Recent selections')
+      const otherSearch = recent.getByRole('combobox', { name: 'Search recent selections' })
+      await otherSearch.fill('reservation date')
+      await expect(bookmarkOptions(recent).locator('mark')).toHaveText(['reservation', 'date'])
+
+      const otherStatus = recent.getByRole('combobox', { name: 'Review status' })
+      const otherTag = recent.getByRole('combobox', { name: 'Bookmark tag', exact: true })
+      await otherTag.selectOption('venue')
+      await otherStatus.selectOption('pending')
+      await expect(bookmarkOptions(recent)).toHaveAccessibleName(/Pending review/)
+      await button(dialog(page, 'Edit pinned bookmarks'), 'Done editing bookmarks').tap()
+      const firstRecent = dialog(page, 'Recent selections')
+      await firstRecent.getByRole('combobox', { name: 'Review status' }).selectOption('pending')
+      await button(firstRecent, 'Complete current review').tap()
+      await expect(bookmarkOptions(recent)).toHaveCount(0)
+      await expect(otherSearch).toHaveValue('reservation date')
+      await expect(otherTag).toHaveValue('venue')
+      await otherStatus.selectOption('completed')
+      await expect(bookmarkOptions(recent)).toHaveAccessibleName(/River Hall CTA.*Completed/)
+      await bookmarkOptions(recent).tap()
       await expectDestination(other, 'reserve-0')
       expect(otherErrors).toEqual([])
     } finally {

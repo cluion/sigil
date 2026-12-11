@@ -12,7 +12,7 @@ import {
 import { uiText } from './i18n.js'
 import { canRemoveTextLink, removeTextLink } from './remove-text-link.js'
 import { resolveLinkFragment } from './link-fragment.js'
-import { createLinkTargetPicker } from './link-target-picker.js'
+import { createLinkSectionPreviewAction, createLinkTargetPicker } from './link-target-picker.js'
 import type { LinkTargetVisit } from './link-target-visit.js'
 import { createLinkTargetReveal, type LinkTargetViewport } from './link-target-reveal.js'
 import { createLinkNameField } from './link-name-field.js'
@@ -195,6 +195,27 @@ export function createLinkFields(
     },
   })
   if (replaceSame) url.wrap.insertBefore(replaceSame.el, availability.el)
+  const sectionPreview =
+    options?.canvasFrame &&
+    createLinkSectionPreviewAction({
+      mount: sections.wrap,
+      engine,
+      iframe: options.canvasFrame,
+      i18n,
+      signal,
+      picker: sectionPicker,
+      getDevice: options.linkTargetViewport?.getDevice,
+      canChoose: () =>
+        mode === 'url' && !address.disabled && !!currentLink() && !!available.targets.length,
+      readTargets: () => ({
+        available:
+          available.root === engine.getTree()
+            ? available
+            : collectPageLinkTargets(engine.getTree(), link.id, options.richText),
+        selected: section.value,
+      }),
+      choose: chooseSection,
+    })
   const reveal = createLinkTargetReveal({
     engine,
     mount: sections.wrap,
@@ -204,6 +225,7 @@ export function createLinkFields(
     kind: 'link',
     sourceId: link.id,
     query: sectionPicker.getQuery,
+    reachableOnly: sectionPicker.reachableOnly,
     canReveal: () =>
       mode === 'url' && address.value.trim() === addressFor(mode, href) && !!currentLink(),
     onReveal: options?.onRevealLinkTarget,
@@ -274,6 +296,7 @@ export function createLinkFields(
     const fragment = resolveLinkFragment(href, available.hasTarget)
     const target = fragment && available.targets.find((node) => attribute(node, 'id') === fragment)
     sectionPicker.setSelection(target ? target.id : '', address.disabled || mode !== 'url')
+    sectionPreview?.refresh()
     reveal.setTarget(target ? target.id : undefined)
     let message = ''
     if (fragment && !target) {
@@ -380,42 +403,42 @@ export function createLinkFields(
     { signal },
   )
   apply.addEventListener('click', saveAddress, { signal })
-  section.addEventListener(
-    'change',
-    () => {
-      const current = currentLink()
-      if (mode !== 'url' || section.disabled || !current) {
+  function chooseSection(targetId: string): boolean {
+    const current = currentLink()
+    if (mode !== 'url' || section.disabled || !current) {
+      sync()
+      return false
+    }
+    if (available.root !== engine.getTree()) {
+      available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
+      refreshTargets()
+    }
+    const target = resolvePageLinkTarget(available, targetId)
+    if (!target) {
+      sync()
+      return false
+    }
+    if (!target.assign && target.href === href) {
+      showSaved(href)
+      return true
+    }
+    engine.batch(() => {
+      if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) {
         sync()
         return
       }
-      const targetId = section.value
-      if (available.root !== engine.getTree()) {
-        available = collectPageLinkTargets(engine.getTree(), link.id, options?.richText)
-        refreshTargets()
+      if (target.href === href) showSaved(href)
+      else {
+        const active = currentLink()
+        if (active) updateDestination(active, target.href)
       }
-      const target = resolvePageLinkTarget(available, targetId)
-      if (!target) {
-        sync()
-        return
-      }
-      if (!target.assign && target.href === href) {
-        showSaved(href)
-        return
-      }
-      engine.batch(() => {
-        if (target.assign && !renameHtmlAnchor(engine, target.node.id, target.anchor).ok) {
-          sync()
-          return
-        }
-        if (target.href === href) showSaved(href)
-        else {
-          const active = currentLink()
-          if (active) updateDestination(active, target.href)
-        }
-      })
-    },
-    { signal },
-  )
+    })
+    return (
+      attribute(findNode(engine.getTree(), link.id) ?? undefined, 'href') === target.href &&
+      attribute(findNode(engine.getTree(), targetId) ?? undefined, 'id') === target.anchor
+    )
+  }
+  section.addEventListener('change', () => chooseSection(section.value), { signal })
   remove.addEventListener(
     'click',
     () => {

@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import type { SigilApp } from '@cluion/sigil-app'
 import type { SigilEditor } from '@cluion/sigil'
-import type { SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 const draft: SigilDoc = {
@@ -115,6 +115,69 @@ async function screenshot(page: Page, info: TestInfo, name: string) {
     })
 }
 
+async function focusStudioLayerBranch(page: Page) {
+  await button(page, '搜尋指令').press('Enter')
+  const palette = page.getByRole('dialog', { name: '指令面板' })
+  await palette.getByRole('combobox').fill('只看此容器的圖層')
+  await palette.getByRole('option', { name: '只看此容器的圖層', exact: true }).press('Enter')
+}
+
+test('Studio 從畫布多選比較兩個圖層，關閉後保留選取', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const pageDocument = structuredClone(draft)
+  pageDocument.root.children![1]!.style!.padding = '28px'
+  const errors = await openActivity(page, pageDocument)
+  await button(page, '多選圖層').press('Enter')
+  await treeRow(page, 'card-0').press('Space')
+  await treeRow(page, 'card-1').press('Space')
+  const group = page.getByRole('group', { name: '畫布多選', exact: true })
+  const action = button(group, '圖層動作')
+  await action.press('Enter')
+  await page.getByRole('menuitem', { name: '比較圖層樣式', exact: true }).press('Enter')
+  const dialog = page.getByRole('dialog', { name: '比較圖層樣式', exact: true })
+  await dialog.getByRole('searchbox', { name: '搜尋樣式' }).fill('padding top')
+  const row = dialog.getByRole('rowheader', { name: /^padding-top/ }).locator('..')
+  await expect(row.getByRole('cell')).toHaveText(['16px', '28px'])
+  const useStyles = button(dialog, '沿用「體驗卡 (1/2)」的樣式')
+  await useStyles.press('Enter')
+  const choose = page.getByRole('dialog', { name: '沿用圖層樣式', exact: true })
+  await expect(choose).toContainText('套用至「體驗卡 (2/2)」')
+  await expect(choose.getByRole('checkbox', { name: 'padding', exact: true })).toBeChecked()
+  await button(choose, '取消').press('Enter')
+  await expect(useStyles).toBeFocused()
+  await expect(row.getByRole('cell')).toHaveText(['16px', '28px'])
+  await button(dialog, '關閉').press('Enter')
+  await expect(action).toBeFocused()
+  await expect(group.getByRole('status')).toHaveText('已選 2 個元件')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('Studio 從元件選單比較不同容器的同名連結', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const pageDocument = structuredClone(draft)
+  const afternoonLink = pageDocument.root.children![1]!.children![1]!.children![35]!.children![1]!
+  afternoonLink.style!.padding = '22px'
+  const errors = await openActivity(page, pageDocument)
+  await pick(page, 'link-0-1', 'context')
+  await page.getByRole('menuitem', { name: '與其他圖層比較樣式', exact: true }).click()
+  const picker = page.getByRole('dialog', { name: '選擇比較圖層' })
+  const search = picker.getByRole('combobox', { name: '搜尋比較圖層' })
+  await search.fill('下午體驗 36 報名')
+  await expect(picker.getByRole('option')).toHaveCount(1)
+  await search.press('Enter')
+  const compare = page.getByRole('dialog', { name: '比較圖層樣式' })
+  await compare.getByRole('searchbox', { name: '搜尋樣式' }).fill('padding top')
+  const row = compare.getByRole('rowheader', { name: /^padding-top/ }).locator('..')
+  await expect(row.getByRole('cell')).toHaveText(['8px', '22px'])
+  await expect(compare.getByRole('columnheader').nth(2)).toContainText('下午體驗 36')
+  await button(compare, '關閉').press('Enter')
+  await expect(node(page, 'link-0-1')).toHaveAttribute('data-sigil-selected', '1')
+  await expect(button(page, '存檔')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test('從搜尋中的另一張體驗卡定位圖層，再回到原範圍第二頁的報名連結', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openActivity(page)
@@ -157,6 +220,51 @@ test('從搜尋中的另一張體驗卡定位圖層，再回到原範圍第二�
   await screenshot(page, info, 'returned')
   await expect(button(page, '存檔')).toBeDisabled()
   await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('用鍵盤開合整個巢狀分支，畫布保留另一區段的選取', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openActivity(page)
+  const branch = treeRow(page, 'card-0')
+  const selected = node(page, 'title-1')
+  await pick(page, 'title-1')
+  const outsideRow = await treeRow(page, 'title-1').elementHandle()
+  const before = await selected.evaluate((el) => el.ownerDocument.defaultView!.scrollY)
+  await expect(branch).toHaveAttribute('aria-keyshortcuts', 'Shift+ArrowRight Shift+ArrowLeft')
+  await branch.press('ArrowRight')
+  await expect(treeRow(page, 'schedule-0')).toHaveAttribute('aria-expanded', 'false')
+  await branch.press('Shift+ArrowRight')
+  await expect(branch).toBeFocused()
+  await expect(treeRow(page, 'schedule-0')).toHaveAttribute('aria-expanded', 'true')
+  await expect(treeRow(page, 'slot-0-35')).toHaveAttribute('aria-expanded', 'true')
+  await expect(treeRow(page, 'link-0-35')).toHaveCount(1)
+  await expect(treeRow(page, 'schedule-1')).toHaveAttribute('aria-expanded', 'false')
+  await screenshot(page, info, 'expanded-branch-keyboard')
+
+  await branch.press('Shift+ArrowLeft')
+  await expect(branch).toBeFocused()
+  await expect(branch).toHaveAttribute('aria-expanded', 'false')
+  await expect(treeRow(page, 'link-0-35')).toHaveCount(0)
+  await branch.press('ArrowRight')
+  await expect(treeRow(page, 'schedule-0')).toHaveAttribute('aria-expanded', 'false')
+  await expect(selected).toHaveAttribute('data-sigil-selected', '1')
+  expect(await selected.evaluate((el) => el.ownerDocument.defaultView!.scrollY)).toBe(before)
+  expect(await outsideRow!.evaluate((el) => el.isConnected)).toBe(true)
+
+  await branch.press('Enter')
+  await button(page, '搜尋指令').press('Enter')
+  const palette = page.getByRole('dialog', { name: '指令面板' })
+  await palette.getByRole('combobox').fill('展開此分支全部圖層')
+  await palette.getByRole('option', { name: '展開此分支全部圖層', exact: true }).press('Enter')
+  await expectShown(page, 'card-0')
+  await expect(treeRow(page, 'link-0-35')).toHaveCount(1)
+  await branch.press('Shift+F10')
+  await page.getByRole('menuitem', { name: '收合此分支全部圖層', exact: true }).click()
+  await expectShown(page, 'card-0')
+  await expect(treeRow(page, 'link-0-35')).toHaveCount(0)
+  await expect(button(page, '復原')).toBeDisabled()
+  await expect(button(page, '存檔')).toBeDisabled()
   expect(errors).toEqual([])
 })
 
@@ -347,16 +455,11 @@ test('Studio 可聚焦容器的巢狀圖層並回到原本的展開狀態', asyn
   await secondCard.press('Enter')
   await expect(secondCard).toHaveAttribute('aria-expanded', 'false')
 
-  async function focusContainer() {
-    await button(page, '搜尋指令').press('Enter')
-    const palette = page.getByRole('dialog', { name: '指令面板' })
-    await palette.getByRole('combobox').fill('只看此容器的圖層')
-    await palette.getByRole('option', { name: '只看此容器的圖層', exact: true }).press('Enter')
-  }
-
-  await focusContainer()
+  await focusStudioLayerBranch(page)
   const canvasScope = page.getByRole('group', { name: '畫布圖層範圍' })
   const canvasExit = button(canvasScope, '結束聚焦')
+  const dim = button(canvasScope, '淡化其他區段')
+  const shade = page.locator('.sigil-canvas-layer-shade')
   const branch = node(page, 'card-1')
   await expect(canvasScope.getByText('容器 · 體驗卡', { exact: true })).toBeVisible()
   await expect(branch).toHaveAttribute('data-sigil-layer-branch-root', '')
@@ -372,11 +475,19 @@ test('Studio 可聚焦容器的巢狀圖層並回到原本的展開狀態', asyn
   const exit = button(page, '查看全部圖層')
   await expect(exit).toBeVisible()
   await screenshot(page, info, 'container-only')
+  await expect(dim).toHaveAttribute('aria-pressed', 'false')
+  await dim.press('Enter')
+  await expect(dim).toBeFocused()
+  await expect(dim).toHaveAttribute('aria-pressed', 'true')
+  await expect(shade).toBeVisible()
   await button(page, '預覽').press('Enter')
   await expect(canvasScope).toBeHidden()
+  await expect(shade).toBeHidden()
   await expect(branch).not.toHaveAttribute('data-sigil-layer-branch-root')
   await button(page, '編輯').press('Enter')
   await expect(canvasScope).toBeVisible()
+  await expect(dim).toHaveAttribute('aria-pressed', 'true')
+  await expect(shade).toBeVisible()
   await expect(branch).toHaveAttribute('data-sigil-layer-branch-root', '')
   await canvasExit.press('Enter')
   await expect(page.locator('.sigil-canvas-overlay')).toBeFocused()
@@ -384,12 +495,17 @@ test('Studio 可聚焦容器的巢狀圖層並回到原本的展開狀態', asyn
   await expect(secondCard).toHaveAttribute('aria-level', '2')
   await expect(exit).toBeHidden()
   await expect(canvasScope).toBeHidden()
+  await expect(shade).toBeHidden()
   await expect(branch).not.toHaveAttribute('data-sigil-layer-branch-root')
   await expect(firstCard).toHaveAttribute('aria-expanded', 'true')
   await expect(secondCard).toHaveAttribute('aria-expanded', 'false')
   await expect(treeRow(page, 'schedule-1')).toHaveCount(0)
 
-  await focusContainer()
+  await focusStudioLayerBranch(page)
+  await expect(dim).toHaveAttribute('aria-pressed', 'false')
+  await page.locator('.sigil-canvas-overlay').hover()
+  await page.mouse.wheel(0, -4000)
+  await expect(node(page, 'title-0')).toBeInViewport({ ratio: 1 })
   await pick(page, 'title-0')
   await expect(exit).toBeHidden()
   await expect(canvasScope).toBeHidden()
@@ -399,8 +515,102 @@ test('Studio 可聚焦容器的巢狀圖層並回到原本的展開狀態', asyn
   expect(errors).toEqual([])
 })
 
+test('從圖層面板與畫布逐層返回先前的聚焦範圍', async ({ page }, info) => {
+  const errors = await openActivity(page)
+  const card = treeRow(page, 'card-1')
+  await card.press('Enter')
+  await focusStudioLayerBranch(page)
+  const list = treeRow(page, 'schedule-1')
+  await list.press('Enter')
+  await focusStudioLayerBranch(page)
+  await expect(list).toHaveAttribute('aria-level', '1')
+  await treeRow(page, 'slot-1-1').press('ArrowRight')
+  await treeRow(page, 'slot-1-0').press('Enter')
+  await focusStudioLayerBranch(page)
+  const current = treeRow(page, 'link-1-0')
+  await current.press('Enter')
+
+  const treeScope = page.locator('.sigil-layer-branch-scope')
+  const treeBack = button(treeScope, '上一個範圍')
+  const canvasScope = page.getByRole('group', { name: '畫布圖層範圍' })
+  const canvasBack = button(canvasScope, '上一個範圍')
+  const canvasExit = button(canvasScope, '結束聚焦')
+  await expect(treeBack).toHaveAttribute('title', '場次列表')
+  await treeBack.press('Enter')
+  await expect(list).toHaveAttribute('aria-level', '1')
+  await expect(treeRow(page, 'step-1-1')).toBeVisible()
+  await expect(current).toBeFocused()
+  await expect(current).toHaveAttribute('aria-selected', 'true')
+  await expect(canvasBack).toHaveAttribute('title', '體驗卡')
+  await screenshot(page, info, 'previous-layer-scope-desktop')
+  await canvasBack.press('Enter')
+  await expect(card).toHaveAttribute('aria-level', '1')
+  await expect(treeRow(page, 'step-1-1')).toHaveCount(0)
+  await expect(current).toHaveAttribute('aria-selected', 'true')
+  await expect(canvasExit).toBeFocused()
+  await expect(canvasBack).toBeHidden()
+  await canvasExit.press('Enter')
+  await expect(card).toHaveAttribute('aria-level', '2')
+  await expect(current).toHaveAttribute('aria-selected', 'true')
+  await expect(canvasScope).toBeHidden()
+  await expect(button(page, '存檔')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px 嵌入版的一般圖層樹', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
+  test('從觸控指令開合容器的全部圖層，並返回先前的搜尋', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const { children } = draft.root
+    const snapshot = await page.evaluate((children) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, { children })
+      return JSON.stringify(engine.toJSON())
+    }, children)
+    const card = treeRow(page, 'card-0')
+    const commandButton = button(page, 'Search commands')
+    const palette = page.getByRole('dialog', { name: 'Command palette' })
+    const query = panel(page).getByRole('searchbox')
+    await card.locator('.sigil-layer-label').tap()
+    await expect(card).toHaveAttribute('aria-selected', 'true')
+    await query.fill('報名')
+    await expect(page.getByRole('tree')).toBeHidden()
+
+    for (const [action, open] of [
+      ['Expand all layers in this branch', true],
+      ['Collapse all layers in this branch', false],
+    ] as const) {
+      await commandButton.tap()
+      await palette.getByRole('combobox').fill(action)
+      const option = palette.getByRole('option', { name: action, exact: true })
+      expect((await option.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (open && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('expand-layer-branch-320.png') })
+      }
+      await option.tap()
+      await expectShown(page, 'card-0')
+      await expect(card).toHaveAttribute('aria-expanded', String(open))
+      await expect(treeRow(page, 'link-0-35')).toHaveCount(open ? 1 : 0)
+      await expect(treeRow(page, 'card-1')).toHaveAttribute('aria-expanded', 'false')
+      if (open && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('expanded-layer-branch-320.png') })
+      }
+    }
+
+    await button(page, 'Back to search results').tap()
+    await expect(query).toHaveValue('報名')
+    await expect(page.getByRole('tree')).toBeHidden()
+    await expect(node(page, 'card-0')).toHaveAttribute('data-sigil-selected', '1')
+    expect(
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        return JSON.stringify(engine.toJSON())
+      }),
+    ).toBe(snapshot)
+    expect(errors).toEqual([])
+  })
+
   test('在英文 SDK 收合其他區段後可用觸控還原展開', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -414,6 +624,12 @@ test.describe('320px 嵌入版的一般圖層樹', () => {
           children: [
             { id: name + '-title', type: 'text', tagName: 'h2', content: name + ' sessions' },
             { id: name + '-signup', type: 'button', content: 'Reserve a place' },
+            {
+              id: name + '-agenda',
+              type: 'section',
+              name: name + ' agenda',
+              children: [{ id: name + '-welcome', type: 'text', content: 'Welcome' }],
+            },
           ],
         })),
       })
@@ -465,18 +681,50 @@ test.describe('320px 嵌入版的一般圖層樹', () => {
     await expect(treeRow(page, 'Morning-signup')).toBeVisible()
 
     await command('Focus container layers')
+    await treeRow(page, 'Evening-agenda').tap()
+    await command('Focus container layers')
     const canvasScope = page.getByRole('group', { name: 'Canvas layer scope' })
     await command('Toggle canvas focus')
     await expect(page.locator('.sigil-sdk-settings')).toBeHidden()
-    await expect(canvasScope.getByText('Container · Evening workshop')).toBeVisible()
+    await expect(canvasScope.getByText('Container · Evening agenda')).toBeVisible()
+    const canvasBack = button(canvasScope, 'Previous scope')
+    const dim = button(canvasScope, 'Dim outside scope')
     const canvasExit = button(canvasScope, 'Exit layer focus')
+    const shade = page.locator('.sigil-canvas-layer-shade')
+    const dimSize = await hit(dim)
+    expect(dimSize.hit).toBe(true)
+    expect(Math.min(dimSize.width, dimSize.height)).toBeGreaterThanOrEqual(44)
+    await dim.tap()
+    await expect(dim).toHaveAttribute('aria-pressed', 'true')
+    await expect(shade).toBeVisible()
+    await expect(canvasBack).toHaveAttribute('title', 'Evening workshop')
+    const backSize = await hit(canvasBack)
+    expect(backSize.hit).toBe(true)
+    expect(backSize.height).toBeGreaterThanOrEqual(44)
+    expect(Math.abs(backSize.top - dimSize.top)).toBeLessThan(1)
+    expect(Math.abs((await hit(canvasExit)).top - dimSize.top)).toBeLessThan(1)
+    if (info.project.name === 'chromium') {
+      const image = await page.screenshot({
+        path: info.outputPath('previous-layer-scope-320.png'),
+        animations: 'disabled',
+      })
+      await info.attach('previous-layer-scope-320', { body: image, contentType: 'image/png' })
+    }
+    await canvasBack.tap()
+    await expect(canvasScope.getByText('Container · Evening workshop')).toBeVisible()
+    await expect(canvasBack).toBeHidden()
+    await expect(dim).toHaveAttribute('aria-pressed', 'true')
+    await dim.tap()
+    await expect(shade).toBeHidden()
+    await expect(node(page, 'Evening')).toHaveAttribute('data-sigil-layer-branch-root', '')
+    await expect(node(page, 'Evening-agenda')).not.toHaveAttribute('data-sigil-layer-branch-root')
     const canvasExitSize = await hit(canvasExit)
     expect(canvasExitSize.hit).toBe(true)
     expect(canvasExitSize.height).toBeGreaterThanOrEqual(44)
     await screenshot(page, info, 'canvas-layer-scope-compact')
     await canvasExit.tap()
     await expect(canvasScope).toBeHidden()
-    await expect(node(page, 'Evening')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(node(page, 'Evening-agenda')).toHaveAttribute('data-sigil-selected', '1')
     await expect(node(page, 'Evening')).not.toHaveAttribute('data-sigil-layer-branch-root')
     await button(page, 'Show editing panels').tap()
     await expect(treeRow(page, 'Morning-signup')).toBeVisible()
@@ -515,6 +763,130 @@ test.describe('320px 嵌入版的一般圖層樹', () => {
   })
 })
 
+test('淡化範圍會跟隨巢狀捲動和畫布倍率，也可直接選取相鄰區段', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  const before = await page.evaluate(() => {
+    const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+    const { engine } = editor
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'shade-scrollport',
+          type: 'section',
+          style: { width: '400px', height: '180px', overflow: 'auto', 'margin-left': '32px' },
+          children: [
+            {
+              id: 'before-shade',
+              type: 'section',
+              content: 'Morning notes',
+              style: { height: '72px' },
+            },
+            {
+              id: 'shade-target',
+              type: 'section',
+              name: 'Printmaking workshop',
+              style: {
+                width: '240px',
+                'min-height': '160px',
+                background: '#eef5e7',
+                padding: '12px',
+              },
+              children: [
+                { id: 'shade-child', type: 'text', tagName: 'h2', content: 'Ink and paper' },
+              ],
+            },
+          ],
+        },
+        {
+          id: 'after-shade',
+          type: 'section',
+          content: 'Evening sessions',
+          style: { height: '56px' },
+        },
+      ],
+    })
+    engine.select('shade-target')
+    return editor.toHTML()
+  })
+  await button(page, 'Search commands').press('Enter')
+  const palette = page.getByRole('dialog', { name: 'Command palette' })
+  await palette.getByRole('combobox').fill('Focus container layers')
+  await palette.getByRole('option', { name: 'Focus container layers', exact: true }).press('Enter')
+  const shade = page.locator('.sigil-canvas-layer-shade')
+  await button(page, 'Dim outside scope').press('Enter')
+  await expect(shade).toBeVisible()
+  await expect(shade).toHaveCSS('pointer-events', 'none')
+
+  const scrollport = node(page, 'shade-scrollport')
+  async function geometry() {
+    return shade.evaluate((el) => {
+      const iframe = el.parentElement!.parentElement!.querySelector('iframe')!
+      const parent = iframe.contentDocument!.querySelector('[data-sigil-id="shade-scrollport"]')!
+      const branch = iframe.contentDocument!.querySelector('[data-sigil-id="shade-target"]')!
+      const viewportScale = iframe.getBoundingClientRect().height / iframe.offsetHeight
+      const frameTop = iframe.getBoundingClientRect().top + iframe.clientTop * viewportScale
+      const origin = el.getBoundingClientRect().top
+      const yValues = (el as HTMLElement).style.clipPath
+        .split(',')
+        .slice(6)
+        .map((point) => Number.parseFloat(point.trim().split(/\s+/)[1] ?? ''))
+      return {
+        top: origin + yValues[0]!,
+        expectedTop:
+          frameTop +
+          Math.max(parent.getBoundingClientRect().top, branch.getBoundingClientRect().top) *
+            viewportScale,
+        bottom: origin + yValues[2]!,
+        expectedBottom:
+          frameTop +
+          Math.min(parent.getBoundingClientRect().bottom, branch.getBoundingClientRect().bottom) *
+            viewportScale,
+      }
+    })
+  }
+  await expect
+    .poll(async () => {
+      const bounds = await geometry()
+      return (
+        Math.abs(bounds.top - bounds.expectedTop) < 2 &&
+        Math.abs(bounds.bottom - bounds.expectedBottom) < 2
+      )
+    })
+    .toBe(true)
+  const beforeScroll = (await geometry()).top
+  await scrollport.evaluate((el) => (el.scrollTop = 48))
+  await expect
+    .poll(async () => Math.abs((await geometry()).top - (beforeScroll - 48)))
+    .toBeLessThan(2)
+  await page.getByRole('combobox', { name: 'Editing zoom' }).selectOption('1.25')
+  await expect
+    .poll(async () => {
+      const bounds = await geometry()
+      return (
+        Math.abs(bounds.top - bounds.expectedTop) < 2 &&
+        Math.abs(bounds.bottom - bounds.expectedBottom) < 2
+      )
+    })
+    .toBe(true)
+  if (info.project.name === 'chromium')
+    await page.screenshot({
+      path: info.outputPath('dim-outside-scope.png'),
+      animations: 'disabled',
+    })
+
+  await pick(page, 'shade-child')
+  await expect(shade).toBeVisible()
+  expect(
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML()),
+  ).toBe(before)
+  await pick(page, 'after-shade')
+  await expect(shade).toBeHidden()
+  await expect(page.getByRole('group', { name: 'Canvas layer scope' })).toBeHidden()
+  expect(errors).toEqual([])
+})
+
 test('未進入搜尋時直接在樹中導覽，使用鍵盤確認後再編輯相鄰元件', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openActivity(page)
@@ -528,6 +900,70 @@ test('未進入搜尋時直接在樹中導覽，使用鍵盤確認後再編輯�
   await located.press('ArrowUp')
   await treeRow(page, 'step-0-32').press('Enter')
   await expect(node(page, 'step-0-32')).toHaveAttribute('data-sigil-selected', '1')
+  await expect(button(page, '存檔')).toBeDisabled()
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('types layer prefixes, searches a collapsed branch, and returns to the original row', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const doc: SigilDoc = {
+    ...draft,
+    root: {
+      ...draft.root,
+      children: [
+        { id: 'title-0', type: 'text', tagName: 'h1', content: 'Overview' },
+        { id: 'outline', type: 'text', name: 'À la carte', content: 'Programme' },
+        { id: 'cafe', type: 'text', name: 'Café menu', content: 'Café' },
+        { id: 'carving', type: 'text', name: 'Carving tools', content: 'Carving' },
+        { id: 'canvas-notes', type: 'text', name: 'Canvas notes', content: 'Canvas' },
+        {
+          id: 'evening',
+          type: 'section',
+          name: '晚間場次',
+          children: [{ id: 'demonstration', type: 'text', content: '晚間示範' }],
+        },
+      ],
+    },
+  }
+  const errors = await openActivity(page, doc)
+  await button(treeRow(page, 'evening'), '收合子圖層 · 晚間場次').click()
+  await expect(treeRow(page, 'demonstration')).toHaveCount(0)
+  await treeRow(page, 'title-0').press('Enter')
+  await page.keyboard.press('a')
+  await expect(treeRow(page, 'outline')).toBeFocused()
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('c')
+  await expect(treeRow(page, 'cafe')).toBeFocused()
+  await page.keyboard.press('c')
+  await expect(treeRow(page, 'carving')).toBeFocused()
+  await page.keyboard.press('a')
+  await expect(treeRow(page, 'carving')).toBeFocused()
+  await page.keyboard.press('n')
+  const origin = treeRow(page, 'canvas-notes')
+  await expect(origin).toBeFocused()
+  await expect(node(page, 'canvas-notes')).toHaveAttribute('data-sigil-layer-highlight', '')
+  await expect(node(page, 'title-0')).toHaveAttribute('data-sigil-selected', '1')
+
+  const search = page.getByRole('searchbox', { name: '搜尋圖層' })
+  await page.keyboard.press('/')
+  await expect(search).toBeFocused()
+  await search.fill('晚間示範')
+  await search.press('ArrowDown')
+  const match = result(page, 'demonstration')
+  await expect(match).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(search).toHaveValue('')
+  await expect(origin).toBeFocused()
+  await expect(treeRow(page, 'demonstration')).toHaveCount(0)
+  await expect(node(page, 'title-0')).toHaveAttribute('data-sigil-selected', '1')
+
+  await page.keyboard.press('/')
+  await search.fill('晚間示範')
+  await search.press('Enter')
+  await expect(node(page, 'demonstration')).toHaveAttribute('data-sigil-selected', '1')
   await expect(button(page, '存檔')).toBeDisabled()
   await expect(button(page, '復原')).toBeDisabled()
   expect(errors).toEqual([])
@@ -570,6 +1006,159 @@ test('從長頁段落顯示目前章節，再返回原本的大綱搜尋', async
   await expect(button(page, '復原')).toBeDisabled()
   expect(errors).toEqual([])
 })
+
+for (const [studio, touch] of [
+  [false, false],
+  [false, true],
+  [true, true],
+] as const) {
+  test.describe(
+    studio ? 'Studio 手機大綱' : touch ? '320 px SDK outline' : 'Desktop SDK outline',
+    () => {
+      test.use({
+        viewport: { width: touch ? 320 : 1440, height: touch ? 760 : 900 },
+        hasTouch: touch,
+      })
+
+      test('reorders sections directly from the outline without leaving its search context', async ({
+        page,
+      }, info) => {
+        const errors = await prepareDemo(page)
+        await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+        const chapters: ComponentNode = {
+          id: 'outline-chapters',
+          type: 'section',
+          name: 'Workshop program',
+          children: [
+            { id: 'intro-heading', type: 'heading', tagName: 'h1', content: 'Program overview' },
+            {
+              id: 'alpha-heading',
+              type: 'heading',
+              tagName: 'h2',
+              content: 'Alpha session',
+              attributes: { id: 'alpha' },
+              hiddenOn: ['desktop'],
+            },
+            { id: 'alpha-body', type: 'text', content: 'Bring paper and ink.' },
+            { id: 'alpha-subheading', type: 'heading', tagName: 'h3', content: 'Demo materials' },
+            { id: 'alpha-detail', type: 'text', content: 'Tools are ready at the station.' },
+            { id: 'beta-heading', type: 'heading', tagName: 'h2', content: 'Beta session' },
+            { id: 'beta-body', type: 'text', content: 'Join the registration line.' },
+          ],
+        }
+        const selection = () =>
+          page.evaluate(() =>
+            (
+              window as unknown as { __sigil: SigilApp | SigilEditor }
+            ).__sigil.engine.getSelection(),
+          )
+        const childOrder = () =>
+          page.evaluate(() =>
+            (window as unknown as { __sigil: SigilApp | SigilEditor }).__sigil.engine
+              .getTree()
+              .children?.[0]?.children?.map((child) => child.id),
+          )
+        await page.evaluate((chapters) => {
+          const { engine } = (window as unknown as { __sigil: SigilApp | SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: [chapters] })
+          engine.select('intro-heading')
+        }, chapters)
+        const t = (zh: string, en: string) => (studio ? zh : en)
+        const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+        if (studio) await use(button(page, '圖層／設定'))
+        await use(button(page, t('標題大綱', 'Heading outline')))
+        const outline = page.locator('.sigil-heading-outline')
+        const arrange = button(outline, t('排列章節', 'Reorder sections'))
+        const query = outline.getByRole('searchbox', {
+          name: t('搜尋標題或區段', 'Search headings or sections'),
+        })
+        const device = outline.getByRole('combobox', { name: t('大綱裝置', 'Outline device') })
+        const alpha = outline.locator('[data-heading-id="alpha-heading"]')
+        const intro = outline.locator('[data-heading-id="intro-heading"]')
+        const order = page.getByRole('dialog', {
+          name: t('排列同層章節', 'Reorder sibling sections'),
+        })
+        const preview = page.getByRole('dialog', {
+          name: t('比較排列前後', 'Compare before and after'),
+        })
+        const original = chapters.children!.map((child) => child.id)
+        await use(arrange)
+        await expect(arrange).toHaveAttribute('aria-pressed', 'true')
+        if (touch) expect((await arrange.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await use(intro)
+        await expect(order).toHaveCount(0)
+        await expect(intro).toBeFocused()
+        await expect(outline.getByRole('status')).toContainText(
+          t('目前無法排列', 'cannot be reordered here'),
+        )
+        await expect.poll(selection).toBe('intro-heading')
+        await device.selectOption('mobile')
+        await query.fill('Alpha')
+        await expect(alpha).toHaveAttribute('aria-haspopup', 'dialog')
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('reorder-sections-in-outline.png'),
+            animations: 'disabled',
+          })
+        if (touch) await use(alpha)
+        else {
+          await query.press('ArrowDown')
+          await expect(alpha).toBeFocused()
+          await alpha.press('Enter')
+        }
+        await expect(order).toBeVisible()
+        await use(button(order, t('取消', 'Cancel')))
+        await expect(alpha).toBeFocused()
+        await expect(query).toHaveValue('Alpha')
+        await expect(device).toHaveValue('mobile')
+        await expect.poll(selection).toBe('intro-heading')
+
+        await use(alpha)
+        await use(button(order, t('往後移', 'Move later')))
+        await use(button(order, t('比較排列前後', 'Compare before and after')))
+        await expect(button(preview, t('手機', 'Mobile'))).toHaveAttribute('aria-pressed', 'true')
+        const region = (name: string) =>
+          preview
+            .getByRole('region', { name })
+            .frameLocator('iframe')
+            .locator('[data-sigil-id="outline-chapters"] > [data-sigil-id]')
+        const expected = ['intro-heading', 'beta-heading', 'beta-body', ...original.slice(1, 5)]
+        await expect
+          .poll(() =>
+            region(t('排列草稿', 'Draft order')).evaluateAll((nodes) =>
+              nodes.map((el) => el.getAttribute('data-sigil-id')),
+            ),
+          )
+          .toEqual(expected)
+        await expect.poll(childOrder).toEqual(original)
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('outline-section-order-comparison.png'),
+            animations: 'disabled',
+          })
+        await use(button(preview, t('套用順序', 'Apply order')))
+        await expect(order).toBeHidden()
+        await expect(alpha).toBeFocused()
+        await expect(query).toHaveValue('Alpha')
+        await expect(device).toHaveValue('mobile')
+        await expect.poll(selection).toBe('intro-heading')
+        await expect.poll(childOrder).toEqual(expected)
+        await expect(node(page, 'alpha-heading')).toHaveAttribute('id', 'alpha')
+        await alpha.press('Escape')
+        await expect(arrange).toHaveAttribute('aria-pressed', 'false')
+        await expect(arrange).toBeFocused()
+        await expect(query).toHaveValue('Alpha')
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilApp | SigilEditor }).__sigil.runCommand('undo'),
+        )
+        await expect.poll(childOrder).toEqual(original)
+        const sandboxDenial =
+          "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+        expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+      })
+    },
+  )
+}
 
 test('從鍵盤收合子標題，搜尋與定位仍可到達收合的章節', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -710,7 +1299,10 @@ test('切換大綱裝置會保留查詢，選取標題才切換畫布並定位',
   await expect(canvas).toHaveAttribute('data-device', 'desktop')
   await expect(outline.getByRole('status')).toHaveText('共 1 個標題')
   const mobile = button(outline, 'H2 工作坊快速報名')
-  await query.press('ArrowDown')
+  await button(outline, '收起篩選').press('Enter')
+  await expect(query).toHaveValue('報名')
+  await expect(outline.getByRole('status')).toHaveText('手機 · H1–H2 · 共 1 個標題')
+  await button(outline, '顯示篩選').press('ArrowDown')
   await expect(mobile).toBeFocused()
   await mobile.press('Enter')
   await expect(canvas).toHaveAttribute('data-device', 'mobile')
@@ -733,6 +1325,7 @@ test('切換大綱裝置會保留查詢，選取標題才切換畫布並定位',
     .toBe(400)
   await screenshot(page, info, 'outline-device-studio')
 
+  await button(outline, '顯示篩選').press('Enter')
   await scope.selectOption('desktop')
   await pick(page, 'mobile-detail', 'context')
   await page.getByRole('menuitem', { name: '在大綱中顯示目前章節', exact: true }).click()
@@ -798,10 +1391,31 @@ test.describe('320px 標題大綱', () => {
     await levels.selectOption('2')
     await expect(outline.locator('[data-heading-id]')).toHaveCount(1)
     await expect(outline.getByRole('status')).toHaveText('Showing 1 of 2 headings')
+    const hideFilters = button(outline, 'Hide filters')
+    const showFilters = button(outline, 'Show filters')
+    expect((await hit(hideFilters)).height).toBeGreaterThanOrEqual(44)
+    await hideFilters.tap()
+    await expect(showFilters).toHaveAttribute('aria-expanded', 'false')
+    await expect(scope).toBeHidden()
+    await expect(levels).toBeHidden()
+    await expect(outline.getByRole('status')).toHaveText('Tablet · H1–H2 · Showing 1 of 2 headings')
+    await showFilters.tap()
+    await expect(hideFilters).toHaveAttribute('aria-expanded', 'true')
+    await expect(scope).toHaveValue('tablet')
+    await expect(levels).toHaveValue('2')
+    await hideFilters.tap()
     const tablet = button(outline, 'H2 Tablet schedule')
-    await expect(tablet).toBeVisible()
+    await expect(tablet).toBeInViewport({ ratio: 1 })
     expect((await hit(tablet)).hit).toBe(true)
-    await screenshot(page, info, 'outline-device-sdk-320')
+    if (info.project.name === 'chromium') {
+      const image = await page.screenshot({
+        path: info.outputPath('heading-outline-filters-320.png'),
+        animations: 'disabled',
+      })
+      await info.attach('heading-outline-filters-320', { body: image, contentType: 'image/png' })
+    }
+    await showFilters.press('ArrowDown')
+    await expect(tablet).toBeFocused()
     await tablet.tap()
     await expect(node(page, 'title-tablet')).toHaveAttribute('data-sigil-selected', '1')
     await expect(node(page, 'title-tablet')).not.toHaveAttribute('data-sigil-hidden', '1')
@@ -863,7 +1477,7 @@ test.describe('320px 標題大綱', () => {
     await button(page, 'Heading outline').tap()
     const outline = page.locator('.sigil-heading-outline')
     const query = outline.getByRole('searchbox', { name: 'Search headings or sections' })
-    await expect(query).toHaveAttribute('placeholder', 'Heading, section or #anchor')
+    await expect(query).toHaveAttribute('placeholder', 'Heading or #anchor')
     await expect(query).toHaveAccessibleDescription(
       'You can also paste a page URL with a fragment.',
     )

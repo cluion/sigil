@@ -1,12 +1,10 @@
-import { createId, type Engine, type ResponsiveDevice } from '@cluion/sigil-core'
+import type { Engine, ResponsiveDevice } from '@cluion/sigil-core'
 import {
   createCanvasAppearanceControls,
-  createTextValueField,
   type AppearanceControlsOptions,
 } from './canvas-appearance-controls.js'
-import { createCanvasMinHeightGrip } from './canvas-min-height-grip.js'
 import { createCanvasSectionSizeDraft } from './canvas-section-size-draft.js'
-import { uiText } from './i18n.js'
+import { createCanvasSectionSizeField } from './canvas-section-size-grip.js'
 
 const property = 'min-height'
 
@@ -63,7 +61,7 @@ export function createCanvasMinHeightControls(
     draft: Pick<NonNullable<ReturnType<typeof createCanvasMinHeightDraft>>, 'accepts' | 'valid'>
   },
 ) {
-  let grip: ReturnType<typeof createCanvasMinHeightGrip> | undefined
+  let sizeField: ReturnType<typeof createCanvasSectionSizeField> | undefined
   const controls = createCanvasAppearanceControls({
     ...options,
     availableTools: [],
@@ -72,37 +70,8 @@ export function createCanvasMinHeightControls(
     labels,
     compactInheritance: true,
     valueField(doc, onInput) {
-      const field = createTextValueField(doc, onInput)
-      field.focusTarget.id = 'sigil-min-height-' + createId()
-      const handle = createCanvasMinHeightGrip({
-        container: options.container,
-        iframe: options.iframe,
-        target: options.target,
-        input: field.focusTarget,
-        read: field.read,
-        write(value) {
-          field.write(value)
-          onInput()
-        },
-        accepts: options.draft.accepts,
-        valid: options.draft.valid,
-        onClose: options.onClose,
-      })
-      grip = handle
-      return {
-        ...field,
-        refresh(state) {
-          field.refresh(state)
-          handle.refresh(
-            !state.disabled && !state.invalid,
-            uiText(
-              options.i18n,
-              'canvas.min_height_grip',
-              state.language ? 'Drag the bottom edge to adjust height' : '拖曳區段底緣調整高度',
-            ),
-          )
-        },
-      }
+      sizeField = createCanvasSectionSizeField(property, doc, onInput, options)
+      return sizeField.field
     },
     presets: [
       { value: '0px', label: ['無最低限制', 'No minimum'] },
@@ -113,7 +82,7 @@ export function createCanvasMinHeightControls(
   })
   return {
     destroy() {
-      grip?.destroy()
+      sizeField?.destroy()
       controls.destroy()
     },
   }

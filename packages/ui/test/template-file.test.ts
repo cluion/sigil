@@ -22,6 +22,8 @@ const node: ComponentNode = {
     { id: 'time', type: 'text', tagName: 'mark', content: '10:30' },
     { id: 'duration', type: 'text', tagName: 'u', content: '90 minutes' },
     { id: 'old-time', type: 'text', tagName: 's', content: '10:00' },
+    { id: 'unit-exponent', type: 'text', tagName: 'sup', content: '2' },
+    { id: 'formula-index', type: 'text', tagName: 'sub', content: '2' },
   ],
 }
 const template = { label: 'Activity card', category: 'Agenda', node }

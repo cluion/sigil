@@ -2,10 +2,11 @@ import { findNode, type ComponentNode, type Engine, type EngineEvent } from '@cl
 import {
   createSelectionPins,
   samePinViewport,
-  type SelectionPinName,
+  sameSelectionPinContent,
+  selectionPinContent,
+  type SelectionPinDetails,
   type SelectionPinViewport,
 } from './selection-pins.js'
-import { normalizeViewportPresetName } from './viewport-preset-names.js'
 
 type Direction = 'back' | 'forward'
 type Visit = { id: string }
@@ -77,7 +78,7 @@ export function createSelectionNavigation(
   let recentIds = noIds
   let pinnedIds = noIds
   let pinViewports = new Map<string, SelectionPinViewport>()
-  let pinNames = new Map<string, SelectionPinName>()
+  let pinDetails = new Map<string, SelectionPinDetails>()
   let sessionPinVersion = 0
   // When selection is cleared, the cursor stays immediately before the forward visits.
   let cursor = -1
@@ -99,11 +100,11 @@ export function createSelectionNavigation(
       changed = true
     }
     const viewports = new Map<string, SelectionPinViewport>()
-    const names = new Map<string, SelectionPinName>()
-    for (const [id, savedAt, viewport, name] of saved) {
+    const details = new Map<string, SelectionPinDetails>()
+    for (const [id, savedAt, viewport, content] of saved) {
       if (!present.has(id)) continue
       if (viewport) viewports.set(id, viewport)
-      names.set(id, { savedAt, name })
+      details.set(id, { savedAt, ...content })
     }
     if (
       viewports.size !== pinViewports.size ||
@@ -113,13 +114,13 @@ export function createSelectionNavigation(
       changed = true
     }
     if (
-      names.size !== pinNames.size ||
-      [...names].some(([id, next]) => {
-        const previous = pinNames.get(id)
-        return next.savedAt !== previous?.savedAt || next.name !== previous.name
+      details.size !== pinDetails.size ||
+      [...details].some(([id, next]) => {
+        const previous = pinDetails.get(id)
+        return next.savedAt !== previous?.savedAt || !sameSelectionPinContent(next, previous)
       })
     ) {
-      pinNames = names
+      pinDetails = details
       changed = true
     }
     return changed
@@ -153,7 +154,7 @@ export function createSelectionNavigation(
         if (!missing.has(id)) continue
         pins?.set(id, false)
         pinViewports.delete(id)
-        pinNames.delete(id)
+        pinDetails.delete(id)
       }
       pinnedIds = Object.freeze(pinnedIds.filter((id) => !missing.has(id)))
     }
@@ -199,7 +200,7 @@ export function createSelectionNavigation(
       visits = []
       recentIds = pinnedIds = noIds
       pinViewports.clear()
-      pinNames.clear()
+      pinDetails.clear()
       cursor = -1
       active = observed = null
       requested = undefined
@@ -291,28 +292,37 @@ export function createSelectionNavigation(
     pinnedViewport(id: string): SelectionPinViewport | undefined {
       return pinViewports.get(id)
     },
-    pinnedName(id: string): SelectionPinName | undefined {
-      return pinNames.get(id)
+    pinnedDetails(id: string): SelectionPinDetails | undefined {
+      return pinDetails.get(id)
     },
-    renamePin(id: string, previous: SelectionPinName, draft: string): boolean {
+    updatePinDetails(
+      id: string,
+      previous: SelectionPinDetails,
+      nameDraft: string,
+      noteDraft: string,
+      completed = previous.completed === true,
+      tagsDraft: readonly string[] = previous.tags ?? [],
+    ): boolean {
       if (destroyed) return false
       refresh()
       if (destroyed) return false
       if (pins) {
-        const saved = pinnedIds.includes(id) && pins.rename(id, previous, draft)
+        const saved =
+          pinnedIds.includes(id) &&
+          pins.updateDetails(id, previous, nameDraft, noteDraft, completed, tagsDraft)
         if (restorePins()) onChange()
         return saved
       }
-      const current = pinNames.get(id)
-      const name = normalizeViewportPresetName(draft)
+      const current = pinDetails.get(id)
+      const content = selectionPinContent(nameDraft, noteDraft, completed, tagsDraft)
       if (
-        name === undefined ||
+        !content ||
         current?.savedAt !== previous.savedAt ||
-        current.name !== previous.name
+        !sameSelectionPinContent(current, previous)
       )
         return false
-      if (current.name !== (name || undefined)) {
-        pinNames.set(id, { savedAt: current.savedAt, name: name || undefined })
+      if (!sameSelectionPinContent(current, content)) {
+        pinDetails.set(id, { savedAt: current.savedAt, ...content })
         onChange()
       }
       return true
@@ -350,10 +360,10 @@ export function createSelectionNavigation(
       if (pins) {
         pins.set(id, pinned)
         restorePins()
-      } else if (pinned) pinNames.set(id, { savedAt: ++sessionPinVersion })
+      } else if (pinned) pinDetails.set(id, { savedAt: ++sessionPinVersion })
       if (!pinned) {
         pinViewports.delete(id)
-        pinNames.delete(id)
+        pinDetails.delete(id)
       }
       onChange()
       return true

@@ -121,16 +121,23 @@ export function destinationMatches<T extends Searchable>(
   return exact.concat(direct, phraseMatches, content)
 }
 
+export function matchingDestinationExcerpt(
+  excerpts: readonly string[],
+  terms: readonly string[],
+): string | undefined {
+  return terms.length
+    ? (excerpts.find((line) => fold(line).includes(terms.join(' '))) ??
+        excerpts.find((line) => terms.some((term) => fold(line).includes(term))))
+    : undefined
+}
+
 export function placementName(
   name: string,
   excerpts: readonly string[],
   terms: readonly string[] = [],
   option = false,
 ): string {
-  const matching = terms.length
-    ? (excerpts.find((line) => fold(line).includes(terms.join(' '))) ??
-      excerpts.find((line) => terms.some((term) => fold(line).includes(term))))
-    : undefined
+  const matching = matchingDestinationExcerpt(excerpts, terms)
   if (option && matching) return matching + ' — ' + name
   const excerpt = matching ?? excerpts[0]
   return excerpt ? name + ' — ' + excerpt : name

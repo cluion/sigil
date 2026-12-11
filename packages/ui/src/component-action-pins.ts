@@ -2,6 +2,7 @@ import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import type { createOrderedItemPins } from './block-pins.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { normalizeSearchText } from './search-excerpt.js'
+import type { createToolbarActionLayout } from './toolbar-action-layout.js'
 
 const copy = {
   title: ['固定元件操作', 'Pin component actions'],
@@ -9,6 +10,8 @@ const copy = {
   search: ['搜尋可固定的操作', 'Find actions to pin'],
   pinned: ['已固定', 'Pinned'],
   available: ['可固定', 'Available to pin'],
+  results: ['固定結果', 'Pin results'],
+  resultsHint: ['點選結果可固定或取消固定。', 'Select a result to pin or unpin it.'],
   empty: ['找不到符合的操作。', 'No matching actions.'],
   order: [
     '固定的操作會優先出現在工具列，可調整顯示順序。',
@@ -20,6 +23,13 @@ const copy = {
   added: ['已固定「{name}」。', 'Pinned {name}.'],
   removed: ['已取消固定「{name}」。', 'Unpinned {name}.'],
   moved: ['「{name}」已移至第 {position} 位。', 'Moved {name} to position {position}.'],
+  layout: ['桌面工具列版面', 'Desktop toolbar layout'],
+  allActions: ['完整顯示', 'Show all actions'],
+  focusedActions: ['常用操作優先', 'Prioritize frequent actions'],
+  focusedHint: [
+    '已固定的操作優先顯示，其餘工具可從「更多」查找。',
+    'Pinned actions appear first. Find the rest under More.',
+  ],
   transient: ['本次開啟期間可以使用這些變更。', 'These changes apply during this editing session.'],
 } as const
 
@@ -63,7 +73,7 @@ const styles = `
 .sigil-component-action-pins section {padding:10px 12px;display:grid;gap:6px;}
 .sigil-component-action-pins ul {display:grid;gap:4px;list-style:none;margin:0;padding:0;}
 .sigil-component-action-pins li {display:flex;min-inline-size:0;gap:4px;}
-.sigil-component-action-pins :is(button,input) {
+.sigil-component-action-pins :is(button,input,select) {
   box-sizing:border-box;min-inline-size:44px;min-block-size:44px;padding:5px 8px;
   color:inherit;background:transparent;font:inherit;overflow-wrap:anywhere;
   border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:6px;
@@ -71,13 +81,16 @@ const styles = `
 .sigil-component-action-pins button {cursor:pointer;}
 .sigil-component-action-pins button:disabled {opacity:.5;cursor:default;}
 .sigil-component-action-pins input {inline-size:100%;font-size:16px;}
+.sigil-action-pin-layout { padding:10px 12px;display:grid;gap:6px;border-block-end:1px solid var(--sigil-color-border,#94a3b8); }
+.sigil-action-pin-layout label {display:grid;gap:4px;}
+.sigil-action-pin-layout select {inline-size:100%;font-size:16px;background:inherit;}
 .sigil-component-action-pins li button:first-child {flex:1;min-inline-size:0;text-align:start;}
 .sigil-component-action-pins button[aria-pressed=true],.sigil-component-action-pins button:hover:enabled {
   background:var(--sigil-color-accent-soft,#eef2ff);
 }
 .sigil-component-action-pins.sigil-theme-dark button[aria-pressed=true],
 .sigil-component-action-pins.sigil-theme-dark button:hover:enabled {background:var(--sigil-color-accent-soft,#343557);}
-.sigil-component-action-pins :is(button,input):focus-visible {
+.sigil-component-action-pins :is(button,input,select):focus-visible {
   outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:-2px;
 }
 .sigil-component-action-pins small {display:block;color:var(--sigil-color-muted,#475569);}
@@ -90,6 +103,7 @@ export function openComponentActionPins(options: {
   pins: ReturnType<typeof createOrderedItemPins>
   entries(): readonly ComponentActionPinEntry[]
   order(): readonly string[]
+  layout?: ReturnType<typeof createToolbarActionLayout>
   onChange(): void
   onClose(): void
   keyboard?: boolean
@@ -111,6 +125,25 @@ export function openComponentActionPins(options: {
   done.type = 'button'
   header.append(title, done)
 
+  const layoutSettings = doc.createElement('div')
+  layoutSettings.className = 'sigil-action-pin-layout'
+  const layoutLabel = doc.createElement('label')
+  const layoutCaption = doc.createElement('span')
+  const layout = doc.createElement('select')
+  const allActions = doc.createElement('option')
+  allActions.value = 'all'
+  const focusedActions = doc.createElement('option')
+  focusedActions.value = 'focused'
+  layout.append(allActions, focusedActions)
+  layoutLabel.append(layoutCaption, layout)
+  const layoutHint = doc.createElement('small')
+  layoutHint.id = title.id + '-layout-hint'
+  layoutSettings.hidden = !options.layout
+  layoutSettings.append(layoutLabel, layoutHint)
+  layout.addEventListener('change', () => {
+    const value = layout.value
+    if (!closed && (value === 'all' || value === 'focused')) options.layout?.set(value)
+  })
   const pinned = doc.createElement('section')
   const pinnedHeading = doc.createElement('h3')
   const hint = doc.createElement('p')
@@ -125,7 +158,7 @@ export function openComponentActionPins(options: {
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   available.append(availableHeading, search, availableList, empty, status)
-  dialog.append(style, header, pinned, available)
+  dialog.append(style, header, layoutSettings, pinned, available)
 
   let closed = false
   let message: { key: 'added' | 'removed' | 'moved'; label: string; position?: number } | undefined
@@ -192,6 +225,12 @@ export function openComponentActionPins(options: {
     const active = doc.activeElement as HTMLElement | null
     const activeId = active?.dataset.pinAction
     const activeControl = active?.dataset.pinControl
+    if (options.layout) {
+      layout.value = options.layout.get()
+      layoutHint.hidden = layout.value !== 'focused'
+      if (layoutHint.hidden) layout.removeAttribute('aria-describedby')
+      else layout.setAttribute('aria-describedby', layoutHint.id)
+    }
     const rows = options.entries()
     const order = options.order()
     const positions = new Map(order.map((id, index) => [id, index]))
@@ -215,7 +254,7 @@ export function openComponentActionPins(options: {
         t(message.key)
           .replace('{name}', () => message!.label)
           .replace('{position}', String(message.position ?? '')),
-      pins.hasSessionChanges() && t('transient'),
+      (pins.hasSessionChanges() || options.layout?.sessionOnly()) && t('transient'),
     ]
       .filter(Boolean)
       .join(' ')
@@ -235,6 +274,10 @@ export function openComponentActionPins(options: {
   function translate() {
     title.textContent = t('title')
     done.textContent = t('close')
+    layoutCaption.textContent = t('layout')
+    allActions.textContent = t('allActions')
+    focusedActions.textContent = t('focusedActions')
+    layoutHint.textContent = t('focusedHint')
     pinnedHeading.textContent = t('pinned')
     hint.textContent = t('order')
     availableHeading.textContent = t('available')

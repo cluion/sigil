@@ -1,15 +1,12 @@
 import type { BlockDef } from './blocks-panel.js'
-
-function normalize(text: string): string {
-  return text.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim()
-}
+import { normalizeSearchText as normalize } from './search-excerpt.js'
 
 function matchRank(
   block: BlockDef,
   query: string,
   terms: string[],
   defaultCategory: string,
-  extraKeywords?: (block: BlockDef) => string[],
+  normalizedContent?: (block: BlockDef) => string,
 ) {
   const label = normalize(block.label)
   if (label === query) return 0
@@ -25,8 +22,8 @@ function matchRank(
   )
   const missing = remaining.filter((term) => !metadata.includes(term))
   if (!missing.length) return 4 + remaining.length
-  if (!extraKeywords) return Infinity
-  const extra = normalize(extraKeywords(block).join(' '))
+  if (!normalizedContent) return Infinity
+  const extra = normalizedContent(block)
   return missing.every((term) => extra.includes(term)) ? 5 + remaining.length : Infinity
 }
 
@@ -35,14 +32,14 @@ export function searchBlocks(
   blocks: readonly BlockDef[],
   input: string,
   defaultCategory: string,
-  extraKeywords?: (block: BlockDef) => string[],
+  normalizedContent?: (block: BlockDef) => string,
 ): BlockDef[] {
   const query = normalize(input)
   if (!query) return [...blocks]
   const terms = [...new Set(query.split(' '))]
   const matches: { block: BlockDef; rank: number }[] = []
   for (const block of blocks) {
-    const rank = matchRank(block, query, terms, defaultCategory, extraKeywords)
+    const rank = matchRank(block, query, terms, defaultCategory, normalizedContent)
     if (rank !== Infinity) matches.push({ block, rank })
   }
   return matches.sort((a, b) => a.rank - b.rank).map(({ block }) => block)

@@ -89,6 +89,55 @@ function mount(children: ComponentNode[]) {
 }
 
 describe('圖層搜尋', () => {
+  it('依完整的 CSS 類別查找元件，也能搭配路徑及多個類別', () => {
+    const { results, query, handle, choose, input, engine } = mount([
+      {
+        id: 'footer',
+        type: 'section',
+        name: '頁尾',
+        children: [
+          { id: 'footer-main', type: 'text', name: '主卡片', className: 'card md:hover:raised' },
+          { id: 'footer-alt', type: 'text', name: '其他卡片', className: 'card-large' },
+        ],
+      },
+      { id: 'header', type: 'text', name: '說明', attributes: { CLASS: 'card\nwide' } },
+      { id: 'uppercase', type: 'text', name: '示範', className: 'Card' },
+      {
+        id: 'both',
+        type: 'text',
+        name: '舊資料',
+        className: 'other',
+        attributes: { class: 'card' },
+      },
+      { id: 'text', type: 'text', name: '示範字串', content: 'class:card' },
+    ])
+    const ids = () => results().map((row) => row.dataset.layerResult)
+    query('class:card')
+    expect(ids()).toEqual(['footer-main', 'header'])
+    expect(results()[0]?.querySelector('code')?.textContent).toBe('card')
+    query('頁尾 class:card')
+    expect(ids()).toEqual(['footer-main'])
+    query('class:card class:md:hover:raised')
+    expect(ids()).toEqual(['footer-main'])
+    handle.el.querySelector<HTMLButtonElement>('[data-class-filter="md:hover:raised"]')!.click()
+    expect(input.value).toBe('class:card')
+    expect(ids()).toEqual(['footer-main', 'header'])
+    expect(document.activeElement).toBe(input)
+    query('class:Card')
+    expect(ids()).toEqual(['uppercase'])
+    query('class:unknown')
+    expect(ids()).toEqual([])
+
+    engine.select('footer-main')
+    expect(handle.searchWithin('footer')).toBe(true)
+    choose('link')
+    expect(handle.searchClass('card')).toBe(true)
+    expect(engine.getSelection()).toBe('footer-main')
+    expect(input.value).toBe('class:card')
+    expect(document.activeElement).toBe(input)
+    expect(ids()).toEqual(['footer-main', 'header'])
+  })
+
   it('窄版收合搜尋選項時保留篩選和結果，切回寬版後把焦點交還搜尋欄', () => {
     const { handle, input, query, choose, results, key, clear } = mount([
       {
@@ -125,9 +174,70 @@ describe('圖層搜尋', () => {
     expect(document.activeElement).toBe(input)
     handle.setCompact(true)
     clear.click()
-    expect(toggle.textContent).toBe('篩選')
-    expect(toggle.hasAttribute('aria-description')).toBe(false)
+    expect(toggle.textContent).toBe('篩選 (1)')
+    expect(toggle.getAttribute('aria-description')).toBe('連結')
     expect(input.value).toBe('')
+    expect(results().map((item) => item.dataset.layerResult)).toEqual(['link'])
+  })
+
+  it('可分別清除關鍵字與篩選，並保留容器範圍', () => {
+    const { engine, handle, input, filter, choose, results, query, clear } = mount([
+      {
+        id: 'workshop',
+        type: 'section',
+        name: '工作坊',
+        children: [
+          {
+            id: 'signup',
+            type: 'text',
+            tagName: 'a',
+            content: '活動報名',
+            locked: true,
+            attributes: { href: '#book' },
+          },
+          {
+            id: 'location',
+            type: 'text',
+            tagName: 'a',
+            content: '交通資訊',
+            locked: true,
+            attributes: { href: '#map' },
+          },
+          { id: 'label', type: 'text', tagName: 'p', content: '活動報名' },
+        ],
+      },
+      { id: 'outside', type: 'text', content: '活動報名' },
+    ])
+    const ids = () => results().map(({ dataset }) => dataset.layerResult)
+    const state = handle.el.querySelector<HTMLSelectElement>('.sigil-layer-search-state-filter')!
+    const reset = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-reset-filters')!
+    expect(reset.hidden).toBe(true)
+    expect(handle.searchWithin('workshop')).toBe(true)
+    expect(input.getAttribute('aria-describedby')).toBeTruthy()
+    const before = engine.getTree()
+    choose('link')
+    state.value = 'locked'
+    state.dispatchEvent(new Event('change', { bubbles: true }))
+    query('活動報名')
+    expect(ids()).toEqual(['signup'])
+    clear.click()
+    expect(input.value).toBe('')
+    expect(clear.hidden).toBe(true)
+    expect(filter.value).toBe('link')
+    expect(state.value).toBe('locked')
+    expect(ids()).toEqual(['signup', 'location'])
+    expect(document.activeElement).toBe(input)
+
+    query('活動報名')
+    reset.click()
+    expect(input.value).toBe('活動報名')
+    expect(filter.value).toBe('all')
+    expect(state.value).toBe('all')
+    expect(ids()).toEqual(['signup', 'label'])
+    expect(reset.hidden).toBe(true)
+    expect(document.activeElement).toBe(filter)
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
   })
 
   it('可將直接設定的圖層狀態與搜尋詞及元件類型一起使用', () => {
@@ -466,7 +576,7 @@ describe('圖層搜尋', () => {
     expect(input.value).toBe('')
     expect(results()).toHaveLength(30)
     expect(status.textContent).toBe('找到 31 個圖層')
-    expect(clear.hidden).toBe(false)
+    expect(clear.hidden).toBe(true)
     more.click()
     expect(document.activeElement).toBe(results()[30])
     engine.update('signup-30', { removeAttributes: ['href'] })

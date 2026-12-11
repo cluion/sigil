@@ -3,6 +3,11 @@ import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
+// DOM snapshots attempt script execution in the scriptless comparison frames.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+const sandboxDenial =
+  "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+
 const button = (scope: Page | Locator, name: string) =>
   scope.getByRole('button', { name, exact: true })
 const target = (page: Page) =>
@@ -34,6 +39,174 @@ const sibling: ComponentNode = {
 const desktopColor = 'rgb(244, 231, 214)'
 const mobileColor = 'rgb(226, 218, 239)'
 const tabletColor = 'rgb(220, 233, 228)'
+
+const searchableColors: ComponentNode[] = [
+  ...Array.from({ length: 14 }, (_, index): ComponentNode => ({
+    id: `early-color-${index}`,
+    type: 'text',
+    content: `Early color ${index}`,
+    style: { color: `#3420${(20 + index).toString(16)}` },
+  })),
+  {
+    id: 'evening-workshop',
+    type: 'section',
+    name: 'Evening workshop',
+    children: [
+      {
+        id: 'booking-badge',
+        type: 'text',
+        content: 'Booking badge',
+        style: { 'background-color': '#a6decd' },
+        responsiveStyles: { mobile: { 'background-color': '#25774f' } },
+      },
+    ],
+  },
+]
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px background contrast' : 'Desktop background contrast', () => {
+    test.use({ viewport: { width: touch ? 320 : 1280, height: 800 }, hasTouch: touch })
+
+    test('checks the rendered card and tries a passing background before applying', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const select = async () => {
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.select('contrast-card')
+        })
+      }
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          style: { 'background-color': '#fff' },
+          children: [
+            {
+              id: 'contrast-card',
+              type: 'section',
+              name: 'Registration card',
+              style: { 'background-color': '#efefef', padding: '16px' },
+              responsiveStyles: { mobile: { 'background-color': '#fff' } },
+              children: [
+                {
+                  id: 'contrast-title',
+                  type: 'text',
+                  content: 'Workshop',
+                  style: { color: '#111', 'font-size': '24px' },
+                },
+                {
+                  id: 'contrast-body',
+                  type: 'text',
+                  content: 'Bring a notebook',
+                  style: { color: '#555', 'font-size': '16px' },
+                },
+                {
+                  id: 'contrast-note',
+                  type: 'text',
+                  content: 'Room two',
+                  style: { color: '#eee', 'background-color': '#222', 'font-size': '16px' },
+                },
+              ],
+            },
+          ],
+        })
+      })
+      await use(button(page, 'Mobile'))
+      await select()
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const card = canvas.locator('[data-sigil-id="contrast-card"]')
+      const body = canvas.locator('[data-sigil-id="contrast-body"]')
+      const note = canvas.locator('[data-sigil-id="contrast-note"]')
+      const command = 'Adjust background color'
+      const panel = page.getByRole('group', { name: command, exact: true })
+      const inspect = button(panel, 'Check text contrast')
+      const contrast = panel.locator('.sigil-appearance-contrast')
+      const source = page.locator('.sigil-appearance-contrast-source')
+      const value = panel.getByRole('textbox', { name: 'Background color', exact: true })
+      const suggestion = button(panel, 'Preview passing background #c9c9c9')
+      const tree = () =>
+        page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getTree(),
+        )
+      const before = await tree()
+      async function openBackground() {
+        await use(button(page, 'Search commands'))
+        const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+        await palette.getByRole('combobox').fill(command)
+        await use(palette.getByRole('option', { name: command, exact: true }))
+        await expect(panel).toBeVisible()
+      }
+
+      await expect(card).toHaveCSS('background-color', 'rgb(255, 255, 255)')
+      await openBackground()
+      await expect(inspect).toHaveAttribute('aria-expanded', 'false')
+      await expect(source).toHaveCount(0)
+      await use(inspect)
+      await expect(inspect).toHaveAttribute('aria-expanded', 'true')
+      await expect(source.locator('iframe')).toHaveAttribute('sandbox', 'allow-same-origin')
+      await expect(contrast).toHaveText(
+        'Original contrast 7.45:1 · Minimum 4.5:1 · Meets target · Text “Bring a notebook”',
+      )
+      await value.fill('#aaa')
+      await expect(contrast).toHaveText(
+        'Preview contrast 3.2:1 · Minimum 4.5:1 · Needs adjustment · Text “Bring a notebook”',
+      )
+      await expect(suggestion).toBeEnabled()
+      if (touch && info.project.name === 'chromium') {
+        await suggestion.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('canvas-background-contrast-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(suggestion)
+      await expect(value).toHaveValue('#c9c9c9')
+      await expect(contrast).toContainText('Preview contrast 4.5:1 · Minimum 4.5:1 · Meets target')
+      await expect(card).toHaveCSS('background-color', 'rgb(201, 201, 201)')
+      await expect(body).toHaveCSS('color', 'rgb(85, 85, 85)')
+      await expect(note).toHaveCSS('background-color', 'rgb(34, 34, 34)')
+      expect(await tree()).toEqual(before)
+
+      await use(button(panel, 'Show original color'))
+      await expect(contrast).toContainText('Original contrast 7.45:1')
+      await use(button(panel, 'Return to preview'))
+      await expect(contrast).toContainText('Preview contrast 4.5:1')
+      await use(inspect)
+      await expect(source).toHaveCount(0)
+      await expect(card).toHaveCSS('background-color', 'rgb(201, 201, 201)')
+      await use(button(panel, 'Apply background color'))
+      await expect(panel).toBeHidden()
+      const saved = (await tree()).children?.[0]
+      expect(saved?.style?.['background-color']).toBe('#efefef')
+      expect(saved?.responsiveStyles?.mobile?.['background-color']).toBe('#c9c9c9')
+      expect(saved?.children).toEqual(before.children?.[0]?.children)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      expect(await tree()).toEqual(before)
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('contrast-card', {
+          style: { 'background-image': 'linear-gradient(white, #ddd)' },
+        })
+      })
+      await select()
+      await openBackground()
+      await use(inspect)
+      await expect(contrast).toContainText('Other text needs manual review')
+      await expect(panel.getByRole('button', { name: /^Preview passing background/ })).toHaveCount(
+        0,
+      )
+      await use(button(panel, 'Cancel'))
+      await expect(source).toHaveCount(0)
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}
 
 async function capture(page: Page, info: TestInfo, name: string) {
   if (info.project.name === 'chromium')
@@ -100,7 +273,9 @@ test('Studio 在畫布試套色票並比較、取消及復原，保留背景簡�
 
   const actions = page.getByRole('toolbar', { name: '元件操作', exact: true })
   const openColor = button(actions, name)
-  if (!(await openColor.isVisible())) await button(actions, '更多元件操作').press('Enter')
+  const more = button(actions, '更多元件操作')
+  await expect(openColor.or(more).first()).toBeVisible()
+  if (!(await openColor.isVisible())) await more.press('Enter')
   await openColor.press('Enter')
   await color.fill('rgba(36, 105, 92, 0.55)')
   await apply.press('Enter')
@@ -117,6 +292,59 @@ test('Studio 在畫布試套色票並比較、取消及復原，保留背景簡�
   await expect(card).toHaveCSS('background-color', desktopColor)
   await expect(card).toHaveCSS('background-image', originalImage)
   await expect(button(page, '復原')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
+test('只有套用的試色會跨重開出現在最近用色，可直接重用為文字色', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await prepareDemo(page)
+  await page.addInitScript(
+    (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+    {
+      version: 1,
+      root: { id: 'fill-page', type: 'section', children: [fillCard, sibling] },
+    } satisfies SigilDoc,
+  )
+  await page.goto('/activity/')
+  const backgroundName = '調整背景顏色'
+  const background = page.getByRole('group', { name: backgroundName, exact: true })
+  const color = background.getByRole('textbox', { name: '背景顏色', exact: true })
+  const row = page.getByRole('treeitem', { name: '報名卡', exact: true })
+  const openBackground = async () => {
+    await row.press('Shift+F10')
+    await page.getByRole('menuitem', { name: backgroundName, exact: true }).press('Enter')
+  }
+  await openBackground()
+  await color.fill('#123456')
+  await expect(target(page)).toHaveCSS('background-color', 'rgb(18, 52, 86)')
+  await color.press('Escape')
+  await expect(target(page)).toHaveCSS('background-color', desktopColor)
+  await openBackground()
+  await color.fill('#24695c')
+  await button(background, '套用背景顏色').press('Enter')
+  await expect(target(page)).toHaveCSS('background-color', 'rgb(36, 105, 92)')
+
+  await page.reload()
+  await expect(target(page)).toHaveCSS('background-color', desktopColor)
+  const source = page.getByRole('treeitem', { name: '週日場次開放報名', exact: true })
+  await source.press('Shift+F10')
+  const textName = '調整文字顏色'
+  await page.getByRole('menuitem', { name: textName, exact: true }).press('Enter')
+  const text = page.getByRole('group', { name: textName, exact: true })
+  await button(text, '頁面色票').press('Enter')
+  const recent = text.getByRole('group', { name: '最近使用色彩', exact: true })
+  await expect(recent.getByRole('button')).toHaveCount(1)
+  const swatch = button(recent, '重用色彩 #24695c')
+  await expect(swatch).toBeVisible()
+  await capture(page, info, 'recent-colors-after-reopen')
+  await swatch.press('Enter')
+  const paragraph = page
+    .frameLocator('.sigil-canvas-iframe')
+    .locator('[data-sigil-id="palette-source"]')
+  await expect(paragraph).toHaveCSS('color', 'rgb(36, 105, 92)')
+  await button(text, '套用文字顏色').press('Enter')
+  await expect(text).toBeHidden()
+  await expect(paragraph).toHaveCSS('color', 'rgb(36, 105, 92)')
   expect(errors).toEqual([])
 })
 
@@ -214,8 +442,112 @@ test('釘選並命名畫布試色，可在另一份草稿使用色票', async ({
   expect(errors).toEqual([])
 })
 
+test('從樣式面板搜尋色碼與上層路徑，套用超出快捷色票範圍的顏色', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const doc: SigilDoc = {
+    version: 1,
+    root: { id: 'fill-page', type: 'section', children: [fillCard, ...searchableColors] },
+  }
+  await page.addInitScript((doc) => {
+    localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc))
+  }, doc)
+  await page.goto('/activity/')
+  await page.getByRole('treeitem', { name: '報名卡', exact: true }).press('ArrowRight')
+  await page.getByRole('treeitem', { name: '週末版畫工作坊', exact: true }).press('Enter')
+  const inspector = page.locator('.sigil-inspector')
+  await inspector.getByRole('tab', { name: '樣式', exact: true }).press('Enter')
+  const typography = button(inspector, '文字')
+  if ((await typography.getAttribute('aria-expanded')) === 'false') await typography.press('Enter')
+  const textField = inspector.locator('[data-color-property="color"]')
+  const toggle = button(textField, '頁面色票')
+  await toggle.press('Enter')
+  await expect(button(textField.getByRole('group', { name: '頁面色票' }), '#a6decd')).toHaveCount(0)
+  const findColors = button(textField, '搜尋頁面色彩')
+  await findColors.press('Enter')
+  const dialog = page.getByRole('dialog', { name: '搜尋頁面色彩', exact: true })
+  const query = dialog.getByRole('searchbox')
+  await expect(query).toBeFocused()
+  await query.fill('evening #A6DECD')
+  const swatch = dialog.getByRole('button', {
+    name: /#a6decd.*背景色.*Evening workshop.*Booking badge/,
+  })
+  await query.press('ArrowDown')
+  await expect(swatch).toBeFocused()
+  await swatch.press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(toggle).toBeFocused()
+  const title = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="fill-title"]')
+  await expect(title).toHaveCSS('color', 'rgb(166, 222, 205)')
+  await button(page, '復原').press('Enter')
+  await expect(title).not.toHaveCSS('color', 'rgb(166, 222, 205)')
+  await expect(button(page, '存檔')).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px background controls', () => {
   test.use({ viewport: { width: 320, height: 780 }, hasTouch: true })
+
+  test('在 320px 畫布依元件找出手機色彩，先預覽再套用', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&plain-colors')
+    await page.evaluate(
+      (children) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children })
+        engine.select('fill-card')
+      },
+      [fillCard, ...searchableColors],
+    )
+    await button(page, 'Mobile').tap()
+    await button(page, 'Search commands').tap()
+    const palette = page.getByRole('dialog', { name: 'Command palette' })
+    const action = 'Adjust background color'
+    await palette.getByRole('combobox').fill(action)
+    await palette.getByRole('option', { name: action, exact: true }).tap()
+    const panel = page.getByRole('group', { name: action, exact: true })
+    const findColors = button(panel, 'Find page colors')
+    await button(panel, 'Page colors').tap()
+    await findColors.tap()
+    const dialog = page.getByRole('dialog', { name: 'Find page colors', exact: true })
+    const input = dialog.getByRole('searchbox', { name: 'Search by color or component' })
+    await expect(input).toBeFocused()
+    const surface = await panel.evaluate((el) => getComputedStyle(el).backgroundColor)
+    await expect(dialog).toHaveCSS('background-color', surface)
+    await input.fill('missing color')
+    await expect(dialog.getByRole('status')).toContainText('Try a shorter component name')
+    await input.press('Escape')
+    await expect(dialog).toBeHidden()
+    await expect(findColors).toBeFocused()
+    await expect(target(page)).toHaveCSS('background-color', mobileColor)
+
+    await findColors.tap()
+    await input.fill('Evening badge')
+    const swatch = dialog.getByRole('button', {
+      name: /#25774f.*Background color.*Evening workshop.*Booking badge/,
+    })
+    await expect(swatch).toBeInViewport()
+    expect((await swatch.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('page-color-search-320.png'),
+        animations: 'disabled',
+      })
+    await swatch.tap()
+    await expect(target(page)).toHaveCSS('background-color', 'rgb(37, 119, 79)')
+    const storedMobileColor = () =>
+      page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        return engine.getTree().children?.find((node) => node.id === 'fill-card')?.responsiveStyles
+          ?.mobile?.['background-color']
+      })
+    expect(await storedMobileColor()).toBe('#e2daef')
+    await button(panel, 'Apply background color').tap()
+    await expect(panel).toBeHidden()
+    expect(await storedMobileColor()).toBe('#25774f')
+    expect(errors).toEqual([])
+  })
 
   test('SDK lets touch users preview and clear just the mobile background color override', async ({
     page,

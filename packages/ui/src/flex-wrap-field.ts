@@ -148,6 +148,7 @@ export function createFlexWrapField(
     select.disabled = !!current.locked
     reset.disabled = !!current.locked || state.override === undefined
     select.dataset.styleSource = state.source ?? ''
+    select.dataset.styleEffective = state.effective ?? ''
     select.dataset.styleInherited = String(!!state.source && state.source !== device)
     let caption = ''
     if (state.source && state.source !== device)

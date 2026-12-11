@@ -1,4 +1,9 @@
-import { createId, isLinkDestination, type ComponentNode } from '@cluion/sigil-core'
+import {
+  cloneWithNewIds,
+  createId,
+  isLinkDestination,
+  type ComponentNode,
+} from '@cluion/sigil-core'
 import type { BlockDefinition } from './index.js'
 
 const tones = {
@@ -109,4 +114,5 @@ export const calloutBlockDef: BlockDefinition = {
   keywords: ['callout', 'note', 'notice', 'tip', '提醒', '注意事項', '須知'],
   preview: blockCallout,
   create: blockCallout,
+  createFromTemplate: cloneWithNewIds,
 }

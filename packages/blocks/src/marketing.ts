@@ -1,4 +1,4 @@
-import { createId, type ComponentNode } from '@cluion/sigil-core'
+import { cloneWithNewIds, createId, type ComponentNode } from '@cluion/sigil-core'
 import { contactInfoBlockDef } from './contact-info.js'
 import { eventAgendaBlockDef } from './event-agenda.js'
 import { highlightsBlockDef } from './highlights.js'
@@ -776,6 +776,7 @@ export const heroBlockDef: BlockDefinition = {
   keywords: ['hero', 'marketing', 'banner', '主視覺', '行銷'],
   preview: blockHero,
   create: blockHero,
+  createFromTemplate: cloneWithNewIds,
 }
 
 /** BlocksPanel 使用的 Pricing 定義 */
@@ -788,6 +789,7 @@ export const pricingBlockDef: BlockDefinition = {
   keywords: ['pricing', 'plans', 'price', '方案', '價格', '行銷'],
   preview: blockPricing,
   create: blockPricing,
+  createFromTemplate: cloneWithNewIds,
 }
 
 /** BlocksPanel 使用的 FAQ 定義 */
@@ -800,6 +802,7 @@ export const faqBlockDef: BlockDefinition = {
   keywords: ['faq', 'questions', 'answers', '問答', '常見問題', '行銷'],
   preview: blockFAQ,
   create: blockFAQ,
+  createFromTemplate: cloneWithNewIds,
 }
 
 export const accordionFAQBlockDef: BlockDefinition = {
@@ -811,6 +814,7 @@ export const accordionFAQBlockDef: BlockDefinition = {
   keywords: ['accordion', 'FAQ', '問答', '常見問題', '折疊'],
   preview: blockAccordionFAQ,
   create: blockAccordionFAQ,
+  createFromTemplate: cloneWithNewIds,
 }
 
 /** 官方行銷區塊 */

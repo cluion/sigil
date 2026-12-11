@@ -125,6 +125,106 @@ async function expectLocated(page: Page, id: string) {
   return geometry(item)
 }
 
+for (const touch of [false, true]) {
+  test.describe(touch ? 'Studio 320 px 子元件多選' : 'SDK 桌面子元件多選', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 780 }, hasTouch: touch })
+
+    test('從子元件搜尋多選同層結果，保留鎖定與巢狀範圍', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const row = (id: string, content: string, locked = false): ComponentNode => ({
+        id,
+        type: 'text',
+        tagName: 'p',
+        content,
+        locked,
+        style: { padding: '8px', margin: '0' },
+      })
+      const entries = Array.from({ length: 32 }, (_, i) => row('main-' + i, 'Showcase ' + (i + 1)))
+      const root: ComponentNode = {
+        id: 'showcase',
+        type: 'section',
+        name: 'Workshop layout',
+        children: [
+          ...entries,
+          row('unmatched', 'Map of the venue'),
+          row('separator', 'Locked notice', true),
+          row('reserve-1', 'Showcase reserve A'),
+          row('reserve-2', 'Showcase reserve B'),
+          {
+            id: 'materials',
+            type: 'section',
+            name: 'Materials',
+            children: [row('sheet-a', 'Showcase notes A'), row('sheet-b', 'Showcase notes B')],
+          },
+        ],
+      }
+      if (touch) {
+        await page.addInitScript(
+          (root) =>
+            localStorage.setItem(
+              'sigil-demo-activity-v1',
+              JSON.stringify({ version: 1, meta: { title: root.name }, root }),
+            ),
+          root,
+        )
+        await page.goto('/activity/')
+        await select(page, 'main-0', true)
+        await button(path(page), '元件路徑').tap()
+        const route = page.getByRole('dialog', { name: '元件路徑', exact: true })
+        await button(route, 'Workshop layout').tap()
+        await expect(node(page, 'showcase')).toHaveAttribute('data-sigil-selected', '1')
+        await button(path(page), '元件路徑').tap()
+        await button(route, '瀏覽子元件').tap()
+      } else {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate((container) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: [container] })
+          engine.select(container.id)
+        }, root)
+        await button(path(page, 'Component path'), 'Browse child components').press('Enter')
+      }
+      const picker = page.getByRole('dialog', {
+        name: touch ? '瀏覽子元件' : 'Browse child components',
+      })
+      const search = picker.getByRole('searchbox')
+      const group = picker.getByRole('combobox', {
+        name: touch ? '可一起選取的同層元件' : 'Selectable sibling groups',
+      })
+      await expect(search).toBeFocused()
+      await search.fill('Showcase')
+      await expect(group.locator('option')).toHaveCount(3)
+      await picker
+        .getByRole('checkbox', { name: touch ? '包含下層元件' : 'Include nested components' })
+        .check()
+      await expect(picker.getByRole('listitem')).toHaveCount(30)
+      await expect(group.locator('option')).toHaveCount(4)
+      await expect(
+        group.getByRole('option', { name: /Materials.*Showcase notes A.*Showcase notes B/ }),
+      ).toBeAttached()
+      await expect(button(picker, touch ? '多選這一組' : 'Select this group')).toBeDisabled()
+      await group.selectOption('main-0')
+      const selectGroup = button(picker, touch ? '多選 32 個子元件' : 'Select 32 children')
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('child-layer-batch-320.png') })
+      }
+      if (touch) await selectGroup.tap()
+      else await selectGroup.press('Enter')
+      await expect(picker).toBeHidden()
+      await expect(button(page, touch ? '圖層動作' : 'Layer actions')).toBeFocused()
+      await expect(node(page, 'main-0')).toHaveAttribute('data-sigil-selected', '1')
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.locator('[data-sigil-batch-selected="1"]')).toHaveCount(31)
+      await expect(node(page, 'main-31')).toHaveAttribute('data-sigil-batch-selected', '1')
+      for (const id of ['unmatched', 'separator', 'reserve-1', 'sheet-a']) {
+        await expect(node(page, id)).not.toHaveAttribute('data-sigil-batch-selected')
+      }
+      if (touch) await expect(button(page, '存檔')).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 async function screenshot(page: Page, info: TestInfo, label: string) {
   if (info.project.name === 'chromium')
     await info.attach('selection-navigation-' + label, {
@@ -253,6 +353,20 @@ test('從路徑搜尋長容器的子元件，以鍵盤定位並沿選取歷程�
   await button(picker, '顯示更多').press('Enter')
   await expect(picker.getByRole('listitem')).toHaveCount(38)
   await expect(picker.getByRole('listitem').nth(30).getByRole('button')).toBeFocused()
+  const browseEvening = button(picker, '瀏覽 傍晚套色場 的子元件')
+  const results = picker.locator('.sigil-children-results')
+  await browseEvening.focus()
+  const listScroll = await results.evaluate((el) => el.scrollTop)
+  expect(listScroll).toBeGreaterThan(0)
+  await page.keyboard.press('Enter')
+  await expect(picker).toHaveAccessibleDescription('週末版畫工作室 › 傍晚套色場')
+  await expect(search).toBeFocused()
+  await expect(picker.getByRole('listitem')).toHaveCount(3)
+  await expect(node(page, 'workshop')).toHaveAttribute('data-sigil-selected', '1')
+  await page.keyboard.press('Escape')
+  await expect(browseEvening).toBeFocused()
+  await expect(picker.getByRole('listitem')).toHaveCount(38)
+  expect(await results.evaluate((el) => el.scrollTop)).toBe(listScroll)
   await search.fill('雙色油墨')
   await expect(picker.getByRole('listitem')).toHaveCount(1)
   const evening = picker.getByRole('button', { name: /傍晚套色場.*雙色油墨/ })
@@ -615,7 +729,7 @@ for (const fixture of [
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 640 }, hasTouch: true })
 
-  test('英文 SDK 可從元件路徑觸控選下層元件，取消時返回原路徑', async ({ page }, info) => {
+  test('英文 SDK 可從元件路徑觸控逐層瀏覽，返回時保留查詢', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     await page.goto('/fixtures/viewport-sdk.html?sections')
     const saved = await page.evaluate(() => {
@@ -630,7 +744,17 @@ test.describe('320px 觸控', () => {
               id: 'slot-' + index,
               name: 'Session',
               type: 'section',
-              children: [{ id: 'title-' + index, type: 'text', tagName: 'h2', content }],
+              children: [
+                { id: 'title-' + index, type: 'text', tagName: 'h2', content },
+                {
+                  id: 'prep-' + index,
+                  name: 'Preparation',
+                  type: 'section',
+                  children: [
+                    { id: 'note-' + index, type: 'text', tagName: 'p', content: 'Bring an apron' },
+                  ],
+                },
+              ],
             })),
           },
         ],
@@ -650,16 +774,37 @@ test.describe('320px 觸控', () => {
     await expect(open).toBeFocused()
     await expect(node(page, 'schedule')).toHaveAttribute('data-sigil-selected', '1')
     await open.tap()
-    const scope = picker.getByText('Include nested components', { exact: true })
+    const search = picker.getByRole('searchbox', { name: 'Search child components' })
     const checkbox = picker.getByRole('checkbox', { name: 'Include nested components' })
     await expect(checkbox).not.toBeChecked()
-    await scope.tap()
+    await checkbox.check()
+    await search.fill('slot-1')
+    const browse = button(picker, 'Browse children of Session')
+    const area = await geometry(browse)
+    expect(area.hit && area.visible).toBe(true)
+    expect(Math.min(area.width, area.height)).toBeGreaterThanOrEqual(44)
+    await browse.tap()
+    await expect(picker).toHaveAccessibleDescription('Workshop sessions › Session')
+    await expect(search).toHaveValue('')
+    await expect(checkbox).not.toBeChecked()
+    await expect(node(page, 'schedule')).toHaveAttribute('data-sigil-selected', '1')
+    await button(picker, 'Back one level').tap()
+    await expect(browse).toBeFocused()
+    await expect(search).toHaveValue('slot-1')
     await expect(checkbox).toBeChecked()
-    const heading = picker.getByRole('button', { name: /Colour printing.*Session/ })
+    await browse.tap()
+    await screenshot(page, info, 'sdk-320-children')
+    const prep = button(picker, 'Browse children of Preparation')
+    await prep.tap()
+    await expect(picker).toHaveAccessibleDescription('Workshop sessions › Session › Preparation')
+    await expect(picker.getByRole('button', { name: /Bring an apron/ })).toBeVisible()
+    await button(picker, 'Back one level').tap()
+    await expect(prep).toBeFocused()
+    await expect(node(page, 'schedule')).toHaveAttribute('data-sigil-selected', '1')
+    const heading = picker.getByRole('button', { name: /Colour printing/ })
     const hit = await geometry(heading)
     expect(hit.hit && hit.visible).toBe(true)
     expect(Math.min(hit.width, hit.height)).toBeGreaterThanOrEqual(44)
-    await screenshot(page, info, 'sdk-320-children')
     await heading.tap()
     await expect(picker).toBeHidden()
     await expect(routeDialog).toBeHidden()

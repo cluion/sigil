@@ -370,6 +370,207 @@ for (const studio of [true, false]) {
       expect(errors).toEqual([])
     })
 
+    test('辨識未提交欄位的原因並返回畫布修正', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const requests: string[] = []
+      await page.route('**/preview-test-submit', (route) => {
+        requests.push(route.request().url())
+        return route.abort()
+      })
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+      const original = await page.evaluate((fixture) => {
+        const { engine } = (window as unknown as { __sigil: SigilApp | SigilEditor }).__sigil
+        const input = (
+          id: string,
+          label: string,
+          attributes: Record<string, string>,
+        ): ComponentNode => ({
+          id,
+          type: 'text',
+          tagName: 'input',
+          attributes: { 'aria-label': label, ...attributes },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              ...fixture,
+              children: [
+                input('test-contact', 'Contact', { name: 'contact', value: 'reader@example.test' }),
+                input('test-news', 'Newsletter', {
+                  type: 'checkbox',
+                  name: 'contact',
+                  value: 'private-unchecked',
+                }),
+                input('test-name', 'Missing field name', { value: 'private-unnamed' }),
+                {
+                  id: 'test-disabled-group',
+                  type: 'section',
+                  tagName: 'fieldset',
+                  attributes: { disabled: '' },
+                  children: [
+                    {
+                      id: 'test-disabled-legend',
+                      type: 'text',
+                      tagName: 'legend',
+                      children: [
+                        input('test-legend-value', 'Legend value', {
+                          name: 'legend',
+                          value: 'submitted-legend',
+                        }),
+                      ],
+                    },
+                    input('test-count', 'Disabled count', {
+                      name: 'count',
+                      value: 'private-disabled',
+                    }),
+                  ],
+                },
+                {
+                  id: 'test-session-group',
+                  type: 'section',
+                  tagName: 'fieldset',
+                  children: [
+                    {
+                      id: 'test-session-legend',
+                      type: 'text',
+                      tagName: 'legend',
+                      content: 'Preferred session',
+                    },
+                    input('test-radio-morning', 'Morning', {
+                      name: 'session',
+                      type: 'radio',
+                      value: 'am',
+                    }),
+                    input('test-radio-afternoon', 'Afternoon', {
+                      name: 'session',
+                      type: 'radio',
+                      value: 'pm',
+                    }),
+                  ],
+                },
+                {
+                  id: 'test-location',
+                  type: 'select',
+                  tagName: 'select',
+                  attributes: { name: 'location', 'aria-label': 'Location', multiple: '' },
+                  children: [
+                    {
+                      id: 'test-locations-unavailable',
+                      type: 'section',
+                      tagName: 'optgroup',
+                      attributes: { disabled: '', label: 'Unavailable' },
+                      children: [
+                        {
+                          id: 'test-location-disabled',
+                          type: 'text',
+                          tagName: 'option',
+                          content: 'Office',
+                          attributes: { selected: '', value: 'private-location' },
+                        },
+                      ],
+                    },
+                    {
+                      id: 'test-location-remote',
+                      type: 'text',
+                      tagName: 'option',
+                      content: 'Remote',
+                      attributes: { value: 'remote' },
+                    },
+                  ],
+                },
+                fixture.children!.find(({ id }) => id === 'preview-test-send')!,
+              ],
+            },
+            input('test-associated', 'Associated field', { form: 'test-registration' }),
+            {
+              id: 'test-other-form',
+              type: 'section',
+              tagName: 'form',
+              children: [input('test-unrelated', 'Other form field', {})],
+            },
+          ],
+        })
+        return engine.toJSON()
+      }, form)
+
+      const t = (zh: string, en: string) => (studio ? zh : en)
+      const act = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      await act(page.getByRole('button', { name: t('預覽', 'Preview'), exact: true }))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const send = canvas.getByRole('button', { name: 'Send registration' })
+      const report = page.getByRole('dialog', { name: t('表單測試結果', 'Form test results') })
+      await act(send)
+      await expect(report).toContainText('reader@example.test')
+      await expect(report).toContainText('submitted-legend')
+      const inspectName = t('查看「contact」的欄位', 'Inspect fields for contact')
+      await act(report.getByRole('button', { name: inspectName, exact: true }))
+      const lookup = page.getByRole('dialog', { name: inspectName, exact: true })
+      await expect(lookup.getByRole('listitem')).toHaveCount(1)
+      await expect(lookup.getByRole('button', { name: 'Contact', exact: true })).toBeVisible()
+      await act(lookup.getByRole('button', { name: t('返回提交結果', 'Back to results') }))
+
+      const omissions = report.locator('.sigil-preview-form-omissions')
+      const summary = omissions.locator('summary')
+      await expect(summary).toHaveText(t('未提交的欄位 · 6', 'Omitted fields · 6'))
+      await act(summary)
+      const reasons = [
+        ['Newsletter', t('此核取方塊未勾選。', 'This checkbox is unchecked.')],
+        ['Missing field name', t('缺少提交名稱。', 'This field has no submission name.')],
+        ['Disabled count', t('此欄位已停用。', 'This field is disabled.')],
+        [
+          'Preferred session',
+          t('此單選題未選擇答案。', 'No answer was selected for this radio group.'),
+        ],
+        ['Location', t('沒有選到可提交的選項。', 'No eligible option was selected.')],
+        ['Associated field', t('缺少提交名稱。', 'This field has no submission name.')],
+      ] as const
+      for (const [label, reason] of reasons) {
+        await expect(omissions.getByRole('listitem').filter({ hasText: label })).toContainText(
+          reason,
+        )
+      }
+      await expect(omissions.getByRole('listitem')).toHaveCount(6)
+      await expect(report).not.toContainText(/private-|Other form field/)
+      await expect(
+        omissions.getByRole('button', { name: 'Disabled count', exact: true }),
+      ).toHaveCount(0)
+      const newsletter = omissions.getByRole('button', { name: 'Newsletter', exact: true })
+      if (!studio && info.project.name === 'chromium') {
+        await summary.scrollIntoViewIfNeeded()
+        expect(await report.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({
+          path: info.outputPath('form-omissions-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await act(newsletter)
+      await expect(report).toBeHidden()
+      const checkbox = canvas.getByRole('checkbox', { name: 'Newsletter', exact: true })
+      await expect(checkbox).toBeFocused()
+      await checkbox.check()
+      await act(send)
+      await expect(report).toContainText('private-unchecked')
+      await expect(summary).toHaveText(t('未提交的欄位 · 5', 'Omitted fields · 5'))
+      expect(requests).toEqual([])
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilApp | SigilEditor }).__sigil
+          return engine.toJSON()
+        }),
+      ).toEqual(original)
+      await act(summary)
+      await act(
+        omissions.getByRole('button', {
+          name: t('編輯「Missing field name」的設定', 'Edit settings for Missing field name'),
+        }),
+      )
+      const settings = page.getByRole('dialog', { name: t('文字欄位設定', 'Text field settings') })
+      await expect(
+        settings.getByRole('textbox', { name: t('提交名稱', 'Submission name') }),
+      ).toHaveValue('')
+      expect(errors).toEqual([])
+    })
+
     test('從提交結果定位同名欄位並修改指定欄位的提交名稱', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       const requests: string[] = []
@@ -439,6 +640,12 @@ for (const studio of [true, false]) {
       const editorName = t('編輯「Message」的設定', 'Edit settings for Message')
       await expect(message).toBeHidden()
       await act(send)
+      await act(result.getByRole('button', { name: t('設為比較基準', 'Set comparison baseline') }))
+      await expect(
+        result.getByText(
+          t('已記下這份表單的提交基準。', 'Comparison baseline saved for this form.'),
+        ),
+      ).toBeVisible()
       await expect(inspect).toHaveCount(1)
       await expect(
         result.getByRole('button', {
@@ -500,6 +707,26 @@ for (const studio of [true, false]) {
         'register',
         'Internal',
       ])
+      const compare = t('比較兩次提交', 'Compare submissions')
+      await act(result.locator('summary').filter({ hasText: compare }))
+      const differences = result.getByRole('table', { name: compare, exact: true })
+      const field = (name: string) =>
+        differences.getByRole('row').filter({
+          has: page.getByRole('rowheader', {
+            name: `${t('欄位', 'Field')} · ${name}`,
+            exact: true,
+          }),
+        })
+      await expect(field('note').getByRole('cell')).toHaveText(['2', '1'])
+      await expect(field('message').getByRole('cell')).toHaveText(['0', '1'])
+      await expect(differences).not.toContainText(
+        /Preserve this draft|Internal|hidden-fixture-value/,
+      )
+      await act(result.getByRole('button', { name: t('清除基準', 'Clear baseline') }))
+      await expect(differences).toBeHidden()
+      await expect(
+        result.getByRole('button', { name: t('設為比較基準', 'Set comparison baseline') }),
+      ).toBeFocused()
       expect(requests).toEqual([])
       expect(errors).toEqual([])
     })
@@ -645,6 +872,19 @@ for (const studio of [true, false]) {
             value: 'associated-secret-fixture-value',
           },
         })
+        engine.insert(engine.getTree().id, {
+          id: 'preview-external-submit',
+          type: 'button',
+          content: 'Send a copy',
+          attributes: {
+            type: 'submit',
+            form: 'test-registration',
+            name: 'intent',
+            value: 'copy',
+            formaction: '/preview-test-submit-copy',
+            formenctype: 'multipart/form-data',
+          },
+        })
         return engine.toJSON()
       }, form)
       const text = (zh: string, en: string) => (studio ? zh : en)
@@ -662,6 +902,27 @@ for (const studio of [true, false]) {
       const email = registration.getByRole('textbox', { name: 'Email' })
       const session = registration.getByRole('combobox', { name: 'Session' })
       const report = page.getByRole('dialog', { name: text('表單測試結果', 'Form test results') })
+      const submitterReview = report.locator('.sigil-preview-form-submitters')
+      const submitterSummary = submitterReview.getByText(
+        text('比較送出按鈕', 'Compare submit buttons'),
+        { exact: true },
+      )
+      const openSubmitterReview = async () => {
+        if ((await submitterReview.getAttribute('open')) === null) await act(submitterSummary)
+      }
+      const submitterCard = (name: string) =>
+        submitterReview.getByRole('listitem').filter({
+          has: page.getByRole('heading', { name, exact: true }),
+        })
+      const testAlternate = async (name: string) => {
+        await openSubmitterReview()
+        await act(
+          submitterCard(name).getByRole('button', {
+            name: text(`以「${name}」試填`, `Test ${name}`),
+            exact: true,
+          }),
+        )
+      }
       const deliverySummary = report
         .locator('summary')
         .filter({ hasText: text('提交明細', 'Submission details') })
@@ -719,8 +980,19 @@ for (const studio of [true, false]) {
       await expect(issues).toBeHidden()
       await expect(session).toBeFocused()
 
-      await act(draft)
+      await act(send)
+      await act(review)
+      const issueSubmitters = issues.locator('.sigil-preview-form-submitters')
+      await act(issueSubmitters.getByText(text('比較送出按鈕', 'Compare submit buttons')))
+      await expect(issueSubmitters.getByText(text('略過驗證', 'Skip validation'))).toBeVisible()
+      await act(
+        issueSubmitters.getByRole('button', {
+          name: text('以「Save partial entry」試填', 'Test Save partial entry'),
+          exact: true,
+        }),
+      )
       await expect(report).toBeVisible()
+      await expect(submitterSummary).toBeFocused()
       await expect(
         report
           .locator('dt')
@@ -759,6 +1031,34 @@ for (const studio of [true, false]) {
           animations: 'disabled',
         })
       }
+      await openSubmitterReview()
+      await expect(submitterReview.getByRole('heading')).toHaveText([
+        'Save partial entry',
+        'Send registration',
+        'Send a copy',
+      ])
+      await expect(submitterCard('Save partial entry')).toContainText(
+        text('略過驗證', 'Skip validation'),
+      )
+      await expect(submitterCard('Send registration')).toContainText(
+        text('會因 1 個欄位未通過驗證而停止。', 'Blocked by 1 invalid field.'),
+      )
+      await expect(submitterCard('Send a copy')).toContainText('/preview-test-submit-copy')
+      await expect(submitterReview).not.toContainText('ada@example.test')
+      await testAlternate('Send registration')
+      await expect(report).toBeHidden()
+      await expect(issues.getByRole('listitem')).toHaveCount(1)
+      await expect(issues.getByRole('button', { name: 'Session', exact: true })).toBeVisible()
+      await page.keyboard.press('Escape')
+      await expect(review).toBeFocused()
+      await expect(email).toHaveValue('ada@example.test')
+      await act(draft)
+      await act(deliverySummary)
+      await act(
+        report.getByRole('button', {
+          name: text('設為比較基準', 'Set comparison baseline'),
+        }),
+      )
       await act(
         report.getByRole('button', {
           name: text('開啟按鈕設定', 'Open button settings'),
@@ -787,7 +1087,33 @@ for (const studio of [true, false]) {
         mimeType: 'text/plain',
         buffer: Buffer.from('file-fixture-content'),
       })
-      await act(send)
+      await act(draft)
+      await openSubmitterReview()
+      await expect(submitterCard('Save partial entry')).toContainText(
+        text('省略所選附件內容。', 'Omits selected file contents.'),
+      )
+      await expect(submitterCard('Send a copy')).toContainText(
+        text('包含所選附件內容。', 'Includes selected file contents.'),
+      )
+      await expect(submitterCard('Send registration')).toContainText(
+        text('目前欄位值可通過驗證。', 'Current field values pass validation.'),
+      )
+      if (!studio && info.project.name === 'chromium') {
+        const body = report.locator('.sigil-preview-form-report-body')
+        expect(await body.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await submitterCard('Send a copy').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('form-compare-submitters-320.png') })
+      }
+      await testAlternate('Send a copy')
+      await expect(submitterSummary).toBeFocused()
+      await expect(submitterCard('Send a copy')).toContainText(text('本次測試', 'Current test'))
+      await expect(
+        report
+          .locator('dt')
+          .filter({ hasText: /^intent$/ })
+          .locator('+ dd'),
+      ).toHaveText('copy')
+      await testAlternate('Send registration')
       await expect(report).toBeVisible()
       await expect(delivery).toBeHidden()
       await expect(deliverySummary).toContainText('POST')
@@ -833,8 +1159,38 @@ for (const studio of [true, false]) {
       await expect(report).not.toContainText(
         /password-fixture-value|hidden-fixture-value|associated-secret-fixture-value|file-fixture-content/,
       )
-      if (!studio && info.project.name === 'chromium')
+      const comparisonName = text('比較兩次提交', 'Compare submissions')
+      await act(report.locator('summary').filter({ hasText: comparisonName }))
+      const comparison = report.getByRole('table', { name: comparisonName })
+      const comparisonRow = (name: string) =>
+        comparison
+          .getByRole('row')
+          .filter({
+            has: page.getByRole('rowheader', { name, exact: true }),
+          })
+          .getByRole('cell')
+      await expect(comparisonRow(text('提交方式', 'Method'))).toHaveText(['GET', 'POST'])
+      await expect(comparisonRow(text('提交編碼', 'Encoding'))).toHaveText([
+        '—',
+        'application/x-www-form-urlencoded',
+      ])
+      await expect(comparisonRow(text('欄位驗證', 'Validation'))).toHaveText([
+        text('略過驗證', 'Skip validation'),
+        text('驗證欄位', 'Validate fields'),
+      ])
+      await expect(comparisonRow(`${text('欄位', 'Field')} · topics`)).toHaveText(['0', '2'])
+      await expect(comparison).not.toContainText(
+        /ada@example.test|notes\.txt|am-session|test-submit/,
+      )
+      if (!studio && info.project.name === 'chromium') {
+        await comparison.evaluate((table) =>
+          table.closest('details')?.scrollIntoView({ block: 'start' }),
+        )
+        await expect(comparison.getByRole('rowheader', { name: 'Method' })).toBeInViewport({
+          ratio: 1,
+        })
         await page.screenshot({ path: info.outputPath('form-preview-report-320.png') })
+      }
       await act(report.getByRole('button', { name: text('返回表單', 'Return to form') }))
       await expect(report).toBeHidden()
       await expect(send).toBeFocused()

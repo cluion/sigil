@@ -235,6 +235,59 @@ export interface SelectedHeadingLevels {
   headings: SectionHeadingLevels['headings']
 }
 
+export interface MatchingHeadingLevels {
+  root: ComponentNode
+  matching: true
+  headings: SectionHeadingLevels['headings']
+}
+
+type NativeHeading = SectionHeadingLevels['headings'][number]
+
+function readNativeHeading(
+  path: readonly ComponentNode[],
+  richText?: RichText,
+): NativeHeading | undefined {
+  const node = path.at(-1)!
+  const tag = node.tagName?.toLowerCase() ?? ''
+  if (
+    /^h[1-6]$/.test(tag) &&
+    !managed(node, tag, richText) &&
+    editableNativeHeading(path, richText)
+  )
+    return { node, level: Number(tag.slice(1)) }
+}
+
+export function indexEditableHeadingLevels(root: ComponentNode, richText?: RichText) {
+  const headings = new Map<string, NativeHeading>()
+  const path: ComponentNode[] = []
+  function visit(node: ComponentNode) {
+    const tag = documentTag(node)
+    if (node.locked || nonPageTags.has(tag) || managed(node, tag, richText)) return
+    path.push(node)
+    if (node !== root) {
+      const heading = readNativeHeading(path, richText)
+      if (heading) headings.set(node.id, heading)
+    }
+    if (hasDocumentChildren(tag)) node.children?.forEach(visit)
+    path.pop()
+  }
+  visit(root)
+  return headings
+}
+
+export function readMatchingHeadingLevels(
+  root: ComponentNode,
+  ids: readonly string[],
+  richText?: RichText,
+): MatchingHeadingLevels | undefined {
+  if (!ids.length) return
+  const selected = new Set(ids)
+  const headings = [...indexEditableHeadingLevels(root, richText).values()].filter(({ node }) =>
+    selected.has(node.id),
+  )
+  if (headings.length) return { root, matching: true, headings }
+}
+
 export function readSelectedHeadingLevels(
   root: ComponentNode,
   parentId: string,
@@ -246,17 +299,12 @@ export function readSelectedHeadingLevels(
   const parent = path.at(-1)
   if (!parent) return
   const selected = new Set(ids)
-  const headings: { node: ComponentNode; level: number }[] = []
+  const headings: NativeHeading[] = []
   for (const node of parent.children ?? []) {
     if (!selected.has(node.id)) continue
-    const tag = node.tagName?.toLowerCase() ?? ''
-    if (
-      !/^h[1-6]$/.test(tag) ||
-      managed(node, tag, richText) ||
-      !editableNativeHeading([...path, node], richText)
-    )
-      return
-    headings.push({ node, level: Number(tag.slice(1)) })
+    const heading = readNativeHeading([...path, node], richText)
+    if (!heading) return
+    headings.push(heading)
   }
   if (headings.length === ids.length) return { root, parentId, headings }
 }
@@ -327,7 +375,32 @@ export function createSelectedHeadingPreview(scope: SelectedHeadingLevels, richT
   }
 }
 
-function createHeadingChangesPreview(root: ComponentNode, richText?: RichText) {
+export type HeadingLevelChoice = number | 'raise' | 'lower'
+
+export function createMatchingHeadingPreview(scope: MatchingHeadingLevels, richText?: RichText) {
+  const preview = createHeadingChangesPreview(scope.root, richText, true)
+  return (choice: HeadingLevelChoice) => {
+    const updates = new Map<string, number>()
+    for (const { node, level } of scope.headings) {
+      const next = choice === 'raise' ? level - 1 : choice === 'lower' ? level + 1 : choice
+      if (!levels.includes(next)) return
+      if (next !== level) updates.set(node.id, next)
+    }
+    if (updates.size) return preview(updates)
+  }
+}
+
+interface HeadingGapCounts {
+  device: ResponsiveDevice
+  before: number
+  after: number
+}
+
+function createHeadingChangesPreview(
+  root: ComponentNode,
+  richText?: RichText,
+  compareCounts = false,
+) {
   let prior: Map<ResponsiveDevice, Map<string, number>> | undefined
   return (updates: Map<string, number>) => {
     let available = true
@@ -356,9 +429,12 @@ function createHeadingChangesPreview(root: ComponentNode, richText?: RichText) {
       ]),
     )
     const impacts = new Map<string, HeadingLevelImpact>()
+    const gapCounts: HeadingGapCounts[] = []
     for (const device of pageDevices) {
       const baseline = prior.get(device)!
-      for (const issue of gaps(next, device)) {
+      const issues = gaps(next, device)
+      if (compareCounts) gapCounts.push({ device, before: baseline.size, after: issues.length })
+      for (const issue of issues) {
         if (issue.level - issue.suggestedLevel <= (baseline.get(issue.id) ?? 0)) continue
         const impact = impacts.get(issue.id)
         if (impact) impact.devices.push(device)
@@ -371,7 +447,7 @@ function createHeadingChangesPreview(root: ComponentNode, richText?: RichText) {
           })
       }
     }
-    return { updates, impacts: [...impacts.values()] }
+    return { updates, impacts: [...impacts.values()], ...(compareCounts ? { gapCounts } : {}) }
   }
 }
 

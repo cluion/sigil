@@ -157,20 +157,14 @@ for (const width of [375, 320]) {
       await page.keyboard.press('Shift+ArrowLeft')
       const add = button(page, '新增下一項')
       await add.tap({ trial: true })
+      const formats =
+        width === 320
+          ? ['文字格式']
+          : ['粗體', '斜體', '底線', '刪除線', '標示重點', '上標', '下標']
       const actions = await expectTouchActions(
         page,
         page.getByRole('group', { name: '正在編輯文字' }),
-        [
-          '完成編輯',
-          '粗體',
-          '斜體',
-          '底線',
-          '刪除線',
-          '標示重點',
-          '新增下一項',
-          '加入連結',
-          '取消編輯',
-        ],
+        ['完成編輯', ...formats, '新增下一項', '加入連結', '取消編輯'],
       )
       await info.attach('touch-target', {
         contentType: 'application/json',

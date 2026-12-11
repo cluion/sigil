@@ -36,7 +36,11 @@ test('Studio 由指令搜尋重用其他元件的最近樣式欄位', async ({ p
   const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
   const query = palette.getByRole('combobox', { name: '搜尋指令', exact: true })
   await query.fill('尋找樣式欄位')
-  await expect(palette.getByRole('option')).toHaveCount(0)
+  const blocked = palette.getByRole('option', { name: '尋找樣式欄位', exact: true })
+  await expect(blocked).toBeDisabled()
+  await expect(blocked).toHaveAccessibleDescription('先在畫布或圖層選取元件。')
+  await query.press('Enter')
+  await expect(palette).toBeVisible()
   await query.press('Escape')
   await selectActivityTitle(page, false)
   await openStyleCommand(page, 'zh')
@@ -125,6 +129,158 @@ test('Studio 可搜尋尺寸限制、覆寫手機最大寬度並沿用上層設�
   expect(errors).toEqual([])
 })
 
+test('Studio 可保留搜尋並逐一編輯不同元件的同一個欄位', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilApp }).__sigil
+    for (const [id, name, mobileSize] of [
+      ['morning-retain-style', '早場標題', '24px'],
+      ['afternoon-retain-style', '午場標題', '29px'],
+    ] as const)
+      engine.insert(engine.getTree().id, {
+        id,
+        type: 'text',
+        tagName: 'h2',
+        name,
+        content: name,
+        style: { 'font-size': '19px' },
+        responsiveStyles: { mobile: { 'font-size': mobileSize } },
+      })
+  })
+  const morning = page.getByRole('treeitem', { name: '早場標題', exact: true })
+  const afternoon = page.getByRole('treeitem', { name: '午場標題', exact: true })
+  await morning.press('Enter')
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await openStyleCommand(page, 'zh')
+  const panel = page.locator('.sigil-inspector')
+  const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
+  const source = panel.getByRole('combobox', { name: '樣式來源', exact: true })
+  const retain = panel.getByRole('checkbox', { name: '跨元件保留搜尋' })
+  const result = panel.getByRole('button', { name: /字級.*font-size/ })
+  const field = panel.getByLabel('字級', { exact: true })
+  const canvas = page.frameLocator('.sigil-canvas-iframe')
+  const morningTitle = canvas.getByRole('heading', { name: '早場標題', exact: true })
+  const afternoonTitle = canvas.getByRole('heading', { name: '午場標題', exact: true })
+
+  await expect(retain).toBeHidden()
+  await search.fill('font-size')
+  await source.selectOption('current')
+  await expect(result).toHaveAccessibleDescription('24px · 手機 覆寫')
+  await retain.press('Space')
+  await expect(retain).toBeChecked()
+  await result.press('Enter')
+  await expect(field).toBeFocused()
+  await expect(search).toHaveValue('font-size')
+
+  await afternoon.press('Enter')
+  await expect(search).toHaveValue('font-size')
+  await expect(source).toHaveValue('current')
+  await expect(result).toHaveAccessibleDescription('29px · 手機 覆寫')
+  await panel.locator('.sigil-inspector-head').scrollIntoViewIfNeeded()
+  if (info.project.name === 'chromium')
+    await panel.locator('.sigil-style-search').screenshot({
+      path: info.outputPath('retained-style-search-studio.png'),
+      animations: 'disabled',
+    })
+  await result.press('Enter')
+  await expect(field).toBeFocused()
+  await field.fill('34px')
+  await field.press('Enter')
+  await expect(afternoonTitle).toHaveCSS('font-size', '34px')
+  await expect(morningTitle).toHaveCSS('font-size', '24px')
+  await expect(result).toHaveAccessibleDescription('34px · 手機 覆寫')
+  await expect(search).toHaveValue('font-size')
+
+  await retain.press('Space')
+  await expect(retain).not.toBeChecked()
+  await expect(search).toHaveValue('font-size')
+  await morning.press('Enter')
+  await expect(search).toHaveValue('')
+  await expect(source).toHaveValue('all')
+  await expect(retain).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('Studio 從搜尋、釘選與最近定位核對手機樣式值及來源', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilApp }).__sigil
+    engine.insert(engine.getTree().id, {
+      id: 'style-source-heading',
+      type: 'text',
+      tagName: 'h2',
+      name: '樣式來源',
+      content: '樣式來源',
+      style: { padding: '4px 6px' },
+      responsiveStyles: { tablet: { padding: '8px 10px 18px' } },
+    })
+  })
+  await page.getByRole('treeitem', { name: '樣式來源', exact: true }).press('Enter')
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await openStyleCommand(page, 'zh')
+
+  const panel = page.locator('.sigil-inspector')
+  const heading = page
+    .frameLocator('.sigil-canvas-iframe')
+    .getByRole('heading', { name: '樣式來源' })
+  const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
+  const results = panel.locator('.sigil-style-search > .sigil-style-search-results')
+  const result = results.getByRole('button', { name: /下方內距.*padding-bottom/ })
+  const source = panel.getByRole('combobox', { name: '樣式來源', exact: true })
+  await search.fill('padding-bottom')
+  await expect(result).toHaveAccessibleDescription('18px · 繼承 平板')
+  await source.selectOption('inherited')
+  await expect(result).toBeVisible()
+  await page.getByRole('button', { name: '平板', exact: true }).press('Enter')
+  await expect(search).toHaveValue('padding-bottom')
+  await expect(source).toHaveValue('inherited')
+  await expect(result).toHaveCount(0)
+  await expect(
+    panel.getByRole('status').filter({ hasText: '此來源沒有符合的欄位。' }),
+  ).toBeVisible()
+  await source.selectOption('current')
+  await expect(result).toHaveAccessibleDescription('18px · 平板 覆寫')
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await expect(search).toHaveValue('padding-bottom')
+  await expect(source).toHaveValue('current')
+  await expect(result).toHaveCount(0)
+  await source.selectOption('all')
+  await expect(panel.getByLabel('下方內距', { exact: true })).toHaveCount(0)
+  await results.getByRole('button', { name: '釘選「下方內距」' }).press('Enter')
+  const pinned = panel
+    .getByRole('list', { name: '已釘選的樣式欄位' })
+    .getByRole('button', { name: '下方內距', exact: true })
+  await expect(pinned).toHaveAccessibleDescription('18px · 繼承 平板')
+
+  await search.press('ArrowDown')
+  await expect(result).toBeFocused()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilApp }).__sigil
+    engine.update('style-source-heading', {
+      responsiveStyles: { mobile: { 'padding-bottom': '29px' } },
+    })
+  })
+  await expect(heading).toHaveCSS('padding-bottom', '29px')
+  await expect(result).toHaveAccessibleDescription('29px · 手機 覆寫')
+  await expect(pinned).toHaveAccessibleDescription('29px · 手機 覆寫')
+  await expect(result).toBeFocused()
+  await capture(page, info, 'style-search-values')
+  await result.press('Enter')
+  await expect(panel.getByLabel('下方內距', { exact: true })).toBeFocused()
+
+  await page.getByRole('button', { name: '復原', exact: true }).press('Enter')
+  await expect(heading).toHaveCSS('padding-bottom', '18px')
+  await expect(pinned).toHaveAccessibleDescription('18px · 繼承 平板')
+  await search.focus()
+  await expect(
+    panel.getByRole('list', { name: '最近定位' }).getByRole('button', { name: /padding-bottom/ }),
+  ).toHaveAccessibleDescription('18px · 繼承 平板')
+  expect(errors).toEqual([])
+})
+
 test('Studio 鍵盤搜尋文字及外觀欄位，手機圓角可編輯和復原', async ({ page }, info) => {
   const errors = await prepareDemo(page)
   await page.goto('/activity/')
@@ -204,6 +360,62 @@ async function selectActivityTitle(page: Page, touch: boolean): Promise<void> {
 
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('SDK 觸控切換元件時沿用樣式搜尋，並依裝置重算來源', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const panel = page.locator('.sigil-sdk-settings')
+    const agenda = panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true })
+    const session = panel
+      .getByRole('treeitem', { name: 'Morning session', exact: true })
+      .getByText('Morning session', { exact: true })
+    const search = panel.getByRole('searchbox', { name: 'Find style fields' })
+    const source = panel.getByRole('combobox', { name: 'Style source', exact: true })
+    const retain = panel.getByRole('checkbox', { name: 'Keep search across components' })
+    const label = panel.locator('.sigil-style-search-retain')
+    const result = panel.getByRole('button', { name: /Font size.*font-size/ })
+    const devices = page.getByRole('group', { name: 'Canvas controls' })
+
+    await agenda.tap()
+    await devices.getByRole('button', { name: 'Tablet', exact: true }).tap()
+    await search.fill('font-size')
+    await source.selectOption('current')
+    await expect(result).toHaveAccessibleDescription('24px · Tablet Override')
+    expect((await label.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+    await label.tap()
+    await expect(retain).toBeChecked()
+    if (info.project.name === 'chromium')
+      await panel.locator('.sigil-style-search').screenshot({
+        path: info.outputPath('retained-style-search-320.png'),
+        animations: 'disabled',
+      })
+
+    await session.tap()
+    await expect(search).toHaveValue('font-size')
+    await expect(panel.getByRole('textbox', { name: 'Layer name' })).toBeHidden()
+    await expect(source).toHaveValue('current')
+    await expect(result).toBeHidden()
+    await expect(
+      panel.getByText('No matching fields from this source.', { exact: true }),
+    ).toBeVisible()
+    await agenda.tap()
+    await expect(result).toHaveAccessibleDescription('24px · Tablet Override')
+    await devices.getByRole('button', { name: 'Mobile', exact: true }).tap()
+    await expect(result).toHaveAccessibleDescription('16px · Mobile Override')
+    await result.tap()
+    await expect(panel.getByLabel('Font size', { exact: true })).toBeFocused()
+    await expect(search).toHaveValue('font-size')
+    await search.press('Escape')
+    await expect(search).toHaveValue('')
+    await expect(source).toHaveValue('all')
+    await expect(retain).toBeChecked()
+    await label.tap()
+    await expect(retain).toBeHidden()
+    await expect(search).toBeFocused()
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
+
   test('可從搜尋結果打開尚未展開的單邊內距欄位', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     await page.goto('/activity/')
@@ -316,8 +528,112 @@ test('Studio 釘選列間距，切換版面後保留欄位並可取消', async (
   expect(errors).toEqual([])
 })
 
+test('Studio 重開後保留樣式釘選及鍵盤調整的順序', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  await selectActivityTitle(page, false)
+  await openStyleCommand(page, 'zh')
+  const panel = page.locator('.sigil-inspector')
+  const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
+  const pins = panel.getByRole('list', { name: '已釘選的樣式欄位' })
+  const fields = pins.locator('li > button:first-child')
+  for (const [property, label] of [
+    ['font-size', '字級'],
+    ['border-radius', '圓角'],
+  ] as const) {
+    await search.fill(property)
+    await panel.getByRole('button', { name: `釘選「${label}」`, exact: true }).press('Space')
+  }
+  await search.press('Escape')
+  await expect(fields.nth(0)).toHaveAccessibleName('字級')
+  const reorder = panel.getByRole('button', { name: '排序欄位', exact: true })
+  await reorder.press('Enter')
+  await expect(reorder).toHaveAttribute('aria-pressed', 'true')
+  await pins.getByRole('button', { name: '上移「圓角」', exact: true }).press('Enter')
+  await expect(fields.nth(0)).toHaveAccessibleName('圓角')
+  await expect(pins.getByRole('button', { name: '下移「圓角」', exact: true })).toBeFocused()
+  await expect(panel.getByRole('status').filter({ hasText: '已移至第 1 位' })).toBeVisible()
+  await capture(page, info, 'studio-reordered-style-pins')
+  await expect(page.getByRole('button', { name: '復原', exact: true })).toBeDisabled()
+
+  await page.reload()
+  await selectActivityTitle(page, false)
+  await openStyleCommand(page, 'zh')
+  await expect(fields.nth(0)).toHaveAccessibleName('圓角')
+  await expect(fields.nth(1)).toHaveAccessibleName('字級')
+  await expect(reorder).toHaveAttribute('aria-pressed', 'false')
+  await fields.nth(0).press('Enter')
+  await expect(panel.getByLabel('圓角', { exact: true })).toBeFocused()
+  expect(errors).toEqual([])
+})
+
 test.describe('320px 手機樣式釘選', () => {
   test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('SDK 觸控可排序樣式釘選，並在同工作區分頁即時同步', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    const fixture = '/fixtures/viewport-sdk.html?sections&panel-width-scope=style-pins-'
+    const panelOf = (view: Page) => view.locator('.sigil-sdk-settings')
+    const select = (view: Page) =>
+      panelOf(view).getByRole('treeitem', { name: 'Workshop agenda', exact: true }).tap()
+    const list = (view: Page) => panelOf(view).getByRole('list', { name: 'Pinned style fields' })
+    await page.goto(fixture + 'one')
+    await select(page)
+    const panel = panelOf(page)
+    const search = panel.getByRole('searchbox', { name: 'Find style fields' })
+    async function pin(property: string, label: string) {
+      await search.fill(property)
+      await panel.getByRole('button', { name: `Pin ${label}`, exact: true }).tap()
+    }
+    await pin('font-size', 'Font size')
+    await pin('max-width', 'Maximum width')
+    await search.press('Escape')
+    await panel.getByRole('button', { name: 'Reorder fields', exact: true }).tap()
+    const earlier = list(page).getByRole('button', { name: 'Move Maximum width earlier' })
+    const box = (await earlier.boundingBox())!
+    expect(box.width).toBeGreaterThanOrEqual(44)
+    expect(box.height).toBeGreaterThanOrEqual(44)
+    await earlier.tap()
+    await expect(list(page).locator('li').first()).toContainText('Maximum width')
+    await list(page).scrollIntoViewIfNeeded()
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('style-pin-order.png'),
+        animations: 'disabled',
+      })
+
+    const peer = await page.context().newPage()
+    try {
+      const peerErrors = await prepareDemo(peer)
+      await peer.goto(fixture + 'one')
+      await select(peer)
+      await expect(list(peer).locator('li').first()).toContainText('Maximum width')
+      await panelOf(peer).getByRole('button', { name: 'Reorder fields', exact: true }).tap()
+      await list(peer).getByRole('button', { name: 'Move Font size earlier', exact: true }).tap()
+      await expect(list(page).locator('li').first()).toContainText('Font size')
+      await list(peer).getByRole('button', { name: 'Unpin Font size', exact: true }).tap()
+      await expect(list(page).locator('li')).toHaveCount(1)
+      await expect(
+        list(page).getByRole('button', { name: 'Maximum width', exact: true }),
+      ).toBeVisible()
+      expect(peerErrors).toEqual([])
+    } finally {
+      await peer.close()
+    }
+
+    await page.goto(fixture + 'two')
+    await select(page)
+    await expect(list(page)).toHaveCount(0)
+    await page.goto(fixture + 'one&temporary-panel-widths')
+    await select(page)
+    await expect(list(page)).toHaveCount(0)
+    await pin('font-size', 'Font size')
+    await expect(list(page)).toBeVisible()
+    await page.reload()
+    await select(page)
+    await expect(list(page)).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
 
   test('SDK 在另一個元件的手機樣式中開啟已釘選的最大寬度', async ({ page }, info) => {
     const errors = await prepareDemo(page)
@@ -325,6 +641,25 @@ test.describe('320px 手機樣式釘選', () => {
     const panel = page.locator('.sigil-sdk-settings')
     await panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }).tap()
     const search = panel.getByRole('searchbox', { name: 'Find style fields' })
+    const source = panel.getByRole('combobox', { name: 'Style source', exact: true })
+    const devices = page.getByRole('group', { name: 'Canvas controls' })
+    const matches = panel.locator('.sigil-style-search > .sigil-style-search-results')
+    const fontSize = matches.getByRole('button', { name: /Font size.*font-size/ })
+    await source.selectOption('current')
+    await expect(fontSize).toHaveAccessibleDescription('32px · Base styles')
+    await search.fill('font-size')
+    expect((await source.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+    await devices.getByRole('button', { name: 'Tablet', exact: true }).tap()
+    await expect(search).toHaveValue('font-size')
+    await expect(source).toHaveValue('current')
+    await expect(fontSize).toHaveAccessibleDescription('24px · Tablet Override')
+    await fontSize.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+    await capture(page, info, 'sdk-style-source-320')
+    await source.selectOption('inherited')
+    await expect(fontSize).toHaveCount(0)
+    await search.press('Escape')
+    await expect(search).toHaveValue('')
+    await expect(source).toHaveValue('all')
     await search.fill('max-width')
     const star = panel.getByRole('button', { name: 'Pin Maximum width', exact: true })
     await star.scrollIntoViewIfNeeded()
@@ -332,10 +667,11 @@ test.describe('320px 手機樣式釘選', () => {
     await expect(star).toBeInViewport({ ratio: 1 })
     await star.tap()
     await expect(star).toHaveAttribute('aria-pressed', 'true')
-    await search.fill('')
+    await source.selectOption('current')
 
     await panel.locator('.sigil-layer-row[data-layer-id="reserve-0"]').tap()
-    const devices = page.getByRole('group', { name: 'Canvas controls' })
+    await expect(search).toHaveValue('')
+    await expect(source).toHaveValue('all')
     await devices.getByRole('button', { name: 'Mobile', exact: true }).tap()
     await expect(panel.locator('[data-style-device]')).toHaveAttribute(
       'data-style-device',
@@ -353,6 +689,7 @@ test.describe('320px 手機樣式釘選', () => {
     await maximum.press('Enter')
     const edited = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="reserve-0"]')
     await expect(edited).toHaveCSS('max-width', '104px')
+    await expect(locate).toHaveAccessibleDescription('104px · Mobile Override')
     await devices.getByRole('button', { name: 'Desktop', exact: true }).tap()
     await expect(edited).not.toHaveCSS('max-width', '104px')
     await expect(pins).toBeVisible()
@@ -363,6 +700,7 @@ test.describe('320px 手機樣式釘選', () => {
     await expect(pins).not.toBeVisible()
     await summary.tap()
     await expect(locate).toBeVisible()
+    await expect(locate).toHaveAccessibleDescription('104px · Mobile Override')
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     expect(errors).toEqual([])
   })

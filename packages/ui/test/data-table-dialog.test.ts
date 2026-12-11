@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { blockDataTable } from '@cluion/sigil-blocks'
 import { createEngine, createI18n, findNode, type ComponentNode } from '@cluion/sigil-core'
 import { openDataTableDialog, type DataTableDialogOptions } from '../src/data-table-dialog.js'
-import { readRangePaste, readTablePaste } from '../src/data-table-dialog-paste.js'
+import {
+  matchPasteColumns,
+  planKeyedPaste,
+  readRangePaste,
+  readTablePaste,
+  useCellPaste,
+} from '../src/data-table-dialog-paste.js'
 
 const clean: Array<() => void> = []
 afterEach(() => {
@@ -96,6 +102,70 @@ function setup(
 }
 
 describe('spreadsheet clipboard data', () => {
+  it('updates unique matching rows in place and leaves their identifiers as entered', () => {
+    const draft = {
+      caption: 'Stock',
+      headers: [{ text: 'SKU' }, { text: 'Price' }, { text: 'Notes' }],
+      rows: [
+        { id: 'a', cells: [' A-01 ', '10', 'Open'] },
+        { id: 'b', cells: ['B-01', '22', 'Unchanged'] },
+        { id: 'c', cells: ['C-01', '15', 'Local stock'] },
+        { id: 'd', cells: ['D-01', '18', ''] },
+        { id: 'e', cells: ['D-01 ', '19', ''] },
+      ],
+    }
+    const rows = [
+      ['35', 'C-01', ''],
+      ['12', 'A-01  ', 'Reserved'],
+      ['24', 'B-01', ''],
+      ['33', 'B-01', ''],
+      ['24', 'D-01', ''],
+      ['57', 'a-01', ''],
+      ['67', ' ', ''],
+    ]
+    const plan = planKeyedPaste(draft, rows, 0, [1, 0, 2], true)
+    expect(plan.ok).toBe(true)
+    if (!plan.ok || !plan.plan) throw new Error('Expected matched rows')
+    expect(plan.matches.map((entry) => ('row' in entry ? entry.row : entry.reason))).toEqual([
+      2,
+      0,
+      'duplicateSourceKey',
+      'duplicateSourceKey',
+      'duplicateDestinationKey',
+      'missingKey',
+      'emptyKey',
+    ])
+    expect(plan.plan).toMatchObject({
+      origin: { row: 2, column: 1 },
+      destinationRows: [2, 0],
+      changed: 3,
+      addedRows: 0,
+    })
+    const updated = useCellPaste(draft, plan.plan)
+    expect(updated.rows).toEqual([
+      { id: 'a', cells: [' A-01 ', '12', 'Reserved'] },
+      draft.rows[1],
+      { id: 'c', cells: ['C-01', '35', 'Local stock'] },
+      draft.rows[3],
+      draft.rows[4],
+    ])
+    expect(updated.rows[1]).toBe(draft.rows[1])
+    expect(draft.rows[2]?.cells[1]).toBe('15')
+    expect(planKeyedPaste(draft, rows, 0, [1, null, 2], true)).toMatchObject({
+      ok: false,
+      reason: 'keyNotMapped',
+    })
+    expect(planKeyedPaste(draft, rows, 0, [null, 0, null], true)).toMatchObject({
+      ok: false,
+      reason: 'noKeyUpdates',
+    })
+    expect(planKeyedPaste(draft, [['15', 'C-01', '']], 0, [1, 0, 2], true)).toMatchObject({
+      ok: true,
+      matched: 1,
+      plan: undefined,
+    })
+  })
+
   it('preserves embedded newlines, escaped quotes, whitespace, empty final cells and literal markup', () => {
     expect(
       readTablePaste(
@@ -334,6 +404,16 @@ describe('editing a data table', () => {
     expect(findNode(x.engine.getTree(), untouched.id)).toBe(untouched)
     x.engine.undo()
     expect(x.engine.getTree()).toBe(original)
+  })
+  it('automatically maps only unique normalized headers', () => {
+    const draft = {
+      caption: '',
+      headers: ['Time', 'Session', 'Room', ' Ｒｏｏｍ ', 'Guide'].map((text) => ({ text })),
+      rows: [],
+    }
+    expect(
+      matchPasteColumns([' TIME ', 'Session', 'room', 'Ｓｅｓｓｉｏｎ', 'Other', 'guide'], draft),
+    ).toEqual([0, null, null, null, null, 4])
   })
   it('blocks a range outside the right edge and restores the pasted-from field with Escape', () => {
     const x = setup(3, 3, [1, 2])

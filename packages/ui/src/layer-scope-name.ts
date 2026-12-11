@@ -25,7 +25,7 @@ export function describeLayerScope(
     titles.push(label + ordinal)
     if (ordinal || index === path.length - 1) parts.push({ label, ordinal })
   }
-  return { title: titles.join(' › '), parts }
+  return { title: titles.join(' › '), titles, parts }
 }
 
 export function showLayerScopeName(

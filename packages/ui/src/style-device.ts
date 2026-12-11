@@ -80,6 +80,7 @@ function sourceText(value: DeviceStyleValue, i18n?: I18n): string {
 
 function applyControlMetadata(control: StyleControl, value: DeviceStyleValue, i18n?: I18n): void {
   control.dataset.styleSource = value.source ?? ''
+  control.dataset.styleEffective = value.effective ?? ''
   control.dataset.styleInherited = String(value.inherited)
   control.title = sourceText(value, i18n)
   if (control instanceof HTMLInputElement && control.type !== 'color') {

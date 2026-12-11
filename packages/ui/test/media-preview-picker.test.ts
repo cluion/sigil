@@ -26,6 +26,81 @@ function loaded() {
   img.dispatchEvent(new Event('load'))
 }
 
+it('關閉後同一素材庫仍可篩選釘選圖片，同名的另一個素材庫維持自己的清單', async () => {
+  const assets: AssetStore = { list: () => archive }
+  const onPick = vi.fn()
+  function open(store: AssetStore) {
+    const close = openMediaPicker({ assets: store, onPick, onClose: vi.fn() })
+    cleanup.push(close)
+    return close
+  }
+  const pinFilter = () =>
+    activeDialog().querySelector<HTMLButtonElement>('.sigil-media-pinned-filter')!
+  const close = open(assets)
+  await vi.waitFor(() => expect(inspect(1)).toBeTruthy())
+  inspect(1).click()
+  control('pin').click()
+  expect(control('pin').getAttribute('aria-pressed')).toBe('true')
+  close()
+
+  const closeAgain = open(assets)
+  await vi.waitFor(() => expect(pinFilter().hidden).toBe(false))
+  pinFilter().click()
+  expect(activeDialog().querySelector('.sigil-media-grid img')?.getAttribute('src')).toBe(
+    archive[1]!.thumbUrl,
+  )
+  expect(activeDialog().querySelectorAll('.sigil-media-card')).toHaveLength(1)
+  closeAgain()
+
+  open({ list: () => archive })
+  await vi.waitFor(() => expect(inspect(1)).toBeTruthy())
+  expect(pinFilter().hidden).toBe(true)
+  expect(onPick).not.toHaveBeenCalled()
+})
+
+it('只記錄已選用的素材，換圖同步關閉後仍依順序保留在原素材庫', async () => {
+  const third = { id: 'north', name: 'Harbour', url: '/north.jpg' }
+  const photos = [...archive, third]
+  const assets: AssetStore = { list: () => photos }
+  let dismiss: (() => void) | undefined
+  const onPick = vi.fn(() => {
+    if (!dismiss) throw new Error('Expected an open media picker')
+    dismiss()
+  })
+  async function open(store: AssetStore) {
+    const close = openMediaPicker({ assets: store, onPick, onClose: vi.fn() })
+    dismiss = close
+    cleanup.push(close)
+    await vi.waitFor(() => expect(inspect(2)).toBeTruthy())
+    return close
+  }
+  const recent = () =>
+    activeDialog().querySelector<HTMLButtonElement>('.sigil-media-recent-filter')!
+  const choose = (index: number) =>
+    activeDialog().querySelector<HTMLButtonElement>(`[data-media-index="${index}"]`)!.click()
+  await open(assets)
+  inspect(2).click()
+  loaded()
+  control('back').click()
+  expect(recent().hidden).toBe(true)
+  choose(0)
+  await open(assets)
+  choose(1)
+  const close = await open(assets)
+  expect(recent().textContent).toBe('最近選用 (2)')
+  recent().click()
+  expect(
+    [...activeDialog().querySelectorAll('.sigil-media-grid img')].map((item) =>
+      item.getAttribute('src'),
+    ),
+  ).toEqual([archive[1]!.thumbUrl, archive[0]!.thumbUrl])
+  expect(onPick.mock.calls).toHaveLength(2)
+  close()
+
+  await open({ list: () => photos })
+  expect(recent().hidden).toBe(true)
+})
+
 it('瀏覽原圖時上傳完成會保留正在看的照片，返回後焦點跟著檔案的新位置', async () => {
   let upload!: (item: AssetItem) => void
   const assets: AssetStore = {

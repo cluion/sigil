@@ -7,6 +7,8 @@ const button = (page: Page, name: string) => page.getByRole('button', { name, ex
 const content = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const widthControl = (page: Page) => page.locator('.sigil-viewport-width-trigger')
 const widthDialog = (page: Page) => page.getByRole('dialog', { name: /^(畫布寬度|Canvas width)$/ })
+const widthField = (page: Page) =>
+  widthDialog(page).getByRole('spinbutton', { name: /^(寬度（px）|Width \(px\))$/ })
 
 async function canvasWidth(page: Page) {
   return content(page)
@@ -108,13 +110,22 @@ test('preview bookmarks reopen two distinct spots in the same long paragraph', a
   await expect.poll(() => readingLine('084')).toBe(true)
   await expect(paragraph).toBeFocused()
   await open()
-  await links.filter({ hasText: '032' }).press('Enter')
+  await expect(search).toHaveValue('084')
+  await expect(links.filter({ hasText: '084' })).toBeFocused()
+  await dialog.getByRole('button', { name: 'Clear bookmark search' }).press('Enter')
+  await expect(search).toBeFocused()
+  await search.press('ArrowDown')
+  await expect(links.filter({ hasText: '084' })).toBeFocused()
+  await page.keyboard.press('ArrowDown')
+  await expect(links.filter({ hasText: '032' })).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect.poll(() => readingLine('032')).toBe(true)
   await button(page, 'Back to previous position').press('Enter')
   await expect.poll(() => readingLine('084')).toBe(true)
   await button(page, 'Jump to section').press('Enter')
   const sections = page.getByRole('dialog', { name: 'Jump to section', exact: true })
   await sections.getByText(/^Reading bookmarks · /).press('Enter')
+  await sections.getByRole('searchbox', { name: 'Search reading bookmarks' }).fill('032')
   await sections.getByRole('button', { name: /^Edit bookmarked component .*032/ }).press('Enter')
   await expect(sections).toBeHidden()
   await expect(paragraph).toHaveAttribute('data-sigil-selected', '1')
@@ -129,6 +140,11 @@ test('preview bookmarks reopen two distinct spots in the same long paragraph', a
   await expect(paragraph).toBeFocused()
   await expect.poll(() => readingLine('032')).toBe(true)
   await expect(button(page, 'Back to previous position')).toBeEnabled()
+  await open()
+  await expect(search).toHaveValue('032')
+  await expect(links.filter({ hasText: '032' })).toBeFocused()
+  await dialog.getByRole('button', { name: 'Clear bookmark search' }).press('Enter')
+  await dialog.getByRole('button', { name: 'Close', exact: true }).press('Enter')
   await page.evaluate(() => {
     const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
     const paragraph = engine.getTree().children![0]!
@@ -145,7 +161,7 @@ test('preview bookmarks reopen two distinct spots in the same long paragraph', a
   expect(errors).toEqual([])
 })
 
-test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async ({ page, context }, info) => {
+test('Studio 閱讀書籤可搜尋備註、跨分頁校稿並定位原尺寸', async ({ page, context }, info) => {
   await page.setViewportSize({ width: 1360, height: 820 })
   const errors = await prepareDemo(page)
   const draft: SigilDoc = {
@@ -174,6 +190,12 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   }, draft)
   await page.goto('/activity/')
   await button(page, '預覽').press('Enter')
+  await page.locator('.sigil-viewport-width-trigger').press('Enter')
+  const sizeDialog = page.getByRole('dialog', { name: '畫布寬度', exact: true })
+  await sizeDialog.getByRole('spinbutton', { name: '寬度（px）' }).fill('1000')
+  const height = sizeDialog.getByRole('spinbutton', { name: '高度（px）' })
+  await height.fill('650')
+  await height.press('Enter')
   const heading = content(page).getByRole('heading', { name: '工作坊報名' })
   await heading.evaluate((element) => {
     const view = element.ownerDocument.defaultView!
@@ -195,7 +217,7 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   const originalDestination = panel.getByRole('button', { name: /^工作坊報名/ })
   const search = panel.getByRole('searchbox', { name: '搜尋閱讀書籤' })
   const name = panel.getByRole('textbox', { name: '書籤名稱' })
-  const renameOriginal = panel.getByRole('button', { name: '重新命名書籤「工作坊報名」' })
+  const renameOriginal = panel.getByRole('button', { name: '書籤設定「工作坊報名」' })
   await openBookmarks()
   await mark.press('Enter')
   await expect(mark).toHaveAttribute('aria-pressed', 'true')
@@ -208,15 +230,18 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   await expect(originalDestination).toBeVisible()
   await renameOriginal.press('Enter')
   await name.fill('下午場核對')
-  await panel.getByRole('button', { name: '儲存名稱' }).press('Enter')
+  await panel.getByRole('textbox', { name: '校稿備註' }).fill('核對窄版的入口')
+  await panel.getByRole('button', { name: '儲存書籤' }).press('Enter')
   await expect(destination).toContainText('工作坊報名')
-  await expect(panel.getByRole('button', { name: '重新命名書籤「下午場核對」' })).toBeFocused()
+  await expect(panel.getByRole('button', { name: '書籤設定「下午場核對」' })).toBeFocused()
   await search.fill('報名')
   await expect(destination).toBeVisible()
   await search.fill('找不到的章節')
   await expect(panel.getByText('找不到符合的書籤。')).toBeVisible()
   await search.fill('下午場')
   await expect(destination).toBeVisible()
+  await search.fill('窄版')
+  await expect(destination).toContainText('核對窄版的入口')
   if (info.project.name === 'chromium')
     await info.attach('studio-named-reading-bookmark', {
       contentType: 'image/png',
@@ -243,7 +268,7 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   const hiddenDistance = (await pageScroll(page)).distance
   await destination.press('Enter')
   await expect
-    .poll(async () => (await pageScroll(page)).offset)
+    .poll(async () => Math.round((await pageScroll(page)).offset))
     .toBe(Math.round((hiddenDistance * percent) / 100))
 
   await page.reload()
@@ -251,6 +276,13 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   await expect(button(page, '平板')).toHaveAttribute('aria-pressed', 'true')
   await openBookmarks()
   await expect(destination).toBeVisible()
+  await search.fill('1000')
+  await expect(destination).toBeVisible()
+  await expect(
+    panel.getByRole('button', {
+      name: '以書籤尺寸前往「下午場核對」，桌面 · 1000 × 650 px',
+    }),
+  ).toBeVisible()
   const other = await context.newPage()
   const otherErrors = await prepareDemo(other)
   try {
@@ -260,10 +292,16 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
     await button(other, '跳至章節').press('Enter')
     const bookmarks = other.locator('.sigil-preview-sections-bookmarks')
     await bookmarks.getByText('閱讀書籤 · 1', { exact: true }).press('Enter')
-    await bookmarks.getByRole('button', { name: '重新命名書籤「下午場核對」' }).press('Enter')
+    await bookmarks.getByRole('button', { name: '書籤設定「下午場核對」' }).press('Enter')
     await bookmarks.getByRole('textbox', { name: '書籤名稱' }).fill('跨分頁核對')
-    await bookmarks.getByRole('button', { name: '儲存名稱' }).press('Enter')
-    await expect(panel.getByRole('button', { name: /^跨分頁核對/ })).toBeVisible()
+    const peerNote = bookmarks.getByRole('textbox', { name: '校稿備註' })
+    await expect(peerNote).toHaveValue('核對窄版的入口')
+    await peerNote.fill('核對報名動線與鍵盤焦點')
+    await bookmarks.getByRole('checkbox', { name: '標為已完成' }).press('Space')
+    await bookmarks.getByRole('button', { name: '儲存書籤' }).press('Enter')
+    const reviewed = panel.getByRole('button', { name: /^跨分頁核對/ })
+    await expect(reviewed).toContainText('核對報名動線與鍵盤焦點')
+    await expect(reviewed).toContainText('已完成')
     expect(otherErrors).toEqual([])
   } finally {
     await other.close()
@@ -272,8 +310,13 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   const directShortcut = button(page, '閱讀書籤')
   await directShortcut.press('Enter')
   const direct = page.getByRole('dialog', { name: '閱讀書籤', exact: true })
-  const directRename = direct.getByRole('button', { name: '重新命名書籤「跨分頁核對」' })
+  const directRename = direct.getByRole('button', { name: '書籤設定「跨分頁核對」' })
   await expect(direct.getByRole('button', { name: /^跨分頁核對/ })).toBeFocused()
+  const review = direct.getByRole('combobox', { name: '校稿狀態' })
+  await review.selectOption('pending')
+  await expect(directRename).toBeHidden()
+  await review.selectOption('completed')
+  await expect(directRename).toBeVisible()
   await directRename.press('Enter')
   const directName = direct.getByRole('textbox', { name: '書籤名稱' })
   await directName.fill('這個名稱會取消')
@@ -283,10 +326,45 @@ test('Studio 閱讀書籤可命名搜尋，並跨裝置定位及保存', async (
   await expect(direct).toBeHidden()
   await expect(directShortcut).toBeFocused()
   await openBookmarks()
-  await panel.getByRole('button', { name: '重新命名書籤「跨分頁核對」' }).press('Enter')
+  await expect(panel.getByRole('combobox', { name: '校稿狀態' })).toHaveValue('completed')
+  await panel
+    .getByRole('button', {
+      name: '以書籤尺寸前往「跨分頁核對」，桌面 · 1000 × 650 px',
+    })
+    .press('Enter')
+  await expect(finder).toBeHidden()
+  await expect(button(page, '桌面')).toHaveAttribute('aria-pressed', 'true')
+  await expect
+    .poll(() =>
+      page
+        .locator('.sigil-canvas-iframe')
+        .evaluate((frame: HTMLIFrameElement) => [
+          frame.contentWindow?.innerWidth,
+          frame.contentWindow?.innerHeight,
+        ]),
+    )
+    .toEqual([1000, 650])
+  await expect(heading).toBeInViewport()
+  await expect
+    .poll(() => heading.evaluate((element) => element.ownerDocument.activeElement === element))
+    .toBe(true)
+  await heading.evaluate((element) => {
+    element.addEventListener(
+      'keydown',
+      (event) => {
+        if (event instanceof KeyboardEvent && event.target === element)
+          element.setAttribute('data-test-recognized-key', event.key)
+      },
+      { once: true },
+    )
+  })
+  await page.keyboard.press('Shift')
+  await expect(heading).toHaveAttribute('data-test-recognized-key', 'Shift')
+  await openBookmarks()
+  await panel.getByRole('button', { name: '書籤設定「跨分頁核對」' }).press('Enter')
   await expect(name).toHaveValue('跨分頁核對')
   await name.fill('')
-  await panel.getByRole('button', { name: '儲存名稱' }).press('Enter')
+  await panel.getByRole('button', { name: '儲存書籤' }).press('Enter')
   await expect(originalDestination).toBeVisible()
   await finder.getByRole('button', { name: '移除書籤「工作坊報名」' }).press('Enter')
   await expect(originalDestination).toHaveCount(0)
@@ -322,12 +400,25 @@ test.describe('320px 閱讀書籤', () => {
     const toolbarBookmarks = button(page, 'Reading bookmarks')
     await expect(toolbarBookmarks).toBeHidden()
     await button(page, 'Preview').tap()
+    const sizeDialog = page.getByRole('dialog', { name: 'Canvas width', exact: true })
+    const sizeTrigger = page.locator('.sigil-viewport-width-trigger')
+    const setSize = async (width: string, height: string) => {
+      await sizeTrigger.tap()
+      await sizeDialog.getByRole('spinbutton', { name: 'Width (px)' }).fill(width)
+      const heightField = sizeDialog.getByRole('spinbutton', { name: 'Height (px)' })
+      await heightField.fill(height)
+      await heightField.press('Enter')
+      await expect(sizeDialog).toBeHidden()
+    }
+    await setSize('412', '640')
+    await expect.poll(() => canvasWidth(page)).toBe(412)
     const original = Math.round((await pageScroll(page)).distance * 0.4)
     await content(page)
       .locator('html')
       .evaluate((element, top) => {
         element.ownerDocument.defaultView!.scrollTo({ top, behavior: 'instant' })
       }, original)
+    await expect.poll(async () => Math.round((await pageScroll(page)).offset)).toBe(original)
     const finder = page.getByRole('dialog', { name: 'Reading bookmarks', exact: true })
     const open = () => toolbarBookmarks.tap()
     await expect(toolbarBookmarks).toBeInViewport({ ratio: 1 })
@@ -345,26 +436,37 @@ test.describe('320px 閱讀書籤', () => {
       finder.getByRole('button', { name: 'Page progress 40%', exact: true }),
     ).toBeVisible()
     await expect(finder.getByRole('button', { name: /^Edit bookmarked component/ })).toHaveCount(0)
-    const rename = finder.getByRole('button', { name: 'Rename bookmark “Page progress 40%”' })
+    const rename = finder.getByRole('button', { name: 'Bookmark settings for “Page progress 40%”' })
     await expect(rename).toHaveCSS('min-height', '44px')
     expect((await rename.boundingBox())!.height + 0.001).toBeGreaterThanOrEqual(44)
     await rename.tap()
     const name = finder.getByRole('textbox', { name: 'Bookmark name' })
     await expect(name).toBeFocused()
     await name.fill('Workshop notes')
-    await finder.getByRole('button', { name: 'Save name' }).tap()
+    await finder
+      .getByRole('textbox', { name: 'Review note' })
+      .fill('Check the headings before publishing.')
+    await finder.getByRole('checkbox', { name: 'Mark as reviewed' }).tap()
+    await finder.getByRole('button', { name: 'Save bookmark' }).tap()
     const saved = finder.getByRole('button', { name: /^Workshop notes/ })
     await expect(saved).toContainText('Page progress 40%')
+    await expect(saved).toContainText('Check the headings before publishing.')
+    await expect(saved).toContainText('Reviewed')
+    const filter = finder.getByRole('combobox', { name: 'Review status' })
+    await filter.selectOption('pending')
+    await expect(saved).toBeHidden()
+    await filter.selectOption('completed')
+    await expect(saved).toBeVisible()
     const shortcut = (await saved.boundingBox())!
     const edit = (await finder
-      .getByRole('button', { name: 'Rename bookmark “Workshop notes”' })
+      .getByRole('button', { name: 'Bookmark settings for “Workshop notes”' })
       .boundingBox())!
     expect(shortcut.width).toBeGreaterThan(edit.width)
     expect(shortcut.y + shortcut.height).toBeLessThanOrEqual(edit.y)
     if (info.project.name === 'chromium')
-      await info.attach('sdk-direct-reading-bookmarks', {
-        contentType: 'image/png',
-        body: await page.screenshot({ animations: 'disabled' }),
+      await finder.screenshot({
+        path: info.outputPath('sdk-reading-bookmark-review-320.png'),
+        animations: 'disabled',
       })
     await finder.getByRole('button', { name: 'Close' }).tap()
     await expect(toolbarBookmarks).toBeFocused()
@@ -375,11 +477,89 @@ test.describe('320px 閱讀書籤', () => {
       })
     await open()
     await expect(saved).toBeFocused()
-    await finder.getByRole('searchbox', { name: 'Search reading bookmarks' }).fill('40%')
+    await expect(filter).toHaveValue('completed')
+    await finder.getByRole('searchbox', { name: 'Search reading bookmarks' }).fill('headings')
     await saved.tap()
-    await expect.poll(async () => (await pageScroll(page)).offset).toBe(original)
+    await expect(finder).toBeHidden()
+    await expect.poll(async () => Math.round((await pageScroll(page)).offset)).toBe(original)
     await button(page, 'Back to previous position').tap()
     await expect.poll(async () => (await pageScroll(page)).offset).toBe(0)
+    await setSize('768', '540')
+    await expect(button(page, 'Tablet')).toHaveAttribute('aria-pressed', 'true')
+    await open()
+    const savedSize = finder.getByRole('button', {
+      name: 'Open “Workshop notes” at its saved size, Mobile · 412 × 640 px',
+    })
+    await expect(savedSize).toBeInViewport({ ratio: 1 })
+    await expect(savedSize).toHaveCSS('min-height', '44px')
+    expect((await savedSize.boundingBox())!.height + 0.001).toBeGreaterThanOrEqual(44)
+    await savedSize.tap()
+    await expect(finder).toBeHidden()
+    await expect(button(page, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
+    await expect
+      .poll(() =>
+        page
+          .locator('.sigil-canvas-iframe')
+          .evaluate((frame: HTMLIFrameElement) => [
+            frame.contentWindow?.innerWidth,
+            frame.contentWindow?.innerHeight,
+          ]),
+      )
+      .toEqual([412, 640])
+    await expect.poll(async () => Math.round((await pageScroll(page)).offset)).toBe(original)
+
+    const close = finder.getByRole('button', { name: 'Close', exact: true })
+    const clear = finder.getByRole('button', { name: 'Clear bookmark search' })
+    const search = finder.getByRole('searchbox', { name: 'Search reading bookmarks' })
+    const results = finder.locator('[data-bookmark-action=jump]')
+    await open()
+    await expect(search).toHaveValue('headings')
+    expect((await clear.boundingBox())!.width).toBeGreaterThanOrEqual(44)
+    await clear.tap()
+    await filter.selectOption('all')
+    await close.tap()
+    for (const percent of [80, 20]) {
+      const top = Math.round(((await pageScroll(page)).distance * percent) / 100)
+      await content(page)
+        .locator('html')
+        .evaluate((element, top) => {
+          element.ownerDocument.defaultView!.scrollTo({ top, behavior: 'instant' })
+        }, top)
+      await open()
+      await expect(mark).toHaveAttribute('aria-pressed', 'false')
+      await mark.tap()
+      await expect(results.filter({ hasText: `${percent}%` })).toHaveCount(1)
+      await close.tap()
+    }
+    await open()
+    const order = finder.getByRole('group', { name: 'Sort reading bookmarks' })
+    const recent = order.getByRole('button', { name: 'Recently added' })
+    const progress = order.getByRole('button', { name: 'Page progress', exact: true })
+    await expect(recent).toHaveAttribute('aria-pressed', 'true')
+    await expect(results).toHaveText([/20%/, /80%/, /40%/])
+    expect((await progress.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await progress.tap()
+    await expect(progress).toHaveAttribute('aria-pressed', 'true')
+    await expect(results).toHaveText([/20%/, /40%/, /80%/])
+    await expect(results.first()).toBeInViewport({ ratio: 1 })
+    if (info.project.name === 'chromium') {
+      await page.screenshot({ path: info.outputPath('sorted-reading-bookmarks-320.png') })
+    }
+    await search.fill('80%')
+    await results.first().tap()
+    await expect(finder).toBeHidden()
+    await expect
+      .poll(async () => {
+        const { offset, distance } = await pageScroll(page)
+        return Math.round((offset / distance) * 100)
+      })
+      .toBe(80)
+    await open()
+    await expect(progress).toHaveAttribute('aria-pressed', 'true')
+    await expect(search).toHaveValue('80%')
+    await expect(results.first()).toBeFocused()
+    await clear.tap()
+    await expect(results).toHaveText([/20%/, /40%/, /80%/])
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     expect(errors).toEqual([])
   })
@@ -577,9 +757,7 @@ test('Studio 尋找章節可捲到頁尾並保留原本選取的元件', async (
   expect(errors).toEqual([])
 })
 
-test('embedded preview can return from a page-top link and clears the previous position after a width change', async ({
-  page,
-}) => {
+test('embedded preview can return from a page-top link after a width change', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 740 })
   const errors = await prepareDemo(page)
   await page.goto('/fixtures/viewport-sdk.html?sections')
@@ -679,14 +857,525 @@ test('embedded preview can return from a page-top link and clears the previous p
   await source.press('Enter')
   await expect(previous).toBeEnabled()
   await widthControl(page).press('Enter')
-  const field = widthDialog(page).getByRole('spinbutton')
+  const field = widthField(page)
   await field.fill('500')
   await field.press('Enter')
-  await expect(previous).toBeDisabled()
+  await expect(widthControl(page)).toHaveAccessibleName('Canvas width (500 px)')
+  await expect(previous).toBeEnabled()
   await expect(previous).toBeInViewport({ ratio: 1 })
+  await previous.press('Enter')
+  await expect(source).toBeFocused()
+  await expect(source).toBeInViewport()
+  await expect.poll(scrollY).toBeGreaterThan(500)
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '觸控閱讀模擬' : '鍵盤閱讀模擬', () => {
+    test.use({ hasTouch: touch, viewport: { width: touch ? 320 : 1360, height: 800 } })
+
+    test('文字間距測試會暴露截斷，並可與色覺模擬一起使用', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      const snapshot = await page.evaluate(() => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.update(editor.engine.getTree().id, {
+          children: [
+            { id: 'spacing-intro', type: 'section', style: { height: '820px' } },
+            {
+              id: 'spacing-box',
+              type: 'section',
+              style: {
+                height: '24px',
+                overflow: 'hidden',
+                padding: '0',
+                'background-color': '#fae8d0',
+              },
+              responsiveStyles: { tablet: { height: '64px' }, mobile: { height: '24px' } },
+              children: [
+                {
+                  id: 'spacing-sample',
+                  type: 'text',
+                  tagName: 'p',
+                  content: 'Workshop opens at ten',
+                  style: { 'font-size': '20px', 'line-height': '1', margin: '0' },
+                },
+              ],
+            },
+            {
+              id: 'spacing-details',
+              type: 'text',
+              tagName: 'p',
+              content: 'Bring your own paper. '.repeat(60).trim(),
+              style: { 'font-size': '18px' },
+            },
+          ],
+        })
+        return { doc: editor.toJSON(), html: editor.toHTML() }
+      })
+      const preview = label('預覽', 'Preview')
+      await use(button(page, preview))
+      const sample = content(page).locator('[data-sigil-id="spacing-sample"]')
+      const measure = () =>
+        sample.evaluate((el) => {
+          const css = el.ownerDocument.defaultView!.getComputedStyle(el)
+          return {
+            lineHeight: css.lineHeight,
+            letterSpacing: css.letterSpacing,
+            wordSpacing: css.wordSpacing,
+            paragraphSpacing: css.marginBlockEnd,
+            clipped: el.getBoundingClientRect().height > el.parentElement!.clientHeight,
+          }
+        })
+      const baseline = await measure()
+      expect(baseline.clipped).toBe(false)
+      await sample.evaluate((el) => {
+        const view = el.ownerDocument.defaultView!
+        view.scrollTo(0, view.scrollY + el.getBoundingClientRect().top - 48)
+      })
+      await expect(sample).toBeInViewport()
+      const title = label('閱讀模擬', 'Reading simulation')
+      const menu = page.getByRole('menu', { name: title, exact: true })
+      const option = (name: string) => menu.getByRole('menuitem', { name, exact: true })
+      const spacing = label('文字間距測試', 'Text spacing test')
+      const apply = label('套用文字間距測試', 'Apply text spacing test')
+      const grayscale = label('灰階', 'Grayscale')
+      const trigger = (suffix?: string) => button(page, suffix ? `${title} · ${suffix}` : title)
+      const review = label('檢查文字裁切', 'Review clipped text')
+      const report = page.getByRole('dialog', { name: review, exact: true })
+      const clippingBox = content(page).locator('[data-sigil-id="spacing-box"]')
+
+      await use(trigger())
+      await expect(option(review)).toHaveCount(0)
+      if (touch) {
+        await expect(option(apply)).toBeInViewport({ ratio: 1 })
+        expect((await option(apply).boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      await use(option(apply))
+      const expanded = {
+        lineHeight: '30px',
+        letterSpacing: '2.4px',
+        wordSpacing: '3.2px',
+        paragraphSpacing: '40px',
+        clipped: true,
+      }
+      await expect.poll(measure).toEqual(expanded)
+      await expect(sample).toBeInViewport()
+      await expect(trigger(spacing)).toBeFocused()
+
+      await use(button(page, label('平板', 'Tablet')))
+      await expect.poll(measure).toEqual({ ...expanded, clipped: false })
+      await use(trigger(spacing))
+      await use(option(review))
+      await expect(report.getByRole('status')).toHaveText(
+        label('目前未發現可量測的文字裁切。', 'No measurable text clipping found.'),
+      )
+      if (touch) await use(report.getByRole('button', { name: 'Close', exact: true }))
+      else await page.keyboard.press('Escape')
+      await expect(trigger(spacing)).toBeFocused()
+
+      await use(button(page, label('手機', 'Mobile')))
+      await expect.poll(measure).toEqual(expanded)
+      await sample.evaluate(async (el) => {
+        const view = el.ownerDocument.defaultView!
+        // Wait for the width change to restore its reading position before scrolling away.
+        await new Promise<void>((resolve) =>
+          view.requestAnimationFrame(() => view.requestAnimationFrame(() => resolve())),
+        )
+        view.scrollTo({ top: 0, behavior: 'instant' })
+      })
+      await expect(clippingBox).not.toBeInViewport()
+      await use(trigger(spacing))
+      await use(option(review))
+      const count = label('發現 1 處可能的裁切。', '1 possible clipping location.')
+      await expect(report.getByRole('status')).toHaveText(count)
+      const refresh = report.getByRole('button', {
+        name: label('重新量測', 'Measure again'),
+        exact: true,
+      })
+      await use(refresh)
+      await expect(refresh).toBeFocused()
+      await expect(report.getByRole('status')).toHaveText(count)
+      const entry = report.getByRole('button', {
+        name: /Workshop opens at ten.*(?:在畫布定位|Locate on canvas)$/,
+      })
+      await expect(entry).toContainText(touch ? /Vertical · \d+ px/ : /縱向約 \d+ px/)
+      if (touch && info.project.name === 'chromium') {
+        await expect(entry).toBeInViewport({ ratio: 1 })
+        await page.screenshot({
+          path: info.outputPath('preview-text-clipping-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(entry)
+      await expect(report).toBeHidden()
+      await expect(clippingBox).toHaveAttribute('data-sigil-preview-clipping', '')
+      await expect(clippingBox).toBeInViewport()
+      await expect(clippingBox).toBeFocused()
+      await use(button(page, label('返回預覽上一處', 'Back to previous position')))
+      await expect(clippingBox).not.toHaveAttribute('data-sigil-preview-clipping')
+      await expect(clippingBox).not.toBeInViewport()
+
+      await use(trigger(spacing))
+      await use(option(grayscale))
+      const combined = trigger(`${grayscale} · ${spacing}`)
+      await expect(combined).toBeVisible()
+      await expect(combined).toHaveText(label('間距', 'Spacing'))
+      await expect(page.locator('.sigil-canvas-iframe')).toHaveCSS('filter', 'grayscale(1)')
+      await expect.poll(measure).toEqual(expanded)
+      if (touch && info.project.name === 'chromium') {
+        await combined.tap()
+        await page.screenshot({
+          path: info.outputPath('preview-text-spacing-320.png'),
+          animations: 'disabled',
+        })
+      } else await use(combined)
+      await use(option(label('還原文字間距', 'Restore text spacing')))
+      await expect.poll(measure).toEqual(baseline)
+      await expect(page.locator('.sigil-canvas-iframe')).toHaveCSS('filter', 'grayscale(1)')
+
+      await use(trigger(grayscale))
+      await use(option(apply))
+      await expect.poll(measure).toEqual(expanded)
+      await use(button(page, label('編輯', 'Back to editing')))
+      await expect.poll(measure).toEqual(baseline)
+      await use(button(page, preview))
+      await expect(trigger()).toBeVisible()
+      await expect.poll(measure).toEqual(baseline)
+      expect(
+        await page.evaluate(() => {
+          const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+          return { doc: editor.toJSON(), html: editor.toHTML() }
+        }),
+      ).toEqual(snapshot)
+      expect(errors).toEqual([])
+    })
+
+    test('從裁切清單比較原始間距、編輯高度並重測', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            ...[
+              { id: 'editable', text: 'Workshop opens at ten', height: '36px', lineHeight: '1.25' },
+              {
+                id: 'protected',
+                text: 'Protected announcement',
+                height: '18px',
+                lineHeight: '1.5',
+              },
+              { id: 'worsened', text: 'Registration details', height: '12px', lineHeight: '1' },
+            ].map(({ id, text, height, lineHeight }) => ({
+              id: `${id}-clipping-card`,
+              type: 'section',
+              locked: id === 'protected',
+              style: {
+                width: id === 'protected' ? '100%' : '270px',
+                height,
+                overflow: 'hidden',
+                padding: '0',
+                'background-color': '#f2e5c6',
+              },
+              children: [
+                {
+                  id: `${id}-copy`,
+                  type: 'text',
+                  tagName: 'p',
+                  content: text,
+                  style: {
+                    'font-family': 'monospace',
+                    'font-size': '20px',
+                    'line-height': lineHeight,
+                    margin: '0',
+                  },
+                },
+              ],
+            })),
+            {
+              id: 'nested-reading-scroll',
+              type: 'section',
+              style: { height: '40px', overflow: 'auto', 'scroll-behavior': 'smooth' },
+              children: ['First line', 'Second line', 'Third line'].map((content, index) => ({
+                id: `nested-reading-copy-${index}`,
+                type: 'text',
+                tagName: 'p',
+                content,
+                style: { margin: '0' },
+              })),
+            },
+          ],
+        })
+      })
+      await use(button(page, label('預覽', 'Preview')))
+      await use(widthControl(page))
+      await widthField(page).fill('390')
+      await widthDialog(page)
+        .getByRole('spinbutton', { name: label('高度（px）', 'Height (px)'), exact: true })
+        .fill('610')
+      await use(
+        widthDialog(page).getByRole('button', { name: label('套用', 'Apply'), exact: true }),
+      )
+      const title = label('閱讀模擬', 'Reading simulation')
+      const menu = page.getByRole('menu', { name: title, exact: true })
+      const option = (name: string) => menu.getByRole('menuitem', { name, exact: true })
+      const grayscale = label('灰階', 'Grayscale')
+      const spacing = label('文字間距測試', 'Text spacing test')
+      const review = label('檢查文字裁切', 'Review clipped text')
+      await use(button(page, title))
+      await use(option(grayscale))
+      await use(button(page, `${title} · ${grayscale}`))
+      await use(option(label('套用文字間距測試', 'Apply text spacing test')))
+      const canvasFrame = page.locator('.sigil-canvas-iframe')
+      const nested = canvasFrame.contentFrame().locator('[data-sigil-id="nested-reading-scroll"]')
+      const nestedScroll = await nested.evaluate(async (element) => {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        )
+        element.scrollTo({ top: element.scrollHeight, behavior: 'instant' })
+        return element.scrollTop
+      })
+      expect(nestedScroll).toBeGreaterThan(40)
+      await use(button(page, `${title} · ${grayscale} · ${spacing}`))
+      await use(option(review))
+      const report = page.getByRole('dialog', { name: review, exact: true })
+      const results = report.getByRole('status')
+      const retest = button(page, label('返回文字裁切檢查', 'Return to text clipping check'))
+      const edit = report.getByRole('button', {
+        name: label('編輯 Workshop opens at ten', 'Edit Workshop opens at ten'),
+        exact: true,
+      })
+      const height = page.getByLabel(label('高度', 'Height'), { exact: true })
+      const rows = report.getByRole('listitem')
+      const protectedRow = rows.filter({ hasText: 'Protected announcement' })
+      const editedRow = rows.filter({ hasText: 'Workshop opens at ten' })
+      const worsenedRow = rows.filter({ hasText: 'Registration details' })
+      const comparison = report.getByRole('checkbox', {
+        name: label('比較原始間距', 'Compare original spacing'),
+      })
+      const changes = report.getByRole('checkbox', {
+        name: label('只看新增或加重的裁切', 'Only show added or worsened clipping'),
+      })
+      await expect(rows).toHaveCount(3)
+      await expect(changes).toBeHidden()
+      await expect(
+        report.getByRole('button', {
+          name: label('編輯 Protected announcement', 'Edit Protected announcement'),
+          exact: true,
+        }),
+      ).toHaveCount(0)
+      await toggle(comparison)
+      await expect(comparison).toBeChecked()
+      await expect(editedRow).toContainText(label('測試後新增', 'Added by spacing'))
+      await expect(editedRow).toContainText(/0 → [1-9]\d* px/)
+      await expect(protectedRow).toContainText(label('原先已有裁切', 'Existing clipping'))
+      await expect(protectedRow).toContainText(/([1-9]\d*) → \1 px/)
+      await expect(worsenedRow).toContainText(label('測試後加重', 'Worsened by spacing'))
+      await expect(worsenedRow).toContainText(/[1-9]\d* → [1-9]\d* px/)
+      await use(
+        report.getByRole('button', { name: label('重新量測', 'Measure again'), exact: true }),
+      )
+      expect(await nested.evaluate((element) => element.scrollTop)).toBe(nestedScroll)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('preview-clipping-original-320.png'),
+          animations: 'disabled',
+        })
+      await toggle(changes)
+      await expect(rows).toHaveCount(2)
+      await expect(protectedRow).toHaveCount(0)
+      await use(edit)
+      await expect(report).toBeHidden()
+      await expect(height).toBeFocused()
+      await expect(height).toHaveAttribute('data-style-effective', '36px')
+      await use(retest)
+      await expect(results).toBeFocused()
+      await expect(results).toContainText(
+        label('仍有可量測的裁切', 'still has measurable clipping'),
+      )
+      await expect(changes).toBeChecked()
+      await expect(rows).toHaveCount(2)
+
+      await use(edit)
+      await expect(height).toBeFocused()
+      await height.fill('80px')
+      await height.press('Enter')
+      if (!touch) await use(button(page, '平板'))
+      await use(retest)
+      await expect(results).toBeFocused()
+      await expect(results).toContainText(label('已不在裁切清單中', 'no longer listed as clipped'))
+      await expect(changes).toBeChecked()
+      await expect(rows).toHaveCount(1)
+      await expect(worsenedRow).toBeVisible()
+      await toggle(changes)
+      await expect(rows).toHaveCount(2)
+      await expect(protectedRow).toBeVisible()
+      await expect(edit).toHaveCount(0)
+      await expect(canvasFrame).toHaveCSS('filter', 'grayscale(1)')
+      await expect
+        .poll(() =>
+          canvasFrame.evaluate((el: HTMLIFrameElement) => [
+            el.contentWindow!.innerWidth,
+            el.contentWindow!.innerHeight,
+          ]),
+        )
+        .toEqual([390, 610])
+      await use(report.getByRole('button', { name: label('關閉', 'Close'), exact: true }))
+      await use(button(page, `${title} · ${grayscale} · ${spacing}`))
+      await use(option(review))
+      await expect(comparison).toBeChecked()
+      await expect(changes).not.toBeChecked()
+      await use(report.getByRole('button', { name: label('關閉', 'Close'), exact: true }))
+      await use(button(page, `${title} · ${grayscale} · ${spacing}`))
+      await use(option(label('還原文字間距', 'Restore text spacing')))
+      await use(button(page, `${title} · ${grayscale}`))
+      await use(option(label('套用文字間距測試', 'Apply text spacing test')))
+      await use(button(page, `${title} · ${grayscale} · ${spacing}`))
+      await use(option(review))
+      await expect(comparison).not.toBeChecked()
+      await expect(changes).toBeHidden()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '觸控預覽網址' : '鍵盤預覽網址', () => {
+    test.use({
+      hasTouch: touch,
+      viewport: { width: touch ? 320 : 1360, height: touch ? 640 : 740 },
+    })
+    test('核對跨頁網址後可以複製或另開分頁並回到連結', async ({ page, context }, info) => {
+      const errors = await prepareDemo(page)
+      const published = 'https://published.example'
+      const external = published + '/tickets?event=' + 'a'.repeat(180)
+      const requests: string[] = []
+      await context.route(published + '/**', (route) => {
+        requests.push(route.request().url())
+        return route.fulfill({ contentType: 'text/plain', body: 'Published destination' })
+      })
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            writeText: async (text: string) => (document.documentElement.dataset.copied = text),
+          },
+        })
+      })
+      await page.goto('/fixtures/viewport-sdk.html?sections&preview-published-page')
+      await page.evaluate((external) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'intro-space', type: 'section', style: { height: '720px' } },
+            ...[
+              { content: 'Tickets', href: external },
+              { content: 'Schedule', href: '/schedule' },
+              { content: 'Contact', href: 'mailto:team@example.org' },
+            ].map(({ content, href }, index) => ({
+              id: 'check-destination-' + index,
+              type: 'text',
+              tagName: 'a',
+              content,
+              attributes: { href },
+              style: { display: 'block', padding: '12px' },
+            })),
+            { id: 'after-links', type: 'section', style: { height: '720px' } },
+          ],
+        })
+      }, external)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, 'Preview'))
+      const frame = content(page)
+      const link = (name: string) => frame.getByRole('link', { name, exact: true })
+      const tickets = link('Tickets')
+      await tickets.scrollIntoViewIfNeeded()
+      const savedPosition = (await pageScroll(page)).offset
+      const canvas = await page.locator('.sigil-canvas-iframe').elementHandle()
+      const group = page.getByRole('group', { name: 'Preview link address', exact: true })
+      const copy = group.getByRole('button', { name: 'Copy address', exact: true })
+      const open = group.getByRole('link', { name: 'Open in new tab', exact: true })
+      const details = group.getByRole('button', { name: 'Address details', exact: true })
+      const addresses = group.getByRole('region', { name: 'Address details', exact: true })
+      await use(tickets)
+      await expect(copy).toBeFocused()
+      await expect(group).toContainText('Tickets')
+      await expect(open).toHaveAttribute('href', external)
+      expect(requests).toEqual([])
+      await expect(addresses).toBeHidden()
+      await expect(group.locator('.sigil-preview-link-details bdi').last()).toContainText('…')
+      await use(details)
+      await expect(details).toHaveAttribute('aria-expanded', 'true')
+      await expect(addresses).toContainText(external)
+      await expect(tickets).toBeInViewport({ ratio: 1 })
+      await expect(addresses.getByRole('button', { name: 'Copy original path' })).toHaveCount(0)
+      if (touch) {
+        expect((await details.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await use(details)
+      } else await details.press('Escape')
+      await expect(details).toHaveAttribute('aria-expanded', 'false')
+      await expect(addresses).toBeHidden()
+      await use(copy)
+      await expect(group.getByRole('status')).toHaveText('Address copied')
+      await expect(page.locator('html')).toHaveAttribute('data-copied', external)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('preview-link-address-320.png') })
+
+      const [popup] = await Promise.all([
+        context.waitForEvent('page', { timeout: 8000 }),
+        use(open),
+      ])
+      await expect(popup.locator('body')).toHaveText('Published destination')
+      await expect(popup).toHaveURL(external)
+      expect(await popup.evaluate(() => window.opener === null)).toBe(true)
+      await popup.close()
+      expect(requests).toEqual([external])
+      if (touch) await use(group.getByRole('button', { name: 'Return to link', exact: true }))
+      else await page.keyboard.press('Escape')
+      await expect(group).toBeHidden()
+      await expect(tickets).toBeFocused()
+      await expect.poll(async () => (await pageScroll(page)).offset).toBe(savedPosition)
+      expect(await canvas!.evaluate((el) => el.isConnected)).toBe(true)
+
+      const schedule = link('Schedule')
+      await use(schedule)
+      await expect(open).toHaveAttribute('href', published + '/schedule')
+      await expect(group).toContainText(published + '/schedule')
+      await use(copy)
+      await expect(page.locator('html')).toHaveAttribute('data-copied', published + '/schedule')
+      await use(details)
+      await expect(addresses).toContainText('Original path')
+      await expect(addresses).toContainText('/schedule')
+      const original = addresses.getByRole('button', { name: 'Copy original path', exact: true })
+      if (touch) expect((await original.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await use(original)
+      await expect(group.getByRole('status')).toHaveText('Original path copied')
+      await expect(page.locator('html')).toHaveAttribute('data-copied', '/schedule')
+      await expect(schedule).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('preview-link-address-details-320.png') })
+      }
+      await use(group.getByRole('button', { name: 'Return to link' }))
+      await use(link('Contact'))
+      await expect(open).toHaveCount(0)
+      await expect(details).toHaveCount(0)
+      await expect(group).toContainText('mailto:team@example.org')
+      await use(group.getByRole('button', { name: 'Edit link', exact: true }))
+      await expect(group).toBeHidden()
+      await expect(page.getByRole('textbox', { name: 'Email address', exact: true })).toBeFocused()
+      await use(button(page, 'Resume preview'))
+      await expect(link('Contact')).toBeFocused()
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 test('SDK fixes a missing preview destination and returns to the source at the same width', async ({
   page,
@@ -737,7 +1426,7 @@ test('SDK fixes a missing preview destination and returns to the source at the s
     })
   })
   await widthControl(page).press('Enter')
-  const width = widthDialog(page).getByRole('spinbutton')
+  const width = widthField(page)
   await width.fill('375')
   await width.press('Enter')
   await button(page, 'Preview').press('Enter')
@@ -867,7 +1556,7 @@ test.describe('Studio touch link repair', () => {
     const frame = content(page)
     const source = frame.getByRole('link', { name: '查看場次', exact: true })
     await widthControl(page).tap()
-    const width = widthDialog(page).getByRole('spinbutton')
+    const width = widthField(page)
     await width.fill('350')
     await width.press('Enter')
     await button(page, '預覽').tap()
@@ -1145,7 +1834,7 @@ test('Studio 可沿預覽歷程返回與前進，新跳轉會取代原有的前�
 
 test.describe('320px 預覽前進', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
-  test('窄版返回再前進可恢復最後閱讀的摺疊區，切換寬度會清除歷程', async ({
+  test('窄版返回再前進可恢復最後閱讀的摺疊區，切換寬度後仍可接續', async ({
     page,
     browserName,
   }, info) => {
@@ -1199,9 +1888,6 @@ test.describe('320px 預覽前進', () => {
     const times = frame.locator('#times')
     const registration = frame.locator('#registration')
     const contacts = frame.locator('#contacts')
-    // Firefox touch emulation sends touchend without click on the toolbar after an iframe tap.
-    const activateToolbar = (control: typeof back) =>
-      browserName === 'firefox' ? control.press('Enter') : control.tap()
     const scrollY = () =>
       frame.locator('html').evaluate((el) => el.ownerDocument.defaultView!.scrollY)
     await guide.tap()
@@ -1211,7 +1897,7 @@ test.describe('320px 預覽前進', () => {
     await expect(registration).not.toHaveAttribute('open')
     const reading = await scrollY()
     expect(reading).toBeGreaterThan(300)
-    await activateToolbar(back)
+    await back.tap()
     await expect(guide).toBeFocused()
     await expect(times).toHaveAttribute('open')
     await expect(contacts).not.toHaveAttribute('open')
@@ -1226,15 +1912,15 @@ test.describe('320px 預覽前進', () => {
         body: await page.screenshot(),
         contentType: 'image/png',
       })
-    await activateToolbar(forward)
+    await forward.tap()
     await expect(times).not.toHaveAttribute('open')
     await expect(contacts).toHaveAttribute('open')
     await expect.poll(scrollY).toBe(reading)
     await expect(forward).toBeDisabled()
-    await activateToolbar(back)
+    await back.tap()
     await expect(forward).toBeEnabled()
     const pick = button(page, 'Pick a component to edit')
-    await pick.press('Enter')
+    await pick.tap()
     const guideBounds = (await guide.boundingBox())!
     const x = guideBounds.x + guideBounds.width / 2
     const y = guideBounds.y + guideBounds.height / 2
@@ -1256,17 +1942,22 @@ test.describe('320px 預覽前進', () => {
     })
     await button(page, 'Resume preview').press('Enter')
     await expect(forward).toBeEnabled()
-    await activateToolbar(forward)
+    await forward.tap()
     await expect(registration).toHaveAttribute('open')
     await expect(contacts).not.toHaveAttribute('open')
     await expect(times).not.toHaveAttribute('open')
-    await activateToolbar(back)
+    await back.tap()
     await expect(forward).toBeEnabled()
-    await activateToolbar(widthControl(page))
-    const field = widthDialog(page).getByRole('spinbutton')
+    await widthControl(page).tap()
+    const field = widthDialog(page).getByRole('spinbutton', { name: 'Width (px)', exact: true })
     await field.fill('500')
     await field.press('Enter')
+    await expect(widthControl(page)).toHaveText('500 px')
     await expect(back).toBeDisabled()
+    await expect(forward).toBeEnabled()
+    await forward.tap()
+    await expect(registration).toHaveAttribute('open')
+    await expect(contacts).not.toHaveAttribute('open')
     await expect(forward).toBeDisabled()
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     expect(errors).toEqual([])
@@ -1385,7 +2076,7 @@ test('手機專注預覽可直接指定寬度，關閉數值視窗與離開頁�
   const width = widthControl(page)
   await expect(width).toBeInViewport({ ratio: 1 })
   await width.click()
-  const field = widthDialog(page).getByRole('spinbutton')
+  const field = widthField(page)
   await field.fill('481')
   await field.press('Enter')
   await expect.poll(() => canvasWidth(page)).toBe(481)
@@ -1436,7 +2127,7 @@ test('有區塊庫的嵌入版在預覽與調整宿主大小期間沿用同一�
   await expect(blocks).toBeHidden()
   await expect.poll(() => canvasWidth(page)).toBeGreaterThan(editWidth + 350)
   await widthControl(page).click()
-  const field = widthDialog(page).getByRole('spinbutton')
+  const field = widthField(page)
   await field.fill('600')
   await field.press('Enter')
   await expect.poll(() => canvasWidth(page)).toBe(600)

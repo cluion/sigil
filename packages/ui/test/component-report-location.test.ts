@@ -5,7 +5,15 @@ import {
   repeatedComponentLocations,
   reportLocationText,
 } from '../src/component-report-location.js'
-import { compareTextWrapping, renderTextWrapReport } from '../src/device-compare-wrap-report.js'
+import {
+  compareTextWrapping,
+  renderTextWrapReport,
+  type TextWrapPane,
+} from '../src/device-compare-wrap-report.js'
+import {
+  createLayoutIssueMarks,
+  layoutIssueReviewLabels,
+} from '../src/device-compare-issue-marks.js'
 import { parseViewportSearch } from '../src/device-compare-viewport-search.js'
 import { indexLayerSections } from '../src/layer-section.js'
 import { createPageTextLocations } from '../src/page-text-locations.js'
@@ -107,6 +115,53 @@ describe('component paths in layout reports', () => {
       /\tComponent path\tFirst viewport height \(px\)\tSecond viewport height \(px\)$/,
     )
     expect(rows.filter((row) => row.endsWith('\tEvening\t350\t650'))).toHaveLength(2)
+  })
+
+  it('keeps text review progress across auto-height changes and reopens changed text', () => {
+    const marks = createLayoutIssueMarks()
+    const mount = document.createElement('div')
+    const first: TextWrapPane = {
+      label: 'Desktop · 1024 px',
+      device: 'Desktop',
+      width: 1024,
+      height: 659,
+      measurements: [{ id: 'guide', name: 'Guide', text: 'Meeting at ten', lines: 1 }],
+    }
+    const second: TextWrapPane = {
+      label: 'Mobile · 375 px',
+      device: 'Mobile',
+      width: 375,
+      height: 659,
+      measurements: [{ id: 'guide', name: 'Guide', text: 'Meeting at ten', lines: 2 }],
+    }
+    const render = (panes: readonly TextWrapPane[]) =>
+      renderTextWrapReport({
+        mount,
+        i18n: createI18n({ zh: {}, en: {} }, 'en'),
+        searchTerms: parseViewportSearch(''),
+        comparison: compareTextWrapping(panes),
+        reviewProgress: {
+          marks,
+          filter: 'all',
+          label: (key) => layoutIssueReviewLabels[key][1],
+          onToggle() {},
+        },
+      })
+    render([first, second])
+    const mark = mount.querySelector<HTMLButtonElement>('button[aria-label="Mark Guide reviewed"]')
+    expect(mark).not.toBeNull()
+    mark?.click()
+    const resized = render([{ ...second, height: 660 }, first])
+    expect(resized.reviewCounts).toEqual({ all: 1, pending: 0, reviewed: 1 })
+    expect(resized.download?.()).toContain('Meeting at ten')
+    expect(resized.copyText?.('')).toContain('Reviewed')
+    expect(render([{ ...second, fixedHeight: 660 }, first]).reviewCounts?.reviewed).toBe(0)
+
+    const changed = {
+      ...second,
+      measurements: second.measurements.map((item) => ({ ...item, text: 'Meeting at noon' })),
+    }
+    expect(render([first, changed]).reviewCounts).toEqual({ all: 1, pending: 1, reviewed: 0 })
   })
 })
 

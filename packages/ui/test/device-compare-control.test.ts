@@ -26,7 +26,7 @@ const saved: DeviceCompareReturnState = {
   ],
 }
 
-async function setup() {
+async function setup(viewportWidthPinStorageKey?: string | false) {
   const host = document.createElement('div')
   document.body.append(host)
   const trigger = document.createElement('button')
@@ -42,7 +42,10 @@ async function setup() {
       },
     },
   })
-  const canvas = createCanvas(engine, mount, { onModeChange: (mode) => control.setMode(mode) })
+  const canvas = createCanvas(engine, mount, {
+    viewportWidthPinStorageKey,
+    onModeChange: (mode) => control.setMode(mode),
+  })
   const onError = vi.fn(),
     beforeEdit = vi.fn(),
     onEdit = vi.fn()
@@ -86,6 +89,54 @@ async function setup() {
 }
 
 describe('returning to device comparison', () => {
+  it('consumes a paused preview once after a round trip through editing', async () => {
+    const { canvas, engine, control, trigger, sessions } = await setup()
+    canvas.setMode('preview')
+    control.open(trigger)
+    await vi.dynamicImportSettled()
+    const first = sessions[0]!
+    first.close()
+    const paused = {
+      rootId: saved.rootId,
+      fit: saved.fit,
+      panes: saved.panes,
+      readingPane: 1 as const,
+    }
+    first.options.onPause!(paused)
+
+    canvas.setMode('edit')
+    expect(control.returnButton.hidden).toBe(true)
+    engine.update('heading', { content: 'After editing' })
+    canvas.setMode('preview')
+    control.open(trigger)
+    const resumed = sessions[1]!
+    expect(resumed.options.pausedView).toBe(paused)
+    expect(resumed.options.returnState).toBeUndefined()
+    resumed.close()
+
+    control.open(trigger)
+    expect(sessions[2]!.options.pausedView).toBeUndefined()
+  })
+
+  it('uses the same session-only viewport shortcuts in single preview and comparison', async () => {
+    const { canvas, control, trigger, sessions } = await setup(false)
+    const shortcuts = canvas.viewportSizeShortcuts!
+    expect(shortcuts.add({ width: 390, height: 844 }, 'Tall phone')).toEqual({
+      status: 'saved',
+      persisted: false,
+    })
+    canvas.setMode('preview')
+    control.open(trigger)
+    await vi.dynamicImportSettled()
+    const shared = sessions[0]!.options.viewportSizeShortcuts
+    expect(shared).toBe(shortcuts)
+    expect(shared?.add({ width: 390, height: 667 }, 'Short phone')).toEqual({
+      status: 'saved',
+      persisted: false,
+    })
+    expect(shortcuts.list().map(({ name }) => name)).toEqual(['Short phone', 'Tall phone'])
+  })
+
   it('keeps the latest two pane positions when browsing from edit mode and reselecting a different device', async () => {
     const { canvas, engine, control, trigger, sessions, pick, beforeEdit, onEdit } = await setup()
     expect(control.returnButton.hidden).toBe(true)

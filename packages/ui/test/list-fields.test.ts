@@ -91,6 +91,38 @@ describe.each([
     expect(ui.format().value).toBe('ul')
     expect(ui.engine.canUndo()).toBe(false)
   })
+  it('nests a selected item atomically and removes an unused generated list when promoting it', () => {
+    const ui = setup()
+    ui.engine.select('two')
+    ui.button('降一層').click()
+    const nested = ui.current().children![0]!.children![0]!
+    expect(nested).toMatchObject({ tagName: 'ul', children: [ui.list.children![1]] })
+    expect(ui.engine.getSelection()).toBe('two')
+    expect(document.activeElement).toBe(ui.button('升一層'))
+    ui.button('升一層').click()
+    expect(ui.current()).toEqual(ui.list)
+    expect(ui.engine.getSelection()).toBe('two')
+    ui.engine.undo()
+    expect(ui.current().children![0]!.children).toEqual([nested])
+    ui.engine.undo()
+    expect(ui.current()).toEqual(ui.list)
+    expect(ui.engine.canUndo()).toBe(false)
+  })
+  it('keeps the structure intact when another item contains an embedded editor', () => {
+    const ui = setup([
+      item('one'),
+      item('two'),
+      {
+        ...item('three'),
+        children: [{ id: 'frame', type: 'section', tagName: 'iframe' }],
+      },
+    ])
+    ui.engine.select('two')
+    expect(ui.box.querySelector<HTMLElement>('.sigil-list-depth')?.hidden).toBe(true)
+    expect(ui.button('降一層').disabled).toBe(true)
+    expect(ui.current()).toEqual(ui.list)
+    expect(ui.engine.canUndo()).toBe(false)
+  })
   it('pastes multiple literal items into an empty list with one undo and keeps the draft through locale and history changes', () => {
     const ui = setup([])
     const draft = ui.draft()
@@ -152,6 +184,32 @@ describe.each([
     expect(document.activeElement).toBe(ui.button('新的第二項'))
     expect(revealed).toEqual(['two', 'items'])
     expect(ui.draft().value).toBe('保留中的草稿')
+  })
+  it('follows the current search, skips locked results and returns focus to the search when a name changes', () => {
+    const ui = setup([
+      item('one', '報到甲'),
+      item('other', '準備材料'),
+      { ...item('locked', '報到乙'), locked: true },
+      item('four', '報到丙'),
+      ...Array.from({ length: 40 }, (_, i) => item(`unrelated-${i}`)),
+    ])
+    const search = ui.box.querySelector<HTMLInputElement>('input[type=search]')!
+    setValue(search, '報到')
+    ui.button('報到甲').click()
+    expect(ui.button('上一項').disabled).toBe(true)
+    setValue(ui.text(), '第一場')
+    const before = ui.engine.getTree()
+    ui.button('下一項').click()
+    expect(ui.engine.getTree()).toBe(before)
+    expect(ui.engine.getSelection()).toBe('four')
+    expect(document.activeElement).toBe(ui.text())
+    expect(ui.text().value).toBe('報到丙')
+    setValue(ui.text(), '第三場')
+    ui.button('返回清單').click()
+    expect(ui.engine.getSelection()).toBe('items')
+    expect(search.value).toBe('報到')
+    expect(document.activeElement).toBe(search)
+    expect(ui.box.querySelectorAll('[data-list-item]')).toHaveLength(1)
   })
   it('protects locked ancestors and malformed lists, including stale controls', () => {
     const ui = setup()
@@ -236,6 +294,10 @@ describe.each([
     expect(ui.box.querySelector('[data-list-item]')?.textContent).toBe('任務 41')
     ui.button('上一頁').click()
     expect(ui.box.querySelector('[data-list-item]')?.textContent).toBe('任務 1')
+    ui.engine.select('step-4999')
+    ui.button('返回清單').click()
+    expect(document.activeElement).toBe(ui.button('任務 5000'))
+    expect(ui.button('下一頁').disabled).toBe(true)
     const search = ui.box.querySelector<HTMLInputElement>('input[type=search]')!
     setValue(search, 'step-4999')
     expect(ui.box.querySelectorAll('[data-list-item]')).toHaveLength(1)

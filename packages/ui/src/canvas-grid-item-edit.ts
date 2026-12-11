@@ -6,6 +6,12 @@ import {
 } from './canvas-grid-placement-map.js'
 import { createGridPlacementOverlap } from './canvas-grid-placement-overlap.js'
 import {
+  createGridPlacementSwap,
+  findGridSwapCandidate,
+  sameGridSlot,
+  type GridSlot,
+} from './canvas-grid-placement-swap.js'
+import {
   createLayoutStylePreview,
   keepLayoutPreviewInFrame,
   type CanvasLayoutEditorOptions,
@@ -39,6 +45,11 @@ ${gridPlacementMapCss}
 .sigil-guide-item-form [data-inherit-placement] { margin-inline-end:auto; }
 .sigil-guide-item-form [role=note] { color:var(--sigil-color-muted,#475569); }
 .sigil-guide-item-form [role=alert] { color:var(--sigil-color-danger,#b91c1c); }
+.sigil-guide-swap { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.sigil-guide-swap[hidden] { display:none; }
+.sigil-guide-swap button { min-block-size:44px; white-space:normal; }
+.sigil-guide-swap p:empty { display:none; }
+.sigil-guide-item-form[data-swapping] > :is(.sigil-guide-item-axis,.sigil-guide-item-rows,.sigil-guide-position-map) { display:none; }
 .sigil-guide-position-warning {
   padding:5px 8px; border-inline-start:3px solid #b45309; border-radius:4px;
   background:color-mix(in srgb,#b45309 13%,var(--sigil-color-surface,#fff));
@@ -117,6 +128,14 @@ const copy = {
   overlap: ['與 {names} 的範圍重疊。', 'Overlaps {names}.'],
   overlap_more: ['與 {names} 及另外 {more} 個元件重疊。', 'Overlaps {names} and {more} more.'],
   overlap_unnamed: ['未命名元件', 'unnamed component'],
+  swap_preview: ['試排與 {names} 交換', 'Preview swap with {names}'],
+  swap_back: ['只移動目前元件', 'Move only the selected component'],
+  swap_apply: ['套用交換', 'Apply swap'],
+  swap_status: ['將與 {names} 交換位置。', 'Swapping positions with {names}.'],
+  swap_unavailable: [
+    '目前無法交換位置。仍可套用原本的移動。',
+    'These positions could not be swapped. You can still apply the original move.',
+  ],
   apply: ['套用跨欄', 'Apply span'],
   cancel: ['取消', 'Cancel'],
   protected: ['跨欄由頁面樣式控制。', 'Page styles control this column span.'],
@@ -221,6 +240,17 @@ function spanPlacement(value: string | undefined) {
   if (match) return { start: Number(match[1] ?? 0), span: Number(match[2]) }
 }
 
+function gridSlot(
+  columnValue: string | undefined,
+  rowValue: string | undefined,
+  columnCount: number,
+  rowCount: number,
+): GridSlot | undefined {
+  const across = columnValue === full ? { start: 1, span: columnCount } : spanPlacement(columnValue)
+  const down = rowValue === full ? { start: 1, span: rowCount } : spanPlacement(rowValue)
+  if (across?.start && down?.start) return { [column]: across, [row]: down }
+}
+
 export function openCanvasGridItemEditor(
   options: CanvasLayoutEditorOptions,
   grid: HTMLElement,
@@ -257,6 +287,8 @@ export function openCanvasGridItemEditor(
   const axes = [columns, rows]
   const hasArea = Object.keys(draft.localStyle).some((name) => name.toLowerCase() === 'grid-area')
   let closed = false
+  let swap:
+    { plan: NonNullable<ReturnType<typeof createGridPlacementSwap>>; id: string } | undefined
   const form = doc.createElement('form')
   form.className = 'sigil-guide-item-form'
   form.setAttribute('aria-label', t('title'))
@@ -294,7 +326,7 @@ export function openCanvasGridItemEditor(
     status: overlapStatus,
     active: () =>
       !closed &&
-      !draft.comparison.showingOriginal &&
+      !showingOriginal() &&
       draft.valid() &&
       axes.some((axis) => axis.value !== axis.initial),
     describe(items) {
@@ -313,6 +345,14 @@ export function openCanvasGridItemEditor(
   const apply = doc.createElement('button')
   apply.type = 'submit'
   apply.className = 'sigil-btn sigil-btn--primary'
+  const swapActions = doc.createElement('div')
+  swapActions.className = 'sigil-guide-swap'
+  swapActions.hidden = true
+  const swapButton = doc.createElement('button')
+  swapButton.type = 'button'
+  swapButton.className = 'sigil-btn sigil-btn--ghost'
+  const swapStatus = doc.createElement('p')
+  swapActions.append(swapStatus, swapButton)
   const columnControls = controls(columns, true)
   const rowsDetails = doc.createElement('details')
   rowsDetails.className = 'sigil-guide-item-rows'
@@ -358,6 +398,7 @@ export function openCanvasGridItemEditor(
         observer?.observe(grid)
         grid.addEventListener('load', syncMap, true)
       } else stopMeasuringMap()
+      syncSwap()
       options.onPreview()
     })
   }
@@ -371,7 +412,7 @@ export function openCanvasGridItemEditor(
   form.append(columnControls.el)
   if (rowControls) form.append(rowsDetails)
   if (map) form.append(map.el)
-  form.append(overlapStatus, feedback, footer)
+  form.append(overlapStatus, swapActions, feedback, footer)
 
   function supportsMap(rowCount: number, columnCount: number) {
     return (
@@ -415,7 +456,7 @@ export function openCanvasGridItemEditor(
   }
 
   function syncMap() {
-    if (map?.el.open && draft.valid()) map.sync(mapState(true))
+    if (!swap && map?.el.open && draft.valid()) map.sync(mapState(true))
   }
 
   function stopMeasuringMap() {
@@ -549,9 +590,70 @@ export function openCanvasGridItemEditor(
     return true
   }
 
+  function showingOriginal() {
+    return swap ? !swap.plan.showing : draft.comparison.showingOriginal
+  }
+
+  function valid() {
+    return draft.valid() && (!swap || swap.plan.valid())
+  }
+
+  function swapCandidate() {
+    if (!map?.el.open || !options.engine.updateStyles || !gridNode) return
+    const columnCount = spanLimit(grid, column)
+    const rowCount = spanLimit(grid, row)
+    if (!supportsMap(rowCount, columnCount)) return
+    const current = gridSlot(columns.initial, rows.initial, columnCount, rowCount)
+    const destination = gridSlot(columns.value, rows.value, columnCount, rowCount)
+    const view = grid.ownerDocument.defaultView
+    if (
+      !view ||
+      !current ||
+      !destination ||
+      sameGridSlot(current, destination) ||
+      axes.some(
+        ({ property, protected: blocked }) =>
+          current[property].span !== destination[property].span ||
+          current[property].start + current[property].span - 1 >
+            (property === column ? columnCount : rowCount) ||
+          (blocked && current[property].start !== destination[property].start),
+      )
+    )
+      return
+    return findGridSwapCandidate({
+      grid,
+      selected: element,
+      parent: gridNode,
+      device: options.device,
+      current,
+      destination,
+      read(item) {
+        const style = view.getComputedStyle(item)
+        return gridSlot(
+          placement(style.gridColumn),
+          placement(style.gridRow),
+          columnCount,
+          rowCount,
+        )
+      },
+    })
+  }
+
+  function syncSwap() {
+    const id = swap?.id ?? swapCandidate()?.id
+    form.toggleAttribute('data-swapping', !!swap)
+    swapActions.hidden = !id
+    swapButton.disabled = showingOriginal()
+    if (!id) return
+    swapButton.textContent = swap
+      ? t('swap_back')
+      : formatLayers([id], 'swap_preview', 'swap_preview')
+    swapStatus.textContent = swap ? formatLayers([id], 'swap_status', 'swap_status') : ''
+  }
+
   function stage(changes: PlacementChanges) {
-    if (!draft.valid()) return close()
-    if (draft.comparison.showingOriginal) return
+    if (!valid()) return close()
+    if (showingOriginal()) return
     const updates = axes.flatMap((axis) => {
       const value = changes[axis.property]
       return value ? [{ axis, value, before: axis.value }] : []
@@ -565,6 +667,8 @@ export function openCanvasGridItemEditor(
         if (!available(axis, value)) return report('unavailable')
       }
     }
+    swap?.plan.restore()
+    swap = undefined
     for (const { axis, value } of updates) axis.value = value
     if (!showPlacement()) {
       for (const { axis, before } of updates) axis.value = before
@@ -581,22 +685,27 @@ export function openCanvasGridItemEditor(
     options.onPreview()
   }
 
-  function report(error?: keyof typeof copy) {
+  function report(error?: keyof typeof copy, allowMove = false) {
     const rowsChanged = rows.value !== rows.initial
     feedback.hidden = !error
     feedback.textContent = error ? t(error) : ''
-    apply.disabled = !!error || (!rowsChanged && columns.value === columns.initial)
-    apply.textContent = t(rowsChanged ? 'placement_apply' : 'apply')
+    apply.disabled =
+      (!!error && !allowMove) ||
+      showingOriginal() ||
+      (!swap && !rowsChanged && columns.value === columns.initial)
+    apply.textContent = t(swap ? 'swap_apply' : rowsChanged ? 'placement_apply' : 'apply')
     columnControls.sync()
     rowControls?.sync()
     syncMap()
     overlap.refresh()
+    syncSwap()
   }
   function close(restoreFocus = false) {
     if (closed) return
     closed = true
     stopMeasuringMap()
     overlap.destroy()
+    swap?.plan.restore()
     draft?.destroy()
     form.remove()
     options.onClose(restoreFocus)
@@ -608,10 +717,55 @@ export function openCanvasGridItemEditor(
     close(true)
   })
   cancel.addEventListener('click', () => close(true))
+  swapButton.addEventListener('click', () => {
+    if (!valid()) return close()
+    if (showingOriginal()) return
+    let error: keyof typeof copy | undefined
+    if (swap) {
+      swap.plan.restore()
+      swap = undefined
+      showPlacement()
+    } else {
+      const candidate = swapCandidate()
+      if (!candidate) return report()
+      const { selected, sibling, id } = candidate
+      const allowed = () =>
+        [selected, sibling].every(({ values }) =>
+          axes.every((axis) => {
+            const value = values[axis.property]
+            return !value || (accepts(axis.property, value) && available(axis, value))
+          }),
+        )
+      draft.show({})
+      const plan = createGridPlacementSwap(options, grid, [selected, sibling], allowed)
+      if (plan?.show()) swap = { plan, id }
+      else {
+        showPlacement()
+        error = 'swap_unavailable'
+      }
+    }
+    report(error, true)
+    keepLayoutPreviewInFrame(element)
+    options.onPreview()
+  })
   form.addEventListener('submit', (event) => {
     event.preventDefault()
-    if (apply.disabled || draft.comparison.showingOriginal) return
-    if (!draft.valid()) return close()
+    if (apply.disabled || showingOriginal()) return
+    if (!valid()) return close()
+    if (swap) {
+      try {
+        if (swap.plan.apply()) return close(true)
+      } catch {
+        // The regular placement can still be reviewed independently.
+      }
+      swap.plan.restore()
+      swap = undefined
+      if (!draft.valid()) return close()
+      showPlacement()
+      report('swap_unavailable', true)
+      options.onPreview()
+      return
+    }
     const { inherited, changes, scope } = pending()
     for (const axis of axes) {
       const value = changes[axis.property]
@@ -641,14 +795,26 @@ export function openCanvasGridItemEditor(
   focus?.focus({ preventScroll: true })
   return {
     form,
-    valid: draft.valid,
+    valid,
     close,
     comparison: {
-      available: draft.comparison.available,
+      available: () => !!swap || draft.comparison.available(),
       get showingOriginal() {
-        return draft.comparison.showingOriginal
+        return showingOriginal()
       },
       toggle() {
+        if (swap) {
+          if (!valid()) return false
+          if (swap.plan.showing) swap.plan.restore()
+          else if (!swap.plan.show()) {
+            swap = undefined
+            showPlacement()
+            report('swap_unavailable', true)
+            return true
+          }
+          report()
+          return true
+        }
         const toggled = draft.comparison.toggle()
         if (toggled) {
           syncMap()

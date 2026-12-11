@@ -1,5 +1,9 @@
 export { toHTML, toHTMLParts } from './to-html.js'
-export { DATA_TABLE_READER_CSS } from './data-table-style.js'
+export {
+  DATA_TABLE_FIXED_HEADER_SELECTOR,
+  DATA_TABLE_READER_CSS,
+  DATA_TABLE_SCROLL_HEIGHTS,
+} from './data-table-style.js'
 export {
   INTERACTION_FEEDBACK_ATTRIBUTE,
   INTERACTION_FEEDBACK_CSS,

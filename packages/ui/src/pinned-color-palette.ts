@@ -1,10 +1,20 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import { colorPinTransferStyles, createColorPinTransfer } from './color-pin-transfer.js'
 import { describeColorPin, MAX_COLOR_PIN_NAME_LENGTH, type ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
+import { normalizeSearchText } from './search-excerpt.js'
 
 const copy = {
   title: ['已釘選色彩', 'Pinned colors'],
+  recent: ['最近使用色彩', 'Recently used colors'],
+  reuse: ['重用色彩 {color}', 'Reuse color {color}'],
   empty: ['輸入新色值後，即可將它釘選。', 'Enter a new color value to pin it.'],
+  manageEmpty: ['尚未釘選色彩。', 'No pinned swatches yet.'],
+  search: ['搜尋已釘選色彩', 'Search pinned swatches'],
+  matches: ['顯示 {count} / {total} 色', '{count} of {total} swatches'],
+  noMatches: ['找不到相符的色票名稱或色值。', 'No swatch names or colors match.'],
+  newColor: ['新增 CSS 色值', 'New CSS color'],
+  copy: ['複製色值 {color}', 'Copy color {color}'],
   pin: ['釘選目前色彩', 'Pin current color'],
   name: ['命名色票 {color}', 'Name swatch {color}'],
   name_field: ['{color} 的色票名稱', 'Swatch name for {color}'],
@@ -33,7 +43,8 @@ const copy = {
 
 const css = `
 .sigil-color-pins {display:grid;gap:6px;padding:4px 0 6px;min-inline-size:0;}
-.sigil-color-pins [hidden] {display:none;}
+.sigil-color-pins[hidden],.sigil-color-pins [hidden] {display:none;}
+.sigil-color-pins + .sigil-color-pins:not([hidden]) {margin-block-start:6px;}
 .sigil-color-pins p {margin:0;overflow-wrap:anywhere;}
 .sigil-color-pins-list {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,15rem),1fr));gap:6px;
   max-block-size:9rem;overflow:auto;overscroll-behavior:contain;padding:3px;}
@@ -41,6 +52,8 @@ const css = `
 .sigil-color-pins button.sigil-color-pin {min-block-size:44px;min-inline-size:0;max-inline-size:100%;text-align:start;
   overflow-wrap:anywhere;white-space:normal;}
 .sigil-color-pins button.sigil-color-pin-choice {display:flex;align-items:center;gap:7px;}
+.sigil-color-recent-list {display:flex;gap:6px;overflow-x:auto;scrollbar-width:thin;padding:3px;}
+.sigil-color-recent-list > button {flex:none;}
 .sigil-color-pin-label {display:grid;min-inline-size:0;line-height:1.35;}
 .sigil-color-pin-label small,.sigil-color-pin-editor small {color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
 .sigil-color-pins-empty {color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
@@ -55,6 +68,10 @@ const css = `
 .sigil-color-pins button:focus-visible {outline:2px solid var(--sigil-color-focus,#4338ca);outline-offset:1px;}
 .sigil-color-pin-add {justify-self:start;}
 .sigil-color-pin-announcement {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
+.sigil-color-pin-manager .sigil-color-pins-list {max-block-size:min(16rem,38dvh);}
+.sigil-color-pin-manager-field:not([hidden]) {display:grid;gap:4px;min-inline-size:0;}
+.sigil-color-pin-manager-field input {inline-size:100%;min-inline-size:0;}
+.sigil-color-pin-manager-field [role=status]:empty {display:none;}
 `
 
 export function createPinnedColorPalette(
@@ -64,21 +81,48 @@ export function createPinnedColorPalette(
     i18n?: I18n
     accepts?: (value: string) => boolean
     showEmpty?: boolean
+    manage?: boolean
     choose(value: string): void
   },
 ) {
   const doc = trigger.ownerDocument
   const element = doc.createElement('div')
-  element.className = 'sigil-color-pins'
-  element.setAttribute('role', 'group')
+  element.classList.toggle('sigil-color-pin-manager', !!opts.manage)
+  const pinGroup = doc.createElement('div')
+  pinGroup.className = 'sigil-color-pins'
+  pinGroup.setAttribute('role', 'group')
+  const recentGroup = doc.createElement('div')
+  recentGroup.className = 'sigil-color-pins'
+  recentGroup.setAttribute('role', 'group')
+  recentGroup.hidden = true
+  const recentTitle = doc.createElement('strong')
+  const recentList = doc.createElement('div')
+  recentList.className = 'sigil-color-recent-list'
+  recentGroup.append(recentTitle, recentList)
   const style = doc.createElement('style')
-  style.textContent = css
+  style.textContent = css + colorPinTransferStyles
   const title = doc.createElement('strong')
   const list = doc.createElement('div')
   list.className = 'sigil-color-pins-list'
   const empty = doc.createElement('p')
   empty.className = 'sigil-color-pins-empty'
   const pin = button('sigil-color-pin-add')
+  const manager = opts.manage
+    ? {
+        search: managerField('search', 'search'),
+        add: managerField('text', 'newColor'),
+        count: doc.createElement('p'),
+      }
+    : undefined
+  if (manager) {
+    manager.add.input.placeholder = '#245c6f'
+    manager.count.setAttribute('role', 'status')
+    manager.search.element.append(manager.count)
+  }
+  const transfer = createColorPinTransfer(doc, pins, opts.i18n, createSample)
+  const tools = doc.createElement('div')
+  tools.className = 'sigil-color-pin-tools'
+  tools.append(pin, transfer.toggle)
   const status = doc.createElement('p')
   status.id = 'sigil-color-pin-status-' + createId()
   status.className = 'sigil-color-pin-announcement'
@@ -104,17 +148,24 @@ export function createPinnedColorPalette(
   const save = button('sigil-color-pin-save-name')
   actions.append(cancel, save)
   editor.append(nameLabel, nameInput, hint, actions)
-  element.append(style, title, list, empty, editor, pin, status)
+  pinGroup.append(title)
+  if (manager) pinGroup.append(manager.search.element)
+  pinGroup.append(list, empty, editor)
+  if (manager) pinGroup.append(manager.add.element)
+  pinGroup.append(tools, transfer.panel, status)
+  element.append(style, pinGroup, recentGroup)
   let raw = ''
   let open = false
   let renderedLocale = ''
   let editing: { key: string; value: string } | undefined
+  let recentRows: { key: string; choose: HTMLButtonElement }[] = []
   let rows: {
     item: HTMLElement
     choose: HTMLButtonElement
     rename: HTMLButtonElement
     remove: HTMLButtonElement
     key: string
+    searchText: string
   }[] = []
 
   function locale() {
@@ -138,6 +189,29 @@ export function createPinnedColorPalette(
     return control
   }
 
+  function managerField(type: string, caption: 'search' | 'newColor') {
+    const element = doc.createElement('div')
+    element.className = 'sigil-color-pin-manager-field'
+    const label = doc.createElement('label')
+    const input = doc.createElement('input')
+    input.type = type
+    input.id = 'sigil-pin-field-' + createId()
+    input.className = 'sigil-input'
+    input.autocomplete = 'off'
+    input.spellcheck = false
+    label.htmlFor = input.id
+    element.append(label, input)
+    return { element, label, input, caption }
+  }
+
+  function createSample(value: string) {
+    const sample = doc.createElement('span')
+    sample.className = 'sigil-color-pin-sample'
+    sample.style.setProperty('--sigil-pinned-color', value)
+    sample.setAttribute('aria-hidden', 'true')
+    return sample
+  }
+
   function report(message: string, announceOnly = false) {
     status.textContent = message
     status.classList.toggle('sigil-color-pin-announcement', announceOnly || !message)
@@ -149,13 +223,40 @@ export function createPinnedColorPalette(
     pin.textContent = t('pin')
     pin.hidden = pinned
     pin.disabled = !current || pinned || opts.accepts?.(current.value) === false
-    for (const row of rows)
-      row.choose.setAttribute('aria-pressed', String(row.key === current?.key))
+    if (!manager) {
+      for (const row of [...rows, ...recentRows])
+        row.choose.setAttribute('aria-pressed', String(row.key === current?.key))
+    }
   }
 
   function orient(destination?: HTMLButtonElement) {
-    const next = destination && !destination.disabled ? destination : pin.disabled ? trigger : pin
+    const fallback =
+      manager && manager.search.input.value.trim()
+        ? manager.search.input
+        : (manager?.add.input ?? (pin.disabled ? trigger : pin))
+    const next =
+      destination && !destination.disabled && !destination.closest('[hidden]')
+        ? destination
+        : fallback
     next.focus()
+  }
+
+  function filterRows() {
+    if (!manager) return
+    const terms = normalizeSearchText(manager.search.input.value).split(' ').filter(Boolean)
+    let count = 0
+    for (const { item, searchText } of rows) {
+      item.hidden = !terms.every((term) => searchText.includes(term))
+      if (!item.hidden) count++
+    }
+    list.hidden = count === 0
+    manager.search.element.hidden = !rows.length && !terms.length
+    const message = terms.length
+      ? count
+        ? t('matches').replace('{count}', String(count)).replace('{total}', String(rows.length))
+        : t('noMatches')
+      : ''
+    if (manager.count.textContent !== message) manager.count.textContent = message
   }
 
   function syncNameEditor() {
@@ -196,7 +297,7 @@ export function createPinnedColorPalette(
       nameInput.setAttribute('aria-invalid', 'true')
       nameInput.focus()
     }
-    report(result === 'saved' ? t('name_saved') : t(result), result === 'saved')
+    report(result === 'saved' ? t('name_saved') : t(result), result === 'saved' && !manager)
   }
 
   function render() {
@@ -208,11 +309,7 @@ export function createPinnedColorPalette(
       item.className = 'sigil-color-pins-item'
       const choose = button('sigil-color-pin-choice')
       choose.disabled = opts.accepts?.(value) === false
-      const sample = doc.createElement('span')
-      sample.className = 'sigil-color-pin-sample'
-      sample.style.setProperty('--sigil-pinned-color', value)
-      sample.setAttribute('aria-hidden', 'true')
-      choose.append(sample)
+      choose.append(createSample(value))
       const swatch = name ? `${name} · ${value}` : value
       if (name) {
         const label = doc.createElement('span')
@@ -223,6 +320,7 @@ export function createPinnedColorPalette(
         choose.append(label)
         choose.setAttribute('aria-label', swatch)
       } else choose.append(value)
+      if (manager) choose.setAttribute('aria-label', withColor('copy', swatch))
       choose.addEventListener('click', () => opts.choose(value))
       const rename = button('sigil-color-pin-rename')
       rename.textContent = '✎'
@@ -236,25 +334,42 @@ export function createPinnedColorPalette(
       remove.setAttribute('aria-label', removeLabel)
       remove.title = removeLabel
       remove.addEventListener('click', () => {
+        const position = manager
+          ? rows.filter((row) => !row.item.hidden).findIndex((row) => row.key === key)
+          : index
         const result = pins.unpin(value)
-        report(result === 'saved' ? withColor('removed', value) : t(result), result === 'saved')
+        report(
+          result === 'saved' ? withColor('removed', value) : t(result),
+          result === 'saved' && !manager,
+        )
         if (result === 'saved') {
           if (editing?.key === key) endRename(false)
-          orient(rows[Math.min(index, rows.length - 1)]?.remove)
+          const visible = manager ? rows.filter((row) => !row.item.hidden) : rows
+          orient(visible[Math.min(position, visible.length - 1)]?.remove)
         }
       })
       item.append(choose, rename, remove)
-      return { item, choose, rename, remove, key }
+      return {
+        item,
+        choose,
+        rename,
+        remove,
+        key,
+        searchText: normalizeSearchText(swatch + ' ' + key),
+      }
     })
     list.replaceChildren(...rows.map(({ item }) => item))
     const label = t('title')
-    element.setAttribute('aria-label', label)
+    pinGroup.setAttribute('aria-label', label)
     title.textContent = label
     title.hidden = list.hidden = rows.length === 0
-    empty.hidden = !opts.showEmpty || rows.length > 0
-    if (!empty.hidden) empty.textContent = t('empty')
-    sync()
+    if (manager) {
+      for (const field of [manager.search, manager.add]) field.label.textContent = t(field.caption)
+      filterRows()
+    }
+    renderRecent()
     syncNameEditor()
+    transfer.refresh()
     if (focus) {
       const replacement = rows.find((row) => row.key === focus.key)
       orient(
@@ -265,6 +380,33 @@ export function createPinnedColorPalette(
             : replacement?.choose,
       )
     }
+  }
+
+  function renderRecent() {
+    const focused = recentRows.find((row) => row.choose === doc.activeElement)
+    const pinnedKeys = new Set(rows.map((row) => row.key))
+    recentRows = pins.recent().flatMap(({ key, value }) => {
+      if (pinnedKeys.has(key) || opts.accepts?.(value) === false) return []
+      const choose = button('sigil-color-pin-choice')
+      choose.setAttribute('aria-label', withColor(manager ? 'copy' : 'reuse', value))
+      choose.title = value
+      choose.append(createSample(value), value)
+      choose.addEventListener('click', () => opts.choose(value))
+      return [{ key, choose }]
+    })
+    recentList.replaceChildren(...recentRows.map(({ choose }) => choose))
+    recentGroup.hidden = recentRows.length === 0
+    recentTitle.textContent = t('recent')
+    recentGroup.setAttribute('aria-label', recentTitle.textContent)
+    empty.hidden = manager
+      ? rows.length > 0
+      : !opts.showEmpty || rows.length > 0 || recentRows.length > 0
+    if (!empty.hidden) empty.textContent = t(manager ? 'manageEmpty' : 'empty')
+    sync()
+    if (focused)
+      (recentRows.find((row) => row.key === focused.key)?.choose ?? trigger).focus({
+        preventScroll: true,
+      })
   }
 
   nameInput.addEventListener('input', () => {
@@ -286,15 +428,52 @@ export function createPinnedColorPalette(
     event.preventDefault()
     event.stopPropagation()
   })
+  if (manager) {
+    const { search, add } = manager
+    function updateSearch() {
+      report('')
+      filterRows()
+    }
+    search.input.addEventListener('input', (event) => {
+      if (!(event as InputEvent).isComposing) updateSearch()
+    })
+    search.input.addEventListener('compositionend', updateSearch)
+    transfer.toggle.addEventListener('click', () => report(''))
+    function updateColor() {
+      raw = add.input.value
+      report('')
+      sync()
+    }
+    add.input.addEventListener('input', (event) => {
+      if (!(event as InputEvent).isComposing) updateColor()
+    })
+    add.input.addEventListener('compositionend', updateColor)
+    add.input.addEventListener('keydown', (event) => {
+      if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return
+      event.preventDefault()
+      if (!pin.disabled) pin.click()
+    })
+  }
   pin.addEventListener('click', () => {
     const current = describeColorPin(raw)
     if (!current || pin.disabled) return
     const result = pins.pin(current.value)
-    report(result === 'saved' ? withColor('saved', current.value) : t(result), result === 'saved')
-    if (result === 'saved') orient(rows.find((row) => row.key === current.key)?.choose)
+    report(
+      result === 'saved' ? withColor('saved', current.value) : t(result),
+      result === 'saved' && !manager,
+    )
+    if (result !== 'saved') return
+    if (manager) {
+      manager.add.input.value = raw = ''
+      sync()
+    }
+    orient(rows.find((row) => row.key === current.key)?.choose)
   })
   const stop = pins.subscribe(() => {
     if (open) render()
+  })
+  const stopRecent = pins.subscribeRecent(() => {
+    if (open) renderRecent()
   })
   return {
     element,
@@ -302,7 +481,10 @@ export function createPinnedColorPalette(
       open = next
       report('')
       if (open) render()
-      else endRename(false)
+      else {
+        endRename(false)
+        transfer.close()
+      }
     },
     setValue(value: string) {
       raw = value
@@ -313,6 +495,16 @@ export function createPinnedColorPalette(
         render()
       }
     },
-    destroy: stop,
+    focus() {
+      if (manager)
+        (manager.search.element.hidden ? manager.add.input : manager.search.input).focus()
+    },
+    refreshLocale() {
+      if (open && renderedLocale !== locale()) render()
+    },
+    destroy() {
+      stopRecent()
+      stop()
+    },
   }
 }

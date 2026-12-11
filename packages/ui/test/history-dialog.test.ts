@@ -95,8 +95,12 @@ describe('編輯歷程對話框', () => {
     expect(engine.getTree().content).toBe('New working title')
   })
 
-  it('輸入合併到同一個歷程 ID 時，不沿用已變更的比較基準', () => {
+  it('宿主沿用歷程 ID 時，不使用已變更的比較基準', () => {
     const engine = editor()
+    const checkpoint = vi
+      .spyOn(engine, 'checkpointHistory')
+      .mockImplementation(() => engine.getHistory().currentId)
+    cleanup.push(() => checkpoint.mockRestore())
     engine.update('title', { content: 'Saved for comparison' })
     const id = engine.getHistory().currentId
     const ui = open(engine)

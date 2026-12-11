@@ -73,6 +73,418 @@ for (const touch of [false, true]) {
       viewport: { width: touch ? 320 : 1440, height: touch ? 650 : 900 },
       hasTouch: touch,
     })
+    test('counts the inline draft and selected Unicode text as visible characters', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const original = '中文 👩🏽‍💻 e\u0301'
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await page.evaluate((content) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'draft-copy',
+              type: 'text',
+              tagName: 'p',
+              content,
+              style: { 'white-space': 'pre-wrap', padding: '8px' },
+            },
+          ],
+        })
+        engine.select('draft-copy')
+      }, original)
+      const source = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="draft-copy"]')
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const counts = page.getByRole('group', {
+        name: label('文字統計', 'Text counts'),
+        exact: true,
+      })
+      const metric = (zh: string, en: string) => counts.getByText(label(zh, en), { exact: true })
+      await use(button(page, label('編輯文字', 'Edit text')))
+      await expect(source).toBeFocused()
+      await expect(metric('草稿 6 字元 · 2 詞', 'Draft 6 characters · 2 words')).toBeVisible()
+
+      await source.press('ArrowRight')
+      await expect(counts.getByText(touch ? /^Selected / : /^已選取 /)).toBeHidden()
+      await source.press('Enter')
+      await page.keyboard.insertText('Go')
+      await expect(metric('草稿 9 字元 · 3 詞', 'Draft 9 characters · 3 words')).toBeVisible()
+
+      await source.evaluate((element, offset) => {
+        const text = element.firstChild!
+        element.ownerDocument.getSelection()!.setBaseAndExtent(text, offset, text, 3)
+      }, original.length)
+      const selected = metric('已選取 3 字元 · 1 詞', 'Selected 3 characters · 1 word')
+      await expect(selected).toBeInViewport({ ratio: 1 })
+      await expect(source).toBeFocused()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('inline-text-counts-320.png') })
+
+      await use(button(page, label('取消編輯', 'Cancel editing')))
+      await expect(counts).toBeHidden()
+      await expect(source).toHaveText(original)
+      expect(errors).toEqual([])
+    })
+
+    test('merges adjacent paragraphs while preserving the anchor and pending copy', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      const prefix = 'Bring a pencil. '
+      const suffix = 'Bring your sketchbook.'
+      await page.evaluate((content) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const style = { 'white-space': 'pre-wrap', color: '#1d3557' }
+        const attributes = { lang: 'en' }
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'workshop-copy',
+              type: 'section',
+              children: [
+                {
+                  id: 'intro-copy',
+                  type: 'text',
+                  tagName: 'p',
+                  content,
+                  style,
+                  attributes: { ...attributes, id: 'materials' },
+                },
+                {
+                  id: 'continued-copy',
+                  type: 'text',
+                  tagName: 'p',
+                  content: 'Bring paper.',
+                  style,
+                  attributes,
+                },
+                {
+                  id: 'reception-copy',
+                  type: 'text',
+                  tagName: 'p',
+                  content: 'Meet us at reception.',
+                  style,
+                  attributes: { ...attributes, id: 'reception' },
+                },
+              ],
+            },
+          ],
+        })
+        engine.select('continued-copy')
+      }, prefix)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const paragraphs = canvas.locator('[data-sigil-id="workshop-copy"] > p')
+      const first = canvas.locator('[data-sigil-id="intro-copy"]')
+      const second = canvas.locator('[data-sigil-id="continued-copy"]')
+      const reception = canvas.locator('#reception')
+      const tools = page.getByRole('group', { name: 'Editing text', exact: true })
+      const join = tools.getByRole('button', { name: 'Merge into previous paragraph', exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const setCaret = (locator: Locator, offset: number) =>
+        locator.evaluate(
+          (el, at) => el.ownerDocument.getSelection()!.setPosition(el.firstChild, at),
+          offset,
+        )
+      await use(page.getByRole('button', { name: 'Edit text', exact: true }))
+      await expect(second).toBeFocused()
+      await second.fill(suffix)
+      await expect(join).toBeInViewport({ ratio: 1 })
+      await expect(join).toBeEnabled()
+
+      if (touch) {
+        await setCaret(second, 7)
+        const bounds = (await join.boundingBox())!
+        expect(bounds.height).toBeGreaterThanOrEqual(44)
+        expect(bounds.width).toBeGreaterThanOrEqual(84)
+        if (info.project.name === 'chromium')
+          await page.screenshot({ path: info.outputPath('merge-paragraph-320.png') })
+        await use(join)
+      } else {
+        await setCaret(second, 0)
+        await second.press('Backspace')
+      }
+      const merged = prefix + suffix
+      await expect(paragraphs).toHaveCount(2)
+      await expect(first).toHaveText(merged)
+      await expect(first).toHaveAttribute('id', 'materials')
+      await expect(first).toBeFocused()
+      expect(await first.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(
+        prefix.length,
+      )
+      await expect(reception).toHaveText('Meet us at reception.')
+
+      await first.press('Control+z')
+      await expect(paragraphs).toHaveCount(3)
+      await expect(second).toHaveText(suffix)
+      await expect(second).toBeFocused()
+      expect(await second.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(
+        touch ? 7 : 0,
+      )
+      if (touch) {
+        await setCaret(second, 0)
+        const allowed = await second.evaluate((el) =>
+          el.dispatchEvent(
+            new InputEvent('beforeinput', { inputType: 'deleteContentBackward', cancelable: true }),
+          ),
+        )
+        expect(allowed).toBe(false)
+        await expect(paragraphs).toHaveCount(2)
+        await expect(first).toHaveText(merged)
+      } else {
+        await second.press('Alt+Shift+Enter')
+        await expect(first).toBeFocused()
+        await setCaret(first, prefix.length)
+        await first.press('Delete')
+        await expect(paragraphs).toHaveCount(2)
+        await expect(first).toHaveText(merged)
+        await setCaret(first, merged.length)
+        await first.press('Delete')
+        await expect(paragraphs).toHaveCount(2)
+        await expect(reception).toHaveText('Meet us at reception.')
+      }
+      expect(errors).toEqual([])
+    })
+
+    test('splits a paragraph at the caret and restores the pending text in one undo', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      const original = 'Bring your own notebook.'
+      const before = 'Bring a sketchbook. '
+      const after = 'Bring a pencil.'
+      const draft = before + after
+      await page.evaluate((content) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'instructions',
+              type: 'section',
+              children: [
+                {
+                  id: 'materials',
+                  type: 'text',
+                  tagName: 'p',
+                  name: 'Materials',
+                  className: 'materials-copy',
+                  attributes: { id: 'materials-list', lang: 'en' },
+                  content,
+                  style: { color: '#1d3557', 'white-space': 'pre-wrap' },
+                  responsiveStyles: { mobile: { 'font-size': '1.2rem' } },
+                },
+              ],
+            },
+          ],
+        })
+        engine.select('materials')
+      }, original)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const paragraphs = canvas.locator('[data-sigil-id="instructions"] > p')
+      const first = paragraphs.first()
+      const second = paragraphs.nth(1)
+      const tools = page.getByRole('group', { name: 'Editing text', exact: true })
+      const split = tools.getByRole('button', { name: 'Split paragraph', exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Edit text', exact: true }))
+      await expect(first).toBeFocused()
+      await expect(split).toBeDisabled()
+      await first.fill(draft)
+      await first.evaluate((el, offset) => {
+        el.ownerDocument.getSelection()!.setPosition(el.firstChild, offset)
+      }, before.length)
+      await expect(split).toBeEnabled()
+      await expect(split).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium') {
+        expect((await split.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await page.screenshot({ path: info.outputPath('split-paragraph-320.png') })
+      }
+      if (touch) await use(split)
+      else await first.press('Control+Shift+Enter')
+      await expect(paragraphs).toHaveCount(2)
+      await expect(first).toHaveText(before.trim())
+      await expect(first).toHaveAttribute('id', 'materials-list')
+      await expect(second).toHaveText(after)
+      await expect(second).toHaveAttribute('lang', 'en')
+      await expect(second).toHaveClass('materials-copy')
+      await expect(second).not.toHaveAttribute('id', 'materials-list')
+      await expect(second).toHaveCSS('color', 'rgb(29, 53, 87)')
+      await expect(second).toBeFocused()
+      expect(await second.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(0)
+      if (touch) {
+        await use(tools.getByRole('button', { name: 'Done editing', exact: true }))
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+        )
+      } else await second.press('Control+z')
+      await expect(paragraphs).toHaveCount(1)
+      await expect(first).toHaveText(draft)
+      if (!touch) {
+        await expect(first).toBeFocused()
+        expect(await first.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(
+          before.length,
+        )
+        await first.press('Control+Shift+z')
+        await expect(second).toHaveText(after)
+        await expect(second).toBeFocused()
+        await second.evaluate((el) => {
+          el.ownerDocument.getSelection()!.setPosition(el.lastChild, el.textContent!.length)
+        })
+        await second.press('Control+Shift+Enter')
+        await expect(paragraphs).toHaveCount(3)
+        const empty = paragraphs.last()
+        await expect(empty).toBeVisible()
+        await expect(empty).toBeFocused()
+        await expect(empty).toBeEmpty()
+        await empty.fill('Wear an apron.')
+        await empty.press('Control+Enter')
+        await expect(empty).toHaveText('Wear an apron.')
+        await expect(tools).toBeHidden()
+      }
+      expect(errors).toEqual([])
+    })
+
+    test('pastes plain paragraphs at the selection and restores the draft on undo', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'paste-flow',
+              type: 'section',
+              children: [
+                {
+                  id: 'paste-source',
+                  type: 'text',
+                  tagName: 'p',
+                  attributes: { id: 'workshop-notes', lang: 'en' },
+                  className: 'workspace-copy',
+                  content: 'Bring a notebook.',
+                  style: { color: '#1d3557' },
+                },
+                { id: 'after-paste', type: 'text', tagName: 'h2', content: 'What to bring' },
+              ],
+            },
+          ],
+        })
+        engine.select('paste-source')
+      })
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const paragraphs = canvas.locator('[data-sigil-id="paste-flow"] > p')
+      const original = paragraphs.first()
+      const last = paragraphs.last()
+      const draft = 'Notes: replace me. Read more.'
+      const start = 'Notes: '.length
+      const end = 'Notes: replace me.'.length
+      const firstText = 'Materials <b>example</b>'
+      const finalText = 'Collect your work.'
+      const clipboard = `${firstText}\r\nCheck the list.\r\n \t\r\nChoose a seat.\r\n\r\n${finalText}`
+      const edit = page.getByRole('button', { name: 'Edit text', exact: true })
+      if (touch) await edit.tap()
+      else await edit.press('Enter')
+      await original.fill(draft)
+      await original.evaluate(
+        (el, { start, end }) => {
+          el.ownerDocument
+            .getSelection()!
+            .setBaseAndExtent(el.firstChild!, end, el.firstChild!, start)
+        },
+        { start, end },
+      )
+      const handled = await original.evaluate(
+        (el, { clipboard, touch }) => {
+          const frame = el.ownerDocument.defaultView!
+          if (touch) {
+            return !el.dispatchEvent(
+              new frame.InputEvent('beforeinput', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertFromPaste',
+                data: clipboard,
+              }),
+            )
+          }
+          const data = new frame.DataTransfer()
+          data.setData('text/plain', clipboard)
+          const event = new frame.ClipboardEvent('paste', {
+            bubbles: true,
+            cancelable: true,
+            clipboardData: data,
+          })
+          if (event.clipboardData !== data)
+            Object.defineProperty(event, 'clipboardData', { value: data })
+          return !el.dispatchEvent(event)
+        },
+        { clipboard, touch },
+      )
+      expect(handled).toBe(true)
+      const pasted = [
+        `Notes: ${firstText}\nCheck the list.`,
+        'Choose a seat.',
+        `${finalText} Read more.`,
+      ]
+      const contents = () =>
+        paragraphs.evaluateAll((elements) => elements.map((el) => el.textContent))
+      await expect.poll(contents).toEqual(pasted)
+      await expect(original).toHaveAttribute('id', 'workshop-notes')
+      await expect(last).not.toHaveAttribute('id', 'workshop-notes')
+      await expect(last).toHaveAttribute('lang', 'en')
+      await expect(last).toHaveClass('workspace-copy')
+      await expect(last).toHaveCSS('color', 'rgb(29, 53, 87)')
+      await expect(paragraphs.locator('b')).toHaveCount(0)
+      await expect(canvas.getByRole('heading', { name: 'What to bring' })).toBeVisible()
+      await expect(last).toBeFocused()
+      expect(await last.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(
+        finalText.length,
+      )
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('paste-paragraphs-320.png') })
+      const history = async (target: Locator, inputType: 'historyUndo' | 'historyRedo') => {
+        if (!touch) {
+          await target.press(inputType === 'historyUndo' ? 'Control+z' : 'Control+Shift+z')
+          return
+        }
+        expect(
+          await target.evaluate(
+            (el, inputType) =>
+              !el.dispatchEvent(
+                new el.ownerDocument.defaultView!.InputEvent('beforeinput', {
+                  bubbles: true,
+                  cancelable: true,
+                  inputType,
+                }),
+              ),
+            inputType,
+          ),
+        ).toBe(true)
+      }
+      await history(last, 'historyUndo')
+      await expect.poll(contents).toEqual([draft])
+      await expect(original).toBeFocused()
+      expect(
+        await original.evaluate((el) => {
+          const selection = el.ownerDocument.getSelection()!
+          return { anchor: selection.anchorOffset, focus: selection.focusOffset }
+        }),
+      ).toEqual({ anchor: end, focus: start })
+      await history(original, 'historyRedo')
+      await expect.poll(contents).toEqual(pasted)
+      await expect(last).toBeFocused()
+      expect(await last.evaluate((el) => el.ownerDocument.getSelection()!.anchorOffset)).toBe(
+        finalText.length,
+      )
+      expect(errors).toEqual([])
+    })
+
     test('applies inline copy and moves through nested text within the starting card', async ({
       page,
     }, info) => {
@@ -295,6 +707,18 @@ for (const touch of [false, true]) {
       await expect(paragraph).toBeFocused()
       await expect(paragraph).toHaveAttribute('aria-multiline', 'true')
       await expect(paragraph).toHaveAttribute('enterkeyhint', 'enter')
+      expect(
+        await paragraph.evaluate((el) =>
+          el.dispatchEvent(
+            new el.ownerDocument.defaultView!.InputEvent('beforeinput', {
+              inputType: 'insertFromPaste',
+              data: 'Line one\n\nLine two',
+              bubbles: true,
+              cancelable: true,
+            }),
+          ),
+        ),
+      ).toBe(true)
       await expect(dock.getByText(label('Enter 可換行', 'Enter for line break'))).toBeVisible()
       await expect(finish).toHaveAttribute('aria-keyshortcuts', 'Control+Enter Meta+Enter')
       await page.keyboard.press('ArrowRight')
@@ -548,16 +972,33 @@ test.describe('畫布直接編輯文字與按鈕', () => {
     await edit(page).press('Enter')
     await expect(heading).toHaveAttribute('contenteditable', 'true')
     await expect(heading).toBeFocused()
+    const draftCount = editing(page)
+      .getByRole('group', { name: '文字統計', exact: true })
+      .getByText(/^草稿 /)
+    await expect(draftCount).toBeVisible()
+    const initialCount = await draftCount.innerText()
     await heading.dispatchEvent('compositionstart')
     await expect(done).toBeDisabled()
     await expect(cancel).toBeDisabled()
-    await page.keyboard.insertText('暫存組字')
+    await heading.evaluate((element) => {
+      element.textContent = '暫存組字'
+      element.dispatchEvent(
+        new element.ownerDocument.defaultView!.InputEvent('input', {
+          data: '暫存組字',
+          inputType: 'insertCompositionText',
+          isComposing: true,
+          bubbles: true,
+        }),
+      )
+    })
     for (const key of ['Enter', 'Escape']) {
       await heading.dispatchEvent('keydown', { key, isComposing: true })
       await expect(heading).toBeFocused()
       await expect(editing(page)).toBeVisible()
     }
+    await expect(draftCount).toHaveText(initialCount)
     await heading.dispatchEvent('compositionend', { data: '暫存組字' })
+    await expect(draftCount).toHaveText(/^草稿 4 字元 ·/)
     await page.keyboard.press('Tab')
     await expect(done).toBeFocused()
     await expect(heading).toHaveAttribute('contenteditable', 'true')
@@ -647,6 +1088,10 @@ for (const width of [375, 320]) {
       const cancel = group.getByRole('button', { name: '取消編輯', exact: true })
       const save = button(page, '存檔')
       const more = button(page, '更多工具')
+      const canvas = page.locator('iframe[title="編輯畫布"]')
+      const footer = page.locator('.sigil-status')
+      const viewportTools = footer.locator('.sigil-viewport-tools')
+      const componentPath = footer.getByRole('button', { name: '元件路徑', exact: true })
       await tapCanvas(page, heading)
       await expectEditCaption(page)
       await tapCanvas(page, contact)
@@ -694,12 +1139,23 @@ for (const width of [375, 320]) {
         parentId!,
       )
       await tapCanvas(page, contact)
+      await expect(componentPath).toBeVisible()
+      await expect(viewportTools).toBeVisible()
+      const beforeEditHeight = (await canvas.boundingBox())!.height
       await edit(page).tap()
       await expect(contact).toBeFocused()
       await expect(contact).toHaveAttribute('contenteditable', 'true')
+      await expect(componentPath).toBeHidden()
+      await expect(viewportTools).toBeHidden()
+      await expect(save).toBeVisible()
+      await expect
+        .poll(async () => (await canvas.boundingBox())!.height)
+        .toBeGreaterThan(beforeEditHeight)
       await page.keyboard.insertText('暫時不採用此文案')
       await cancel.tap()
       await expect(edit(page)).toBeFocused()
+      await expect(componentPath).toBeVisible()
+      await expect(viewportTools).toBeVisible()
       await expect(contact).toHaveText(original)
       await expect(save).toBeDisabled()
       await edit(page).tap()
@@ -718,7 +1174,7 @@ for (const width of [375, 320]) {
         expect(rect.left).toBeGreaterThanOrEqual(0)
         expect(rect.right).toBeLessThanOrEqual(width)
       }
-      const canvasRect = (await page.locator('iframe[title="編輯畫布"]').boundingBox())!
+      const canvasRect = (await canvas.boundingBox())!
       const dockRect = (await group.boundingBox())!
       expect(dockRect.y).toBeGreaterThanOrEqual(canvasRect.y + canvasRect.height - 1)
       if (testInfo.project.name === 'chromium') {
@@ -729,6 +1185,8 @@ for (const width of [375, 320]) {
       }
       await done.tap()
       await expect(edit(page)).toBeFocused()
+      await expect(componentPath).toBeVisible()
+      await expect(viewportTools).toBeVisible()
       await expect(contact).not.toHaveAttribute('contenteditable', 'true')
       await expect(contact).toHaveAttribute('href', '#event-info')
       await more.tap()
@@ -743,6 +1201,11 @@ for (const width of [375, 320]) {
         '活動頁已儲存到此瀏覽器。',
       )
       await expect(save).toBeDisabled()
+      await edit(page).tap()
+      await expect(footer.getByRole('status')).toHaveText('活動頁已儲存到此瀏覽器。')
+      await expect(footer.getByRole('status')).toBeInViewport()
+      await expect(viewportTools).toBeHidden()
+      await cancel.tap()
       await page.reload()
       await expect(contact).toHaveText(revised)
       await expect(contact).toHaveAttribute('href', '#event-info')
@@ -755,6 +1218,7 @@ for (const width of [375, 320]) {
           actions,
           dockRect,
           canvasRect,
+          beforeEditHeight,
           original,
           revised,
           href: await contact.getAttribute('href'),

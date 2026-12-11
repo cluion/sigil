@@ -1,5 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createTextContrastReader } from '../src/text-contrast.js'
+import {
+  createTextContrastReader,
+  measureSolidTextContrast,
+  suggestBackgroundContrastColor,
+  suggestCanvasBackgroundContrastColors,
+  suggestTextContrastColors,
+  type TextContrastPaint,
+} from '../src/text-contrast.js'
 
 const box = new DOMRect(20, 30, 72, 16)
 let root: HTMLElement
@@ -42,6 +49,89 @@ function measured(node: Text) {
   return result
 }
 
+describe('色票配色對比', () => {
+  it('使用實際比值，並保留白底下剛好未達標的色值', () => {
+    expect(measureSolidTextContrast('#000', '#fff', 'white')?.ratio).toBe(21)
+    const below = measureSolidTextContrast('#777', 'white', 'black')!
+    expect(below.ratio).toBeCloseTo(4.47808945)
+    expect(below.usesBackdrop).toBe(false)
+    expect(suggestTextContrastColors([{ ...below, threshold: 4.5 }])).toEqual(['#767676'])
+  })
+
+  it('依指定襯底合成半透明底色，再合成文字色', () => {
+    const white = measureSolidTextContrast('black', 'rgba(255,255,255,0.5)', 'white')
+    expect(white).toMatchObject({ ratio: 21, usesBackdrop: true })
+    const black = measureSolidTextContrast('rgb(0 0 0 / 50%)', 'rgba(255,255,255,0.5)', 'black')
+    expect(black?.background).toEqual([0.5, 0.5, 0.5, 1])
+    expect(black?.ink).toEqual([0.25, 0.25, 0.25, 1])
+    expect(black?.ratio).toBeGreaterThan(1)
+    expect(black?.ratio).toBeLessThan(3)
+  })
+
+  it('無法量測時不回傳可能誤判的對比值', () => {
+    expect(
+      measureSolidTextContrast('color(display-p3 0.9 0.4 0.3)', '#fff', 'white'),
+    ).toBeUndefined()
+    expect(measureSolidTextContrast('var(--brand)', '#fff', 'white')).toBeUndefined()
+  })
+
+  it('保留原字色的透明度，重新量測建議底色與文字的合成對比', () => {
+    const ink = 'rgba(255, 255, 255, 0.7)'
+    const suggestion = suggestBackgroundContrastColor(ink, '#666666', 'white', 4.5)!
+    expect(suggestion).toEqual({ value: '#575757', replacesTransparency: false })
+    expect(measureSolidTextContrast(ink, suggestion.value, 'white')!.ratio).toBeGreaterThanOrEqual(
+      4.5,
+    )
+    expect(measureSolidTextContrast(ink, '#585858', 'white')!.ratio).toBeLessThan(4.5)
+  })
+
+  it('優先保留底色的透明度，無法達標時才提出不透明底色', () => {
+    const translucent = suggestBackgroundContrastColor('black', 'rgba(0, 0, 0, 0.6)', 'white', 4.5)!
+    expect(translucent).toEqual({ value: 'rgb(24 24 24 / 0.6)', replacesTransparency: false })
+    expect(measureSolidTextContrast('black', translucent.value, 'white')).toMatchObject({
+      usesBackdrop: true,
+    })
+    expect(
+      measureSolidTextContrast('black', translucent.value, 'white')!.ratio,
+    ).toBeGreaterThanOrEqual(4.5)
+
+    const solid = suggestBackgroundContrastColor(
+      '#eeeeee',
+      'rgba(255, 255, 255, 0.1)',
+      'white',
+      4.5,
+    )!
+    expect(solid).toEqual({ value: '#6c6c6c', replacesTransparency: true })
+    expect(measureSolidTextContrast('#eeeeee', solid.value, 'white')!.ratio).toBeGreaterThanOrEqual(
+      4.5,
+    )
+  })
+
+  it('已達標或任何底色都無法使半透明文字達標時不提出建議', () => {
+    expect(suggestBackgroundContrastColor('black', '#fff', 'white', 4.5)).toBeUndefined()
+    expect(
+      suggestBackgroundContrastColor('rgba(0, 0, 0, 0.5)', '#888', 'white', 4.5),
+    ).toBeUndefined()
+    expect(
+      suggestBackgroundContrastColor('color(display-p3 1 0 0)', '#888', 'white', 4.5),
+    ).toBeUndefined()
+  })
+
+  it('畫布用實際底色上的不同字級選出候選色，保留獨立底色讓預覽驗證', () => {
+    const fill = [2 / 3, 2 / 3, 2 / 3, 1] as const
+    const body = [1 / 3, 1 / 3, 1 / 3, 1] as const
+    const title = [1 / 15, 1 / 15, 1 / 15, 1] as const
+    const note = [14 / 15, 14 / 15, 14 / 15, 1] as const
+    const paints: TextContrastPaint[] = [
+      { foreground: body, ink: body, background: fill, threshold: 4.5 },
+      { foreground: title, ink: title, background: fill, threshold: 3 },
+      { foreground: note, ink: note, background: [0.1, 0.1, 0.1, 1], threshold: 4.5 },
+    ]
+    expect(suggestCanvasBackgroundContrastColors(paints, '#aaa')[0]).toBe('#c9c9c9')
+    expect(suggestCanvasBackgroundContrastColors(paints, '#aaa8')).toEqual([])
+  })
+})
+
 describe('文字對比的唯讀 CSS 量測', () => {
   it('以全精度計算 sRGB 與未達門檻的文字色差', () => {
     const run = text('color:#000')
@@ -50,6 +140,28 @@ describe('文字對比的唯讀 CSS 量測', () => {
     expect(measured(run).ratio).toBeCloseTo(4.478089453577214, 10)
     run.parentElement!.style.color = 'rgb(118,118,118)'
     expect(measured(run).ratio).toBeCloseTo(4.542224959605253, 10)
+  })
+
+  it('從合成後的字色往深淺兩側找接近原色的達標色', () => {
+    const paints: TextContrastPaint[] = []
+    const run = text('color:#aaa')
+    createTextContrastReader(document).measure(run, (paint) => paints.push(paint))
+    expect(suggestTextContrastColors(paints)).toEqual(['#767676'])
+    run.parentElement!.style.cssText = 'background-color:#000;color:#555'
+    paints.length = 0
+    createTextContrastReader(document).measure(run, (paint) => paints.push(paint))
+    expect(suggestTextContrastColors(paints)).toEqual(['#757575'])
+  })
+
+  it('用同一個候選色比對同時出現的背景及字級，找不到共同色值就保留人工試色', () => {
+    const ink = [2 / 3, 2 / 3, 2 / 3, 1] as const
+    const light: TextContrastPaint = { ink, background: [1, 1, 1, 1], threshold: 4.5 }
+    const dark: TextContrastPaint = { ink, background: [0, 0, 0, 1], threshold: 4.5 }
+    expect(suggestTextContrastColors([light, dark])).toEqual(['#767676'])
+    expect(
+      suggestTextContrastColors([light, dark, { ...dark, background: [0.4, 0.4, 0.4, 1] }]),
+    ).toEqual([])
+    expect(suggestTextContrastColors([dark])).toEqual([])
   })
 
   it('從內到外疊合半透明文字和兩層半透明背景，再計算亮度', () => {

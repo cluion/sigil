@@ -1,6 +1,7 @@
 import {
   findNode,
   type ComponentNode,
+  type I18n,
   type ResponsiveDevice,
   type SigilDoc,
 } from '@cluion/sigil-core'
@@ -12,7 +13,16 @@ export { createBlockPreviewReadingLink as createPagePreviewReadingLink } from '.
 export function createReadOnlyPagePreview(
   mount: HTMLElement,
   snapshot: SigilDoc,
-  options: { device: ResponsiveDevice; focusId?: string; focusIds?: readonly string[] },
+  options: {
+    device: ResponsiveDevice
+    i18n?: I18n
+    embeddedMediaOnly?: boolean
+    focusId?: string
+    focusIds?: readonly string[]
+    canvasFrame?: HTMLIFrameElement
+    keepLocatedComponentInView?: boolean
+    onComponentVisibility?(visible: boolean): void
+  },
 ) {
   const focus = options.focusId ? findNode(snapshot.root, options.focusId) : undefined
   const targetIds = new Set(options.focusIds)
@@ -26,25 +36,38 @@ export function createReadOnlyPagePreview(
     if (targetIds.size) for (const child of node.children ?? []) collectTargets(child)
   }
   if (targetIds.size) collectTargets(snapshot.root)
-  const { setDevice, setReadingLink, readAnchor, followAnchor, locateBatchBlock, destroy } =
-    createBlockPreviewFrame(mount, snapshot.root, {
-      device: options.device,
-      preserveComponentIds: true,
-      page: {
-        meta: snapshot.meta,
-        stylesheets: snapshot.stylesheets,
-        focus: focus ? { node: focus, outline: true, openDisclosures: true } : undefined,
-      },
-      ...(targets.length && {
-        batchBlocks: targets,
-        batchLocation: { openDisclosures: true },
-      }),
-    })
+  const {
+    setDevice,
+    setReadingLink,
+    readAnchor,
+    followAnchor,
+    locateBatchBlock,
+    locateComponent,
+    destroy,
+  } = createBlockPreviewFrame(mount, snapshot.root, {
+    device: options.device,
+    i18n: options.i18n,
+    canvasFrame: options.canvasFrame,
+    preserveComponentIds: true,
+    keepLocatedComponentInView: options.keepLocatedComponentInView,
+    onComponentVisibility: options.onComponentVisibility,
+    page: {
+      meta: snapshot.meta,
+      stylesheets: snapshot.stylesheets,
+      embeddedMediaOnly: options.embeddedMediaOnly,
+      focus: focus ? { node: focus, outline: true, openDisclosures: true } : undefined,
+    },
+    ...(targets.length && {
+      batchBlocks: targets,
+      batchLocation: { openDisclosures: true },
+    }),
+  })
   return {
     setDevice,
     setReadingLink,
     readAnchor,
     followAnchor,
+    locateComponent,
     locate(id: string, reveal = true) {
       const index = positions.get(id)
       return index !== undefined && locateBatchBlock?.(index, reveal) === true

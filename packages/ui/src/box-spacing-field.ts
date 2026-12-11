@@ -100,11 +100,14 @@ export function createBoxSpacingField(
   const sideTitle = (side: BoxSide) =>
     uiText(i18n, 'spacing.' + side, sideNames[side] + '{property}').replace('{property}', name)
   let current = node
+  let currentValues: ReturnType<typeof readBoxSpacing> | undefined
+  const readValues = () => (currentValues ??= readBoxSpacing(current, device, property))
   const fields: ReturnType<typeof sideField>[] = []
   function refresh(next: ComponentNode) {
+    if (current !== next) currentValues = undefined
     current = next
     if (sides.hidden) return
-    const values = readBoxSpacing(next, device, property)
+    const values = readValues()
     for (const field of fields) field.sync(values[field.side], !!next.locked)
   }
   function sideField(side: BoxSide) {
@@ -297,6 +300,10 @@ export function createBoxSpacingField(
       element: el,
       property: property + '-' + side,
       label: sideTitle(side),
+      readValue() {
+        const { value, source } = readValues()[side]
+        return { value, source }
+      },
       reveal: () => {
         if (sides.hidden) show(true)
         return fields[index]?.input

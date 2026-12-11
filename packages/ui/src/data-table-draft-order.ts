@@ -11,7 +11,7 @@ interface DataTableSortRule {
 export type DataTableOrderEdit =
   | { kind: 'insert'; anchor: number; side: 'before' | 'after' }
   | { kind: 'duplicate'; source: number }
-  | { kind: 'move'; source: number; anchor: number; side: 'before' | 'after' }
+  | { kind: 'move'; source: number | readonly number[]; anchor: number; side: 'before' | 'after' }
   | { kind: 'remove'; source: number }
 
 function duplicateDataTableItem(draft: DataTableDraft, axis: DataTableAxis, sourceIndex: number) {
@@ -30,6 +30,7 @@ function duplicateDataTableItem(draft: DataTableDraft, axis: DataTableAxis, sour
   headers.splice(index, 0, {
     styleSourceId: source.id ?? source.styleSourceId,
     text: source.text,
+    ...(source.minWidth !== undefined && { minWidth: source.minWidth }),
   })
   const rows = draft.rows.map((row) => {
     const cells = row.cells.slice()
@@ -37,6 +38,31 @@ function duplicateDataTableItem(draft: DataTableDraft, axis: DataTableAxis, sour
     return { ...row, cells }
   })
   return { draft: { ...draft, headers, rows }, index }
+}
+
+export function previewDataTableMove(
+  length: number,
+  source: number | readonly number[],
+  anchor: number,
+  side: 'before' | 'after',
+): { order: number[]; index: number } | undefined {
+  const selected = new Set(typeof source === 'number' ? [source] : source)
+  const inBounds = (index: number) => Number.isInteger(index) && index >= 0 && index < length
+  if (!selected.size || !inBounds(anchor) || selected.has(anchor)) return
+  for (const index of selected) if (!inBounds(index)) return
+  const moving: number[] = []
+  const remaining: number[] = []
+  let index = 0
+  for (let from = 0; from < length; from++) {
+    if (selected.has(from)) moving.push(from)
+    else {
+      if (from === anchor) index = remaining.length + Number(side === 'after')
+      remaining.push(from)
+    }
+  }
+  const order = [...remaining.slice(0, index), ...moving, ...remaining.slice(index)]
+  if (order.every((from, to) => from === to)) return
+  return { order, index }
 }
 
 /** Reorder the draft using the same column positions for every row and its headers. */
@@ -47,25 +73,25 @@ export function editDataTableOrder(
 ): { draft: DataTableDraft; index: number } | undefined {
   const length = axis === 'row' ? draft.rows.length : draft.headers.length
   const inBounds = (index: number) => Number.isInteger(index) && index >= 0 && index < length
-  if ('source' in edit && !inBounds(edit.source)) return
-  if ('anchor' in edit && !inBounds(edit.anchor)) return
+  if ((edit.kind === 'duplicate' || edit.kind === 'remove') && !inBounds(edit.source)) return
+  if (edit.kind === 'insert' && !inBounds(edit.anchor)) return
   if (edit.kind === 'duplicate') return duplicateDataTableItem(draft, axis, edit.source)
 
-  // An empty slot denotes a new item without a persisted component ID.
-  const order: (number | undefined)[] = Array.from({ length }, (_, index) => index)
+  let order: (number | undefined)[]
   let index: number
-  if (edit.kind === 'remove') {
-    if (length <= 1) return
-    order.splice(edit.source, 1)
-    index = Math.min(edit.source, order.length - 1)
+  if (edit.kind === 'move') {
+    const moved = previewDataTableMove(length, edit.source, edit.anchor, edit.side)
+    if (!moved) return
+    ;({ order, index } = moved)
   } else {
-    index = edit.anchor + Number(edit.side === 'after')
-    if (edit.kind === 'move') {
-      if (edit.source < index) index--
-      if (index === edit.source) return
+    order = Array.from({ length }, (_, index) => index)
+    if (edit.kind === 'remove') {
+      if (length <= 1) return
       order.splice(edit.source, 1)
-      order.splice(index, 0, edit.source)
+      index = Math.min(edit.source, order.length - 1)
     } else {
+      index = edit.anchor + Number(edit.side === 'after')
+      // An empty slot denotes a new item without a persisted component ID.
       order.splice(index, 0, undefined)
     }
   }

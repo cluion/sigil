@@ -1,46 +1,80 @@
-import { MAX_BOOKMARK_NAME_LENGTH } from './reading-bookmarks.js'
+import {
+  MAX_BOOKMARK_NAME_LENGTH,
+  type ReadingBookmarkDetails,
+  type ReadingBookmarkDraft,
+  type ReadingBookmarkSave,
+} from './reading-bookmarks.js'
 import { normalizeSearchText } from './search-excerpt.js'
+import { MAX_SELECTION_PIN_NOTE_LENGTH } from './selection-pins.js'
 
-export interface PreviewBookmark {
+export interface PreviewBookmark extends ReadingBookmarkDetails {
   key: string
   title?: string
   excerpt?: string
-  name?: string
+  viewportLabel?: string
   percent: number
   fallback?: 'component' | 'page'
   editable?: boolean
 }
 
 export interface PreviewBookmarks {
+  view: { query: string; order: 'recent' | 'position'; review: ReviewFilter; lastKey?: string }
   read(): { entries: readonly PreviewBookmark[]; currentAvailable: boolean; currentSaved: boolean }
   toggleCurrent(): void
   remove(key: string): void
-  rename(key: string, name: string): boolean
+  updateDetails(
+    key: string,
+    previous: ReadingBookmarkDetails,
+    draft: ReadingBookmarkDraft,
+  ): ReadingBookmarkSave
 }
+
+const reviewFilters = ['all', 'pending', 'completed'] as const
+type ReviewFilter = (typeof reviewFilters)[number]
 
 export const readingBookmarkStyles = `
 .sigil-preview-sections-bookmarks { margin-block:6px; padding:0 8px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px; }
 .sigil-preview-sections-bookmarks summary { align-content:center; min-height:36px; cursor:pointer; }
 .sigil-preview-sections-bookmarks summary:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:1px; }
 .sigil-preview-sections-bookmarks > button { margin-block-end:8px; }
-.sigil-preview-sections-bookmarks > button[aria-pressed='true'] { background:var(--sigil-color-accent-soft,#eef2ff); border-color:var(--sigil-color-focus,#6366f1); }
-.sigil-theme-dark .sigil-preview-sections-bookmarks > button[aria-pressed='true'] { background:var(--sigil-color-accent-soft,#334155); }
+:is(.sigil-preview-sections-bookmarks > button,.sigil-preview-bookmark-order button)[aria-pressed='true'] { background:var(--sigil-color-accent-soft,#eef2ff); border-color:var(--sigil-color-focus,#6366f1); }
+.sigil-theme-dark :is(.sigil-preview-sections-bookmarks > button,.sigil-preview-bookmark-order button)[aria-pressed='true'] { background:var(--sigil-color-accent-soft,#334155); }
 .sigil-preview-sections-bookmarks input { margin-block-end:8px; }
+.sigil-preview-bookmark-filters { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; margin-block-end:8px; }
+.sigil-preview-bookmark-search { display:flex; flex:1 1 11rem; min-inline-size:0; gap:4px; }
+.sigil-preview-bookmark-search input { flex:1; min-inline-size:0; margin:0; }
+.sigil-preview-bookmark-search button { min-inline-size:36px; flex:none; }
+.sigil-preview-bookmark-order:not([hidden]) { display:flex; flex-wrap:wrap; gap:4px; }
+.sigil-preview-bookmark-order button { flex:1 1 auto; max-inline-size:100%; overflow-wrap:anywhere; }
+.sigil-preview-bookmark-filters select { max-inline-size:100%; }
 .sigil-theme-dark .sigil-preview-sections-bookmarks input::placeholder { color:var(--sigil-color-muted,#cbd5e1); opacity:1; }
 .sigil-preview-sections-bookmarks ul { max-height:140px; overflow:auto; overscroll-behavior:contain; display:grid; gap:4px; margin:0 0 8px; padding:2px; list-style:none; }
 .sigil-preview-sections-bookmarks li { display:grid; grid-template-columns:minmax(0,1fr) auto auto; gap:4px; }
 .sigil-preview-sections-bookmarks li:has([data-bookmark-action="edit"]) { grid-template-columns:minmax(0,1fr) repeat(3,auto); }
 .sigil-preview-sections-bookmarks li button:first-child { text-align:start; overflow-wrap:anywhere; }
+.sigil-preview-sections-bookmarks li [data-bookmark-action="viewport"] {
+  grid-column:1/-1; justify-self:start; max-inline-size:100%; overflow-wrap:anywhere;
+}
 .sigil-preview-sections-bookmarks li button:hover { background:var(--sigil-color-accent-soft,#eef2ff); }
 .sigil-theme-dark .sigil-preview-sections-bookmarks li button:hover { background:var(--sigil-color-accent-soft,#334155); }
 .sigil-preview-sections-bookmarks > p { margin-block-end:8px; }
-.sigil-preview-bookmark-rename { margin-block-end:8px; }
-.sigil-preview-bookmark-rename label { display:block; margin-block-end:4px; overflow-wrap:anywhere; }
-.sigil-preview-bookmark-rename-actions { display:flex; gap:6px; flex-wrap:wrap; }
+.sigil-preview-bookmark-details { display:grid; gap:8px; margin-block-end:8px; }
+.sigil-preview-bookmark-details label { display:grid; gap:4px; overflow-wrap:anywhere; }
+.sigil-preview-bookmark-details input { margin:0; }
+.sigil-preview-bookmark-details textarea { width:100%; resize:vertical; }
+.sigil-preview-bookmark-details .sigil-preview-bookmark-completed {
+  display:flex; align-items:center; gap:8px; min-height:44px; cursor:pointer;
+}
+.sigil-preview-bookmark-completed input { flex:none; min-width:0; min-height:0; width:18px; height:18px; padding:0; }
+.sigil-preview-bookmark-details-actions { display:flex; gap:8px; flex-wrap:wrap; justify-content:flex-end; }
+.sigil-preview-sections-bookmarks .sigil-preview-bookmark-note {
+  display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden;
+}
 .sigil-preview-sections-bookmarks--standalone { margin:0; padding:0; border:0; }
 .sigil-preview-sections-bookmarks--standalone ul { max-height:min(50dvh,22rem); }
 @media(pointer:coarse),(max-width:480px) {
   .sigil-preview-sections-bookmarks summary { min-height:44px; }
+  .sigil-preview-bookmark-search button { min-inline-size:44px; }
 }
 @media(max-width:380px) {
   .sigil-preview-sections-bookmarks ul { max-height:min(33dvh,180px); gap:8px; }
@@ -54,9 +88,15 @@ export function createPreviewBookmarkControl(
   doc: Document,
   text: (key: string, zh: string, en: string) => string,
   actions: PreviewBookmarks,
-  options: { jump(key: string): void; edit?(key: string): void; standalone?: boolean },
+  options: {
+    jump(key: string): void
+    jumpAtSavedViewport?(key: string): void
+    edit?(key: string): void
+    standalone?: boolean
+  },
 ) {
-  const { jump, edit, standalone = false } = options
+  const { jump, jumpAtSavedViewport, edit, standalone = false } = options
+  const { view } = actions
   const details = standalone ? undefined : doc.createElement('details')
   const element = details ?? doc.createElement('section')
   element.className = 'sigil-preview-sections-bookmarks'
@@ -67,11 +107,35 @@ export function createPreviewBookmarkControl(
   toggle.type = 'button'
   const search = doc.createElement('input')
   search.type = 'search'
+  search.value = view.query
+  const clear = doc.createElement('button')
+  clear.type = 'button'
+  clear.textContent = '×'
+  const searchRow = doc.createElement('div')
+  searchRow.className = 'sigil-preview-bookmark-search'
+  searchRow.append(search, clear)
+  const order = doc.createElement('div')
+  order.className = 'sigil-preview-bookmark-order'
+  order.setAttribute('role', 'group')
+  const recent = doc.createElement('button')
+  const position = doc.createElement('button')
+  recent.type = position.type = 'button'
+  order.append(recent, position)
+  const review = doc.createElement('select')
+  const reviewOptions = reviewFilters.map((value) => {
+    const option = doc.createElement('option')
+    option.value = value
+    review.append(option)
+    return { value, option }
+  })
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-preview-bookmark-filters'
+  filters.append(searchRow, review, order)
   const empty = doc.createElement('p')
   const list = doc.createElement('ul')
   list.setAttribute('role', 'list')
   const editor = doc.createElement('form')
-  editor.className = 'sigil-preview-bookmark-rename'
+  editor.className = 'sigil-preview-bookmark-details'
   editor.hidden = true
   const label = doc.createElement('label')
   const caption = doc.createElement('span')
@@ -79,19 +143,32 @@ export function createPreviewBookmarkControl(
   name.type = 'text'
   name.maxLength = MAX_BOOKMARK_NAME_LENGTH
   label.append(caption, name)
+  const noteLabel = doc.createElement('label')
+  const noteCaption = doc.createElement('span')
+  const note = doc.createElement('textarea')
+  note.rows = 3
+  note.maxLength = MAX_SELECTION_PIN_NOTE_LENGTH
+  noteLabel.append(noteCaption, note)
+  const completedLabel = doc.createElement('label')
+  completedLabel.className = 'sigil-preview-bookmark-completed'
+  const completed = doc.createElement('input')
+  completed.type = 'checkbox'
+  const completedCaption = doc.createElement('span')
+  completedLabel.append(completed, completedCaption)
   const save = doc.createElement('button')
   save.type = 'submit'
   const cancel = doc.createElement('button')
   cancel.type = 'button'
   const editorActions = doc.createElement('div')
-  editorActions.className = 'sigil-preview-bookmark-rename-actions'
+  editorActions.className = 'sigil-preview-bookmark-details-actions'
   editorActions.append(cancel, save)
-  editor.append(label, editorActions)
+  editor.append(label, noteLabel, completedLabel, editorActions)
   const notice = doc.createElement('p')
-  notice.setAttribute('aria-live', 'polite')
+  notice.setAttribute('role', 'status')
+  notice.setAttribute('aria-atomic', 'true')
   notice.hidden = true
-  element.append(toggle, search, editor, notice, empty, list)
-  let editing: string | undefined
+  element.append(toggle, filters, editor, notice, empty, list)
+  let editing: PreviewBookmark | undefined
   let composing = false
 
   function noticeText(message = '') {
@@ -110,24 +187,30 @@ export function createPreviewBookmarkControl(
     return entry.excerpt || entry.title || positionLabel(entry)
   }
 
-  function beginRename(entry: PreviewBookmark) {
-    editing = entry.key
+  function beginEdit(entry: PreviewBookmark) {
+    editing = entry
     name.value = entry.name ?? ''
+    note.value = entry.note ?? ''
+    completed.checked = !!entry.completed
     noticeText()
     refresh()
     name.focus()
     name.select()
   }
 
-  function endRename() {
-    const key = editing
+  function endEdit() {
+    const key = editing?.key
     editing = undefined
     composing = false
     refresh()
-    const rename = [
-      ...list.querySelectorAll<HTMLButtonElement>('[data-bookmark-action="rename"]'),
+    const settings = [
+      ...list.querySelectorAll<HTMLButtonElement>('[data-bookmark-action="settings"]'),
     ].find((button) => button.dataset.readingBookmark === key)
-    ;(rename ?? (search.hidden ? toggle : search)).focus({ preventScroll: true })
+    ;(settings ?? (filters.hidden ? toggle : search)).focus({ preventScroll: true })
+  }
+
+  function destinations() {
+    return [...list.querySelectorAll<HTMLButtonElement>('[data-bookmark-action="jump"]')]
   }
 
   function refresh() {
@@ -143,7 +226,9 @@ export function createPreviewBookmarkControl(
     toggle.textContent = text('bookmark_current', '標記目前位置', 'Bookmark current position')
     toggle.setAttribute('aria-pressed', String(currentSaved))
     toggle.disabled = !currentAvailable
-    const edited = entries.find((entry) => entry.key === editing)
+    const draft = editing
+    const edited =
+      draft && entries.find((entry) => entry.key === draft.key && entry.pinnedAt === draft.pinnedAt)
     if (!edited && editing) {
       editing = undefined
       composing = false
@@ -151,26 +236,71 @@ export function createPreviewBookmarkControl(
       ;(toggle.disabled ? summary : toggle)?.focus({ preventScroll: true })
     }
     editor.hidden = !edited
-    search.hidden = !!edited || (!entries.length && !search.value)
+    filters.hidden = !!edited || (!entries.length && !view.query && view.review === 'all')
+    clear.hidden = !view.query
+    clear.setAttribute(
+      'aria-label',
+      text('bookmark_clear_search', '清除書籤搜尋', 'Clear bookmark search'),
+    )
     search.placeholder = text('bookmark_search', '搜尋閱讀書籤', 'Search reading bookmarks')
     search.setAttribute('aria-label', search.placeholder)
+    order.hidden = entries.length < 2
+    order.setAttribute(
+      'aria-label',
+      text('bookmark_sort_label', '書籤排序', 'Sort reading bookmarks'),
+    )
+    recent.textContent = text('bookmark_sort_recent', '最近加入', 'Recently added')
+    position.textContent = text('bookmark_sort_position', '頁面進度', 'Page progress')
+    recent.setAttribute('aria-pressed', String(view.order === 'recent'))
+    position.setAttribute('aria-pressed', String(view.order === 'position'))
     if (edited) {
       caption.textContent = text('bookmark_name', '書籤名稱', 'Bookmark name')
       name.placeholder = originalLabel(edited)
-      cancel.textContent = text('bookmark_cancel_name', '取消', 'Cancel')
-      save.textContent = text('bookmark_save_name', '儲存名稱', 'Save name')
+      noteCaption.textContent = text('bookmark_note', '校稿備註', 'Review note')
+      completedCaption.textContent = text(
+        'bookmark_mark_complete',
+        '標為已完成',
+        'Mark as reviewed',
+      )
+      cancel.textContent = text('bookmark_cancel_details', '取消', 'Cancel')
+      save.textContent = text('bookmark_save_details', '儲存書籤', 'Save bookmark')
     }
-    const words = normalizeSearchText(search.value).split(' ').filter(Boolean)
-    const matches = words.length
+    const words = normalizeSearchText(view.query).split(' ').filter(Boolean)
+    const found = words.length
       ? entries.filter((entry) => {
           const label = normalizeSearchText(
-            [entry.name, entry.title, entry.excerpt, positionLabel(entry)]
+            [
+              entry.name,
+              entry.title,
+              entry.excerpt,
+              entry.note,
+              entry.viewportLabel,
+              positionLabel(entry),
+            ]
               .filter(Boolean)
               .join(' '),
           )
           return words.every((word) => label.includes(word))
         })
       : entries
+    const reviewed = found.filter((entry) => entry.completed).length
+    const reviewLabels = {
+      all: text('bookmark_review_all', '全部校稿狀態', 'All review statuses'),
+      pending: text('bookmark_review_pending', '待校稿', 'Needs review'),
+      completed: text('bookmark_review_completed', '已完成', 'Reviewed'),
+    }
+    const counts = { all: found.length, pending: found.length - reviewed, completed: reviewed }
+    review.setAttribute('aria-label', text('bookmark_review_filter', '校稿狀態', 'Review status'))
+    for (const { value, option } of reviewOptions) {
+      option.textContent = text('bookmark_review_count', '{label}（{count}）', '{label} ({count})')
+        .replace('{label}', reviewLabels[value])
+        .replace('{count}', String(counts[value]))
+    }
+    review.value = view.review
+    const matches =
+      view.review === 'all'
+        ? found
+        : found.filter((entry) => !!entry.completed === (view.review === 'completed'))
     empty.hidden = !!edited || matches.length !== 0
     empty.textContent = entries.length
       ? text('bookmark_no_matches', '找不到符合的書籤。', 'No matching bookmarks.')
@@ -181,10 +311,12 @@ export function createPreviewBookmarkControl(
       ? (doc.activeElement as HTMLButtonElement)
       : null
     let nextFocus: HTMLButtonElement | undefined
-    const items = matches.map((entry) => {
+    const ordered =
+      view.order === 'position' ? [...matches].sort((a, b) => a.percent - b.percent) : matches
+    const items = ordered.map((entry) => {
       const row = doc.createElement('li')
       const destination = doc.createElement('button')
-      const rename = doc.createElement('button')
+      const settings = doc.createElement('button')
       const remove = doc.createElement('button')
       const original = originalLabel(entry)
       const title = entry.name || original
@@ -193,6 +325,17 @@ export function createPreviewBookmarkControl(
         const detail = doc.createElement('small')
         detail.textContent = original
         destination.append(detail)
+      }
+      if (entry.note) {
+        const annotation = doc.createElement('small')
+        annotation.className = 'sigil-preview-bookmark-note'
+        annotation.textContent = entry.note
+        destination.append(annotation)
+      }
+      if (entry.completed) {
+        const badge = doc.createElement('small')
+        badge.textContent = reviewLabels.completed
+        destination.append(badge)
       }
       if ((entry.title || entry.excerpt) && entry.fallback) {
         const fallback = doc.createElement('small')
@@ -206,11 +349,20 @@ export function createPreviewBookmarkControl(
               ).replace('{percent}', String(entry.percent))
         destination.append(fallback)
       }
+      if (
+        view.order === 'position' &&
+        original !== positionLabel(entry) &&
+        entry.fallback !== 'page'
+      ) {
+        const progress = doc.createElement('small')
+        progress.textContent = positionLabel(entry)
+        destination.append(progress)
+      }
       remove.textContent = text('bookmark_remove_short', '移除', 'Remove')
-      rename.textContent = text('bookmark_rename_short', '改名', 'Rename')
-      rename.setAttribute(
+      settings.textContent = text('bookmark_settings_short', '設定', 'Settings')
+      settings.setAttribute(
         'aria-label',
-        text('bookmark_rename', '重新命名書籤「{title}」', 'Rename bookmark “{title}”').replace(
+        text('bookmark_settings', '書籤設定「{title}」', 'Bookmark settings for “{title}”').replace(
           '{title}',
           () => title,
         ),
@@ -235,24 +387,52 @@ export function createPreviewBookmarkControl(
             'Edit bookmarked component “{title}”',
           ).replace('{title}', () => title),
         )
-        editButton.addEventListener('click', () => edit(entry.key))
+        editButton.addEventListener('click', () => {
+          view.lastKey = entry.key
+          edit(entry.key)
+        })
         buttons.push(editButton)
       }
-      buttons.push(rename, remove)
+      buttons.push(settings, remove)
+      const size = entry.viewportLabel
+      if (size && jumpAtSavedViewport) {
+        const viewport = doc.createElement('button')
+        viewport.textContent = size
+        viewport.dataset.bookmarkAction = 'viewport'
+        viewport.setAttribute(
+          'aria-label',
+          text(
+            'bookmark_saved_viewport',
+            '以書籤尺寸前往「{title}」，{size}',
+            'Open “{title}” at its saved size, {size}',
+          )
+            .replace('{title}', () => title)
+            .replace('{size}', () => size),
+        )
+        viewport.addEventListener('click', () => {
+          view.lastKey = entry.key
+          jumpAtSavedViewport(entry.key)
+        })
+        buttons.push(viewport)
+      }
       for (const button of buttons) {
         button.type = 'button'
         button.dataset.readingBookmark = entry.key
       }
       destination.dataset.bookmarkAction = 'jump'
-      rename.dataset.bookmarkAction = 'rename'
+      settings.dataset.bookmarkAction = 'settings'
       remove.dataset.bookmarkAction = 'remove'
       if (active?.dataset.readingBookmark === entry.key)
         nextFocus = buttons.find(
           (button) => button.dataset.bookmarkAction === active.dataset.bookmarkAction,
         )
-      destination.addEventListener('click', () => jump(entry.key))
-      rename.addEventListener('click', () => beginRename(entry))
+      destination.addEventListener('click', () => {
+        view.lastKey = entry.key
+        jump(entry.key)
+      })
+      settings.addEventListener('click', () => beginEdit(entry))
       remove.addEventListener('click', () => {
+        if (view.lastKey === entry.key) view.lastKey = undefined
         actions.remove(entry.key)
         refresh()
       })
@@ -263,35 +443,105 @@ export function createPreviewBookmarkControl(
     if (active) (nextFocus ?? (toggle.disabled ? summary : toggle))?.focus({ preventScroll: true })
   }
 
+  function applyQuery() {
+    view.query = search.value
+    refresh()
+    list.scrollTop = 0
+  }
+
   details?.addEventListener('toggle', refresh)
   search.addEventListener('input', (event) => {
-    if (!(event as InputEvent).isComposing) refresh()
+    if (!(event as InputEvent).isComposing) applyQuery()
   })
-  search.addEventListener('compositionend', refresh)
+  search.addEventListener('compositionend', applyQuery)
+  review.addEventListener('change', () => {
+    const filter = reviewFilters.find((value) => value === review.value)
+    if (!filter || filter === view.review) return
+    view.review = filter
+    refresh()
+    list.scrollTop = 0
+  })
+  clear.addEventListener('click', () => {
+    search.value = ''
+    search.focus({ preventScroll: true })
+    applyQuery()
+    if (filters.hidden) (toggle.disabled ? summary : toggle)?.focus({ preventScroll: true })
+  })
+  for (const [choice, button] of [
+    ['recent', recent],
+    ['position', position],
+  ] as const) {
+    button.addEventListener('click', () => {
+      if (view.order === choice) return
+      view.order = choice
+      refresh()
+      list.scrollTop = 0
+    })
+  }
+  element.addEventListener('keydown', (event) => {
+    if (
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+    const results = destinations()
+    const index = results.indexOf(event.target as HTMLButtonElement)
+    if (event.target !== search && index < 0) return
+    const next =
+      event.key === 'ArrowDown' ? results[index + 1] : index === 0 ? search : results[index - 1]
+    if (!next) return
+    event.preventDefault()
+    next.focus()
+  })
   toggle.addEventListener('click', () => {
     actions.toggleCurrent()
     refresh()
   })
-  cancel.addEventListener('click', endRename)
-  name.addEventListener('compositionstart', () => {
+  cancel.addEventListener('click', endEdit)
+  editor.addEventListener('compositionstart', () => {
     composing = true
   })
-  name.addEventListener('compositionend', () => {
+  editor.addEventListener('compositionend', () => {
     composing = false
   })
   editor.addEventListener('submit', (event) => {
     event.preventDefault()
     if (!editing || composing) return
-    if (actions.rename(editing, name.value)) endRename()
-    else {
+    const result = actions.updateDetails(editing.key, editing, {
+      name: name.value,
+      note: note.value,
+      completed: completed.checked,
+    })
+    if (result === 'saved' || result === 'session') {
       noticeText(
-        text(
-          'bookmark_name_unavailable',
-          '目前無法儲存書籤名稱。',
-          'The bookmark name could not be saved.',
-        ),
+        result === 'saved'
+          ? text('bookmark_saved', '已儲存書籤。', 'Bookmark saved.')
+          : text(
+              'bookmark_saved_session',
+              '書籤變更保留在目前的工作階段。',
+              'Bookmark changes are saved for this session.',
+            ),
       )
-      refresh()
+      endEdit()
+    } else {
+      noticeText(
+        result === 'invalid'
+          ? text(
+              'bookmark_details_invalid',
+              '請檢查書籤名稱與備註的長度和字元。',
+              'Check the length and characters in the bookmark name and note.',
+            )
+          : text(
+              'bookmark_details_unavailable',
+              '書籤已變更，請關閉設定後重新選取。',
+              'This bookmark changed. Close settings and select it again.',
+            ),
+      )
     }
   })
   editor.addEventListener('keydown', (event) => {
@@ -299,21 +549,24 @@ export function createPreviewBookmarkControl(
     event.stopPropagation()
     if (composing || event.isComposing || event.keyCode === 229) return
     event.preventDefault()
-    endRename()
+    endEdit()
   })
   return {
     element,
     refresh,
     focus() {
+      const results = destinations()
       const target =
-        list.querySelector<HTMLButtonElement>('[data-bookmark-action="jump"]') ??
+        results.find((button) => button.dataset.readingBookmark === view.lastKey) ??
+        results[0] ??
+        (view.query && !filters.hidden ? search : undefined) ??
         (toggle.disabled ? summary : toggle)
-      target?.focus({ preventScroll: true })
+      target?.focus()
       return !!target
     },
-    cancelRename() {
+    cancelEdit() {
       if (!editing) return false
-      if (!composing) endRename()
+      if (!composing) endEdit()
       return true
     },
   }

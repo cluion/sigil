@@ -1,5 +1,5 @@
 import type { ComponentNode, ResponsiveDevice, Style } from '@cluion/sigil-core'
-import { imageFramingRatios } from './image-crop-geometry.js'
+import { imageFramingRatios, type FocusPoint } from './image-crop-geometry.js'
 
 export const albumDevices = [
   'desktop',
@@ -28,11 +28,21 @@ export const photoCaptionStyle: Readonly<Style> = {
   'overflow-wrap': 'anywhere',
 }
 
-export function albumImageStyle(photoRatio?: MediaAlbumLayout['photoRatio']): Style {
+export function albumImageStyle(
+  photoRatio?: MediaAlbumLayout['photoRatio'],
+  cropFocus?: FocusPoint,
+): Style {
   const style: Style = { display: 'block', width: '100%', height: 'auto' }
   if (photoRatio && imageFramingRatios.includes(photoRatio)) {
     style['aspect-ratio'] = photoRatio
     style['object-fit'] = 'cover'
+    if (
+      cropFocus &&
+      [cropFocus.x, cropFocus.y].every(
+        (value) => Number.isFinite(value) && value >= 0 && value <= 100,
+      )
+    )
+      style['object-position'] = `${cropFocus.x}% ${cropFocus.y}%`
   }
   return style
 }

@@ -1,10 +1,14 @@
 import { closedCanvasDisclosures } from './canvas-visibility.js'
 import { readListMarkers } from './native-list-markers.js'
 
-const omittedText =
+export const omittedText =
   'script,style,template,noscript,iframe,input,select,textarea,[hidden],[inert],[aria-hidden="true" i],[data-sigil-hidden="1"]'
 
-export function readComponentText(frame: HTMLIFrameElement, id: string): string {
+export function hidesExportText(style: CSSStyleDeclaration): boolean {
+  return style.display === 'none' || style.contentVisibility === 'hidden'
+}
+
+export function findExportTextTarget(frame: HTMLIFrameElement, id: string): Element | undefined {
   const doc = frame.contentDocument
   const win = doc?.defaultView
   const target = doc?.querySelector(`[data-sigil-id="${CSS.escape(id)}"]`)
@@ -14,13 +18,17 @@ export function readComponentText(frame: HTMLIFrameElement, id: string): string 
     target.closest(omittedText) ||
     !closedCanvasDisclosures(target).next().done
   )
-    return ''
-  const computedStyle = (element: Element) => win.getComputedStyle(element)
-  const hidesContent = (style: CSSStyleDeclaration) =>
-    style.display === 'none' || style.contentVisibility === 'hidden'
+    return
   for (let parent = target.parentElement; parent; parent = parent.parentElement) {
-    if (hidesContent(computedStyle(parent))) return ''
+    if (hidesExportText(win.getComputedStyle(parent))) return
   }
+  return target
+}
+
+export function readComponentText(frame: HTMLIFrameElement, id: string): string {
+  const target = findExportTextTarget(frame, id)
+  if (!target) return ''
+  const win = target.ownerDocument.defaultView!
 
   function lineBreak(parts: string[]) {
     if (parts.length && !parts.at(-1)?.endsWith('\n')) parts.push('\n')
@@ -44,8 +52,8 @@ export function readComponentText(frame: HTMLIFrameElement, id: string): string 
 
   function visit(element: Element, parts: string[]) {
     if (element.matches(omittedText)) return
-    const style = computedStyle(element)
-    if (hidesContent(style)) return
+    const style = win.getComputedStyle(element)
+    if (hidesExportText(style)) return
     const { display, visibility } = style
     const visible = visibility !== 'hidden' && visibility !== 'collapse'
     if (element.localName === 'br') {

@@ -2,6 +2,7 @@ import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
 import {
   reviewDataTableDraft,
   type DataTableDraftChange,
+  type DataTableSettingChange,
   type DataTableShapeChange,
   type DataTableTextChange,
 } from './data-table-draft-review.js'
@@ -18,6 +19,14 @@ const words = {
   text: ['文字', 'Text'],
   row: ['資料列', 'Rows'],
   column: ['欄', 'Columns'],
+  settings: ['設定', 'Settings'],
+  settingsCount: ['設定（{count}）', 'Settings ({count})'],
+  rowHeaders: ['使用首欄作為列標題', 'Use first column as row headers'],
+  columnWidth: ['第 {column} 欄最小寬度', 'Minimum width of column {column}'],
+  scrollHeight: ['固定表頭', 'Fixed header'],
+  automatic: ['自動', 'Automatic'],
+  enabled: ['開啟', 'On'],
+  disabled: ['關閉', 'Off'],
   none: ['這個範圍沒有變更。', 'No changes in this view.'],
   before: ['原值', 'Original'],
   after: ['草稿', 'Draft'],
@@ -42,7 +51,7 @@ const words = {
   next: ['下一頁', 'Next page'],
 } as const
 
-const filters = ['all', 'text', 'row', 'column'] as const
+const filters = ['all', 'text', 'row', 'column', 'settings'] as const
 type Filter = (typeof filters)[number]
 const pageSize = 12
 
@@ -51,7 +60,7 @@ export function createDataTableReviewView(opts: {
   i18n?: I18n
   getDraft(): DataTableDraft
   openChange(change: DataTableDraftChange): void
-  restore(change: DataTableTextChange): boolean
+  restore(change: DataTableTextChange | DataTableSettingChange): boolean
 }) {
   const { doc, i18n } = opts
   const el = doc.createElement('div')
@@ -83,7 +92,12 @@ export function createDataTableReviewView(opts: {
   el.append(summary, chooser, empty, results, paging)
 
   let original: DataTableDraft | undefined
-  let changes: ReturnType<typeof reviewDataTableDraft> = { text: [], row: [], column: [] }
+  let changes: ReturnType<typeof reviewDataTableDraft> = {
+    text: [],
+    row: [],
+    column: [],
+    settings: [],
+  }
   let category: Filter = 'all'
   let page = 0
   filter.addEventListener('change', () => {
@@ -152,11 +166,27 @@ export function createDataTableReviewView(opts: {
     const values = doc.createElement('dl')
     const actions = doc.createElement('div')
     actions.className = 'sigil-dt-review-actions'
-    title.textContent = change.kind === 'text' ? describeText(change) : describeShape(change)
+    title.textContent =
+      change.kind === 'text'
+        ? describeText(change)
+        : change.kind === 'rowHeaders' || change.kind === 'scrollHeight'
+          ? t(change.kind)
+          : change.kind === 'columnWidth'
+            ? t('columnWidth', { column: change.column + 1 })
+            : describeShape(change)
     li.append(title)
     if (change.kind === 'text') {
       value(values, 'before', change.before, 'empty')
       value(values, 'after', change.after, 'empty')
+    } else if (change.kind === 'rowHeaders') {
+      value(values, 'before', t(change.before ? 'enabled' : 'disabled'), 'empty')
+      value(values, 'after', t(change.after ? 'enabled' : 'disabled'), 'empty')
+    } else if (change.kind === 'columnWidth') {
+      value(values, 'before', change.before ?? t('automatic'), 'empty')
+      value(values, 'after', change.after ?? t('automatic'), 'empty')
+    } else if (change.kind === 'scrollHeight') {
+      value(values, 'before', change.before ? `${change.before} px` : t('disabled'), 'empty')
+      value(values, 'after', change.after ? `${change.after} px` : t('disabled'), 'empty')
     } else {
       const label = doc.createElement('p')
       label.className = 'sigil-dt-hint'
@@ -176,17 +206,22 @@ export function createDataTableReviewView(opts: {
       )
     }
     li.append(values)
-    if (change.kind === 'text' || change.after !== undefined) {
+    const shape = change.kind === 'row' || change.kind === 'column'
+    if (!shape || change.after !== undefined) {
       const edit = button(() => opts.openChange(change))
       edit.textContent = t('edit')
-      const destination =
-        change.kind === 'text'
-          ? title.textContent
-          : t(`${change.kind}Position`, { n: change.after! + 1 })
+      const destination = shape
+        ? t(`${change.kind}Position`, { n: change.after! + 1 })
+        : title.textContent
       edit.setAttribute('aria-label', `${edit.textContent} · ${destination}`)
       actions.append(edit)
     }
-    if (change.kind === 'text') {
+    if (
+      change.kind === 'text' ||
+      change.kind === 'rowHeaders' ||
+      change.kind === 'columnWidth' ||
+      change.kind === 'scrollHeight'
+    ) {
       const restore = button(() => {
         if (!original || !opts.restore(change)) return
         changes = reviewDataTableDraft(original, opts.getDraft())
@@ -204,7 +239,9 @@ export function createDataTableReviewView(opts: {
   }
   function draw(restored = false) {
     const matches =
-      category === 'all' ? [...changes.text, ...changes.row, ...changes.column] : changes[category]
+      category === 'all'
+        ? [...changes.settings, ...changes.text, ...changes.row, ...changes.column]
+        : changes[category]
     const total = matches.length
     page = Math.max(0, Math.min(page, Math.ceil(total / pageSize) - 1))
     const first = page * pageSize
@@ -214,7 +251,9 @@ export function createDataTableReviewView(opts: {
       row: changes.row.length,
       column: changes.column.length,
     }
-    const report = t('summary', counts)
+    const report = changes.settings.length
+      ? `${t('summary', counts)} · ${t('settingsCount', { count: changes.settings.length })}`
+      : t('summary', counts)
     summary.textContent = restored ? `${t('restored')} ${report}` : report
     filterLabel.textContent = t('filter')
     choices.forEach((option, index) => {

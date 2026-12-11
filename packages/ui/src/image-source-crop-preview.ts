@@ -1,6 +1,7 @@
 import { createId } from '@cluion/sigil-core'
 import type { CanvasImageFrame } from './image-framing-preview.js'
 import {
+  focusFromCropOrigin,
   getImageCrop,
   panImageCrop,
   parseImageFocus,
@@ -24,6 +25,9 @@ interface Labels {
   overlay: string
   divider: string
   panHint: string
+  cropGuide: string
+  cropGuideControl: string
+  cropGuideHint: string
 }
 
 interface FocusDraft {
@@ -39,12 +43,18 @@ export function hasFramedSize({ element, frame, source }: CanvasImageFrame): boo
   return Math.abs(frame.height - (frame.width * source.height) / source.width) > 1
 }
 
+export function editableCropFocus(frame: CanvasImageFrame): FocusPoint | undefined {
+  if (frame.element.style.getPropertyPriority('object-position') === 'important') return
+  if (hasFramedSize(frame)) return parseImageFocus(frame.position)
+}
+
 export function createImageSourceCropPreview(doc: Document, replacementUrl: string) {
   const el = doc.createElement('div')
   const photos = doc.createElement('div')
   photos.className = 'sigil-image-source-crops'
   let measured: CanvasImageFrame | undefined
   let labels: Labels | undefined
+  let replacementSize: ImageSize | undefined
 
   const slots = (['current', 'replacement'] as const).map((kind) => {
     const figure = doc.createElement('figure')
@@ -123,10 +133,31 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
   heading.append(label, value)
   const reset = doc.createElement('button')
   reset.type = 'button'
+  const guide = doc.createElement('details')
+  guide.className = 'sigil-image-source-guide'
+  const guideToggle = doc.createElement('summary')
+  const guideSurface = doc.createElement('div')
+  guideSurface.className = 'sigil-image-source-guide-surface'
+  guideSurface.tabIndex = 0
+  guideSurface.setAttribute('role', 'slider')
+  guideSurface.setAttribute('aria-valuemin', '0')
+  guideSurface.setAttribute('aria-valuemax', '100')
+  const guideImage = doc.createElement('canvas')
+  guideImage.setAttribute('aria-hidden', 'true')
+  const guideMask = doc.createElement('div')
+  guideMask.className = 'sigil-image-source-guide-mask'
+  guideMask.setAttribute('aria-hidden', 'true')
+  const guideFrame = doc.createElement('span')
+  guideMask.append(guideFrame)
+  guideSurface.append(guideImage, guideMask)
+  const guideHint = doc.createElement('p')
+  guideHint.id = slider.id + '-guide-hint'
+  guideSurface.setAttribute('aria-describedby', guideHint.id)
+  guide.append(guideToggle, guideHint, guideSurface)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   status.hidden = true
-  controls.append(heading, slider, reset, status)
+  controls.append(heading, slider, reset, guide, status)
   el.append(modes, photos, wipe, controls)
 
   let draft: FocusDraft | undefined
@@ -134,11 +165,14 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
   let crop: ImageCrop | undefined
   let axis: keyof FocusPoint | undefined
   let prefersOverlay = false
+  let guideSource: HTMLImageElement | undefined
   let pan:
     | {
+        target: 'image' | 'guide'
         pointerId: number
         start: FocusPoint
         point: FocusPoint
+        offset: number
         size: ImageSize
         x: number
         y: number
@@ -182,6 +216,29 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     updateWipe()
   })
 
+  function paintGuide(image: HTMLImageElement, point: FocusPoint, direction: keyof FocusPoint) {
+    if (!guide.open || !measured || !labels) return
+    const source = { width: image.naturalWidth, height: image.naturalHeight }
+    const rect = getImageCrop(source, measured.frame, measured.fit, point)
+    if (!rect) return
+    if (guideSource !== image) {
+      const pixels = Math.min(1, 640 / source.width, 640 / source.height)
+      guideImage.width = Math.max(1, Math.round(source.width * pixels))
+      guideImage.height = Math.max(1, Math.round(source.height * pixels))
+      guideImage.getContext('2d')?.drawImage(image, 0, 0, guideImage.width, guideImage.height)
+      guideSurface.style.aspectRatio = `${source.width} / ${source.height}`
+      guideSurface.style.width = `${Math.min(340, (164 * source.width) / source.height)}px`
+      guideSource = image
+    }
+    guideFrame.style.left = `${rect.left * 100}%`
+    guideFrame.style.top = `${rect.top * 100}%`
+    guideFrame.style.width = `${rect.width * 100}%`
+    guideFrame.style.height = `${rect.height * 100}%`
+    guideSurface.setAttribute('aria-valuenow', String(point[direction]))
+    guideSurface.setAttribute('aria-valuetext', `${point[direction]}%`)
+    guideSurface.setAttribute('aria-orientation', direction === 'x' ? 'horizontal' : 'vertical')
+  }
+
   function syncFocus() {
     if (!axis || !initial || !draft || !measured || !replacement.image || !labels) {
       controls.hidden = true
@@ -203,6 +260,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     replacement.image.style.objectPosition = override
       ? `${point.x}% ${point.y}%`
       : measured.position
+    paintGuide(replacement.image, point, axis)
   }
 
   function stageFocus(next: FocusPoint) {
@@ -229,14 +287,62 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     slider.focus()
     syncFocus()
   })
+  guide.addEventListener('toggle', () => {
+    if (!guide.open && pan?.target === 'guide') {
+      cancelPan()
+      return
+    }
+    syncFocus()
+    if (guide.open && !controls.hidden) guideSurface.scrollIntoView({ block: 'nearest' })
+  })
+  guideSurface.addEventListener('keydown', (event) => {
+    if (
+      !axis ||
+      !initial ||
+      !draft ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.isComposing
+    )
+      return
+    const start = draft.point ?? initial
+    const step = event.shiftKey ? 10 : 1
+    let value: number
+    switch (event.key) {
+      case 'Home':
+        value = 0
+        break
+      case 'End':
+        value = 100
+        break
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        value = Math.max(0, start[axis] - step)
+        break
+      case 'ArrowRight':
+      case 'ArrowDown':
+        value = Math.min(100, start[axis] + step)
+        break
+      default:
+        return
+    }
+    event.preventDefault()
+    cancelPan()
+    stageFocus({ ...start, [axis]: Math.round(value * 10) / 10 })
+  })
 
   const surface = replacement.surface
+  function panSurface() {
+    return pan?.target === 'guide' ? guideSurface : surface
+  }
   function endPan() {
     if (!pan) return false
     const { pointerId } = pan
+    const target = panSurface()
     pan = undefined
-    surface.removeAttribute('data-panning')
-    if (surface.hasPointerCapture(pointerId)) surface.releasePointerCapture(pointerId)
+    target.removeAttribute('data-panning')
+    if (target.hasPointerCapture(pointerId)) target.releasePointerCapture(pointerId)
     return true
   }
   function cancelPan() {
@@ -246,8 +352,12 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
   }
   function pointAt(event: PointerEvent): FocusPoint | undefined {
     if (!pan || !crop || !axis) return
-    const { width, height } = surface.getBoundingClientRect()
+    const { left, top, width, height } = panSurface().getBoundingClientRect()
     if (width !== pan.size.width || height !== pan.size.height) return
+    if (pan.target === 'guide') {
+      const offset = axis === 'x' ? (event.clientX - left) / width : (event.clientY - top) / height
+      return focusFromCropOrigin(crop, pan.start, { x: 0, y: 0, [axis]: offset - pan.offset })
+    }
     const point = panImageCrop(
       crop,
       pan.start,
@@ -260,46 +370,63 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
       ? pan.start
       : { ...pan.start, [axis]: Math.round(point[axis] * 10) / 10 }
   }
-  surface.addEventListener('pointerdown', (event) => {
-    if (pan || event.button !== 0 || !event.isPrimary || !axis || !crop || !initial || !draft)
-      return
-    const { width, height } = surface.getBoundingClientRect()
-    if (!width || !height) return
-    const start = draft.point ?? initial
-    event.preventDefault()
-    surface.setPointerCapture(event.pointerId)
-    pan = {
-      pointerId: event.pointerId,
-      start,
-      point: start,
-      size: { width, height },
-      x: event.clientX,
-      y: event.clientY,
-    }
-    surface.setAttribute('data-panning', '')
-    syncFocus()
-  })
-  surface.addEventListener('pointermove', (event) => {
-    if (pan?.pointerId !== event.pointerId) return
-    const point = pointAt(event)
-    if (point) {
-      pan.point = point
-      syncFocus()
-    } else cancelPan()
-  })
-  surface.addEventListener('pointerup', (event) => {
-    if (pan?.pointerId !== event.pointerId) return
-    const point = pointAt(event)
-    const start = pan.start
-    endPan()
-    if (point && (point.x !== start.x || point.y !== start.y)) stageFocus(point)
-    else syncFocus()
-  })
   function interruptPan(event: PointerEvent) {
     if (pan?.pointerId === event.pointerId) cancelPan()
   }
-  surface.addEventListener('pointercancel', interruptPan)
-  surface.addEventListener('lostpointercapture', interruptPan)
+  for (const [host, target] of [
+    [surface, 'image'],
+    [guideSurface, 'guide'],
+  ] as const) {
+    host.addEventListener('pointerdown', (event) => {
+      if (pan || event.button !== 0 || !event.isPrimary || !axis || !crop || !initial || !draft)
+        return
+      const { left, top, width, height } = host.getBoundingClientRect()
+      if (!width || !height) return
+      const start = draft.point ?? initial
+      let offset = 0
+      if (target === 'guide') {
+        const visible = axis === 'x' ? crop.width : crop.height
+        const origin = ((1 - visible) * start[axis]) / 100
+        const clicked =
+          axis === 'x' ? (event.clientX - left) / width : (event.clientY - top) / height
+        offset = clicked >= origin && clicked <= origin + visible ? clicked - origin : visible / 2
+        host.focus({ preventScroll: true })
+      }
+      event.preventDefault()
+      host.setPointerCapture(event.pointerId)
+      pan = {
+        target,
+        pointerId: event.pointerId,
+        start,
+        point: start,
+        offset,
+        size: { width, height },
+        x: event.clientX,
+        y: event.clientY,
+      }
+      if (target === 'guide') pan.point = pointAt(event) ?? start
+      host.setAttribute('data-panning', '')
+      syncFocus()
+    })
+    host.addEventListener('pointermove', (event) => {
+      if (pan?.pointerId !== event.pointerId) return
+      const point = pointAt(event)
+      if (point) {
+        pan.point = point
+        syncFocus()
+      } else cancelPan()
+    })
+    host.addEventListener('pointerup', (event) => {
+      if (pan?.pointerId !== event.pointerId) return
+      const point = pointAt(event)
+      const start = pan.start
+      endPan()
+      if (point && (point.x !== start.x || point.y !== start.y)) stageFocus(point)
+      else syncFocus()
+    })
+    host.addEventListener('pointercancel', interruptPan)
+    host.addEventListener('lostpointercapture', interruptPan)
+  }
 
   function announce(slot: Slot) {
     if (!labels) return
@@ -328,7 +455,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     wipeSurface.style.width = width * scale + 'px'
     wipeSurface.style.height = height * scale + 'px'
     if (pan) {
-      const box = surface.getBoundingClientRect()
+      const box = panSurface().getBoundingClientRect()
       if (box.width !== pan.size.width || box.height !== pan.size.height) cancelPan()
     }
   }
@@ -346,6 +473,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
     initial = undefined
     axis = undefined
     crop = undefined
+    guideSource = undefined
     panHint.hidden = true
     delete surface.dataset.cropPan
     controls.hidden = true
@@ -364,6 +492,13 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
 
   return {
     el,
+    readReplacementSize: () => replacementSize,
+    clearDraftFocus() {
+      if (!draft) return
+      cancelPan()
+      draft.point = undefined
+      syncFocus()
+    },
     show(frame: CanvasImageFrame, focus?: FocusDraft) {
       clear()
       measured = frame
@@ -372,7 +507,7 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
         String(frame.frame.width / frame.frame.height),
       )
       draft = focus
-      initial = focus && hasFramedSize(frame) ? parseImageFocus(frame.position) : undefined
+      initial = focus && editableCropFocus(frame)
       for (const slot of slots) {
         const image = doc.createElement('img')
         image.alt = ''
@@ -391,12 +526,8 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
           announce(slot)
           updateComparison()
           if (slot === replacement && slot.state === 'ready') {
-            crop = getImageCrop(
-              { width: image.naturalWidth, height: image.naturalHeight },
-              frame.frame,
-              frame.fit,
-              initial,
-            )
+            replacementSize = { width: image.naturalWidth, height: image.naturalHeight }
+            crop = getImageCrop(replacementSize, frame.frame, frame.fit, initial)
             axis = crop && (crop.width < 1 ? 'x' : 'y')
             syncFocus()
           }
@@ -416,6 +547,9 @@ export function createImageSourceCropPreview(doc: Document, replacementUrl: stri
       overlay.textContent = labels.overlay
       wipeLabel.textContent = labels.divider
       panHint.textContent = labels.panHint
+      guideToggle.textContent = labels.cropGuide
+      guideSurface.setAttribute('aria-label', `${labels.cropGuideControl} · ${labels.device}`)
+      guideHint.textContent = labels.cropGuideHint
       updateWipe()
       updateComparison()
       for (const slot of slots) announce(slot)

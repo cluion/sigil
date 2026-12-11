@@ -8,6 +8,7 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import type { CanvasAppearanceTool } from './canvas-appearance-controls.js'
+import type { CanvasColorContrastOptions } from './canvas-color-contrast.js'
 import {
   createCanvasBackgroundColorControls,
   createCanvasBackgroundColorDraft,
@@ -22,12 +23,19 @@ import { isGrid } from './grid-columns.js'
 import { createCanvasImageWidthControls } from './canvas-image-width-controls.js'
 import { canEditCanvasImageWidth, createCanvasImageWidthDraft } from './canvas-image-width-draft.js'
 import { keepLayoutPreviewInFrame } from './canvas-layout-preview.js'
+import { revealCanvasTarget } from './canvas-visibility.js'
 import { createCanvasMaxWidthControls, createCanvasMaxWidthDraft } from './canvas-max-width-edit.js'
 import {
   createCanvasMinHeightControls,
   createCanvasMinHeightDraft,
 } from './canvas-min-height-edit.js'
 import { createCanvasOpacityControls, createCanvasOpacityDraft } from './canvas-opacity-edit.js'
+import { createCanvasOverflowControls, createCanvasOverflowDraft } from './canvas-overflow-edit.js'
+import {
+  createCanvasStickyControls,
+  createCanvasStickyDraft,
+  hasStickyLayout,
+} from './canvas-sticky-edit.js'
 import {
   createCanvasOrientationControls,
   createCanvasOrientationDraft,
@@ -53,7 +61,7 @@ import {
   createCanvasTextWrapDraft,
   type CanvasTextWrapScope,
 } from './canvas-text-wrap-edit.js'
-import type { BoxProperty } from './box-spacing.js'
+import type { BoxProperty, BoxSide } from './box-spacing.js'
 import { supportsImageFraming } from './image-framing.js'
 import { acceptsFlowComponents } from './flow-container.js'
 import { collectPageColors } from './page-colors.js'
@@ -69,6 +77,8 @@ const formDrafts = {
   'adjust-gradient': createCanvasGradientDraft,
   'adjust-grid-flow': createCanvasGridFlowDraft,
   'adjust-opacity': createCanvasOpacityDraft,
+  'adjust-overflow': createCanvasOverflowDraft,
+  'adjust-sticky': createCanvasStickyDraft,
   'adjust-orientation': createCanvasOrientationDraft,
   'adjust-min-height': createCanvasMinHeightDraft,
   'adjust-max-width': createCanvasMaxWidthDraft,
@@ -89,6 +99,8 @@ type AppearanceAction = Exclude<
   | 'adjust-text-alignment'
   | 'adjust-text-color'
   | 'adjust-grid-flow'
+  | 'adjust-overflow'
+  | 'adjust-sticky'
 >
 export type LayoutAction = 'adjust-padding' | 'adjust-margin' | 'resize-image' | FormAction
 
@@ -141,6 +153,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     draft: { valid(): boolean; destroy(): void }
     controls?: { destroy(): void }
     onStop?: () => void
+    onFinish?: (restoreFocus: boolean) => boolean
   }
   let session: Session | undefined
   let applying = false
@@ -181,10 +194,16 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
         hasCanvasSpacingBox(target as HTMLElement)
       )
     }
-    if (action === 'adjust-min-height' || action === 'adjust-max-width') {
+    if (
+      action === 'adjust-min-height' ||
+      action === 'adjust-max-width' ||
+      action === 'adjust-overflow' ||
+      action === 'adjust-sticky'
+    ) {
       const root = engine.getTree()
       return (
         node.id !== root.id &&
+        (action !== 'adjust-sticky' || hasStickyLayout(target)) &&
         acceptsFlowComponents(node, richText, registry) &&
         canEditCanvasSpacing(root, node.id, richText, registry, device, 'margin') &&
         hasCanvasSpacingBox(target as HTMLElement, 'margin')
@@ -223,18 +242,30 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     return !!node && !!target && available(action, node, target)
   }
 
-  function stop() {
+  function endSession() {
     const current = session
     session = undefined
     current?.controls?.destroy()
     current?.draft.destroy()
     current?.onStop?.()
+    return current?.onFinish
+  }
+
+  function stop() {
+    endSession()?.(false)
   }
 
   function open(
     action: LayoutAction,
     trigger?: HTMLElement,
-    context?: { returnTo?: LayoutAction; wrapScope?: CanvasTextWrapScope; onStop?: () => void },
+    context?: {
+      returnTo?: LayoutAction
+      wrapScope?: CanvasTextWrapScope
+      maxWidthTrial?: true
+      side?: BoxSide
+      onStop?: () => void
+      onFinish?: Session['onFinish']
+    },
   ): boolean {
     const id = engine.getSelection()
     if (!id || !canOpen(action) || !interactive() || trigger?.closest('[inert]')) return false
@@ -257,7 +288,16 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       ((name !== 'font-size' && name !== 'line-height' && name !== 'letter-spacing') ||
         options.acceptsTypographyValue?.(name, value) !== false)
     const draft = isFormAction(action)
-      ? formDrafts[action](engine, target, device, canContinue, acceptsDeclaration)
+      ? formDrafts[action](
+          engine,
+          target,
+          device,
+          canContinue,
+          acceptsDeclaration,
+          (beforeScroll) => {
+            revealCanvasTarget(container, iframe, target, 'reveal-entire', beforeScroll)
+          },
+        )
       : action === 'resize-image'
         ? createCanvasImageWidthDraft(engine, id, device, target as HTMLImageElement, {
             richText,
@@ -280,6 +320,8 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       if (!usable()) return false
       applying = true
       try {
+        if ('kind' in draft && (draft.kind === 'color' || draft.kind === 'background-color'))
+          return draft.apply(options.colorPins?.recordRecent)
         return draft.apply()
       } finally {
         applying = false
@@ -298,16 +340,21 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     }
     const onClose = () => {
       if (session !== current) return
-      stop()
+      const finish = endSession()
       options.repaint()
-      restoreFocus()
+      if (!finish?.(true)) restoreFocus()
     }
     function onSwitch(tool: CanvasAppearanceTool) {
       if (!usable()) return
-      stop()
-      if (!open(appearanceActions[tool], trigger, { returnTo: context?.returnTo ?? action })) {
+      const finish = endSession()
+      if (
+        !open(appearanceActions[tool], trigger, {
+          returnTo: context?.returnTo ?? action,
+          onFinish: finish,
+        })
+      ) {
         options.repaint()
-        restoreFocus()
+        if (!finish?.(true)) restoreFocus()
       }
     }
     const shared = { container, iframe, mount, device, i18n, onClose }
@@ -316,12 +363,23 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       ...shared,
       colorPins: options.colorPins,
       acceptsColorValue: options.acceptsColorValue,
+      pageColorSearch: { root: engine.getTree, device },
       onSwitch,
       revealPreview: () => keepLayoutPreviewInFrame(target),
       availableTools: appearanceTools.filter((tool) =>
         available(appearanceActions[tool], node, target),
       ),
     }
+    const colorContrast = (projectedColor: CanvasColorContrastOptions['projectedColor']) => ({
+      mount,
+      iframe,
+      device,
+      i18n,
+      id,
+      root: engine.getTree(),
+      stylesheets: engine.toJSON().stylesheets,
+      projectedColor,
+    })
     try {
       options.prepare()
       if (usable() && draft.valid()) {
@@ -333,6 +391,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
                 ...appearance,
                 acceptsColorValue: draft.accepts,
                 pageColors: () => collectPageColors(engine.getTree(), device, draft.accepts),
+                contrast: colorContrast(draft.projectedColor),
                 draft: { ...draft, apply },
               })
               break
@@ -341,16 +400,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
                 ...appearance,
                 acceptsColorValue: draft.accepts,
                 pageColors: () => collectPageColors(engine.getTree(), device, draft.accepts),
-                contrast: {
-                  mount,
-                  iframe,
-                  device,
-                  i18n,
-                  id,
-                  root: engine.getTree(),
-                  stylesheets: engine.toJSON().stylesheets,
-                  projectedColor: draft.projectedColor,
-                },
+                contrast: colorContrast(draft.projectedColor),
                 draft: { ...draft, apply },
               })
               break
@@ -392,6 +442,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
                 ...appearance,
                 pageColors,
                 mixed: draft.mixed,
+                initialScope: context?.side && `border-${context.side}`,
                 draft: { ...draft, apply },
               })
               break
@@ -404,6 +455,12 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
               break
             case 'opacity':
               controls = createCanvasOpacityControls({ ...appearance, draft: { ...draft, apply } })
+              break
+            case 'overflow':
+              controls = createCanvasOverflowControls({ ...appearance, draft: { ...draft, apply } })
+              break
+            case 'sticky':
+              controls = createCanvasStickyControls({ ...appearance, draft: { ...draft, apply } })
               break
             case 'orientation':
               controls = createCanvasOrientationControls({
@@ -423,6 +480,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
               controls = createCanvasMaxWidthControls({
                 ...appearance,
                 target,
+                trial: context?.maxWidthTrial,
                 draft: { ...draft, apply },
               })
               break
@@ -435,6 +493,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
             ...shared,
             target,
             property,
+            initialSide: context?.side,
             draft: {
               ...draft,
               apply,
@@ -466,7 +525,9 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
         options.repaint()
       }
     }
-    return session === current
+    if (session !== current) return false
+    current.onFinish = context?.onFinish
+    return true
   }
   return {
     active: () => session?.action,

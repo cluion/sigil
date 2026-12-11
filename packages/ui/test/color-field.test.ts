@@ -10,6 +10,30 @@ afterEach(() => {
 })
 
 describe('釘選色彩', () => {
+  it('最近用色以等價色去重，重開工作區後保留最後一次套用的值', () => {
+    const view = document.defaultView!
+    const storageScope = 'recent-colors-field'
+    const pins = createColorPins(view, storageScope)
+    const isolated = createColorPins(view, false)
+    cleanup.push(() => {
+      isolated.destroy()
+      pins.destroy()
+      for (const key of Object.keys(localStorage))
+        if (key.startsWith('sigil:recent-color:' + JSON.stringify(storageScope) + ':'))
+          localStorage.removeItem(key)
+    })
+    pins.recordRecent('#369')
+    pins.recordRecent('#ffcc00')
+    pins.recordRecent('#336699')
+    pins.recordRecent('var(--brand)')
+    expect(pins.recent().map(({ value }) => value)).toEqual(['#336699', '#ffcc00'])
+    expect(isolated.recent()).toEqual([])
+    pins.destroy()
+    const reopened = createColorPins(view, storageScope)
+    cleanup.push(reopened.destroy)
+    expect(reopened.recent().map(({ key }) => key)).toEqual(['#336699', '#ffcc00'])
+  })
+
   it('以等價色去重，保留原色值並隔離各儲存範圍', () => {
     const win = {
       localStorage,

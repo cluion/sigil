@@ -1,9 +1,255 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import { responsiveImageSourceMedia, type ComponentNode, type SigilDoc } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 
 const blockedPreviewInitScript =
   "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 跨草稿暫存圖層' : '桌面跨草稿暫存圖層', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1440, height: touch ? 780 : 900 },
+      hasTouch: touch,
+    })
+
+    test('切換草稿後仍可核對與貼上原稿的圖層、錨點和裝置照片', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/activity/')
+      const sourceTitle = '早場原稿'
+      const targetTitle = '晚場草稿'
+      const sourceKey = 'sigil-demo-activity-v1'
+      const targetKey = `sigil-demo-activity-page-v1:${targetTitle}`
+      const photos = await page.evaluate(
+        async ({ sourceTitle, targetTitle, sourceKey, targetKey, media }) => {
+          const photos = ['desktop', 'mobile'].map((device, index) => {
+            const canvas = document.createElement('canvas')
+            canvas.width = index ? 8 : 12
+            canvas.height = index ? 12 : 8
+            const context = canvas.getContext('2d')!
+            context.fillStyle = index ? '#2d5873' : '#cd8739'
+            context.fillRect(0, 0, canvas.width, canvas.height)
+            const url = canvas.toDataURL('image/png')
+            return {
+              id: `copy-photo-${device}`,
+              name: `${device}.png`,
+              mimeType: 'image/png',
+              size: atob(url.split(',')[1]!).length,
+              url,
+              width: canvas.width,
+              height: canvas.height,
+            }
+          })
+          await new Promise<void>((resolve, reject) => {
+            const open = indexedDB.open('sigil-workshop-photos', 2)
+            open.onupgradeneeded = () => {
+              const db = open.result
+              if (!db.objectStoreNames.contains('photos')) {
+                db.createObjectStore('photos', { keyPath: 'id' }).createIndex('size', 'size')
+              }
+            }
+            open.onerror = () => reject(open.error)
+            open.onsuccess = () => {
+              const db = open.result
+              const tx = db.transaction('photos', 'readwrite')
+              for (const photo of photos) tx.objectStore('photos').put(photo)
+              tx.oncomplete = () => {
+                db.close()
+                resolve()
+              }
+              tx.onabort = () => {
+                db.close()
+                reject(tx.error)
+              }
+            }
+          })
+          const source: SigilDoc = {
+            version: 1,
+            meta: { title: sourceTitle },
+            root: {
+              id: 'source-root',
+              type: 'section',
+              children: [
+                {
+                  id: 'copy-card',
+                  type: 'section',
+                  name: '報名卡',
+                  children: [
+                    {
+                      id: 'copy-heading',
+                      type: 'text',
+                      tagName: 'h2',
+                      content: '早場報名資訊',
+                      attributes: { id: 'signup' },
+                    },
+                    {
+                      id: 'copy-link',
+                      type: 'text',
+                      tagName: 'a',
+                      content: '查看報名資訊',
+                      attributes: { href: '#signup' },
+                    },
+                    {
+                      id: 'copy-picture',
+                      type: 'section',
+                      tagName: 'picture',
+                      attributes: { 'data-mobile-picture': 'v1' },
+                      children: [
+                        {
+                          id: 'copy-mobile',
+                          type: 'section',
+                          tagName: 'source',
+                          attributes: {
+                            'data-mobile-image': 'v1',
+                            media,
+                            srcset: '/placeholder.svg',
+                          },
+                        },
+                        { id: 'copy-desktop', type: 'image', attributes: { alt: '場次封面' } },
+                      ],
+                    },
+                  ],
+                },
+                {
+                  id: 'copy-note',
+                  type: 'text',
+                  tagName: 'p',
+                  name: '報到備註',
+                  content: '請提早五分鐘報到。',
+                },
+              ],
+            },
+          }
+          const destination: SigilDoc = {
+            version: 1,
+            root: {
+              id: 'destination-root',
+              type: 'section',
+              children: [
+                {
+                  id: 'destination-heading',
+                  type: 'text',
+                  tagName: 'h1',
+                  content: targetTitle,
+                  attributes: { id: 'signup' },
+                },
+              ],
+            },
+          }
+          localStorage.setItem(
+            sourceKey,
+            JSON.stringify({
+              format: 'workshop-photos-v2',
+              doc: source,
+              photoRefs: [
+                ['copy-desktop', photos[0]!.id],
+                ['copy-mobile', photos[1]!.id],
+              ],
+            }),
+          )
+          localStorage.setItem(targetKey, JSON.stringify(destination))
+          return photos
+        },
+        {
+          sourceTitle,
+          targetTitle,
+          sourceKey,
+          targetKey,
+          media: responsiveImageSourceMedia.mobile,
+        },
+      )
+      await page.goto('/activity/?component=copy-card')
+      const use = (item: Locator) => (touch ? item.tap() : item.press('Enter'))
+      const button = (parent: Page | Locator, name: string) =>
+        parent.getByRole('button', { name, exact: true })
+      const run = async (name: string) => {
+        await use(button(page, '搜尋指令'))
+        const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+        await palette.getByRole('combobox').fill(name)
+        await use(palette.getByRole('option', { name, exact: true }))
+        await expect(palette).toBeHidden()
+      }
+      const read = (key: string) => page.evaluate((key) => localStorage.getItem(key), key)
+      const sourceBefore = await read(sourceKey)
+      const destinationBefore = await read(targetKey)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.locator('[data-sigil-id="copy-card"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await page.evaluate(() => {
+        const decode = HTMLImageElement.prototype.decode
+        let release!: () => void
+        const held = new Promise<void>((resolve) => (release = resolve))
+        HTMLImageElement.prototype.decode = function () {
+          return decode.call(this).then(() => held)
+        }
+        Object.assign(window, {
+          finishClipboardPhotos() {
+            HTMLImageElement.prototype.decode = decode
+            release()
+          },
+        })
+      })
+      await run('複製到暫存圖層')
+      if (touch) await use(button(page, '圖層／設定'))
+      const tree = page.getByRole('tree', { name: '圖層', exact: true })
+      await use(tree.getByRole('treeitem', { name: '報到備註', exact: true }))
+      if (touch) await use(button(page.locator('[data-compact-panel="settings"]'), '關閉面板'))
+      await run('複製到暫存圖層')
+
+      const summary = page.locator('.host-options > summary')
+      if (touch) await summary.tap()
+      else await summary.press('ArrowDown')
+      const nav = page.getByRole('navigation', { name: '本機草稿' })
+      await use(nav.getByRole('link', { name: targetTitle, exact: true }))
+      await expect(nav.getByText('正在保留已複製的圖層…', { exact: true })).toBeVisible()
+      await expect(page.locator('#workspace-title')).toHaveText(sourceTitle)
+      await page.evaluate(() =>
+        (window as unknown as { finishClipboardPhotos(): void }).finishClipboardPhotos(),
+      )
+      await expect(page.locator('#workspace-title')).toHaveText(targetTitle)
+      await run('在此貼上圖層')
+      const dialog = page.getByRole('dialog', { name: '貼上暫存圖層', exact: true })
+      const history = dialog.getByRole('combobox', { name: '選擇已複製的圖層', exact: true })
+      await expect(history.locator('option:checked')).toContainText('報到備註')
+      await expect(history.locator('option:checked')).toContainText(sourceTitle)
+      await history.selectOption('1')
+      await expect(history.locator('option:checked')).toContainText('報名卡')
+      await expect(history.locator('option:checked')).toContainText(sourceTitle)
+      const incoming = canvas.getByRole('heading', { name: '早場報名資訊', exact: true })
+      await expect(incoming).toHaveCount(0)
+      await use(button(dialog, '預覽版面'))
+      const preview = dialog.frameLocator('iframe')
+      await expect(
+        preview.getByRole('heading', { name: '早場報名資訊', exact: true }),
+      ).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('cross-draft-layer-preview-320.png') })
+      expect(await read(targetKey)).toBe(destinationBefore)
+      await use(button(dialog, '貼上'))
+      await expect(dialog).toBeHidden()
+      await expect(incoming).toBeVisible()
+      const newAnchor = await incoming.getAttribute('id')
+      expect(newAnchor).toBeTruthy()
+      expect(newAnchor).not.toBe('signup')
+      await expect(canvas.getByRole('link', { name: '查看報名資訊' })).toHaveAttribute(
+        'href',
+        '#' + newAnchor,
+      )
+      const image = canvas.getByRole('img', { name: '場次封面' })
+      await expect(image).toHaveAttribute('src', photos[0]!.url)
+      await expect(canvas.locator('picture > source')).toHaveAttribute('srcset', photos[1]!.url)
+      await use(button(page, '存檔'))
+      await expect.poll(async () => (await read(targetKey)) ?? '').toContain('workshop-photos-v2')
+      expect(await read(targetKey)).not.toContain('data:image/')
+      expect(await read(sourceKey)).toBe(sourceBefore)
+      await page.reload()
+      await expect(image).toHaveAttribute('src', photos[0]!.url)
+      await expect(canvas.locator('picture > source')).toHaveAttribute('srcset', photos[1]!.url)
+      expect(errors.filter((message) => message !== blockedPreviewInitScript)).toEqual([])
+    })
+  })
+}
 
 async function seedLocalDrafts(page: Page, names: string[]) {
   await page.addInitScript((names) => {
@@ -21,6 +267,352 @@ async function seedLocalDrafts(page: Page, names: string[]) {
       localStorage.setItem(key, JSON.stringify(doc))
     }
   }, names)
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 快速切換' : '鍵盤快速切換', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 780 }, hasTouch: touch })
+
+    async function editTitle(page: Page, text: string, previous: string) {
+      if (touch) {
+        const heading = page
+          .frameLocator('iframe[title="編輯畫布"]')
+          .getByRole('heading', { name: previous })
+        await expect(heading).toBeInViewport()
+        const box = (await heading.boundingBox())!
+        await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+        await page.getByRole('button', { name: '編輯 活動標題', exact: true }).tap()
+      } else {
+        await page.getByRole('treeitem', { name: '活動標題', exact: true }).click()
+      }
+      await page.getByRole('textbox', { name: '內容', exact: true }).fill(text)
+      await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeEnabled()
+      if (touch) await page.getByRole('button', { name: '關閉面板', exact: true }).tap()
+    }
+
+    test('從頁名快速切換草稿，先存檔並在衝突時留在原稿', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const name = 'Café Pottery'
+      const label = '傍晚陶藝'
+      const pinned = '已收藏的講座'
+      const group = '藝文廣場'
+      await seedLocalDrafts(page, [name, pinned])
+      await page.goto('/activity/')
+      await page.evaluate(
+        ({ name, pinned, label, group }) => {
+          const key = 'sigil-demo-activity-page-v1:'
+          localStorage.setItem('sigil-demo-activity-label-v1:' + key + name, label)
+          localStorage.setItem('sigil-demo-activity-group-v1:' + key + name, group)
+          localStorage.setItem('sigil-demo-activity-pin-v1:' + key + pinned, '1')
+        },
+        { name, pinned, label, group },
+      )
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const trigger = page.getByRole('button', { name: '快速切換草稿', exact: true })
+      const switcher = page.getByRole('dialog', { name: '快速切換草稿' })
+      const search = switcher.getByRole('combobox', { name: '搜尋草稿名稱或群組' })
+      const option = (title: string) => switcher.getByRole('option', { name: title, exact: true })
+      const title = page.locator('#workspace-title')
+      await expect(trigger).toHaveAccessibleDescription('秋日設計工作坊')
+      await activate(trigger)
+      await expect(search).toBeFocused()
+      await expect(switcher.getByRole('option').first()).toHaveAccessibleName(pinned)
+      expect(await switcher.evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(
+        (await switcher.boundingBox())!.width,
+      )
+      if (touch) await activate(switcher.getByRole('button', { name: '關閉', exact: true }))
+      else await search.press('Escape')
+      await expect(trigger).toBeFocused()
+
+      const commands = page.getByRole('button', { name: '搜尋指令', exact: true })
+      if (!touch) {
+        await activate(commands)
+        const palette = page.getByRole('dialog', { name: '指令面板' })
+        const commandSearch = palette.getByRole('combobox')
+        await commandSearch.fill('切換草稿')
+        await commandSearch.press('Enter')
+        await expect(search).toBeFocused()
+        await search.press('Escape')
+        await expect(commands).toBeFocused()
+      }
+
+      const savedTitle = '快速切換前儲存的頁面內容'
+      await editTitle(page, savedTitle, '秋日設計工作坊')
+      if (touch) await activate(trigger)
+      else await commands.press('ControlOrMeta+Alt+O')
+      await search.fill('cafe 藝文廣場')
+      await expect(option(label)).toHaveAccessibleDescription(`${group} · ${name}`)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(touch ? 'draft-switcher-320.png' : 'draft-switcher-desktop.png'),
+          animations: 'disabled',
+        })
+      }
+      if (touch) await activate(option(label))
+      else await search.press('Enter')
+      await expect(title).toHaveText(label)
+      expect(new URL(page.url()).searchParams.get('draft')).toBe(name)
+      const defaultKey = 'sigil-demo-activity-v1'
+      const saved = await page.evaluate((key) => localStorage.getItem(key)!, defaultKey)
+      expect(saved).toContain(savedTitle)
+
+      await activate(trigger)
+      await activate(switcher.getByRole('button', { name: '最近開啟', exact: true }))
+      await expect(switcher.getByRole('option')).toHaveCount(1)
+      if (touch) await activate(option('預設草稿'))
+      else await search.press('Enter')
+      await expect(title).toHaveText(savedTitle)
+
+      const conflictTitle = '發生衝突時保留這段編輯'
+      await editTitle(page, conflictTitle, savedTitle)
+      await page.evaluate(
+        (key) => localStorage.setItem(key, localStorage.getItem(key)! + ' '),
+        defaultKey,
+      )
+      await activate(trigger)
+      await expect(switcher.getByRole('option').first()).toHaveAccessibleName(label)
+      if (touch) await activate(option(label))
+      else await search.press('Enter')
+      await expect(page.locator('#draft-switch-status')).toContainText('目前草稿未能儲存')
+      await expect(page.getByRole('button', { name: '另存目前修改' })).toBeVisible()
+      await expect(
+        page.frameLocator('iframe[title="編輯畫布"]').getByRole('heading', { name: conflictTitle }),
+      ).toHaveCount(1)
+      expect(new URL(page.url()).searchParams.get('draft')).toBeNull()
+      expect(await page.evaluate((key) => localStorage.getItem(key), defaultKey)).toBe(saved + ' ')
+      expect(errors).toEqual([])
+    })
+
+    test('快速切換可選同稿多個文字命中，並從指定手機元件開始比對', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const phrase = '請依照燈籠指示從側門入場'
+      const first = '節目單 01'
+      const second = '節目單 02'
+      const archived = '歷年節目'
+      await page.addInitScript(
+        ({ phrase, first, second, archived }) => {
+          for (const name of [first, second, archived, phrase]) {
+            const key = 'sigil-demo-activity-page-v1:' + name
+            if (localStorage.getItem(key) !== null) continue
+            const desktopNote: ComponentNode = {
+              id: 'desktop-note',
+              type: 'text',
+              tagName: 'h2',
+              name: '入口須知',
+              content: phrase + '，備妥票券。',
+              hiddenOn: ['tablet', 'mobile'],
+            }
+            const doc: SigilDoc = {
+              version: 1,
+              root: {
+                id: 'program',
+                type: 'section',
+                children: [
+                  { id: 'program-name', type: 'text', tagName: 'h1', content: '晚場導覽' },
+                  ...(name === second ? [desktopNote] : []),
+                  {
+                    id: 'entrance-note',
+                    type: 'text',
+                    tagName: 'h2',
+                    name: '側門入場',
+                    content: name === phrase ? '上午場報名資訊' : phrase,
+                    hiddenOn: name === second ? ['desktop', 'tablet'] : undefined,
+                  },
+                ],
+              },
+            }
+            localStorage.setItem(key, JSON.stringify(doc))
+            if (name === archived)
+              localStorage.setItem('sigil-demo-activity-archive-v1:' + key, '1')
+          }
+        },
+        { phrase, first, second, archived },
+      )
+      await page.goto('/activity/')
+      await page.evaluate((name) => {
+        sessionStorage.setItem(
+          'sigil-demo-activity-navigation-v1',
+          JSON.stringify({
+            view: 'all',
+            recent: ['sigil-demo-activity-v1', 'sigil-demo-activity-page-v1:' + name],
+          }),
+        )
+      }, second)
+      const edited = '切換才能存檔的原稿標題'
+      await editTitle(page, edited, '秋日設計工作坊')
+      const stored = () => page.evaluate(() => localStorage.getItem('sigil-demo-activity-v1'))
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const switcher = page.getByRole('dialog', { name: '快速切換草稿' })
+      await activate(page.getByRole('button', { name: '快速切換草稿', exact: true }))
+      await switcher.getByRole('combobox', { name: '搜尋草稿名稱或群組' }).fill(phrase)
+      await expect(switcher.getByRole('option', { name: phrase, exact: true })).toBeVisible()
+      const contentMode = switcher.getByRole('checkbox', { name: '搜尋頁面文字' })
+      if (touch) await contentMode.tap()
+      else await contentMode.press('Space')
+      const search = switcher.getByRole('combobox', { name: '搜尋草稿中的頁面文字' })
+      await expect(contentMode).toBeChecked()
+      await expect(search).toHaveValue(phrase)
+      const option = (label: string) => switcher.getByRole('option', { name: label, exact: true })
+      const desktopHit = option(`${second} · 入口須知`)
+      const mobileHit = option(`${second} · 側門入場`)
+      await expect(switcher.getByRole('option')).toHaveCount(3)
+      await expect(option(phrase)).toHaveCount(0)
+      await expect(option(archived)).toHaveCount(0)
+      await expect(desktopHit).toHaveAccessibleDescription(`第 1 處 · 桌面 · ${phrase}，備妥票券。`)
+      await expect(mobileHit).toHaveAccessibleDescription(`第 2 處 · 手機 · ${phrase}`)
+      await expect(switcher.getByText('3 處文字', { exact: true })).toBeVisible()
+      await activate(switcher.getByRole('button', { name: '最近開啟', exact: true }))
+      await expect(switcher.getByRole('option')).toHaveCount(2)
+      await expect(option(first)).toHaveCount(0)
+      await expect(mobileHit).toBeVisible()
+      await activate(switcher.getByRole('button', { name: '使用中的草稿', exact: true }))
+      await search.fill('沒有這段內容')
+      await expect(switcher.getByRole('option')).toHaveCount(0)
+      await expect(switcher.getByText('找不到含有這段文字的草稿。')).toBeVisible()
+      await search.fill(phrase)
+      await expect(option(first)).toHaveAttribute('aria-selected', 'true')
+      expect(await switcher.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'draft-content-switcher-320.png' : 'draft-content-switcher.png',
+          ),
+        })
+
+      if (touch) {
+        await activate(switcher.getByRole('button', { name: '比對', exact: true }))
+        await activate(mobileHit)
+      } else {
+        await search.press('ArrowDown')
+        await search.press('ArrowDown')
+        await expect(mobileHit).toHaveAttribute('aria-selected', 'true')
+        await search.press('Alt+Enter')
+      }
+      const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
+      const choices = comparison.getByRole('combobox', { name: '切換比較稿' })
+      await expect(choices.getByRole('option')).toHaveText([first, second])
+      const target = comparison.getByRole('region', { name: second, exact: true })
+      const matchBar = comparison.getByRole('group', { name: '比較稿搜尋結果', exact: true })
+      const preview = target.frameLocator('iframe')
+      await expect(matchBar.getByText('第 2／2 筆', { exact: true })).toBeVisible()
+      await expect(preview.getByRole('heading', { name: phrase, exact: true })).toBeVisible()
+      await activate(matchBar.getByRole('button', { name: '上一筆', exact: true }))
+      await expect(preview.getByRole('heading', { name: phrase + '，備妥票券。' })).toBeVisible()
+      await activate(matchBar.getByRole('button', { name: '下一筆', exact: true }))
+      await choices.selectOption({ label: first })
+      await choices.selectOption({ label: second })
+      await expect(matchBar.getByText('第 2／2 筆', { exact: true })).toBeVisible()
+      expect(await stored()).toBeNull()
+      await activate(comparison.getByRole('button', { name: '返回快速切換', exact: true }))
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue(phrase)
+      await expect(contentMode).toBeChecked()
+      await expect(mobileHit).toHaveAttribute('aria-selected', 'true')
+      if (touch) {
+        await activate(switcher.getByRole('button', { name: '切換並定位', exact: true }))
+        await activate(mobileHit)
+      } else await search.press('Enter')
+      await expect(page.locator('#workspace-title')).toHaveText(second)
+      const canvas = page.frameLocator('iframe[title="編輯畫布"]')
+      await expect(canvas.getByRole('heading', { name: phrase, exact: true })).toBeInViewport()
+      expect(await stored()).toContain(edited)
+      expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
+    })
+
+    test('從快速切換比對草稿，返回同一查詢、範圍與草稿', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const first = '陶藝課 01'
+      const second = '陶藝課 02'
+      const excluded = '陶藝課 03'
+      await seedLocalDrafts(page, [first, second, excluded])
+      await page.goto('/activity/')
+      await page.evaluate(
+        ([first, second]) => {
+          const recent = [
+            'sigil-demo-activity-v1',
+            ...[first, second].map((name) => 'sigil-demo-activity-page-v1:' + name),
+          ]
+          sessionStorage.setItem(
+            'sigil-demo-activity-navigation-v1',
+            JSON.stringify({ view: 'all', recent }),
+          )
+        },
+        [first, second],
+      )
+      const defaultKey = 'sigil-demo-activity-v1'
+      const stored = () => page.evaluate((key) => localStorage.getItem(key), defaultKey)
+      const edited = '目前稿的未存標題'
+      await editTitle(page, edited, '秋日設計工作坊')
+
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const switcher = page.getByRole('dialog', { name: '快速切換草稿' })
+      const search = switcher.getByRole('combobox', { name: '搜尋草稿名稱或群組' })
+      const recent = switcher.getByRole('button', { name: '最近開啟', exact: true })
+      const compareMode = switcher.getByRole('button', { name: '比對', exact: true })
+      const option = (name: string) => switcher.getByRole('option', { name, exact: true })
+      const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
+      const other = (name: string) => comparison.getByRole('region', { name, exact: true })
+      await activate(page.getByRole('button', { name: '快速切換草稿', exact: true }))
+      await activate(recent)
+      await search.fill('陶藝課')
+      await expect(switcher.getByRole('option')).toHaveCount(2)
+      await expect(option(excluded)).toHaveCount(0)
+      if (touch) {
+        await activate(compareMode)
+        await activate(option(first))
+      } else {
+        await search.press('Alt+Enter')
+      }
+      await expect(switcher).toBeHidden()
+      await expect(
+        other(first).frameLocator('iframe').getByRole('heading', { name: first }),
+      ).toBeVisible()
+      if (touch) await activate(comparison.getByRole('button', { name: '目前草稿', exact: true }))
+      const current = comparison.getByRole('region', { name: '預設草稿', exact: true })
+      await expect(current.getByText('目前草稿 · 含未儲存修改')).toBeVisible()
+      await expect(
+        current.frameLocator('iframe').getByRole('heading', { name: edited }),
+      ).toBeVisible()
+      expect(await stored()).toBeNull()
+
+      const select = comparison.getByRole('combobox', { name: '切換比較稿' })
+      await expect(select.getByRole('option')).toHaveText([first, second])
+      await select.selectOption({ label: second })
+      await expect(
+        other(second).frameLocator('iframe').getByRole('heading', { name: second }),
+      ).toBeVisible()
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'quick-draft-compare-320.png' : 'quick-draft-compare-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+      }
+      await activate(comparison.getByRole('button', { name: '返回快速切換', exact: true }))
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('陶藝課')
+      await expect(recent).toHaveAttribute('aria-pressed', 'true')
+      await expect(compareMode).toHaveAttribute('aria-pressed', String(touch))
+      await expect(option(second)).toHaveAttribute('aria-selected', 'true')
+      await expect(option(excluded)).toHaveCount(0)
+      expect(await stored()).toBeNull()
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('quick-draft-compare-return-320.png'),
+          animations: 'disabled',
+        })
+      }
+
+      if (touch) await activate(option(second))
+      else await search.press('Alt+Enter')
+      await activate(comparison.getByRole('button', { name: '開啟比較稿', exact: true }))
+      await expect(page.locator('#workspace-title')).toHaveText(second)
+      await expect(switcher).toBeHidden()
+      expect(await stored()).toContain(edited)
+      expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
+    })
+  })
 }
 
 test('比對本機草稿時可核對未儲存內容與裝置，返回後保留搜尋和復原', async ({ page }, info) => {
@@ -1461,6 +2053,14 @@ for (const touch of [false, true]) {
       await use(back)
       await filter.selectOption('queued')
       await use(row('活動標題'))
+      const preview = review.getByRole('button', { name: '預覽修改前後', exact: true })
+      const widthTrigger = review.getByRole('button', { name: /^預覽寬度 \(/ })
+      const widthDialog = page.getByRole('dialog', { name: '預覽寬度', exact: true })
+      await use(preview)
+      await use(widthTrigger)
+      await widthDialog.getByRole('spinbutton', { name: '寬度（px）', exact: true }).fill('1040')
+      await use(widthDialog.getByRole('button', { name: '套用', exact: true }))
+      await expect(widthTrigger).toHaveAccessibleName('預覽寬度 (1040 px)')
       await use(edit)
       await expect(review).toBeHidden()
       await expect(page.locator('#draft-review-return-status')).toHaveText('已勾選 4 個欄位。')
@@ -1499,6 +2099,11 @@ for (const touch of [false, true]) {
       )
       await expect(titleContent).not.toBeChecked()
       await expect(titleSize).toBeChecked()
+      await use(preview)
+      await expect(widthTrigger).toHaveAccessibleName('預覽寬度 (1040 px)')
+      for (const frame of await review.locator('iframe').all())
+        await expect(frame).toHaveCSS('width', '1040px')
+      await use(review.getByRole('button', { name: '返回欄位差異', exact: true }))
       const adopt = review.getByRole('button', { name: '採用所選欄位（2）', exact: true })
       await expect(adopt).toBeInViewport({ ratio: 1 })
       if (info.project.name === 'chromium') {
@@ -2041,6 +2646,15 @@ for (const touch of [false, true]) {
       await expect(preview).toBeFocused()
       await expect(retired).toHaveCount(1)
       await use(preview)
+
+      const navigation = review.getByRole('group', { name: '瀏覽相符變更', exact: true })
+      await use(navigation.getByRole('button', { name: '下一筆變更', exact: true }))
+      await expect(navigation.getByRole('heading')).toHaveText('保護區塊')
+      await expect(remove).toBeHidden()
+      await expect(review.getByRole('region', { name: '套用移除後', exact: true })).toBeHidden()
+      await use(navigation.getByRole('button', { name: '上一筆變更', exact: true }))
+      await expect(navigation.getByRole('heading')).toHaveText('舊報到區')
+      await expect(retired).toHaveCount(1)
 
       const before = review.getByRole('region', { name: '目前草稿', exact: true })
       const after = review.getByRole('region', { name: '套用移除後', exact: true })
@@ -2772,6 +3386,272 @@ test('320 px 可釘選並搜尋草稿，偏好會跨分頁同步', async ({ page
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 草稿封存' : '鍵盤草稿封存', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 780 }, hasTouch: touch })
+
+    test('封存會同步移出使用中清單，原網址可開啟且還原後保留釘選和群組', async ({
+      page,
+      context,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const previous = '舞台核對舊稿'
+      const current = '舞台核對現行稿'
+      const key = 'sigil-demo-activity-page-v1:' + previous
+      await seedLocalDrafts(page, [previous, current])
+      await page.goto('/activity/')
+      const original = await page.evaluate((id) => {
+        localStorage.setItem('sigil-demo-activity-pin-v1:' + id, '1')
+        localStorage.setItem('sigil-demo-activity-group-v1:' + id, '展演規劃')
+        return localStorage.getItem(id)
+      }, key)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const menu = (tab: Page) => tab.locator('.host-options > summary')
+      const navigation = (tab: Page) => tab.getByRole('navigation', { name: '本機草稿' })
+      const draftLink = (tab: Page, name: string) =>
+        navigation(tab).getByRole('link', { name, exact: true })
+      const view = (tab: Page, name: string) =>
+        navigation(tab).getByRole('button', { name, exact: true })
+      await use(menu(page))
+      const nav = navigation(page)
+      const search = nav.getByRole('searchbox', { name: '搜尋草稿', exact: true })
+      await search.fill('舞台核對')
+      const href = await draftLink(page, previous).getAttribute('href')
+      await expect(view(page, '已封存')).toBeHidden()
+
+      const other = await context.newPage()
+      const otherErrors = await prepareDemo(other)
+      try {
+        await other.goto('/activity/')
+        const switcher = other.getByRole('dialog', { name: '快速切換草稿' })
+        await use(other.getByRole('button', { name: '快速切換草稿', exact: true }))
+        const switchSearch = switcher.getByRole('combobox', { name: '搜尋草稿名稱或群組' })
+        await switchSearch.fill('舞台核對')
+        const option = (name: string) => switcher.getByRole('option', { name, exact: true })
+        await expect(option(previous)).toBeVisible()
+
+        const archive = nav.getByRole('button', { name: `封存草稿「${previous}」`, exact: true })
+        const targetSize = (await archive.boundingBox())!
+        expect(Math.min(targetSize.width, targetSize.height)).toBeGreaterThanOrEqual(44)
+        await use(archive)
+        await expect(nav.getByRole('status')).toHaveText(`已封存「${previous}」。`)
+        await expect(draftLink(page, previous)).toHaveCount(0)
+        await expect(draftLink(page, current)).toBeVisible()
+        await expect(option(previous)).toHaveCount(0)
+        await expect(option(current)).toBeVisible()
+        await expect(switchSearch).toHaveValue('舞台核對')
+        await use(view(page, '已釘選'))
+        await expect(draftLink(page, previous)).toHaveCount(0)
+        await use(view(page, '已封存'))
+        await expect(search).toHaveValue('舞台核對')
+        await expect(draftLink(page, previous)).toHaveAttribute('href', href!)
+        await expect(draftLink(page, current)).toHaveCount(0)
+
+        const field = nav.getByRole('combobox', { name: '搜尋欄位' })
+        await field.selectOption('content')
+        await expect(nav.getByRole('list', { name: '草稿內容搜尋結果' })).toContainText(previous)
+        await expect(nav.getByRole('list', { name: '草稿內容搜尋結果' })).not.toContainText(current)
+        await use(view(page, '全部'))
+        await expect(nav.getByRole('list', { name: '草稿內容搜尋結果' })).toContainText(current)
+        await expect(nav.getByRole('list', { name: '草稿內容搜尋結果' })).not.toContainText(
+          previous,
+        )
+        await use(view(page, '已封存'))
+        await expect(nav.getByRole('list', { name: '草稿內容搜尋結果' })).toContainText(previous)
+        await field.selectOption('name')
+
+        await use(nav.getByRole('button', { name: `與「${previous}」比對`, exact: true }))
+        const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
+        const archivedPreview = comparison.getByRole('region', { name: previous, exact: true })
+        await expect(archivedPreview.locator('iframe')).toHaveAttribute(
+          'sandbox',
+          'allow-same-origin',
+        )
+        await expect(
+          archivedPreview
+            .frameLocator('iframe')
+            .getByRole('heading', { name: previous, exact: true }),
+        ).toBeVisible()
+        await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
+        await expect(view(page, '已封存')).toHaveAttribute('aria-pressed', 'true')
+
+        const restore = nav.getByRole('button', {
+          name: `解除封存草稿「${previous}」`,
+          exact: true,
+        })
+        await restore.scrollIntoViewIfNeeded()
+        if (touch && info.project.name === 'chromium') {
+          await page.screenshot({ path: info.outputPath('archived-drafts-320.png') })
+        }
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+          touch ? 320 : 1440,
+        )
+        await page.reload()
+        await use(menu(page))
+        await expect(view(page, '已封存')).toHaveAttribute('aria-pressed', 'true')
+        await expect(restore).toBeVisible()
+
+        await other.goto(href!)
+        await expect(other.locator('#workspace-title')).toHaveText(previous)
+        await expect(
+          other.frameLocator('iframe[title="編輯畫布"]').getByRole('heading', { name: previous }),
+        ).toBeVisible()
+        await use(menu(other))
+        await use(view(other, '已封存'))
+        await use(
+          navigation(other).getByRole('button', {
+            name: `解除封存草稿「${previous}」`,
+            exact: true,
+          }),
+        )
+        await expect(navigation(other).getByRole('status')).toHaveText(
+          `已解除封存「${previous}」。`,
+        )
+        await expect(nav.getByText('目前沒有已封存的草稿。', { exact: true })).toBeVisible()
+        await use(view(page, '已釘選'))
+        await expect(draftLink(page, previous)).toBeVisible()
+        await expect(
+          nav.getByRole('button', { name: `釘選草稿「${previous}」`, exact: true }),
+        ).toHaveAttribute('aria-pressed', 'true')
+        await expect(nav.getByText('展演規劃', { exact: true }).last()).toBeVisible()
+        expect(await page.evaluate((id) => localStorage.getItem(id), key)).toBe(original)
+        expect(otherErrors).toEqual([])
+      } finally {
+        await other.close()
+      }
+      expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 草稿批次封存' : '鍵盤草稿批次封存', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 740 }, hasTouch: touch })
+
+    test('批次封存與解除封存涵蓋未展開的相符草稿，保留排除項與草稿內容', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const names = Array.from(
+        { length: 27 },
+        (_, index) => `展演備案 ${String(index + 1).padStart(2, '0')}`,
+      )
+      await seedLocalDrafts(page, [...names, '獨立草稿'])
+      await page.goto('/activity/')
+      const read = () =>
+        page.evaluate(
+          (titles) =>
+            titles.map((title) => {
+              const id = 'sigil-demo-activity-page-v1:' + title
+              return {
+                content: localStorage.getItem(id),
+                archived: localStorage.getItem('sigil-demo-activity-archive-v1:' + id) === '1',
+              }
+            }),
+          [...names, '獨立草稿'],
+        )
+      const original = await read()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.locator('.host-options > summary'))
+      const nav = page.getByRole('navigation', { name: '本機草稿' })
+      const search = nav.getByRole('searchbox', { name: '搜尋草稿' })
+      await search.fill('展演備案')
+      await use(nav.getByRole('button', { name: '批次封存', exact: true }))
+      const dialog = page.getByRole('dialog', { name: '批次封存草稿', exact: true })
+      await expect(dialog.getByRole('checkbox')).toHaveCount(24)
+      const apply = dialog.getByRole('button', { name: /^封存/ })
+      await expect(apply).toBeDisabled()
+      await expect(dialog.getByRole('combobox', { name: '群組操作' })).toHaveCount(0)
+      await use(dialog.getByRole('button', { name: '選取 27 份相符草稿' }))
+      const excluded = dialog.getByRole('checkbox', { name: /^展演備案 05 / })
+      await expect(excluded).toBeChecked()
+      if (touch) await excluded.tap()
+      else await excluded.press('Space')
+      await use(dialog.getByRole('button', { name: '只看已選' }))
+      await expect(excluded).toHaveCount(0)
+      await expect(apply).toHaveAccessibleName('封存（26 份）')
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      expect((await apply.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('batch-draft-archive-320.png') })
+      }
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(nav.getByRole('status')).toHaveText('已封存 26 份草稿。')
+      await expect(nav.getByRole('list').getByRole('link')).toHaveText('展演備案 05')
+      const archived = await read()
+      expect(archived.map(({ content }) => content)).toEqual(original.map(({ content }) => content))
+      expect(archived.flatMap(({ archived }, i) => (archived ? [] : [i]))).toEqual([4, 27])
+
+      await use(nav.getByRole('button', { name: '已封存', exact: true }))
+      await expect(search).toHaveValue('展演備案')
+      await use(nav.getByRole('button', { name: '批次解除封存', exact: true }))
+      const restore = page.getByRole('dialog', { name: '批次解除封存草稿', exact: true })
+      await use(restore.getByRole('button', { name: '選取 26 份相符草稿' }))
+      await use(restore.getByRole('button', { name: '解除封存（26 份）', exact: true }))
+      await expect(restore).toBeHidden()
+      await expect(nav.getByRole('status')).toHaveText('已解除封存 26 份草稿。')
+      await expect(search).toBeFocused()
+      expect(await read()).toEqual(original)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('批次封存遇到儲存失敗時只保留未完成項，並辨認其他分頁已封存的草稿', async ({
+  page,
+  context,
+}) => {
+  const errors = await prepareDemo(page)
+  const names = ['場次草稿 A', '場次草稿 B', '場次草稿 C']
+  await seedLocalDrafts(page, names)
+  await page.addInitScript((name) => {
+    const pending = 'sigil-demo-activity-archive-v1:sigil-demo-activity-page-v1:' + name
+    const setItem = Storage.prototype.setItem
+    let failsOnce = true
+    Storage.prototype.setItem = function (key, value) {
+      if (key === pending && failsOnce) {
+        failsOnce = false
+        throw new DOMException('Fixture: storage unavailable once', 'QuotaExceededError')
+      }
+      setItem.call(this, key, value)
+    }
+  }, names[1]!)
+  await page.goto('/activity/')
+  await page.locator('.host-options > summary').press('ArrowDown')
+  const nav = page.getByRole('navigation', { name: '本機草稿' })
+  await nav.getByRole('searchbox').fill('場次草稿')
+  await nav.getByRole('button', { name: '批次封存', exact: true }).press('Enter')
+  const dialog = page.getByRole('dialog', { name: '批次封存草稿', exact: true })
+  await dialog.getByRole('button', { name: '選取 3 份相符草稿' }).press('Enter')
+
+  const other = await context.newPage()
+  const otherErrors = await prepareDemo(other)
+  try {
+    await other.goto('/activity/')
+    await other.locator('.host-options > summary').press('ArrowDown')
+    const otherNav = other.getByRole('navigation', { name: '本機草稿' })
+    await otherNav
+      .getByRole('button', { name: '封存草稿「場次草稿 C」', exact: true })
+      .press('Enter')
+    await expect(otherNav.getByRole('status')).toHaveText('已封存「場次草稿 C」。')
+    await dialog.getByRole('button', { name: '封存（3 份）', exact: true }).press('Enter')
+    await expect(dialog.getByRole('status').filter({ hasText: '無法更新' })).toHaveText(
+      '已封存 1 份草稿。1 份草稿已符合設定。1 份草稿無法更新封存狀態。可重試所選草稿。',
+    )
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    await expect(dialog.getByRole('checkbox', { name: /^場次草稿 B / })).toBeChecked()
+    await dialog.getByRole('button', { name: '封存（1 份）', exact: true }).press('Enter')
+    await expect(dialog).toBeHidden()
+    await expect(nav.getByRole('status')).toHaveText('已封存 1 份草稿。')
+    await nav.getByRole('button', { name: '已封存', exact: true }).press('Enter')
+    await expect(nav.getByRole('list').getByRole('link')).toHaveText(names)
+    expect(otherErrors).toEqual([])
+  } finally {
+    await other.close()
+  }
+  expect(errors).toEqual([])
+})
+
 test.describe('320 px 草稿名稱', () => {
   test.use({ viewport: { width: 320, height: 760 }, hasTouch: true })
 
@@ -2932,6 +3812,154 @@ test.describe('320 px 草稿群組', () => {
     }
     expect(errors).toEqual([])
   })
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px 草稿批次分組' : '草稿批次分組鍵盤操作', () => {
+    test.use({ viewport: { width: touch ? 320 : 1440, height: 760 }, hasTouch: touch })
+
+    test('從完整搜尋結果批次分組，保留排除的草稿及內容', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const names = Array.from(
+        { length: 27 },
+        (_, index) => `春季 ${String(index + 1).padStart(2, '0')}`,
+      )
+      await seedLocalDrafts(page, [...names, '秋季活動'])
+      await page.goto('/activity/')
+      const storage = () =>
+        page.evaluate(
+          (drafts) =>
+            drafts.map((name) => {
+              const id = 'sigil-demo-activity-page-v1:' + name
+              return {
+                content: localStorage.getItem(id),
+                group: localStorage.getItem('sigil-demo-activity-group-v1:' + id),
+              }
+            }),
+          [...names, '秋季活動'],
+        )
+      const before = await storage()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.locator('.host-options > summary').press('ArrowDown')
+      const nav = page.getByRole('navigation', { name: '本機草稿' })
+      const search = nav.getByRole('searchbox', { name: '搜尋草稿' })
+      await search.fill('春季')
+      await expect(nav.getByRole('list').getByRole('link')).toHaveCount(24)
+      const open = nav.getByRole('button', { name: '批次分組', exact: true })
+      const dialog = page.getByRole('dialog', { name: '批次分組草稿', exact: true })
+      const query = dialog.getByRole('searchbox', { name: '搜尋這份清單' })
+      const group = dialog.getByLabel('群組名稱', { exact: true })
+      const apply = dialog.getByRole('button', { name: /^套用分組/ })
+      const pickAll = dialog.getByRole('button', { name: '選取 27 份相符草稿', exact: true })
+      await use(open)
+      await expect(query).toBeFocused()
+      await expect(apply).toBeDisabled()
+      await use(pickAll)
+      await query.press('Escape')
+      await expect(dialog).toBeHidden()
+      await expect(open).toBeFocused()
+      expect(await storage()).toEqual(before)
+
+      await use(open)
+      await use(pickAll)
+      await expect(dialog.getByRole('status').filter({ hasText: '已選 27 份' })).toBeVisible()
+      await query.fill('春季 26')
+      const exclude = dialog.getByRole('checkbox', { name: /春季 26/ })
+      await expect(exclude).toBeChecked()
+      const hit = exclude.locator('..')
+      expect((await hit.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (touch) await hit.tap()
+      else await exclude.press('Space')
+      await query.fill('')
+      await use(dialog.getByRole('button', { name: '只看已選', exact: true }))
+      await expect(dialog.getByRole('status').filter({ hasText: '已選 26 份' })).toBeVisible()
+      await group.fill('春季場次')
+      await expect(apply).toHaveAccessibleName('套用分組（26 份）')
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('batch-draft-group-320.png'),
+          animations: 'disabled',
+        })
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(nav.getByRole('status')).toHaveText('已將 26 份草稿移至「春季場次」。')
+      await expect(open).toBeFocused()
+      await expect(search).toHaveValue('春季')
+      const after = await storage()
+      expect(after.map(({ content }) => content)).toEqual(before.map(({ content }) => content))
+      expect(
+        after
+          .map(({ group }, index) => ({ group, index }))
+          .filter(({ group }) => !group)
+          .map(({ index }) => index),
+      ).toEqual([25, 27])
+      await nav.getByRole('combobox', { name: '草稿群組' }).selectOption({ label: '春季場次' })
+      await use(open)
+      await use(dialog.getByRole('button', { name: '選取 26 份相符草稿' }))
+      await dialog.getByRole('combobox', { name: '群組操作' }).selectOption('remove')
+      await expect(group).toBeHidden()
+      await use(dialog.getByRole('button', { name: '移出群組（26 份）', exact: true }))
+      await expect(dialog).toBeHidden()
+      await expect(search).toBeFocused()
+      await expect(nav.getByRole('status')).toHaveText('已將 26 份草稿移出群組。')
+      expect(await storage()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('草稿批次分組遇到其他分頁改群組時，先保留變更再重新核對', async ({ page, context }) => {
+  const errors = await prepareDemo(page)
+  const names = ['版畫甲', '版畫乙']
+  await seedLocalDrafts(page, names)
+  await page.goto('/activity/')
+  await page.locator('.host-options > summary').press('ArrowDown')
+  const nav = page.getByRole('navigation', { name: '本機草稿' })
+  await nav.getByRole('searchbox').fill('版畫')
+  await nav.getByRole('button', { name: '批次分組', exact: true }).press('Enter')
+  const dialog = page.getByRole('dialog', { name: '批次分組草稿', exact: true })
+  await dialog.getByRole('button', { name: '選取 2 份相符草稿' }).press('Enter')
+  await dialog.getByLabel('群組名稱', { exact: true }).fill('印刷課程')
+
+  const other = await context.newPage()
+  const otherErrors = await prepareDemo(other)
+  try {
+    await other.goto('/activity/')
+    await other.locator('.host-options > summary').press('ArrowDown')
+    await other.getByRole('button', { name: '設定「版畫乙」的草稿群組' }).press('Enter')
+    const single = other.getByRole('dialog', { name: '設定草稿群組' })
+    await single.getByLabel('群組名稱', { exact: true }).fill('外部分類')
+    await single.getByRole('button', { name: '儲存群組', exact: true }).press('Enter')
+    await expect(single).toBeHidden()
+
+    const groups = () =>
+      page.evaluate(
+        (names) =>
+          names.map((name) =>
+            localStorage.getItem(
+              'sigil-demo-activity-group-v1:sigil-demo-activity-page-v1:' + name,
+            ),
+          ),
+        names,
+      )
+    const apply = dialog.getByRole('button', { name: /^套用分組/ })
+    await apply.press('Enter')
+    await expect(dialog.getByRole('status').filter({ hasText: '群組已變更' })).toContainText(
+      '已將 1 份草稿移至「印刷課程」。',
+    )
+    await expect(dialog.getByRole('checkbox', { name: /版畫乙.*外部分類/ })).toBeChecked()
+    await expect(dialog.getByRole('checkbox')).toHaveCount(1)
+    expect(await groups()).toEqual(['印刷課程', '外部分類'])
+    await apply.press('Enter')
+    await expect(dialog).toBeHidden()
+    expect(await groups()).toEqual(['印刷課程', '印刷課程'])
+    expect(otherErrors).toEqual([])
+  } finally {
+    await other.close()
+  }
+  expect(errors).toEqual([])
 })
 
 test('最近開啟依目前分頁的切換順序排列，也可保留查詢切換範圍', async ({ page }) => {

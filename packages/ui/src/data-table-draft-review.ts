@@ -1,5 +1,9 @@
 import type { DataTableAxis } from './data-table-draft-order.js'
-import type { DataTableDraft, DataTableItemIdentity } from './data-table-model.js'
+import type {
+  DataTableDraft,
+  DataTableItemIdentity,
+  DataTableScrollHeight,
+} from './data-table-model.js'
 
 export type DataTableTextChange = {
   kind: 'text'
@@ -16,7 +20,29 @@ export type DataTableShapeChange = {
   label: string
 }
 
-export type DataTableDraftChange = DataTableTextChange | DataTableShapeChange
+export type DataTableRowHeadersChange = {
+  kind: 'rowHeaders'
+  before: boolean
+  after: boolean
+}
+
+export type DataTableColumnWidthChange = {
+  kind: 'columnWidth'
+  column: number
+  before: string | null
+  after: string | null
+}
+export type DataTableScrollHeightChange = {
+  kind: 'scrollHeight'
+  before: DataTableScrollHeight | null
+  after: DataTableScrollHeight | null
+}
+
+export type DataTableSettingChange =
+  DataTableRowHeadersChange | DataTableColumnWidthChange | DataTableScrollHeightChange
+
+export type DataTableDraftChange =
+  DataTableTextChange | DataTableShapeChange | DataTableSettingChange
 
 function compareAxis<T extends DataTableItemIdentity>(
   kind: DataTableAxis,
@@ -51,14 +77,31 @@ export function reviewDataTableDraft(original: DataTableDraft, draft: DataTableD
     (row) => row.cells.find((text) => text.trim()) ?? '',
   )
   const text: DataTableTextChange[] = []
+  const settings: DataTableSettingChange[] = []
+  const rowHeadersBefore = !!original.rowHeaders
+  const rowHeadersAfter = draft.rowHeaders ?? rowHeadersBefore
+  if (rowHeadersBefore !== rowHeadersAfter)
+    settings.push({ kind: 'rowHeaders', before: rowHeadersBefore, after: rowHeadersAfter })
+  const scrollBefore = original.scrollHeight ?? null
+  if (draft.scrollHeight !== undefined && draft.scrollHeight !== scrollBefore)
+    settings.push({ kind: 'scrollHeight', before: scrollBefore, after: draft.scrollHeight })
   function record(before: string, after: string, column?: number, row?: number) {
     if (before !== after) text.push({ kind: 'text', before, after, row, column })
   }
 
   record(original.caption, draft.caption)
   for (const [column, before] of columns.previous.entries()) {
-    if (before !== undefined)
-      record(original.headers[before]!.text, draft.headers[column]!.text, column)
+    if (before === undefined) continue
+    const previous = original.headers[before]!
+    const next = draft.headers[column]!
+    record(previous.text, next.text, column)
+    if (next.minWidth !== undefined && next.minWidth !== (previous.minWidth ?? null))
+      settings.push({
+        kind: 'columnWidth',
+        column,
+        before: previous.minWidth ?? null,
+        after: next.minWidth,
+      })
   }
   const sharedColumns = columns.previous.flatMap((before, after) =>
     before === undefined ? [] : [{ before, after }],
@@ -71,5 +114,5 @@ export function reviewDataTableDraft(original: DataTableDraft, draft: DataTableD
       record(previousRow[column.before]!, currentRow[column.after]!, column.after, row)
     }
   }
-  return { text, row: rows.changes, column: columns.changes }
+  return { text, row: rows.changes, column: columns.changes, settings }
 }

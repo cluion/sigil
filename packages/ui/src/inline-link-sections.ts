@@ -1,4 +1,4 @@
-import { createId, type ComponentNode } from '@cluion/sigil-core'
+import { createId, type ComponentNode, type ResponsiveDevice } from '@cluion/sigil-core'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { hasDocumentChildren, pageDevices } from './component-path.js'
 import { protectedNode } from './inline-list-edit.js'
@@ -15,6 +15,7 @@ export interface InlineLinkSection {
   id: string
   label: string
   anchor?: string
+  devices?: readonly ResponsiveDevice[]
 }
 
 function sectionIndex(capture: InlineTextLinkCapture) {
@@ -54,7 +55,7 @@ function sectionIndex(capture: InlineTextLinkCapture) {
         : writable && hasDocumentChildren(tag) && (heading || namedSection))
     ) {
       const label = heading || componentDisplayName(node, options)
-      choices.push({ id: node.id, label, anchor: anchor || undefined })
+      choices.push({ id: node.id, label, anchor: anchor || undefined, devices: visible })
       parents.set(node.id, groups)
     }
     if (hasDocumentChildren(tag)) {

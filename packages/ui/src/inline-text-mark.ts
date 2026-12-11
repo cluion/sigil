@@ -18,7 +18,7 @@ import {
   sameDraftPath,
 } from './inline-text-link.js'
 
-export type InlineTextMark = 'strong' | 'em' | 'u' | 's' | 'mark'
+export type InlineTextMark = 'strong' | 'em' | 'u' | 's' | 'mark' | 'sup' | 'sub'
 export type InlineTextFormatAction = InlineTextMark | 'clear'
 type MarkState = 'on' | 'off' | undefined
 interface Options {
@@ -40,7 +40,12 @@ function tag(node: ComponentNode, options: Options) {
 function markFor(tag: string): InlineTextMark | undefined {
   if (tag === 'strong' || tag === 'b') return 'strong'
   if (tag === 'em' || tag === 'i') return 'em'
-  if (tag === 'u' || tag === 's' || tag === 'mark') return tag
+  if (tag === 'u' || tag === 's' || tag === 'mark' || tag === 'sup' || tag === 'sub') return tag
+}
+
+function oppositeScript(action: InlineTextFormatAction): 'sup' | 'sub' | undefined {
+  if (action === 'sup') return 'sub'
+  if (action === 'sub') return 'sup'
 }
 
 const phrasing = new Set(
@@ -60,9 +65,14 @@ function canRedistribute(node: ComponentNode, options: Options): boolean {
 }
 
 function stateFor(path: ComponentNode[], mark: InlineTextMark, options: Options): MarkState {
-  const owner = path.find((node) => markFor(tag(node, options)) === mark)
+  const opposite = oppositeScript(mark)
+  const owner = path.find((node) => {
+    const applied = markFor(tag(node, options))
+    return applied === mark || (opposite !== undefined && applied === opposite)
+  })
   if (!owner) return 'off'
-  return canRedistribute(owner, options) ? 'on' : undefined
+  if (!canRedistribute(owner, options)) return
+  return path.some((node) => markFor(tag(node, options)) === mark) ? 'on' : 'off'
 }
 
 export function inlineTextMarkStates(
@@ -79,6 +89,8 @@ export function inlineTextMarkStates(
     u: path ? stateFor(path, 'u', options) : undefined,
     s: path ? stateFor(path, 's', options) : undefined,
     mark: path ? stateFor(path, 'mark', options) : undefined,
+    sup: path ? stateFor(path, 'sup', options) : undefined,
+    sub: path ? stateFor(path, 'sub', options) : undefined,
   }
 }
 
@@ -103,9 +115,10 @@ function plan(
     return node
   }
 
+  const opposite = oppositeScript(action)
   function matchesMark(tagName: string): boolean {
     const mark = markFor(tagName)
-    return mark !== undefined && (action === 'clear' || mark === action)
+    return mark !== undefined && (action === 'clear' || mark === action || mark === opposite)
   }
   const at = path.findIndex((node) => matchesMark(tag(node, options)))
   let owner = path[at] ?? source
@@ -139,6 +152,8 @@ function plan(
     }
   } else {
     if (!canRedistribute(owner, options)) return
+    const replacement =
+      opposite && !path.some((node) => markFor(tag(node, options)) === action) ? action : undefined
     // Move inherited marks onto the text before and after the selection, retaining each authored node.
     function clear(index: number, inherited: string[]): ComponentNode {
       const node = path[index]!
@@ -154,13 +169,20 @@ function plan(
         for (let n = marks.length - 2; n >= 0; n--) group = run(marks[n]!, '', [group])
         return [group]
       }
-      if (node === source && !prefix && !suffix && !source.children?.length) {
+      if (
+        node === source &&
+        !prefix &&
+        !suffix &&
+        !source.children?.length &&
+        (!replacement || matches)
+      ) {
         if (!matches && source.content === words) return source
+        if (replacement) result.tagName = replacement
         result.content = words
         return result
       }
       if (node === source) {
-        const selected = run('span', words)
+        const selected = run(replacement ?? 'span', words)
         selectedId = selected.id
         result.children = [...marked(prefix), selected, ...marked(suffix, node.children)]
       } else {

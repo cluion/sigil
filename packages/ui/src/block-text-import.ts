@@ -1,8 +1,20 @@
 import { createId, type ComponentNode } from '@cluion/sigil-core'
 import type { BlockDef } from './blocks-panel.js'
+import { readTablePaste, type TablePaste } from './data-table-dialog-paste.js'
+import type { SpreadsheetFormat } from './spreadsheet-tsv.js'
 
 type PastedList = { listTag: 'ol' | 'ul'; items: string[]; start?: number }
-export type PastedTextBlock = { text: string; headingLevel?: number } | PastedList
+export const pastedTableAlignments = ['start', 'left', 'center', 'right'] as const
+export type PastedTableAlignment = (typeof pastedTableAlignments)[number]
+export interface PastedTable {
+  table: string
+  headers: string[]
+  rows: string[][]
+  alignments: PastedTableAlignment[]
+  spreadsheetFormat?: SpreadsheetFormat
+}
+export type PastedTextBlock = { text: string; headingLevel?: number } | PastedList | PastedTable
+export type ReadPastedTables = (source: string) => Map<number, { end: number; block: PastedTable }>
 export type PastedInlinePart =
   | { text: string }
   | { tagName: 'strong' | 'em' | 'a' | 'code'; parts: PastedInlinePart[]; href?: string }
@@ -18,7 +30,26 @@ export function isOrderedListStart(value: number): boolean {
   )
 }
 
+export function parsePastedSpreadsheet(
+  source: string,
+  format: SpreadsheetFormat,
+): { ok: true; block: PastedTable } | Extract<TablePaste, { ok: false }> {
+  const table = readTablePaste(source, format)
+  if (!table.ok) return table
+  return {
+    ok: true,
+    block: {
+      table: source,
+      headers: table.headers,
+      rows: table.rows,
+      alignments: table.headers.map(() => 'start'),
+      spreadsheetFormat: format,
+    },
+  }
+}
+
 export function pastedTextTag(block: PastedTextBlock): string {
+  if ('table' in block) return 'div'
   if ('listTag' in block) return block.listTag
   return block.headingLevel ? 'h' + block.headingLevel : 'p'
 }
@@ -42,8 +73,14 @@ export function formatPastedText(
   if (/^h[1-6]$/.test(format)) return { text, headingLevel: Number(format.slice(1)) }
 }
 
-export function parseBlockText(value: string, markdown: boolean): PastedTextBlock[] {
+export function parseBlockText(
+  value: string,
+  markdown: boolean,
+  readTables?: ReadPastedTables,
+): PastedTextBlock[] {
   const blocks: PastedTextBlock[] = []
+  const tables = markdown ? readTables?.(value) : undefined
+  const source = value.split(/\r\n?|\n/)
   let list: PastedList | undefined
   let lines: string[] = []
   function endParagraph() {
@@ -51,7 +88,16 @@ export function parseBlockText(value: string, markdown: boolean): PastedTextBloc
     blocks.push({ text: lines.join('\n').trim() })
     lines = []
   }
-  for (const line of value.split(/\r\n?|\n/)) {
+  for (let index = 0; index < source.length; index++) {
+    const table = tables?.get(index)
+    if (table) {
+      endParagraph()
+      list = undefined
+      blocks.push(table.block)
+      index = table.end - 1
+      continue
+    }
+    const line = source[index]!
     const trimmed = line.trimEnd()
     const item = markdown && /^(?:(\d{1,9})[.)]|[-+*•])[ \t]+(\S.*)$/.exec(trimmed)
     if (item) {
@@ -79,7 +125,7 @@ export function parseBlockText(value: string, markdown: boolean): PastedTextBloc
   return blocks
 }
 
-function inlineLabel(parts: PastedInlinePart[]): string {
+export function inlineLabel(parts: PastedInlinePart[]): string {
   return parts.map((part) => ('text' in part ? part.text : inlineLabel(part.parts))).join('')
 }
 
@@ -115,11 +161,60 @@ function textNode(content: string, tagName: string, inline?: PastedInlinePart[])
   }
 }
 
+function tableNode(block: PastedTable, label: string): ComponentNode {
+  function group(tagName: string, children: ComponentNode[]): ComponentNode {
+    return { id: createId(), type: 'section', tagName, children }
+  }
+  function row(values: string[], heading: boolean) {
+    return group(
+      'tr',
+      values.map((content, index) => ({
+        ...textNode(content, heading ? 'th' : 'td'),
+        ...(heading && { attributes: { scope: 'col' } }),
+        style: {
+          padding: '0.5rem 0.75rem',
+          background: heading ? '#e2e8f0' : '#f8fafc',
+          'border-bottom': '1px solid #cbd5e1',
+          'text-align': block.alignments[index]!,
+          'white-space': 'pre-wrap',
+          'overflow-wrap': 'anywhere',
+        },
+      })),
+    )
+  }
+  const table = group('table', [
+    group('thead', [row(block.headers, true)]),
+    group(
+      'tbody',
+      block.rows.map((values) => row(values, false)),
+    ),
+  ])
+  table.style = { width: '100%', color: '#172438', 'border-collapse': 'collapse' }
+  return {
+    ...group('div', [table]),
+    name: label,
+    attributes: { 'data-table-block': 'v1', tabindex: '0' },
+    style: { 'max-width': '100%', 'min-width': '0', 'overflow-x': 'auto' },
+  }
+}
+
 export function pastedTextDefinition(
   block: PastedTextBlock,
   category: string,
   readInline?: ReadPastedInline,
 ): BlockDef {
+  if ('table' in block) {
+    const label = labelSummary(block.headers.join(' / '))
+    const create = () => tableNode(block, label)
+    return {
+      id: createId(),
+      label,
+      category,
+      rootTag: pastedTextTag(block),
+      preview: create,
+      create,
+    }
+  }
   const list = 'listTag' in block ? block : undefined
   const tagName = pastedTextTag(block)
   const content = ('text' in block ? block.text : block.items[0]) ?? ''
@@ -135,8 +230,12 @@ export function pastedTextDefinition(
           children: list.items.map((item, index) => textNode(item, 'li', parts?.[index])),
         }
       : textNode(content, tagName, parts?.[0])
-  const summary = (parts?.[0] ? inlineLabel(parts[0]) || content : content).replace(/\s+/g, ' ')
-  const end = (summary.codePointAt(71) ?? 0) > 0xffff ? 71 : 72
-  const label = summary.length > 72 ? summary.slice(0, end).trimEnd() + '…' : summary
+  const label = labelSummary(parts?.[0] ? inlineLabel(parts[0]) || content : content)
   return { id: createId(), label, category, rootTag: tagName, preview: create, create }
+}
+
+function labelSummary(value: string): string {
+  const summary = value.replace(/\s+/g, ' ')
+  const end = (summary.codePointAt(71) ?? 0) > 0xffff ? 71 : 72
+  return summary.length > 72 ? summary.slice(0, end).trimEnd() + '…' : summary
 }

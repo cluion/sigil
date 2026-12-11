@@ -182,10 +182,11 @@ export function collectStyleTransferTargets(
   root: ComponentNode,
   snapshot: StyleTransferSnapshot,
   device: ResponsiveDevice | readonly ResponsiveDevice[],
-  options: ComponentDisplayNameOptions = {},
+  options: ComponentDisplayNameOptions & { targetIds?: ReadonlySet<string> } = {},
 ): StyleTransferTarget[] {
   const targets: StyleTransferTarget[] = []
   visitStyleComponents(root, options, (node, name, path, locked) => {
+    if (options.targetIds && !options.targetIds.has(node.id)) return
     const type = layerResultKindLabel(node, layerKind(node, options.richText), options.i18n)
     const status =
       typeof device === 'string'

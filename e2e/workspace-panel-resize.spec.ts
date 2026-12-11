@@ -15,6 +15,99 @@ async function dragStart(page: Page, handle: Locator) {
   return (delta: number) => page.mouse.move(x + delta, y, { steps: 5 })
 }
 
+for (const studio of [true, false]) {
+  test(`${studio ? 'Studio' : 'SDK'} 圖層搜尋與長篩選標籤可隨面板寬度重排`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1440, height: 840 })
+    const errors = await prepareDemo(page)
+    await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections')
+    if (studio) await button(page, '中/EN').press('Enter')
+    const resize = divider(page, studio ? 'Resize left panel' : 'Resize component settings')
+    const panel = page.locator('.sigil-layer-search')
+    const query = panel.getByRole('searchbox', { name: 'Search layers' })
+    const kind = panel.getByRole('combobox', { name: 'Component type' })
+    const state = panel.getByRole('combobox', { name: 'Layer state' })
+    const layout = () =>
+      panel.evaluate((element) => {
+        const search = element.querySelector<HTMLInputElement>('input[type=search]')!
+        const [kind, state] = [
+          ...element.querySelectorAll<HTMLSelectElement>('.sigil-layer-search-filters select'),
+        ]
+        const clear = element.querySelector<HTMLButtonElement>('.sigil-layer-search-clear')!
+        const select = element.querySelector<HTMLButtonElement>('[data-layer-batch-toggle]')!
+        function freeSpace(control: HTMLInputElement | HTMLSelectElement, label: string) {
+          const style = getComputedStyle(control)
+          const sample = document.createElement('span')
+          sample.style.cssText =
+            'position:fixed;visibility:hidden;white-space:pre;inline-size:max-content'
+          sample.style.fontFamily = style.fontFamily
+          sample.style.fontSize = style.fontSize
+          sample.style.fontWeight = style.fontWeight
+          sample.style.letterSpacing = style.letterSpacing
+          sample.textContent = label
+          document.body.append(sample)
+          const textWidth = sample.getBoundingClientRect().width
+          sample.remove()
+          // Firefox search inputs report clientWidth without the inline padding.
+          return (
+            control.getBoundingClientRect().width -
+            parseFloat(style.borderInlineStartWidth) -
+            parseFloat(style.borderInlineEndWidth) -
+            parseFloat(style.paddingInlineStart) -
+            parseFloat(style.paddingInlineEnd) -
+            textWidth
+          )
+        }
+        return {
+          stacked: state!.getBoundingClientRect().top > kind!.getBoundingClientRect().top,
+          singleRow: select.getBoundingClientRect().top < search.getBoundingClientRect().bottom,
+          placeholder: freeSpace(search, search.placeholder),
+          stateValue: freeSpace(state!, state!.selectedOptions[0]!.textContent!),
+          clearFits:
+            clear.hidden ||
+            parseFloat(getComputedStyle(search).paddingInlineEnd) >= clear.offsetWidth,
+          overflows: element.scrollWidth > element.clientWidth,
+        }
+      })
+
+    await resize.press('Home')
+    if (studio) expect((await layout()).singleRow).toBe(false)
+    await state.selectOption('ancestorLocked')
+    await expect.poll(async () => (await layout()).stacked).toBe(true)
+    await expect.poll(async () => (await layout()).placeholder).toBeGreaterThanOrEqual(0)
+    await expect.poll(async () => (await layout()).stateValue).toBeGreaterThanOrEqual(0)
+    expect((await layout()).overflows).toBe(false)
+    if (info.project.name === 'chromium') {
+      await panel.screenshot({
+        path: info.outputPath('layer-search-narrow.png'),
+        animations: 'disabled',
+      })
+    }
+
+    await kind.selectOption('heading')
+    await query.fill('workshop')
+    expect((await layout()).clearFits).toBe(true)
+    await resize.press('End')
+    await expect.poll(async () => (await layout()).stacked).toBe(false)
+    expect((await layout()).overflows).toBe(false)
+    await expect(query).toHaveValue('workshop')
+    await expect(kind).toHaveValue('heading')
+    await expect(state).toHaveValue('ancestorLocked')
+    await panel.getByRole('button', { name: 'Clear search text', exact: true }).press('Enter')
+    await expect(query).toBeFocused()
+    await expect(query).toHaveValue('')
+    await expect(kind).toHaveValue('heading')
+    await expect(state).toHaveValue('ancestorLocked')
+    await panel.getByRole('button', { name: 'Reset filters', exact: true }).press('Enter')
+    await expect(kind).toBeFocused()
+    await expect(kind).toHaveValue('all')
+    await expect(state).toHaveValue('all')
+    await expect.poll(async () => (await layout()).singleRow).toBe(true)
+    expect(errors).toEqual([])
+  })
+}
+
 test('Studio 各自調整兩側面板，在專注、預覽與窄版返回後沿用寬度', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)

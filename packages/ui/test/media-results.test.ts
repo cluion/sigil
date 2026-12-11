@@ -1,6 +1,11 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { createI18n, type AssetItem } from '@cluion/sigil-core'
-import { createMediaResults, indexAsset } from '../src/media-results.js'
+import {
+  createMediaResults,
+  indexAsset,
+  mediaFrameCoverage,
+  meetsMediaMinimumSize,
+} from '../src/media-results.js'
 
 const events = new Set<AbortController>()
 afterEach(() => {
@@ -36,13 +41,15 @@ it('同名照片可依安全檔名搜尋並識別，查看大圖保留原選取�
   expect(r.render(items, '港區 ＷＥＳＴ')).toBe(1)
   const card = r.grid.querySelector<HTMLButtonElement>('[data-media-index]')!
   const preview = r.grid.querySelector<HTMLButtonElement>('[data-media-preview-index]')!
-  expect(card.parentElement).toBe(preview.parentElement)
+  expect(card.parentElement?.contains(preview)).toBe(true)
   expect(card.contains(preview)).toBe(false)
-  expect(document.getElementById(preview.getAttribute('aria-describedby')!)?.textContent).toBe(
+  const descriptions = preview.getAttribute('aria-describedby')!.split(' ')
+  expect(descriptions.map((id) => document.getElementById(id)?.textContent)).toEqual([
     'West Pier.webp',
-  )
+    'WebP',
+  ])
   preview.click()
-  expect(r.view).toHaveBeenCalledWith(0)
+  expect(r.view).toHaveBeenCalledWith(0, 'preview')
   expect(r.pick).not.toHaveBeenCalled()
   card.click()
   expect(r.pick).toHaveBeenCalledExactlyOnceWith(gallery[0])
@@ -88,6 +95,37 @@ it('可用原圖尺寸區分同名照片，缺少完整尺寸的縮圖維持未�
   expect(r.previewAt(0)?.item.url).toBe('/photos/east.png')
 })
 
+it('以原圖 MIME type 和網址辨認格式，不使用縮圖格式或網址參數', () => {
+  const assets: AssetItem[] = [
+    {
+      id: 'signed',
+      url: '/images/signed.jpg?token=private',
+      mimeType: 'IMAGE/WebP; quality=85',
+      thumbUrl: '/thumb.png',
+    },
+    { id: 'fallback', url: '/images/Portrait.JPEG#original', mimeType: 'application/octet-stream' },
+    { id: 'embedded', url: 'data:image/png;base64,private' },
+    { id: 'other', url: '/images/scanned', mimeType: 'image/tiff' },
+    { id: 'unknown', url: '/images/proxy?file=x.png', thumbUrl: '/thumb.webp' },
+    { id: 'non-image', url: '/images/not-a-photo.png', mimeType: 'text/plain' },
+  ]
+  const entries = assets.map((asset) => indexAsset(asset))
+  expect(entries.map(({ format }) => format)).toEqual([
+    'webp',
+    'jpeg',
+    'png',
+    'other',
+    'unknown',
+    'unknown',
+  ])
+  expect(entries[0]?.keywords).not.toContain('private')
+  expect(entries[2]?.keywords).not.toContain('private')
+  const r = mount()
+  expect(r.render(entries, 'webp')).toBe(1)
+  expect(r.previewAt(0)?.format).toBe('webp')
+  expect(r.grid.querySelector('.sigil-media-metadata')?.textContent).toBe('WebP')
+})
+
 it('切換排序時保留原始順序，並只掛載新順序的第一批照片', () => {
   const r = mount()
   const items = Array.from({ length: 80 }, (_, index) =>
@@ -104,6 +142,41 @@ it('切換排序時保留原始順序，並只掛載新順序的第一批照片'
   expect(r.grid.childElementCount).toBe(36)
 })
 
+it('以填滿畫框時保留的原圖比例排序，並與尺寸下限一起篩選', () => {
+  const result = mount()
+  const frame = { width: 450, height: 300 }
+  const exact = { width: 900, height: 600 }
+  const panorama = { width: 1500, height: 500 }
+  const portrait = { width: 600, height: 1200 }
+  const images = [{}, portrait, panorama, exact].map((size, index) =>
+    indexAsset({ id: `photo-${index}`, url: `/photo-${index}.png`, ...size }),
+  )
+  expect(mediaFrameCoverage(exact, frame)).toBe(1)
+  expect(mediaFrameCoverage(panorama, frame)).toBe(0.5)
+  expect(mediaFrameCoverage(portrait, frame)).toBeCloseTo(1 / 3)
+  const minimum = { width: 1000, minFrameCoverage: 0.5 }
+  expect(meetsMediaMinimumSize(exact, minimum, frame)).toBe(false)
+  expect(meetsMediaMinimumSize(panorama, minimum, frame)).toBe(true)
+  expect(meetsMediaMinimumSize(portrait, { minFrameCoverage: 0.5 }, frame)).toBe(false)
+  expect(meetsMediaMinimumSize(undefined, minimum, frame)).toBe(false)
+  expect(meetsMediaMinimumSize(undefined, { ...minimum, includeUnknown: true }, frame)).toBe(true)
+  result.render(images, '', undefined, 'frame', frame)
+  expect(result.matchingItems().map(({ id }) => id)).toEqual([
+    'photo-3',
+    'photo-2',
+    'photo-1',
+    'photo-0',
+  ])
+  expect(result.previewAt(0)?.frame).toEqual(frame)
+  result.i18n.setLocale('en')
+  result.refreshLocale()
+  expect(result.grid.querySelector('.sigil-media-frame-coverage')?.textContent).toBe(
+    'Cover retains 100%',
+  )
+  result.render(images, '', undefined, 'default')
+  expect(result.grid.querySelector('.sigil-media-frame-coverage')).toBeNull()
+})
+
 it('大圖可跨過尚未掛載的縮圖，返回同張只補所需批次並接回鍵盤焦點', () => {
   const r = mount()
   const gallery = Array.from({ length: 200 }, (_, index) => ({
@@ -116,11 +189,12 @@ it('大圖可跨過尚未掛載的縮圖，返回同張只補所需批次並接�
   const viewed = gallery[74]!
   expect(r.render(items, '工作坊')).toBe(100)
   const first = r.grid.firstElementChild
-  expect(r.previewAt(37)).toEqual({
+  expect(r.previewAt(37)).toMatchObject({
     item: viewed,
     index: 37,
     total: 100,
     filename: '74.webp',
+    format: 'webp',
     uses: undefined,
   })
   expect(r.previewAt(-1)).toBeUndefined()

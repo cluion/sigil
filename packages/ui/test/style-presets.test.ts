@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createStylePresetCollectionReview } from '../src/style-preset-collection-review.js'
 import { createStylePresets, type StylePresets } from '../src/style-presets.js'
-import { readStylePresetFile, writeStylePresetFile } from '../src/style-preset-file.js'
+import {
+  readStylePresetFile,
+  writeStylePresetCollection,
+  writeStylePresetFile,
+} from '../src/style-preset-file.js'
 
 const stores: StylePresets[] = []
 function open(key: string | false = false, view: Window | null = window, onChange = vi.fn()) {
@@ -44,7 +49,8 @@ describe('named style presets', () => {
         values: preset.values,
       },
     })
-    if (result.ok) expect(Object.keys(result.preset.values)).toEqual(Object.keys(preset.values))
+    if (result.ok && 'preset' in result)
+      expect(Object.keys(result.preset.values)).toEqual(Object.keys(preset.values))
   })
 
   it('rejects foreign formats, a newer version and malformed declarations before review', () => {
@@ -70,6 +76,101 @@ describe('named style presets', () => {
       JSON.stringify({ ...file, values: JSON.parse('{"__proto__":"unsafe"}') }),
     ])
       expect(readStylePresetFile(invalid)).toEqual({ ok: false, reason: 'invalidFile' })
+  })
+
+  it('round-trips a collection and rejects malformed or duplicate entries as a whole', () => {
+    const color = {
+      name: 'Cover',
+      device: 'desktop',
+      values: { background: 'navy', 'background-color': '#14534c' },
+      id: 'private',
+      pinned: true,
+    } as const
+    const spacing = { name: '間距', device: 'mobile', values: { padding: '18px' } } as const
+    const serialized = writeStylePresetCollection([color, spacing])
+    const file = JSON.parse(serialized)
+    expect(file).toEqual({
+      format: 'sigil-style-preset-collection',
+      version: 1,
+      presets: [{ name: color.name, device: color.device, values: color.values }, spacing],
+    })
+    expect(readStylePresetFile(serialized)).toEqual({ ok: true, presets: file.presets })
+    expect(readStylePresetFile(JSON.stringify({ ...file, version: 2 }))).toEqual({
+      ok: false,
+      reason: 'unsupportedFile',
+    })
+    expect(
+      readStylePresetFile(
+        JSON.stringify({ ...file, presets: [color, { ...spacing, values: {} }] }),
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'invalidFile',
+    })
+    expect(
+      readStylePresetFile(
+        writeStylePresetCollection([color, { ...spacing, name: ' ＣＯＶＥＲ ' }]),
+      ),
+    ).toEqual({
+      ok: false,
+      reason: 'duplicateFile',
+    })
+  })
+
+  it('adds a collection in one update and leaves every preset unchanged on a conflict', async () => {
+    const changed = vi.fn()
+    const store = open(false, window, changed)
+    const local = { name: 'Cover', device: 'desktop', values: { color: 'navy' } } as const
+    await store.addMany([local])
+    const first = { name: 'Spacing', device: 'tablet', values: { padding: '24px' } } as const
+    const second = { name: 'Headline', device: 'mobile', values: { 'font-size': '24px' } } as const
+    changed.mockClear()
+    expect(await store.addMany([first, { ...second, name: 'ＣＯＶＥＲ' }])).toEqual({
+      ok: false,
+      reason: 'name-conflict',
+    })
+    expect(store.list()).toMatchObject([local])
+    expect(changed).not.toHaveBeenCalled()
+    expect(await store.addMany([first, second])).toMatchObject({ ok: true, persistent: false })
+    expect(store.list()).toMatchObject([local, second, first])
+    expect(changed).toHaveBeenCalledOnce()
+  })
+
+  it('keeps collection selections across pages and clears choices that become conflicting', () => {
+    const presets = Array.from({ length: 22 }, (_, index) => ({
+      name: `Preset ${index + 1}`,
+      device: 'desktop' as const,
+      values: { color: 'blue' },
+    }))
+    let existing = [presets[0]!]
+    const review = createStylePresetCollectionReview(document, presets, {
+      describe: () => 'Desktop',
+      onChange: () => render(),
+    })
+    const render = () => review.refresh(existing, false, 1)
+    expect(render()).toBe(21)
+    expect(review.element.querySelectorAll('li')).toHaveLength(20)
+    expect(review.selection()).toContain(presets[21])
+    const all = review.element.querySelector<HTMLInputElement>('input')!
+    all.checked = false
+    all.dispatchEvent(new Event('change'))
+    expect(review.selection()).toEqual([])
+    review.element
+      .querySelector<HTMLButtonElement>('.sigil-preset-collection-list > button')!
+      .click()
+    const last = review.element.querySelector<HTMLInputElement>('li:last-child input')!
+    expect(review.element.querySelectorAll('li')).toHaveLength(22)
+    last.checked = true
+    last.dispatchEvent(new Event('change'))
+    expect(review.selection()).toEqual([presets[21]])
+    existing = [...existing, presets[21]!]
+    render()
+    expect(last.disabled).toBe(true)
+    expect(review.selection()).toEqual([])
+    existing = [presets[0]!]
+    render()
+    expect(last.disabled).toBe(false)
+    expect(last.checked).toBe(false)
   })
 
   it('does not touch the database for an unopened library', async () => {

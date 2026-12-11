@@ -1,11 +1,14 @@
 import {
   comparePageDocuments,
   createId,
+  findNode,
   isValidComponentName,
+  type ComponentNode,
   type HistoryEngine,
   type HistoryEntry,
   type HistoryKind,
   type I18n,
+  type PageChange,
   type PageChangeLocation,
   type ReactiveI18n,
   type ResponsiveDevice,
@@ -13,16 +16,29 @@ import {
   type SigilDoc,
 } from '@cluion/sigil-core'
 import { createBlockPreviewFrame } from './block-preview-frame.js'
-import { componentDisplayName } from './component-name.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { downloadFile, downloadFilename } from './download-file.js'
 import { subscribeLocale } from './i18n.js'
 import { openHistoryFieldReview, openHistoryStepComparison } from './page-change-review.js'
-import { highlightSearchText, normalizeSearchText } from './search-excerpt.js'
+import { highlightSearchText, normalizeSearchText, searchExcerpt } from './search-excerpt.js'
 import { deviceLabel } from './style-device.js'
 import { createStylePreviewJump, jumpCaptions } from './style-preview-jump.js'
 
 const pageSize = 40
 const stepNames = new WeakMap<HistoryEngine, Map<number, string>>()
+const keptSnapshots = new WeakMap<
+  HistoryEngine,
+  { rootId: string; steps: Map<number, KeptSnapshot> }
+>()
+const stepReferences = new WeakMap<
+  HistoryEngine,
+  {
+    id: number
+    root: WeakRef<ComponentNode>
+    meta?: WeakRef<NonNullable<SigilDoc['meta']>>
+    stylesheets?: WeakRef<NonNullable<SigilDoc['stylesheets']>>
+  }
+>()
 const devices = ['desktop', 'tablet', 'mobile'] as const
 const captions = {
   title: ['編輯歷程', 'Edit history'],
@@ -46,7 +62,9 @@ const captions = {
   saved: ['已儲存', 'Saved'],
   close: ['關閉', 'Close'],
   restore: ['回到這一步', 'Restore this step'],
+  restore_page: ['還原整頁至這一步', 'Restore entire page to this step'],
   restore_fields: ['還原部分欄位', 'Restore individual fields'],
+  restore_component_fields: ['還原元件欄位', 'Restore component fields'],
   preview: ['預覽這一步', 'Preview this step'],
   download_step: ['下載步驟 JSON', 'Download JSON'],
   download_started: ['已開始下載步驟 JSON。', 'Step JSON download started.'],
@@ -59,13 +77,29 @@ const captions = {
   cancel_name: ['取消', 'Cancel'],
   named_only: ['只看已命名', 'Named steps only'],
   no_named_matches: ['沒有相符的已命名步驟。', 'No matching named steps.'],
+  component_only: ['只看所選元件 · {name}', 'Selected component only · {name}'],
+  step_tools: ['其他步驟操作', 'More step actions'],
+  no_component_matches: [
+    '沒有相符的元件變更。可清除搜尋或取消篩選。',
+    'No matching changes to this component. Clear the search or turn off a filter.',
+  ],
   invalid_name: [
     '請輸入最多 500 個 UTF-8 位元組的名稱，且不要包含控制字元。',
     'Enter a name up to 500 UTF-8 bytes without control characters.',
   ],
   name_unavailable: ['目前無法命名這個步驟。', 'This step cannot be named right now.'],
+  keep_snapshot: ['保留快照', 'Keep snapshot'],
+  kept_snapshots: ['保留的快照', 'Kept snapshots'],
+  compare_snapshot: ['比對快照', 'Compare snapshot'],
+  compare_named_snapshot: ['比對快照「{name}」', 'Compare snapshot “{name}”'],
+  remove_snapshot: ['移除', 'Remove'],
+  remove_named_snapshot: ['移除快照「{name}」', 'Remove snapshot “{name}”'],
+  snapshot_kept: ['已保留此步驟的快照。', 'Snapshot kept for this step.'],
+  snapshot_removed: ['已移除快照。', 'Snapshot removed.'],
+  snapshot_failed: ['目前無法保留此步驟。', 'This step could not be kept.'],
   compare: ['與上一步比較', 'Compare with previous step'],
   compare_reference: ['與基準步驟比較', 'Compare with reference step'],
+  compare_current: ['與目前草稿比較', 'Compare with current draft'],
   set_reference: ['設為比較基準', 'Set as comparison reference'],
   clear_reference: ['清除基準', 'Clear reference'],
   reference: ['比較基準', 'Comparison reference'],
@@ -189,6 +223,15 @@ const styles = `
 }
 .sigil-history-preview-search .sigil-style-preview-jump-results button { text-align: start; overflow-wrap: anywhere; }
 .sigil-history-preview-stage { --sigil-block-preview-height: clamp(132px, 49dvh, 440px); min-width: 0; }
+.sigil-history-checkpoints { border:1px solid var(--history-border); border-radius:6px; }
+.sigil-history-checkpoints summary { box-sizing:border-box; min-block-size:44px; padding:10px; font-weight:600; cursor:pointer; }
+.sigil-history-checkpoints ul { display:grid; gap:6px; padding:0 8px 8px; margin:0; list-style:none;
+  max-block-size:min(16rem,34dvh); overflow:auto; overscroll-behavior:contain; }
+.sigil-history-checkpoints li { display:grid; gap:4px; padding:8px; border:1px solid var(--history-border); border-radius:6px; }
+.sigil-history-checkpoints li strong { overflow-wrap:anywhere; }
+.sigil-history-checkpoints li .sigil-history-actions { justify-content:start; }
+.sigil-history-checkpoints button { min-block-size:44px; }
+.sigil-history-checkpoint-status { margin:0; color:var(--history-muted); }
 .sigil-history-search { display: flex; flex: none; align-items: stretch; gap: 6px; }
 .sigil-history-search input {
   flex: 1; min-width: 0; min-height: 40px; box-sizing: border-box; padding: 6px 10px;
@@ -198,7 +241,10 @@ const styles = `
 .sigil-history-search input::placeholder { color: var(--history-muted); opacity: 1; }
 .sigil-history-search input::-webkit-search-cancel-button { display: none; }
 .sigil-history-search-status,.sigil-history-download-status { margin: 0; color: var(--history-muted); overflow-wrap: anywhere; }
-.sigil-history-named-only {display:flex;align-items:center;gap:8px;min-block-size:32px;}
+.sigil-history-filters {display:flex;flex-wrap:wrap;column-gap:12px;align-items:center;}
+.sigil-history-filters:not(:has(label:not([hidden]))) {display:none;}
+.sigil-history-filters label {display:flex;align-items:center;gap:8px;min-block-size:32px;overflow-wrap:anywhere;cursor:pointer;}
+.sigil-history-filters input {flex:none;}
 .sigil-history-naming {display:grid;gap:10px;}
 .sigil-history-naming :is(h3,p) {margin:0;overflow-wrap:anywhere;}
 .sigil-history-naming label {display:grid;gap:4px;}
@@ -218,12 +264,18 @@ const styles = `
 .sigil-history-reference-strip p { flex:1 1 10rem; min-width:0; margin:0; overflow-wrap:anywhere; color:var(--history-muted); }
 .sigil-history-pages[hidden] { display: none; }
 .sigil-history-actions { justify-content: flex-end; }
+.sigil-history-step-tools { flex-basis:100%; }
+.sigil-history-step-tools summary {
+  box-sizing:border-box; min-block-size:32px; padding:6px 10px; cursor:pointer;
+  border:1px solid var(--history-border); border-radius:6px;
+}
+.sigil-history-step-tools .sigil-history-actions { margin-block-start:6px; }
 .sigil-history-dialog button {
   min-height: 32px; padding: 4px 10px; border: 1px solid var(--history-border); border-radius: 6px;
   background: var(--history-surface); color: inherit; font: inherit; cursor: pointer;
 }
 .sigil-history-dialog button:not(:disabled):hover { background: var(--history-tint); }
-.sigil-history-dialog :is(button, input, select, [role="listbox"], [role="region"]):focus-visible {
+.sigil-history-dialog :is(button, input, select, summary, [role="listbox"], [role="region"]):focus-visible {
   outline: 2px solid var(--sigil-color-focus, var(--history-accent)); outline-offset: 1px;
 }
 .sigil-history-dialog .sigil-history-restore:not(:disabled) {
@@ -254,7 +306,7 @@ const styles = `
 .sigil-history-reference { border: 1px solid var(--history-accent); border-radius: 4px; padding: 0 4px; }
 .sigil-history-entry[aria-current="step"] .sigil-history-status { color: var(--history-text); font-weight: 700; }
 @media (pointer: coarse) {
-  .sigil-history-dialog :is(button, input, select), .sigil-history-entry { min-height: 44px; }
+  .sigil-history-dialog :is(button, input, select, summary), .sigil-history-entry { min-height: 44px; }
 }
 @media (max-width: 480px) {
   .sigil-history-search .sigil-history-clear_search {
@@ -267,7 +319,7 @@ const styles = `
   .sigil-history-pages:has(.sigil-history-last_saved[hidden]) button { grid-column: span 3; }
 }
 @media (max-height: 440px) { .sigil-history-list { max-height: 36dvh; } }
-@media (pointer:coarse), (max-width:480px) {.sigil-history-named-only {min-block-size:44px;}}
+@media (pointer:coarse), (max-width:480px) {.sigil-history-filters label {min-block-size:44px;}}
 `
 
 /** 在指定容器開啟引擎的編輯歷程，可標記最近一次儲存的步驟。 */
@@ -286,6 +338,10 @@ export interface HistoryDialogOptions {
 interface HistorySnapshot {
   entry: HistoryEntry
   doc: SigilDoc
+}
+
+interface KeptSnapshot extends HistorySnapshot {
+  label: string
 }
 
 interface HistoryPreviewTarget {
@@ -308,6 +364,9 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   setSavedId(id: number | undefined): void
 } {
   const { mount, engine, i18n } = opts
+  const selectionId = engine.getHistoryDocument ? engine.getSelection() : null
+  const selectedNode = selectionId === null ? null : findNode(engine.getTree(), selectionId)
+  const componentScope = selectedNode ? { componentId: selectedNode.id } : undefined
   const names = stepNames.get(engine) ?? new Map<number, string>()
   stepNames.set(engine, names)
   const doc = mount.ownerDocument
@@ -361,7 +420,37 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   namedOnly.type = 'checkbox'
   const namedCaption = doc.createElement('span')
   namedFilter.append(namedOnly, namedCaption)
-  steps.append(search, namedFilter, searchStatus, referenceStrip, pages, list)
+  const componentFilter = doc.createElement('label')
+  componentFilter.hidden = !componentScope
+  const componentOnly = doc.createElement('input')
+  componentOnly.type = 'checkbox'
+  const componentCaption = doc.createElement('span')
+  componentCaption.dir = 'auto'
+  componentFilter.append(componentOnly, componentCaption)
+  const filters = doc.createElement('div')
+  filters.className = 'sigil-history-filters'
+  filters.append(componentFilter, namedFilter)
+  const checkpoints = doc.createElement('details')
+  checkpoints.className = 'sigil-history-checkpoints'
+  checkpoints.hidden = true
+  const checkpointTitle = doc.createElement('summary')
+  const checkpointList = doc.createElement('ul')
+  checkpointList.setAttribute('role', 'list')
+  checkpoints.append(checkpointTitle, checkpointList)
+  const checkpointStatus = doc.createElement('p')
+  checkpointStatus.className = 'sigil-history-checkpoint-status'
+  checkpointStatus.setAttribute('role', 'status')
+  checkpointStatus.hidden = true
+  steps.append(
+    search,
+    filters,
+    searchStatus,
+    referenceStrip,
+    checkpoints,
+    checkpointStatus,
+    pages,
+    list,
+  )
   const previewPane = doc.createElement('div')
   previewPane.className = 'sigil-history-preview-pane'
   previewPane.id = title.id + '-preview'
@@ -463,8 +552,14 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   const lastSaved = button(pages, 'last_saved', () => choose(savedIndex))
   const earlier = button(pages, 'earlier', () => choose(matches[Math.max(0, start - 1)] ?? -1))
   const later = button(pages, 'later', () => choose(matches[start + pageSize] ?? -1))
+  const compareCurrent = button(referenceStrip, 'compare_current', () =>
+    compareSteps(current, compareCurrent),
+  )
+  compareCurrent.setAttribute('aria-haspopup', 'dialog')
+  compareCurrent.setAttribute('aria-describedby', referenceStatus.id)
   const clearReference = button(referenceStrip, 'clear_reference', () => {
     pinned = undefined
+    stepReferences.delete(engine)
     render()
     const focus = compare.disabled ? (list.hidden ? query : list) : compare
     focus.focus({ preventScroll: true })
@@ -480,8 +575,9 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   inspect.setAttribute('aria-controls', previewPane.id)
   const download = button(actions, 'download_step', downloadStep)
   const nameStep = button(actions, 'name_step', openNameEditor)
+  const keep = button(actions, 'keep_snapshot', keepSnapshot)
   const pinReference = button(actions, 'set_reference', setReference)
-  const compare = button(actions, 'compare', compareSteps)
+  const compare = button(actions, 'compare', () => compareSteps(selected, compare))
   compare.setAttribute('aria-haspopup', 'dialog')
   const back = button(actions, 'back_to_steps', () => stopPreview())
   const dismiss = button(actions, 'close', close)
@@ -494,6 +590,12 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (engine.goToHistory(id)) close()
     else refreshHistory()
   })
+  const stepTools = doc.createElement('details')
+  stepTools.className = 'sigil-history-step-tools'
+  const stepToolsLabel = doc.createElement('summary')
+  const extraActions = doc.createElement('div')
+  extraActions.className = 'sigil-history-actions'
+  stepTools.append(stepToolsLabel, extraActions)
   const cancelName = button(nameActions, 'cancel_name', () => closeNameEditor())
   const removeName = button(nameActions, 'remove_step_name', () => applyName(''))
   nameActions.append(saveName)
@@ -524,13 +626,32 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   let composing = false
   let terms: string[] = []
   let matches: number[] = []
+  const scopedResults = new Map<number, PageChange>()
+  const cachedChanges = new WeakMap<ComponentNode, WeakMap<ComponentNode, PageChange | null>>()
   let rendered = new Map<number, HTMLElement>()
   let comparison: ReturnType<typeof openHistoryStepComparison> | undefined
+  const remembered = stepReferences.get(engine)
+  const rememberedEntry = remembered && state.entries.find(({ id }) => id === remembered.id)
+  const rememberedDoc = rememberedEntry && engine.getHistoryDocument?.(rememberedEntry.id)
   let pinned: HistorySnapshot | undefined
+  if (
+    remembered &&
+    rememberedEntry &&
+    rememberedDoc &&
+    remembered.root.deref() === rememberedDoc.root &&
+    (rememberedDoc.meta ? remembered.meta?.deref() === rememberedDoc.meta : !remembered.meta) &&
+    (rememberedDoc.stylesheets
+      ? remembered.stylesheets?.deref() === rememberedDoc.stylesheets
+      : !remembered.stylesheets)
+  )
+    pinned = { entry: rememberedEntry, doc: rememberedDoc }
   let naming: HistorySnapshot | undefined
   let nameFailure = false
   let downloadNote: { id: number; started: boolean } | undefined
-  let referenceStale = false
+  let referenceStale = !!remembered && !pinned
+  let renderedSnapshots: Map<number, KeptSnapshot> | undefined
+  let checkpointNotice: 'snapshot_kept' | 'snapshot_removed' | 'snapshot_failed' | undefined
+  if (referenceStale) stepReferences.delete(engine)
   const canRestoreFields = !!(
     engine.getHistoryDocument &&
     (engine.restorePageFields ||
@@ -549,6 +670,50 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   }
   function caption(key: keyof typeof captions) {
     return translate(key, captions[key])
+  }
+  function hasFilters() {
+    return !!terms.length || componentOnly.checked || namedOnly.checked
+  }
+  function componentChange(index: number) {
+    const previous = state.entries[index - 1]
+    const entry = state.entries[index]
+    if (!componentScope || !entry || !previous) return
+    const before = engine.getHistoryDocument?.(previous.id)
+    const after = engine.getHistoryDocument?.(entry.id)
+    if (!before || !after || before.root === after.root) return
+    let changes = cachedChanges.get(before.root)
+    if (!changes) {
+      changes = new WeakMap()
+      cachedChanges.set(before.root, changes)
+    }
+    let change = changes.get(after.root)
+    if (change === undefined) {
+      change = comparePageDocuments(before, after, componentScope)[0] ?? null
+      changes.set(after.root, change)
+    }
+    return change ?? undefined
+  }
+  function nodeLabel(node: ComponentNode) {
+    return componentDisplayName(node, { i18n, richText: opts.richText })
+  }
+  function changedText(change: PageChange) {
+    const node = (change.after ?? change.before)?.node
+    if (!node || isOpaqueComponent(node, { richText: opts.richText })) return
+    if (!change.after || !change.before || change.fields.some(({ field }) => field === 'content'))
+      return node.content?.trim()
+  }
+  function arrangeStepActions() {
+    if (componentOnly.checked) {
+      if (review) extraActions.append(review)
+      extraActions.append(download, nameStep, keep, pinReference)
+      dismiss.before(fields, stepTools)
+    } else {
+      if (review) actions.prepend(review)
+      inspect.after(download, nameStep, keep, pinReference)
+      dismiss.after(fields)
+      stepTools.open = false
+      stepTools.remove()
+    }
   }
   function describeStep(entry: HistoryEntry, includeDetail = true) {
     const label = translate('kind.' + entry.kind, kinds[entry.kind])
@@ -570,6 +735,8 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     const reference = pinned?.entry
     referenceStrip.hidden = !!viewed || (!reference && !referenceStale)
     clearReference.hidden = !reference
+    compareCurrent.hidden = !reference
+    compareCurrent.disabled = !reference || reference.id === state.currentId
     const message = reference
       ? caption('reference_summary').replace('{step}', () => describeStep(reference))
       : referenceStale
@@ -585,14 +752,150 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     const source = viewed?.entry ?? entry
     fields.hidden = !canRestoreFields || !source || source.id === state.currentId
     fields.disabled = fields.hidden || !!viewed?.stale
-    download.hidden = !engine.getHistoryDocument
+    fields.textContent = caption(
+      componentOnly.checked ? 'restore_component_fields' : 'restore_fields',
+    )
+    download.hidden = !engine.getHistoryDocument || !source
     download.disabled = !source || !!viewed?.stale
-    nameStep.hidden = !!viewed || !engine.getHistoryDocument
+    nameStep.hidden = inspect.hidden
     nameStep.disabled = !entry
     nameStep.textContent = caption(entry && names.has(entry.id) ? 'edit_step_name' : 'name_step')
+    keep.hidden = nameStep.hidden
+    keep.disabled = !entry || savedSnapshots().has(entry.id)
+    stepTools.hidden = !source && !review
     if (!source || source.id !== downloadNote?.id || viewed?.stale) downloadNote = undefined
     updateDownloadStatus()
+    refreshSnapshots()
   }
+
+  function savedSnapshots() {
+    const rootId = engine.getTree().id
+    const existing = keptSnapshots.get(engine)
+    if (existing?.rootId === rootId) return existing.steps
+    const steps = new Map<number, KeptSnapshot>()
+    keptSnapshots.set(engine, { rootId, steps })
+    return steps
+  }
+
+  function refreshSnapshots(rebuild = false) {
+    const snapshots = savedSnapshots()
+    if (renderedSnapshots && renderedSnapshots !== snapshots) checkpointNotice = undefined
+    checkpoints.hidden = !snapshots.size
+    if (checkpoints.hidden) checkpoints.open = false
+    checkpointStatus.hidden = !checkpointNotice
+    checkpointStatus.textContent = checkpointNotice ? caption(checkpointNotice) : ''
+    if (!rebuild && renderedSnapshots === snapshots) return
+    renderedSnapshots = snapshots
+    checkpointTitle.textContent = `${caption('kept_snapshots')} · ${snapshots.size}`
+    const rows = Array.from(snapshots.values(), (snapshot) => {
+      const row = doc.createElement('li')
+      const heading = doc.createElement('strong')
+      heading.textContent = snapshot.label
+      heading.dir = 'auto'
+      const rowActions = doc.createElement('div')
+      rowActions.className = 'sigil-history-actions'
+      const compare = doc.createElement('button')
+      const remove = doc.createElement('button')
+      compare.type = remove.type = 'button'
+      compare.dataset.checkpointCompare = String(snapshot.entry.id)
+      remove.dataset.checkpointRemove = String(snapshot.entry.id)
+      compare.textContent = caption('compare_snapshot')
+      compare.setAttribute('aria-haspopup', 'dialog')
+      compare.setAttribute(
+        'aria-label',
+        caption('compare_named_snapshot').replace('{name}', () => snapshot.label),
+      )
+      remove.textContent = caption('remove_snapshot')
+      remove.setAttribute(
+        'aria-label',
+        caption('remove_named_snapshot').replace('{name}', () => snapshot.label),
+      )
+      rowActions.append(compare, remove)
+      row.append(heading, rowActions)
+      return row
+    })
+    checkpointList.replaceChildren(...rows)
+  }
+
+  function keepSnapshot() {
+    const entry = state.entries[selected]
+    if (closed || comparison || viewed || naming || keep.disabled || !entry) return
+    const snapshots = savedSnapshots()
+    const checkpointed =
+      entry.id !== engine.getHistory().currentId || engine.checkpointHistory() === entry.id
+    const snapshot = checkpointed ? engine.getHistoryDocument?.(entry.id) : undefined
+    if (!snapshot || snapshot.root.id !== engine.getTree().id) {
+      checkpointNotice = 'snapshot_failed'
+      refreshSnapshots()
+      return
+    }
+    if (snapshots.has(entry.id)) return
+    const label = describeStep(entry)
+    snapshots.set(entry.id, { entry, doc: snapshot, label })
+    checkpointNotice = 'snapshot_kept'
+    refreshSnapshots(true)
+    render()
+    checkpoints.open = true
+    checkpointList
+      .querySelector<HTMLButtonElement>(`[data-checkpoint-compare="${entry.id}"]`)
+      ?.focus()
+  }
+
+  function compareSnapshot(snapshot: KeptSnapshot, trigger: HTMLButtonElement) {
+    if (closed || comparison || viewed || naming) return
+    const isCurrent = () => savedSnapshots().get(snapshot.entry.id) === snapshot
+    if (!isCurrent()) return refreshSnapshots(true)
+    comparison = openHistoryStepComparison({
+      mount,
+      i18n,
+      richText: opts.richText,
+      trigger,
+      preview: opts.preview,
+      snapshots: { reference: snapshot.doc, selected: engine.toJSON() },
+      componentScope: componentOnly.checked ? componentScope : undefined,
+      usesPreviousStep: false,
+      comparesCurrentDraft: true,
+      usesKeptSnapshot: true,
+      restore: engine.restorePageFields
+        ? { engine, step: { id: snapshot.entry.id, snapshot: snapshot.doc, isCurrent } }
+        : undefined,
+      describeSteps: () => ({
+        reference: snapshot.label,
+        selected: state.entries[current]
+          ? describeStep(state.entries[current]!)
+          : caption('current_step'),
+      }),
+      onClose() {
+        comparison = undefined
+        if (!closed && !trigger.isConnected) {
+          const restored = checkpointList.querySelector<HTMLButtonElement>(
+            `[data-checkpoint-compare="${snapshot.entry.id}"]`,
+          )
+          ;(restored ?? query).focus({ preventScroll: true })
+        }
+      },
+    })
+  }
+
+  checkpointList.addEventListener(
+    'click',
+    (event) => {
+      const target = (event.target as Element).closest<HTMLButtonElement>('button')
+      if (!target || closed || comparison || viewed || naming) return
+      const id = target.dataset.checkpointCompare ?? target.dataset.checkpointRemove
+      const snapshots = savedSnapshots()
+      const snapshot = id !== undefined ? snapshots.get(Number(id)) : undefined
+      if (!snapshot) return
+      if (target.dataset.checkpointCompare !== undefined) return compareSnapshot(snapshot, target)
+      snapshots.delete(snapshot.entry.id)
+      checkpointNotice = 'snapshot_removed'
+      refreshSnapshots(true)
+      render()
+      const focus = checkpoints.hidden ? (keep.disabled ? query : keep) : checkpointTitle
+      focus.focus({ preventScroll: true })
+    },
+    { signal },
+  )
 
   function updateDownloadStatus() {
     const message = downloadNote
@@ -720,8 +1023,8 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     dialog.toggleAttribute('data-previewing', !!viewed)
     steps.hidden = !!viewed || !!naming
     previewPane.hidden = !viewed
-    inspect.hidden = !!viewed || !engine.getHistoryDocument
     inspect.disabled = !state.entries[selected]
+    inspect.hidden = !!viewed || !engine.getHistoryDocument || inspect.disabled
     updateComparison()
     back.hidden = !viewed
     if (review) review.hidden = !!viewed
@@ -735,9 +1038,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     previewNext.disabled = !!viewed.stale || index < 0 || index >= matches.length - 1
     const position = previewSteps.hidden
       ? ''
-      : caption(
-          terms.length || namedOnly.checked ? 'preview_match_position' : 'preview_step_position',
-        )
+      : caption(hasFilters() ? 'preview_match_position' : 'preview_step_position')
           .replace('{step}', String(index + 1))
           .replace('{total}', String(matches.length))
     if (previewPosition.textContent !== position) previewPosition.textContent = position
@@ -790,7 +1091,12 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     const previous = prior && engine.getHistoryDocument?.(prior.id)
     const targets: HistoryPreviewTarget[] = []
     if (previous) {
-      for (const { id, revealId, before, after } of comparePageDocuments(previous, snapshot)) {
+      const changes = comparePageDocuments(
+        previous,
+        snapshot,
+        componentOnly.checked ? componentScope : undefined,
+      )
+      for (const { id, revealId, before, after } of changes) {
         const location = after ?? before
         if (id && revealId && location) targets.push({ id, revealId, location, removed: !after })
       }
@@ -838,35 +1144,62 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   function setReference() {
     const entry = state.entries[selected]
     if (closed || viewed || comparison || !entry) return
+    if (entry.id === engine.getHistory().currentId && engine.checkpointHistory() !== entry.id)
+      return refreshHistory()
     const snapshot = engine.getHistoryDocument?.(entry.id)
     if (!snapshot) return refreshHistory()
     pinned = { entry, doc: snapshot }
+    stepReferences.set(engine, {
+      id: entry.id,
+      root: new WeakRef(snapshot.root),
+      meta: snapshot.meta && new WeakRef(snapshot.meta),
+      stylesheets: snapshot.stylesheets && new WeakRef(snapshot.stylesheets),
+    })
     referenceStale = false
     render()
     query.focus({ preventScroll: true })
     query.select()
   }
-  function compareSteps() {
-    const entry = state.entries[selected]
+  function compareSteps(index: number, trigger: HTMLButtonElement) {
+    const entry = state.entries[index]
     const reference = pinned
-    const prior = reference?.entry ?? state.entries[selected - 1]
-    if (closed || viewed || comparison || !entry || !prior || entry.id === prior.id) return
+    const prior = reference?.entry ?? state.entries[index - 1]
+    if (
+      closed ||
+      viewed ||
+      comparison ||
+      trigger.disabled ||
+      !entry ||
+      !prior ||
+      entry.id === prior.id
+    )
+      return
     if (reference && !isHistorySnapshotCurrent(reference)) return refreshHistory()
     const selectedDoc = engine.getHistoryDocument?.(entry.id)
     const referenceDoc = reference?.doc ?? engine.getHistoryDocument?.(prior.id)
     if (!selectedDoc || !referenceDoc) return refreshHistory()
+    const comparesCurrentDraft = trigger === compareCurrent
     comparison = openHistoryStepComparison({
       mount,
       i18n,
       richText: opts.richText,
-      trigger: compare,
+      trigger,
       preview: opts.preview,
       snapshots: { reference: referenceDoc, selected: selectedDoc },
+      componentScope: componentOnly.checked ? componentScope : undefined,
       usesPreviousStep: !reference,
-      describeSteps: () => ({ reference: describeStep(prior), selected: describeStep(entry) }),
+      comparesCurrentDraft,
+      restore:
+        comparesCurrentDraft && engine.restorePageFields
+          ? { engine, step: { id: prior.id, snapshot: referenceDoc } }
+          : undefined,
+      describeSteps: () => ({
+        reference: describeStep(prior),
+        selected: describeStep((comparesCurrentDraft && state.entries[current]) || entry),
+      }),
       onClose() {
         comparison = undefined
-        if (!closed && compare.disabled) {
+        if (!closed && (trigger.disabled || trigger.hidden)) {
           const focus = list.hidden ? query : list
           focus.focus({ preventScroll: true })
         }
@@ -892,6 +1225,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
       richText: opts.richText,
       trigger: fields,
       preview: opts.preview,
+      componentScope: componentOnly.checked ? componentScope : undefined,
       step: { id: entry.id, snapshot, describe: () => describeStep(entry) },
       onClose() {
         comparison = undefined
@@ -939,7 +1273,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (hadFocus && (lastSaved.hidden || lastSaved.disabled)) list.focus({ preventScroll: true })
   }
   function updateSavedNavigation() {
-    lastSaved.hidden = pages.hidden || !!terms.length || namedOnly.checked || savedIndex < 0
+    lastSaved.hidden = pages.hidden || hasFilters() || savedIndex < 0
     lastSaved.disabled = lastSaved.hidden || savedIndex === selected
   }
   function choose(index: number) {
@@ -997,16 +1331,29 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
         states.append(status)
         if (entry.id === savedId) showSaved(option, states)
         description.append(label)
-        if (entry.target) {
+        const scoped = scopedResults.get(index)
+        const node = (scoped?.after ?? scoped?.before)?.node
+        const targetLabel = node ? nodeLabel(node) : entry.target
+        const renamed = scoped?.before && scoped.fields.some(({ field }) => field === 'name')
+        const priorLabel = renamed ? nodeLabel(scoped.before!.node) : undefined
+        const content = scoped ? changedText(scoped) : entry.detail
+        const detailText = scoped && content ? searchExcerpt(content, terms) : content
+        if (targetLabel) {
           const target = doc.createElement('span')
           target.className = 'sigil-history-target'
-          highlightSearchText(target, entry.target, terms)
+          highlightSearchText(
+            target,
+            priorLabel && priorLabel !== targetLabel
+              ? `${priorLabel} → ${targetLabel}`
+              : targetLabel,
+            terms,
+          )
           description.append(target)
         }
-        if (entry.detail && entry.detail !== entry.target && entry.detail !== labelText) {
+        if (detailText && detailText !== targetLabel && detailText !== labelText) {
           const detail = doc.createElement('span')
           detail.className = 'sigil-history-detail'
-          highlightSearchText(detail, entry.detail, terms)
+          highlightSearchText(detail, detailText, terms)
           description.append(detail)
         }
         option.append(description, states)
@@ -1031,7 +1378,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (active) list.setAttribute('aria-activedescendant', active.id)
     else list.removeAttribute('aria-activedescendant')
     pages.hidden = matches.length <= pageSize
-    first.hidden = present.hidden = !!terms.length || namedOnly.checked
+    first.hidden = present.hidden = hasFilters()
     list.hidden = !matches.length
     updateSavedNavigation()
     first.disabled = selected === 0
@@ -1039,40 +1386,58 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     earlier.disabled = start === 0
     later.disabled = start + pageSize >= matches.length
     const id = viewed?.entry.id ?? state.entries[selected]?.id
+    restore.textContent = caption(componentOnly.checked ? 'restore_page' : 'restore')
+    restore.hidden = id === undefined
     restore.disabled = id === undefined || id === state.currentId || !!viewed?.stale
     updatePreview()
   }
-  function refreshMatches() {
+  function refreshMatches(preferRecent = false) {
     matches = []
-    const filtered = !!terms.length || namedOnly.checked
+    scopedResults.clear()
+    const filtered = hasFilters()
+    let latest: number | undefined
     namedFilter.hidden = !names.size && !namedOnly.checked
     for (const [index, entry] of state.entries.entries()) {
       const stepName = names.get(entry.id)
       if (namedOnly.checked && !stepName) continue
+      const scoped = componentOnly.checked ? componentChange(index) : undefined
+      if (componentOnly.checked && !scoped) continue
       if (terms.length) {
         const labels = kinds[entry.kind]
+        const scopedText = scoped
+          ? [
+              scoped.before && nodeLabel(scoped.before.node),
+              scoped.after && nodeLabel(scoped.after.node),
+              changedText(scoped),
+            ]
+          : [entry.target, entry.detail]
         const text = normalizeSearchText(
           [
             translate('kind.' + entry.kind, labels),
             ...labels,
             entry.kind,
-            entry.target,
-            entry.detail,
+            ...scopedText,
             stepName,
           ].join(' '),
         )
         if (!terms.every((term) => text.includes(term))) continue
       }
       matches.push(index)
+      if (index <= current) latest = index
+      if (scoped) scopedResults.set(index, scoped)
     }
-    if (!matches.includes(selected)) selected = filtered ? -1 : current
+    if (!matches.includes(selected)) {
+      selected = preferRecent ? (latest ?? matches[0] ?? -1) : filtered ? -1 : current
+    }
     clear.hidden = !query.value.length
     searchStatus.hidden = !filtered
     const key =
       matches.length === 0
         ? namedOnly.checked
           ? 'no_named_matches'
-          : 'no_matches'
+          : componentOnly.checked
+            ? 'no_component_matches'
+            : 'no_matches'
         : matches.length === 1
           ? 'one_match'
           : 'matches'
@@ -1102,16 +1467,21 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     later.textContent = caption('later')
     dismiss.textContent = caption('close')
     if (review) review.textContent = caption('reviewChanges')
-    restore.textContent = caption('restore')
-    fields.textContent = caption('restore_fields')
     inspect.textContent = caption('preview')
     download.textContent = caption('download_step')
     namedCaption.textContent = caption('named_only')
+    stepToolsLabel.textContent = caption('step_tools')
+    if (selectedNode)
+      componentCaption.textContent = caption('component_only').replace('{name}', () =>
+        nodeLabel(selectedNode),
+      )
     nameCaption.textContent = caption('step_name')
     saveName.textContent = caption('save_step_name')
     cancelName.textContent = caption('cancel_name')
     removeName.textContent = caption('remove_step_name')
     pinReference.textContent = caption('set_reference')
+    keep.textContent = caption('keep_snapshot')
+    compareCurrent.textContent = caption('compare_current')
     clearReference.textContent = caption('clear_reference')
     back.textContent = caption('back_to_steps')
     previewPrevious.title = caption('preview_previous')
@@ -1122,6 +1492,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     for (const option of deviceControl.options)
       option.textContent = deviceLabel(option.value as ResponsiveDevice, i18n)
     updatePreviewJump()
+    refreshSnapshots(true)
     refreshMatches()
     if (listHadFocus) {
       if (list.hidden) query.focus({ preventScroll: true })
@@ -1135,6 +1506,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (viewed && !isHistorySnapshotCurrent(viewed)) viewed.stale = true
     if (pinned && !isHistorySnapshotCurrent(pinned)) {
       pinned = undefined
+      stepReferences.delete(engine)
       referenceStale = true
     }
     state = engine.getHistory()
@@ -1209,6 +1581,17 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     { signal },
   )
   namedOnly.addEventListener('change', searchHistory, { signal })
+  componentOnly.addEventListener(
+    'change',
+    () => {
+      start = -1
+      arrangeStepActions()
+      refreshMatches(componentOnly.checked)
+      list.scrollTop = 0
+      rendered.get(selected)?.scrollIntoView?.({ block: 'nearest' })
+    },
+    { signal },
+  )
   nameInput.addEventListener(
     'input',
     () => {
@@ -1340,7 +1723,9 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
         const stops = [
           query,
           clear,
+          componentOnly,
           namedOnly,
+          compareCurrent,
           clearReference,
           first,
           present,
@@ -1360,6 +1745,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
           pinReference,
           compare,
           back,
+          stepToolsLabel,
           dismiss,
           fields,
           restore,
@@ -1368,7 +1754,11 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
           removeName,
           saveName,
         ].filter(
-          (control) => control && !control.matches(':disabled') && !control.closest('[hidden]'),
+          (control) =>
+            control?.isConnected &&
+            !control.matches(':disabled') &&
+            !control.closest('[hidden]') &&
+            (control === stepToolsLabel || !control.closest('details:not([open])')),
         )
         const from = event.shiftKey ? stops[0] : stops.at(-1)
         if (doc.activeElement === from) {

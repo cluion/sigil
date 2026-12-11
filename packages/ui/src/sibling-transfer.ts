@@ -16,6 +16,11 @@ import { rememberTransferDestination } from './transfer-destination-history.js'
 
 type RichText = Pick<RichTextResolver, 'supports'>
 type TransferMode = 'move' | 'copy'
+export const MAX_SIBLING_COPIES = 20
+
+export function isSiblingCopyCount(count: number): boolean {
+  return Number.isInteger(count) && count >= 1 && count <= MAX_SIBLING_COPIES
+}
 
 export function transferSourceLocation(root: ComponentNode, id: string, richText?: RichText) {
   const path = findComponentPath(root, id)
@@ -53,6 +58,7 @@ export function groupMatchingLayers(
   ids: readonly string[],
   unlocking: boolean,
   richText?: RichText,
+  scope: 'subtree' | 'children' = 'subtree',
 ): LayerSearchGroup[] {
   const matches = new Set(ids)
   const groups: LayerSearchGroup[] = []
@@ -91,7 +97,7 @@ export function groupMatchingLayers(
       }
       if (key !== undefined) add(key, members)
     }
-    for (const child of children) visit(child)
+    if (scope === 'subtree') for (const child of children) visit(child)
     path.pop()
   }
 
@@ -155,13 +161,26 @@ export function cloneSiblingCopies(
   members: readonly ComponentNode[],
   destination: ComponentNode,
   textEdits?: ReadonlyMap<string, string>,
+  count = 1,
 ) {
-  // Resolve references across copies together. Only the children enter the document.
   const children = textEdits?.size
     ? members.map((member) => projectBlockCopy(member, textEdits))
     : [...members]
-  const scope = cloneWithNewIds({ id: '', type: 'section', children })
-  return resolveHtmlIdConflicts(scope, destination).children!
+  const reserved: ComponentNode & { children: ComponentNode[] } = {
+    id: '',
+    type: 'section',
+    children: [destination],
+  }
+  const copies: ComponentNode[] = []
+  for (let group = 0; group < count; group++) {
+    // Each group resolves its internal references together and reserves its anchors for later groups.
+    const scope = cloneWithNewIds({ id: '', type: 'section', children })
+    for (const node of resolveHtmlIdConflicts(scope, reserved).children!) {
+      copies.push(node)
+      reserved.children.push(node)
+    }
+  }
+  return copies
 }
 
 function placement(
@@ -278,6 +297,7 @@ interface SiblingTransfer {
   richText?: RichText
   expectedSelection?: string | null
   copyTextEdits?: ReadonlyMap<string, string>
+  copyCount?: number
 }
 
 export interface SiblingTransferResult {
@@ -287,6 +307,8 @@ export interface SiblingTransferResult {
 
 export function applySiblingTransfer(options: SiblingTransfer): SiblingTransferResult | null {
   const { engine, id, sourceParentId, ids, targetId, index, mode, richText } = options
+  const copyCount = options.copyCount ?? 1
+  if (mode === 'copy' && !isSiblingCopyCount(copyCount)) return null
   const tree = engine.getTree()
   const selection = engine.getSelection()
   const expected = options.expectedSelection
@@ -301,7 +323,7 @@ export function applySiblingTransfer(options: SiblingTransfer): SiblingTransferR
   let placed = members
   if (mode === 'copy') {
     if (!engine.insertChildren) return null
-    placed = cloneSiblingCopies(members, tree, options.copyTextEdits)
+    placed = cloneSiblingCopies(members, tree, options.copyTextEdits, copyCount)
     selectedId = location.selectionIn(placed[members.indexOf(location.node)]!).id
     if (!engine.insertChildren(targetId, placed, index)) return null
   } else if (!engine.moveChildren?.(sourceParentId, ids, targetId, index)) return null

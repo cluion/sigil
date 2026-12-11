@@ -1,6 +1,6 @@
 import type { Engine } from '@cluion/sigil-core'
 import type { DataTableAxis } from './data-table-draft-order.js'
-import type { DataTableDraft } from './data-table-model.js'
+import { readDataTableScrollHeight, type DataTableDraft } from './data-table-model.js'
 
 export interface DataTableFindSession {
   query: string
@@ -14,6 +14,7 @@ export interface DataTableCheckpoint {
   axis: DataTableAxis
   row: number
   column: number
+  rowLabelColumn?: number
   reviewingBlanks: boolean
   reviewingMatches?: boolean
   find: DataTableFindSession
@@ -36,9 +37,19 @@ function isDraft(value: unknown): value is DataTableDraft {
   if (!record(value) || typeof value.caption !== 'string') return false
   const { headers, rows } = value
   return (
+    (value.rowHeaders === undefined || typeof value.rowHeaders === 'boolean') &&
+    (value.scrollHeight == null || readDataTableScrollHeight(value.scrollHeight) !== undefined) &&
     Array.isArray(headers) &&
     headers.length > 0 &&
-    headers.every((item) => record(item) && identity(item) && typeof item.text === 'string') &&
+    headers.every(
+      (item) =>
+        record(item) &&
+        identity(item) &&
+        typeof item.text === 'string' &&
+        (item.minWidth === undefined ||
+          item.minWidth === null ||
+          typeof item.minWidth === 'string'),
+    ) &&
     Array.isArray(rows) &&
     rows.length > 0 &&
     rows.every(
@@ -54,7 +65,7 @@ function isDraft(value: unknown): value is DataTableDraft {
 
 function isCheckpoint(value: unknown): value is DataTableCheckpoint {
   if (!record(value) || value.version !== 1 || !isDraft(value.draft)) return false
-  const { draft, row, column, find } = value
+  const { draft, row, column, rowLabelColumn, find } = value
   return (
     typeof value.baseline === 'string' &&
     (value.axis === 'row' || value.axis === 'column') &&
@@ -68,6 +79,11 @@ function isCheckpoint(value: unknown): value is DataTableCheckpoint {
     Number.isSafeInteger(column) &&
     column >= 0 &&
     column < draft.headers.length &&
+    (rowLabelColumn === undefined ||
+      (typeof rowLabelColumn === 'number' &&
+        Number.isSafeInteger(rowLabelColumn) &&
+        rowLabelColumn >= -1 &&
+        rowLabelColumn < draft.headers.length)) &&
     record(find) &&
     typeof find.query === 'string' &&
     typeof find.blanks === 'boolean' &&

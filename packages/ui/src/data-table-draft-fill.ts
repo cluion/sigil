@@ -3,7 +3,9 @@ import type { DataTableDraft } from './data-table-model.js'
 export type FillMethod =
   | { kind: 'text'; text: string }
   | { kind: 'above' }
+  | { kind: 'clear' }
   | { kind: 'number' | 'time'; start: number; step: number }
+export type FillScope = 'blank' | 'range'
 
 interface FillCell {
   row: number
@@ -32,12 +34,13 @@ function sequenceValue(method: Extract<FillMethod, { start: number }>, lastOffse
   }
 }
 
-export function planBlankTableCells(
+export function planTableColumnFill(
   draft: DataTableDraft,
   column: number,
   first: number,
   last: number,
   method: FillMethod,
+  scope: FillScope = 'blank',
 ): { cells: FillCell[]; missingAbove: number; invalidSequence?: true } | undefined {
   if (
     !draft.headers[column] ||
@@ -51,24 +54,28 @@ export function planBlankTableCells(
 
   const textAt = (row: number) => draft.rows[row]?.cells[column] ?? ''
   const cells: FillCell[] = []
-  if (method.kind === 'time' || method.kind === 'number') {
-    const value = sequenceValue(method, last - first)
+  if (method.kind === 'text' && !method.text.trim()) return { cells, missingAbove: 0 }
+  if (method.kind !== 'above') {
+    const overwrite = scope === 'range' || method.kind === 'clear'
+    const constant = method.kind === 'text' ? method.text : ''
+    const value =
+      method.kind === 'time' || method.kind === 'number'
+        ? sequenceValue(method, last - first)
+        : () => constant
     if (!value) return { cells, missingAbove: 0, invalidSequence: true }
     for (let row = first - 1; row < last; row++) {
-      if (!textAt(row).trim()) cells.push({ row, text: value(row - first + 1) })
+      const current = textAt(row)
+      const text = value(row - first + 1)
+      if (current !== text && (overwrite || !current.trim())) cells.push({ row, text })
     }
     return { cells, missingAbove: 0 }
   }
   let sourceRow = first - 2
-  if (method.kind === 'above') {
-    while (sourceRow >= 0 && !textAt(sourceRow).trim()) sourceRow--
-  }
+  while (sourceRow >= 0 && !textAt(sourceRow).trim()) sourceRow--
   let missingAbove = 0
   for (let row = first - 1; row < last; row++) {
     if (textAt(row).trim()) {
       sourceRow = row
-    } else if (method.kind === 'text') {
-      cells.push({ row, text: method.text })
     } else if (sourceRow >= 0) {
       cells.push({ row, text: textAt(sourceRow), sourceRow })
     } else missingAbove++

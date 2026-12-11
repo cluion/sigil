@@ -1,5 +1,8 @@
-import { createSelectionPins } from './selection-pins.js'
+import type { ResponsiveDevice } from '@cluion/sigil-core'
+import { createSelectionPins, normalizeSelectionPinNote } from './selection-pins.js'
 import { splitsSurrogate } from './plain-text-selection.js'
+import { isViewportDimension } from './viewport-width.js'
+import { createWorkspaceStorageValues } from './workspace-storage-values.js'
 
 export type ReadingTextAnchor = { offset: number; quote: string; cursor: number }
 export type ReadingPosition = {
@@ -7,7 +10,24 @@ export type ReadingPosition = {
   percent: number
   text?: ReadingTextAnchor
 }
-export type ReadingBookmark = ReadingPosition & { key: string; name?: string }
+export type ReadingBookmarkViewport = {
+  device: ResponsiveDevice
+  width: number
+  height: number | null
+}
+export interface ReadingBookmarkDetails {
+  pinnedAt: number
+  name?: string
+  note?: string
+  completed?: boolean
+}
+export type ReadingBookmark = ReadingPosition &
+  ReadingBookmarkDetails & {
+    key: string
+    viewport?: ReadingBookmarkViewport
+  }
+export type ReadingBookmarkDraft = { name: string; note: string; completed: boolean }
+export type ReadingBookmarkSave = 'saved' | 'session' | 'unavailable' | 'invalid'
 export const MAX_BOOKMARK_NAME_LENGTH = 80
 const quoteLimit = 72
 
@@ -36,9 +56,37 @@ export function findReadingTextAnchor(
   if (start >= 0 && content.indexOf(quote, start + 1) === -1) return start + cursor
 }
 
-interface BookmarkName {
-  pinnedAt: number
-  name: string
+function readBookmarkDetails(raw: string | null): ReadingBookmarkDetails | undefined {
+  if (!raw) return
+  try {
+    const value = JSON.parse(raw) as Partial<ReadingBookmarkDetails> | null
+    if (typeof value?.pinnedAt !== 'number' || !Number.isSafeInteger(value.pinnedAt)) return
+    const name =
+      typeof value.name === 'string' && value.name.length <= MAX_BOOKMARK_NAME_LENGTH
+        ? value.name || undefined
+        : undefined
+    const note = typeof value.note === 'string' ? normalizeSelectionPinNote(value.note) : undefined
+    return {
+      pinnedAt: value.pinnedAt,
+      ...(name && { name }),
+      ...(note && { note }),
+      ...(value.completed === true && { completed: true }),
+    }
+  } catch {
+    return undefined
+  }
+}
+
+function readBookmarkViewport(value: unknown): ReadingBookmarkViewport | undefined {
+  if (!Array.isArray(value) || value.length !== 3) return
+  const [device, width, height] = value
+  if (
+    (device === 'desktop' || device === 'tablet' || device === 'mobile') &&
+    typeof width === 'number' &&
+    isViewportDimension(width) &&
+    (height === null || (typeof height === 'number' && isViewportDimension(height)))
+  )
+    return { device, width, height }
 }
 
 export function createReadingBookmarks(
@@ -59,70 +107,62 @@ export function createReadingBookmarks(
   try {
     if (scope) storage = view?.localStorage
   } catch {
-    // Keep custom names in the current editor when storage is blocked.
+    // Keep bookmark details in the current editor when storage is blocked.
   }
-  const savedNames = new Map<string, BookmarkName>()
-  const sessionNames = new Map<string, BookmarkName>()
+  const details = createWorkspaceStorageValues(storage, prefix, readBookmarkDetails, JSON.stringify)
+  let knownKeys = new Set<string>()
 
   function storageKey(key: string, pinnedAt: number) {
-    return prefix + JSON.stringify([key, pinnedAt])
+    return JSON.stringify([key, pinnedAt])
   }
 
-  function nameFor(key: string, pinnedAt: number) {
-    const local = sessionNames.get(key)
-    if (local?.pinnedAt === pinnedAt) return local.name || undefined
-    if (local) sessionNames.delete(key)
-    if (storage) {
-      try {
-        const encoded = storage.getItem(storageKey(key, pinnedAt))
-        savedNames.delete(key)
-        const record: Partial<BookmarkName> | null = encoded ? JSON.parse(encoded) : null
-        if (
-          record?.pinnedAt === pinnedAt &&
-          typeof record?.name === 'string' &&
-          record.name.length <= MAX_BOOKMARK_NAME_LENGTH
-        ) {
-          savedNames.set(key, { pinnedAt, name: record.name })
-        }
-      } catch {
-        // Use the last readable name if the browser stops allowing storage access.
-      }
-    }
-    const saved = savedNames.get(key)
-    return saved?.pinnedAt === pinnedAt ? saved.name || undefined : undefined
+  function detailsFor(key: string, pinnedAt: number): ReadingBookmarkDetails {
+    const value = details.read(storageKey(key, pinnedAt))
+    return value?.pinnedAt === pinnedAt ? value : { pinnedAt }
   }
 
-  function rename(key: string, draft: string): boolean {
-    const name = draft.trim().replace(/\s+/gu, ' ')
-    if (name.length > MAX_BOOKMARK_NAME_LENGTH) return false
-    const pin = pins.entries().find(([id]) => id === key)
-    if (!pin) return false
-    const value: BookmarkName = { pinnedAt: pin[1], name }
-    if (storage) {
-      try {
-        const storageName = storageKey(key, pin[1])
-        if (name) storage.setItem(storageName, JSON.stringify(value))
-        else storage.removeItem(storageName)
-        savedNames.set(key, value)
-        sessionNames.delete(key)
-        return true
-      } catch {
-        // Preserve the author’s change for this editor when the write fails.
-      }
+  function updateDetails(
+    key: string,
+    previous: ReadingBookmarkDetails,
+    draft: ReadingBookmarkDraft,
+  ): ReadingBookmarkSave {
+    const name = draft.name.trim().replace(/\s+/gu, ' ')
+    const note = normalizeSelectionPinNote(draft.note)
+    if (name.length > MAX_BOOKMARK_NAME_LENGTH || note === undefined) return 'invalid'
+    const { pinnedAt } = previous
+    if (!pins.entries().some(([id, time]) => id === key && time === pinnedAt)) return 'unavailable'
+    const current = detailsFor(key, pinnedAt)
+    const next: ReadingBookmarkDetails = {
+      pinnedAt,
+      name: name === (previous.name ?? '') ? current.name : name || undefined,
+      note: note === (previous.note ?? '') ? current.note : note || undefined,
+      completed:
+        draft.completed === !!previous.completed ? current.completed : draft.completed || undefined,
     }
-    sessionNames.set(key, value)
-    return true
+    const id = storageKey(key, pinnedAt)
+    const sessionOnly = pins.isSessionEntry(key)
+    if (
+      next.name === current.name &&
+      next.note === current.note &&
+      next.completed === current.completed
+    )
+      return storage && !sessionOnly && !details.hasPending(id) ? 'saved' : 'session'
+    const persistent = details.write(
+      id,
+      next.name || next.note || next.completed ? next : undefined,
+      sessionOnly,
+    )
+    return persistent ? 'saved' : 'session'
   }
 
   function remove(key: string) {
     const pin = pins.entries().find(([id]) => id === key)
+    const wasSessionOnly = pins.isSessionEntry(key)
     pins.set(key, false)
-    savedNames.delete(key)
-    sessionNames.delete(key)
-    try {
-      if (pin) storage?.removeItem(storageKey(key, pin[1]))
-    } catch {
-      // The stored title belongs to the removed pin’s timestamp.
+    if (pin) {
+      const id = storageKey(key, pin[1])
+      if (!wasSessionOnly && !pins.isSessionEntry(key)) details.write(id)
+      details.forget(id)
     }
   }
 
@@ -133,19 +173,19 @@ export function createReadingBookmarks(
 
   function list(): ReadingBookmark[] {
     const entries = pins.entries()
-    const present = new Set(entries.map(([key]) => key))
-    for (const names of [savedNames, sessionNames]) {
-      for (const key of names.keys()) if (!present.has(key)) names.delete(key)
-    }
+    const present = new Set(entries.map(([key, pinnedAt]) => storageKey(key, pinnedAt)))
+    for (const key of knownKeys) if (!present.has(key)) details.forget(key)
+    knownKeys = present
     return entries.flatMap(([key, pinnedAt]) => {
       try {
         const data: unknown = JSON.parse(key)
-        if (!Array.isArray(data) || (data.length !== 2 && data.length !== 5)) return []
+        if (!Array.isArray(data) || ![2, 3, 5, 6].includes(data.length)) return []
         const [componentId, percent, offset, quote, cursor] = data
+        const hasText = data.length >= 5
         if (componentId !== null && (typeof componentId !== 'string' || !componentId)) return []
         if (!Number.isInteger(percent) || percent < 0 || percent > 100) return []
         if (
-          data.length === 5 &&
+          hasText &&
           (!componentId ||
             !Number.isSafeInteger(offset) ||
             offset < 0 ||
@@ -157,8 +197,18 @@ export function createReadingBookmarks(
             cursor >= quote.length)
         )
           return []
-        const text = data.length === 5 ? { offset, quote, cursor } : undefined
-        return [{ key, componentId, percent, name: nameFor(key, pinnedAt), ...(text && { text }) }]
+        const text = hasText ? { offset, quote, cursor } : undefined
+        const viewport = readBookmarkViewport(data[hasText ? 5 : 2])
+        return [
+          {
+            key,
+            componentId,
+            percent,
+            ...detailsFor(key, pinnedAt),
+            ...(text && { text }),
+            ...(viewport && { viewport }),
+          },
+        ]
       } catch {
         return []
       }
@@ -178,16 +228,20 @@ export function createReadingBookmarks(
   return {
     list,
     matches,
-    toggle(point: ReadingPosition) {
+    toggle(point: ReadingPosition, viewport?: ReadingBookmarkViewport) {
       const existing = list().find((bookmark) => matches(bookmark, point))
       if (existing) remove(existing.key)
       else {
-        const key = [point.componentId, point.percent]
+        const key: unknown[] = [point.componentId, point.percent]
         if (point.text) key.push(point.text.offset, point.text.quote, point.text.cursor)
+        if (viewport) {
+          const size = [viewport.device, viewport.width, viewport.height]
+          if (readBookmarkViewport(size)) key.push(size)
+        }
         pins.set(JSON.stringify(key), true)
       }
     },
-    rename,
+    updateDetails,
     remove,
     destroy() {
       if (storage) view?.removeEventListener('storage', onStorage)

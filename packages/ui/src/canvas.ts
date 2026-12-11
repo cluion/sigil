@@ -1,5 +1,6 @@
-import { someChangedChild } from './single-changed-node.js'
+import { singleChildChange, someChangedChild } from './single-changed-node.js'
 import { isWorkspaceFocusKey } from './workspace-focus.js'
+import { flowContainerTags } from './flow-container.js'
 import type {
   ComponentNode,
   Engine,
@@ -14,6 +15,7 @@ import type {
 import {
   createRenderer,
   createTypeRegistry,
+  DATA_TABLE_FIXED_HEADER_SELECTOR,
   DATA_TABLE_READER_CSS,
   INTERACTION_FEEDBACK_CSS,
   INTERACTION_FEEDBACK_PREVIEW_ATTRIBUTE,
@@ -21,8 +23,10 @@ import {
   KEYBOARD_FOCUS_RING_CSS,
   findComponentPath,
   findNode,
+  isDataTableBlock,
   isHiddenOnDevice,
   matchShortcut,
+  readPageMetadataUrl,
   resolveComponentStructure,
 } from '@cluion/sigil-core'
 // findNode 用於鎖定檢查
@@ -31,6 +35,7 @@ import type { LayerDropTarget, StartLayerMove } from './layer-drag.js'
 import type { LayerSelection, LayerSelectionState } from './layer-batch.js'
 import { isTransferableSibling, type SiblingBatch } from './sibling-transfer.js'
 import { readSectionReorderScope } from './reorder-children.js'
+import type { HeadingOutlineReorderRequest } from './heading-outline.js'
 import { readSectionHeadingLevels, type SectionHeadingLevels } from './heading-level-review.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { supportsImageFraming } from './image-framing.js'
@@ -59,12 +64,22 @@ import {
   type InlineTextFormatAction,
   type InlineTextMark,
 } from './inline-text-mark.js'
-import { createInlineMarkHistory, type MarkSelection } from './inline-mark-history.js'
+import { createInlineTextHistory, type InlineTextHistorySelection } from './inline-text-history.js'
+import {
+  applyParagraphEdit,
+  canSplitParagraphAt,
+  editableParagraphPath,
+  paragraphJoinBoundary,
+  paragraphJoinNeighbor,
+  readClipboardParagraphs,
+  type ParagraphEdit,
+} from './inline-paragraph-edit.js'
 import { inlineSectionChange } from './inline-section-rendering.js'
 import { headingLevelHistoryPatches } from './heading-level-history.js'
 import { faqTextHistoryPatch } from './faq-text-history.js'
 import { plainTextHistoryPatch } from './plain-text-history.js'
 import { figureCaptionHistoryChange } from './figure-caption-history.js'
+import type { FigureCaptionOptions } from './figure-caption.js'
 import { dataTableHistoryPatch } from './data-table-model.js'
 import { imageSourceHistoryPatch } from './image-source-history.js'
 import { textLinkHistoryPatch } from './text-link-history.js'
@@ -87,6 +102,7 @@ import {
   readInlineListItem,
   readInlineListSelection,
   setInlineListCaret,
+  type InlineListSelection,
 } from './inline-list-edit.js'
 import { createInlineListHistory } from './inline-list-history.js'
 import { createSelectionToolbar, type CanvasSelectionCommands } from './selection-toolbar.js'
@@ -106,6 +122,7 @@ import {
   visibleCanvasTargetBounds,
 } from './canvas-visibility.js'
 import { createCanvasViewportResize } from './canvas-viewport-resize.js'
+import { scrollCanvasAncestors } from './canvas-scroll.js'
 import { createCanvasLayerPreview } from './canvas-layer-preview.js'
 import {
   canvasLayerBranchFrameCss,
@@ -121,6 +138,7 @@ import {
 import { openCanvasOverlapPicker } from './canvas-overlap-picker.js'
 import { createCanvasLayerSelection } from './canvas-layer-selection.js'
 import { createCanvasBoxSelection } from './canvas-box-selection.js'
+import { iframeClientPoint } from './canvas-overlay-geometry.js'
 import { createCanvasBlockInsert } from './canvas-block-insert.js'
 import { createCanvasImageDrop, type CanvasImageFileDrop } from './canvas-image-drop.js'
 import { blockPlacementContext } from './block-placement.js'
@@ -130,12 +148,20 @@ import { createPreviewFormTest } from './preview-form-test.js'
 import { nativeFormControls, type NativeFormControl } from './preview-form-validation.js'
 import { canEditFormFieldSettings } from './form-field-settings-action.js'
 import { canEditSubmitButtonSettings } from './form-submit-button-settings.js'
-import { createPreviewColorVision } from './preview-color-vision.js'
+import { createPreviewColorVision, type PreviewReadingSimulation } from './preview-color-vision.js'
+import type { ClippingCause } from './device-compare-clipping.js'
 import { createPreviewLinkNotice } from './preview-link-notice.js'
-import { openCanvasPageMap } from './canvas-page-map.js'
+import { findCatalogLink, openCatalogLinkPreview } from './preview-catalog-link.js'
+import { attribute, previewWebDestination } from './link-destination.js'
+import { collectSectionAnchorDestinations } from './section-link.js'
+import { openCanvasPageMap, type PageMapDirection } from './canvas-page-map.js'
+import { createCanvasAlignmentGuides } from './canvas-alignment-guides.js'
 import { openPreviewBookmarksDialog, openPreviewSectionsDialog } from './preview-sections-dialog.js'
 import type { PreviewBookmark, PreviewBookmarks } from './preview-reading-bookmarks.js'
-import { createPreviewSearchNavigation } from './preview-search-navigation.js'
+import {
+  activatePreviewButtonOnTap,
+  createPreviewSearchNavigation,
+} from './preview-search-navigation.js'
 import {
   createReadingBookmarks,
   findReadingTextAnchor,
@@ -148,6 +174,8 @@ import { createWorkspaceSession, type CanvasWorkspaceState } from './workspace-s
 import {
   captureCanvasNavigationPosition,
   createPreviewNavigation,
+  navigationHistoryPositions,
+  recaptureCanvasNavigationPosition,
   restoreCanvasNavigationPosition,
   type CanvasNavigationPosition,
 } from './preview-navigation.js'
@@ -155,6 +183,7 @@ import { applyPageReading } from './page-reading.js'
 import {
   indexPreviewSections,
   findPreviewTextMatches,
+  samePreviewTextMatching,
   sectionResultKey,
   previewElementText,
   previewSectionAvailable,
@@ -163,9 +192,18 @@ import {
   type PreviewSection,
   type PreviewSectionSearchResult,
   type PreviewTextMatch,
+  type PreviewTextMatching,
 } from './preview-sections.js'
 import { searchExcerpt, searchExcerptAt } from './search-excerpt.js'
-import { pageImageLocationDevice, type PreparePageImageLocation } from './page-images.js'
+import {
+  collectPageImages,
+  pageImageLocationDevice,
+  type PageImageLocation,
+  type PageImageLocationResume,
+  type PreparePageImageLocation,
+} from './page-images.js'
+import { openMediaLocationDialog } from './media-location-dialog.js'
+import { createImageLocationVisit } from './image-location-visit.js'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { canEditComponentOnDevice } from './device-compare-target.js'
 import { visibilityAlong } from './device-visibility.js'
@@ -173,10 +211,22 @@ import { createCanvasLayoutEdit, type LayoutAction } from './canvas-layout-edit.
 import type { CanvasTextWrapScope } from './canvas-text-wrap-edit.js'
 import type { ColorPins } from './color-pins.js'
 import { createCanvasLayoutGuides, layoutGuideFrameCss } from './canvas-layout-guides.js'
+import { openCanvasBoxModel } from './canvas-box-model.js'
 import { createCanvasSelectionMeasurement } from './canvas-selection-measurement.js'
+import { openCanvasSpacingOverview } from './canvas-spacing-overview.js'
+import { layoutGapDirection } from './layout-gap.js'
+import {
+  TOUCH_TARGET_GAP,
+  isTouchTarget,
+  readTouchPair,
+  roundedTouchGap,
+  touchGapLayout,
+  type TouchGapTrial,
+} from './device-compare-touch.js'
 import {
   handleAdjacentTextKey,
   handleSearchReturnKey,
+  paragraphSplitShortcut,
   type AdjacentTextDirection,
   type AdjacentTextLabels,
 } from './inline-edit-controls.js'
@@ -184,18 +234,24 @@ import type { ReturnToPageTextResults } from './page-text-dialog.js'
 import { resolveLinkFragment } from './link-fragment.js'
 import { editableLink } from './layer-link-dialog.js'
 import type { RichTextAdapter, RichTextSession } from './rich-text.js'
+import { deviceLabel } from './style-device.js'
 import {
   createViewportWidthControl,
   type ViewportWidthControlOptions,
 } from './viewport-width-control.js'
 import {
+  CANVAS_ZOOM_CHOICES,
+  canvasZoomOption,
   COMPARE_DEVICE_WIDTHS,
   deviceForViewportWidth,
+  formatViewportSize,
+  isCanvasZoom,
   isViewportDimension,
   isViewportWidth,
+  MAX_CANVAS_ZOOM,
   MAX_VIEWPORT_WIDTH,
+  MIN_CANVAS_ZOOM,
   MIN_VIEWPORT_WIDTH,
-  CANVAS_ZOOM_CHOICES,
   type CanvasZoom,
 } from './viewport-width.js'
 
@@ -206,15 +262,25 @@ type ReturnToSearchResults = ReturnToPageTextResults
 
 const FRAME_DOCUMENT = '<!doctype html><html><head></head><body></body></html>'
 const PREVIEW_TEXT_HIGHLIGHT = 'sigil-preview-text-match'
+const PAGE_TEXT_HIGHLIGHT = 'sigil-page-text-match'
+
+function textHighlightCss(name: string): string {
+  return (
+    `::highlight(${name}){color:#1c1917;background-color:#fde047}` +
+    `@media (forced-colors:active){::highlight(${name}){color:HighlightText;background-color:Highlight}}`
+  )
+}
 const FORMAT_INPUT_MARKS = new Map<string, InlineTextMark>([
   ['formatBold', 'strong'],
   ['formatItalic', 'em'],
   ['formatUnderline', 'u'],
   ['formatStrikeThrough', 's'],
+  ['formatSuperscript', 'sup'],
+  ['formatSubscript', 'sub'],
 ])
 
 type PreviewSearchHit = { result: PreviewSectionSearchResult; range?: Range }
-type PreviewSearchLocation = PreviewSearchHit & { query: string }
+type PreviewSearchLocation = PreviewSearchHit & { query: string; matching: PreviewTextMatching }
 
 export interface CanvasViewportMethods {
   /** Set the iframe viewport in CSS pixels and use the matching responsive style layer. */
@@ -234,6 +300,7 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Width shortcuts available to this canvas and its comparison views. */
   getPinnedWidths?: () => readonly number[]
   getPinnedWidthName?: (width: number) => string | undefined
+  viewportSizeShortcuts?: ViewportWidthControlOptions['viewportSizeShortcuts']
   setMode: (mode: CanvasMode) => void
   /** Open preview at a form after its editor has accepted and closed the current draft. */
   previewForm?: (id: string, prepare: () => boolean) => boolean
@@ -243,10 +310,15 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Select the same category of sibling layers within the current unlocked range. */
   canSelectSiblingKind?: () => boolean
   selectSiblingKind?: () => boolean
+  canSelectSiblingLayers?: () => boolean
+  selectSiblingLayers?: () => boolean
+  canInvertLayerSelection?: () => boolean
+  invertLayerSelection?: () => boolean
   /** Select the authored heading and its content as one layer selection. */
   canSelectSectionContent?: () => boolean
   selectSectionContent?: () => boolean
-  /** Select the roots of a newly placed batch and focus its layer actions. */
+  /** Select an editable batch of sibling layers and focus its layer actions. */
+  canSelectPlacedLayers?: () => boolean
   selectPlacedLayers?: (ids: readonly string[]) => boolean
   /** Search and navigate headings or rendered text in the current preview. */
   openPreviewSections?: (
@@ -310,9 +382,15 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
     openDisclosures?: boolean
     afterLayout?: boolean
     revealEntire?: boolean
+    textMatch?: CanvasTextRange
   }) => void
+  clearTextMatch?: () => void
   /** Temporarily locate a layer. Clear with keepScroll when the author confirms the result. */
   previewLayer?: (id: string | null, options?: { keepScroll?: boolean }) => boolean
+  /** Show the canvas reference for the current saved insertion position. */
+  previewInsertionLocation?: (id: string | null, keepScroll?: boolean) => void
+  /** Mark an already visible layer without moving the canvas or changing selection. */
+  highlightLayer?: (id: string | null) => void
   setFocusedLayerBranch?: (branch: FocusedLayerBranch | null) => void
   previewInteractionFeedback?: (id: string, state: 'hover' | 'pressed' | null) => boolean
   /** 目前選取的元件可移動或複製到指定位置。 */
@@ -320,6 +398,8 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   moveSelection?: (trigger?: HTMLElement) => void
   canStepSelection?: (direction: -1 | 1) => boolean
   stepSelection?: (direction: -1 | 1, layerId?: string) => boolean
+  canMoveSelectionToEdge?: (direction: -1 | 1) => boolean
+  moveSelectionToEdge?: (direction: -1 | 1) => boolean
   canEditSelectionVisibility?: () => boolean
   editSelectionVisibility?: (trigger?: HTMLElement) => void
   /** Connect the visible layer tree as a destination for mouse drags. */
@@ -345,6 +425,7 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Preview the order of whole sections within the current heading's container. */
   canReorderSections?: () => boolean
   reorderSections?: (trigger?: HTMLElement) => void
+  reorderSectionsFromOutline?: (request: HeadingOutlineReorderRequest) => boolean
   /** Preview and change native heading levels throughout the selected section. */
   canAdjustSectionLevels?: () => boolean
   adjustSectionLevels?: (trigger?: HTMLElement) => void
@@ -359,6 +440,8 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   ungroupSelection?: (trigger?: HTMLElement) => void
   /** 在畫布預覽所選容器的內距，確認後寫入目前裝置。 */
   canAdjustPadding?: () => boolean
+  canInspectBoxModel?: () => boolean
+  inspectBoxModel?: (trigger?: HTMLElement) => boolean
   adjustPadding?: (trigger?: HTMLElement) => void
   /** Preview and apply pixel margins to the selected component on the current device. */
   canAdjustMargin?: () => boolean
@@ -385,6 +468,11 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Preview and apply the selected component's opacity on the current device. */
   canAdjustOpacity?: () => boolean
   adjustOpacity?: (trigger?: HTMLElement, fitToWidth?: boolean) => boolean | void
+  /** Preview horizontal and vertical overflow on the selected container. */
+  canAdjustOverflow?: () => boolean
+  adjustOverflow?: (trigger?: HTMLElement, fitToWidth?: boolean) => boolean
+  canAdjustSticky?: () => boolean
+  adjustSticky?: (trigger?: HTMLElement) => boolean
   /** Discard the current layout trial before leaving the editor. */
   cancelLayoutPreview?: () => void
   /** Preview and apply the selected component's rotation and flips on the current device. */
@@ -396,6 +484,7 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Preview and apply the selected section's maximum width on the current device. */
   canAdjustMaxWidth?: () => boolean
   adjustMaxWidth?: (trigger?: HTMLElement) => void
+  tryMaxWidth?: (trigger?: HTMLElement) => boolean
   /** Preview and apply the selected text's font size on the current device. */
   canAdjustFontSize?: () => boolean
   adjustFontSize?: (trigger?: HTMLElement) => void
@@ -412,6 +501,12 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   /** Preview the column placement of the selected grid item. */
   canAdjustGridSpan?: () => boolean
   adjustGridSpan?: (trigger?: HTMLElement) => boolean
+  /** Preview gaps between the controls identified by the touch spacing report. */
+  adjustTouchGap?: (
+    trial: TouchGapTrial,
+    trigger?: HTMLElement,
+    returnToCheck?: () => void,
+  ) => boolean
   /** Preview cross-axis alignment and flexible growth for the selected Flex item. */
   canAdjustFlexItem?: () => boolean
   adjustFlexItem?: (trigger?: HTMLElement) => boolean
@@ -431,6 +526,8 @@ export interface CanvasHandle extends Partial<CanvasViewportMethods> {
   resizeImage?: (trigger?: HTMLElement) => void
   /** Toggle the editing-only outlines and gap values for the selected layout. */
   toggleLayoutGuides?: () => void
+  openAlignmentGuides?: (trigger?: HTMLElement) => boolean
+  toggleAlignmentGuides?: (trigger?: HTMLElement) => boolean
   destroy: () => void
 }
 
@@ -444,21 +541,24 @@ export interface CanvasOptions {
   richText?: RichTextAdapter
   i18n?: I18n
   linkPages?: PageLinkCatalog
+  publicPageUrl?: string
   colorPins?: ColorPins
   /** false 時隱藏內建裝置／編輯切換，改由產品殼 Topbar 控制 */
   chrome?: boolean
   /** Show a width handle in roomy preview workspaces. Defaults to the canvas chrome setting. */
   previewViewportResize?: boolean
-  /** Mount the preview fit control outside the built-in canvas toolbar. */
+  /** Mount preview fit and orientation controls outside the built-in canvas toolbar. */
   previewFitContainer?: HTMLElement
   /** Insert the preview text result controls before this workspace element. */
   previewSearchBefore?: HTMLElement
-  /** Place the preview color-vision control in the host toolbar. */
+  /** Place the preview reading simulation control in the host toolbar. */
   previewColorVision?: { trigger: HTMLButtonElement; beforeOpen?: () => void }
   /** Handle Mod+Shift+F within this workspace and the preview frame. */
   previewTextShortcut?: { workspace: HTMLElement; trigger: HTMLElement; beforeOpen?: () => void }
   /** Open the host's Find and Replace with the preview query after entering edit mode. */
-  onFindAndReplaceFromPreview?: (query: string) => void
+  onFindAndReplaceFromPreview?: (query: string, matching: PreviewTextMatching) => void
+  /** Open the host's Find and Replace scoped to a heading in the edit-mode map. */
+  onFindAndReplaceFromMap?: (chapterId: string, trigger: HTMLButtonElement) => void
   /** Finish any host field editing before reopening the preview search. */
   beforeReturnToPreviewSearch?: () => boolean
   /** Finish any host field editing before resuming after a component pick. */
@@ -476,6 +576,8 @@ export interface CanvasOptions {
   onPageMapChange?: (open: boolean) => void
   /** Called in edit mode with the newly selected preview component. */
   onPreviewPick?: (nodeId: string) => void
+  /** Open the dimension setting implicated by a preview clipping finding. */
+  onEditPreviewClipping?: (nodeId: string, property: ClippingCause) => void
   /** Open the existing settings for an invalid field selected from a preview form test. */
   onEditPreviewFormField?: (nodeId: string) => boolean
   /** Open the form's submission settings from its test result. */
@@ -485,6 +587,8 @@ export interface CanvasOptions {
   previewFocusAuditReturn?: { before: HTMLElement; prepare: () => boolean }
   /** Close any host panel that covers the canvas before locating an image. */
   beforeRevealPageImage?: () => void
+  /** Finish any pending edits before reopening the image locations. */
+  beforeReturnToPageImage?: () => boolean
   /** Let the host make room for on-canvas layout controls. */
   beforeLayoutEdit?: () => void
   /** 宿主提供的命令與上下文，同時套用命令的啟用條件。 */
@@ -505,6 +609,8 @@ export interface CanvasOptions {
   acceptsStyleDeclaration?: (property: string, value: string) => boolean
   acceptsCustomGridTracks?: (value: string) => boolean
   acceptsImageAttribute?: (name: 'src' | 'alt', value: string) => boolean
+  acceptsGalleryCaption?: FigureCaptionOptions['acceptsGalleryCaption']
+  validateGalleryDocument?: FigureCaptionOptions['validateGalleryDocument']
   /** Open a replacement UI for a native image. Its optional close callback also runs on preview or teardown. */
   onReplaceImage?: (id: string, trigger: HTMLElement) => void | (() => void)
   /** Replace the selected mobile picture source while editing the mobile viewport. */
@@ -564,6 +670,13 @@ interface PlainEditingState {
   leading?: boolean
   lastCaret?: number
   textSelection?: TextSelection
+  paragraphCaret?: InlineListSelection
+  paragraphEligibility?: {
+    tree: ComponentNode
+    available: boolean
+    previous?: string
+    next?: string
+  }
   linkEligibility?: { tree: ComponentNode; available: boolean }
   linkDialog?: { destroy?(): void }
   restore(latest: ComponentNode | undefined): void
@@ -643,6 +756,8 @@ export function createCanvas(
       | 'deferComponentPaste'
       | 'startLayerMove'
       | 'toggleLayoutGuides'
+      | 'openAlignmentGuides'
+      | 'toggleAlignmentGuides'
     >
   > & { focusEditingSurface: () => void } {
   const i18n = opts?.i18n
@@ -661,7 +776,35 @@ export function createCanvas(
   iframe.title = uiText(i18n, 'canvas.title', '編輯畫布')
   container.appendChild(iframe)
   const previewColorVision =
-    opts?.previewColorVision && createPreviewColorVision(iframe, opts.previewColorVision, i18n)
+    opts?.previewColorVision &&
+    createPreviewColorVision(
+      iframe,
+      {
+        ...opts.previewColorVision,
+        locateClipping: locatePreviewClipping,
+        editClipping: {
+          canEdit: (target) => !!previewClippingEditId(target),
+          open: editPreviewClipping,
+        },
+      },
+      i18n,
+      (update) => {
+        const position = captureCanvasViewportPosition(container, iframe, null, {
+          nearbyFallback: true,
+          preserveTextLine: true,
+        })
+        const refreshSearch = capturePreviewSearchReflow(iframe.contentDocument)
+        update()
+        previewNavigation.reflow()
+        const revealSearch = refreshSearch?.()
+        if (position || revealSearch) {
+          revealAfterLayout(() => {
+            position?.()
+            revealSearch?.()
+          }, true)
+        }
+      },
+    )
 
   // overlay 接收 pointer
   const overlay = document.createElement('div')
@@ -669,7 +812,9 @@ export function createCanvas(
   overlay.tabIndex = -1
   overlay.setAttribute('role', 'group')
   overlay.setAttribute('aria-label', iframe.title)
-  const canvasEditShortcuts = opts?.onContextMenu ? '= - 0 Shift+F10' : '= - 0'
+  const panShortcuts =
+    'ArrowUp ArrowDown ArrowLeft ArrowRight Shift+ArrowUp Shift+ArrowDown Shift+ArrowLeft Shift+ArrowRight PageUp PageDown Home End'
+  const canvasEditShortcuts = `= - 0 ${panShortcuts}${opts?.onContextMenu ? ' Shift+F10' : ''}`
   overlay.setAttribute('aria-keyshortcuts', canvasEditShortcuts)
   overlay.style.cssText =
     'position:absolute;inset:0;cursor:default;-webkit-user-select:none;user-select:none'
@@ -705,6 +850,7 @@ export function createCanvas(
   const toggle = document.createElement('button')
   toggle.type = 'button'
   toggle.className = 'sigil-btn sigil-btn--ghost sigil-canvas-mode-btn'
+  activatePreviewButtonOnTap(toggle)
   toggle.style.cssText = 'margin-inline-start:auto;pointer-events:auto'
 
   let mode: CanvasMode = 'edit'
@@ -713,26 +859,57 @@ export function createCanvas(
     iframe,
     readPagePosition,
   )
-  type PreviewLinkIssue = {
+  type PreviewLinkSource = {
     anchor: HTMLAnchorElement
     href: string
     name: string
+  }
+  type PreviewLinkIssue = PreviewLinkSource & {
     kind: 'missing' | 'unreachable'
     alternate?: { id: string; device: CanvasDevice }
   }
-  let previewLinkIssue: PreviewLinkIssue | undefined
+  type PreviewLinkReview =
+    | PreviewLinkIssue
+    | (PreviewLinkSource & { kind: 'address'; position?: CanvasNavigationPosition })
+  let previewLinkReview: PreviewLinkReview | undefined
   let previewLinkDeviceVisit: { reading: PreviewReadingVisit; issue: PreviewLinkIssue } | undefined
+  let previewLinkLookup: AbortController | undefined
+  let catalogLinkPreview: ReturnType<typeof openCatalogLinkPreview> | undefined
   const previewLinkNotice = createPreviewLinkNotice({
     host,
     before: opts?.previewSearchBefore,
     i18n,
-    edit: editFailedPreviewLink,
+    edit: editReviewedPreviewLink,
     visitDestination: visitPreviewLinkDestination,
     returnFromDestination: returnFromPreviewLinkDestination,
+    onAddressLayoutChanged() {
+      const review = previewLinkReview
+      if (review?.kind !== 'address') return
+      revealAfterLayout(() => {
+        if (previewLinkReview === review && mode === 'preview' && review.anchor.isConnected) {
+          revealCanvasTarget(container, iframe, review.anchor, 'reveal-entire')
+        }
+      }, true)
+    },
     dismiss() {
-      const anchor = previewLinkIssue?.anchor
-      clearPreviewLinkIssue()
-      if (anchor) focusPreviewSectionTarget(anchor)
+      const review = previewLinkReview
+      clearPreviewLinkReview()
+      if (review?.kind === 'address' && review.position) {
+        const { position } = review
+        const restore = () => {
+          if (
+            !previewLinkReview &&
+            mode === 'preview' &&
+            review.anchor.isConnected &&
+            iframe.contentDocument === position.doc
+          ) {
+            restoreCanvasNavigationPosition(position)
+          }
+        }
+        restore()
+        revealAfterLayout(restore, true)
+      }
+      if (review) focusPreviewSectionTarget(review.anchor)
     },
   })
   const previewFormTest = createPreviewFormTest({
@@ -754,9 +931,28 @@ export function createCanvas(
     },
   })
   let sectionDialog: ReturnType<typeof openPreviewSectionsDialog> | undefined
+  let boxModelDialog: ReturnType<typeof openCanvasBoxModel> | undefined
   let pageMap: ReturnType<typeof openCanvasPageMap> | undefined
+  type EditMapEntry = {
+    position: CanvasNavigationPosition
+    selected: string | null
+    percent: number
+    headingId?: string
+    headingTitle?: string
+    device: CanvasDevice
+    frameWidth: number
+    layoutRevision: number
+    restoreAnchor?: () => void
+  }
+  let editMapHistory: Record<PageMapDirection, EditMapEntry[]> | undefined
+  let editMapLayoutRevision = 0
   let readingBookmarks:
-    { rootId: string; items: ReturnType<typeof createReadingBookmarks> } | undefined
+    | {
+        rootId: string
+        items: ReturnType<typeof createReadingBookmarks>
+        view: PreviewBookmarks['view']
+      }
+    | undefined
   let focusAudit: ReturnType<typeof openPreviewFocusAudit>
   let focusAuditMarkers = true
   type FocusAuditEdit = {
@@ -780,10 +976,12 @@ export function createCanvas(
   }
   let previewSectionQuery = ''
   let previewSectionTextScope = false
+  let previewTextMatching: PreviewTextMatching = {}
   type PreviewSearchRun = {
     trigger: HTMLElement
     scope: 'headings' | 'page-text'
     query: string
+    matching: PreviewTextMatching
     results: readonly PreviewSectionSearchResult[]
     index: number
     preferred?: PreviewSearchHit
@@ -814,6 +1012,7 @@ export function createCanvas(
     result?: PreviewSectionSearchResult
     query: string
     textScope: boolean
+    matching: PreviewTextMatching
   }
   let previewPickEdit:
     | (PreviewReadingVisit & {
@@ -822,10 +1021,12 @@ export function createCanvas(
         formId?: string
         formFocusId?: string
         canRetestForm?: boolean
+        clipping?: { height: number | null; simulation: PreviewReadingSimulation }
       })
     | undefined
   let previewSearchRun: PreviewSearchRun | undefined
   let previewSearchRange: Range | undefined
+  let pageTextVisit: { match: CanvasTextRange; document: Document } | undefined
   let cancelPreviewSearchReflow: (() => void) | undefined
   let previewSectionEdit: PreviewSectionEdit | undefined
   let requestedComponent: { rootId: string; id: string; deviceHint?: CanvasDevice } | undefined
@@ -868,6 +1069,7 @@ export function createCanvas(
   let closeOverlapPicker: ((restoreFocus?: boolean) => void) | undefined
   let overlapPoint: { id: string; xFraction: number; yFraction: number } | undefined
   let measurementIndex: number | undefined
+  let measurementOverview: ReturnType<typeof openCanvasSpacingOverview> | undefined
   let measurementSelection:
     | {
         root: ComponentNode
@@ -887,6 +1089,7 @@ export function createCanvas(
           const doc = iframe.contentDocument
           return doc ? queryById(doc, id) : null
         },
+        { overlay, viewport: container, frame: iframe },
         i18n,
       )
     : null
@@ -937,6 +1140,7 @@ export function createCanvas(
         layerSelection?.alignLayers?.(trigger)
     },
     adjustGap: openMeasuredGaps,
+    openMeasurementOverview,
     measure() {
       if (!canMeasureLayers() || container.closest('[hidden],[inert]')) return
       measurementIndex = measurementIndex === undefined ? 0 : undefined
@@ -1025,6 +1229,23 @@ export function createCanvas(
     )
   }
 
+  function siblingSelectionTarget(): string | undefined {
+    if (
+      !canToggleLayerSelection() ||
+      selectionBox.active() ||
+      container.closest('[hidden],[inert]')
+    )
+      return
+    const id = engine.getSelection()
+    if (id && layerSelection?.canSelectSiblings?.(id)) return id
+  }
+
+  function selectSiblingLayers(): boolean {
+    const id = siblingSelectionTarget()
+    if (!id || !layerSelection?.selectSiblings?.(id)) return false
+    return focusLayerActions()
+  }
+
   function canPasteLayerClipboard(): boolean {
     return (
       mode === 'edit' &&
@@ -1053,6 +1274,20 @@ export function createCanvas(
   function selectSiblingKind(): boolean {
     const id = engine.getSelection()
     if (!id || !canSelectSiblingKind() || !layerSelection?.selectKind?.(id)) return false
+    return focusLayerActions()
+  }
+
+  function canInvertLayerSelection(): boolean {
+    return (
+      canToggleLayerSelection() &&
+      !selectionBox.active() &&
+      !container.closest('[hidden],[inert]') &&
+      !!layerSelection?.canInvertSelection?.()
+    )
+  }
+
+  function invertLayerSelection(): boolean {
+    if (!canInvertLayerSelection() || !layerSelection?.invertSelection?.()) return false
     return focusLayerActions()
   }
 
@@ -1141,21 +1376,96 @@ export function createCanvas(
     return parentId && members.length === group.ids.size ? queryById(doc, parentId) : null
   }
 
-  function openMeasuredGaps(trigger: HTMLElement): boolean {
+  function openMeasurementOverview(trigger: HTMLButtonElement) {
+    if (measurementOverview || measurementIndex === undefined || !canMeasureLayers()) return
+    const original = measuredSiblings().members.map(({ id }) => id)
+    if (original.length < 3) return
+    function currentMembers() {
+      if (
+        measurementIndex === undefined ||
+        !canMeasureLayers() ||
+        layoutEdit.active() ||
+        selectionBox.active()
+      )
+        return
+      const members = measuredSiblings().members
+      if (
+        members.length === original.length &&
+        members.every(({ id }, index) => id === original[index])
+      )
+        return members
+    }
+    measurementOverview = openCanvasSpacingOverview({
+      trigger,
+      i18n,
+      read() {
+        const doc = iframe.contentDocument
+        const members = currentMembers()
+        if (!members || !doc) return
+        const elements = members.map(({ id }) => {
+          const marked = groupMarks.get(id)
+          return marked?.isConnected && marked.ownerDocument === doc ? marked : queryById(doc, id)
+        })
+        const names = members.map((node) =>
+          componentDisplayName(node, { i18n, richText: listRichText }),
+        )
+        const pairs = selectionMeasurement.readNeighboringPairs(elements).map((reading, index) => ({
+          ...reading,
+          names: [names[index]!, names[index + 1]!] as const,
+        }))
+        const width = doc.defaultView?.innerWidth
+        return {
+          pairs,
+          current: measurementIndex!,
+          viewport: [deviceLabel(device, i18n), width && `${width} px`].filter(Boolean).join(' · '),
+          canAdjustGaps: layoutGuides.canAdjustMeasuredGaps(measuredGapContainer()),
+        }
+      },
+      onAdjust(index, finish) {
+        if (!currentMembers()) return false
+        measurementIndex = index
+        refreshGroupBar(false, true)
+        return openMeasuredGaps(trigger, finish)
+      },
+      onClose(index, restoreFocus) {
+        measurementOverview = undefined
+        if (index !== undefined && currentMembers()) {
+          measurementIndex = index
+          refreshGroupBar(false, true)
+        }
+        if (restoreFocus && trigger.isConnected && !trigger.closest('[hidden],[inert]'))
+          trigger.focus({ preventScroll: true })
+      },
+    })
+  }
+
+  function openMeasuredGaps(
+    trigger: HTMLElement,
+    finish?: (restoreFocus: boolean) => boolean,
+  ): boolean {
     const element = measuredGapContainer()
     if (!layoutGuides.canAdjustMeasuredGaps(element)) return false
     const selected = group.ids
     const measurement = selectionMeasurement.snapshot()
+    let direction = measurement.direction
+    if (!direction) {
+      const style = element.ownerDocument.defaultView?.getComputedStyle(element)
+      if (style && /^(?:inline-)?flex$/.test(style.display) && style.flexWrap === 'nowrap') {
+        const axis = style.flexDirection.startsWith('row') ? 'column' : 'row'
+        direction = layoutGapDirection(axis, style.writingMode)
+      }
+    }
     const opened = layoutGuides.openMeasuredGaps(
       {
         element,
-        direction: measurement.direction,
+        direction,
         initialReading: measurement.value,
         canContinue: () => group.ids === selected && measuredGapContainer() === element,
         onPreview: selectionMeasurement.refresh,
         onClose(restoreFocus) {
           host.removeAttribute('data-sigil-measured-gap-edit')
           if (groupBar.element.isConnected) refreshGroupBar(false, restoreFocus)
+          return finish?.(restoreFocus)
         },
       },
       trigger,
@@ -1165,6 +1475,83 @@ export function createCanvas(
       refreshGroupBar()
     }
     return opened
+  }
+
+  function adjustTouchGap(
+    { containerId, firstId, secondId }: TouchGapTrial,
+    trigger: HTMLElement = overlay,
+    returnToCheck?: () => void,
+  ): boolean {
+    const doc = iframe.contentDocument
+    if (mode !== 'edit' || !doc || engine.getSelection() !== containerId) return false
+    const first = queryById(doc, firstId)
+    const second = queryById(doc, secondId)
+    if (!first || !second || !isTouchTarget(first) || !isTouchTarget(second)) return false
+    const root = doc.documentElement
+    if (
+      host.hasAttribute('data-sigil-measured-gap-edit') ||
+      root.hasAttribute('data-sigil-touch-gap-trial')
+    )
+      return false
+    root.setAttribute('data-sigil-touch-gap-trial', '')
+    const reset = () => {
+      root.removeAttribute('data-sigil-touch-gap-trial')
+      host.removeAttribute('data-sigil-measured-gap-edit')
+    }
+    let opened = false
+    try {
+      const original = readTouchPair(doc, first, second)
+      const layout = original && touchGapLayout(original.first, original.second)
+      if (
+        !original ||
+        !layout ||
+        layout.id !== containerId ||
+        !layoutGuides.canAdjustMeasuredGaps(layout.element)
+      )
+        return false
+      const { element, direction } = layout
+      const formatGap = (gap: number) => `${roundedTouchGap(gap)} px`
+      opened = layoutGuides.openMeasuredGaps(
+        {
+          element,
+          direction,
+          touchSpacing: {
+            minimum: TOUCH_TARGET_GAP,
+            returnToCheck,
+            readGap() {
+              const pair = readTouchPair(doc, first, second)
+              const current = pair && touchGapLayout(pair.first, pair.second)
+              if (pair && current?.element === element && current.direction === direction)
+                return pair.gap
+            },
+          },
+          initialReading: formatGap(original.gap),
+          canContinue: () =>
+            doc === iframe.contentDocument &&
+            first.isConnected &&
+            second.isConnected &&
+            canEditComponentOnDevice(engine.getTree(), firstId, device) &&
+            canEditComponentOnDevice(engine.getTree(), secondId, device),
+          onPreview() {
+            const pair = readTouchPair(doc, first, second)
+            layoutGuides.reportMeasuredSpacing(pair ? formatGap(pair.gap) : '', pair?.gap)
+          },
+          onClose(restoreFocus) {
+            reset()
+            if (groupBar.element.isConnected) refreshGroupBar(false, restoreFocus)
+            return false
+          },
+        },
+        trigger,
+      )
+      if (opened) {
+        host.setAttribute('data-sigil-measured-gap-edit', '')
+        refreshGroupBar()
+      }
+      return opened
+    } finally {
+      if (!opened) reset()
+    }
   }
 
   function boxCandidates() {
@@ -1254,8 +1641,18 @@ export function createCanvas(
       measurementSelection = undefined
       selectionMeasurement.show()
     }
+    measurementOverview?.refresh()
   }
   let device: CanvasDevice = 'desktop'
+  const alignmentGuides = createCanvasAlignmentGuides({
+    mount: host,
+    iframe,
+    i18n,
+    device: () => device,
+    editing: () => mode === 'edit',
+    focus: () => overlay.focus({ preventScroll: true }),
+    onChange: saveWorkspaceSession,
+  })
   let viewportWidth: number | null = null
   let previewZoom: CanvasZoom = 1
   let previewHeight: number | null = null
@@ -1283,7 +1680,7 @@ export function createCanvas(
   let applyingInlineText: PlainEditingState | undefined
   let applyingListEdit: PlainEditingState | undefined
   const listHistory = createInlineListHistory()
-  const markHistory = createInlineMarkHistory()
+  const inlineTextHistory = createInlineTextHistory()
   let pendingPlainBlur = false
   let blurTimer: number | undefined
   let returnToEditAction = false
@@ -1334,6 +1731,8 @@ export function createCanvas(
     toggleTextMark,
     addNextItem: () => editList('\n', true),
     joinPreviousItem: () => editList({ join: 'backward' }, true),
+    splitParagraph: () => editParagraph('split'),
+    joinPreviousParagraph: () => editParagraph('join-previous', true),
     resume: resumeEditing,
     leave() {
       if (editing?.kind === 'plain') finishPlainBlur(editing)
@@ -1346,13 +1745,43 @@ export function createCanvas(
   let interactionPreview: { id: string; state: 'hover' | 'pressed' } | undefined
   let interactionPreviewTarget: Element | null = null
   const documentStyles: HTMLStyleElement[] = []
+  let injectedSheets: ReturnType<Engine['toJSON']>['stylesheets']
   let cancelPendingReveal: (() => void) | undefined
   let settleWorkspacePosition: (() => void) | undefined
   let pickTrigger: HTMLElement | null = null
-  const layerPreview = createCanvasLayerPreview(container, iframe, (id) => {
+  function resolvePreviewLayer(id: string) {
     const doc = iframe.contentDocument
     return doc ? queryById(doc, id) : null
-  })
+  }
+  const layerPreview = createCanvasLayerPreview(container, iframe, resolvePreviewLayer)
+  const insertionLocation = createCanvasLayerPreview(
+    container,
+    iframe,
+    resolvePreviewLayer,
+    'data-sigil-insertion-location',
+  )
+  let insertionLocationId: string | null = null
+  let insertionLocationFrame: number | undefined
+  function previewInsertionLocation(id: string | null, keepScroll = false) {
+    if (id === insertionLocationId) return
+    insertionLocationId = id
+    if (insertionLocationFrame !== undefined) {
+      hostWindow?.cancelAnimationFrame(insertionLocationFrame)
+      insertionLocationFrame = undefined
+    }
+    if (id === null) {
+      insertionLocation.show(null, { keepScroll })
+      insertHandle?.refresh()
+      return
+    }
+    insertionLocationFrame = hostWindow?.requestAnimationFrame(() => {
+      insertionLocationFrame = undefined
+      if (mode === 'edit' && iframe.isConnected && !container.closest('[hidden],[inert]'))
+        insertionLocation.show(id)
+      else insertionLocation.show(null)
+      insertHandle?.refresh()
+    })
+  }
   const richText = opts?.richText?.resolver ?? opts?.rendererOptions?.richTextResolver
   let editingPick: CanvasPickSession | undefined
   const picker = createPreviewPicker(
@@ -1434,7 +1863,8 @@ export function createCanvas(
     )
       return
     if (active) {
-      clearPreviewLinkIssue()
+      clearPreviewLinkReview()
+      previewColorVision?.clearClippingReview()
       previewFormTest.clear()
       clearPreviewSearch()
       searchNavigation?.setSelectedText()
@@ -1447,7 +1877,7 @@ export function createCanvas(
         ? captureCanvasViewportPosition(container, iframe)
         : undefined
     if (active) pickTrigger = host.ownerDocument.activeElement as HTMLElement | null
-    const focusWasInPicker = host.ownerDocument.activeElement === overlay
+    const focusWasInPicker = picker.hasFocus()
     if (active) viewportResize?.cancel()
     picker.set(active)
     if (picker.active() !== active) return
@@ -1527,7 +1957,33 @@ export function createCanvas(
     return true
   }
 
-  const preparePageImageLocation: PreparePageImageLocation = (location, url) => {
+  const imageActionMount = opts?.selectionToolbarContainer
+  let imageLocationDialog: ReturnType<typeof openMediaLocationDialog> | undefined
+  const imageLocationVisit =
+    imageActionMount &&
+    i18n &&
+    createImageLocationVisit({
+      mount: imageActionMount,
+      engine,
+      i18n,
+      richText: opts?.richText?.resolver,
+      prepareLocation: prepareImageLocation,
+      canvas: {
+        getDevice: () => device,
+        getViewportWidth: () => viewportWidth,
+        setDevice,
+        setViewportWidth,
+      },
+      canReturn: () =>
+        mode === 'edit' &&
+        !imageLocationDialog &&
+        container.isConnected &&
+        !container.closest('[hidden],[inert]'),
+      prepareReturn: () => opts?.beforeReturnToPageImage?.() ?? !editing,
+    })
+
+  const preparePageImageLocation: PreparePageImageLocation = prepareImageLocation
+  function prepareImageLocation(location: PageImageLocation, url: string, preferred = device) {
     const id = location.componentId
     const doc = iframe.contentDocument
     if (!id || !doc || !iframe.isConnected || mode !== 'edit' || editing) return
@@ -1538,7 +1994,7 @@ export function createCanvas(
       tree,
       location,
       url,
-      device,
+      preferred,
       opts?.richText?.resolver,
     )
     if (!destination) return
@@ -1549,8 +2005,26 @@ export function createCanvas(
       target.ownerDocument === iframe.contentDocument &&
       mode === 'edit' &&
       !editing
+    const locate = (focusToolbar: boolean, width?: number | null) => {
+      if (!isCurrent()) return false
+      opts?.beforeRevealPageImage?.()
+      if (container.closest('[hidden],[inert]') || engine.getTree() !== tree) return false
+      if (typeof width === 'number') setViewportWidth(width)
+      else if (destination !== device || (width === null && viewportWidth !== null))
+        setDevice(destination)
+      if (engine.getTree() !== tree || mode !== 'edit' || editing || device !== destination)
+        return false
+      engine.select(id)
+      if (engine.getSelection() !== id || mode !== 'edit') return false
+      revealAfterLayout(() => {
+        if (engine.getSelection() !== id || device !== destination || mode !== 'edit') return
+        selectionToolbar.revealSelection({ focusToolbar, openDisclosures: true })
+      })
+      return true
+    }
     return {
       device: destination,
+      locate,
       preview() {
         if (!isCurrent()) return
         const node = findNode(tree, id)
@@ -1571,17 +2045,39 @@ export function createCanvas(
           stylesheets,
         }
       },
-      reveal() {
+      reveal(resume?: PageImageLocationResume) {
         if (!isCurrent()) return
-        opts?.beforeRevealPageImage?.()
-        if (container.closest('[hidden],[inert]') || engine.getTree() !== tree) return
-        if (destination !== device) setDevice(destination)
-        if (engine.getTree() !== tree || mode !== 'edit') return
-        engine.select(id)
-        revealAfterLayout(() => {
-          if (engine.getSelection() !== id || device !== destination || mode !== 'edit') return
-          selectionToolbar.revealSelection({ focusToolbar: true, openDisclosures: true })
-        })
+        if (!resume || !imageLocationVisit || !imageActionMount || !i18n) {
+          locate(true)
+          return
+        }
+        const rootId = tree.id
+        imageLocationVisit.visit(
+          id,
+          url,
+          resume,
+          (point, componentId) => {
+            const root = engine.getTree()
+            if (root.id !== rootId || mode !== 'edit' || !imageActionMount.isConnected) return
+            const asset = collectPageImages(root, opts?.richText?.resolver).find(
+              (item) => item.url === url,
+            )
+            imageLocationDialog = openMediaLocationDialog({
+              mount: imageActionMount,
+              i18n,
+              url,
+              componentId,
+              locations: asset?.locations ?? [],
+              resume: point,
+              prepareLocation: preparePageImageLocation,
+              onClose(restoreFocus) {
+                imageLocationDialog = undefined
+                if (restoreFocus) selectionToolbar.revealSelection({ focusToolbar: true })
+              },
+            })
+          },
+          locate,
+        )
       },
     }
   }
@@ -1734,10 +2230,12 @@ export function createCanvas(
   function setMode(next: CanvasMode): void {
     const changed = next !== mode
     if (changed) {
+      clearTextMatch()
+      editMapHistory = undefined
       closeOverlapPicker?.(false)
       clearOverlapPreview?.()
       overlapPoint = undefined
-      clearPreviewLinkIssue()
+      clearPreviewLinkReview()
       previewFormTest.clear()
       selectionBox.cancel()
       imageDrop?.clear()
@@ -1748,6 +2246,7 @@ export function createCanvas(
       previewNavigation.clear()
       previewNavigation.clearTargetFocus()
       sectionDialog?.close()
+      boxModelDialog?.close(false)
       focusAudit?.close()
       editingPick?.cancel()
       moveDrag?.cancel()
@@ -1765,6 +2264,7 @@ export function createCanvas(
     if (changed) {
       cancelPendingReveal?.()
       layerPreview.show(null)
+      previewInsertionLocation(null)
     }
     if (next === 'preview') layoutEdit.stop()
     if (editing) endEditing('commit')
@@ -1777,6 +2277,8 @@ export function createCanvas(
     if (next === 'edit' && previewZoom !== 'fit') previewZoom = 1
     if (next === 'preview') comparedEditingHeight = null
     mode = next
+    if (next !== 'edit') imageLocationDialog?.close()
+    imageLocationVisit?.setEditing(next === 'edit')
     previewColorVision?.setPreviewing(next === 'preview')
     layerBranch?.setEditing(next === 'edit')
     paintInteractionPreview()
@@ -1862,6 +2364,70 @@ export function createCanvas(
     focusAction: selectionToolbar.focusLayoutAction,
     unavailable: selectionToolbar.showLayoutUnavailable,
   })
+
+  function canInspectBoxModel(): boolean {
+    return (
+      mode === 'edit' &&
+      !editing &&
+      !editingPick &&
+      !group.active &&
+      !layoutEdit.active() &&
+      host.isConnected &&
+      !host.closest('[inert],[hidden]') &&
+      !!engine.getSelection()
+    )
+  }
+
+  function inspectBoxModel(trigger: HTMLElement = container): boolean {
+    if (boxModelDialog || !canInspectBoxModel()) return false
+    const id = engine.getSelection()!
+    const rootId = engine.getTree().id
+    const actions = {
+      margin: 'adjust-margin',
+      border: 'adjust-border',
+      padding: 'adjust-padding',
+    } as const
+    let closed = false
+    const dialog = openCanvasBoxModel({
+      trigger,
+      engine,
+      iframe,
+      i18n,
+      context() {
+        const root = engine.getTree()
+        if (mode !== 'edit' || root.id !== rootId || engine.getSelection() !== id) return
+        const node = findNode(root, id)
+        if (!node || !host.isConnected || host.closest('[hidden],[inert]')) return
+        const doc = iframe.contentDocument
+        const width = doc?.defaultView?.innerWidth
+        return {
+          name: componentDisplayName(node, { i18n, richText: listRichText }),
+          target: doc && queryById(doc, id),
+          viewport: [deviceLabel(device, i18n), width && `${width} px`].filter(Boolean).join(' · '),
+          node,
+          device,
+        }
+      },
+      canEdit: (row) => layoutEdit.canOpen(actions[row]),
+      edit(row, side) {
+        if (
+          !layoutEdit.open(actions[row], trigger, { side }) &&
+          !trigger.closest('[hidden],[inert]')
+        )
+          trigger.focus({ preventScroll: true })
+      },
+      canEditComputed: layoutEdit.canOpen,
+      editComputed: (action, side, onFinish) =>
+        layoutEdit.open(action, trigger, { side, onFinish }),
+      onClose() {
+        closed = true
+        boxModelDialog = undefined
+      },
+    })
+    if (!closed) boxModelDialog = dialog
+    return !closed
+  }
+
   let dragPointer: number | null = null
   const canPlaceInCanvas = () =>
     mode === 'edit' &&
@@ -1872,6 +2438,7 @@ export function createCanvas(
     !layoutEdit.active() &&
     dragPointer === null &&
     !layerPreview.active()
+  const replaceDroppedImage = opts?.imageFileDrop?.replace
   const imageDrop =
     opts?.imageFileDrop &&
     createCanvasImageDrop(container, iframe, overlay, engine, {
@@ -1880,9 +2447,23 @@ export function createCanvas(
       richText: listRichText,
       registry,
       visible: canPlaceInCanvas,
+      replace:
+        replaceDroppedImage &&
+        ((id, trigger, source, file) => {
+          const tree = engine.getTree()
+          const previous = engine.getSelection()
+          engine.select(id)
+          if (engine.getTree() !== tree || engine.getSelection() !== id || !canPlaceInCanvas())
+            return
+          const close = replaceDroppedImage(id, trigger, source, file)
+          if (close) selectionToolbar.trackImagePicker(close)
+          else if (engine.getSelection() === id && previous !== id) engine.select(previous)
+          return close
+        }),
       onActivityChange: () => insertHandle?.refresh(),
     })
-  const canShowInsert = () => canPlaceInCanvas() && !imageDrop?.active()
+  const canShowInsert = () =>
+    canPlaceInCanvas() && !imageDrop?.active() && !insertionLocation.active()
   const insertHandle = opts?.onInsertAt
     ? createCanvasBlockInsert(container, iframe, engine, {
         i18n,
@@ -1965,10 +2546,17 @@ export function createCanvas(
     read: () => (mode === 'preview' ? previewZoom : undefined),
     set: (zoom) => setCanvasZoom('preview', zoom),
   }
+  function beginPreviewSizeTrial() {
+    if (mode !== 'preview' || picker.active()) return
+    viewportResize?.cancel()
+    return beginViewportResize(true)
+  }
   const previewSizeControl: NonNullable<ViewportWidthControlOptions['previewSize']> = {
     readHeight: () => (mode === 'preview' ? previewHeight : (comparedEditingHeight ?? undefined)),
+    beginWidthTrial: beginPreviewSizeTrial,
+    beginSizeReview: beginPreviewSizeTrial,
     set(width, height, zoom = mode === 'preview' ? previewZoom : editingZoom) {
-      if (!CANVAS_ZOOM_CHOICES.includes(zoom)) return
+      if (!isCanvasZoom(zoom)) return
       if (width !== null && !isViewportWidth(width)) return
       if (height !== null && !isViewportDimension(height)) return
       if (width === viewportWidth && height === preferredViewportHeight()) {
@@ -2020,6 +2608,7 @@ export function createCanvas(
   const editingZoomMount = opts?.editingZoomContainer ?? (showChrome ? deviceBar : undefined)
   const editingZoomSelect = editingZoomMount?.ownerDocument.createElement('select')
   const fitEditingOption = editingZoomSelect?.ownerDocument.createElement('option')
+  const customEditingZoomOption = editingZoomSelect?.ownerDocument.createElement('option')
   if (editingZoomSelect && fitEditingOption) {
     editingZoomSelect.className = 'sigil-btn sigil-btn--ghost sigil-canvas-editing-zoom'
     editingZoomSelect.style.cssText = `
@@ -2040,7 +2629,7 @@ export function createCanvas(
       editingZoomSelect.append(option)
     }
     editingZoomSelect.addEventListener('change', () => {
-      const choice = CANVAS_ZOOM_CHOICES.find((zoom) => String(zoom) === editingZoomSelect.value)
+      const choice = canvasZoomOption(editingZoomSelect.value)
       if (choice !== undefined) editingZoomControl.set(choice)
     })
     updateEditingZoomLabel()
@@ -2050,7 +2639,9 @@ export function createCanvas(
     if (!editingZoomSelect || !fitEditingOption) return
     const label = uiText(i18n, 'viewport_width.editing_zoom', '編輯倍率')
     const help = uiText(i18n, 'canvas.zoom_keys', '在畫布按 +、− 縮放，按 0 回到 100%')
-    editingZoomSelect.title = `${label} · ${help}`
+    const wheel = uiText(i18n, 'canvas.zoom_wheel', '按住 Alt／Option 捲動，以指標為中心縮放')
+    const pinch = uiText(i18n, 'canvas.zoom_pinch', '在編輯畫布上雙指縮放')
+    editingZoomSelect.title = `${label} · ${help} · ${wheel} · ${pinch}`
     editingZoomSelect.setAttribute('aria-label', label)
     fitEditingOption.textContent = uiText(i18n, 'canvas.fit_workspace_short', '符合')
     fitEditingOption.setAttribute('aria-label', uiText(i18n, 'canvas.fit_workspace', '符合工作區'))
@@ -2061,53 +2652,113 @@ export function createCanvas(
   previewFit.className = 'sigil-btn sigil-btn--ghost sigil-canvas-fit'
   previewFit.hidden = true
   previewFit.style.pointerEvents = 'auto'
+  const previewRotate = document.createElement('button')
+  previewRotate.type = 'button'
+  previewRotate.className = 'sigil-btn sigil-btn--ghost sigil-canvas-orientation'
+  previewRotate.hidden = true
+  previewRotate.style.cssText = 'pointer-events:auto;min-inline-size:44px;min-block-size:44px'
   const fitMount = opts?.previewFitContainer ?? (showChrome ? deviceBar : undefined)
-  fitMount?.append(previewFit)
+  fitMount?.append(previewFit, previewRotate)
   previewFit.addEventListener('click', () => {
     if (mode !== 'preview' || previewFit.hidden) return
     setCanvasZoom('preview', previewZoom === 1 ? 'fit' : 1)
   })
+  activatePreviewButtonOnTap(previewRotate)
+  previewRotate.addEventListener('click', () => {
+    if (
+      previewRotate.hidden ||
+      mode !== 'preview' ||
+      viewportWidth === null ||
+      previewHeight === null
+    )
+      return
+    previewSizeControl.set(previewHeight, viewportWidth)
+  })
 
-  function setCanvasZoom(destination: CanvasMode, zoom: CanvasZoom) {
+  type CanvasPoint = Pick<MouseEvent, 'clientX' | 'clientY'>
+  function captureZoomPoint(point: CanvasPoint) {
+    const frameWindow = iframe.contentWindow
+    if (!frameWindow) return
+    const before = iframeClientPoint(iframe, point.clientX, point.clientY)
+    const x = before.x + frameWindow.scrollX
+    const y = before.y + frameWindow.scrollY
+    return ({ clientX, clientY } = point) => {
+      const after = iframeClientPoint(iframe, clientX, clientY)
+      const scale = canvasViewportScale(container)
+      panCanvas(
+        (x - after.x - frameWindow.scrollX) * scale,
+        (y - after.y - frameWindow.scrollY) * scale,
+      )
+    }
+  }
+
+  function setCanvasZoom(destination: CanvasMode, zoom: CanvasZoom, restorePoint?: () => void) {
     const current = destination === 'edit' ? editingZoom : previewZoom
-    if (mode !== destination || !CANVAS_ZOOM_CHOICES.includes(zoom) || zoom === current) return
+    if (mode !== destination || !isCanvasZoom(zoom)) return
+    if (zoom === current) {
+      restorePoint?.()
+      return
+    }
     viewportResize?.cancel()
     cancelPendingReveal?.()
-    const selection = mode === 'edit' && engine.getSelection()
+    const selection = !restorePoint && mode === 'edit' && engine.getSelection()
     const frame = iframe.contentDocument
     const target = selection && frame ? queryById(frame, selection) : null
-    const restorePosition = captureCanvasViewportPosition(container, iframe, target, {
-      nearbyFallback: true,
-    })
+    const restorePosition =
+      restorePoint ??
+      captureCanvasViewportPosition(container, iframe, target, { nearbyFallback: true })
     const wasFitted = container.hasAttribute('data-viewport-fitted')
     const logicalLeft = container.scrollLeft / canvasViewportScale(container)
-    if (destination === 'edit') editingZoom = zoom
-    else previewZoom = zoom
+    if (destination === 'edit') {
+      editMapLayoutRevision++
+      editingZoom = zoom
+    } else previewZoom = zoom
     const restoreLeft = refreshCanvasZoom()
     refreshViewportScroll()
     viewportResize?.refresh()
     if (zoom !== 'fit' && !wasFitted)
       container.scrollLeft = logicalLeft * canvasViewportScale(container)
     restorePosition?.()
-    if (wasFitted && restoreLeft !== undefined) container.scrollLeft = restoreLeft
+    if (!restorePoint && wasFitted && restoreLeft !== undefined) container.scrollLeft = restoreLeft
     selectionToolbar.schedule()
     insertHandle?.refresh()
     layoutGuides.refresh()
     pageMap?.refresh()
   }
 
-  function stepEditingZoom(direction: -1 | 1): void {
-    const canFit = container.clientWidth > 0 && container.clientWidth < iframe.offsetWidth
-    const current = editingZoom === 'fit' && !canFit ? 1 : editingZoom
-    const next = CANVAS_ZOOM_CHOICES[CANVAS_ZOOM_CHOICES.indexOf(current) + direction]
-    if (next !== undefined && (next !== 'fit' || canFit)) setCanvasZoom('edit', next)
+  function editingFitScale(): number {
+    if (!container.clientWidth || !container.clientHeight || !iframe.offsetWidth) return 1
+    return Math.min(
+      1,
+      container.clientWidth / iframe.offsetWidth,
+      comparedEditingHeight !== null && iframe.offsetHeight
+        ? container.clientHeight / iframe.offsetHeight
+        : 1,
+    )
+  }
+
+  function stepEditingZoom(direction: -1 | 1, pointer?: CanvasPoint) {
+    const canFit = editingFitScale() < 1
+    const restorePoint = pointer && captureZoomPoint(pointer)
+    if (editingZoom === 'fit' && canFit) {
+      if (direction > 0) setCanvasZoom('edit', 1, restorePoint)
+      return
+    }
+    const current = editingZoom === 'fit' ? 1 : editingZoom
+    const next =
+      direction > 0
+        ? CANVAS_ZOOM_CHOICES.find((choice) => typeof choice === 'number' && choice > current)
+        : (CANVAS_ZOOM_CHOICES.filter(
+            (choice) => typeof choice === 'number' && choice < current,
+          ).at(-1) ?? (canFit ? 'fit' : undefined))
+    if (next !== undefined) setCanvasZoom('edit', next, restorePoint)
   }
 
   function openLayoutTrial(
     action: LayoutAction,
     trigger: HTMLElement | undefined,
     fitToWidth: boolean,
-    wrapScope?: CanvasTextWrapScope,
+    context?: { wrapScope?: CanvasTextWrapScope; maxWidthTrial?: true },
   ): boolean {
     const widthOverflow = container.clientWidth > 0 && iframe.offsetWidth > container.clientWidth
     const heightOverflow =
@@ -2121,7 +2772,7 @@ export function createCanvas(
         }
       : undefined
     if (fit) setCanvasZoom('edit', 'fit')
-    const opened = layoutEdit.open(action, trigger, { wrapScope, onStop: restoreZoom })
+    const opened = layoutEdit.open(action, trigger, { ...context, onStop: restoreZoom })
     if (!opened) restoreZoom?.()
     return opened
   }
@@ -2281,8 +2932,26 @@ export function createCanvas(
   }
 
   function refreshCanvasZoom() {
+    alignmentGuides.refresh()
     selectionMeasurement.refresh()
+    layerBranch?.refreshShade()
     const height = preferredViewportHeight()
+    if (
+      mode === 'preview' &&
+      viewportWidth !== null &&
+      height !== null &&
+      viewportWidth !== height
+    ) {
+      previewRotate.hidden = false
+      const label =
+        viewportWidth < height
+          ? uiText(i18n, 'canvas.preview_landscape', '旋轉為橫向預覽')
+          : uiText(i18n, 'canvas.preview_portrait', '旋轉為直向預覽')
+      const text = uiText(i18n, 'canvas.preview_rotate', '旋轉')
+      if (previewRotate.textContent !== text) previewRotate.textContent = text
+      previewRotate.title = `${label} (${formatViewportSize(height, viewportWidth)})`
+      previewRotate.setAttribute('aria-label', label)
+    } else previewRotate.hidden = true
     if (height !== null) setFrameHeight(height)
     const room = container.clientWidth
     const frameWidth = iframe.offsetWidth
@@ -2303,6 +2972,15 @@ export function createCanvas(
     if (editingZoomSelect) {
       editingZoomSelect.hidden = mode !== 'edit'
       const value = String(editingZoom)
+      if (customEditingZoomOption) {
+        if (CANVAS_ZOOM_CHOICES.some((choice) => choice === editingZoom))
+          customEditingZoomOption.remove()
+        else {
+          customEditingZoomOption.value = value
+          customEditingZoomOption.textContent = `${Math.round(Number(editingZoom) * 100)}%`
+          if (!customEditingZoomOption.parentNode) editingZoomSelect.append(customEditingZoomOption)
+        }
+      }
       if (editingZoomSelect.value !== value) editingZoomSelect.value = value
       if (mode === 'edit' && editingZoom === 'fit')
         editingZoomSelect.setAttribute('aria-description', percentage)
@@ -2405,6 +3083,65 @@ export function createCanvas(
         : `max(100%, ${viewportWidth + 2}px)`
   }
 
+  function beginViewportResize(fit = false) {
+    const initialDevice = device
+    const initialWidth = viewportWidth
+    const initialHeight = previewHeight
+    const initialZoom = previewZoom
+    let expectedDevice = initialDevice
+    let expectedWidth = initialWidth
+    let expectedHeight = initialHeight
+    let expectedZoom = initialZoom
+    const position =
+      captureCanvasViewportPosition(container, iframe, null, {
+        nearbyFallback: true,
+        preserveTextLine: true,
+      }) ?? null
+
+    function current() {
+      return (
+        mode === 'preview' &&
+        previewHeight === expectedHeight &&
+        device === expectedDevice &&
+        viewportWidth === expectedWidth &&
+        previewZoom === expectedZoom
+      )
+    }
+    function change(
+      next: CanvasDevice,
+      width: number | null,
+      height: number | null,
+      zoom: CanvasZoom,
+    ) {
+      if (!current()) return
+      expectedDevice = next
+      expectedWidth = width
+      expectedHeight = height
+      expectedZoom = zoom
+      applyViewport(next, width, position, true, fit ? { height, zoom } : undefined)
+    }
+    return {
+      change: (width: number, height = initialHeight) =>
+        change(deviceForViewportWidth(width), width, height, fit ? 'fit' : initialZoom),
+      restore: () => change(initialDevice, initialWidth, initialHeight, initialZoom),
+      complete() {
+        if (
+          !current() ||
+          (device === initialDevice &&
+            viewportWidth === initialWidth &&
+            previewHeight === initialHeight)
+        )
+          return
+        const reveal = capturePreviewSearchReflow(iframe.contentDocument)?.()
+        if (reveal)
+          revealAfterLayout(() => {
+            position?.()
+            reveal()
+          }, true)
+      },
+    }
+  }
+
   const viewportResize =
     (opts?.previewViewportResize ?? showChrome)
       ? createCanvasViewportResize({
@@ -2418,29 +3155,7 @@ export function createCanvas(
             !picker.active() &&
             !host.closest('[hidden],[inert]'),
           change: setViewportWidth,
-          begin() {
-            const initialDevice = device
-            const initialWidth = viewportWidth
-            const position =
-              captureCanvasViewportPosition(container, iframe, null, {
-                nearbyFallback: true,
-                preserveTextLine: true,
-              }) ?? null
-            return {
-              change: (width) =>
-                applyViewport(deviceForViewportWidth(width), width, position, true),
-              restore: () => applyViewport(initialDevice, initialWidth, position, true),
-              complete() {
-                if (device === initialDevice && viewportWidth === initialWidth) return
-                const reveal = capturePreviewSearchReflow(iframe.contentDocument)?.()
-                if (reveal)
-                  revealAfterLayout(() => {
-                    position?.()
-                    reveal()
-                  }, true)
-              },
-            }
-          },
+          begin: () => beginViewportResize(),
         })
       : undefined
 
@@ -2484,6 +3199,8 @@ export function createCanvas(
           layoutAction === 'adjust-text-color' ||
           layoutAction === 'adjust-gradient' ||
           layoutAction === 'adjust-opacity' ||
+          layoutAction === 'adjust-overflow' ||
+          layoutAction === 'adjust-sticky' ||
           layoutAction === 'adjust-orientation' ||
           layoutAction === 'adjust-min-height' ||
           layoutAction === 'adjust-max-width' ||
@@ -2493,10 +3210,12 @@ export function createCanvas(
           layoutAction === 'adjust-grid-flow' ||
           layoutAction === 'adjust-text-alignment'))
     if (transitioning) {
+      if (mode === 'edit') editMapLayoutRevision++
       closeOverlapPicker?.(false)
       clearOverlapPreview?.()
       overlapPoint = undefined
-      clearPreviewLinkIssue()
+      clearPreviewLinkReview()
+      previewColorVision?.clearClippingReview()
       selectionZoomOrigin = undefined
       cancelPendingReveal?.()
       if (mode === 'preview') {
@@ -2549,6 +3268,7 @@ export function createCanvas(
     if (width === null) container.scrollLeft = 0
     refreshViewportScroll()
     renderer.setDevice(next)
+    if (transitioning) boxModelDialog?.refresh()
     pageMap?.refresh()
     if (changed || closeLayoutEdit) paintSelection()
     else if (widthChanged) {
@@ -2651,7 +3371,7 @@ export function createCanvas(
       return
     }
     const choosing = choosingLayers || group.choosingRange
-    if (choosing && suppressTouchClick && e.detail > 0) return
+    if (suppressTouchClick && e.detail > 0) return
     overlay.focus({ preventScroll: true })
     const point = canvasHit(iframe, e.clientX, e.clientY)
     const { id } = point
@@ -2848,13 +3568,21 @@ export function createCanvas(
     return delta - (container.scrollTop - before)
   }
 
-  function panCanvas(dx: number, dy: number): boolean {
-    const left = panViewportX(dx)
-    const top = panViewportY(dy)
+  function panCanvas(
+    dx: number,
+    dy: number,
+    target: Element | null = null,
+    canUseAncestor?: (element: Element) => boolean,
+  ): boolean {
+    const scale = canvasViewportScale(container)
+    const localX = dx / scale
+    const localY = dy / scale
+    const remaining = scrollCanvasAncestors(target, localX, localY, canUseAncestor)
+    const left = panViewportX(remaining.x === localX ? dx : remaining.x * scale)
+    const top = panViewportY(remaining.y === localY ? dy : remaining.y * scale)
     const win = iframe.contentWindow
     let moved = left !== dx || top !== dy
     if (win && (left || top)) {
-      const scale = canvasViewportScale(container)
       const x = win.scrollX
       const y = win.scrollY
       win.scrollBy({ left: left / scale, top: top / scale, behavior: 'instant' })
@@ -2926,6 +3654,7 @@ export function createCanvas(
   }
 
   function cancelCanvasPan(): void {
+    cancelTouchPinch()
     if (!mousePan && !spacePanning) return
     const id = mousePan?.id
     mousePan = undefined
@@ -2963,6 +3692,9 @@ export function createCanvas(
       return
     }
     const contextKey = event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)
+    const canvasFocused = event.target === container || event.target === overlay
+    const arrow = /^Arrow(?:Up|Down|Left|Right)$/.test(event.key)
+    const panWholeCanvas = canvasFocused && arrow && event.shiftKey && canPanCanvas()
     if (
       event.defaultPrevented ||
       event.isComposing ||
@@ -2970,10 +3702,9 @@ export function createCanvas(
       event.altKey ||
       event.ctrlKey ||
       event.metaKey ||
-      (event.shiftKey && event.key !== '+' && !contextKey)
+      (event.shiftKey && event.key !== '+' && !contextKey && !panWholeCanvas)
     )
       return
-    const canvasFocused = event.target === container || event.target === overlay
     if (selectionBox.active()) {
       if (event.key === 'Escape') {
         event.preventDefault()
@@ -2982,7 +3713,7 @@ export function createCanvas(
       }
       return
     }
-    if (canvasFocused && event.key === 'Escape' && (mousePan || spacePanning)) {
+    if (canvasFocused && event.key === 'Escape' && (mousePan || spacePanning || touchPinch)) {
       event.preventDefault()
       cancelCanvasPan()
       return
@@ -3006,6 +3737,20 @@ export function createCanvas(
       }
     }
     if (!canvasFocused) return
+    if (
+      mode === 'edit' &&
+      !editing &&
+      !mousePan &&
+      !spacePanning &&
+      !group.ids.size &&
+      event.key === 'F2' &&
+      !event.repeat &&
+      selectionToolbar.renameSelection(event.target === overlay ? overlay : container)
+    ) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (contextKey && openKeyboardCanvasMenu()) {
       event.preventDefault()
       event.stopPropagation()
@@ -3058,7 +3803,28 @@ export function createCanvas(
         default:
           return
       }
-      if (panCanvas(dx, dy)) event.preventDefault()
+      const selected =
+        arrow && !panWholeCanvas && !choosingLayers && !group.ids.size
+          ? engine.getSelection()
+          : null
+      const doc = selected ? iframe.contentDocument : null
+      const target = doc && selected ? queryById(doc, selected) : null
+      const scrollTarget =
+        target &&
+        !target.closest('[hidden],[inert],[data-sigil-hidden="1"]') &&
+        target.checkVisibility?.({ visibilityProperty: true }) !== false &&
+        closedCanvasDisclosures(target).next().done
+          ? target
+          : null
+      if (
+        panCanvas(
+          dx,
+          dy,
+          scrollTarget,
+          (element) => !!visibleCanvasTargetBounds(container, iframe, element),
+        )
+      )
+        event.preventDefault()
     } else if (
       event.target === container &&
       (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
@@ -3068,39 +3834,64 @@ export function createCanvas(
     }
   }
 
-  // iframe 為 pointer-events:none,滾輪落在 overlay,轉發給 iframe 捲動內容
+  // Accumulate small trackpad events before stepping to the next zoom level.
+  let zoomWheelDistance = 0
+  let lastZoomWheel = 0
   function onOverlayWheel(e: WheelEvent): void {
-    const win = iframe.contentWindow
-    if (!win) return
-    const horizontal = scrollableViewport && e.shiftKey && !e.deltaX
-    if (picker.active()) {
-      if (e.ctrlKey) return
-      const unit =
-        e.deltaMode === WheelEvent.DOM_DELTA_PAGE
-          ? iframe.clientHeight
-          : e.deltaMode === WheelEvent.DOM_DELTA_LINE
-            ? 16
-            : 1
+    if (!iframe.contentWindow || e.ctrlKey || e.defaultPrevented) return
+    const unit =
+      e.deltaMode === WheelEvent.DOM_DELTA_PAGE
+        ? iframe.clientHeight
+        : e.deltaMode === WheelEvent.DOM_DELTA_LINE
+          ? 16
+          : 1
+    if (
+      e.altKey &&
+      !e.metaKey &&
+      !e.shiftKey &&
+      e.deltaY !== 0 &&
+      Math.abs(e.deltaY) >= Math.abs(e.deltaX) &&
+      canPanCanvas() &&
+      !mousePan &&
+      !spacePanning &&
+      !selectionBox.active() &&
+      !group.choosingRange &&
+      !choosingLayers
+    ) {
+      const { left, top, right, bottom } = iframe.getBoundingClientRect()
       if (
-        picker.scroll(
-          picker.atPoint(e.clientX, e.clientY),
-          (horizontal ? e.deltaY : e.deltaX) * unit,
-          (horizontal ? 0 : e.deltaY) * unit,
-        )
-      ) {
+        !e.cancelable ||
+        e.clientX < left ||
+        e.clientX >= right ||
+        e.clientY < top ||
+        e.clientY >= bottom
+      )
+        return
+      e.preventDefault()
+      const delta = e.deltaY * unit
+      if (e.timeStamp - lastZoomWheel > 180 || delta * zoomWheelDistance < 0) zoomWheelDistance = 0
+      lastZoomWheel = e.timeStamp
+      zoomWheelDistance += delta
+      if (Math.abs(zoomWheelDistance) >= 40) {
+        zoomWheelDistance = 0
+        stepEditingZoom(delta < 0 ? 1 : -1, e)
+      }
+      return
+    }
+    zoomWheelDistance = 0
+    const horizontal = e.shiftKey && !e.deltaX
+    const dx = (horizontal ? e.deltaY : e.deltaX) * unit
+    const dy = (horizontal ? 0 : e.deltaY) * unit
+    const target = picker.atPoint(e.clientX, e.clientY)
+    if (picker.active()) {
+      if (picker.scroll(target, dx, dy)) {
         e.preventDefault()
         picker.point(e.clientX, e.clientY)
       }
       return
     }
-    const scale = canvasViewportScale(container)
-    win.scrollBy(
-      panViewportX(horizontal ? e.deltaY : e.deltaX) / scale,
-      horizontal ? 0 : panViewportY(e.deltaY) / scale,
-    )
+    panCanvas(dx, dy, target)
     e.preventDefault()
-    // 捲動後重錨類型標籤
-    selectionToolbar.schedule()
   }
 
   // 觸控落在畫布上方的 overlay，需將單指平移送到 iframe 的捲動區。
@@ -3109,14 +3900,115 @@ export function createCanvas(
     x: number
     y: number
     scrolling: boolean
-    target?: Element | null
+    target: Element | null
   } | null = null
   let suppressTouchClick = false
+  type PinchSample = { center: CanvasPoint; distance: number }
+  let touchPinch:
+    | {
+        ids: readonly [number, number]
+        document: Document
+        start: PinchSample
+        scale: number
+        fit: number
+        place(point: CanvasPoint): void
+        pending?: PinchSample
+        frame?: number
+      }
+    | undefined
+  let consumedPinch = false
+
+  function canPinchCanvas(): boolean {
+    return (
+      canPanCanvas() &&
+      !mousePan &&
+      !spacePanning &&
+      !selectionBox.active() &&
+      !group.choosingRange &&
+      !choosingLayers &&
+      !closeOverlapPicker &&
+      !sectionDialog
+    )
+  }
+
+  function pinchSample(first: Touch, second: Touch): PinchSample {
+    return {
+      center: {
+        clientX: (first.clientX + second.clientX) / 2,
+        clientY: (first.clientY + second.clientY) / 2,
+      },
+      distance: Math.hypot(first.clientX - second.clientX, first.clientY - second.clientY),
+    }
+  }
+
+  function applyTouchPinch(): void {
+    const gesture = touchPinch
+    if (!gesture) return
+    const sample = gesture.pending
+    gesture.pending = undefined
+    gesture.frame = undefined
+    if (!sample || !canPinchCanvas() || iframe.contentDocument !== gesture.document) return
+    const desired = (gesture.scale * sample.distance) / gesture.start.distance
+    const zoom =
+      gesture.fit < 1 && desired < (1 + gesture.fit) / 2
+        ? 'fit'
+        : Math.min(MAX_CANVAS_ZOOM, Math.max(MIN_CANVAS_ZOOM, Math.round(desired * 100) / 100))
+    setCanvasZoom('edit', zoom, () => gesture.place(sample.center))
+  }
+
+  function cancelTouchPinch(): void {
+    if (touchPinch?.frame !== undefined) hostWindow?.cancelAnimationFrame(touchPinch.frame)
+    touchPinch = undefined
+  }
 
   function onTouchStart(event: TouchEvent): void {
     pan = null
     suppressTouchClick = event.touches.length !== 1
-    if (event.touches.length !== 1) return
+    if (event.touches.length !== 1) {
+      if (
+        event.touches.length !== 2 ||
+        consumedPinch ||
+        event.currentTarget !== overlay ||
+        !canPinchCanvas() ||
+        !event.cancelable ||
+        event.defaultPrevented
+      ) {
+        if (event.touches.length > 2) cancelTouchPinch()
+        return
+      }
+      const first = event.touches[0]!
+      const second = event.touches[1]!
+      const { left, right, top, bottom } = iframe.getBoundingClientRect()
+      if (
+        [first, second].some(
+          ({ target, clientX, clientY }) =>
+            target !== overlay ||
+            clientX < left ||
+            clientX >= right ||
+            clientY < top ||
+            clientY >= bottom,
+        )
+      )
+        return
+      const start = pinchSample(first, second)
+      const doc = iframe.contentDocument
+      const place = captureZoomPoint(start.center)
+      if (!doc || !place || start.distance < 8) return
+      event.preventDefault()
+      consumedPinch = true
+      lastClickId = previousClickId = null
+      touchPinch = {
+        ids: [first.identifier, second.identifier],
+        document: doc,
+        start,
+        scale: canvasViewportScale(container),
+        fit: editingFitScale(),
+        place,
+      }
+      return
+    }
+    consumedPinch = false
+    cancelTouchPinch()
     const touch = event.touches[0]!
     const bounds = iframe.getBoundingClientRect()
     if (
@@ -3131,11 +4023,32 @@ export function createCanvas(
       x: touch.clientX,
       y: touch.clientY,
       scrolling: false,
-      target: picker.active() ? picker.atPoint(touch.clientX, touch.clientY) : null,
+      target: picker.atPoint(touch.clientX, touch.clientY),
     }
   }
 
   function onTouchMove(event: TouchEvent): void {
+    if (touchPinch) {
+      const { ids } = touchPinch
+      const first = event.touches[0]
+      const second = event.touches[1]
+      if (
+        event.touches.length !== 2 ||
+        !first ||
+        !second ||
+        !ids.includes(first.identifier) ||
+        !ids.includes(second.identifier) ||
+        !event.cancelable ||
+        !canPinchCanvas()
+      ) {
+        cancelTouchPinch()
+        return
+      }
+      event.preventDefault()
+      touchPinch.pending = pinchSample(first, second)
+      touchPinch.frame ??= hostWindow?.requestAnimationFrame(applyTouchPinch)
+      return
+    }
     if (event.touches.length !== 1 || (mode !== 'edit' && !picker.active()) || editing) {
       pan = null
       return
@@ -3149,7 +4062,7 @@ export function createCanvas(
     if (choosingLayers || group.choosingRange) suppressTouchClick = true
     if (picker.active()) {
       suppressTouchClick = true
-      if (!picker.scroll(pan.target ?? null, dx, dy) && !pan.scrolling) {
+      if (!picker.scroll(pan.target, dx, dy) && !pan.scrolling) {
         pan = null
         return
       }
@@ -3159,19 +4072,24 @@ export function createCanvas(
       pan.y = touch.clientY
       return
     }
-    if (!panCanvas(dx, dy) && !pan.scrolling) {
+    if (!panCanvas(dx, dy, pan.target) && !pan.scrolling) {
       // 畫布已到邊界時，交給宿主頁面捲動。
       pan = null
       return
     }
     event.preventDefault()
+    suppressTouchClick = true
     pan.scrolling = true
     pan.x = touch.clientX
     pan.y = touch.clientY
   }
 
-  function endTouch(): void {
+  function endTouch(event: TouchEvent): void {
     pan = null
+    if (!event.touches.length) consumedPinch = false
+    if (touchPinch?.frame !== undefined) hostWindow?.cancelAnimationFrame(touchPinch.frame)
+    if (event.type === 'touchend') applyTouchPinch()
+    cancelTouchPinch()
   }
 
   // —— 雙擊 inline 編輯文字 ——
@@ -3313,6 +4231,10 @@ export function createCanvas(
     return false
   }
 
+  function getEditingId() {
+    return editing?.id ?? null
+  }
+
   function setEditing(
     id: string | null,
     fromToolbar = false,
@@ -3336,6 +4258,7 @@ export function createCanvas(
     if (!el) return
     if (editing?.id === id) return resumeEditing()
     if (composing) return
+    clearTextMatch()
     layerSelection?.clear()
     editingPick?.cancel()
     layerPreview.show(null, { keepScroll: true })
@@ -3381,7 +4304,7 @@ export function createCanvas(
     refreshGroupBar()
     insertHandle?.refresh()
     selectionToolbar.show(null, null)
-    selectionToolbar.showEditing(name, editMode, onReturnToResults)
+    selectionToolbar.showEditing(name, editMode, onReturnToResults, state.element)
 
     // 讓 iframe 能接收 pointer 以操作 caret
     iframe.style.pointerEvents = 'auto'
@@ -3549,6 +4472,15 @@ export function createCanvas(
     )
       return
     const tree = engine.getTree()
+    const paragraph = paragraphActions(current, tree)
+    if (editing !== current || engine.getTree() !== tree) return
+    current.paragraphCaret =
+      paragraph?.available && !composing ? readParagraphCaret(current) : undefined
+    selectionToolbar.setParagraphSplit(
+      !!paragraph?.available,
+      !!current.paragraphCaret && canSplitParagraphAt(current.paragraphCaret),
+    )
+    selectionToolbar.setParagraphJoin(paragraphNeighborVisible(current, paragraph?.previous))
     if (current.linkEligibility?.tree !== tree) {
       const available = canLinkInlineText(tree, current.id, { registry, richText: listRichText })
       if (editing !== current || engine.getTree() !== tree) return
@@ -3569,8 +4501,41 @@ export function createCanvas(
         u: marks?.u ? marks.u === 'on' : null,
         s: marks?.s ? marks.s === 'on' : null,
         mark: marks?.mark ? marks.mark === 'on' : null,
+        sup: marks?.sup ? marks.sup === 'on' : null,
+        sub: marks?.sub ? marks.sub === 'on' : null,
         clear: states?.every((state) => state !== undefined) && states.includes('on'),
       })
+  }
+
+  function paragraphActions(current: PlainEditingState, tree: ComponentNode) {
+    if (
+      !opts?.selectionToolbarContainer ||
+      current.element.localName !== 'p' ||
+      current.textMatch ||
+      current.onReturnToResults
+    )
+      return
+    if (current.paragraphEligibility?.tree !== tree) {
+      const options = { device, registry, richText: listRichText }
+      const path = editableParagraphPath(tree, current.id, options)
+      current.paragraphEligibility = {
+        tree,
+        available: !!path,
+        previous: path && paragraphJoinNeighbor(tree, path, 'join-previous', options),
+        next: path && paragraphJoinNeighbor(tree, path, 'join-next', options),
+      }
+    }
+    return current.paragraphEligibility
+  }
+
+  function paragraphNeighborVisible(current: PlainEditingState, id?: string): boolean {
+    const element = id && queryById(current.element.ownerDocument, id)
+    return !!element && element.localName === 'p' && availableMatchElement(element as HTMLElement)
+  }
+
+  function readParagraphCaret(current: PlainEditingState) {
+    const range = readPlainTextSelection(current.element, current.multiline ? 'draft' : 'list')
+    return range ?? (selectionToolbar.hasEditingFocus() ? current.paragraphCaret : undefined)
   }
 
   function selectionForTextActions(current: PlainEditingState): TextSelection | undefined {
@@ -3583,20 +4548,115 @@ export function createCanvas(
     return captureTextSelection(current.element)
   }
 
-  function focusMarkSelection(
-    point: MarkSelection,
+  function focusInlineTextSelection(
+    point: InlineTextHistorySelection,
     onReturnToResults?: ReturnToSearchResults,
+    textScopeId?: string,
   ): void {
     if (findNode(engine.getTree(), point.id)?.children?.length) {
       const { text: content, start, end, backward } = point.range
       editTextRange({ nodeId: point.id, content, start, end }, backward, onReturnToResults)
       return
     }
-    setEditing(point.id, returnToEditAction, undefined, onReturnToResults)
+    setEditing(point.id, returnToEditAction, undefined, onReturnToResults, textScopeId)
     if (editing?.kind === 'plain' && editing.id === point.id) {
       selectTextOffsets(editing.element, point.range, point.range.backward)
       refreshTextActions()
     }
+  }
+
+  function editParagraph(action: ParagraphEdit, fromToolbar = false): boolean {
+    const current = editing
+    if (
+      current?.kind !== 'plain' ||
+      current.linkDialog ||
+      applyingInlineText ||
+      composing ||
+      mode !== 'edit' ||
+      container.closest('[inert],[hidden]') ||
+      !current.element.isConnected ||
+      current.element.ownerDocument !== iframe.contentDocument ||
+      engine.getSelection() !== current.id
+    )
+      return false
+    const tree = engine.getTree()
+    const editable = paragraphActions(current, tree)
+    if (!editable?.available || editing !== current || engine.getTree() !== tree) return false
+    const text = readEditing(current)
+    const caret =
+      readParagraphCaret(current) ?? (fromToolbar ? { text, start: 0, end: 0 } : undefined)
+    if (!caret || caret.text !== text) {
+      if (action === 'split') selectionToolbar.showEditingError('split-caret')
+      return false
+    }
+    let selection = caret
+    if (action === 'split') {
+      if (!canSplitParagraphAt(caret)) {
+        selectionToolbar.showEditingError('split-caret')
+        return false
+      }
+    } else if (typeof action === 'string') {
+      const boundary = paragraphJoinBoundary(action, text)
+      if (!fromToolbar && (caret.start !== boundary || caret.end !== boundary)) return false
+      if (
+        !paragraphNeighborVisible(
+          current,
+          action === 'join-previous' ? editable.previous : editable.next,
+        )
+      )
+        return false
+      selection = { text, start: boundary, end: boundary }
+    }
+    const backward =
+      typeof action === 'object' && captureTextSelection(current.element)?.backward === true
+    const history = engine as Partial<HistoryEngine>
+    const previousEntry = history.getHistory?.().currentId
+    applyingInlineText = current
+    try {
+      const change = applyParagraphEdit(engine, current.id, selection, action, {
+        device,
+        registry,
+        richText: listRichText,
+      })
+      if (!change || engine.getTree() !== change.after) {
+        if (editing === current) selectionToolbar.showEditingError()
+        return true
+      }
+      const next = {
+        id: change.focus.id,
+        range: {
+          text: change.focus.content ?? '',
+          start: change.caret,
+          end: change.caret,
+          backward: false,
+        },
+      }
+      if (!history.getHistory || history.getHistory().currentId !== previousEntry)
+        inlineTextHistory.record(
+          change.before,
+          change.after,
+          change.parentId,
+          { id: current.id, range: { ...caret, backward } },
+          next,
+        )
+      if (editing === current) endEditing('discard', false, 'external')
+      const selected = engine.getSelection()
+      if (
+        !editing &&
+        (selected === current.id || (selected === null && change.removedId === current.id)) &&
+        engine.getTree() === change.after
+      ) {
+        focusInlineTextSelection(next, undefined, current.textScopeId)
+        revealAdjacentTextEdit(next.id)
+      }
+    } catch (error) {
+      if (editing === current) selectionToolbar.showEditingError()
+      reportEditingError(error)
+    } finally {
+      applyingInlineText = undefined
+      refreshTextActions()
+    }
+    return true
   }
 
   function toggleTextMark(action: InlineTextFormatAction): void {
@@ -3615,6 +4675,7 @@ export function createCanvas(
       return
     const range = selectionForTextActions(current)
     if (!range || !matchesTextSelection(current.element, range)) return
+    const formatExpanded = selectionToolbar.isTextFormatExpanded()
     const history = engine as Partial<HistoryEngine>
     const previousEntry = history.getHistory?.().currentId
     applyingInlineText = current
@@ -3633,7 +4694,7 @@ export function createCanvas(
       const to = { id: changed.id, range: { ...changed.selection, backward } }
       // A host batch can absorb this edit into a history entry with other changes.
       if (!history.getHistory || history.getHistory().currentId !== previousEntry)
-        markHistory.record(
+        inlineTextHistory.record(
           changed.before,
           changed.after,
           changed.changedId,
@@ -3646,8 +4707,10 @@ export function createCanvas(
         !editing &&
         (selected === current.id || selected === null) &&
         engine.getTree() === changed.after
-      )
-        focusMarkSelection(to, current.onReturnToResults)
+      ) {
+        focusInlineTextSelection(to, current.onReturnToResults)
+        if (getEditingId() === to.id) selectionToolbar.setTextFormatExpanded(formatExpanded)
+      }
     } catch (error) {
       if (editing === current) selectionToolbar.showEditingError('format')
       reportEditingError(error)
@@ -3695,6 +4758,7 @@ export function createCanvas(
         linkPages: opts?.linkPages,
         text: range.text.slice(range.start, range.end),
         sectionChoices: () => collectInlineLinkSections(capture),
+        sectionPreview: { engine, canvasFrame: iframe, getDevice: () => device },
         onApply(href, newTab, targetId) {
           if (
             editing !== current ||
@@ -3815,7 +4879,10 @@ export function createCanvas(
   function watchEditing(state: EditingState): void {
     const el = state.element
     el.addEventListener('keydown', onEditingKeydown)
-    if (state.kind === 'plain') el.addEventListener('beforeinput', onFormatBeforeInput)
+    if (state.kind === 'plain') {
+      el.addEventListener('beforeinput', onPlainBeforeInput)
+      if (!state.multiline && el.localName === 'p') el.addEventListener('paste', onParagraphPaste)
+    }
     if (state.kind === 'plain' && opts?.selectionToolbarContainer) {
       el.ownerDocument.addEventListener('selectionchange', refreshTextActions)
       el.addEventListener('input', refreshTextActions)
@@ -3876,6 +4943,18 @@ export function createCanvas(
     if (live?.text === content) return forward ? live.end : live.start
   }
 
+  function writeEditingContent(
+    current: EditingState,
+    content: string,
+    onCommit?: ReturnToSearchResults['onCommit'],
+  ): void {
+    const { id, initialValue } = current
+    const before = onCommit && findNode(engine.getTree(), id)?.content
+    engine.batch(() => engine.update(id, { content }))
+    if (before === initialValue && findNode(engine.getTree(), id)?.content === content)
+      onCommit?.({ nodeId: id, before, after: content })
+  }
+
   function finishSearchEditing(direction?: 'next' | 'previous'): void {
     const current = editing
     if (
@@ -3897,8 +4976,7 @@ export function createCanvas(
       const content = readEditing(current)
       const offset = direction && move ? searchMatchOffset(current, content, direction) : undefined
       // Let the accepted patch release the surface. A refused write leaves its draft available.
-      if (content !== current.initialValue)
-        engine.batch(() => engine.update(current.id, { content }))
+      if (content !== current.initialValue) writeEditingContent(current, content, onReturn.onCommit)
       if (findNode(engine.getTree(), current.id)?.content !== content)
         throw new Error('The matched text could not be applied')
       if (editing === current) endEditing('discard', false, 'external')
@@ -3989,7 +5067,8 @@ export function createCanvas(
     if (current.kind === 'plain') {
       current.element.ownerDocument.removeEventListener('selectionchange', refreshTextActions)
       current.element.removeEventListener('input', refreshTextActions)
-      current.element.removeEventListener('beforeinput', onFormatBeforeInput)
+      current.element.removeEventListener('beforeinput', onPlainBeforeInput)
+      current.element.removeEventListener('paste', onParagraphPaste)
       current.element.ownerDocument.removeEventListener('selectionchange', rememberListCaret)
       current.element.removeEventListener('paste', onListPaste)
       current.element.removeEventListener('beforeinput', onListBeforeInput)
@@ -4017,8 +5096,11 @@ export function createCanvas(
     }
     restoreEditingChrome(element, focus === 'legacy' && current.kind === 'rich')
     if (next !== null && next !== current.initialValue) {
-      const content = next
-      engine.batch(() => engine.update(current.id, { content }))
+      writeEditingContent(
+        current,
+        next,
+        current.kind === 'plain' ? current.onReturnToResults?.onCommit : undefined,
+      )
       if (focus !== 'external' && (current.kind === 'rich' || engine.getSelection() !== current.id))
         engine.select(current.id)
     }
@@ -4032,9 +5114,20 @@ export function createCanvas(
 
   function finishFromToolbar(action: 'commit' | 'cancel'): void {
     if (!editing || composing || container.closest('[inert]')) return
+    const id = editing.id
+    const onExit = editing.kind === 'plain' ? editing.onReturnToResults?.onExit : undefined
     const focus = returnToEditAction ? 'toolbar' : 'legacy'
     try {
       endEditing(action, action === 'commit', focus)
+      if (
+        action === 'commit' &&
+        !editing &&
+        mode === 'edit' &&
+        pageMap &&
+        engine.getSelection() === id
+      )
+        revealEditSelectionAfterLayout()
+      if (!editing && mode === 'edit' && engine.getSelection() === id) onExit?.()
     } catch (error) {
       selectionToolbar.showEditingError()
       reportEditingError(error)
@@ -4195,6 +5288,23 @@ export function createCanvas(
     }
   }
 
+  function pasteParagraphs(text?: string | null): boolean {
+    if (
+      editing?.kind !== 'plain' ||
+      editing.multiline ||
+      editing.element.localName !== 'p' ||
+      !text
+    )
+      return false
+    const paragraphs = readClipboardParagraphs(text)
+    return !!paragraphs && editParagraph({ paste: paragraphs })
+  }
+
+  function onParagraphPaste(event: ClipboardEvent): void {
+    if (event.defaultPrevented || !event.cancelable || composing) return
+    if (pasteParagraphs(event.clipboardData?.getData('text/plain'))) event.preventDefault()
+  }
+
   function onListBeforeInput(event: InputEvent): void {
     if (event.defaultPrevented || !event.cancelable || composing || event.isComposing) return
     if (event.inputType === 'historyUndo' || event.inputType === 'historyRedo') {
@@ -4218,7 +5328,7 @@ export function createCanvas(
     }
   }
 
-  function onFormatBeforeInput(event: InputEvent): void {
+  function onPlainBeforeInput(event: InputEvent): void {
     if (event.defaultPrevented || !event.cancelable) return
     const mark = FORMAT_INPUT_MARKS.get(event.inputType)
     if (mark) {
@@ -4230,12 +5340,24 @@ export function createCanvas(
       !event.isComposing &&
       (event.inputType === 'historyUndo' || event.inputType === 'historyRedo')
     ) {
-      if (navigateMarkHistory(event.inputType === 'historyUndo' ? 'undo' : 'redo'))
+      if (navigateInlineTextHistory(event.inputType === 'historyUndo' ? 'undo' : 'redo'))
+        event.preventDefault()
+    } else if (!composing && !event.isComposing && editing?.kind === 'plain' && !editing.listItem) {
+      if (event.inputType === 'insertFromPaste') {
+        if (pasteParagraphs(event.dataTransfer?.getData('text/plain') || event.data))
+          event.preventDefault()
+        return
+      }
+      const backward = event.inputType === 'deleteContentBackward'
+      if (
+        (backward || event.inputType === 'deleteContentForward') &&
+        editParagraph(backward ? 'join-previous' : 'join-next')
+      )
         event.preventDefault()
     }
   }
 
-  function navigateMarkHistory(direction: 'undo' | 'redo'): boolean {
+  function navigateInlineTextHistory(direction: 'undo' | 'redo'): boolean {
     const current = editing
     if (
       current?.kind !== 'plain' ||
@@ -4248,7 +5370,7 @@ export function createCanvas(
       container.closest('[inert],[hidden]')
     )
       return false
-    const step = markHistory.next(direction, engine.getTree(), current.id)
+    const step = inlineTextHistory.next(direction, engine.getTree(), current.id)
     if (!step) return false
     endEditing('discard', false, 'external')
     engine[direction]()
@@ -4257,7 +5379,7 @@ export function createCanvas(
       engine.getTree() === step.tree &&
       [null, current.id, step.selection.id].includes(engine.getSelection())
     )
-      focusMarkSelection(step.selection, current.onReturnToResults)
+      focusInlineTextSelection(step.selection, current.onReturnToResults, current.textScopeId)
     return true
   }
 
@@ -4307,6 +5429,14 @@ export function createCanvas(
       }
     }
     if (editing.kind !== 'plain') return
+    if (
+      matchShortcut(paragraphSplitShortcut, e) &&
+      paragraphActions(editing, engine.getTree())?.available
+    ) {
+      e.preventDefault()
+      if (!e.repeat) editParagraph('split')
+      return
+    }
     if (editing.textNeighbors && handleAdjacentTextKey(e, editAdjacentText)) return
     if (
       editing.onReturnToResults &&
@@ -4336,13 +5466,17 @@ export function createCanvas(
     }
     if (e.key === 'Tab' && !e.shiftKey) refreshTextActions()
     if (
-      editing.listItem &&
       (e.key === 'Backspace' || e.key === 'Delete') &&
-      !(e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) &&
-      editList({ join: e.key === 'Backspace' ? 'backward' : 'forward' })
+      !(e.ctrlKey || e.metaKey || e.altKey || e.shiftKey)
     ) {
-      e.preventDefault()
-      return
+      const backward = e.key === 'Backspace'
+      const handled = editing.listItem
+        ? editList({ join: backward ? 'backward' : 'forward' })
+        : editParagraph(backward ? 'join-previous' : 'join-next')
+      if (handled) {
+        e.preventDefault()
+        return
+      }
     }
     if ((e.ctrlKey || e.metaKey) && !e.altKey) {
       const key = e.key.toLowerCase()
@@ -4354,7 +5488,7 @@ export function createCanvas(
           : key === 'y' && !e.shiftKey
             ? 'redo'
             : undefined
-      if (history && (navigateMarkHistory(history) || navigateListHistory(history))) {
+      if (history && (navigateInlineTextHistory(history) || navigateListHistory(history))) {
         e.preventDefault()
         return
       }
@@ -4514,6 +5648,7 @@ export function createCanvas(
   function onOverlayDblClick(e: MouseEvent): void {
     if (
       suppressPanClick ||
+      suppressTouchClick ||
       mode !== 'edit' ||
       editingPick ||
       choosingLayers ||
@@ -4737,7 +5872,7 @@ export function createCanvas(
   const panSurfaces: HTMLElement[] = insertHandle ? [overlay, insertHandle.button] : [overlay]
   for (const surface of panSurfaces) {
     surface.addEventListener('wheel', onOverlayWheel, { passive: false })
-    surface.addEventListener('touchstart', onTouchStart, { passive: true })
+    surface.addEventListener('touchstart', onTouchStart, { passive: surface !== overlay })
     surface.addEventListener('touchmove', onTouchMove, { passive: false })
     surface.addEventListener('touchend', endTouch)
     surface.addEventListener('touchcancel', endTouch)
@@ -4790,6 +5925,7 @@ export function createCanvas(
       width: viewportWidth,
       editingZoom,
       previewZoom,
+      alignmentGuides: alignmentGuides.snapshot(),
       canvas: { left: container.scrollLeft, top: container.scrollTop },
       frame: { left: win.scrollX, top: win.scrollY },
       regions,
@@ -4830,6 +5966,7 @@ export function createCanvas(
     if (saved.selectionId === null || findNode(tree, saved.selectionId))
       engine.select(saved.selectionId)
     if (mode !== saved.mode) setMode(saved.mode)
+    alignmentGuides.restore(saved.alignmentGuides)
 
     const positions: CanvasNavigationPosition['positions'] = [
       { element: container, ...saved.canvas },
@@ -4869,12 +6006,13 @@ export function createCanvas(
     revealAfterLayout(restore, true)
   }
 
-  function injectStyle(doc: Document): void {
+  function injectStyle(doc: Document, refreshSheets = false): void {
     // A host may switch locale while the new frame document is still being parsed.
     const head = doc.head
     if (!head) return
+    let newHead = false
     if (injectedStyle?.parentNode !== head) {
-      for (const style of documentStyles.splice(0)) style.remove()
+      newHead = true
       injectedStyle?.remove()
       injectedStyle = doc.createElement('style')
       injectedStyle.dataset.sigilCanvasChrome = ''
@@ -4888,68 +6026,83 @@ export function createCanvas(
       interactionFeedbackStyle = doc.createElement('style')
       interactionFeedbackStyle.textContent = INTERACTION_FEEDBACK_CSS
       head.append(interactionFeedbackStyle)
-      for (const sheet of engine.toJSON().stylesheets ?? []) {
-        const style = doc.createElement('style')
-        style.dataset.sigilDocumentStyle = sheet.id
-        style.textContent = sheet.rules
-        head.append(style)
-        documentStyles.push(style)
-      }
       focusRingStyle?.remove()
       focusRingStyle = doc.createElement('style')
       focusRingStyle.textContent = KEYBOARD_FOCUS_RING_CSS
       head.append(focusRingStyle)
     }
+    const sheets = newHead || refreshSheets ? engine.toJSON().stylesheets : injectedSheets
+    if (newHead || sheets !== injectedSheets) {
+      for (const style of documentStyles.splice(0)) style.remove()
+      const fragment = doc.createDocumentFragment()
+      for (const sheet of sheets ?? []) {
+        const style = doc.createElement('style')
+        style.dataset.sigilDocumentStyle = sheet.id
+        style.textContent = sheet.rules
+        fragment.append(style)
+        documentStyles.push(style)
+      }
+      head.insertBefore(fragment, focusRingStyle ?? null)
+      injectedSheets = sheets
+    }
     if (mode === 'preview') {
       injectedStyle.textContent =
         '@layer sigil-device-visibility{[data-sigil-hidden="1"]{display:none!important;--sigil-visibility-display:none!important}}' +
-        `::highlight(${PREVIEW_TEXT_HIGHLIGHT}){color:#1c1917;background-color:#fde047}` +
-        `@media (forced-colors:active){::highlight(${PREVIEW_TEXT_HIGHLIGHT}){color:HighlightText;background-color:Highlight}}` +
+        textHighlightCss(PREVIEW_TEXT_HIGHLIGHT) +
         (picker.active()
           ? '[data-sigil-preview-candidate]{outline:3px solid #4338ca!important;outline-offset:-2px;box-shadow:inset 0 0 0 4px #fff!important}'
           : '')
       return
     }
     const emptyContainerText = JSON.stringify(uiText(i18n, 'canvas.empty_container', '拖入元件'))
+    const layoutHints = ':where(html:not([data-sigil-touch-gap-trial]))'
     injectedStyle.textContent = [
       // The first layer keeps layout hints below authored styles and important selection markers above them.
       documentStyles.length ? '@layer{' : '',
-      'body{margin:12px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#0f172a;line-height:1.5;scrollbar-gutter:stable}',
+      `${layoutHints} body{margin:12px;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;color:#0f172a;line-height:1.5;scrollbar-gutter:stable}`,
       // Use native scrollbar sizing so WebKit keeps the iframe's media width.
       'body::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:6px;border:2px solid transparent;background-clip:content-box}',
       'body::-webkit-scrollbar-thumb:hover{background:#94a3b8;background-clip:content-box}',
       'body::-webkit-scrollbar-track{margin:4px}',
       /* 容器提示 */
-      ':is(section,div)[data-sigil-id]:where(:not([data-sigil-adjusting-padding])){padding:8px}',
-      'section[data-sigil-id]{min-height:28px;outline:1px dashed #e2e8f0;outline-offset:-1px;border-radius:6px;transition:outline-color .12s}',
-      'div[data-sigil-id]{min-height:28px;outline:1px dashed #d1fae5;outline-offset:-1px;background:rgba(167,243,208,0.08);border-radius:6px;transition:outline-color .12s}',
+      `${layoutHints} :is(section,div)[data-sigil-id]:where(:not([data-sigil-adjusting-padding])){padding:8px}`,
+      `${layoutHints} :is(section,div)[data-sigil-id]{min-height:28px}`,
+      'section[data-sigil-id]{outline:1px dashed #e2e8f0;outline-offset:-1px;border-radius:6px;transition:outline-color .12s}',
+      'div[data-sigil-id]{outline:1px dashed #d1fae5;outline-offset:-1px;background:rgba(167,243,208,0.08);border-radius:6px;transition:outline-color .12s}',
       // 文件根框可能跨數千列；實線可避免每次編輯重繪整條虛線路徑。
       'body>:is(section,div)[data-sigil-id]{outline-style:solid}',
-      'section[data-sigil-id]>*,div[data-sigil-id]>*{margin:4px;vertical-align:middle}',
+      `${layoutHints} :is(section,div)[data-sigil-id]>*{margin:4px;vertical-align:middle}`,
       layoutGuideFrameCss,
-      'img[data-sigil-id]{display:inline-block;vertical-align:middle;max-width:100%;border-radius:4px}',
-      'section[data-sigil-id]:empty,div[data-sigil-id]:empty{min-height:64px;display:flex;align-items:center;justify-content:center}',
-      `section[data-sigil-id]:empty::before,div[data-sigil-id]:empty::before{content:${emptyContainerText};color:#94a3b8;font-size:12px;pointer-events:none}`,
+      `${layoutHints} img[data-sigil-id]{display:inline-block;vertical-align:middle;max-width:100%;border-radius:4px}`,
+      `${layoutHints} :is(section,div)[data-sigil-id]:empty{min-height:64px;display:flex;align-items:center;justify-content:center}`,
+      `${layoutHints} :is(section,div)[data-sigil-id]:empty::before{content:${emptyContainerText};color:#94a3b8;font-size:12px;pointer-events:none}`,
       /* hover：非選取時的輕描邊 */
       '[data-sigil-id][data-sigil-hover="1"]{outline:1.5px solid #818cf8!important;outline-offset:2px}',
       '[data-sigil-id][data-sigil-batch-selected="1"]{outline:2px dashed #4f46e5!important;outline-offset:2px}',
       /* 選取焦點 */
-      '[data-sigil-id][data-sigil-selected="1"]{outline:2px solid #4f46e5!important;outline-offset:2px;z-index:1}',
+      '[data-sigil-id][data-sigil-selected="1"]{outline:2px solid #4f46e5!important;outline-offset:2px}',
       ':is([data-sigil-selected="1"],[data-sigil-batch-selected="1"])[data-sigil-measured-bounds],picture:is([data-sigil-selected="1"],[data-sigil-batch-selected="1"]) > img[data-sigil-measured-bounds]{outline:2px solid #a21caf!important;outline-offset:2px}',
-      // Pinned table cells and captions keep their reader position while selected.
-      '[data-sigil-id][data-sigil-selected="1"]:not(div[data-table-block="v1"]>table>caption,div[data-table-block="v1"]>table>:is(thead,tbody)>tr>:is(td,th):first-child:not(:last-child)){position:relative}',
+      // Keep authored positioning on containers, pinned table cells and fixed headers.
+      `[data-sigil-id][data-sigil-selected="1"]:not(${flowContainerTags.join(',')},${DATA_TABLE_FIXED_HEADER_SELECTOR}){z-index:1}`,
+      `[data-sigil-id][data-sigil-selected="1"]:not(${flowContainerTags.join(',')},${DATA_TABLE_FIXED_HEADER_SELECTOR},div[data-table-block="v1"]>table>caption,div[data-table-block="v1"]>table>:is(thead,tbody)>tr>:is(td,th):first-child:not(:last-child)){position:relative}`,
       /* 編輯狀態 */
+      ':where(p[data-sigil-id][role="textbox"][contenteditable]:empty){min-block-size:1em}',
       // WebKit can discard an unselected space at a line wrap during replacement.
       '[data-sigil-editing-match]{white-space-collapse:preserve!important}',
-      'details[data-sigil-id]::details-content{content-visibility:visible;display:block}',
+      `${layoutHints} details[data-sigil-id]::details-content{content-visibility:visible;display:block}`,
       '[data-sigil-id][data-sigil-locked="1"]{outline:1px dashed #94a3b8!important;outline-offset:1px}',
       '[data-sigil-id][data-sigil-hidden="1"]{opacity:0.4!important}',
       '[data-sigil-layer-preview]:not([data-sigil-selected="1"]){outline:2px dashed #0f766e!important;outline-offset:-2px!important}',
       'body>[data-sigil-layer-preview]:not([data-sigil-selected="1"]){outline-style:solid!important}',
+      '[data-sigil-insertion-location]{outline:2px dashed #0f766e!important;outline-offset:2px!important}',
+      '@media(forced-colors:active){[data-sigil-insertion-location]{outline-color:Highlight!important}}',
+      '[data-sigil-layer-highlight]:not([data-sigil-selected],[data-sigil-batch-selected],[data-sigil-layer-preview]){outline:2px dashed #0891b2!important;outline-offset:2px!important}',
+      '@media(forced-colors:active){[data-sigil-layer-highlight]:not([data-sigil-selected],[data-sigil-batch-selected],[data-sigil-layer-preview]){outline-color:Highlight!important}}',
       canvasOverlapPreviewCss,
       canvasLayerBranchFrameCss,
       documentStyles.length ? '}' : '',
       INTERACTION_FEEDBACK_PREVIEW_CSS,
+      textHighlightCss(PAGE_TEXT_HIGHLIGHT),
     ].join('')
   }
 
@@ -4961,15 +6114,39 @@ export function createCanvas(
     return doc.querySelector(`[data-sigil-id="${escapeCssId(id)}"]`)
   }
 
+  function clearTextMatch(): void {
+    pageTextVisit?.document.defaultView?.CSS?.highlights?.delete(PAGE_TEXT_HIGHLIGHT)
+    pageTextVisit = undefined
+  }
+
+  function revealTextMatch({ match, document }: NonNullable<typeof pageTextVisit>): void {
+    const target = queryById(document, match.nodeId) as HTMLElement | null
+    if (!target || engine.getSelection() !== match.nodeId) return
+    const range = authoredMatchRange(target, match)
+    if (
+      !range ||
+      locateCanvasTextRange(container, iframe, target, range, 'entire') === 'unreachable'
+    )
+      return
+    const frame = document.defaultView
+    if (typeof frame?.Highlight === 'function')
+      frame.CSS?.highlights?.set(PAGE_TEXT_HIGHLIGHT, new frame.Highlight(range))
+  }
+
   let stepSource:
     | {
         root: ComponentNode
         id: string
-        source?: { node: ComponentNode; parent: ComponentNode; index: number }
+        source?: {
+          node: ComponentNode
+          parent: ComponentNode
+          index: number
+          edges: Partial<Record<-1 | 1, number>>
+        }
       }
     | undefined
 
-  function adjacentMove(direction: -1 | 1, layerId?: string) {
+  function selectionMove(direction: -1 | 1, layerId?: string, toEdge = false) {
     if (
       mode !== 'edit' ||
       editing ||
@@ -5002,14 +6179,22 @@ export function createCanvas(
           .slice(0, path.indexOf(node))
           .some((item) => item.shortcode || item.type === 'shortcode' || richText?.supports(item))
       ) {
-        stepSource.source = { node, parent, index: parent.children.indexOf(node) }
+        stepSource.source = { node, parent, index: parent.children.indexOf(node), edges: {} }
       }
     }
     const source = stepSource.source
     if (!source || source.index < 0) return
-    const index = source.index + direction
-    const neighbor = source.parent.children?.[index]
-    if (!neighbor || !isTransferableSibling(source.parent, neighbor)) return
+    const destination = () => {
+      let index = source.index
+      do {
+        const neighbor = source.parent.children?.[index + direction]
+        if (!neighbor || !isTransferableSibling(source.parent, neighbor)) break
+        index += direction
+      } while (toEdge)
+      return index
+    }
+    const index = toEdge ? (source.edges[direction] ??= destination()) : destination()
+    if (index === source.index) return
     const element = queryById(frame, source.node.id)
     const parent = element?.parentElement
     if (!element?.isConnected || !parent) return
@@ -5021,8 +6206,8 @@ export function createCanvas(
     return { root, id, parent: source.parent.id, component: source.node.id, index }
   }
 
-  function stepSelection(direction: -1 | 1, layerId?: string): boolean {
-    const step = adjacentMove(direction, layerId)
+  function moveSelectionInRange(direction: -1 | 1, layerId?: string, toEdge = false): boolean {
+    const step = selectionMove(direction, layerId, toEdge)
     if (!step) return false
     engine.move(step.component, step.parent, step.index)
     if (engine.getTree() === step.root) return false
@@ -5159,25 +6344,31 @@ export function createCanvas(
 
   function moveInPreview(direction: 'back' | 'forward' | number): boolean {
     if (mode !== 'preview' || sectionDialog || host.closest('[hidden],[inert]')) return false
-    clearPreviewLinkIssue()
+    clearPreviewLinkReview()
+    previewColorVision?.clearClippingReview()
     cancelPendingReveal?.()
     cancelPreviewSectionFocus()
     setPreviewPicking(false)
+    let restoredHeading: string | undefined
     function restoreSearch(source: Element | null, location?: PreviewSearchLocation) {
+      restoredHeading = source?.matches(headingSelector)
+        ? (source.getAttribute('data-sigil-id') ?? undefined)
+        : undefined
       const run = previewSearchRun
       let range = location?.range
       if (run) {
         const id = source?.closest('[data-sigil-id]')?.getAttribute('data-sigil-id')
         const candidates = location ? [] : run.results.filter((entry) => entry.id === id)
-        const index =
-          location?.query === run.query
-            ? run.indexOfHit(location)
-            : candidates.length === 1
-              ? run.results.indexOf(candidates[0]!)
-              : -1
+        const sameSearch =
+          location?.query === run.query && samePreviewTextMatching(location.matching, run.matching)
+        const index = sameSearch
+          ? run.indexOfHit(location)
+          : candidates.length === 1
+            ? run.results.indexOf(candidates[0]!)
+            : -1
         const result = run.results[index]
         const match = result && run.match(result)
-        if (location?.query === run.query) range = match?.range
+        if (sameSearch) range = match?.range
         // Keep the query available when Forward returns to a search result.
         setPreviewSearchRun({ ...run, index }, match)
       }
@@ -5190,9 +6381,12 @@ export function createCanvas(
         (anchor === end || previewSectionAvailable(end)) &&
         locateCanvasTextRange(container, iframe, anchor, savedRange, 'entire') !== 'unreachable'
     }
-    return typeof direction === 'number'
-      ? previewNavigation.go(direction, restoreSearch)
-      : previewNavigation[direction](restoreSearch)
+    const moved =
+      typeof direction === 'number'
+        ? previewNavigation.go(direction, restoreSearch)
+        : previewNavigation[direction](restoreSearch)
+    if (moved) pageMap?.rememberHeading(restoredHeading)
+    return moved
   }
 
   const headingSelector = ':is(h1,h2,h3,h4,h5,h6)[data-sigil-id]'
@@ -5355,6 +6549,49 @@ export function createCanvas(
       return target
   }
 
+  function readCanvasAnchors(doc: Document, followSelection: boolean) {
+    const concealed = new Map<Element, boolean>()
+    const targets = new Map(
+      Array.from(doc.querySelectorAll<HTMLElement>('[id][data-sigil-id]'), (target) => [
+        target.dataset.sigilId,
+        target,
+      ]),
+    )
+    const entries = collectSectionAnchorDestinations(engine.getTree(), {
+      i18n,
+      registry,
+      richText: listRichText ?? rendererRichText,
+    }).filter(({ id, anchor }) => {
+      const target = targets.get(id)
+      return (
+        target?.id === anchor &&
+        !target.closest('[data-sigil-hidden="1"]') &&
+        previewSectionAvailable(target, concealed)
+      )
+    })
+    return {
+      entries,
+      currentId: followSelection ? (engine.getSelection() ?? undefined) : undefined,
+    }
+  }
+
+  function sectionDestination(
+    doc: Document,
+    { id, anchor }: Pick<PreviewSectionSearchResult, 'id' | 'anchor'>,
+  ): HTMLElement | undefined {
+    if (anchor === undefined) return sectionTarget(doc, id)
+    const target = availablePreviewTarget(doc, id)
+    if (target?.id !== anchor || target.closest('[data-sigil-hidden="1"]')) return
+    const path = findComponentPath(engine.getTree(), id)
+    const node = path.at(-1)
+    if (
+      node &&
+      attribute(node, 'id') === anchor &&
+      !path.some((part) => isOpaqueComponent(part, { richText: listRichText ?? rendererRichText }))
+    )
+      return target
+  }
+
   function restoreSectionTrigger(trigger: HTMLElement) {
     if (
       trigger.isConnected &&
@@ -5500,6 +6737,157 @@ export function createCanvas(
     return !!pageMap || canNavigatePageMap()
   }
 
+  function editMapSourceHeading(doc: Document, selected: string | null, headingId?: string) {
+    if (headingId || !selected) return headingId
+    const target = sectionTarget(doc, selected)
+    if (target && getCanvasTargetVisibility(container, iframe, target) === 'visible')
+      return selected
+  }
+
+  function captureEditMapEntry(
+    position: CanvasNavigationPosition,
+    headingId?: string,
+  ): EditMapEntry {
+    const doc = position.doc
+    const selected = engine.getSelection()
+    const sourceHeading = editMapSourceHeading(doc, selected, headingId)
+    const source =
+      (sourceHeading && sectionTarget(doc, sourceHeading)) ||
+      (selected ? queryById(doc, selected) : null)
+    return {
+      position,
+      selected,
+      percent: readPagePosition(doc) ?? 0,
+      headingId: sourceHeading,
+      headingTitle: sourceHeading ? authoredHeadings().get(sourceHeading)?.title : undefined,
+      device,
+      frameWidth: doc.defaultView?.innerWidth ?? 0,
+      layoutRevision: editMapLayoutRevision,
+      restoreAnchor: captureCanvasViewportPosition(container, iframe, source, {
+        nearbyFallback: true,
+        preserveTextLine: true,
+      }),
+    }
+  }
+
+  function jumpFromEditMap(
+    doc: Document,
+    target: Element | null,
+    headingId: string | undefined,
+    visit: (beforeOpen: (element: Element) => void) => void,
+  ): void {
+    if (iframe.contentDocument !== doc || mode !== 'edit') return
+    const selected = engine.getSelection()
+    const source = selected ? queryById(doc, selected) : null
+    const capture = captureCanvasNavigationPosition(container, iframe, source, target)
+    if (!capture) return
+    const entry = captureEditMapEntry(capture.position, headingId)
+    const history = (editMapHistory ??= { back: [], forward: [] })
+    visit(capture.beforeOpen)
+    if (history !== editMapHistory || (selected === engine.getSelection() && !capture.moved()))
+      return
+    history.forward.length = 0
+    history.back.push(entry)
+    if (history.back.length > 30) history.back.shift()
+  }
+
+  function canVisitEditMapPosition(doc: Document, direction: PageMapDirection): boolean {
+    return (
+      mode === 'edit' &&
+      iframe.contentDocument === doc &&
+      !!doc.defaultView &&
+      editMapHistory?.[direction].at(-1)?.position.doc === doc
+    )
+  }
+
+  function editMapViewportChanged(entry: EditMapEntry, doc: Document): boolean {
+    return entry.device !== device || entry.frameWidth !== doc.defaultView?.innerWidth
+  }
+
+  function editMapTargetVisible(doc: Document, id: string): boolean {
+    const element = queryById(doc, id)
+    return (
+      !!element && !element.closest('[data-sigil-hidden="1"]') && previewSectionAvailable(element)
+    )
+  }
+
+  function editMapTargetHidden(entry: EditMapEntry, doc: Document): boolean {
+    const id = entry.headingId ?? entry.selected
+    return !!id && editMapViewportChanged(entry, doc) && !editMapTargetVisible(doc, id)
+  }
+
+  function visitEditMapPosition(
+    doc: Document,
+    direction: PageMapDirection,
+    headingId?: string,
+    settle = true,
+  ) {
+    const history = editMapHistory
+    if (!history || !canNavigatePageMap() || !canVisitEditMapPosition(doc, direction)) return false
+    const previous = history[direction].pop()!
+    cancelPendingReveal?.()
+    const selected = engine.getSelection()
+    history[direction === 'back' ? 'forward' : 'back'].push(
+      captureEditMapEntry(recaptureCanvasNavigationPosition(previous.position), headingId),
+    )
+    const viewportChanged = editMapViewportChanged(previous, doc)
+    const selection =
+      viewportChanged && previous.selected && !editMapTargetVisible(doc, previous.selected)
+        ? null
+        : previous.selected
+    const hiddenTarget = editMapTargetHidden(previous, doc)
+    if (selected !== selection) engine.select(selection)
+    if (editMapHistory !== history) return false
+    const layoutRevision = editMapLayoutRevision
+    const restore = () => {
+      restoreCanvasNavigationPosition(previous.position)
+      if (!viewportChanged && previous.layoutRevision === layoutRevision) return
+      if (previous.restoreAnchor && !hiddenTarget) previous.restoreAnchor()
+      else {
+        const scroll = pageScroll(doc)
+        scroll?.frame.scrollTo({
+          top: Math.round((scroll.distance * previous.percent) / 100),
+          left: scroll.frame.scrollX,
+          behavior: 'instant',
+        })
+      }
+    }
+    const restoredHeading =
+      !hiddenTarget && previous.headingId && sectionTarget(doc, previous.headingId)
+        ? previous.headingId
+        : null
+    restore()
+    if (settle) {
+      // Selection controls can change the iframe height, especially in compact editing.
+      revealAfterLayout(() => {
+        if (
+          editMapHistory !== history ||
+          editMapLayoutRevision !== layoutRevision ||
+          engine.getSelection() !== selection
+        )
+          return
+        restore()
+        pageMap?.rememberHeading(restoredHeading)
+      }, true)
+    }
+    return restoredHeading
+  }
+
+  function visitEditMapHistory(doc: Document, step: number, fromId?: string) {
+    const direction = step < 0 ? 'back' : 'forward'
+    const count = Math.abs(step)
+    if (!Number.isInteger(count) || count < 1 || count > (editMapHistory?.[direction].length ?? 0))
+      return false
+    let restored = fromId ?? null
+    // Replay adjacent jumps so each one restores its scrollports and disclosures.
+    for (let index = 0; index < count; index++) {
+      const next = visitEditMapPosition(doc, direction, restored ?? undefined, index === count - 1)
+      if (next === false) return false
+      restored = next
+    }
+    return restored
+  }
+
   function togglePageMap(trigger: HTMLElement): boolean {
     if (pageMap) {
       pageMap.close(false)
@@ -5510,57 +6898,6 @@ export function createCanvas(
       return false
     let headingPicker: typeof sectionDialog
     let headingQuery = ''
-    let origin:
-      | {
-          position: CanvasNavigationPosition
-          selected: string | null
-          tree: ComponentNode
-          device: CanvasDevice
-          viewportWidth: number | null
-          frameHeight: number | null
-          zoom: CanvasZoom
-        }
-      | undefined
-
-    function jumpFromEdit(
-      doc: Document,
-      target: Element | null,
-      visit: (beforeOpen: (element: Element) => void) => void,
-    ) {
-      if (iframe.contentDocument !== doc) return
-      const selected = engine.getSelection()
-      const tree = engine.getTree()
-      const source = selected ? queryById(doc, selected) : null
-      const capture = captureCanvasNavigationPosition(container, iframe, source, target)
-      if (!capture) return
-      visit(capture.beforeOpen)
-      if (selected !== engine.getSelection() || capture.moved()) {
-        origin = {
-          position: capture.position,
-          selected,
-          tree,
-          device,
-          viewportWidth,
-          frameHeight: comparedEditingHeight,
-          zoom: editingZoom,
-        }
-      }
-    }
-
-    function getReturnPosition(doc: Document) {
-      if (
-        origin &&
-        (origin.position.doc !== doc ||
-          mode !== 'edit' ||
-          origin.tree !== engine.getTree() ||
-          origin.device !== device ||
-          origin.viewportWidth !== viewportWidth ||
-          origin.frameHeight !== comparedEditingHeight ||
-          origin.zoom !== editingZoom)
-      )
-        origin = undefined
-      return canNavigatePageMap() ? origin : undefined
-    }
 
     pageMap = openCanvasPageMap({
       mount: opts?.selectionToolbarContainer ?? host,
@@ -5572,12 +6909,33 @@ export function createCanvas(
           target,
           laidOut: closedCanvasDisclosures(target).next().done === true,
         })),
-      jump(doc, percent) {
+      jump(doc, percent, fromId) {
         if (!canNavigatePageMap()) return
-        if (mode === 'preview') jumpToPagePosition(doc, percent)
-        else jumpFromEdit(doc, null, () => jumpToPagePosition(doc, percent))
+        if (mode === 'preview')
+          jumpToPagePosition(doc, percent, (fromId && sectionTarget(doc, fromId)) || null)
+        else jumpFromEditMap(doc, null, fromId, () => jumpToPagePosition(doc, percent))
       },
-      openHeadings(doc, opener) {
+      jumpToSection(doc, entry, fromId) {
+        if (!canNavigatePageMap() || iframe.contentDocument !== doc) return false
+        const target = sectionDestination(doc, entry)
+        if (!target) return false
+        const { id } = entry
+        if (mode === 'preview') {
+          cancelPendingReveal?.()
+          const from = (fromId && sectionTarget(doc, fromId)) || null
+          const jumped = jumpToPreviewTarget(target, undefined, from)
+          if (jumped) clearPreviewSearch()
+          return jumped
+        }
+        jumpFromEditMap(doc, target, fromId, (beforeOpen) => {
+          openCanvasDisclosures(target, beforeOpen)
+          if (engine.getSelection() !== id) engine.select(id)
+          selectionToolbar.revealSelection({ revealEntire: true })
+          revealSectionSelection(id, false)
+        })
+        return engine.getSelection() === id
+      },
+      openHeadings(doc, opener, view) {
         if (!canNavigatePageMap() || iframe.contentDocument !== doc) return
         const openedMode = mode
         const rootId = engine.getTree().id
@@ -5587,7 +6945,19 @@ export function createCanvas(
           mode === openedMode &&
           iframe.contentDocument === doc &&
           engine.getTree().id === rootId
-        sectionDialog = headingPicker = openPreviewSectionsDialog<string>({
+        function historyPositions() {
+          if (!sameContext() || !editMapHistory) return []
+          const headings = authoredHeadings()
+          return navigationHistoryPositions(editMapHistory).map(({ step, entry }) => ({
+            step,
+            name: (entry.headingId && headings.get(entry.headingId)?.title) || entry.headingTitle,
+            percent: entry.percent,
+            hiddenInCurrentLayout: editMapTargetHidden(entry, doc),
+          }))
+        }
+        sectionDialog = headingPicker = openPreviewSectionsDialog<
+          Pick<PreviewSectionSearchResult, 'id' | 'anchor'> | number
+        >({
           trigger: opener,
           i18n,
           editing: openedMode === 'edit',
@@ -5596,40 +6966,54 @@ export function createCanvas(
             sameContext()
               ? readCanvasSections(doc, readingElements, openedMode === 'edit')
               : { entries: [] },
-          jump: (id) => (sameContext() && sectionTarget(doc, id) ? id : undefined),
-          onClose(query, id) {
+          anchors: () =>
+            sameContext() ? readCanvasAnchors(doc, openedMode === 'edit') : { entries: [] },
+          history:
+            openedMode === 'edit'
+              ? {
+                  initialOpen: view.showHistory,
+                  read: historyPositions,
+                  jump: (step) =>
+                    historyPositions().some((entry) => entry.step === step) ? step : undefined,
+                }
+              : undefined,
+          jump: (_id, entry) =>
+            sameContext() && sectionDestination(doc, entry) ? entry : undefined,
+          onClose(query, destination) {
             sectionDialog = headingPicker = undefined
             headingQuery = query
             if (!pageMap) return
-            const target = id && sameContext() && canNavigatePageMap() && sectionTarget(doc, id)
-            if (id && target) {
-              if (openedMode === 'preview') {
-                cancelPendingReveal?.()
-                if (jumpToPreviewTarget(target, undefined, null)) clearPreviewSearch()
-              } else {
-                jumpFromEdit(doc, target, (beforeOpen) => {
-                  openCanvasDisclosures(target, beforeOpen)
-                  if (engine.getSelection() !== id) engine.select(id)
-                  selectionToolbar.revealSelection({ revealEntire: true })
-                  revealSectionSelection(id, false)
-                })
+            if (destination !== undefined && sameContext()) {
+              if (typeof destination === 'object') pageMap.visitSection(destination)
+              else {
+                const restored = visitEditMapHistory(doc, destination, view.fromId)
+                if (restored !== false) pageMap?.rememberHeading(restored)
               }
             }
             restoreSectionTrigger(opener)
+            if (opener.ownerDocument.activeElement !== opener) pageMap?.focusMapControl()
             pageMap?.refresh()
           },
         })
       },
-      canReturnToPosition: (doc) => !!getReturnPosition(doc),
-      returnToPosition(doc) {
-        const previous = getReturnPosition(doc)
-        if (!previous) return false
-        origin = undefined
-        cancelPendingReveal?.()
-        if (engine.getSelection() !== previous.selected) engine.select(previous.selected)
-        restoreCanvasNavigationPosition(previous.position)
-        return true
+      showBookmarks: () => mode === 'edit',
+      openBookmarks(doc, opener, fromId) {
+        if (mode !== 'edit' || !canNavigatePageMap() || iframe.contentDocument !== doc) return
+        openPreviewSections(opener, { scope: 'bookmarks', editMap: { fromId } })
+        headingPicker = sectionDialog
       },
+      canSearchChapter: () => mode === 'edit' && !!opts?.onFindAndReplaceFromMap,
+      searchChapter(doc, id, opener) {
+        if (
+          mode === 'edit' &&
+          canNavigatePageMap() &&
+          iframe.contentDocument === doc &&
+          sectionTarget(doc, id)
+        )
+          opts?.onFindAndReplaceFromMap?.(id, opener)
+      },
+      canVisitPosition: canVisitEditMapPosition,
+      visitPosition: visitEditMapPosition,
       onClose(restoreFocus) {
         pageMap = undefined
         headingPicker?.close()
@@ -5665,17 +7049,21 @@ export function createCanvas(
         mode === 'edit' && iframe.contentDocument === openedIn
           ? readCanvasSections(openedIn, readingElements, true)
           : { entries: [] },
+      anchors: () =>
+        mode === 'edit' && iframe.contentDocument === openedIn
+          ? readCanvasAnchors(openedIn, true)
+          : { entries: [] },
       position: {
         read: () => readPagePosition(openedIn),
         jump: (percent) => {
           if (canSelectSectionInEdit() && jumpToPagePosition(openedIn, percent)) return 'position'
         },
       },
-      jump(id) {
+      jump(id, entry) {
         if (
           !canSelectSectionInEdit() ||
           iframe.contentDocument !== openedIn ||
-          !sectionTarget(openedIn, id)
+          !sectionDestination(openedIn, entry)
         )
           return
         if (engine.getSelection() !== id) engine.select(id)
@@ -5712,11 +7100,12 @@ export function createCanvas(
       trigger.closest('[hidden],[inert]')
     )
       return
-    clearPreviewLinkIssue()
+    clearPreviewLinkReview()
     clearPreviewSearch()
     setPreviewPicking(false)
     cancelPendingReveal?.()
     cancelPreviewSectionFocus()
+    const auditRootId = engine.getTree().id
 
     function editableFocusId(target: HTMLElement): string | undefined {
       const doc = iframe.contentDocument
@@ -5732,6 +7121,26 @@ export function createCanvas(
       ) {
         return id
       }
+    }
+
+    function editableFocusPriority(target: HTMLElement) {
+      if (
+        target.tabIndex <= 0 ||
+        target.matches(':disabled') ||
+        !target.getClientRects().length ||
+        !previewSectionAvailable(target)
+      )
+        return
+      const id = editableFocusId(target)
+      const tree = engine.getTree()
+      if (!id || tree.id !== auditRootId || queryById(target.ownerDocument, id) !== target) return
+      const node = findNode(tree, id)
+      if (!node || isOpaqueComponent(node, { richText: listRichText ?? rendererRichText })) return
+      const keys = Object.keys(node.attributes ?? {}).filter(
+        (key) => key.toLowerCase() === 'tabindex',
+      )
+      const key = keys.length === 1 ? keys[0] : undefined
+      if (key && node.attributes?.[key] === target.getAttribute('tabindex')) return { id, key }
     }
 
     focusAudit = openPreviewFocusAudit({
@@ -5755,6 +7164,16 @@ export function createCanvas(
         return revealCanvasTarget(container, iframe, target, 'reveal-readable') !== 'unreachable'
       },
       editableTargetId: editableFocusId,
+      canResetPriority: (target) => !!editableFocusPriority(target),
+      resetPriority(target) {
+        const edit = editableFocusPriority(target)
+        if (!edit) return
+        engine.update(edit.id, { attributes: { [edit.key]: '0' } })
+        const doc = iframe.contentDocument
+        const updated = doc === target.ownerDocument ? queryById(doc, edit.id) : undefined
+        if (updated && 'tabIndex' in updated && updated.tabIndex === 0)
+          return updated as HTMLElement
+      },
       findComponentTarget(id) {
         const doc = iframe.contentDocument
         const target = doc && queryById(doc, id)
@@ -5996,9 +7415,13 @@ export function createCanvas(
       trigger,
       editedId: editedResult.id,
       editedHit,
-      result: (run?.query === query ? run.results[run.index] : undefined) ?? editedHit,
+      result:
+        (run?.query === query && samePreviewTextMatching(run.matching, previewTextMatching)
+          ? run.results[run.index]
+          : undefined) ?? editedHit,
       query,
       textScope: previewSectionTextScope,
+      matching: previewTextMatching,
     }
   }
 
@@ -6152,6 +7575,7 @@ export function createCanvas(
     clearPreviewSectionEdit()
     previewSectionQuery = visit.query
     previewSectionTextScope = visit.textScope
+    previewTextMatching = visit.matching
     const restore = openPreviewAtVisit(visit)
     if (!restore) return
     restore()
@@ -6215,8 +7639,22 @@ export function createCanvas(
     )
       return
     clearPreviewPickEdit()
+    if (visit.clipping) previewHeight = visit.clipping.height
     const restore = openPreviewAtVisit(visit)
     if (!restore) return
+    if (visit.clipping) {
+      previewColorVision?.restore(visit.clipping.simulation)
+      restore()
+      revealAfterLayout(() => {
+        restore()
+        revealAfterLayout(() => {
+          if (mode !== 'preview' || !samePreviewDocument(visit)) return
+          restore()
+          previewColorVision?.reviewClipping(visit.id)
+        })
+      })
+      return
+    }
     restore()
     const target = queryById(
       visit.position.doc,
@@ -6320,6 +7758,7 @@ export function createCanvas(
     query: string,
     results: readonly PreviewSectionSearchResult[],
     index: number,
+    matching: PreviewTextMatching = {},
   ): PreviewSearchRun {
     const rootId = engine.getTree().id
     function target(id: string) {
@@ -6330,6 +7769,7 @@ export function createCanvas(
       trigger,
       scope: text ? 'page-text' : 'headings',
       query,
+      matching,
       results,
       index,
       indexOfHit({ result, range }) {
@@ -6353,14 +7793,14 @@ export function createCanvas(
       },
       match(result) {
         const destination = target(result.id)
-        if (destination) return text?.locateMatch(destination, result, query)
+        if (destination) return text?.locateMatch(destination, result, query, matching)
       },
       jump(result, from, match) {
         const destination = target(result.id)
         if (!destination) return
         const state = {
-          source: { query, ...from },
-          destination: { query, result, range: match?.range },
+          source: { query, matching, ...from },
+          destination: { query, matching, result, range: match?.range },
         }
         if (jumpToPreviewTarget(destination, match, target(from.result.id) ?? null, state))
           return destination
@@ -6396,9 +7836,17 @@ export function createCanvas(
               ? readPreviewText(doc, engine.getTree(), device, listRichText)
               : undefined
           const results = text
-            ? findPreviewTextMatches(text.entries, run.query)
+            ? findPreviewTextMatches(text.entries, run.query, run.matching)
             : readCanvasSections(doc, new Set(), false).entries
-          const next = buildPreviewSearchRun(doc, text, run.trigger, run.query, results, -1)
+          const next = buildPreviewSearchRun(
+            doc,
+            text,
+            run.trigger,
+            run.query,
+            results,
+            -1,
+            run.matching,
+          )
           if (preferred) {
             next.index = next.indexOfHit(preferred)
             if (next.index < 0 && results.length)
@@ -6532,27 +7980,32 @@ export function createCanvas(
       scope,
       returnTo,
       currentHeadingId,
+      editMap,
     }: {
       searchTrigger?: HTMLElement
       resume?: Pick<PreviewSectionEdit, 'editedId' | 'editedHit' | 'result'>
       scope?: 'headings' | 'page-text' | 'bookmarks'
       returnTo?: HTMLElement
       currentHeadingId?: string
+      editMap?: { fromId?: string }
     } = {},
   ): void {
     const openedIn = iframe.contentDocument
+    const openedMode = mode
+    const bookmarkMap =
+      openedMode === 'edit' && scope === 'bookmarks' && editMap ? pageMap : undefined
     if (
-      mode !== 'preview' ||
+      (openedMode !== 'preview' && !bookmarkMap) ||
       sectionDialog ||
       !openedIn ||
       !trigger.isConnected ||
       trigger.closest('[hidden],[inert]')
     )
       return
-    clearPreviewLinkIssue()
+    clearPreviewLinkReview()
     focusAudit?.close()
     cancelPreviewSectionFocus()
-    setPreviewPicking(false)
+    if (!bookmarkMap) setPreviewPicking(false)
     const active = openedIn.activeElement
     const origin =
       active && active !== openedIn.body && active !== openedIn.documentElement ? active : null
@@ -6563,6 +8016,7 @@ export function createCanvas(
       readingBookmarks?.items.destroy()
       readingBookmarks = {
         rootId,
+        view: { query: '', order: 'recent', review: 'all' },
         items: createReadingBookmarks(
           host.ownerDocument.defaultView,
           opts?.readingBookmarkStorageKey,
@@ -6577,14 +8031,31 @@ export function createCanvas(
 
     function reviewingSamePage() {
       return (
-        mode === 'preview' && iframe.contentDocument === openedIn && engine.getTree().id === rootId
+        mode === openedMode &&
+        iframe.contentDocument === openedIn &&
+        engine.getTree().id === rootId &&
+        (!bookmarkMap || pageMap === bookmarkMap)
       )
+    }
+
+    function bookmarkVisible(element: Element) {
+      return !bookmarkMap || !element.closest('[data-sigil-hidden="1"]')
+    }
+
+    function findBookmarkTarget(doc: Document, id: string | null) {
+      const element = availablePreviewTarget(doc, id)
+      if (element && bookmarkVisible(element)) return element
     }
 
     function currentReadingPosition(): ReadingPosition | undefined {
       if (!openedIn || !reviewingSamePage()) return
-      const element = [...readingElements].find(
-        (candidate) => getCanvasTargetVisibility(container, iframe, candidate) === 'visible',
+      const selectedId = bookmarkMap ? engine.getSelection() : null
+      const selection = selectedId === rootId ? undefined : findBookmarkTarget(openedIn, selectedId)
+      const candidates = selection ? [selection, ...readingElements] : readingElements
+      const element = [...candidates].find(
+        (candidate) =>
+          bookmarkVisible(candidate) &&
+          getCanvasTargetVisibility(container, iframe, candidate) === 'visible',
       )
       const componentId = element?.getAttribute('data-sigil-id') ?? null
       const percent = readPagePosition(openedIn)
@@ -6627,9 +8098,12 @@ export function createCanvas(
 
     type ReadingDestination = { target: HTMLElement } | 'position'
     type BookmarkEditDestination = { editBookmark: string }
+    type BookmarkViewportDestination = { viewportBookmark: string }
+    type EditMapBookmarkDestination = { mapBookmark: string }
 
     function canEditBookmarkedComponent(tree: ComponentNode, id: string | null) {
       return (
+        openedMode === 'preview' &&
         !!searchNavigation &&
         !!id &&
         id !== rootId &&
@@ -6655,6 +8129,42 @@ export function createCanvas(
         openCanvasDisclosures(target, beforeOpen)
         return revealCanvasTarget(container, iframe, target, 'reveal-entire') !== 'unreachable'
       })
+    }
+
+    function jumpToBookmark(entry: ReadingBookmark): ReadingDestination | undefined {
+      if (!openedIn) return
+      const target = availablePreviewTarget(openedIn, entry.componentId)
+      if (target && jumpToBookmarkedComponent(entry, target)) return { target }
+      if (jumpToPagePosition(openedIn, entry.percent, origin) || !pageScroll(openedIn))
+        return 'position'
+    }
+
+    function jumpFromBookmarkMap(key: string) {
+      if (!bookmarkMap || !openedIn || !reviewingSamePage() || !canNavigatePageMap()) return
+      const entry = bookmarks.list().find((bookmark) => bookmark.key === key)
+      if (!entry) return
+      const id = entry.componentId
+      const target = findBookmarkTarget(openedIn, id)
+      let heading: string | undefined
+      jumpFromEditMap(openedIn, target ?? null, editMap?.fromId, (beforeOpen) => {
+        if (
+          !id ||
+          !target ||
+          !revealPreviewSearchTarget(target, bookmarkedText(target, entry.text), beforeOpen)
+        ) {
+          jumpToPagePosition(openedIn, entry.percent)
+          return
+        }
+        if (engine.getSelection() !== id) engine.select(id)
+        if (engine.getSelection() !== id) return
+        if (sectionTarget(openedIn, id)) heading = id
+        revealAfterLayout(() => {
+          if (!reviewingSamePage() || engine.getSelection() !== id) return
+          const current = findBookmarkTarget(openedIn, id)
+          if (current) revealPreviewSearchTarget(current, bookmarkedText(current, entry.text))
+        }, true)
+      })
+      if (reviewingSamePage()) bookmarkMap.rememberHeading(heading)
     }
 
     function editBookmarkedComponent(key: string): boolean {
@@ -6694,8 +8204,10 @@ export function createCanvas(
 
     const bookmarkActions: PreviewBookmarks & {
       jump(key: string): ReadingDestination | undefined
+      jumpAtSavedViewport(key: string): BookmarkViewportDestination | undefined
       edit(key: string): BookmarkEditDestination | undefined
     } = {
+      view: readingBookmarks.view,
       read() {
         if (!reviewingSamePage())
           return { entries: [], currentAvailable: false, currentSaved: false }
@@ -6705,13 +8217,20 @@ export function createCanvas(
         return {
           entries: saved.map<PreviewBookmark>((entry) => {
             const node = entry.componentId ? findNode(tree, entry.componentId) : null
-            const target = availablePreviewTarget(openedIn, entry.componentId)
+            const target = findBookmarkTarget(openedIn, entry.componentId)
             return {
               key: entry.key,
+              pinnedAt: entry.pinnedAt,
               title: node ? componentDisplayName(node, { i18n, richText }) : undefined,
               excerpt: entry.text?.quote.replace(/\s+/gu, ' '),
               name: entry.name,
+              note: entry.note,
+              completed: entry.completed,
               percent: entry.percent,
+              viewportLabel:
+                !bookmarkMap && entry.viewport
+                  ? `${deviceLabel(entry.viewport.device, i18n)} · ${formatViewportSize(entry.viewport.width, entry.viewport.height)}`
+                  : undefined,
               editable: !!target && canEditBookmarkedComponent(tree, entry.componentId),
               fallback: target
                 ? entry.text && !bookmarkedText(target, entry.text)
@@ -6726,13 +8245,20 @@ export function createCanvas(
       },
       toggleCurrent() {
         const current = currentReadingPosition()
-        if (current) bookmarks.toggle(current)
+        if (!current) return
+        const width = openedIn.defaultView?.innerWidth
+        bookmarks.toggle(
+          current,
+          width && isViewportWidth(width)
+            ? { device, width, height: bookmarkMap ? null : previewHeight }
+            : undefined,
+        )
       },
       remove(key) {
         if (reviewingSamePage()) bookmarks.remove(key)
       },
-      rename(key, name) {
-        return reviewingSamePage() && bookmarks.rename(key, name)
+      updateDetails(key, previous, draft) {
+        return reviewingSamePage() ? bookmarks.updateDetails(key, previous, draft) : 'unavailable'
       },
       edit(key) {
         if (editableBookmark(key)) return { editBookmark: key }
@@ -6740,11 +8266,14 @@ export function createCanvas(
       jump(key) {
         if (!reviewingSamePage()) return
         const entry = bookmarks.list().find((bookmark) => bookmark.key === key)
-        if (!entry) return
-        const target = availablePreviewTarget(openedIn, entry.componentId)
-        if (target && jumpToBookmarkedComponent(entry, target)) return { target }
-        if (jumpToPagePosition(openedIn, entry.percent, origin) || !pageScroll(openedIn))
-          return 'position'
+        if (entry) return jumpToBookmark(entry)
+      },
+      jumpAtSavedViewport(key) {
+        if (
+          reviewingSamePage() &&
+          bookmarks.list().some((entry) => entry.key === key && entry.viewport)
+        )
+          return { viewportBookmark: key }
       },
     }
     function returnFocus(destination?: ReadingDestination) {
@@ -6754,9 +8283,48 @@ export function createCanvas(
       }
       restoreSectionTrigger(trigger.closest('[hidden],[inert]') ? searchTrigger : trigger)
     }
-    function finishJump(destination?: ReadingDestination | BookmarkEditDestination) {
+    function jumpAtBookmarkViewport(key: string) {
+      const entry = bookmarks.list().find((bookmark) => bookmark.key === key)
+      if (!entry?.viewport || !reviewingSamePage()) return returnFocus()
+      const { device: savedDevice, width, height } = entry.viewport
+      if (device === savedDevice && viewportWidth === width && previewHeight === height) {
+        finishJump(jumpToBookmark(entry))
+        return
+      }
+      viewportResize?.cancel()
+      applyViewport(savedDevice, width, null, false, { height, zoom: previewZoom })
+      // The iframe can receive its new media-query layout one frame after the host resizes.
+      revealAfterLayout(() =>
+        revealAfterLayout(() => {
+          if (
+            reviewingSamePage() &&
+            device === savedDevice &&
+            viewportWidth === width &&
+            previewHeight === height &&
+            !host.closest('[hidden],[inert]')
+          )
+            finishJump(jumpToBookmark(entry))
+        }),
+      )
+    }
+    function finishJump(
+      destination?:
+        | ReadingDestination
+        | BookmarkEditDestination
+        | BookmarkViewportDestination
+        | EditMapBookmarkDestination,
+    ) {
+      if (destination && destination !== 'position' && 'mapBookmark' in destination) {
+        jumpFromBookmarkMap(destination.mapBookmark)
+        returnFocus()
+        return
+      }
       if (destination && destination !== 'position' && 'editBookmark' in destination) {
         if (!editBookmarkedComponent(destination.editBookmark)) returnFocus()
+        return
+      }
+      if (destination && destination !== 'position' && 'viewportBookmark' in destination) {
+        jumpAtBookmarkViewport(destination.viewportBookmark)
         return
       }
       const target = destination === 'position' ? undefined : destination?.target
@@ -6765,12 +8333,23 @@ export function createCanvas(
     }
 
     if (scope === 'bookmarks') {
-      sectionDialog = openPreviewBookmarksDialog<ReadingDestination | BookmarkEditDestination>({
+      sectionDialog = openPreviewBookmarksDialog<
+        | ReadingDestination
+        | BookmarkEditDestination
+        | BookmarkViewportDestination
+        | EditMapBookmarkDestination
+      >({
         trigger,
         i18n,
         bookmarks: bookmarkActions,
-        jump: bookmarkActions.jump,
-        edit: bookmarkActions.edit,
+        jump: bookmarkMap
+          ? (key) =>
+              reviewingSamePage() && bookmarks.list().some((entry) => entry.key === key)
+                ? { mapBookmark: key }
+                : undefined
+          : bookmarkActions.jump,
+        jumpAtSavedViewport: bookmarkMap ? undefined : bookmarkActions.jumpAtSavedViewport,
+        edit: bookmarkMap ? undefined : bookmarkActions.edit,
         onClose(destination) {
           sectionDialog = undefined
           if (destination) clearPreviewSearch()
@@ -6786,7 +8365,7 @@ export function createCanvas(
       query: string,
       matches: readonly PreviewSectionSearchResult[],
     ): PreviewSearchRun | undefined {
-      if (!openedIn || !searchNavigation) return
+      if (!openedIn || !searchNavigation || result.anchor !== undefined) return
       if (!previewSectionTextScope) {
         const index = headings.findIndex(({ id }) => id === result.id)
         if (index >= 0)
@@ -6797,14 +8376,22 @@ export function createCanvas(
       const key = sectionResultKey(result)
       const index = matches.findIndex((entry) => sectionResultKey(entry) === key)
       if (index === -1) return
-      return buildPreviewSearchRun(openedIn, pageText, searchTrigger, query, matches, index)
+      return buildPreviewSearchRun(
+        openedIn,
+        pageText,
+        searchTrigger,
+        query,
+        matches,
+        index,
+        previewTextMatching,
+      )
     }
 
-    function searchTarget(id: string): HTMLElement | undefined {
+    function searchTarget(id: string, anchor?: string): HTMLElement | undefined {
       if (!openedIn || !reviewingSamePage()) return
       return previewSectionTextScope
         ? availablePreviewTarget(openedIn, id)
-        : sectionTarget(openedIn, id)
+        : sectionDestination(openedIn, { id, anchor })
     }
 
     function editableTarget(id: string): HTMLElement | undefined {
@@ -6832,7 +8419,11 @@ export function createCanvas(
         device,
         listRichText,
       )
-      const matches = findPreviewTextMatches(pageText.entries, previewSectionQuery)
+      const matches = findPreviewTextMatches(
+        pageText.entries,
+        previewSectionQuery,
+        previewTextMatching,
+      )
       const result = restoreSearchHit(matches, priorResult)
       if (result) setPreviewSearchRun(createSearchRun(result, previewSectionQuery, matches))
       else if (!matches.length) {
@@ -6843,6 +8434,7 @@ export function createCanvas(
           previewSectionQuery,
           [],
           -1,
+          previewTextMatching,
         )
         run.preferred = { result: priorResult }
         setPreviewSearchRun(run)
@@ -6857,6 +8449,7 @@ export function createCanvas(
       | { historyStep: number }
       | { replaceText: PreviewSectionEdit }
       | BookmarkEditDestination
+      | BookmarkViewportDestination
       | 'position'
     >({
       trigger,
@@ -6877,8 +8470,13 @@ export function createCanvas(
           currentId: resume?.editedId ?? currentHeadingId ?? sections.currentId,
         }
       },
+      anchors: () => (reviewingSamePage() ? readCanvasAnchors(openedIn, false) : { entries: [] }),
       pageText: {
         active: previewSectionTextScope,
+        matching: previewTextMatching,
+        onMatchingChange(matching) {
+          previewTextMatching = matching
+        },
         read() {
           pageText = reviewingSamePage()
             ? (preparedPageText ??
@@ -6910,11 +8508,20 @@ export function createCanvas(
               if (!visit) return
               const run = previewSearchRun
               const result =
-                run?.scope === 'page-text' && run.query === query
+                run?.scope === 'page-text' &&
+                run.query === query &&
+                samePreviewTextMatching(run.matching, previewTextMatching)
                   ? (run.results[run.index] ?? run.preferred?.result)
                   : undefined
               return {
-                replaceText: { ...visit, trigger: searchTrigger, query, result, textScope: true },
+                replaceText: {
+                  ...visit,
+                  trigger: searchTrigger,
+                  query,
+                  result,
+                  textScope: true,
+                  matching: previewTextMatching,
+                },
               }
             }
           : undefined,
@@ -6957,7 +8564,7 @@ export function createCanvas(
         },
       },
       jump(id, entry, query, matches) {
-        const target = searchTarget(id)
+        const target = searchTarget(id, entry.anchor)
         if (!target) return
         const previous = previewSearchRun
         const run = createSearchRun(entry, query, matches)
@@ -6967,9 +8574,14 @@ export function createCanvas(
           ? {
               source:
                 previous && previousResult
-                  ? { query: previous.query, result: previousResult, range: previewSearchRange }
+                  ? {
+                      query: previous.query,
+                      matching: previous.matching,
+                      result: previousResult,
+                      range: previewSearchRange,
+                    }
                   : undefined,
-              destination: { query, result: entry, range: match?.range },
+              destination: { query, matching: run.matching, result: entry, range: match?.range },
             }
           : undefined
         setPreviewSearchRun(run, match)
@@ -6994,7 +8606,7 @@ export function createCanvas(
           if (!samePreviewDocument(visit)) return
           previewSectionEdit = visit
           searchNavigation?.showEditReturn('search')
-          opts?.onFindAndReplaceFromPreview?.(query)
+          opts?.onFindAndReplaceFromPreview?.(query, visit.matching)
           return
         }
         if (destination && destination !== 'position' && 'editId' in destination) {
@@ -7021,7 +8633,9 @@ export function createCanvas(
         }
         const run = previewSearchRun
         const sameScope = previewSectionTextScope
-          ? run?.scope === 'page-text' && run.query === query
+          ? run?.scope === 'page-text' &&
+            run.query === query &&
+            samePreviewTextMatching(run.matching, previewTextMatching)
           : run?.scope === 'headings'
         if (
           (destination && (typeof destination !== 'object' || !('search' in destination))) ||
@@ -7150,11 +8764,74 @@ export function createCanvas(
   }
   if (showChrome) host.addEventListener('keydown', onPreviewEscape)
 
-  function clearPreviewLinkIssue(): void {
-    if (!previewLinkIssue && !previewLinkDeviceVisit) return
-    previewLinkIssue = undefined
+  function clearPreviewLinkReview(): void {
+    if (!previewLinkReview && !previewLinkDeviceVisit) return
+    previewLinkLookup?.abort()
+    previewLinkLookup = undefined
+    catalogLinkPreview?.close(false)
+    previewLinkReview = undefined
     previewLinkDeviceVisit = undefined
     previewLinkNotice.show()
+  }
+
+  function locatePreviewClipping(target: Element): boolean {
+    if (mode !== 'preview' || picker.active() || target.ownerDocument !== iframe.contentDocument)
+      return false
+    cancelPendingReveal?.()
+    clearPreviewSearch()
+    const jumped = previewNavigation.jump(null, target, (beforeOpen) => {
+      openCanvasDisclosures(target, beforeOpen)
+      return revealCanvasTarget(container, iframe, target, 'reveal-fragment') !== 'unreachable'
+    })
+    if (jumped) focusPreviewSectionTarget(target as HTMLElement)
+    return jumped
+  }
+
+  function previewClippingEditId(target: Element): string | undefined {
+    const doc = iframe.contentDocument
+    const id = target.getAttribute('data-sigil-id')
+    if (
+      !id ||
+      !doc ||
+      !searchNavigation ||
+      (!opts?.onEditPreviewClipping && !opts?.onPreviewPick) ||
+      mode !== 'preview' ||
+      picker.active() ||
+      host.closest('[hidden],[inert]') ||
+      target.ownerDocument !== doc ||
+      queryById(doc, id) !== target ||
+      !canEditComponentOnDevice(engine.getTree(), id, device)
+    )
+      return
+    return id
+  }
+
+  function editPreviewClipping(target: Element, cause: ClippingCause): boolean {
+    const id = previewClippingEditId(target)
+    const simulation = previewColorVision?.read()
+    if (!id || !simulation?.spacing) return false
+    const visit = capturePreviewReadingVisit(target, null, target)
+    if (!visit) return false
+    const height = previewHeight
+    if (engine.getSelection() !== id) engine.select(id)
+    if (
+      engine.getSelection() !== id ||
+      engine.getTree() !== visit.tree ||
+      !previewClippingEditId(target)
+    )
+      return false
+    setMode('edit')
+    if (mode !== 'edit' || !samePreviewDocument(visit) || engine.getSelection() !== id) return false
+    previewPickEdit = {
+      ...visit,
+      id,
+      trigger: opts?.previewColorVision?.trigger ?? null,
+      clipping: { height, simulation },
+    }
+    searchNavigation?.showEditReturn('clipping')
+    if (opts?.onEditPreviewClipping) opts.onEditPreviewClipping(id, cause)
+    else opts?.onPreviewPick?.(id)
+    return true
   }
 
   function alternatePreviewLinkDestination(destination: Element) {
@@ -7192,23 +8869,78 @@ export function createCanvas(
     if (node && editableLink(node, listRichText)?.href === href) return node
   }
 
+  function previewLinkSource(anchor: HTMLAnchorElement, href: string): PreviewLinkSource {
+    const nativeLink = editablePreviewLink(anchor, href)
+    const name = nativeLink
+      ? componentDisplayName(nativeLink, { i18n, richText: listRichText })
+      : previewElementText(anchor)
+    return { anchor, href, name: name.slice(0, 160) }
+  }
+
   function showPreviewLinkIssue(
     anchor: HTMLAnchorElement,
     href: string,
     kind: 'missing' | 'unreachable',
     destination?: Element,
   ): void {
-    const nativeLink = editablePreviewLink(anchor, href)
-    const name = nativeLink
-      ? componentDisplayName(nativeLink, { i18n, richText: listRichText })
-      : previewElementText(anchor)
     displayPreviewLinkIssue({
-      anchor,
-      href,
-      name: name.slice(0, 160),
+      ...previewLinkSource(anchor, href),
       kind,
       alternate: destination && alternatePreviewLinkDestination(destination),
     })
+  }
+
+  function reviewPreviewLinkAddress(anchor: HTMLAnchorElement, href: string): void {
+    const review = previewLinkSource(anchor, href)
+    const openUrl = previewWebDestination(href, opts?.publicPageUrl)
+    const position = captureCanvasNavigationPosition(container, iframe, anchor, null)?.position
+    previewLinkReview = { ...review, kind: 'address', position }
+    previewLinkNotice.show({
+      kind: 'address',
+      name: review.name,
+      address: href,
+      openUrl,
+      editable: !!editablePreviewLink(anchor, href),
+    })
+    previewLinkNotice.focusAddress()
+    if (opts?.linkPages) void offerCatalogLinkPreview(opts.linkPages, previewLinkReview)
+  }
+
+  async function offerCatalogLinkPreview(catalog: PageLinkCatalog, review: PreviewLinkSource) {
+    const controller = new AbortController()
+    previewLinkLookup = controller
+    const current = () =>
+      !controller.signal.aborted &&
+      mode === 'preview' &&
+      previewLinkReview === review &&
+      review.anchor.isConnected &&
+      review.anchor.getAttribute('href') === review.href
+    try {
+      const publicPageUrl =
+        opts?.publicPageUrl ??
+        (review.href.startsWith('/')
+          ? readPageMetadataUrl(engine.toJSON().meta?.canonicalUrl)
+          : undefined)
+      const match = await findCatalogLink(catalog, review.href, publicPageUrl, controller.signal)
+      if (!match || !current()) return
+      previewLinkNotice.offerCatalogPreview((trigger) => {
+        if (!current() || catalogLinkPreview) return
+        catalogLinkPreview = openCatalogLinkPreview(
+          host.closest('.sigil-app,.sigil-sdk') ?? host,
+          match,
+          {
+            i18n,
+            device,
+            onClose(returnFocus) {
+              catalogLinkPreview = undefined
+              if (returnFocus && current()) trigger.focus({ preventScroll: true })
+            },
+          },
+        )
+      })
+    } catch {
+      // Keep the original address actions available if the host catalog cannot be read.
+    }
   }
 
   function previewLinkAddress(href: string) {
@@ -7216,7 +8948,7 @@ export function createCanvas(
   }
 
   function displayPreviewLinkIssue(issue: PreviewLinkIssue): void {
-    previewLinkIssue = issue
+    previewLinkReview = issue
     previewLinkNotice.show({
       kind: issue.kind,
       name: issue.name,
@@ -7227,8 +8959,15 @@ export function createCanvas(
   }
 
   function visitPreviewLinkDestination(): void {
-    const issue = previewLinkIssue
-    if (!issue?.alternate || mode !== 'preview' || host.closest('[hidden],[inert]')) return
+    const issue = previewLinkReview
+    if (
+      !issue ||
+      issue.kind === 'address' ||
+      !issue.alternate ||
+      mode !== 'preview' ||
+      host.closest('[hidden],[inert]')
+    )
+      return
     const { id, device: alternate } = issue.alternate
     const doc = iframe.contentDocument
     if (!doc || !issue.anchor.isConnected || issue.anchor.ownerDocument !== doc) return
@@ -7279,8 +9018,8 @@ export function createCanvas(
     revealAfterLayout(restore, true)
   }
 
-  function editFailedPreviewLink(trigger: HTMLElement): void {
-    const issue = previewLinkIssue
+  function editReviewedPreviewLink(trigger: HTMLElement): void {
+    const issue = previewLinkReview
     if (!issue) return
     const node = editablePreviewLink(issue.anchor, issue.href)
     if (!node) return
@@ -7313,14 +9052,20 @@ export function createCanvas(
     }
     const anchor = (event.target as Element | null)?.closest?.('a') as HTMLAnchorElement | null
     if (!anchor || anchor.hasAttribute('download')) return
+    const href = anchor.getAttribute('href')
+    if (href === null) return
+    if (!href.startsWith('#')) {
+      event.preventDefault()
+      clearPreviewLinkReview()
+      if (href.trim()) reviewPreviewLinkAddress(anchor, href)
+      return
+    }
     const target = anchor.getAttribute('target')?.toLowerCase()
     if (target && target !== '_self' && target !== '_blank') return
-    const href = anchor.getAttribute('href')
-    if (!href?.startsWith('#')) return
 
     // srcdoc resolves fragment URLs against the host page; keep these jumps in the canvas.
     event.preventDefault()
-    clearPreviewLinkIssue()
+    clearPreviewLinkReview()
     clearPreviewSearch()
     const doc = anchor.ownerDocument
     const findAnchor = (id: string) =>
@@ -7373,7 +9118,7 @@ export function createCanvas(
         event.preventDefault()
         return
       }
-      const issue = previewLinkIssue
+      const issue = previewLinkReview
       if (
         issue &&
         event.key === 'F2' &&
@@ -7435,6 +9180,7 @@ export function createCanvas(
   }
 
   function onFrameLoad(): void {
+    clearTextMatch()
     closeOverlapPicker?.(false)
     clearOverlapPreview?.()
     overlapPoint = undefined
@@ -7458,7 +9204,8 @@ export function createCanvas(
     previewDocument?.removeEventListener('scroll', trackWorkspaceScroll, true)
     const changedDocument = previewDocument !== d
     if (changedDocument) {
-      clearPreviewLinkIssue()
+      editMapHistory = undefined
+      clearPreviewLinkReview()
       workspaceRegions.clear()
       selectionZoomOrigin = undefined
       layoutGuides.cancelEdit()
@@ -7469,6 +9216,7 @@ export function createCanvas(
       clearPreviewPickEdit()
     }
     previewDocument = d
+    previewColorVision?.refreshSpacing()
     previewFormTest.bind(d)
     selectionToolbar.bindFrame(d)
     insertHandle?.hover(null)
@@ -7540,7 +9288,55 @@ export function createCanvas(
     )
   }
 
+  function nativeChildHistoryPatch(
+    doc: Document,
+    before: ComponentNode,
+    after: ComponentNode,
+  ): Patch | undefined {
+    const change = singleChildChange(before, after)
+    if (!change) return
+    const { parentId, patch } = change
+    const parent = queryById(doc, parentId)
+    if (!parent) return
+    const path = findComponentPath(before, parentId)
+    if (
+      path.some(
+        (node) =>
+          isDataTableBlock(node) ||
+          isOpaqueComponent(node, { richText: listRichText ?? rendererRichText }) ||
+          (node.tagName ?? registry.get(node.type)?.tagName)?.includes('-') ||
+          Object.keys(node.attributes ?? {}).some((attribute) => attribute.toLowerCase() === 'is'),
+      )
+    )
+      return
+    const anchorId = patch.type === 'remove' ? patch.id : patch.beforeId
+    if (anchorId && queryById(doc, anchorId)?.parentElement !== parent) return
+    return patch
+  }
+
   let renderedTree = engine.getTree()
+
+  function keepsEditMapPositions(before: ComponentNode, after: ComponentNode): boolean {
+    if (before === after) return true
+    // Undo can emit a full tree even when the edit only changed text or styles.
+    if (
+      before.id !== after.id ||
+      before.type !== after.type ||
+      before.tagName !== after.tagName ||
+      before.attributes !== after.attributes ||
+      before.shortcode !== after.shortcode
+    )
+      return false
+    const previousChildren = before.children ?? []
+    const currentChildren = after.children ?? []
+    return (
+      previousChildren.length === currentChildren.length &&
+      previousChildren.every((child, index) =>
+        keepsEditMapPositions(child, currentChildren[index]!),
+      )
+    )
+  }
+
   const unsub = engine.subscribe((ev: EngineEvent) => {
     if ((ev.type === 'patch' || ev.type === 'tree') && editing?.kind === 'plain')
       queueMicrotask(refreshAdjacentText)
@@ -7549,9 +9345,50 @@ export function createCanvas(
     }
     const previousTree = renderedTree
     if (ev.type === 'patch' || ev.type === 'tree') renderedTree = engine.getTree()
+    const d = iframe.contentDocument
+    const selection = engine.getSelection()
+    if (
+      pageTextVisit &&
+      (selection !== pageTextVisit.match.nodeId || ev.type === 'patch' || ev.type === 'tree')
+    )
+      clearTextMatch()
+    if (ev.type === 'stylesheets') {
+      const restore = captureWorkspacePosition()
+      if (d) injectStyle(d, true)
+      previewColorVision?.clearClippingReview()
+      clearPreviewLinkReview()
+      previewFormTest.clear()
+      editMapHistory = undefined
+      pageMap?.refresh()
+      paintSelection()
+      paintHover()
+      restore?.()
+      return
+    }
+    let restoreEditMapView: (() => void) | undefined
+    if (editMapHistory && (renderedTree !== previousTree || ev.type === 'metadata')) {
+      if (ev.type !== 'metadata' && keepsEditMapPositions(previousTree, renderedTree)) {
+        editMapLayoutRevision++
+        if (
+          d &&
+          (editMapHistory.back.length || editMapHistory.forward.length) &&
+          canNavigatePageMap()
+        ) {
+          restoreEditMapView = captureCanvasViewportPosition(
+            container,
+            iframe,
+            selection ? queryById(d, selection) : null,
+            { nearbyFallback: true, preserveTextLine: true },
+          )
+        }
+      } else editMapHistory = undefined
+    }
     if (ev.type === 'patch' || ev.type === 'tree' || ev.type === 'metadata') pageMap?.refresh()
     if (renderedTree !== previousTree) {
-      clearPreviewLinkIssue()
+      if (renderedTree.id !== previousTree.id) previewFormTest.clearBaselines()
+      imageLocationDialog?.close()
+      clearPreviewLinkReview()
+      previewColorVision?.clearClippingReview()
       previewFormTest.clear()
     }
     if (renderedTree !== previousTree || ev.type === 'selection') {
@@ -7563,7 +9400,6 @@ export function createCanvas(
     }
     if (selectionZoomOrigin && selectionZoomOrigin.rootId !== renderedTree.id)
       selectionZoomOrigin = undefined
-    const d = iframe.contentDocument
     if (!d) return
     if (ev.type === 'metadata') {
       if (applyPageReading(d.documentElement, engine.toJSON().meta)) {
@@ -7631,6 +9467,7 @@ export function createCanvas(
         paintSelection()
         paintHover()
         layerPreview.refresh()
+        insertionLocation.refresh()
         return
       }
       if (editing && ev.patch.type === 'update' && ev.patch.id === editing.id && ev.patch.locked) {
@@ -7660,15 +9497,15 @@ export function createCanvas(
       paintSelection()
       paintHover()
     } else if (ev.type === 'tree') {
-      const markId =
+      const inlineTextId =
         !childChanges &&
         !navUpdate &&
         !ev.attributeChanges &&
         !ev.layerNameChanges &&
         !ev.layerLockChanges &&
         !ev.visibilityChanges &&
-        markHistory.changedBranch(previousTree, next)
-      const marked = markId && findNode(next, markId)
+        inlineTextHistory.changedBranch(previousTree, next)
+      const inlineTextBranch = inlineTextId && findNode(next, inlineTextId)
       const changes = ev.textChanges
       const incremental =
         ev.listChanges ??
@@ -7679,11 +9516,11 @@ export function createCanvas(
         ev.layerLockChanges
       const reorder = ev.reorderedChildren
       const structure = ev.wrappedChildren ?? ev.unwrappedChildren
-      if (marked && ev.tree === next && engine.getTree() === next) {
-        if (editing && queryById(d, marked.id)?.contains(editing.element))
+      if (inlineTextBranch && ev.tree === next && engine.getTree() === next) {
+        if (editing && queryById(d, inlineTextBranch.id)?.contains(editing.element))
           endEditing('discard', false, 'external')
         if (engine.getTree() === next)
-          renderer.applyPatch({ type: 'replace', id: marked.id, node: marked })
+          renderer.applyPatch({ type: 'replace', id: inlineTextBranch.id, node: inlineTextBranch })
         if (engine.getTree() !== next) renderer.reconcile(engine.getTree())
       } else if (navUpdate && navUpdate.from === previousTree && ev.tree === next) {
         const { structure, anchors } = navUpdate
@@ -7833,7 +9670,10 @@ export function createCanvas(
             ? sourcePatch
             : undefined) ??
           faqTextHistoryPatch(previousTree, next, listRichText) ??
-          textLinkHistoryPatch(previousTree, next, { richText: listRichText, registry })
+          textLinkHistoryPatch(previousTree, next, { richText: listRichText, registry }) ??
+          (!editing && ev.tree === next
+            ? nativeChildHistoryPatch(d, previousTree, next)
+            : undefined)
         const patches = patch
           ? [patch]
           : ev.tree === next
@@ -7869,6 +9709,16 @@ export function createCanvas(
       paintHover()
     }
     if (ev.type === 'patch' || ev.type === 'tree') {
+      if (
+        restoreEditMapView &&
+        engine.getTree() === next &&
+        engine.getSelection() === selection &&
+        iframe.contentDocument === d &&
+        canNavigatePageMap()
+      ) {
+        restoreEditMapView()
+        selectionToolbar.schedule()
+      }
       layerBranch?.refreshMarker()
       imageDrop?.clear()
       if (previewSectionEdit && !samePreviewDocument(previewSectionEdit)) clearPreviewSectionEdit()
@@ -7877,6 +9727,7 @@ export function createCanvas(
       refreshPreviewTextSelection()
       previewNavigation.clear()
       layerPreview.refresh()
+      insertionLocation.refresh()
       if (picker.active()) picker.refresh()
       sectionDialog?.refresh()
     }
@@ -7915,6 +9766,8 @@ export function createCanvas(
     previewSize: previewSizeControl,
     editingZoom: editingZoomControl,
     canAdjustPadding: () => layoutEdit.canOpen('adjust-padding'),
+    canInspectBoxModel,
+    inspectBoxModel,
     adjustPadding: (trigger) => layoutEdit.open('adjust-padding', trigger),
     canAdjustMargin: () => layoutEdit.canOpen('adjust-margin'),
     adjustMargin: (trigger) => layoutEdit.open('adjust-margin', trigger),
@@ -7939,7 +9792,13 @@ export function createCanvas(
     canAdjustOpacity: () => layoutEdit.canOpen('adjust-opacity'),
     adjustOpacity: (trigger, fitToWidth = false) =>
       openLayoutTrial('adjust-opacity', trigger, fitToWidth),
+    canAdjustOverflow: () => layoutEdit.canOpen('adjust-overflow'),
+    adjustOverflow: (trigger, fitToWidth = false) =>
+      openLayoutTrial('adjust-overflow', trigger, fitToWidth),
+    canAdjustSticky: () => layoutEdit.canOpen('adjust-sticky'),
+    adjustSticky: (trigger) => layoutEdit.open('adjust-sticky', trigger),
     cancelLayoutPreview() {
+      layoutGuides.cancelEdit()
       if (!layoutEdit.active()) return
       layoutEdit.stop()
       paintSelection()
@@ -7950,13 +9809,15 @@ export function createCanvas(
     adjustMinHeight: (trigger) => layoutEdit.open('adjust-min-height', trigger),
     canAdjustMaxWidth: () => layoutEdit.canOpen('adjust-max-width'),
     adjustMaxWidth: (trigger) => layoutEdit.open('adjust-max-width', trigger),
+    tryMaxWidth: (trigger) =>
+      openLayoutTrial('adjust-max-width', trigger, true, { maxWidthTrial: true }),
     canAdjustFontSize: () => layoutEdit.canOpen('adjust-font-size'),
     adjustFontSize: (trigger) => layoutEdit.open('adjust-font-size', trigger),
     canAdjustTextSpacing: () => layoutEdit.canOpen('adjust-text-spacing'),
     adjustTextSpacing: (trigger) => layoutEdit.open('adjust-text-spacing', trigger),
     canAdjustTextWrap: () => layoutEdit.canOpen('adjust-text-wrap'),
     adjustTextWrap(trigger, wrapScope) {
-      return openLayoutTrial('adjust-text-wrap', trigger, !!wrapScope, wrapScope)
+      return openLayoutTrial('adjust-text-wrap', trigger, !!wrapScope, { wrapScope })
     },
     cancelTextWrapPreview() {
       if (layoutEdit.active() !== 'adjust-text-wrap') return
@@ -7967,6 +9828,7 @@ export function createCanvas(
     adjustTextAlignment: (trigger) => layoutEdit.open('adjust-text-alignment', trigger),
     canAdjustGridSpan: () => layoutGuides.canAdjustItem('item'),
     adjustGridSpan: (trigger) => layoutGuides.openShortcut('item', trigger),
+    adjustTouchGap,
     canAdjustFlexItem: () => layoutGuides.canAdjustItem('flex-item'),
     adjustFlexItem: (trigger) => layoutGuides.openShortcut('flex-item', trigger),
     canEqualizeFlexWidths: layoutGuides.canEqualizeSelection,
@@ -7980,14 +9842,28 @@ export function createCanvas(
     canResizeImage: () => layoutEdit.canOpen('resize-image'),
     resizeImage: (trigger) => layoutEdit.open('resize-image', trigger),
     toggleLayoutGuides: layoutGuides.toggle,
+    openAlignmentGuides: alignmentGuides.open,
+    toggleAlignmentGuides: alignmentGuides.toggle,
     canZoomToSelection: () => !!(zoomSelectionTarget() || zoomGroupTargets()),
     zoomToSelection,
     canReturnFromSelectionZoom,
     returnFromSelectionZoom,
     previewInteractionFeedback,
+    clearTextMatch,
     revealSelection(options) {
-      if (!options?.afterLayout) {
+      let visit: typeof pageTextVisit
+      const document = iframe.contentDocument
+      if (options?.textMatch && document && mode === 'edit' && !editing) {
+        clearTextMatch()
+        visit = pageTextVisit = { match: options.textMatch, document }
+      }
+      const reveal = () => {
+        if (visit && pageTextVisit !== visit) return
         selectionToolbar.revealSelection(options)
+        if (visit) revealTextMatch(visit)
+      }
+      if (!options?.afterLayout) {
+        reveal()
         return
       }
       const selected = engine.getSelection()
@@ -8000,7 +9876,7 @@ export function createCanvas(
           device === currentDevice &&
           viewportWidth === width
         )
-          selectionToolbar.revealSelection(options)
+          reveal()
       })
     },
     previewLayer(id, options) {
@@ -8017,6 +9893,18 @@ export function createCanvas(
       const marked = layerPreview.show(id, options)
       insertHandle?.refresh()
       return marked
+    },
+    previewInsertionLocation,
+    highlightLayer(id) {
+      const available =
+        mode === 'edit' &&
+        !editing &&
+        !editingPick &&
+        !closeOverlapPicker &&
+        !layoutEdit.active() &&
+        iframe.isConnected &&
+        !container.closest('[hidden],[inert]')
+      layerPreview.highlight(available && id !== engine.getSelection() ? id : null)
     },
     setFocusedLayerBranch(branch) {
       if (!layerBranch) return
@@ -8042,8 +9930,10 @@ export function createCanvas(
     moveSelection(trigger) {
       if (mode === 'edit' && !editing) selectionToolbar.moveSelection(trigger)
     },
-    canStepSelection: (direction) => !!adjacentMove(direction),
-    stepSelection,
+    canStepSelection: (direction) => !!selectionMove(direction),
+    stepSelection: moveSelectionInRange,
+    canMoveSelectionToEdge: (direction) => !!selectionMove(direction, undefined, true),
+    moveSelectionToEdge: (direction) => moveSelectionInRange(direction, undefined, true),
     canEditSelectionVisibility: () =>
       mode === 'edit' && !editing && selectionToolbar.canEditSelectionVisibility(),
     editSelectionVisibility(trigger) {
@@ -8068,6 +9958,30 @@ export function createCanvas(
     reorderSections(trigger) {
       const section = currentSectionOrder()
       if (section) selectionToolbar.openSectionOrder(section.containerId, section, trigger)
+    },
+    reorderSectionsFromOutline(request) {
+      if (
+        mode !== 'edit' ||
+        editing ||
+        editingPick ||
+        layoutEdit.active() ||
+        choosingLayers ||
+        group.ids.size ||
+        !engine.reorderChildren ||
+        !request.trigger.isConnected ||
+        request.trigger.closest('[hidden],[inert]')
+      )
+        return false
+      const tree = engine.getTree()
+      const scope = readSectionReorderScope(tree, request.id, request.id, listRichText, registry)
+      if (!scope || tree !== engine.getTree()) return false
+      selectionToolbar.openSectionOrder(
+        scope.container.id,
+        { headingId: request.id, selectionId: request.id },
+        request.trigger,
+        request,
+      )
+      return true
     },
     canAdjustSectionLevels: () => !!currentSectionHeadingLevels(),
     adjustSectionLevels(trigger) {
@@ -8139,12 +10053,17 @@ export function createCanvas(
     captureWorkspacePosition,
     setPreviewPicking,
     canSelectSiblingKind,
+    canSelectSiblingLayers: () => !!siblingSelectionTarget(),
+    selectSiblingLayers,
+    canInvertLayerSelection,
+    invertLayerSelection,
     canPasteLayerClipboard,
     pasteLayerClipboard,
     deferComponentPaste: (event, run) => imageDrop?.deferComponentPaste(event, run) ?? false,
     selectSiblingKind,
     canSelectSectionContent: () => !!sectionContentTarget(),
     selectSectionContent,
+    canSelectPlacedLayers,
     selectPlacedLayers,
     canOpenEditSections,
     getCurrentSection,
@@ -8169,6 +10088,7 @@ export function createCanvas(
     getViewportWidth: () => viewportWidth,
     getPinnedWidths: widthControl?.getPinnedWidths,
     getPinnedWidthName: widthControl?.getPinnedWidthName,
+    viewportSizeShortcuts: widthControl?.viewportSizeShortcuts,
     subscribeViewportWidth(listener) {
       widthListeners.add(listener)
       listener(viewportWidth)
@@ -8187,14 +10107,16 @@ export function createCanvas(
     cancelEditing() {
       endEditing('cancel')
     },
-    getEditingId() {
-      return editing?.id ?? null
-    },
+    getEditingId,
     getDevice() {
       return device
     },
     subscribeDevice,
     destroy() {
+      clearTextMatch()
+      imageLocationDialog?.close()
+      boxModelDialog?.close(false)
+      imageLocationVisit?.destroy()
       closeOverlapPicker?.(false)
       clearOverlapPreview?.()
       if (workspaceSession) {
@@ -8210,6 +10132,7 @@ export function createCanvas(
       clearPreviewSectionEdit()
       previewNavigation.destroy()
       searchNavigation?.destroy()
+      clearPreviewLinkReview()
       previewLinkNotice.destroy()
       previewFormTest.destroy()
       previewColorVision?.destroy()
@@ -8219,6 +10142,7 @@ export function createCanvas(
       focusAudit?.close()
       clearFocusAuditEdit()
       auditReturnButton?.remove()
+      measurementOverview?.close()
       stopLayerSelection?.()
       groupMarks.clear()
       selectionMeasurement.destroy()
@@ -8231,6 +10155,7 @@ export function createCanvas(
       viewportObserver?.disconnect()
       viewportResize?.destroy()
       previewFit.remove()
+      previewRotate.remove()
       editingZoomSelect?.remove()
       insertHandle?.destroy()
       imageDrop?.destroy()
@@ -8238,11 +10163,13 @@ export function createCanvas(
       hostWindow?.removeEventListener('pointercancel', endInsertDrag, true)
       cancelPendingReveal?.()
       layerPreview.show(null, { keepScroll: true })
+      previewInsertionLocation(null, true)
       layerBranch?.destroy()
       picker.set(false)
       layoutEdit.stop()
       if (editing) endEditing('discard')
       layoutGuides.destroy()
+      alignmentGuides.destroy()
       iframe.removeEventListener('load', onFrameLoad)
       previewDocument?.defaultView?.removeEventListener('resize', refreshGroupBarOnFrameResize)
       previewDocument?.removeEventListener('click', onPreviewClick)

@@ -37,6 +37,7 @@ import {
   preserveBoxSpacingFocus,
 } from './box-spacing-field.js'
 import { createAnchorField } from './anchor-field.js'
+import { createComponentClassesField } from './component-classes-field.js'
 import { createGridColumns, supportsGridColumns } from './grid-columns.js'
 import { createGridItem } from './grid-item.js'
 import { createFlexWrapField } from './flex-wrap-field.js'
@@ -69,7 +70,9 @@ import {
   type PrepareStyleBrush,
   type StylePresetCommands,
 } from './style-transfer.js'
+import type { StyleTransferSnapshot } from './style-transfer-targets.js'
 import {
+  createStyleSearchPreferences,
   mountStyleSearch,
   type StyleSearchField,
   type StyleSearchPreferences,
@@ -100,6 +103,8 @@ export interface PropsPanelOptions {
   prepareStyleBrush?: PrepareStyleBrush
   /** 樣式預設的本機儲存範圍，false 僅保留在目前面板。 */
   stylePresetStorageKey?: string | false
+  /** 樣式欄位釘選的本機儲存範圍。省略或設為 false 時保留於目前面板。 */
+  styleFieldPinStorageKey?: string | false
   onStylePresetsChange?(): void
   /** 檢查文字樣式是否可在宿主儲存。 */
   acceptsTypographyValue?: AcceptsTypographyValue
@@ -115,6 +120,9 @@ export interface PropsPanelOptions {
   linkTargetViewport?: LinkTargetViewport
   linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
+  onFindClassUsage?: (name: string) => boolean
+  onEditDocumentStylesheets?: (trigger: HTMLElement, className?: string) => boolean
+  onRenameClass?: (trigger: HTMLElement, className: string) => boolean
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
   mayReloadListFrames?: (listId: string) => boolean
   /** 從清單內容欄選取項目或返回清單時，在畫布捲動至選取處。 */
@@ -148,6 +156,7 @@ interface LayoutControl {
 export interface PropsPanelHandle {
   setDevice(device: ResponsiveDevice): void
   stylePresetCommands?: StylePresetCommands
+  readCopiedStyles?: () => StyleTransferSnapshot | undefined
   replaceImage?: ReplaceImage
   canAddAlbumPhotos?: () => boolean
   addAlbumPhotos?: (trigger?: HTMLElement) => void
@@ -183,11 +192,10 @@ export function createPropsPanel(
   let framing: ReturnType<typeof createImageFraming> | undefined
   let styles: ReturnType<typeof appendStyleField> | undefined
   const expandedSpacing = new Set<string>()
-  const styleSearchPreferences: StyleSearchPreferences = {
-    recent: [],
-    pinned: new Set(),
-    pinnedExpanded: true,
-  }
+  const styleSearchPreferences = createStyleSearchPreferences(
+    container.ownerDocument.defaultView,
+    opts?.styleFieldPinStorageKey,
+  )
   const gridControls: LayoutControl[] = []
   let link: ReturnType<typeof createLinkFields> | undefined
   let focusRing: ReturnType<typeof createKeyboardFocusRingField>
@@ -195,6 +203,17 @@ export function createPropsPanel(
   let anchor: ReturnType<typeof createAnchorField> | undefined
   let formControl: ReturnType<typeof createFormSubmissionButton>
   const transfer = createStyleTransfer(engine, opts, render)
+  const componentClasses = createComponentClassesField(
+    container.ownerDocument,
+    engine,
+    opts?.i18n,
+    {
+      compact: true,
+      findUses: opts?.onFindClassUsage,
+      editCss: opts?.onEditDocumentStylesheets,
+      renameClass: opts?.onRenameClass,
+    },
+  )
 
   function render(keepMedia = false): void {
     const refocusCaption = figureCaption.preserveFocus()
@@ -246,7 +265,9 @@ export function createPropsPanel(
       imageLink = undefined
     }
     const id = engine.getSelection()
-    const node = id ? findNode(engine.getTree(), id) : null
+    const root = engine.getTree()
+    styleSearchPreferences.updateTarget(root.id, id)
+    const node = id ? findNode(root, id) : null
     figureCaption.bind(node)
     albumActions.bind(node)
     container.replaceChildren()
@@ -325,7 +346,8 @@ export function createPropsPanel(
       framing = createImageFraming(engine, node, device, opts?.i18n, opts?.canvasFrame)
       container.appendChild(framing.el)
     }
-    appendClassField(container, engine, node, opts?.i18n)
+    componentClasses.bind(node.id)
+    container.append(componentClasses.element)
     if (!node.shortcode) {
       anchor = createAnchorField(engine, node, opts?.i18n, opts?.onInspectAnchorReferences)
       container.append(anchor.el)
@@ -407,6 +429,7 @@ export function createPropsPanel(
   return {
     replaceImage: imageReplacement.replaceImage,
     stylePresetCommands: transfer.presetCommands(container.ownerDocument),
+    readCopiedStyles: transfer.readCopiedStyles,
     canAddAlbumPhotos: albumActions.canAdd,
     addAlbumPhotos: albumActions.addPhotos,
     revealStyleField: (property) => styles?.reveal(property),
@@ -419,11 +442,13 @@ export function createPropsPanel(
     },
     destroy() {
       faqTools.destroy()
+      componentClasses.destroy()
       list.destroy()
       formControl?.destroy()
       disposeText?.()
       format?.destroy()
       styles?.destroy()
+      styleSearchPreferences.pinned.destroy()
       for (const control of gridControls.splice(0)) control.destroy()
       anchor?.destroy()
       link?.destroy()
@@ -485,26 +510,6 @@ function appendContentField(
   container.appendChild(label)
   container.appendChild(document.createElement('br'))
   return content.destroy
-}
-
-/**
- * className 編輯欄位
- */
-function appendClassField(
-  container: HTMLElement,
-  engine: Engine,
-  node: ComponentNode,
-  i18n?: I18n,
-): void {
-  const label = document.createElement('label')
-  label.textContent = `class${uiText(i18n, 'form.label_separator', '：')}`
-  const input = document.createElement('input')
-  input.value = node.className ?? ''
-  input.addEventListener('input', () => {
-    engine.update(node.id, { className: input.value })
-  })
-  label.appendChild(input)
-  container.appendChild(label)
 }
 
 /**
@@ -735,10 +740,6 @@ function appendStyleField(
     const empty = document.createElement('option')
     empty.value = ''
     const value = getDeviceStyleValue(node, device, prop)
-    empty.textContent =
-      value.inherited && value.effective
-        ? `(${uiText(i18n, 'style.inherit', '繼承')} ${value.effective})`
-        : `(${uiText(i18n, 'style.unset_short', '未設')})`
     sel.appendChild(empty)
     for (const opt of options) {
       const o = document.createElement('option')
@@ -746,11 +747,34 @@ function appendStyleField(
       o.textContent = opt
       sel.appendChild(o)
     }
-    sel.value = value.override ?? ''
     sel.addEventListener('change', () => {
       updateDeviceStyle(engine, node.id, device, prop, sel.value)
     })
-    label.appendChild(decorateStyleControl(sel, engine, node, device, prop, value, i18n))
+    label.appendChild(
+      decorateStyleControl(
+        sel,
+        engine,
+        node,
+        device,
+        prop,
+        value,
+        i18n,
+        (describe) => {
+          const refresh = (current: ComponentNode) => {
+            const latest = getDeviceStyleValue(current, device, prop)
+            empty.textContent =
+              latest.inherited && latest.effective
+                ? `(${uiText(i18n, 'style.inherit', '繼承')} ${latest.effective})`
+                : `(${uiText(i18n, 'style.unset_short', '未設')})`
+            sel.value = latest.override ?? ''
+            describe(latest)
+          }
+          refresh(node)
+          refreshers.push(refresh)
+        },
+        signal,
+      ),
+    )
     container.appendChild(label)
     container.appendChild(document.createElement('br'))
   }
@@ -761,6 +785,7 @@ function appendStyleField(
     [...gridControls, ...fields, sizes].flatMap((field) => field.searchFields ?? []),
     styleSearchPreferences,
     signal,
+    device,
     i18n,
   )
   const declarations = mountDeviceStyleDeclarations(

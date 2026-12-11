@@ -1,14 +1,27 @@
-import { createId, type I18n, type PageLinkCatalog } from '@cluion/sigil-core'
+import {
+  createId,
+  type Engine,
+  type I18n,
+  type PageLinkCatalog,
+  type ReactiveI18n,
+  type ResponsiveDevice,
+} from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { destination, linkKind } from './link-destination.js'
 import { createPageLinkAction } from './page-link-picker.js'
 
 import type { InlineLinkSection } from './inline-link-sections.js'
+import type { createLinkRepairPreview, SectionLocation } from './link-repair-preview.js'
 
 interface TextLinkDialogOptions {
   i18n?: I18n
   text: string
   sectionChoices?(): readonly InlineLinkSection[]
+  sectionPreview?: {
+    canvasFrame: HTMLIFrameElement
+    engine: Engine
+    getDevice(): ResponsiveDevice
+  }
   linkPages?: PageLinkCatalog
   onApply(href: string, newTab: boolean, targetId?: string): boolean
   onApplied?(): void
@@ -48,6 +61,19 @@ const css = `
 }
 .sigil-text-link-dialog .sigil-link-search { margin-block-end:10px; }
 .sigil-text-link-dialog [role=status] { color:var(--link-muted); font-size:.9em; }
+.sigil-text-link-dialog [data-link-section-preview] { margin-block-start:8px; }
+.sigil-text-link-dialog summary {
+  box-sizing:border-box; min-height:44px; padding:10px 12px; border:1px solid var(--link-rule); border-radius:6px;
+  color:var(--link-accent); font-weight:600; cursor:pointer;
+}
+.sigil-text-link-dialog .sigil-link-repair-preview-controls {
+  display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-block:8px;
+}
+.sigil-text-link-dialog .sigil-link-repair-preview-controls label { flex:1 1 7rem; }
+.sigil-text-link-dialog .sigil-link-repair-preview-controls select { appearance:auto; padding-inline-end:6px; }
+.sigil-text-link-dialog .sigil-link-repair-preview-canvas:not(:empty) {
+  height:clamp(140px,30dvh,250px); overflow:hidden; border:1px solid var(--link-rule); border-radius:6px;
+}
 .sigil-text-link-dialog .sigil-link-options { display:flex; flex-wrap:wrap; align-items:center; gap:0 12px; justify-content:space-between; }
 .sigil-text-link-dialog button[data-switch-destination] { padding-inline:0; border-color:transparent; background:transparent;
   color:var(--link-accent); text-decoration:underline; text-underline-offset:3px; }
@@ -60,7 +86,7 @@ const css = `
 .sigil-text-link-dialog button { cursor:pointer; font-weight:600; }
 .sigil-text-link-dialog button[type=submit] { background:var(--link-accent); border-color:var(--link-accent); color:var(--link-paper); }
 .sigil-text-link-dialog button:disabled { opacity:.55; cursor:default; }
-.sigil-text-link-dialog :is(button,input,select):focus-visible { outline:2px solid var(--sigil-color-focus,var(--link-accent)); outline-offset:1px; }
+.sigil-text-link-dialog :is(button,input,select,summary):focus-visible { outline:2px solid var(--sigil-color-focus,var(--link-accent)); outline-offset:1px; }
 .sigil-text-link-dialog [hidden] { display:none; }
 `
 
@@ -112,6 +138,14 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
   const placeholder = doc.createElement('option')
   placeholder.value = ''
   section.append(placeholder)
+  const previewHost = doc.createElement('details')
+  previewHost.dataset.linkSectionPreview = ''
+  previewHost.hidden = true
+  const previewSummary = doc.createElement('summary')
+  const previewStatus = doc.createElement('p')
+  previewStatus.setAttribute('role', 'status')
+  previewStatus.hidden = true
+  previewHost.append(previewSummary, previewStatus)
   const switchDestination = doc.createElement('button')
   switchDestination.type = 'button'
   switchDestination.dataset.switchDestination = ''
@@ -148,7 +182,7 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
     })
   if (pagePicker) controls.append(pagePicker)
   controls.append(tabLabel)
-  form.append(address, input, sectionField, error, controls, footer)
+  form.append(address, input, sectionField, previewHost, error, controls, footer)
   dialog.append(style, title, selection, form)
   mount.append(dialog)
 
@@ -156,6 +190,10 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
   let composing = false
   let choosingSection = false
   let choices: readonly InlineLinkSection[] = []
+  let preview: ReturnType<typeof createLinkRepairPreview> | undefined
+  let previewTarget: SectionLocation | undefined
+  let previewLoading = false
+  let unsubscribePreview: (() => void) | undefined
   let problem: 'address' | 'selection' | undefined
   function firstControl() {
     if (!choosingSection) return input
@@ -180,8 +218,24 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
     if (section.selectedIndex < 0) section.value = ''
     apply.disabled = !section.value
   }
+  function updatePreviewTarget() {
+    const selected =
+      options.sectionPreview &&
+      choosingSection &&
+      choices.find((choice) => choice.id === section.value)
+    const next = selected && selected.devices?.length ? selected : undefined
+    previewHost.hidden = !next
+    if (!next) previewHost.open = false
+    if (previewTarget?.id === next?.id) return
+    previewTarget = next?.devices && { mode: 'section', id: next.id, devices: next.devices }
+    preview?.show(previewTarget)
+    if (previewHost.open && previewTarget) preview?.expand()
+  }
   function translate() {
     const t = (key: string, fallback: string) => uiText(options.i18n, key, fallback)
+    const locale =
+      (options.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    const en = /^en(?:-|$)/i.test(locale)
     title.textContent = t('link.add', '加入連結')
     caption.textContent = t('link.selected_text', '連結文字')
     address.textContent = choosingSection
@@ -201,6 +255,21 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
       : choices.length
         ? t('link.no_matching_sections', '找不到符合的區段')
         : t('link.no_sections', '此頁沒有可連結的區段')
+    if (!preview)
+      previewSummary.textContent = t(
+        'link_repair.preview_section',
+        en ? 'Preview page section' : '預覽頁內區段',
+      )
+    if (!previewStatus.hidden)
+      previewStatus.textContent = previewLoading
+        ? t(
+            'link_repair.preview_loading',
+            en ? 'Opening destination preview…' : '正在開啟目的地預覽…',
+          )
+        : t(
+            'link_repair.preview_unavailable',
+            en ? 'The destination preview is unavailable.' : '目前無法開啟目的地預覽。',
+          )
     tabCaption.textContent = t('link.new_tab', '在新分頁開啟')
     cancel.textContent = t('move.cancel', '取消')
     apply.textContent = t('link.apply', '套用')
@@ -211,11 +280,16 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
           ? t('link.selection_unavailable', '無法在這段文字建立連結。請取消後重新選取。')
           : ''
   }
-  const unsubscribe = subscribeLocale(options.i18n, translate)
+  const unsubscribe = subscribeLocale(options.i18n, () => {
+    translate()
+    preview?.show(previewTarget)
+  })
   function destroy() {
     if (closed) return
     closed = true
     events.abort()
+    unsubscribePreview?.()
+    preview?.destroy()
     unsubscribe()
     if (dialog.open) dialog.close()
     dialog.remove()
@@ -236,6 +310,7 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
       if (filterField.hidden) filter.value = ''
       fillSections()
     }
+    updatePreviewTarget()
     if (filterField.hidden) filterField.remove()
     else address.before(filterField)
     input.hidden = tabLabel.hidden = choosingSection
@@ -249,11 +324,49 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
   })
   filter.addEventListener('input', () => {
     fillSections()
+    updatePreviewTarget()
     translate()
   })
   section.addEventListener('change', () => {
     apply.disabled = choosingSection && !section.value
+    updatePreviewTarget()
   })
+  previewHost.addEventListener(
+    'toggle',
+    async () => {
+      const config = options.sectionPreview
+      if (!config || !previewTarget || !previewHost.open || previewLoading || preview) return
+      previewLoading = true
+      previewStatus.hidden = false
+      translate()
+      try {
+        const { createLinkRepairPreview } = await import('./link-repair-preview.js')
+        previewStatus.hidden = true
+        if (closed || !previewTarget || !previewHost.open) return
+        preview = createLinkRepairPreview(
+          config.canvasFrame,
+          config.engine,
+          options.i18n,
+          config.getDevice,
+          {
+            kind: 'section',
+            element: previewHost,
+          },
+        )
+        preview.show(previewTarget)
+        preview.expand()
+        unsubscribePreview = config.engine.subscribe((event) => {
+          if (event.type === 'patch' || event.type === 'tree') preview?.refresh()
+        })
+      } catch {
+        previewStatus.hidden = false
+      } finally {
+        previewLoading = false
+        if (!closed) translate()
+      }
+    },
+    { signal: events.signal },
+  )
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
     dismiss()
@@ -270,7 +383,10 @@ export function openTextLinkDialog(mount: HTMLElement, options: TextLinkDialogOp
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
-      dismiss()
+      if (previewHost.open) {
+        previewHost.open = false
+        previewSummary.focus()
+      } else dismiss()
     } else if ((event.key === 'Enter' || event.key === 'ArrowDown') && event.target === filter) {
       event.preventDefault()
       section.focus()

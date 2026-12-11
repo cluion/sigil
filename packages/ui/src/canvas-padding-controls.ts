@@ -15,6 +15,7 @@ interface SpacingControlOptions {
   mount: HTMLElement
   draft: CanvasSpacingDraft
   property?: BoxProperty
+  initialSide?: BoxSide
   device: ResponsiveDevice
   i18n?: I18n
   onClose(applied: boolean): void
@@ -597,7 +598,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   for (const node of [...outerNodes, ...innerNodes])
     transforms.observe(node, { attributes: true, attributeFilter: ['style', 'class'] })
   const unsubscribe = subscribeLocale(i18n, refresh)
-  choose('top')
+  choose(options.initialSide ?? 'top')
   refresh()
   select.focus({ preventScroll: true })
   return {

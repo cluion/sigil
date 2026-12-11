@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
 import type { SigilEditor } from '@cluion/sigil'
-import type { HistoryEngine } from '@cluion/sigil-core'
+import { responsiveImageSourceMedia, type HistoryEngine } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
 import { enforcedPolicy } from './security-policy'
 
@@ -477,10 +477,37 @@ for (const touch of [false, true]) {
       const panel = page.locator('.sigil-blocks-panel')
       await use(button(panel, 'Template gallery'))
       const search = panel.getByRole('searchbox')
-      await search.fill('Exhibition card')
-      const exporter = button(panel, 'Download collection')
+      const directExport = button(panel, 'Download collection')
+      const fileActions = button(panel, 'Template files')
+      const fileMenu = page.getByRole('menu', { name: 'Template files', exact: true })
+      const menuExport = fileMenu.getByRole('menuitem', { name: 'Download collection' })
+      const exporter = touch ? fileActions : directExport
       const exportDialog = page.getByRole('dialog', { name: 'Download collection' })
-      await use(exporter)
+      async function openExport() {
+        await use(exporter)
+        if (touch) await use(menuExport)
+      }
+      if (touch) {
+        await search.fill('Missing template')
+        await expect(directExport).toBeHidden()
+        await use(fileActions)
+        await expect(menuExport).toBeDisabled()
+        await page.keyboard.press('Escape')
+        await expect(fileActions).toBeFocused()
+      } else {
+        await expect(fileActions).toBeHidden()
+      }
+      await search.fill('Exhibition card')
+      if (touch) {
+        await use(fileActions)
+        await expect(fileMenu).toBeVisible()
+        await page.setViewportSize({ width: 700, height: 820 })
+        await expect(fileMenu).toBeHidden()
+        await expect(directExport).toBeFocused()
+        await page.setViewportSize({ width: 320, height: 820 })
+        await expect(fileActions).toBeFocused()
+      }
+      await openExport()
       const selectAll = exportDialog.getByRole('checkbox', {
         name: 'Select all downloadable templates',
       })
@@ -503,7 +530,7 @@ for (const touch of [false, true]) {
       await expect(exporter).toBeFocused()
       await expect(search).toHaveValue('Exhibition card')
       await search.fill('')
-      await use(exporter)
+      await openExport()
       await exportDialog.getByRole('checkbox', { name: 'Archive cover' }).uncheck()
       await expect(exportDialog.getByRole('status')).toHaveText('2 selected')
       await shot(page, info, touch ? 'collection-export-320' : 'collection-export-desktop')
@@ -523,8 +550,14 @@ for (const touch of [false, true]) {
 
       await page.goto('/fixtures/viewport-sdk.html?sections&templates')
       const beforeImport = await snapshot(page)
+      const importer = button(panel, 'Import template')
+      if (touch) {
+        await use(button(panel, 'Template gallery'))
+        await expect(importer).toBeHidden()
+        await use(fileActions)
+      }
       const chooser = page.waitForEvent('filechooser')
-      await use(button(panel, 'Import template'))
+      await use(touch ? fileMenu.getByRole('menuitem', { name: 'Import template' }) : importer)
       await (
         await chooser
       ).setFiles({
@@ -910,7 +943,9 @@ for (const touch of [false, true]) {
       if (!(await destination.isVisible())) await use(button(batch, 'Insertion settings'))
       await use(destination)
       await batch.getByRole('searchbox', { name: 'Search layers' }).fill('Tablet-hidden area')
-      await expect(batch.getByLabel('Matching insertion targets')).toHaveValue('tablet-hidden-area')
+      await expect(
+        batch.getByLabel('Matching insertion targets').getByRole('option', { selected: true }),
+      ).toHaveAttribute('data-target-id', 'tablet-hidden-area')
       await use(button(batch, 'Use this target'))
       await batch.getByRole('combobox', { name: 'Insertion position' }).selectOption('last')
       await expect(reportButton).toHaveAccessibleName('Visibility (4)')
@@ -1222,6 +1257,297 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('maps multiple original photos to individual template slots before replacing', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.route('**/replacement-photos/*.webp', (route) =>
+        route.fulfill({ path: 'examples/laravel/public/workshop-printmaking.webp' }),
+      )
+      await page.route('**/replacement-photos/detail.svg', (route) =>
+        route.fulfill({ path: 'examples/laravel/public/placeholder.svg' }),
+      )
+      const fixture =
+        '/fixtures/viewport-sdk.html?sections&templates&gallery-cards&search-template-content'
+      await page.goto(touch ? fixture + '&theme=dark' : fixture)
+      await page.evaluate((media) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', {
+          type: 'section',
+          tagName: 'article',
+          name: 'Current workshop',
+          content: '',
+          attributes: { id: 'current-workshop' },
+          children: [
+            {
+              id: 'current-workshop-heading',
+              type: 'heading',
+              tagName: 'h2',
+              content: 'Current workshop',
+            },
+            {
+              id: 'current-cover-picture',
+              type: 'section',
+              tagName: 'picture',
+              attributes: { 'data-mobile-picture': 'v1' },
+              style: { display: 'contents' },
+              children: [
+                ...(['mobile', 'tablet'] as const).map((device) => ({
+                  id: 'current-cover-' + device,
+                  type: 'section',
+                  tagName: 'source',
+                  attributes: {
+                    'data-mobile-image': 'v1',
+                    media: media[device],
+                    srcset: `/replacement-photos/cover-${device}.webp`,
+                  },
+                })),
+                {
+                  id: 'current-cover',
+                  type: 'image',
+                  attributes: {
+                    src: '/replacement-photos/cover-desktop.webp',
+                    alt: 'Printmaking cover',
+                  },
+                },
+              ],
+            },
+            {
+              id: 'current-detail',
+              type: 'image',
+              attributes: { src: '/replacement-photos/detail.svg', alt: 'Paper detail' },
+            },
+          ],
+        })
+        engine.select('session-1')
+      }, responsiveImageSourceMedia)
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+      await use(button(card, 'Preview Exhibition card'))
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      await use(button(dialog, 'Preview replacing selection'))
+      const photos = dialog.locator('.sigil-block-preview-photos')
+      await use(photos.getByText('Reuse original photos', { exact: true }))
+      const target = photos.getByRole('combobox', { name: 'Template photo', exact: true })
+      const original = photos.getByRole('combobox', { name: 'Original photo', exact: true })
+      await expect(photos.getByRole('status')).toHaveText('0 matched')
+      await expect(target.getByRole('option')).toHaveCount(2)
+      await expect(original.getByRole('option')).toHaveCount(3)
+      await expect(target).toHaveValue('carving-photo')
+      await original.selectOption('current-detail')
+      const preview = dialog.frameLocator('iframe')
+      const incoming = preview.locator('[data-sigil-incoming-block]')
+      await expect(incoming.getByRole('img', { name: 'Paper detail' })).toHaveAttribute(
+        'src',
+        /\/replacement-photos\/detail\.svg$/,
+      )
+      await target.selectOption('carving-secondary-photo')
+      await expect(original).toHaveValue('')
+      await original.selectOption('current-cover')
+      await expect(photos.getByRole('status')).toHaveText('2 matched')
+      const cover = incoming.getByRole('img', { name: 'Printmaking cover' })
+      async function showCover(device: 'Desktop' | 'Tablet' | 'Mobile') {
+        await use(button(dialog, device))
+        await expect
+          .poll(() =>
+            cover.evaluate((img: HTMLImageElement) =>
+              img.complete && img.naturalWidth ? new URL(img.currentSrc).pathname : '',
+            ),
+          )
+          .toBe(`/replacement-photos/cover-${device.toLowerCase()}.webp`)
+      }
+      await showCover('Desktop')
+      await showCover('Tablet')
+      await showCover('Mobile')
+      await use(button(dialog, 'Before replacement'))
+      await expect(preview.locator('#current-workshop').getByRole('heading')).toHaveText(
+        'Current workshop',
+      )
+      await expect(incoming).toHaveCount(0)
+      await use(button(dialog, 'After replacement'))
+      await expect(cover).toBeVisible()
+      await target.selectOption('carving-photo')
+      await expect(original).toHaveValue('current-detail')
+      await original.selectOption('')
+      await expect(photos.getByRole('status')).toHaveText('1 matched')
+      await expect(
+        incoming.getByRole('img', { name: 'Ink rollers beside blue proofs' }),
+      ).toBeVisible()
+      await original.selectOption('current-detail')
+      await expect(photos.getByRole('status')).toHaveText('2 matched')
+      await expect(incoming.getByRole('img', { name: 'Paper detail' })).toHaveAttribute(
+        'data-sigil-preview-current',
+        '',
+      )
+      await target.selectOption('carving-secondary-photo')
+      await expect(original).toHaveValue('current-cover')
+      await expect(cover).toHaveAttribute('data-sigil-preview-current', '')
+      if (info.project.name === 'chromium') {
+        await photos.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath(touch ? 'replace-photos-320.png' : 'replace-photos-desktop.png'),
+          animations: 'disabled',
+        })
+      }
+      expect(await snapshot(page)).toEqual(before)
+      await use(button(dialog, 'Replace block'))
+      await expect(dialog).toBeHidden()
+      const article = page.frameLocator('.sigil-canvas-iframe').locator('article#current-workshop')
+      await expect(article.getByRole('img', { name: 'Paper detail' })).toHaveAttribute(
+        'src',
+        '/replacement-photos/detail.svg',
+      )
+      const picture = article.locator('picture > img[alt="Printmaking cover"]').locator('..')
+      await expect
+        .poll(() =>
+          picture
+            .locator('source')
+            .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('srcset'))),
+        )
+        .toEqual(['/replacement-photos/cover-mobile.webp', '/replacement-photos/cover-tablet.webp'])
+      expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('keeps the original photo across devices when replacing a block', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.route('**/photo-reuse/*.webp', (route) =>
+        route.fulfill({ path: 'examples/laravel/public/workshop-printmaking.webp' }),
+      )
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      await page.evaluate((media) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', {
+          type: 'section',
+          tagName: 'article',
+          name: 'Original workshop',
+          content: '',
+          attributes: { id: 'original-workshop' },
+          children: [
+            {
+              id: 'photo-reuse-title',
+              type: 'heading',
+              tagName: 'h2',
+              content: 'Current workshop',
+            },
+            {
+              id: 'photo-reuse-picture',
+              type: 'section',
+              tagName: 'picture',
+              attributes: { 'data-mobile-picture': 'v1' },
+              style: { display: 'contents' },
+              children: [
+                ...(['mobile', 'tablet'] as const).map((device) => ({
+                  id: 'photo-reuse-' + device,
+                  type: 'section',
+                  tagName: 'source',
+                  attributes: {
+                    'data-mobile-image': 'v1',
+                    media: media[device],
+                    srcset: '/photo-reuse/' + device + '.webp',
+                  },
+                })),
+                {
+                  id: 'photo-reuse-image',
+                  type: 'image',
+                  attributes: { alt: 'Original workshop photo', src: '/photo-reuse/desktop.webp' },
+                  style: { width: '160px', 'object-fit': 'contain' },
+                },
+              ],
+            },
+          ],
+        })
+        engine.select('session-1')
+      }, responsiveImageSourceMedia)
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:carving"].sigil-block-row')
+      await use(button(card, 'Preview Exhibition card'))
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      const scene = dialog.frameLocator('iframe')
+      const incoming = scene.locator('[data-sigil-incoming-block]')
+      const keep = dialog.getByRole('checkbox', { name: 'Keep original photo' })
+      const togglePhoto = () => (touch ? keep.locator('..').tap() : keep.press('Space'))
+      const templatePhoto = scene.getByRole('img', { name: 'Ink rollers beside blue proofs' })
+      const originalPhoto = incoming.getByRole('img', { name: 'Original workshop photo' })
+      async function shows(device: string) {
+        await expect
+          .poll(() =>
+            originalPhoto.evaluate((img: HTMLImageElement) =>
+              img.complete && img.naturalWidth ? new URL(img.currentSrc).pathname : '',
+            ),
+          )
+          .toBe('/photo-reuse/' + device + '.webp')
+      }
+      await expect(keep).toBeHidden()
+      await use(button(dialog, 'Preview replacing selection'))
+      await expect(keep).not.toBeChecked()
+      await expect(templatePhoto).toBeVisible()
+      if (touch) expect((await keep.locator('..').boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await togglePhoto()
+      await expect(keep).toBeChecked()
+      await use(button(dialog, 'Desktop'))
+      await shows('desktop')
+      await use(button(dialog, 'Tablet'))
+      await shows('tablet')
+      await use(button(dialog, 'Mobile'))
+      await shows('mobile')
+      await expect(incoming.getByRole('heading', { name: 'Relief printing' })).toBeVisible()
+      await togglePhoto()
+      await expect(templatePhoto).toBeVisible()
+      await togglePhoto()
+      await shows('mobile')
+      if (touch)
+        await expect(dialog.getByRole('region', { name: 'Scroll preview content' })).toBeInViewport(
+          {
+            ratio: 0.65,
+          },
+        )
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('keep-original-photo.png'),
+          animations: 'disabled',
+        })
+      await use(button(dialog, 'Back to insertion preview'))
+      await expect(keep).toBeHidden()
+      await expect(templatePhoto).toBeVisible()
+      await use(button(dialog, 'Preview replacing selection'))
+      await expect(keep).toBeChecked()
+      await shows('mobile')
+      expect(await snapshot(page)).toEqual(before)
+      await use(button(dialog, 'Replace block'))
+      await expect(dialog).toBeHidden()
+      const article = page.frameLocator('.sigil-canvas-iframe').locator('article#original-workshop')
+      await expect(article.getByRole('img', { name: 'Original workshop photo' })).toHaveAttribute(
+        'src',
+        '/photo-reuse/desktop.webp',
+      )
+      await expect
+        .poll(() =>
+          article
+            .locator('picture > source')
+            .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('srcset'))),
+        )
+        .toEqual(['/photo-reuse/mobile.webp', '/photo-reuse/tablet.webp'])
+      expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
     test('reuses original copy in a replacement and keeps insertion copy separate', async ({
       page,
     }, info) => {
@@ -1295,6 +1621,14 @@ for (const touch of [false, true]) {
           animations: 'disabled',
         })
 
+      await use(button(dialog, 'Before replacement'))
+      await use(copy.getByRole('button', { name: /^Locate .* in preview$/ }).first())
+      await expect(button(dialog, 'After replacement')).toHaveAttribute('aria-pressed', 'true')
+      await expect(revisedHeading).toHaveAttribute('data-sigil-preview-current', '')
+      await use(button(dialog, 'Back to text field'))
+      await expect(heading).toBeFocused()
+      expect(await snapshot(page)).toEqual(before)
+
       await use(editReplacement)
       await use(button(dialog, 'Before replacement'))
       await expect(scene.getByRole('heading', { name: 'Members’ evening', level: 3 })).toBeVisible()
@@ -1317,6 +1651,135 @@ for (const touch of [false, true]) {
         result.getByRole('heading', { name: 'Members’ evening', level: 2 }),
       ).toBeVisible()
       await expect(result.getByText('Bring your member card.', { exact: true })).toBeVisible()
+      expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(before.document)
+      expect(
+        errors.filter((message) => info.project.name !== 'webkit' || message !== sandboxDenial),
+      ).toEqual([])
+    })
+
+    test('reuses selected original link destinations in a template replacement', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        '/fixtures/viewport-sdk.html?sections&templates&gallery-cards&replacement-links',
+      )
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('session-1', {
+          type: 'section',
+          tagName: 'article',
+          name: 'Original workshop',
+          attributes: { id: 'original-workshop' },
+          content: '',
+          children: [
+            {
+              id: 'book-workshop',
+              type: 'text',
+              tagName: 'a',
+              content: 'Book a place',
+              attributes: { href: '/workshops/book', target: '_blank', rel: 'noreferrer' },
+            },
+            {
+              id: 'workshop-hours-link',
+              type: 'text',
+              tagName: 'a',
+              content: 'Check opening hours',
+              attributes: { href: '#workshop-hours' },
+            },
+            {
+              id: 'workshop-terms-link',
+              type: 'text',
+              tagName: 'a',
+              content: 'Read the old terms',
+              attributes: { href: '#workshop-terms' },
+            },
+            {
+              id: 'workshop-terms',
+              type: 'text',
+              tagName: 'p',
+              content: 'Original workshop terms',
+              attributes: { id: 'workshop-terms' },
+            },
+          ],
+        })
+        engine.insert(engine.getTree().id, {
+          id: 'workshop-hours',
+          type: 'text',
+          tagName: 'h2',
+          content: 'Opening hours',
+          attributes: { id: 'workshop-hours' },
+        })
+        engine.select('session-1')
+      })
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      await use(button(panel, 'Template gallery'))
+      const card = panel.locator('[data-block-id="template:evening"].sigil-block-row')
+      await use(button(card, 'Preview Exhibition card'))
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      const reuse = dialog.getByText('Reuse original links', { exact: true })
+      await expect(reuse).toBeHidden()
+      await use(button(dialog, 'Preview replacing selection'))
+      await use(reuse)
+      const booking = dialog.getByRole('combobox', { name: 'Reserve this workshop', exact: true })
+      const details = dialog.getByRole('combobox', { name: 'View workshop details', exact: true })
+      const replace = button(dialog, 'Replace block')
+      await expect(booking).toHaveAccessibleDescription('/reserve')
+      await expect(details).toHaveAccessibleDescription('/details')
+      if (touch) {
+        expect((await booking.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await expect(booking).toBeInViewport({ ratio: 0.95 })
+        await expect(details).toBeInViewport({ ratio: 0.95 })
+      }
+
+      await booking.selectOption({ label: 'Read the old terms · #workshop-terms' })
+      await expect(replace).toBeDisabled()
+      await expect(dialog.getByRole('status')).toContainText('has no usable destination')
+      await booking.selectOption({ label: 'Book a place · /workshops/book · Opens in a new tab' })
+      await details.selectOption({ label: 'Check opening hours · #workshop-hours' })
+      await expect(booking).toHaveAccessibleDescription('/workshops/book · Opens in a new tab')
+      await expect(details).toHaveAccessibleDescription('#workshop-hours')
+      await expect(replace).toBeEnabled()
+
+      const scene = dialog.frameLocator('iframe')
+      await use(button(dialog, 'Before replacement'))
+      await expect(scene.getByRole('link', { name: 'Book a place' })).toBeVisible()
+      await expect(replace).toBeDisabled()
+      await use(button(dialog, 'Mobile'))
+      await use(button(dialog, 'After replacement'))
+      await expect(scene.getByRole('link', { name: 'Reserve this workshop' })).toBeVisible()
+      await expect(booking).toHaveValue('book-workshop')
+      await expect(details).toHaveValue('workshop-hours-link')
+      if (touch) {
+        await use(reuse)
+        await use(reuse)
+        await expect(booking).toBeInViewport({ ratio: 0.95 })
+        await expect(details).toBeInViewport({ ratio: 0.95 })
+      }
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('replacement-links.png'),
+          animations: 'disabled',
+        })
+      expect(await snapshot(page)).toEqual(before)
+
+      await use(replace)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const result = canvas.locator('article#original-workshop')
+      const reserve = result.getByRole('link', { name: 'Reserve this workshop' })
+      await expect(reserve).toHaveAttribute('href', '/workshops/book')
+      await expect(reserve).toHaveAttribute('target', '_blank')
+      await expect(reserve).toHaveAttribute('rel', 'noreferrer noopener')
+      await expect(result.getByRole('link', { name: 'View workshop details' })).toHaveAttribute(
+        'href',
+        '#workshop-hours',
+      )
       expect((await snapshot(page)).history.entries).toHaveLength(before.history.entries.length + 1)
       await page.evaluate(() =>
         (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
@@ -1785,10 +2248,376 @@ test('鍵盤依內容與圖片描述辨認同名範本，更新後可再次搜�
   })
 })
 
+test.describe('320 px 觸控範本圖庫的插入選項', () => {
+  test.use({ viewport: { width: 320, height: 680 }, hasTouch: true })
+
+  test('收合插入選項後可直接看到範本，展開仍可改位置並連續新增', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+    const layers = page.getByRole('searchbox', { name: 'Search layers' })
+    await layers.fill('Break')
+    await layers.press('Enter')
+    await openLibraryForSelection(page, (control) => control.tap())
+
+    const library = page.locator('.sigil-blocks-panel')
+    const position = library.getByRole('combobox', { name: 'Insertion position' })
+    const repeat = library.getByRole('checkbox', { name: 'Keep adding blocks' })
+    const toggle = library.getByRole('button', { name: /^Insertion options/ })
+    const imageAction = button(library, 'Insert image or album')
+    await expect(position).toHaveValue('last')
+    await expect(toggle).toBeHidden()
+    await button(library, 'Template gallery').tap()
+    await expect(toggle).toHaveAccessibleName(/Insert at the end of Break/)
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(position).toBeHidden()
+    await expect(repeat).toBeHidden()
+    await expect(imageAction).toBeHidden()
+    await expect(button(library, 'Template files')).toBeInViewport()
+    const morning = library.locator('.sigil-block-row[data-block-id="template:morning"]')
+    const insert = button(morning, 'Insert Session card')
+    await expect(insert).toBeInViewport({ ratio: 0.5 })
+    await shot(page, info, 'compact-gallery-placement')
+
+    await toggle.tap()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    await expect(imageAction).toBeVisible()
+    await position.selectOption('before')
+    await repeat.check()
+    await position.press('Escape')
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await expect(toggle).toHaveAccessibleName(/Insert before Break/)
+    await insert.tap()
+
+    const frame = page.frameLocator('.sigil-canvas-iframe')
+    await expect(
+      frame.locator('[data-sigil-id="break"]').locator('xpath=preceding-sibling::*[1]'),
+    ).toHaveText('Morning registration')
+    await expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await toggle.tap()
+    await expect(position).toHaveValue('after')
+    await expect(repeat).toBeChecked()
+    await button(library, 'Done').tap()
+    await expect(toggle).toBeHidden()
+    expect(errors).toEqual([])
+  })
+
+  test('展開圖庫使用整個編輯區，收合後接續原插入位置', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+    const layers = page.getByRole('searchbox', { name: 'Search layers' })
+    await layers.fill('Break')
+    await layers.press('Enter')
+    await openLibraryForSelection(page, (control) => control.tap())
+
+    const library = page.locator('.sigil-blocks-panel')
+    const canvas = page.locator('.sigil-sdk-canvas-column')
+    const frame = page.frameLocator('.sigil-canvas-iframe')
+    const parent = frame.locator('[data-sigil-id="break"]')
+    const expand = button(library, 'Expand block library')
+    const collapse = button(library, 'Collapse block library')
+    const position = library.getByRole('button', { name: /^Insertion options/ })
+    await library.getByRole('checkbox', { name: 'Keep adding blocks' }).check()
+    await button(library, 'Template gallery').tap()
+    const search = library.getByRole('searchbox')
+    await search.fill('Morning registration')
+    await expect(position).toHaveAccessibleName(/Insert at the end of Break/)
+    const split = (await library.boundingBox())!
+    await expand.tap()
+    await expect(collapse).toBeFocused()
+    await expect(canvas).toBeHidden()
+    expect((await library.boundingBox())!.height).toBeGreaterThan(split.height + 150)
+
+    const morning = library.locator('.sigil-block-row[data-block-id="template:morning"]')
+    const previewButton = button(morning, 'Preview Session card')
+    await expect(morning).toBeInViewport({ ratio: 0.9 })
+    await shot(page, info, 'expanded-mobile-gallery')
+    await previewButton.tap()
+    const preview = page.getByRole('dialog', { name: 'Block preview' })
+    await expect(preview.frameLocator('iframe').getByText('Morning registration')).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(previewButton).toBeFocused()
+    await expect(collapse).toBeVisible()
+
+    await collapse.tap()
+    await expect(canvas).toBeVisible()
+    await expect(expand).toBeFocused()
+    await expect(search).toHaveValue('Morning registration')
+    await expect(position).toHaveAccessibleName(/Insert at the end of Break/)
+
+    await expand.tap()
+    const insert = button(morning, 'Insert Session card')
+    const card = (await insert.boundingBox())!
+    const footer = (await page.locator('.sigil-sdk-footer').boundingBox())!
+    const center = card.x + card.width / 2
+    await page.mouse.move(center, card.y + card.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(center, footer.y + footer.height / 2, { steps: 3 })
+    await expect(canvas).toBeVisible()
+    await page.mouse.up()
+    await expect(parent.getByText('Morning registration')).toHaveCount(0)
+    await expect(position).toHaveAccessibleName(/Insert at the end of Break/)
+
+    await expand.tap()
+    await insert.tap()
+    await expect(parent.getByText('Morning registration')).toHaveCount(1)
+    await expect(canvas).toBeHidden()
+    await expect(search).toHaveValue('Morning registration')
+    await button(library, 'Done').tap()
+    await expect(canvas).toBeVisible()
+    await expect(parent.getByText('Morning registration')).toBeVisible()
+
+    await expand.tap()
+    const toggleCanvasFocus = () =>
+      page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('canvas-focus'),
+      )
+    await toggleCanvasFocus()
+    await expect(canvas).toBeVisible()
+    await expect(library).toBeHidden()
+    await toggleCanvasFocus()
+    await expect(collapse).toBeVisible()
+    await expect(canvas).toBeHidden()
+    await search.fill('Evening registration')
+    await button(library, 'Insert Session card').tap()
+    await expect(canvas).toBeVisible()
+    await expect(frame.getByText('Evening registration')).toHaveAttribute(
+      'data-sigil-selected',
+      '1',
+    )
+    expect(errors).toEqual([])
+  })
+})
+
 for (const width of [1440, 375]) {
   const touch = width === 375
   test.describe(width + ' px 同名範本預覽', () => {
     test.use({ viewport: { width, height: touch ? 812 : 900 }, hasTouch: touch })
+    test('圖庫和指令可搜尋範本後段文案及第二張圖片', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      const requests: string[] = []
+      page.on('request', (request) => {
+        if (request.url().includes('unopened-gallery-rack')) requests.push(request.url())
+      })
+      await page.goto(
+        '/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections&search-template-content',
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      if (touch) await use(button(panel, 'Expand block library'))
+      await use(button(panel, 'Template gallery'))
+      const search = panel.getByRole('searchbox')
+      const cards = panel.locator('.sigil-block-row')
+      const carving = cards.filter({ hasText: 'Relief printing' })
+      await search.fill('collector tickets')
+      await expect(cards).toHaveCount(1)
+      await expect(carving.locator('.sigil-gallery-match mark')).toHaveText([
+        'Collector',
+        'tickets',
+      ])
+      await search.fill('drying rack')
+      await expect(carving.locator('.sigil-gallery-photo')).toHaveCount(1)
+      await expect(
+        carving.getByRole('button', { name: 'Insert Exhibition card' }),
+      ).toHaveAccessibleDescription(/Paper drying rack beside the press/)
+      const filename = 'unopened-gallery-rack-mobile.png'
+      await search.fill(filename)
+      const match = carving.locator('.sigil-gallery-match mark')
+      await expect(match).toHaveText(filename)
+      await match.scrollIntoViewIfNeeded()
+      await expect(match).toBeInViewport()
+      await shot(page, info, 'secondary-image-search')
+      for (const excluded of ['Internal installation notes', 'revision=staff-only']) {
+        await search.fill(excluded)
+        await expect(cards).toHaveCount(0)
+      }
+
+      await use(button(page, 'Search commands'))
+      const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      const query = palette.getByRole('combobox', { name: 'Search commands' })
+      const result = palette.getByRole('option', { name: 'Preview Exhibition card', exact: true })
+      await query.fill('collector drying rack')
+      await expect(result).toHaveCount(1)
+      await expect(result.locator('mark')).toHaveText(['drying', 'rack'])
+      await query.fill(filename)
+      await expect(result.locator('mark')).toHaveText(filename)
+      expect(requests).toEqual([])
+      expect(errors).toEqual([])
+    })
+
+    test('從畫布搜尋範本文案、圖片描述和檔名，並預覽正確版本', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 740 })
+      const archivedRequests: string[] = []
+      page.on('request', (request) => {
+        if (request.url().includes('unopened-exhibition-')) archivedRequests.push(request.url())
+      })
+      await page.goto('/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections')
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, 'Search commands'))
+      const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      const search = palette.getByRole('combobox', { name: 'Search commands' })
+      const card = palette.getByRole('option', { name: 'Preview Exhibition card', exact: true })
+      await search.fill('maple block')
+      await expect(card).toHaveCount(1)
+      await expect(card.locator('mark')).toHaveText(['maple', 'block'])
+      await search.fill('Exhibition card blue proofs')
+      await expect(card).toHaveCount(1)
+      await expect(card).toHaveAccessibleDescription(/Ink rollers beside blue proofs/)
+      await expect(card.locator('mark')).toHaveText(['blue', 'proofs'])
+      if (touch) {
+        const clear = button(palette, 'Clear search')
+        await expect(clear).toBeVisible()
+        expect((await clear.boundingBox())?.width).toBe(44)
+      }
+      await shot(page, info, 'command-template-content')
+      if (touch) await card.tap()
+      else await search.press('Enter')
+
+      const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      await expect(
+        preview.frameLocator('iframe').getByRole('heading', { name: 'Relief printing' }),
+      ).toBeVisible()
+      await use(button(preview, 'Back to search results'))
+      await expect(search).toHaveValue('Exhibition card blue proofs')
+      await expect(card).toHaveAttribute('aria-selected', 'true')
+
+      const filename = 'unopened-exhibition-portrait.png'
+      await search.fill(filename)
+      const archive = palette.getByRole('option', { name: 'Preview Archive cover', exact: true })
+      await expect(archive.locator('mark')).toHaveText(filename)
+      await expect(archive).toHaveAccessibleDescription(new RegExp(filename.replace('.', '\\.')))
+      await search.fill('edition=proof-only')
+      await expect(archive).toHaveCount(0)
+      expect(archivedRequests).toEqual([])
+      expect(await snapshot(page)).toEqual(before)
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('在圖庫跨分類排列釘選範本，重開仍沿用新順序', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      await page.goto('/fixtures/viewport-sdk.html?templates&insert-blocks&sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const library = page.locator('.sigil-blocks-panel')
+      const gallery = button(library, 'Template gallery')
+      const pins = button(library, 'Pinned templates')
+      const arrange = button(library, 'Arrange pinned templates')
+      const search = library.getByRole('searchbox')
+      const categories = library.getByRole('combobox', { name: 'Template category' })
+      const sort = library.getByRole('combobox', { name: 'Sort', exact: true })
+      const cards = library.locator('.sigil-block-row')
+      const morning = cards.filter({ hasText: 'Morning registration' })
+      const evening = cards.filter({ hasText: 'Evening registration' })
+      const before = await snapshot(page)
+
+      await use(gallery)
+      await use(button(morning, 'Pin Session card'))
+      await use(button(evening, 'Pin Session card'))
+      await sort.selectOption('pinned')
+      await expect(arrange).toBeVisible()
+      await use(pins)
+      await sort.selectOption('name')
+      await categories.selectOption({ label: 'Morning' })
+      await search.fill('Morning registration')
+      await expect(cards).toHaveCount(1)
+      await use(arrange)
+
+      const dialog = page.getByRole('dialog', { name: 'Arrange pinned templates' })
+      const rows = dialog.getByRole('listitem')
+      await expect(rows).toHaveCount(2)
+      await expect(rows.first()).toContainText('Morning registration')
+      const eveningRow = rows.filter({ hasText: 'Evening registration' })
+      const earlier = button(eveningRow, 'Move Session card earlier')
+      if (touch) await earlier.tap()
+      else await earlier.press('Alt+ArrowUp')
+      await expect(rows.first()).toContainText('Evening registration')
+      const later = button(eveningRow, 'Move Session card later')
+      await expect(later).toBeFocused()
+      await expect(dialog.getByRole('status')).toHaveText('Moved Session card to position 1.')
+      await shot(page, info, 'pinned-template-order')
+      if (touch) await use(button(dialog, 'Done'))
+      else await later.press('Escape')
+
+      await expect(arrange).toBeFocused()
+      await expect(search).toHaveValue('Morning registration')
+      await expect(categories).toHaveValue('category:Morning')
+      await expect(sort).toHaveValue('pinned')
+      await expect(cards).toHaveCount(1)
+      expect(await snapshot(page)).toEqual(before)
+      await categories.selectOption({ index: 0 })
+      await search.clear()
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:evening')
+
+      await page.reload()
+      await use(gallery)
+      await use(pins)
+      await expect(cards).toHaveCount(2)
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:evening')
+      expect(errors).toEqual([])
+    })
+
+    test('範本圖庫按名稱與釘選排序，保留篩選並預覽第一筆', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      await page.goto('/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections')
+      const layers = page.getByRole('searchbox', { name: 'Search layers' })
+      await layers.fill('Break')
+      await layers.press('Enter')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await openLibraryForSelection(page, use)
+
+      const panel = page.locator('.sigil-blocks-panel')
+      const gallery = button(panel, 'Template gallery')
+      const sort = panel.getByRole('combobox', { name: 'Sort', exact: true })
+      const category = panel.getByRole('combobox', { name: 'Template category' })
+      const search = panel.getByRole('searchbox')
+      const cards = panel.locator('.sigil-block-row')
+      const carving = cards.filter({ hasText: 'Relief printing' })
+      const evening = cards.filter({ hasText: 'Open studio' })
+      await expect(sort).toBeHidden()
+      await use(gallery)
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:carving')
+      await sort.selectOption({ label: 'By name' })
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:archive-photo')
+
+      await category.selectOption({ label: 'Public programme' })
+      await search.fill('Exhibition card')
+      await expect(cards).toHaveCount(2)
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:carving')
+      await sort.selectOption({ label: 'Pinned first' })
+      const pin = button(evening, 'Pin Exhibition card')
+      await use(pin)
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:evening')
+      await expect(pin).toBeFocused()
+      await expect(pin).toHaveAttribute('aria-pressed', 'true')
+      await expect(carving).toBeVisible()
+
+      await use(gallery)
+      await expect(sort).toBeHidden()
+      await use(gallery)
+      await expect(search).toHaveValue('Exhibition card')
+      await expect(category).toHaveValue('category:Public programme')
+      await expect(sort).toHaveValue('pinned')
+      if (touch) {
+        const categoryBox = (await category.boundingBox())!
+        const sortBox = (await sort.boundingBox())!
+        expect(sortBox.y).toBeCloseTo(categoryBox.y)
+        expect(sortBox.x).toBeGreaterThanOrEqual(categoryBox.x + categoryBox.width)
+      }
+      await shot(page, info, 'pinned-first-sort')
+      await search.press('Enter')
+      const preview = page.getByRole('dialog', { name: 'Block preview' })
+      await expect(preview.frameLocator('iframe').getByText('Open studio')).toBeVisible()
+      await page.keyboard.press('Escape')
+      await use(pin)
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:carving')
+      await expect(cards).toHaveCount(2)
+      expect(errors).toEqual([])
+    })
+
     test('在圖庫瀏覽已釘選與最近範本，批次沿用目前篩選', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       if (touch) await page.setViewportSize({ width: 320, height: 812 })
@@ -2090,6 +2919,99 @@ for (const width of [1440, 375]) {
         (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
       )
       expect((await snapshot(page)).document).toEqual(before.document)
+      expect(errors).toEqual([])
+    })
+
+    test('從預覽釘選範本，在對照中管理兩份候選並回圖庫接續', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 760 })
+      const url = '/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections'
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-blocks-panel')
+      const gallery = button(panel, 'Template gallery')
+      const search = panel.getByRole('searchbox')
+      const cards = panel.locator('.sigil-block-row')
+      const first = cards.filter({ hasText: 'Relief printing' })
+      const second = cards.filter({ hasText: 'Open studio' })
+      const filter = button(panel, 'Pinned templates')
+      async function openGallery() {
+        const layers = page.getByRole('searchbox', { name: 'Search layers' })
+        await layers.fill('Break')
+        await layers.press('Enter')
+        await openLibraryForSelection(page, use)
+        if ((await gallery.getAttribute('aria-pressed')) !== 'true') await use(gallery)
+      }
+      await page.goto(url)
+      await openGallery()
+      await search.fill('Exhibition card')
+      await panel.getByRole('combobox', { name: 'Sort', exact: true }).selectOption('pinned')
+      await expect(cards).toHaveCount(2)
+      const trigger = button(first, 'Preview Exhibition card')
+      await use(trigger)
+      const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      const pin = button(preview, 'Pin Exhibition card · Relief printing')
+      const otherPin = button(preview, 'Pin Exhibition card · Open studio')
+      const position = preview.getByRole('combobox', { name: 'Insertion position' })
+      await expect(pin).toHaveAttribute('aria-pressed', 'false')
+      await use(button(preview, 'Mobile'))
+      await position.selectOption('first')
+      const before = await snapshot(page)
+      await use(pin)
+      await expect(pin).toBeFocused()
+      await expect(pin).toHaveAttribute('aria-pressed', 'true')
+      await use(button(preview, 'Compare variants'))
+      const modes = preview.getByRole('group', { name: 'View versions', exact: true })
+      if (touch) {
+        await use(button(modes, 'Comparison'))
+        await expect(pin).toBeHidden()
+      }
+      await use(otherPin)
+      await expect(otherPin).toBeFocused()
+      await expect(otherPin).toHaveAttribute('aria-pressed', 'true')
+      await expect(
+        preview
+          .getByRole('region', { name: 'Comparison version', exact: true })
+          .frameLocator('iframe')
+          .getByText('Open studio', { exact: true }),
+      ).toBeVisible()
+      const bounds = await otherPin.boundingBox()
+      expect(bounds?.width).toBeGreaterThanOrEqual(44)
+      expect(bounds?.height).toBeGreaterThanOrEqual(44)
+      expect(await preview.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      await shot(page, info, 'pin-compared-template')
+      if (touch) await use(button(modes, 'Both'))
+      await expect(pin).toHaveAttribute('aria-pressed', 'true')
+      await use(pin)
+      await expect(pin).toHaveAttribute('aria-pressed', 'false')
+      await expect(otherPin).toHaveAttribute('aria-pressed', 'true')
+      await expect(button(preview, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
+      await expect(position).toHaveValue('first')
+      expect(await snapshot(page)).toEqual(before)
+      await use(button(preview, 'Close'))
+      await expect(trigger).toBeFocused()
+      await expect(search).toHaveValue('Exhibition card')
+      await expect(cards.first()).toHaveAttribute('data-block-id', 'template:evening')
+      await use(filter)
+      await expect(cards).toHaveCount(1)
+      await expect(second).toBeVisible()
+
+      await page.reload()
+      await openGallery()
+      if ((await filter.getAttribute('aria-pressed')) !== 'true') await use(filter)
+      await expect(cards).toHaveCount(1)
+      await use(button(second, 'Preview Exhibition card'))
+      const beforeUnpin = await snapshot(page)
+      await expect(otherPin).toHaveAttribute('aria-pressed', 'true')
+      await use(otherPin)
+      await expect(otherPin).toHaveAttribute('aria-pressed', 'false')
+      await expect(
+        preview.frameLocator('iframe').getByText('Open studio', { exact: true }),
+      ).toBeVisible()
+      expect(await snapshot(page)).toEqual(beforeUnpin)
+      await use(button(preview, 'Close'))
+      await expect(search).toBeFocused()
+      await expect(cards).toHaveCount(0)
+      await expect(filter).toHaveAttribute('aria-pressed', 'true')
       expect(errors).toEqual([])
     })
 
@@ -2415,6 +3337,70 @@ test('範本圖庫可找到未展開的卡片，返回時保留既有的釘選�
   })
 })
 
+test('重開工作區後可接續圖庫篩選，條件失效時可清除', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const fixture = '/fixtures/viewport-sdk.html?templates&insert-blocks&sections'
+  const session = '&workspace-session=gallery-reading'
+  const cardsUrl = fixture + '&gallery-cards'
+  await page.goto(cardsUrl + session)
+  const before = await snapshot(page)
+  const library = page.locator('.sigil-blocks-panel')
+  const openGallery = button(library, 'Template gallery')
+  const query = library.getByRole('searchbox')
+  const category = library.getByRole('combobox', { name: 'Template category' })
+  const sort = library.getByRole('combobox', { name: 'Sort', exact: true })
+  const pins = button(library, 'Pinned templates')
+  const cards = library.locator('.sigil-block-row')
+  const evening = cards.filter({ hasText: 'Open studio' })
+
+  await openGallery.press('Enter')
+  await query.fill('Exhibition card')
+  await category.selectOption({ label: 'Public programme' })
+  await sort.selectOption({ label: 'By name' })
+  await button(evening, 'Pin Exhibition card').press('Enter')
+  await pins.press('Enter')
+  await expect(cards).toHaveCount(1)
+  expect(await snapshot(page)).toEqual(before)
+
+  await page.reload()
+  await expect(openGallery).toHaveAttribute('aria-pressed', 'false')
+  await openGallery.press('Enter')
+  await expect(query).toHaveValue('Exhibition card')
+  await expect(category).toHaveValue('category:Public programme')
+  await expect(sort).toHaveValue('name')
+  await expect(pins).toHaveAttribute('aria-pressed', 'true')
+  await expect(cards).toHaveCount(1)
+  await expect(evening).toBeVisible()
+  await shot(page, info, 'restored-gallery-filters')
+
+  await page.goto(cardsUrl + '&workspace-session=another-gallery')
+  await openGallery.press('Enter')
+  await expect(query).toHaveValue('')
+  await expect(category).toHaveValue('all-templates')
+  await expect(sort).toHaveValue('default')
+  await expect(pins).toHaveAttribute('aria-pressed', 'false')
+  await expect(cards).toHaveCount(3)
+
+  await page.goto(fixture + session)
+  await openGallery.press('Enter')
+  await expect(category).toHaveValue('all-templates')
+  await expect(query).toHaveValue('Exhibition card')
+  await expect(sort).toHaveValue('name')
+  await expect(cards).toHaveCount(0)
+  await button(library, 'Clear template filters').press('Enter')
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('')
+  await expect(pins).toHaveAttribute('aria-pressed', 'false')
+  await expect(cards).toHaveCount(12)
+  await page.reload()
+  await openGallery.press('Enter')
+  await expect(query).toHaveValue('')
+  await expect(sort).toHaveValue('name')
+  await expect(cards).toHaveCount(12)
+  expect(errors).toEqual([])
+})
+
 test.describe('320 px 觸控工作坊', () => {
   test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
 
@@ -2437,14 +3423,17 @@ test.describe('320 px 觸控工作坊', () => {
       crop.getContext('2d')!.drawImage(img, 25, 160, 260, 360, 0, 0, 130, 180)
       return crop.toDataURL('image/png')
     })
-    await original.scrollIntoViewIfNeeded()
-    const area = (await original.boundingBox())!
-    const bounds = (await frame.boundingBox())!
-    await page.touchscreen.tap(
-      (Math.max(area.x, bounds.x) + Math.min(area.x + area.width, bounds.x + bounds.width)) / 2,
-      (Math.max(area.y, bounds.y) + Math.min(area.y + area.height, bounds.y + bounds.height)) / 2,
-    )
-    await expect(original).toHaveAttribute('data-sigil-selected', '1')
+    async function selectCover() {
+      await original.scrollIntoViewIfNeeded()
+      const area = (await original.boundingBox())!
+      const bounds = (await frame.boundingBox())!
+      await page.touchscreen.tap(
+        (Math.max(area.x, bounds.x) + Math.min(area.x + area.width, bounds.x + bounds.width)) / 2,
+        (Math.max(area.y, bounds.y) + Math.min(area.y + area.height, bounds.y + bounds.height)) / 2,
+      )
+      await expect(original).toHaveAttribute('data-sigil-selected', '1')
+    }
+    await selectCover()
     await button(page, '圖層／設定').tap()
     const settings = page.locator('[data-compact-panel="settings"]')
     await button(settings, '元件設定').tap()
@@ -2480,12 +3469,42 @@ test.describe('320 px 觸控工作坊', () => {
     await drafts.getByRole('textbox', { name: '新草稿名稱' }).fill('週末版畫小聚')
     await button(drafts, '建立並開啟').tap()
     await expect(page.locator('#workspace-title')).toHaveText('週末版畫小聚')
-    await page.reload()
-    await expect(original).toHaveJSProperty('naturalWidth', 1200)
-    await button(page, '區塊').tap()
     const panel = page.locator('.sigil-blocks-panel')
     const toggle = button(panel, '範本圖庫')
+    const gallerySearch = panel.getByRole('searchbox', { name: '搜尋範本名稱或內容' })
+    const gallerySort = panel.getByRole('combobox', { name: '排序' })
+    await button(page, '區塊').tap()
     await toggle.tap()
+    await gallerySearch.fill('秋季版畫展')
+    await gallerySort.selectOption('name')
+
+    await page.reload()
+    await expect(original).toHaveJSProperty('naturalWidth', 1200)
+    await selectCover()
+    const toolbar = page.getByRole('toolbar', { name: '元件操作' })
+    const add = button(toolbar, '在此新增區塊')
+    if (!(await add.isVisible())) {
+      await button(toolbar, '更多元件操作').tap()
+      await toolbar.getByRole('searchbox', { name: '搜尋元件操作' }).fill('在此新增區塊')
+    }
+    await add.tap()
+    const position = panel.getByRole('combobox', { name: '插入位置' })
+    await expect(position).toHaveValue('after')
+    await toggle.tap()
+    await expect(gallerySearch).toHaveValue('秋季版畫展')
+    await expect(gallerySort).toHaveValue('name')
+    await expect(panel.getByRole('button', { name: /^插入選項/ })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    )
+    await expect(position).toBeHidden()
+    const fileActions = button(panel, '範本檔案')
+    await fileActions.tap()
+    const fileMenu = page.getByRole('menu', { name: '範本檔案', exact: true })
+    await expect(fileMenu.getByRole('menuitem', { name: '匯入範本' })).toBeEnabled()
+    await expect(fileMenu.getByRole('menuitem', { name: '下載範本套件' })).toBeEnabled()
+    await page.keyboard.press('Escape')
+    await expect(fileActions).toBeFocused()
     const row = panel.locator('.sigil-block-row').filter({ has: button(page, '插入 ' + label) })
     await expect(row).toContainText('版畫紙樣')
     const photos = row.locator('.sigil-gallery-photo[data-ready] :is(canvas,img)')

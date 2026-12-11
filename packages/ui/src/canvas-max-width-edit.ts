@@ -1,10 +1,10 @@
 import type { Engine, ResponsiveDevice } from '@cluion/sigil-core'
 import {
   createCanvasAppearanceControls,
-  createTextValueField,
   type AppearanceControlsOptions,
 } from './canvas-appearance-controls.js'
 import { createCanvasSectionSizeDraft } from './canvas-section-size-draft.js'
+import { createCanvasSectionSizeField } from './canvas-section-size-grip.js'
 import { uiText } from './i18n.js'
 
 const property = 'max-width'
@@ -68,27 +68,47 @@ const alignmentLabels = {
 
 export function createCanvasMaxWidthControls(
   options: AppearanceControlsOptions<typeof property> & {
+    iframe: HTMLIFrameElement
     target: HTMLElement
+    trial?: boolean
     draft: Pick<
       NonNullable<ReturnType<typeof createCanvasMaxWidthDraft>>,
-      'alignments' | 'setAlignment'
+      'alignments' | 'alignment' | 'setAlignment' | 'accepts' | 'valid'
     >
   },
 ) {
-  const { draft, i18n } = options
-  return createCanvasAppearanceControls({
+  const { draft, i18n, target, trial } = options
+  function pageOverflow(): number {
+    const page = target.ownerDocument.scrollingElement
+    const excess = page ? page.scrollWidth - page.clientWidth : 0
+    return excess > 1 ? excess : 0
+  }
+  const originalOverflow = trial ? pageOverflow() : undefined
+  if (trial && draft.accepts('100%')) draft.set(property, '100%')
+
+  let sizeField: ReturnType<typeof createCanvasSectionSizeField> | undefined
+  const controls = createCanvasAppearanceControls({
     ...options,
     availableTools: [],
     name: property,
     primary: property,
     labels,
     pinDetail: true,
+    announceDetail: trial,
     detail() {
-      const width = options.target.offsetWidth
-      return [`區段實際寬度 ${width} px`, `Rendered section width ${width} px`]
+      const width = target.offsetWidth
+      const zh = `區段實際寬度 ${width} px`
+      const en = `Rendered section width ${width} px`
+      if (originalOverflow === undefined) return [zh, en]
+      const range = `${originalOverflow} → ${pageOverflow()} px`
+      return [`${zh} · 頁面橫向溢出 ${range}`, `${en} · Page overflow ${range}`]
     },
     valueField(doc, onInput, onAlignmentChange) {
-      const width = createTextValueField(doc, onInput)
+      sizeField = createCanvasSectionSizeField(property, doc, onInput, {
+        ...options,
+        alignment: draft.alignment,
+      })
+      const width = sizeField.field
       if (!draft.alignments.length) return width
       const fields = doc.createElement('div')
       fields.className = 'sigil-appearance-value-fields sigil-section-width-fields'
@@ -131,4 +151,10 @@ export function createCanvasMaxWidthControls(
       { value: '960px' },
     ],
   })
+  return {
+    destroy() {
+      sizeField?.destroy()
+      controls.destroy()
+    },
+  }
 }

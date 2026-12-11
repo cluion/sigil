@@ -78,22 +78,23 @@ export function attachmentDeliveryIssue(
     return 'encoding'
 }
 
+export function formSubmitters(doc: Document, form: HTMLFormElement) {
+  return Array.from(doc.querySelectorAll('button,input[type=submit],input[type=image]')).filter(
+    (control): control is HTMLButtonElement | HTMLInputElement =>
+      isNativeSubmitter(control) &&
+      control.form === form &&
+      !control.matches(':disabled') &&
+      !control.closest('datalist'),
+  )
+}
+
 export function attachmentSubmitRoutes(doc: Document, formId: string) {
   const form = doc.querySelector<HTMLFormElement>(`form[data-sigil-id="${CSS.escape(formId)}"]`)
   if (!form || !hasNamedFileFields(doc, form)) return []
-  const routes: (SubmitOverride & { label: string })[] = []
-  for (const control of doc.querySelectorAll<HTMLButtonElement | HTMLInputElement>(
-    'button,input[type=submit],input[type=image]',
-  )) {
-    if (
-      !isNativeSubmitter(control) ||
-      control.form !== form ||
-      control.matches(':disabled') ||
-      control.closest('datalist')
-    )
-      continue
-    routes.push({ ...submitOverride(control), label: submitterLabel(control) })
-  }
+  const routes = formSubmitters(doc, form).map((control) => ({
+    ...submitOverride(control),
+    label: submitterLabel(control),
+  }))
   return routes.length ? routes : [{ label: '' }]
 }
 

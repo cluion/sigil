@@ -22,7 +22,7 @@ import {
   radioGroupBlockDef,
   navigationBlockDef,
 } from '@cluion/sigil-blocks'
-import { createId } from '@cluion/sigil-core'
+import { createId, findNode } from '@cluion/sigil-core'
 import type { ComponentNode, TemplateDef } from '@cluion/sigil-core'
 import { MemoryTemplateStore } from '@cluion/sigil-store-json'
 import type { LayerClipboardSnapshot } from '@cluion/sigil-ui'
@@ -311,12 +311,61 @@ function workshopTemplates(): TemplateDef[] {
         children: [
           { ...blockText(heading), tagName: 'h2' },
           blockText(text),
+          ...(query.has('replacement-links')
+            ? [
+                {
+                  ...blockText('Reserve this workshop'),
+                  tagName: 'a',
+                  attributes: { href: '/reserve' },
+                  style: { display: 'block' },
+                },
+                {
+                  ...blockText('View workshop details'),
+                  tagName: 'a',
+                  attributes: { href: '/details' },
+                  style: { display: 'block' },
+                },
+              ]
+            : []),
           ...(photo
             ? [
                 {
                   id: id + '-photo',
                   type: 'image',
                   attributes: { src: artwork, alt: 'Ink rollers beside blue proofs' },
+                },
+              ]
+            : []),
+          ...(photo && query.has('search-template-content')
+            ? [
+                blockText('Collector tickets are available at the side entrance.'),
+                { ...blockText('Internal installation notes'), hidden: true },
+                {
+                  id: 'carving-secondary-picture',
+                  type: 'section',
+                  tagName: 'picture',
+                  attributes: { 'data-mobile-picture': 'v1' },
+                  style: { display: 'contents' },
+                  children: [
+                    {
+                      id: 'carving-secondary-mobile',
+                      type: 'section',
+                      tagName: 'source',
+                      attributes: {
+                        media: '(max-width: 480px)',
+                        'data-mobile-image': 'v1',
+                        srcset: '/unopened-gallery-rack-mobile.png?revision=staff-only',
+                      },
+                    },
+                    {
+                      id: 'carving-secondary-photo',
+                      type: 'image',
+                      attributes: {
+                        src: '/unopened-gallery-rack.png',
+                        alt: 'Paper drying rack beside the press',
+                      },
+                    },
+                  ],
                 },
               ]
             : []),
@@ -352,8 +401,12 @@ const editor = createEditor({
   ...(query.has('link-pages') && {
     linkPages: createDemoLinkCatalog('en', query.has('link-catalog-retry')),
   }),
+  ...(query.has('preview-published-page') && {
+    publicPageUrl: 'https://published.example/workshop',
+  }),
   commandPaletteStorageKey: query.get('command-palette-scope') ?? undefined,
   selectionPinStorageKey: query.get('selection-pin-scope') ?? undefined,
+  colorPinStorageKey: query.get('color-pin-scope') ?? undefined,
   workspaceSessionStorageKey: query.get('workspace-session') ?? undefined,
   workspacePanelStorageKey: query.has('temporary-panel-widths')
     ? false
@@ -372,6 +425,15 @@ const editor = createEditor({
     ],
   }),
   theme: query.get('theme') === 'light' ? 'light' : 'dark',
+  ...(query.has('caption-approval') && {
+    validateGalleryDocument: (doc, operation) => {
+      if (
+        operation === 'edit-caption' &&
+        findNode(doc.root, 'figure-caption')?.content === 'Needs approval'
+      )
+        return 'Review this caption before publishing.'
+    },
+  }),
   acceptsColorValue: query.has('plain-colors') ? (value) => !/^var\(/i.test(value) : undefined,
   acceptsTypographyValue: query.has('plain-font-sizes')
     ? (property, value) => property !== 'font-size' || /px$/i.test(value)
@@ -393,6 +455,8 @@ const editor = createEditor({
   }),
   ...((query.has('mobile-image') || assetUsage) && {
     assets: {
+      pinStorageKey: query.has('asset-pins') ? 'viewport-sdk-asset-pins' : undefined,
+      recentStorageKey: query.has('asset-recents') ? 'viewport-sdk-asset-recents' : undefined,
       list: () => [
         {
           id: 'illustration',
@@ -401,7 +465,16 @@ const editor = createEditor({
             ? 'https://placehold.co/sigil-replacement-candidate.svg'
             : illustration,
         },
-        ...(assetUsage ? [{ id: 'catalog-cover', name: 'Printmaking photo', url: artwork }] : []),
+        ...(assetUsage
+          ? [
+              {
+                id: 'catalog-cover',
+                name: 'Printmaking photo',
+                url: artwork,
+                ...(query.has('media-sorting') && { width: 1200, height: 800 }),
+              },
+            ]
+          : []),
         ...(query.has('media-sorting')
           ? [
               {

@@ -7,6 +7,7 @@ import {
   isBoxShorthandValue,
   isBoxSideValue,
   readBoxSpacing,
+  readBoxSpacingReference,
   setBoxShorthand,
   setBoxSide,
 } from '../src/box-spacing.js'
@@ -80,6 +81,60 @@ describe('box spacing', () => {
     expect(mobile.left.declaration).toBe('margin')
     const padding = readBoxSpacing(node, 'mobile', 'padding')
     expect(padding.top.source).toBeNull()
+  })
+
+  it('參照目前裝置的實體邊，保留混合單位與自動外距', () => {
+    const node = {
+      ...base,
+      style: { padding: '4% 12px 2rem 8px', margin: '2em auto 3% -4px' },
+      responsiveStyles: {
+        tablet: { 'padding-right': '1.25rem', 'margin-left': '-8px' },
+        mobile: { 'padding-top': '11px', 'margin-bottom': '9px' },
+      },
+    }
+    expect(readBoxSpacingReference(node, 'mobile', 'padding')).toEqual({
+      top: '11px',
+      right: '1.25rem',
+      bottom: '2rem',
+      left: '8px',
+    })
+    expect(readBoxSpacingReference(node, 'mobile', 'margin')).toEqual({
+      top: '2em',
+      right: 'auto',
+      bottom: '9px',
+      left: '-8px',
+    })
+  })
+
+  it('跳過無法解析的間距、全域重設和高優先宣告', () => {
+    expect(
+      readBoxSpacingReference(
+        { ...base, style: { margin: 'var(--space)', 'margin-right': 'auto' } },
+        'desktop',
+        'margin',
+      ),
+    ).toEqual({ right: 'auto' })
+    expect(
+      readBoxSpacingReference(
+        { ...base, style: { margin: '2rem', all: 'unset', 'margin-top': '1em' } },
+        'desktop',
+        'margin',
+      ),
+    ).toEqual({ top: '1em' })
+    expect(
+      readBoxSpacingReference(
+        { ...base, style: { margin: '2rem auto', 'margin-right': '4px !important' } },
+        'desktop',
+        'margin',
+      ),
+    ).toEqual({ top: '2rem', bottom: '2rem', left: 'auto' })
+    expect(
+      readBoxSpacingReference(
+        { ...base, style: { margin: '2rem', 'margin-inline': '5px !important' } },
+        'desktop',
+        'margin',
+      ),
+    ).toEqual({})
   })
 
   it('只儲存手機修改的一邊，平板其餘邊可繼續變更，移除單邊後恢復繼承', () => {

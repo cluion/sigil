@@ -14,7 +14,7 @@ import { decodeDraft, encodeDraft } from './photo-draft'
 interface ComparisonTarget {
   id: string
   label: string
-  initialDevice?: ResponsiveDevice
+  initialMatch?: DraftContentMatch
   read(): string | null
   open(match?: DraftContentMatch, device?: ResponsiveDevice): void
 }
@@ -24,7 +24,8 @@ type ComparisonRequest = {
   choices: readonly ComparisonTarget[]
   selected: string
   phrase: string
-  restoreFocus(): void
+  returnLabel?: string
+  restoreFocus(selected: string, opening: boolean, match?: DraftContentMatch): void
   resume?: { review: DraftComparisonReviewState; device: ResponsiveDevice; linked: boolean }
 }
 
@@ -58,7 +59,8 @@ export function mountDraftComparison(
   type Comparison = {
     target: ComparisonTarget
     device: ResponsiveDevice
-    restoreFocus(): void
+    returnLabel?: string
+    restoreFocus: ComparisonRequest['restoreFocus']
     saved?: string
     snapshot?: SigilDoc
     resume?: DraftComparisonReviewState
@@ -73,7 +75,7 @@ export function mountDraftComparison(
     syncStatus.hidden = matched
   })
   const targets = new Map<string, ComparisonTarget>()
-  const lastMatches = new Map<string, string>()
+  const lastMatches = new Map<string, DraftContentMatch>()
 
   function pane(side: Side) {
     const section = dialog.querySelector<HTMLElement>(`[data-comparison-pane="${side}"]`)!
@@ -177,7 +179,7 @@ export function mountDraftComparison(
       return
     }
     const focused = document.activeElement
-    if (side === 'other') lastMatches.set(active.target.id, match.id)
+    if (side === 'other') lastMatches.set(active.target.id, match)
     let visible = frame.locate(match.id, reveal)
     if (!visible && preferVisible && active.device !== match.device) {
       setDevice(match.device)
@@ -224,7 +226,7 @@ export function mountDraftComparison(
     const { target } = comparison
     const pane = panes.other
     if (updated) show('other')
-    const previousId = lastMatches.get(target.id)
+    const requestedMatch = lastMatches.get(target.id) ?? target.initialMatch
     comparison.saved = undefined
     comparison.snapshot = undefined
     pane.matchBar.hidden = true
@@ -244,7 +246,7 @@ export function mountDraftComparison(
       pane.matches = query ? findDraftContentMatches(snapshot.root, query) : []
       pane.matchIndex = Math.max(
         0,
-        pane.matches.findIndex(({ id }) => id === previousId),
+        pane.matches.findIndex(({ id }) => id === requestedMatch?.id),
       )
       render(
         'other',
@@ -351,9 +353,13 @@ export function mountDraftComparison(
       },
       onRevealCurrent({ id, device, review: state }) {
         const request: ComparisonRequest = {
-          choices: Array.from(targets.values()),
+          choices: Array.from(targets.values(), (target) => ({
+            ...target,
+            initialMatch: lastMatches.get(target.id) ?? target.initialMatch,
+          })),
           selected: comparison.target.id,
           phrase: query,
+          returnLabel: comparison.returnLabel,
           restoreFocus: comparison.restoreFocus,
           resume: { review: state, device: comparison.device, linked },
         }
@@ -377,7 +383,12 @@ export function mountDraftComparison(
   dismissReturn.addEventListener('click', () => {
     const request = pendingReturn
     setPendingReturn()
-    request?.restoreFocus()
+    if (request)
+      request.restoreFocus(
+        request.selected,
+        false,
+        request.choices.find(({ id }) => id === request.selected)?.initialMatch,
+      )
   })
 
   for (const button of devices) {
@@ -409,6 +420,7 @@ export function mountDraftComparison(
     const comparison: Comparison = {
       target,
       device: active.device,
+      returnLabel: active.returnLabel,
       restoreFocus: active.restoreFocus,
     }
     active = comparison
@@ -429,7 +441,10 @@ export function mountDraftComparison(
     dialog.close()
   })
   dialog.addEventListener('close', () => {
-    if (!dialog.open) release()?.restoreFocus()
+    if (dialog.open) return
+    const match = active && lastMatches.get(active.target.id)
+    const previous = release()
+    previous?.restoreFocus(previous.target.id, dialog.returnValue === 'opening', match)
   })
   openOther.addEventListener('click', () => {
     const comparison = active
@@ -445,11 +460,18 @@ export function mountDraftComparison(
     }
     const { matches, matchIndex, matchVisible } = panes.other
     const match = matches[matchIndex]
-    dialog.close()
+    dialog.close('opening')
     comparison.target.open(match, matchVisible ? comparison.device : match?.device)
   })
 
-  function open({ choices, selected, phrase, restoreFocus, resume }: ComparisonRequest) {
+  function open({
+    choices,
+    selected,
+    phrase,
+    returnLabel,
+    restoreFocus,
+    resume,
+  }: ComparisonRequest) {
     const target = choices.find(({ id }) => id === selected)
     if (!target || dialog.open) return
     release()
@@ -466,13 +488,21 @@ export function mountDraftComparison(
     targetSelect.value = selected
     targetField.hidden = targets.size < 2
     const narrow = matchMedia('(max-width: 720px)').matches
-    const device = resume?.device ?? target.initialDevice ?? (narrow ? 'mobile' : 'desktop')
-    const comparison: Comparison = { target, device, restoreFocus, resume: resume?.review }
+    const device = resume?.device ?? target.initialMatch?.device ?? (narrow ? 'mobile' : 'desktop')
+    const comparison: Comparison = {
+      target,
+      device,
+      returnLabel,
+      restoreFocus,
+      resume: resume?.review,
+    }
     active = comparison
     panes.other.title.textContent = target.label
     show('other')
     setReadingSource(narrow ? 'other' : 'current')
     setDevice(device)
+    close.textContent = returnLabel ?? '返回草稿清單'
+    dialog.returnValue = ''
     dialog.showModal()
     updateCurrent()
     void loadTarget(comparison)

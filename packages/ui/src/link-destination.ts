@@ -46,6 +46,19 @@ export function destination(kind: LinkKind, input: string): string | undefined {
   return isLinkDestination(value) ? value : undefined
 }
 
+export function previewWebDestination(href: string, publicPageUrl?: string): string | undefined {
+  if (!isLinkDestination(href)) return
+  if (/^https?:\/\//i.test(href)) return href
+  if (
+    href.startsWith('/') &&
+    publicPageUrl &&
+    /^https?:\/\//i.test(publicPageUrl) &&
+    isLinkDestination(publicPageUrl)
+  ) {
+    return new URL(href, publicPageUrl).href
+  }
+}
+
 export function sectionHref(
   anchor: string,
   hasTarget: (id: string) => boolean,

@@ -7,12 +7,14 @@ import {
   type ComponentNode,
   type Engine,
   type I18n,
+  type LinkPage,
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { hasDocumentChildren, pageDevices } from './component-path.js'
 import { componentVisibilityStyle } from './device-visibility.js'
+import { headingRank, indexLayerSections } from './layer-section.js'
 import { attribute, attributeKey, destination, sectionHref } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
 
@@ -57,14 +59,13 @@ function tagOf(node: ComponentNode, options: SectionLinkOptions) {
   ).toLowerCase()
 }
 
-function readablePath(root: ComponentNode, id: string, options: SectionLinkOptions) {
-  const path = findComponentPath(root, id)
-  const node = path.at(-1)
-  if (
-    !node ||
-    Object.keys(node.attributes ?? {}).filter((key) => key.toLowerCase() === 'id').length > 1
-  )
-    return
+function isReadablePath(
+  node: ComponentNode,
+  path: readonly ComponentNode[],
+  options: SectionLinkOptions,
+) {
+  if (Object.keys(node.attributes ?? {}).filter((key) => key.toLowerCase() === 'id').length > 1)
+    return false
   for (const part of path) {
     const tag = tagOf(part, options)
     if (
@@ -79,9 +80,9 @@ function readablePath(root: ComponentNode, id: string, options: SectionLinkOptio
       (tag === 'dialog' && attribute(part, 'open') === undefined) ||
       (part !== node && (!hasDocumentChildren(tag) || fallbackOnly.has(tag)))
     )
-      return
+      return false
   }
-  const readable = pageDevices.some((device) => {
+  return pageDevices.some((device) => {
     let shown = true
     for (const part of path) {
       if (isHiddenOnDevice(part, device)) return false
@@ -95,7 +96,12 @@ function readablePath(root: ComponentNode, id: string, options: SectionLinkOptio
     }
     return shown
   })
-  if (readable) return { node, path }
+}
+
+function readablePath(root: ComponentNode, id: string, options: SectionLinkOptions) {
+  const path = findComponentPath(root, id)
+  const node = path.at(-1)
+  if (node && isReadablePath(node, path, options)) return { node, path }
 }
 
 export function indexSectionAnchors(root: ComponentNode, options: SectionLinkOptions) {
@@ -117,6 +123,83 @@ export function indexSectionAnchors(root: ComponentNode, options: SectionLinkOpt
   }
   visit(root)
   return { ids, names, firstIds, has: (value: string) => ids.has(value) || names.has(value) }
+}
+
+export function collectSectionAnchorDestinations(
+  root: ComponentNode,
+  options: SectionLinkOptions = {},
+) {
+  const entries: { id: string; anchor: string; title: string; section: string; level: number }[] =
+    []
+  const path: ComponentNode[] = []
+  function visit(node: ComponentNode) {
+    if (isOpaqueComponent(node, options)) return
+    const tag = tagOf(node, options)
+    const anchor = attribute(node, 'id')
+    path.push(node)
+    if (anchor && isReadablePath(node, path, options)) {
+      entries.push({
+        id: node.id,
+        anchor,
+        title: componentDisplayName(node, { ...options, root: node === root }),
+        section: path
+          .slice(0, -1)
+          .map((part) => part.name?.trim() || attribute(part, 'aria-label')?.trim())
+          .filter(Boolean)
+          .join(' › '),
+        level: headingRank(node) ?? 0,
+      })
+    }
+    if (hasDocumentChildren(tag) && !fallbackOnly.has(tag)) node.children?.forEach(visit)
+    path.pop()
+  }
+  visit(root)
+  return entries
+}
+
+const catalogSectionTags = new Set([
+  'article',
+  'aside',
+  'footer',
+  'header',
+  'main',
+  'nav',
+  'section',
+])
+
+/** Derive catalog destinations from existing heading and section IDs in a saved page. */
+export function collectLinkPageSections(
+  root: ComponentNode,
+  options: Pick<SectionLinkOptions, 'richText' | 'registry'> = {},
+): NonNullable<LinkPage['sections']> {
+  const anchors = indexSectionAnchors(root, options)
+  if (!anchors.ids.size) return []
+  const { headingTitles } = indexLayerSections(root, options.richText)
+  const sections: { anchor: string; title: string }[] = []
+  const path: ComponentNode[] = []
+  function visit(node: ComponentNode) {
+    const tag = tagOf(node, options)
+    const anchor = attribute(node, 'id')
+    path.push(node)
+    if (
+      anchor?.trim() &&
+      anchors.ids.get(anchor) === 1 &&
+      (headingRank(node) !== undefined || catalogSectionTags.has(tag)) &&
+      isReadablePath(node, path, options)
+    ) {
+      const fragment = sectionHref(anchor, anchors.has)
+      // The picker encodes a standalone ID, so a collision must also be excluded here.
+      if (fragment && fragment === sectionHref(anchor, (id) => id === anchor)) {
+        const title =
+          headingTitles.get(node.id) || attribute(node, 'aria-label')?.trim() || node.name?.trim()
+        sections.push({ anchor, title: title || anchor })
+      }
+    }
+    if (hasDocumentChildren(tag)) for (const child of node.children ?? []) visit(child)
+    path.pop()
+  }
+  visit(root)
+  return sections
 }
 
 export function sectionAnchorBase(label: string) {

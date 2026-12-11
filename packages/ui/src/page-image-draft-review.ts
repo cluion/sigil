@@ -263,10 +263,12 @@ export function createPageImageDraftReview(options: {
 
   return {
     el,
-    open(items: readonly PageImageDraftReviewRow[]) {
+    open(items: readonly PageImageDraftReviewRow[], checked?: ReadonlySet<string>) {
       rows = items
       page = 0
-      selected = new Set(items.filter((row) => !row.issue).map((row) => row.id))
+      selected = new Set(
+        items.filter((row) => !row.issue && (!checked || checked.has(row.id))).map((row) => row.id),
+      )
       notice = ''
       unavailable = false
       el.hidden = false

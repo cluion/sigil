@@ -1,18 +1,108 @@
 import type { ResponsiveDevice } from '@cluion/sigil-core'
 import { deviceForViewportWidth, isViewportWidth } from './viewport-width.js'
 import { createViewportPresetNames, normalizeViewportPresetName } from './viewport-preset-names.js'
+import { createWorkspaceStorageValues } from './workspace-storage-values.js'
+import { normalizeSearchText } from './search-excerpt.js'
 
 export interface SelectionPinViewport {
   device: ResponsiveDevice
   width: number | null
 }
 
-export interface SelectionPinName {
+export interface SelectionPinDetails {
   readonly savedAt: number
   readonly name?: string
+  readonly note?: string
+  readonly completed?: true
+  readonly tags?: readonly string[]
 }
 
-type Pin = readonly [id: string, time: number, viewport?: SelectionPinViewport, name?: string]
+type BookmarkContent = Omit<SelectionPinDetails, 'savedAt'>
+type Pin = readonly [
+  id: string,
+  time: number,
+  viewport?: SelectionPinViewport,
+  content?: BookmarkContent,
+]
+
+export const MAX_SELECTION_PIN_NOTE_LENGTH = 500
+export const MAX_SELECTION_PIN_TAGS = 8
+export const MAX_SELECTION_PIN_TAG_LENGTH = 32
+
+export function normalizeSelectionPinTags(
+  values: readonly string[],
+): readonly string[] | undefined {
+  const tags = new Map<string, string>()
+  for (const raw of values) {
+    const name = raw.trim().normalize('NFC')
+    if (!name) continue
+    if (name.length > MAX_SELECTION_PIN_TAG_LENGTH || /[\p{Cc}\p{Cs},，、]/u.test(name)) return
+    const key = normalizeSearchText(name)
+    if (!tags.has(key)) tags.set(key, name)
+    if (tags.size > MAX_SELECTION_PIN_TAGS) return
+  }
+  return Object.freeze([...tags.values()])
+}
+
+export function normalizeSelectionPinNote(value: string): string | undefined {
+  const note = value.replace(/\r\n?/g, '\n').trim().normalize('NFC')
+  return note.length <= MAX_SELECTION_PIN_NOTE_LENGTH &&
+    !/[\p{Cc}\p{Cs}]/u.test(note.replace(/[\t\n]/g, ''))
+    ? note
+    : undefined
+}
+
+export function selectionPinContent(
+  nameDraft: string,
+  noteDraft: string,
+  completed: boolean,
+  tagsDraft: readonly string[] = [],
+): BookmarkContent | undefined {
+  const name = normalizeViewportPresetName(nameDraft)
+  const note = normalizeSelectionPinNote(noteDraft)
+  const tags = normalizeSelectionPinTags(tagsDraft)
+  if (name === undefined || note === undefined || tags === undefined) return
+  return {
+    name: name || undefined,
+    ...(note && { note, ...(completed && { completed: true }) }),
+    ...(tags.length && { tags }),
+  }
+}
+
+export function sameSelectionPinContent(a?: BookmarkContent, b?: BookmarkContent): boolean {
+  return (
+    a?.name === b?.name &&
+    a?.note === b?.note &&
+    a?.completed === b?.completed &&
+    (a?.tags === b?.tags ||
+      ((a?.tags?.length ?? 0) === (b?.tags?.length ?? 0) &&
+        (a?.tags ?? []).every((tag, index) => tag === b?.tags?.[index])))
+  )
+}
+
+function readBookmarkContent(raw: string | null): BookmarkContent | undefined {
+  if (!raw) return
+  try {
+    const value: unknown = JSON.parse(raw)
+    if (Array.isArray(value) && value.length >= 2 && value.length <= 4) {
+      const [name, note, completed, tags] = value
+      if (
+        typeof name === 'string' &&
+        typeof note === 'string' &&
+        (completed === undefined || typeof completed === 'boolean')
+      ) {
+        const labels =
+          Array.isArray(tags) && tags.every((tag) => typeof tag === 'string') ? tags : []
+        return (
+          selectionPinContent(name, note, completed === true, labels) ??
+          selectionPinContent(name, note, completed === true)
+        )
+      }
+    }
+  } catch {
+    return undefined
+  }
+}
 
 export function samePinViewport(a?: SelectionPinViewport, b?: SelectionPinViewport): boolean {
   return a?.device === b?.device && a?.width === b?.width
@@ -73,6 +163,7 @@ export function createSelectionPins(
   const orderKey = `sigil:${namespace}-order:` + base
   const viewportPrefix = `sigil:${namespace}-viewport:` + base + ':'
   const namePrefix = `sigil:${namespace}-name:` + base + ':'
+  const detailsPrefix = `sigil:${namespace}-details:` + base + ':'
   const viewportKey = (id: string, time: number) => viewportPrefix + JSON.stringify([id, time])
   const nameKey = (id: string, time: number) => JSON.stringify([id, time])
   let storage: Storage | undefined
@@ -84,6 +175,23 @@ export function createSelectionPins(
   const withViewport = namespace !== 'reading-bookmark'
   const names =
     namespace === 'selection-pin' ? createViewportPresetNames(storage, namePrefix) : undefined
+  const details =
+    names &&
+    createWorkspaceStorageValues(
+      storage,
+      detailsPrefix,
+      readBookmarkContent,
+      (value: BookmarkContent) =>
+        JSON.stringify([
+          value.name ?? '',
+          value.note ?? '',
+          ...(value.tags?.length
+            ? [value.completed === true, value.tags]
+            : value.completed
+              ? [true]
+              : []),
+        ]),
+    )
   let saved = new Map<string, Pin>()
   const session = new Map<string, Pin | null>()
   const sessionViewports = new Map<string, Pin>()
@@ -133,8 +241,11 @@ export function createSelectionPins(
       const arrangedIds = new Set(arranged.map(([id]) => id))
       visible = [...ordered.filter(([id]) => !arrangedIds.has(id)), ...arranged]
     }
-    return names
-      ? visible.map(([id, time, viewport]) => [id, time, viewport, names.read(nameKey(id, time))])
+    return details
+      ? visible.map(([id, time, viewport]): Pin => {
+          const key = nameKey(id, time)
+          return [id, time, viewport, details.read(key) ?? { name: names?.read(key) }]
+        })
       : visible
   }
 
@@ -153,6 +264,7 @@ export function createSelectionPins(
           saved.delete(id)
           if (previous) {
             names?.write(nameKey(id, previous[1]))
+            details?.write(nameKey(id, previous[1]))
             if (withViewport) storage.removeItem(viewportKey(id, previous[1]))
           }
         } else {
@@ -167,7 +279,7 @@ export function createSelectionPins(
     }
     if (saved.has(id) === pinned) session.delete(id)
     else session.set(id, entry)
-    if (!pinned && previous) names?.clearLocally(nameKey(id, previous[1]))
+    if (!pinned && previous) details?.clearLocally(nameKey(id, previous[1]))
   }
 
   function setViewport(id: string, viewport?: SelectionPinViewport, savedAt?: number): boolean {
@@ -195,13 +307,22 @@ export function createSelectionPins(
     return true
   }
 
-  function rename(id: string, previous: SelectionPinName, draft: string): boolean {
-    const name = normalizeViewportPresetName(draft)
-    if (!names || name === undefined) return false
+  function updateDetails(
+    id: string,
+    previous: SelectionPinDetails,
+    nameDraft: string,
+    noteDraft: string,
+    completed: boolean,
+    tagsDraft: readonly string[] = previous.tags ?? [],
+  ): boolean {
+    const content = selectionPinContent(nameDraft, noteDraft, completed, tagsDraft)
+    if (!details || !content) return false
     const entry = entries().find(([component]) => component === id)
-    if (!entry || entry[1] !== previous.savedAt || entry[3] !== previous.name) return false
-    if (entry[3] !== (name || undefined))
-      names.write(nameKey(id, entry[1]), name || undefined, session.has(id))
+    const current = entry?.[3]
+    if (!entry || entry[1] !== previous.savedAt || !sameSelectionPinContent(current, previous))
+      return false
+    if (!sameSelectionPinContent(current, content))
+      details.write(nameKey(id, entry[1]), content, session.has(id))
     return true
   }
 
@@ -235,6 +356,7 @@ export function createSelectionPins(
         event.key === orderKey ||
         event.key.startsWith(prefix) ||
         (!!names && event.key.startsWith(namePrefix)) ||
+        (!!details && event.key.startsWith(detailsPrefix)) ||
         (withViewport && event.key.startsWith(viewportPrefix)))
     )
       onChange()
@@ -245,13 +367,15 @@ export function createSelectionPins(
     entries,
     set,
     setViewport,
-    rename,
+    updateDetails,
     reorder,
+    isSessionEntry: (id: string) => session.has(id),
     hasSessionChanges: () =>
       session.size > 0 ||
       sessionViewports.size > 0 ||
       sessionOrder !== undefined ||
-      (!!names && [...saved.values()].some(([id, time]) => names.hasPending(nameKey(id, time)))),
+      (!!details &&
+        [...saved.values()].some(([id, time]) => details.hasPending(nameKey(id, time)))),
     destroy: () => view?.removeEventListener('storage', onStorage),
   }
 }

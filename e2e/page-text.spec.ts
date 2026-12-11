@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import type { SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
-import { prepareDemo } from './demo-fixture'
+import { openCompactTextSearchOptions, prepareDemo } from './demo-fixture'
 import { workshopRegistration } from './mixed-content'
 
 const workshop: SigilDoc = {
@@ -48,6 +48,15 @@ async function openWorkshop(page: Page, doc: SigilDoc) {
     if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(initial))
   }, doc)
   await page.goto('/activity/')
+}
+
+async function readCanvasSearchHighlight(owner: Locator) {
+  return owner.evaluate((el) => {
+    const highlight = el.ownerDocument.defaultView?.CSS.highlights?.get('sigil-page-text-match')
+    const range = highlight?.values().next().value
+    if (!range || !el.contains(range.startContainer)) return null
+    return { text: range.toString(), start: range.startOffset }
+  })
 }
 
 test('keeps only exact text selections when the host changes a reviewed occurrence', async ({
@@ -163,19 +172,43 @@ test('returns to a reviewed selection with its exact remaining changes and canva
     '1',
   )
   await expect.poll(canvasWidth).not.toBe(820)
+  const mobile = frame.locator('[data-sigil-id="mobile-copy"]')
+  const editMatch = page.getByRole('button', { name: 'Edit match', exact: true })
+  await editMatch.press('Enter')
+  await expect
+    .poll(() => readCanvasRange(mobile))
+    .toEqual({ text: 'Book', start: 0, focused: true })
+  await page.keyboard.insertText('Reserve')
+  await page.getByRole('button', { name: 'Done editing', exact: true }).press('Enter')
+  await expect(mobile).toHaveText('Reserve a mobile seat')
 
   await page.evaluate(() => {
     const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
-    engine.update('mobile-copy', { content: 'Book a gallery seat' })
     engine.insert(engine.getTree().id, {
       id: 'new-copy',
       type: 'text',
       content: 'Book a new place',
     })
   })
-  await page
-    .getByRole('button', { name: 'Return to replacement preview', exact: true })
-    .press('Enter')
+  const canvasReview = page.getByRole('group', { name: 'Review text on canvas' })
+  await expect(canvasReview.getByRole('status')).toHaveText('Original match changed')
+  await expect(editMatch).toBeHidden()
+  await canvasReview.getByRole('button', { name: 'Previous search match' }).press('Enter')
+  await expect(canvasReview.getByRole('status')).toHaveText('1 / 2')
+  await expect(canvasReview.getByRole('button', { name: 'Next search match' })).toBeDisabled()
+  const studio = frame.locator('[data-sigil-id="studio-copy"]')
+  await expect.poll(() => readCanvasSearchHighlight(studio)).toEqual({ text: 'Book', start: 0 })
+  await editMatch.press('Enter')
+  await expect
+    .poll(() => readCanvasRange(studio))
+    .toEqual({ text: 'Book', start: 0, focused: true })
+  await expect(canvasReview).toBeHidden()
+  const returnToPreview = page.getByRole('button', {
+    name: 'Return to replacement preview',
+    exact: true,
+  })
+  await expect(returnToPreview).toHaveAttribute('aria-keyshortcuts', 'F2')
+  await page.keyboard.press('F2')
   await expect.poll(canvasWidth).toBe(820)
   await expect(dialog.getByRole('status')).toContainText(
     'Skipped changed or unavailable matches (1)',
@@ -189,9 +222,206 @@ test('returns to a reviewed selection with its exact remaining changes and canva
   await expect(frame.locator('[data-sigil-id="new-copy"]')).toHaveText('Book a new place')
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).press('Enter')
   await page.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
-  await expect(frame.locator('[data-sigil-id="mobile-copy"]')).toHaveText('Book a gallery seat')
+  await expect(mobile).toHaveText('Reserve a mobile seat')
   expect(errors).toEqual([])
 })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px device review' : 'desktop device review', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 840 }, hasTouch: touch })
+
+    test('limits proofreading and replacement to mobile-only text from the search form', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'morning-mobile',
+              type: 'text',
+              tagName: 'p',
+              content: 'Book a morning seat',
+              hiddenOn: ['desktop', 'tablet'],
+            },
+            { id: 'any-device', type: 'text', tagName: 'p', content: 'Book any session' },
+            {
+              id: 'evening-mobile',
+              type: 'text',
+              tagName: 'p',
+              content: 'Book an evening seat',
+              hiddenOn: ['desktop', 'tablet'],
+            },
+            {
+              id: 'wide-layout',
+              type: 'text',
+              tagName: 'p',
+              content: 'Book with a group',
+              hiddenOn: ['mobile'],
+            },
+          ],
+        })
+      })
+      await activate(button('Desktop'))
+      await activate(button('Find and replace'))
+      const finder = page.getByRole('dialog', { name: 'Find and replace', exact: true })
+      const device = finder.getByRole('combobox', { name: 'Search device', exact: true })
+      const query = finder.getByRole('searchbox', { name: 'Find text', exact: true })
+      const replacement = finder.getByRole('textbox', { name: 'Replace with', exact: true })
+      const results = finder.getByRole('listbox').getByRole('option')
+      await query.fill('Book')
+      await replacement.fill('Reserve')
+      await openCompactTextSearchOptions(finder)
+      await device.selectOption('mobile')
+      await expect(results).toHaveCount(3)
+      await device.selectOption('shared')
+      await expect(results).toHaveCount(1)
+      await expect(results.first()).toContainText('Book any session')
+      await device.selectOption({ label: 'Mobile only' })
+      await expect(results).toHaveCount(2)
+      await expect(results.last()).toContainText('Book an evening seat')
+      if (touch && info.project.name === 'chromium') {
+        expect(await finder.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+        await page.screenshot({ path: info.outputPath('mobile-only-page-search-320.png') })
+      }
+
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const node = (id: string) => frame.locator(`[data-sigil-id="${id}"]`)
+      await activate(button('Edit on canvas'))
+      await expect(node('morning-mobile')).toHaveAttribute('contenteditable', 'true')
+      await expect(button('Mobile')).toHaveAttribute('aria-pressed', 'true')
+      await activate(button('Next match'))
+      await expect(node('evening-mobile')).toHaveAttribute('contenteditable', 'true')
+      await activate(button('Back to results'))
+      await expect(device).toHaveValue('mobile-only')
+      await expect(query).toHaveValue('Book')
+      await expect(replacement).toHaveValue('Reserve')
+      await expect(button('Desktop')).toHaveAttribute('aria-pressed', 'true')
+
+      await activate(button('Replace all'))
+      await expect(finder.getByRole('status')).toContainText('Mobile only')
+      await expect(
+        finder.getByRole('list', { name: 'Replacement preview' }).getByRole('listitem'),
+      ).toHaveCount(2)
+      await activate(button('Confirm 2 replacements'))
+      await expect(node('morning-mobile')).toHaveText('Reserve a morning seat')
+      await expect(node('evening-mobile')).toHaveText('Reserve an evening seat')
+      await expect(node('any-device')).toHaveText('Book any session')
+      await expect(node('wide-layout')).toHaveText('Book with a group')
+      expect(errors).toEqual([])
+    })
+
+    test('reviews mobile-only replacements across pages and restores the selected preview device', async ({
+      page,
+    }) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const canvas = page.locator('iframe.sigil-canvas-iframe')
+      const frame = canvas.contentFrame()
+      const canvasWidth = () => canvas.evaluate((element) => element.clientWidth)
+      const width = page.getByRole('dialog', { name: 'Canvas width', exact: true })
+      await activate(page.getByRole('button', { name: /^Canvas width/ }))
+      await width.getByRole('spinbutton', { name: 'Width (px)' }).fill('820')
+      await activate(width.getByRole('button', { name: 'Apply', exact: true }))
+      await expect.poll(canvasWidth).toBe(820)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const mobile = (index: number): ComponentNode => ({
+          id: `review-mobile-${index}`,
+          type: 'text',
+          name: `Mobile copy ${index}`,
+          content: `Campaign mobile copy ${index}`,
+          hiddenOn: ['desktop', 'tablet'],
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'review-shared', type: 'text', name: 'Shared copy', content: 'Campaign shared' },
+            {
+              id: 'review-tablet',
+              type: 'text',
+              content: 'Campaign tablet',
+              hiddenOn: ['desktop', 'mobile'],
+            },
+            {
+              id: 'review-desktop',
+              type: 'text',
+              content: 'Campaign desktop',
+              hiddenOn: ['tablet', 'mobile'],
+            },
+            ...Array.from({ length: 32 }, (_, index) => mobile(index + 1)),
+            { ...mobile(33), locked: true },
+          ],
+        })
+      })
+      await activate(button('Find and replace'))
+      const dialog = page.getByRole('dialog', { name: 'Find and replace', exact: true })
+      const control = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const status = dialog.locator('.sigil-page-text-status')
+      await openCompactTextSearchOptions(dialog)
+      await dialog.getByRole('combobox', { name: 'Search device' }).selectOption('all')
+      await dialog.getByRole('searchbox', { name: 'Find text' }).fill('Campaign')
+      await dialog.getByRole('textbox', { name: 'Replace with' }).fill('Workshop')
+      await activate(control('Replace all'))
+      await activate(control('Filter preview'))
+      const device = dialog.getByRole('combobox', { name: 'Visible on', exact: true })
+      const review = dialog.getByRole('list', { name: 'Replacement preview' })
+      const rows = review.getByRole('listitem')
+      await device.selectOption('shared')
+      await expect(rows).toHaveCount(1)
+      await expect(review.getByRole('checkbox')).toHaveAccessibleDescription(
+        /Shared across devices/,
+      )
+      await device.selectOption('mobile')
+      await expect(status).toContainText('Showing 33 of 35 changes')
+      const sharedVisit = review.getByRole('button', { name: /^Canvas: change 1 · Shared copy$/ })
+      await activate(sharedVisit)
+      await expect(dialog).toBeHidden()
+      await expect.poll(canvasWidth).toBeLessThanOrEqual(480)
+      await expect(frame.locator('[data-sigil-id="review-shared"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await activate(button('Return to replacement preview'))
+      await expect.poll(canvasWidth).toBe(820)
+      await expect(device).toHaveValue('mobile')
+      await expect(sharedVisit).toBeFocused()
+      await expect(control('Confirm 35 replacements')).toBeEnabled()
+
+      await device.selectOption('mobile-only')
+      await expect(status).toContainText('Showing 32 of 35 changes')
+      await expect(rows).toHaveCount(30)
+      await activate(control('Next changes'))
+      await expect(rows).toHaveCount(2)
+      await activate(control('Select only matching changes'))
+      await expect(control('Confirm 32 replacements')).toBeEnabled()
+      await activate(control('Clear preview filters'))
+      await expect(device).toHaveValue('all')
+      await expect(
+        review.getByRole('checkbox', { name: /^Apply change 1 · Shared copy$/ }),
+      ).not.toBeChecked()
+      await activate(control('Confirm 32 replacements'))
+      await expect(status).toContainText('Replaced (32)')
+      const content = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        return engine.getTree().children!.map((node) => node.content)
+      })
+      expect(content).toEqual([
+        'Campaign shared',
+        'Campaign tablet',
+        'Campaign desktop',
+        ...Array.from({ length: 32 }, (_, index) => `Workshop mobile copy ${index + 1}`),
+        'Campaign mobile copy 33',
+      ])
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 test('resumes canvas proofreading in the same container and preserves its replacement draft', async ({
   page,
@@ -229,6 +459,7 @@ test('resumes canvas proofreading in the same container and preserves its replac
   const dialog = page.getByRole('dialog', { name: 'Find and replace' })
   const scope = dialog.getByRole('combobox', { name: 'Search scope' })
   const type = dialog.getByRole('combobox', { name: 'Text type' })
+  const lockStatus = dialog.getByRole('combobox', { name: 'Lock status' })
   const results = dialog.getByRole('listbox')
   const draft = dialog.getByRole('textbox', { name: 'Replace with' })
   await dialog.getByRole('searchbox').fill('Book')
@@ -237,6 +468,7 @@ test('resumes canvas proofreading in the same container and preserves its replac
   await scope.selectOption({ label: 'Morning workshop' })
   await expect(results.getByRole('option')).toHaveCount(3)
   await type.selectOption({ label: 'Other text' })
+  await lockStatus.selectOption('unlocked')
   await expect(results.getByRole('option')).toHaveCount(2)
   await results.press('F2')
   await expect(dialog).toBeHidden()
@@ -245,6 +477,7 @@ test('resumes canvas proofreading in the same container and preserves its replac
   await page.keyboard.press('F2')
   await expect(scope).toHaveValue('morning-workshop')
   await expect(type).toHaveValue('other')
+  await expect(lockStatus).toHaveValue('unlocked')
   await expect(draft).toHaveValue('Reserve')
   await expect(results).toBeFocused()
   await expect(results.getByRole('option')).toHaveCount(1)
@@ -267,6 +500,74 @@ for (const viewport of [
   const touch = viewport.width === 375
   test.describe(`${viewport.width}px 尋找與取代`, () => {
     test.use({ viewport, hasTouch: touch })
+
+    test('依鎖定狀態核對指定類型文字，返回後可取代未鎖定的結果', async ({ page }, info) => {
+      if (touch) await page.setViewportSize({ width: 320, height: 700 })
+      const errors = await prepareDemo(page)
+      await openWorkshop(page, {
+        version: 1,
+        root: {
+          id: 'registration-copy',
+          type: 'section',
+          children: [
+            { id: 'studio-signup', type: 'text', tagName: 'button', content: '手作場次' },
+            {
+              id: 'protected-cards',
+              type: 'section',
+              locked: true,
+              children: [
+                { id: 'locked-signup', type: 'text', tagName: 'button', content: '貴賓場次' },
+              ],
+            },
+            { id: 'tour-signup', type: 'text', tagName: 'button', content: '導覽場次' },
+            { id: 'public-copy', type: 'text', tagName: 'p', content: '場次說明' },
+          ],
+        },
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const node = (id: string) =>
+        page.frameLocator('iframe[title="編輯畫布"]').locator(`[data-sigil-id="${id}"]`)
+      if (touch) await use(button('更多工具'))
+      await use(button('尋找與取代'))
+      const finder = page.getByRole('dialog', { name: '尋找與取代', exact: true })
+      const results = finder.getByRole('listbox').getByRole('option')
+      const lock = finder.getByRole('combobox', { name: '鎖定狀態' })
+      const kind = finder.getByRole('combobox', { name: '文字類型' })
+      const replace = finder.getByRole('button', { name: '全部取代', exact: true })
+      await finder.getByRole('searchbox').fill('場次')
+      await finder.getByRole('textbox', { name: '取代為' }).fill('梯次')
+      await openCompactTextSearchOptions(finder)
+      await kind.selectOption('button')
+      await expect(results).toHaveCount(3)
+      await lock.selectOption('locked')
+      await expect(results).toHaveCount(1)
+      await expect(results.first()).toContainText('貴賓場次')
+      await expect(replace).toBeDisabled()
+      if (touch) expect((await lock.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await use(button('跳到畫布'))
+      await expect(node('locked-signup')).toHaveAttribute('data-sigil-selected', '1')
+      await use(button('返回文字搜尋'))
+      await expect(lock).toHaveValue('locked')
+      await expect(kind).toHaveValue('button')
+      await expect(finder.getByRole('textbox', { name: '取代為' })).toHaveValue('梯次')
+
+      await lock.selectOption('unlocked')
+      await expect(results).toHaveCount(2)
+      expect(await finder.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+      if (info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('page-text-lock-filter.png') })
+      await use(replace)
+      const review = finder.getByRole('list', { name: '取代預覽' })
+      await expect(review.getByRole('listitem')).toHaveCount(2)
+      await use(button('確認取代 2 處'))
+      await expect(node('studio-signup')).toHaveText('手作梯次')
+      await expect(node('tour-signup')).toHaveText('導覽梯次')
+      await expect(node('locked-signup')).toHaveText('貴賓場次')
+      await expect(node('public-copy')).toHaveText('場次說明')
+      expect(errors).toEqual([])
+    })
+
     test('瀏覽標示重點、返回搜尋後只取代符合篩選的文字', async ({ page }, info) => {
       if (touch) await page.setViewportSize({ width: 320, height: 640 })
       const errors = await prepareDemo(page)
@@ -322,6 +623,7 @@ for (const viewport of [
       const query = finder.getByRole('searchbox', { name: '尋找文字' })
       const replace = finder.getByRole('button', { name: '全部取代', exact: true })
       const kind = finder.getByRole('combobox', { name: '文字類型' })
+      await openCompactTextSearchOptions(finder)
       if (touch) {
         const toggle = finder.getByText('只看標示重點', { exact: true })
         expect((await toggle.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44)
@@ -422,6 +724,7 @@ for (const viewport of [
       await finder.getByRole('searchbox').fill('場次')
       await finder.getByRole('textbox', { name: '取代為' }).fill('課程')
       await expect(matches).toHaveCount(6)
+      await openCompactTextSearchOptions(finder)
       for (const [category, label] of [
         ['heading', '場次公告'],
         ['button', '場次按鈕'],
@@ -602,10 +905,26 @@ for (const viewport of [
         list.getByRole('option').and(list.locator(`[aria-posinset="${number}"]`))
       const group = dialog.locator('.sigil-page-text-pick-group')
       const scope = group.getByRole('combobox', { name: '批次勾選範圍' })
+      const jump = dialog.getByRole('combobox', { name: '跳到章節', exact: true })
+      const morning = '工作坊 · 手作課程 · 圖層位置 1'
+      const evening = '工作坊 · 手作課程 · 圖層位置 7 · 1 處'
       await dialog.getByRole('searchbox').fill('場次')
       await dialog.getByRole('textbox', { name: '取代為' }).fill('加開班')
       await expect(row(1)).toContainText('手作課程 › 工作坊 · 圖層位置 2')
+      await expect(jump).toHaveCSS('background-image', /linear-gradient/)
+      await expect(jump.locator('option')).toHaveText([
+        '跳到章節',
+        morning + ' · 33 處',
+        '候補名單 · 手作課程 › 工作坊 · 1 處',
+        evening,
+      ])
+      await jump.selectOption({ label: evening })
+      await expect(list).toBeFocused()
+      await expect(row(35)).toHaveAttribute('aria-selected', 'true')
       await act(button('查看原文'))
+      await expect(dialog.locator('.sigil-page-text-source-panel')).toContainText('晚間場次')
+      await jump.selectOption({ label: morning + ' · 33 處' })
+      await expect(dialog.getByRole('region', { name: '命中元件的原文' })).toBeFocused()
       await expect(dialog.locator('.sigil-page-text-source-panel')).toContainText('圖層位置 2')
       await act(button('返回搜尋結果'))
 
@@ -653,7 +972,35 @@ for (const viewport of [
       await act(button('取代所選'))
       const first = dialog.getByRole('checkbox', { name: '套用第 1 處 · 報名', exact: true })
       await expect(first).toHaveAccessibleDescription('手作課程 › 工作坊 · 圖層位置 2')
-      await act(button('下一批修改'))
+      await expect(jump.locator('option')).toHaveText(['跳到章節', morning + ' · 32 處', evening])
+      await act(button('篩選預覽'))
+      const filterReview = dialog.getByRole('searchbox', { name: '搜尋預覽', exact: true })
+      await filterReview.fill('晚間')
+      await expect(jump).toBeHidden()
+      await filterReview.fill('')
+      await act(button('篩選預覽'))
+      if (touch) {
+        expect((await jump.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        if (info.project.name === 'chromium')
+          await page.screenshot({ path: info.outputPath('text-section-jump-320.png') })
+      }
+      await jump.selectOption({ label: evening })
+      const editEvening = page.getByRole('button', {
+        name: '修改文案：第 33 處 · 報名',
+        exact: true,
+      })
+      await expect(editEvening).toBeFocused()
+      await act(editEvening)
+      const editor = page.getByRole('dialog', { name: '修改第 33 處文案', exact: true })
+      await editor.getByRole('textbox', { name: '這一處的取代文字' }).fill('夜場')
+      await act(editor.getByRole('button', { name: '套用文案', exact: true }))
+      await jump.selectOption({ label: morning + ' · 32 處' })
+      await expect(button('修改文案：第 1 處 · 報名')).toBeFocused()
+      await jump.selectOption({ label: evening })
+      await expect(editEvening).toBeFocused()
+      await expect(dialog.getByRole('listitem').filter({ has: editEvening })).toContainText(
+        '晚間夜場',
+      )
       await expect(
         dialog.getByRole('checkbox', { name: '套用第 33 處 · 報名' }),
       ).toHaveAccessibleDescription('手作課程 › 工作坊 · 圖層位置 8')
@@ -665,7 +1012,7 @@ for (const viewport of [
         agenda.replaceAll('場次', '加開班'),
       )
       await expect(node('morning-note')).toHaveText('額外加開班')
-      await expect(node('evening-agenda')).toHaveText('晚間加開班')
+      await expect(node('evening-agenda')).toHaveText('晚間夜場')
       await expect(node('locked')).toHaveText('鎖定場次')
       await expect(node('waiting')).toHaveText('候補場次')
       await act(button('取消'))
@@ -712,6 +1059,7 @@ for (const viewport of [
       const closing = frame.locator('[data-sigil-id=closing]')
       await query.fill('Book')
       await expect(matches).toHaveCount(6)
+      await openCompactTextSearchOptions(dialog)
       await wholeWords.check()
       await expect(matches).toHaveCount(3)
       await matchCase.check()
@@ -739,6 +1087,7 @@ for (const viewport of [
       await act(dialog.getByRole('button', { name: '取消', exact: true }))
       await open()
       await expect(query).toHaveValue('Book')
+      await openCompactTextSearchOptions(dialog)
       await expect(wholeWords).toBeChecked()
       await query.fill('茶')
       await expect(matches).toHaveCount(2)
@@ -749,6 +1098,82 @@ for (const viewport of [
       await expect(matches).toHaveCount(0)
       expect(errors).toEqual([])
     })
+    test('全半形比對在畫布與批次取代時沿用原文字位置', async ({ page }, info) => {
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      const errors = await prepareDemo(page)
+      await openWorkshop(page, {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            { id: 'width-title', type: 'text', name: '報名代碼', content: '😀 Ａ０３ Ａ０３' },
+            { id: 'width-lower', type: 'text', name: '晚場代碼', content: '晚場 ａ０３ A03 XA03' },
+            {
+              id: 'width-locked',
+              type: 'text',
+              name: '已確認',
+              content: '鎖定 Ａ０３',
+              locked: true,
+            },
+          ],
+        },
+      })
+      const trigger = page.getByRole('button', { name: '尋找與取代', exact: true })
+      const act = (el: Locator) => (touch ? el.tap() : el.press('Enter'))
+      async function open() {
+        if (touch && !(await trigger.isVisible()))
+          await page.getByRole('button', { name: '更多工具', exact: true }).tap()
+        await act(trigger)
+      }
+      await open()
+      const dialog = page.getByRole('dialog', { name: '尋找與取代', exact: true })
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const query = dialog.getByRole('searchbox', { name: '尋找文字' })
+      const matches = dialog.getByRole('listbox', { name: '搜尋結果' }).getByRole('option')
+      const width = dialog.getByRole('checkbox', { name: '忽略全半形差異', exact: true })
+      const whole = dialog.getByRole('checkbox', { name: '整詞比對', exact: true })
+      const replacement = dialog.getByRole('textbox', { name: '取代為' })
+      const frame = page.frameLocator('iframe[title="編輯畫布"]')
+      const title = frame.locator('[data-sigil-id=width-title]')
+      await query.fill('A03')
+      await openCompactTextSearchOptions(dialog)
+      await whole.check()
+      await expect(matches).toHaveCount(1)
+      await width.check()
+      await expect(matches).toHaveCount(5)
+      await replacement.fill('B07')
+      await act(button('在畫布編輯'))
+      await expect.poll(() => readCanvasRange(title)).toMatchObject({ text: 'Ａ０３', start: 3 })
+      await page.keyboard.insertText('加場')
+      if (touch) await act(page.getByRole('button', { name: '下一處', exact: true }))
+      else await page.keyboard.press('Shift+F2')
+      await expect.poll(() => readCanvasRange(title)).toMatchObject({ text: 'Ａ０３', start: 6 })
+      await act(page.getByRole('button', { name: '返回搜尋結果', exact: true }))
+      await expect(width).toBeChecked()
+      await expect(whole).toBeChecked()
+      await expect(replacement).toHaveValue('B07')
+      await expect(matches).toHaveCount(4)
+      await act(button('全部取代'))
+      await expect(dialog.getByRole('status').filter({ hasText: '忽略全半形差異' })).toBeVisible()
+      await act(dialog.getByRole('button', { name: /^看畫布/ }).first())
+      await act(page.getByRole('button', { name: '返回取代預覽', exact: true }))
+      await expect(dialog.getByRole('status').filter({ hasText: '忽略全半形差異' })).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('fullwidth-text-review-320.png') })
+      await act(button('確認取代 3 處'))
+      await expect(title).toHaveText('😀 加場 B07')
+      await expect(frame.locator('[data-sigil-id=width-lower]')).toHaveText('晚場 B07 B07 XA03')
+      await expect(frame.locator('[data-sigil-id=width-locked]')).toHaveText('鎖定 Ａ０３')
+
+      await act(button('取消'))
+      await open()
+      await openCompactTextSearchOptions(dialog)
+      await expect(width).toBeChecked()
+      await expect(query).toHaveValue('A03')
+      expect(errors).toEqual([])
+    })
+
     test('原文可跨元件核對命中，取代只修改標示的位置', async ({ page }, info) => {
       if (touch) await page.setViewportSize({ width: 320, height: 812 })
       const errors = await prepareDemo(page)
@@ -874,6 +1299,7 @@ for (const viewport of [
 
       const dialog = page.getByRole('dialog', { name: '尋找與取代', exact: true })
       const preserve = dialog.getByRole('checkbox', { name: '保留大小寫' })
+      await openCompactTextSearchOptions(dialog)
       await expect(preserve).not.toBeChecked()
       await dialog.getByRole('searchbox', { name: '尋找文字' }).fill('book')
       await dialog.getByRole('textbox', { name: '取代為' }).fill('straße')
@@ -914,6 +1340,93 @@ for (const viewport of [
       await act(button('復原'))
       await expect(line).toHaveText('STRASSE / Book / book / BoOk')
       await expect(link).toHaveText('BOOK')
+      expect(errors).toEqual([])
+    })
+
+    test('手動修改同段原文後保留其他取代設定', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await openWorkshop(page, {
+        version: 1,
+        root: {
+          id: 'agenda',
+          type: 'section',
+          children: [
+            {
+              id: 'sessions',
+              type: 'text',
+              tagName: 'p',
+              name: '活動時段',
+              content: '上午場次，下午場次，晚間場次',
+            },
+          ],
+        },
+      })
+      const act = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const trigger = button('尋找與取代')
+      if (touch && !(await trigger.isVisible())) await button('更多工具').tap()
+      await act(trigger)
+      const dialog = page.getByRole('dialog', { name: '尋找與取代' })
+      const review = dialog.getByRole('list', { name: '取代預覽' })
+      await dialog.getByRole('searchbox', { name: '尋找文字' }).fill('場次')
+      await dialog.getByRole('textbox', { name: '取代為' }).fill('梯次')
+      await act(button('全部取代'))
+
+      const draftEditor = (position: number) =>
+        page.getByRole('dialog', { name: `修改第 ${position} 處文案` })
+      const custom = (position: number) =>
+        review.getByRole('button', { name: new RegExp(`^修改文案：第 ${position} 處`) })
+      async function setCustom(position: number, value: string) {
+        await act(custom(position))
+        await draftEditor(position).getByRole('textbox').fill(value)
+        await act(button('套用文案'))
+      }
+      await setCustom(1, '早鳥')
+      await setCustom(3, '夜間加場')
+      const firstChoice = review.getByRole('checkbox', { name: '套用第 1 處 · 活動時段' })
+      if (touch) await firstChoice.locator('..').tap()
+      else await firstChoice.press('Space')
+      await expect(firstChoice).not.toBeChecked()
+
+      const visit = (position: number) =>
+        review.getByRole('button', { name: new RegExp(`^看畫布：第 ${position} 處`) })
+      await act(visit(2))
+      const text = page
+        .frameLocator('iframe[title="編輯畫布"]')
+        .locator('[data-sigil-id="sessions"]')
+      await act(button('編輯此處'))
+      await expect
+        .poll(() => readCanvasRange(text))
+        .toEqual({ text: '場次', start: 7, focused: true })
+      await page.keyboard.insertText('親子體驗課')
+      if (touch) {
+        await act(button('完成編輯'))
+        await expect(text).toHaveText('上午場次，下午親子體驗課，晚間場次')
+        const canvasReview = page.getByRole('group', { name: '在畫布核對文字' })
+        await expect(canvasReview.getByRole('status')).toHaveText('原命中已變更')
+        await act(button('下一處命中'))
+        await expect
+          .poll(() => readCanvasSearchHighlight(text))
+          .toEqual({ text: '場次', start: 15 })
+        await act(button('返回取代預覽'))
+      } else await page.keyboard.press('F2')
+
+      await expect(review.getByRole('listitem')).toHaveCount(2)
+      await expect(dialog.getByRole('status')).toContainText('已略過 1 處變更或失效的原文')
+      await expect(firstChoice).not.toBeChecked()
+      await expect(review.getByRole('checkbox', { name: '套用第 2 處 · 活動時段' })).toBeChecked()
+      await expect(visit(2)).toBeFocused()
+      await expect(review.locator('ins')).toHaveText('夜間加場')
+      await act(custom(1))
+      await expect(draftEditor(1).getByRole('textbox')).toHaveValue('早鳥')
+      await draftEditor(1).press('Escape')
+      if (info.project.name === 'chromium' && touch)
+        await page.screenshot({
+          path: info.outputPath('same-paragraph-review.png'),
+          animations: 'disabled',
+        })
+      await act(button('確認取代 1 處'))
+      await expect(text).toHaveText('上午場次，下午親子體驗課，晚間夜間加場')
       expect(errors).toEqual([])
     })
 
@@ -997,14 +1510,32 @@ for (const viewport of [
       await reviewQuery.press('Escape')
       await expect(reviewQuery).toHaveValue('')
       await expect(review.getByRole('listitem')).toHaveCount(2)
-      await reviewQuery.fill('補充資訊')
+      const firstVisit = review.getByRole('button', { name: /^看畫布：第 3 處/ })
       const visit = review.getByRole('button', { name: /^看畫布：第 31 處/ })
+      await act(firstVisit)
+      const canvasReview = page.getByRole('group', { name: '在畫布核對文字' })
+      await expect(canvasReview.getByRole('status')).toHaveText('1 / 2')
+      const nextMatch = canvasReview.getByRole('button', { name: '下一處命中' })
+      await act(nextMatch)
+      await expect(canvasReview.getByRole('status')).toHaveText('2 / 2')
+      await expect(nextMatch).toBeDisabled()
+      await act(button('返回取代預覽'))
+      await expect(visit).toBeFocused()
+      await expect(filter).toHaveValue('custom')
+      await reviewQuery.fill('補充資訊')
       await act(visit)
       await expect(dialog).toBeHidden()
-      await expect(
-        page.frameLocator('iframe[title="編輯畫布"]').locator('[data-sigil-id="supplement"]'),
-      ).toHaveAttribute('data-sigil-selected', '1')
+      const canvas = page.frameLocator('iframe[title="編輯畫布"]')
+      const supplement = canvas.locator('[data-sigil-id="supplement"]')
+      await expect(supplement).toHaveAttribute('data-sigil-selected', '1')
+      await expect
+        .poll(() => readCanvasSearchHighlight(supplement))
+        .toEqual({
+          text: '場次',
+          start: notes.join('、').indexOf('場次 27'),
+        })
       await act(button('返回取代預覽'))
+      await expect.poll(() => readCanvasSearchHighlight(supplement)).toBeNull()
       await expect(visit).toBeFocused()
       await expect(filter).toHaveValue('custom')
       await expect(reviewQuery).toHaveValue('補充資訊')
@@ -1027,9 +1558,7 @@ for (const viewport of [
       await expect(review.getByRole('listitem')).toHaveCount(1)
       await expect(button('確認套用 36 處')).toBeEnabled()
 
-      const canvas = page.frameLocator('iframe[title="編輯畫布"]')
       const line = canvas.locator('[data-sigil-id="schedule"]')
-      const supplement = canvas.locator('[data-sigil-id="supplement"]')
       await expect(line).toHaveText('上午場次、下午場次')
       await expect(supplement).toHaveText(notes.join('、'))
       if (info.project.name === 'chromium') {
@@ -1532,10 +2061,14 @@ test('英文嵌入版可以只用鍵盤編輯搜尋命中的按鈕文字', async
   const edit = dialog.getByRole('button', { name: 'Edit on canvas', exact: true })
   await expect(edit).toHaveAttribute('aria-keyshortcuts', 'F2')
   await expect(list).toBeFocused()
-  await page.keyboard.press('F2')
   const frame = page.frameLocator('iframe[title="Canvas"]')
   const first = frame.locator('[data-sigil-id="reserve-0"]')
   const last = frame.locator('[data-sigil-id="reserve-1"]')
+  await list.press('Enter')
+  await expect.poll(() => readCanvasSearchHighlight(last)).toEqual({ text: 'place', start: 10 })
+  await expect(page.getByRole('button', { name: 'Previous search match' })).toBeFocused()
+  await page.keyboard.press('F2')
+  await expect.poll(() => readCanvasSearchHighlight(last)).toBeNull()
   await expect
     .poll(() => readCanvasRange(last))
     .toEqual({ text: 'place', start: 10, focused: true })
@@ -1585,45 +2118,89 @@ test('長段落多行內容會捲動內層視窗到指定命中', async ({ page 
   await page.getByRole('button', { name: '尋找與取代', exact: true }).click()
   const dialog = page.getByRole('dialog', { name: '尋找與取代' })
   await dialog.getByRole('searchbox').fill('報到')
-  await dialog.getByRole('listbox').getByRole('option').nth(1).click()
-  await dialog.getByRole('button', { name: '在畫布編輯', exact: true }).click()
+  const second = dialog.getByRole('listbox').getByRole('option').nth(1)
+  await second.click()
+  await dialog.getByRole('button', { name: '跳到畫布', exact: true }).click()
+  const lastStart = (start + middle + ending).lastIndexOf('報到')
   await expect
-    .poll(() => readCanvasRange(target))
-    .toEqual({
-      text: '報到',
-      start: (start + middle + ending).lastIndexOf('報到'),
-      focused: true,
-    })
-  async function readBounds() {
-    return port.evaluate((el) => {
+    .poll(() => readCanvasSearchHighlight(target))
+    .toEqual({ text: '報到', start: lastStart })
+  await expect(target).not.toHaveAttribute('contenteditable', 'true')
+  await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()
+
+  async function readBounds(readHighlight: boolean) {
+    return port.evaluate((el, readHighlight) => {
+      const doc = el.ownerDocument
+      const highlight = doc.defaultView?.CSS.highlights?.get('sigil-page-text-match')
+      const range = readHighlight
+        ? (highlight?.values().next().value as Range | undefined)
+        : doc.getSelection()?.getRangeAt(0)
+      if (!range) return null
       const rect = el.getBoundingClientRect()
-      const range = el.ownerDocument.getSelection()!.getRangeAt(0).getBoundingClientRect()
+      const bounds = range.getBoundingClientRect()
       return {
         scrollTop: el.scrollTop,
         portTop: rect.top,
         portBottom: rect.bottom,
-        rangeTop: range.top,
-        rangeBottom: range.bottom,
-        frameHeight: el.ownerDocument.documentElement.clientHeight,
+        rangeTop: bounds.top,
+        rangeBottom: bounds.bottom,
+        frameHeight: doc.documentElement.clientHeight,
       }
+    }, readHighlight)
+  }
+  function expectVisibleRange(readHighlight: boolean) {
+    return expect
+      .poll(async () => {
+        const bounds = await readBounds(readHighlight)
+        if (!bounds) return false
+        const { scrollTop, portTop, portBottom, rangeTop, rangeBottom, frameHeight } = bounds
+        return (
+          scrollTop > 0 &&
+          rangeTop >= Math.max(portTop, 0) - 1 &&
+          rangeBottom <= Math.min(portBottom, frameHeight) + 1
+        )
+      })
+      .toBe(true)
+  }
+  await expectVisibleRange(true)
+  if (info.project.name === 'chromium') {
+    await page.screenshot({
+      path: info.outputPath('canvas-search-highlight.png'),
+      animations: 'disabled',
     })
   }
+  const editMatch = page.getByRole('button', { name: '編輯此處', exact: true })
+  await editMatch.click()
+  await expect.poll(() => readCanvasSearchHighlight(target)).toBeNull()
   await expect
-    .poll(async () => {
-      const { scrollTop, portTop, portBottom, rangeTop, rangeBottom, frameHeight } =
-        await readBounds()
-      return (
-        scrollTop > 0 &&
-        rangeTop >= Math.max(portTop, 0) - 1 &&
-        rangeBottom <= Math.min(portBottom, frameHeight) + 1
-      )
+    .poll(() => readCanvasRange(target))
+    .toEqual({
+      text: '報到',
+      start: lastStart,
+      focused: true,
     })
-    .toBe(true)
+  await expectVisibleRange(false)
   await info.attach('selected-line-geometry', {
     contentType: 'application/json',
-    body: JSON.stringify(await readBounds()),
+    body: JSON.stringify(await readBounds(false)),
   })
+  await page.keyboard.insertText('暫存')
   await page.keyboard.press('Escape')
+  await expect(editMatch).toBeFocused()
+  await expect
+    .poll(() => readCanvasSearchHighlight(target))
+    .toEqual({ text: '報到', start: lastStart })
   await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()
+  await editMatch.click()
+  await expect
+    .poll(() => readCanvasRange(target))
+    .toEqual({ text: '報到', start: lastStart, focused: true })
+  await page.keyboard.insertText('登記')
+  await page.keyboard.press('F2')
+  await expect(dialog.getByRole('searchbox')).toHaveValue('報到')
+  const results = dialog.getByRole('listbox').getByRole('option')
+  await expect(results).toHaveCount(1)
+  await expect(results.first()).toHaveAttribute('aria-selected', 'true')
+  expect(await target.textContent()).toBe(start + middle + ending.replace('報到', '登記'))
   expect(errors).toEqual([])
 })

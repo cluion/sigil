@@ -289,12 +289,18 @@ test('pastes a copied layer using the same keyboard search and explicit confirma
       return editor.runCommand('paste-layer-from-clipboard')
     }),
   ).toBe(true)
-  const recent = dialog.getByRole('button', { name: /Last destination.*Workshop directory/ })
+  const recent = dialog.getByRole('button', {
+    name: /Last placement.*Workshop directory.*Before Station 5/,
+  })
   await expect(recent).toBeVisible()
   await recent.press('Enter')
   await expect(destination).toHaveValue('move-workshop')
   await expect(position).toBeFocused()
-  await expect(confirm).toBeDisabled()
+  await expect(position).toHaveValue('before')
+  await expect(dialog.getByRole('combobox', { name: 'Insertion anchor' })).toHaveValue(
+    'move-anchor-5',
+  )
+  await expect(confirm).toBeEnabled()
   await expect(workshop.getByText('Registration note', { exact: true })).toHaveCount(1)
   await position.selectOption('end')
   await confirm.press('Enter')
@@ -304,6 +310,82 @@ test('pastes a copied layer using the same keyboard search and explicit confirma
 
 test.describe('320px recent destinations', () => {
   test.use({ hasTouch: true, viewport: { width: 320, height: 640 } })
+
+  test('reuses the last placement across move, copy, and paste while its anchor is available', async ({
+    page,
+  }) => {
+    await openTransferPage(page, true)
+    const run = (id: string) =>
+      page.evaluate((id) => {
+        const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+        editor.engine.select('move-note')
+        return editor.runCommand(id)
+      }, id)
+    const dialog = (name: string) => page.getByRole('dialog', { name, exact: true })
+    const target = (dialog: Locator) => dialog.getByRole('combobox', { name: 'Destination' })
+    const last = (dialog: Locator, name: RegExp) => dialog.getByRole('button', { name })
+    const canvas = page.frameLocator('.sigil-canvas-iframe')
+    const workshop = canvas.locator(component('move-workshop'))
+    const notes = workshop.getByText('Registration note', { exact: true })
+    const anchorId = 'move-anchor-5'
+
+    expect(await run('move-to')).toBe(true)
+    const move = dialog('Move component')
+    await target(move).selectOption('move-workshop')
+    await move.getByRole('combobox', { name: 'Placement' }).selectOption('before')
+    await move.getByRole('combobox', { name: 'Place before this component' }).selectOption(anchorId)
+    await move.getByRole('button', { name: 'Move', exact: true }).tap()
+    await expect(notes).toHaveCount(1)
+
+    expect(await run('copy-to')).toBe(true)
+    const copy = dialog('Copy to')
+    const reuse = last(copy, /Last placement.*Workshop directory.*Before Station 5/)
+    await expect(reuse).toBeVisible()
+    expect((await reuse.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await reuse.tap()
+    await expect(target(copy)).toHaveValue('move-workshop')
+    await expect(copy.getByRole('combobox', { name: 'Placement' })).toBeFocused()
+    await expect(copy.getByRole('combobox', { name: 'Place before this component' })).toHaveValue(
+      anchorId,
+    )
+    await expect(notes).toHaveCount(1)
+    await copy.getByRole('button', { name: 'Create copy', exact: true }).tap()
+    await expect(notes).toHaveCount(2)
+    await expect(
+      workshop.locator(component(anchorId) + ' + ' + component('move-anchor-6')),
+    ).toHaveCount(1)
+
+    expect(await run('copy-layer-to-clipboard')).toBe(true)
+    expect(await run('paste-layer-from-clipboard')).toBe(true)
+    const paste = dialog('Paste copied layers')
+    await last(paste, /Last placement.*Before Station 5/).press('Enter')
+    await expect(paste.getByRole('combobox', { name: 'Insertion anchor' })).toHaveValue(anchorId)
+    const position = paste.getByRole('combobox', { name: 'Position' })
+    await expect(position).toHaveValue('before')
+    await position.selectOption('after')
+    await paste.getByRole('button', { name: 'Paste', exact: true }).tap()
+    await expect(workshop.locator(component(anchorId) + ' + p')).toHaveText('Registration note')
+    await expect(notes).toHaveCount(3)
+
+    expect(await run('copy-to')).toBe(true)
+    await expect(last(copy, /Last placement.*After Station 5/)).toBeVisible()
+    await page.evaluate((id) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(id, { name: 'Printing table' })
+    }, anchorId)
+    await expect(last(copy, /Last placement.*After Printing table/)).toBeVisible()
+    await target(copy).selectOption(
+      (await target(copy).locator('option').first().getAttribute('value'))!,
+    )
+    await expect(target(copy)).not.toHaveValue('move-workshop')
+    await page.evaluate((id) => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.remove(id)
+    }, anchorId)
+    await expect(last(copy, /Last placement/)).toBeHidden()
+    await expect(last(copy, /Last destination.*Workshop directory/)).toBeVisible()
+    await expect(notes).toHaveCount(3)
+  })
 
   test('move, copy and clipboard paste share recent destinations', async ({ page }, info) => {
     const errors = await prepareDemo(page)

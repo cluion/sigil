@@ -1,10 +1,177 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
-import type { ComponentNode } from '@cluion/sigil-core'
+import { responsiveImageSourceMedia, type ComponentNode } from '@cluion/sigil-core'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
 import { layerSearchActions, prepareDemo } from './demo-fixture'
 
+// Playwright's DOM snapshots inject scripts into the sandboxed preview frames.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px image search results' : 'Desktop image search results', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1440, height: touch ? 780 : 900 },
+      hasTouch: touch,
+    })
+
+    test('shows loaded image thumbnails and follows the responsive canvas source', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const paths = {
+        north: '/layer-thumbs/north.png',
+        desktop: '/layer-thumbs/south.png',
+        mobile: '/layer-thumbs/south-mobile.png',
+      }
+      const colors = { north: [173, 63, 92], desktop: [40, 125, 94], mobile: [50, 98, 179] }
+      const encoded = await page.evaluate(
+        (colors) =>
+          Object.fromEntries(
+            Object.entries(colors).map(([name, color]) => {
+              const image = document.createElement('canvas')
+              image.width = 128
+              image.height = 80
+              const ctx = image.getContext('2d')!
+              ctx.fillStyle = 'rgb(' + color.join(',') + ')'
+              ctx.fillRect(0, 0, image.width, image.height)
+              ctx.fillStyle = '#f1ece1'
+              ctx.fillRect(name === 'north' ? 8 : 96, 8, 24, 64)
+              return [name, image.toDataURL('image/png').split(',')[1]!]
+            }),
+          ),
+        colors,
+      )
+      let releaseSecondImage!: () => void
+      const secondImage = new Promise<void>((resolve) => {
+        releaseSecondImage = resolve
+      })
+      const imageRequests: string[] = []
+      for (const [name, path] of Object.entries(paths)) {
+        await page.route('**' + path, async (route) => {
+          imageRequests.push(path)
+          if (name !== 'north') await secondImage
+          await route.fulfill({
+            contentType: 'image/png',
+            body: Buffer.from(encoded[name]!, 'base64'),
+          })
+        })
+      }
+      const photo = (id: string, src?: string): ComponentNode => ({
+        id,
+        type: 'image',
+        name: 'Workshop photo',
+        attributes: { alt: 'Workshop photo', ...(src && { src }) },
+        style: { width: '128px', height: '80px' },
+      })
+      const snapshot = await page.evaluate(
+        (children) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children })
+          engine.select('north-hall')
+          return engine.toJSON()
+        },
+        [
+          {
+            id: 'north-hall',
+            type: 'section',
+            name: 'North hall',
+            children: [photo('north-photo', paths.north)],
+          },
+          {
+            id: 'south-picture',
+            type: 'section',
+            tagName: 'picture',
+            name: 'Workshop photo variants',
+            attributes: { 'data-mobile-picture': 'v1' },
+            children: [
+              {
+                id: 'south-mobile',
+                type: 'element',
+                tagName: 'source',
+                attributes: {
+                  'data-mobile-image': 'v1',
+                  media: responsiveImageSourceMedia.mobile,
+                  srcset: paths.mobile,
+                },
+              },
+              photo('south-photo', paths.desktop),
+            ],
+          },
+          photo('unavailable-photo'),
+        ] satisfies ComponentNode[],
+      )
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers' })
+      const result = (id: string) => panel.locator(`[data-layer-result="${id}"]`)
+      const thumbnail = (id: string) => result(id).locator('.sigil-layer-search-thumb')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const device = (name: string) => page.getByRole('button', { name, exact: true })
+      async function showsColor(id: string, color: number[]) {
+        const thumb = thumbnail(id)
+        await thumb.scrollIntoViewIfNeeded()
+        await expect(thumb).toHaveAttribute('data-ready', 'true')
+        const picture = thumb.locator('canvas')
+        await expect
+          .poll(() =>
+            picture.evaluate((element: HTMLCanvasElement) =>
+              Array.from(element.getContext('2d')!.getImageData(60, 36, 1, 1).data).slice(0, 3),
+            ),
+          )
+          .toEqual(color)
+        await expect(picture).toHaveJSProperty('width', 120)
+      }
+      try {
+        await use(device('Desktop'))
+        if (touch) {
+          await use(page.locator('.sigil-viewport-width-trigger'))
+          const width = page
+            .getByRole('dialog', { name: 'Canvas width' })
+            .getByRole('spinbutton', { name: 'Width (px)' })
+          await width.fill('900')
+          await width.press('Enter')
+          await expect(width).toBeHidden()
+        }
+        await query.fill('Workshop photo')
+        await expect(panel.locator('[data-layer-result]')).toHaveCount(4)
+        await showsColor('north-photo', colors.north)
+        await expect(thumbnail('south-photo').locator('canvas')).toHaveCount(0)
+        await expect(thumbnail('unavailable-photo')).toHaveAttribute('aria-hidden', 'true')
+        await expect(thumbnail('unavailable-photo').locator('canvas')).toHaveCount(0)
+      } finally {
+        releaseSecondImage()
+      }
+      await showsColor('south-photo', colors.desktop)
+      await showsColor('south-picture', colors.desktop)
+      await use(device('Mobile'))
+      await expect(query).toHaveValue('Workshop photo')
+      await showsColor('south-picture', colors.mobile)
+      await showsColor('south-photo', colors.mobile)
+      const requestCount = imageRequests.length
+      await query.fill('')
+      await query.fill('Workshop photo')
+      await showsColor('north-photo', colors.north)
+      await showsColor('south-photo', colors.mobile)
+      expect(imageRequests).toHaveLength(requestCount)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('layer-photo-results.png'),
+          animations: 'disabled',
+        })
+      await use(result('south-photo'))
+      await expect(canvas(page).locator('[data-sigil-id="south-photo"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(snapshot)
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 跨容器批次操作' : '鍵盤跨容器批次操作', () => {
@@ -93,6 +260,34 @@ for (const touch of [false, true]) {
       await expect(items.last()).toContainText('#evening-15-anchor')
       await expect(items.last()).toContainText('Draft registration → registration')
       await expect(dialog.getByRole('status')).toHaveText('33 layer names will change.')
+      const include = (id: string) =>
+        items.filter({ hasText: '#' + id + '-anchor' }).getByRole('checkbox')
+      const toggleName = (control: Locator) =>
+        touch ? control.locator('..').tap() : control.press('Space')
+      if (touch) {
+        const checkboxLabel = include('evening-15').locator('..')
+        expect((await checkboxLabel.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      await toggleName(include('evening-15'))
+      await use(dialog.getByRole('button', { name: 'Previous page', exact: true }))
+      await toggleName(include('evening-3'))
+      await expect(dialog.getByRole('status')).toHaveText(
+        '31 layer names will change. 2 layers will keep their names.',
+      )
+      await use(dialog.getByRole('button', { name: 'Only kept names (2)', exact: true }))
+      await expect(items).toHaveCount(2)
+      await expect(include('evening-15')).not.toBeChecked()
+      await expect(include('evening-3')).not.toBeChecked()
+      await toggleName(include('evening-3'))
+      await expect(items).toHaveCount(1)
+      const replace = dialog.getByRole('textbox', { name: 'Replace with' })
+      await replace.fill('Open ')
+      await expect(items.first()).toContainText('Open registration')
+      await expect(include('evening-15')).not.toBeChecked()
+      await replace.fill('')
+      await expect(dialog.getByRole('status')).toHaveText(
+        '32 layer names will change. 1 layer will keep its name.',
+      )
       expect(await read()).toEqual(baseline)
       const apply = dialog.getByRole('button', { name: 'Apply names', exact: true })
       if (touch) {
@@ -106,15 +301,20 @@ for (const touch of [false, true]) {
       await expect(dialog).toBeHidden()
       await expect(query).toHaveValue('Draft registration')
       await expect(query).toBeFocused()
-      await expect(rows).toHaveCount(2)
-      await expect(panel.getByRole('status')).toContainText('Renamed layers: 33')
+      await expect(rows).toHaveCount(3)
+      await expect(panel.getByRole('status')).toContainText('Renamed layers: 32')
       const edited = (await read()).root.children!
       for (const { children } of edited.slice(0, 2)) {
         expect(
-          children!.filter(({ locked }) => !locked).every(({ name }) => name === 'registration'),
+          children!
+            .filter(({ locked, id }) => !locked && id !== 'evening-15')
+            .every(({ name }) => name === 'registration'),
         ).toBe(true)
       }
       expect(edited[1]?.children?.at(-1)?.name).toBe('Draft registration')
+      expect(edited[1]?.children?.find(({ id }) => id === 'evening-15')?.name).toBe(
+        'Draft registration',
+      )
       expect(edited[2]?.children?.[0]?.name).toBe('Draft registration')
       await expect(originalButton).toHaveText('Reserve a place')
       await expect(originalButton).toHaveAttribute('data-test-render', 'original')
@@ -126,6 +326,577 @@ for (const touch of [false, true]) {
       await use(actions.trigger)
       await expect(actions.item('Rename matches (33)')).toBeVisible()
       await expect(originalButton).toHaveAttribute('data-test-render', 'original')
+      expect(errors).toEqual([])
+    })
+
+    test('可用欄位名稱搜尋批次操作，清空後保留原圖層查詢', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: ['Morning', 'Evening'].map((label, index) => ({
+            id: 'card-' + index,
+            type: 'section',
+            name: 'Promo card · ' + label,
+            children: [
+              {
+                id: 'title-' + index,
+                type: 'text',
+                tagName: index ? 'h3' : 'h2',
+                name: 'Promo heading · ' + label,
+                content: label + ' workshop',
+              },
+            ],
+          })),
+        })
+        return engine.toJSON()
+      })
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers' })
+      const batch = layerSearchActions(page, panel, use)
+      await query.fill('Promo')
+      if (touch) await batch.trigger.tap()
+      else await batch.trigger.press('ArrowDown')
+      const search = page.getByRole('searchbox', { name: 'Search batch actions', exact: true })
+      const clear = page.getByRole('button', { name: 'Clear batch action search', exact: true })
+      if (touch) await search.tap()
+      else {
+        const rename = batch.item('Rename matches (4)')
+        await expect(rename).toBeFocused()
+        await rename.press('/')
+      }
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('')
+      await search.fill('ＢＯＲＤＥＲ－ＲＡＤＩＵＳ')
+      const appearance = batch.item('Adjust appearance for matches (2)')
+      await expect(batch.menu.getByRole('menuitem')).toHaveCount(1)
+      await expect(appearance).toBeInViewport({ ratio: 1 })
+      if (touch) {
+        await page.setViewportSize({ width: 320, height: 375 })
+        await expect(search).toBeInViewport({ ratio: 1 })
+        await expect(appearance).toBeInViewport({ ratio: 1 })
+        await page.setViewportSize({ width: 320, height: 568 })
+      }
+      await search.fill('No such action')
+      await expect(
+        page.getByText('No matching actions. Try a shorter search.', { exact: true }),
+      ).toBeVisible()
+      await expect(batch.menu.getByRole('menuitem')).toHaveCount(0)
+      if (touch) {
+        expect((await clear.boundingBox())!.width).toBeGreaterThanOrEqual(44)
+        await clear.tap()
+      } else {
+        await search.press('Tab')
+        await expect(clear).toBeFocused()
+        await clear.press('Shift+Tab')
+        await expect(search).toBeFocused()
+        await search.press('Escape')
+      }
+      await expect(search).toHaveValue('')
+      await expect(search).toBeFocused()
+      await expect(batch.item('Rename matches (4)')).toBeVisible()
+      await expect(query).toHaveValue('Promo')
+      await search.fill('字級')
+      await expect(batch.menu.getByRole('menuitem')).toHaveCount(1)
+      await expect(batch.item('Apply typography to matches (2)')).toBeVisible()
+      await search.fill('標題層級')
+      const headingLevels = batch.item('Set heading levels for matches (2)')
+      await expect(batch.menu.getByRole('menuitem')).toHaveCount(1)
+      await expect(headingLevels).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('search-batch-actions-320.png') })
+      if (touch) await headingLevels.tap()
+      else await search.press('Enter')
+      await expect(batch.menu).toBeHidden()
+      await expect(batch.trigger).toHaveAttribute('aria-expanded', 'false')
+      const dialog = page.getByRole('dialog', {
+        name: 'Set heading levels for matches',
+        exact: true,
+      })
+      await dialog.getByRole('combobox', { name: 'Heading level change' }).selectOption('2')
+      expect(await read()).toEqual(before)
+      await use(dialog.getByRole('button', { name: 'Apply heading level', exact: true }))
+      await expect(dialog).toBeHidden()
+      await expect(batch.trigger).toBeFocused()
+      await expect(query).toHaveValue('Promo')
+      await expect(panel.getByRole('status')).toContainText('Updated heading levels: 1')
+      const after = structuredClone(before)
+      after.root.children![1]!.children![0]!.tagName = 'h2'
+      expect(await read()).toEqual(after)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('批次樣式可預覽並套用至核對後的跨容器搜尋結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const tile = (id: string, name: string): ComponentNode => ({
+          id,
+          type: 'section',
+          name: 'Promo tile · ' + name,
+          content: 'Workshop details',
+          style: { padding: '4px', margin: '6px', width: '50%', opacity: '1' },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'morning',
+              type: 'section',
+              name: 'Morning room',
+              children: [
+                {
+                  ...tile('sample', 'format this sample'),
+                  style: { padding: '18px', margin: '12px' },
+                },
+                tile('morning-tile', 'format this card'),
+                ...Array.from({ length: 30 }, (_, index) => tile('other-' + index, 'Archive')),
+                { ...tile('locked', 'Locked'), locked: true },
+              ],
+            },
+            {
+              id: 'evening',
+              type: 'section',
+              name: 'Evening room',
+              children: [
+                tile('evening-tile', 'format this card'),
+                { ...tile('caption', 'format this caption'), type: 'text' },
+              ],
+            },
+          ],
+        })
+        engine.select('sample')
+        return engine.toJSON()
+      })
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const undo = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers' })
+      const batch = layerSearchActions(page, panel, use)
+      await query.fill('Promo tile')
+      await expect(panel.locator('[data-layer-result]')).toHaveCount(30)
+      await expect(panel.locator('[data-layer-result="evening-tile"]')).toHaveCount(0)
+      await use(button(panel, 'Review matches'))
+      const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
+      await review.getByRole('searchbox', { name: 'Search matching layers' }).fill('format this')
+      await use(button(review, 'Select these 4 only'))
+      await use(button(review, 'Use selection'))
+      await expect(review).toBeHidden()
+
+      await batch.choose('Adjust spacing for matches (3)')
+      const dialog = page.getByRole('dialog', { name: 'Adjust spacing for selected layers' })
+      await expect(dialog).toContainText('Mobile · 3 selected layers')
+      await expect(dialog).toContainText('Locked layers skipped: 1.')
+      await expect(dialog).toContainText('Unsupported layers skipped: 1.')
+      await dialog.getByRole('combobox', { name: 'Spacing source' }).selectOption('sample')
+      await dialog.getByRole('combobox', { name: 'Spacing type' }).selectOption('both')
+      await expect(dialog.getByText('2 layers will change', { exact: true })).toBeVisible()
+      await use(button(dialog, 'Preview spacing'))
+      const location = dialog.locator('.sigil-style-preview-location')
+      await expect(location).toContainText('Morning room › Promo tile · format this card')
+      await use(button(dialog, 'Next component'))
+      await expect(location).toContainText('Evening room › Promo tile · format this card')
+      if (touch) {
+        await expect(location.locator('span')).toBeInViewport({ ratio: 1 })
+      }
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('search-match-spacing-320.png') })
+      }
+      await use(button(dialog, 'Compare both'))
+      const styleDifferences = button(dialog, 'Style differences')
+      await expect(styleDifferences).toBeEnabled()
+      await use(styleDifferences)
+      const differences = dialog.getByRole('region', { name: 'Style differences', exact: true })
+      await expect(
+        differences.getByRole('row', { name: /^padding-left/ }).getByRole('cell'),
+      ).toHaveText(['4px', '18px'])
+      await expect(
+        differences.getByRole('row', { name: /^margin-bottom/ }).getByRole('cell'),
+      ).toHaveText(['6px', '12px'])
+      await use(button(differences, 'Close style differences'))
+      const apply = button(dialog, 'Apply spacing')
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      expect(await read()).toEqual(before)
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(query).toHaveValue('Promo tile')
+      await expect(batch.trigger).toBeFocused()
+      await expect(panel.getByRole('status')).toContainText('Updated styles: 2')
+      const spaced = structuredClone(before)
+      for (const target of [
+        spaced.root.children![0]!.children![1]!,
+        spaced.root.children![1]!.children![0]!,
+      ]) {
+        target.responsiveStyles = {
+          mobile: {
+            'padding-top': '18px',
+            'padding-right': '18px',
+            'padding-bottom': '18px',
+            'padding-left': '18px',
+            'margin-top': '12px',
+            'margin-right': '12px',
+            'margin-bottom': '12px',
+            'margin-left': '12px',
+          },
+        }
+      }
+      expect(await read()).toEqual(spaced)
+      await undo()
+      expect(await read()).toEqual(before)
+
+      for (const [mode, field, property, value, cssValue = value] of [
+        ['size', 'Width', 'width', '80%'],
+        ['appearance', 'Opacity (%)', 'opacity', '80', '0.8'],
+      ] as const) {
+        await batch.choose('Adjust ' + mode + ' for matches (3)')
+        const settings = page.getByRole('dialog', {
+          name: 'Adjust ' + mode + ' for selected layers',
+          exact: true,
+        })
+        await settings.getByRole('textbox', { name: field, exact: true }).fill(value)
+        await use(button(settings, 'Preview ' + mode))
+        await expect(settings.locator('.sigil-style-preview-location')).toContainText(
+          'Morning room',
+        )
+        await use(button(settings, 'Apply ' + mode))
+        await expect(settings).toBeHidden()
+        await expect(query).toHaveValue('Promo tile')
+        await expect(panel.getByRole('status')).toContainText('Updated styles: 3')
+        const edited = structuredClone(before)
+        for (const target of [
+          ...edited.root.children![0]!.children!.slice(0, 2),
+          edited.root.children![1]!.children![0]!,
+        ])
+          target.responsiveStyles = { mobile: { [property]: cssValue } }
+        expect(await read()).toEqual(edited)
+        await undo()
+        expect(await read()).toEqual(before)
+      }
+      expect(errors).toEqual([])
+    })
+
+    test('跨區段標題可升降一級並核對各裝置的跳級', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const heading = (id: string, tagName: string, name: string): ComponentNode => ({
+          id,
+          type: 'text',
+          tagName,
+          content: name,
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            heading('page-title', 'h1', 'Workshop guide'),
+            { ...heading('wide-title', 'h2', 'Desktop programme'), hiddenOn: ['mobile'] },
+            {
+              id: 'morning-room',
+              type: 'section',
+              name: 'Morning room',
+              children: [
+                {
+                  id: 'morning-heading',
+                  type: 'text',
+                  tagName: 'h2',
+                  name: 'Agenda heading · Keep workshop',
+                  attributes: { id: 'morning-workshop' },
+                  children: [
+                    { id: 'emphasis', type: 'text', tagName: 'em', content: 'Morning workshop' },
+                  ],
+                },
+                heading('advanced-note', 'h4', 'Advanced note'),
+                ...Array.from({ length: 31 }, (_, index) =>
+                  heading('archive-heading-' + index, 'h2', 'Agenda heading · Archive'),
+                ),
+              ],
+            },
+            {
+              id: 'evening-room',
+              type: 'section',
+              name: 'Evening room',
+              children: [
+                heading('evening-programme', 'h2', 'Evening programme'),
+                {
+                  ...heading('evening-heading', 'h3', 'Evening studio'),
+                  name: 'Agenda heading · Keep studio',
+                  responsiveStyles: { mobile: { 'font-size': '22px' } },
+                },
+                {
+                  id: 'protected-room',
+                  type: 'section',
+                  locked: true,
+                  children: [heading('protected-heading', 'h3', 'Agenda heading · Protected')],
+                },
+                {
+                  ...heading('custom-heading', 'h3', 'Agenda heading · Keep ARIA'),
+                  attributes: { role: 'heading', 'aria-level': '3' },
+                },
+              ],
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers' })
+      const batch = layerSearchActions(page, panel, use)
+      await query.fill('Agenda heading')
+      await expect(panel.locator('[data-layer-result="evening-heading"]')).toHaveCount(0)
+      await use(button(panel, 'Review matches'))
+      const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
+      await review.getByRole('searchbox', { name: 'Search matching layers' }).fill('keep')
+      await use(button(review, 'Select these 3 only'))
+      await use(button(review, 'Use selection'))
+      await batch.choose('Set heading levels for matches (2)')
+      const dialog = page.getByRole('dialog', {
+        name: 'Set heading levels for matches',
+        exact: true,
+      })
+      const level = dialog.getByRole('combobox', { name: 'Heading level change' })
+      const apply = button(dialog, 'Apply heading level')
+      const gaps = dialog.getByRole('table', { name: 'Native heading gaps by device' })
+      await expect(level).toBeFocused()
+      await expect(apply).toBeDisabled()
+      await expect(gaps).toBeHidden()
+      await expect(dialog).toContainText('Locked layers skipped: 1.')
+      await expect(dialog).toContainText('Unsupported layers skipped: 1.')
+      await level.selectOption('2')
+      await expect(dialog.locator('[data-section-level-row="evening-heading"]')).toContainText(
+        'H3 → H2',
+      )
+      const morning = dialog.locator('[data-section-level-row="morning-heading"]')
+      await level.selectOption('raise')
+      await expect(morning).toContainText('H2 → H1')
+      await level.selectOption('lower')
+      await expect(morning).toContainText('Morning room · #morning-workshop')
+      await expect(morning).toContainText('H2 → H3')
+      await expect(dialog.locator('[data-section-level-row="evening-heading"]')).toContainText(
+        'H3 → H4',
+      )
+      await expect(gaps.getByRole('row', { name: 'Desktop 1 1' })).toBeVisible()
+      await expect(gaps.getByRole('row', { name: 'Tablet 1 1' })).toBeVisible()
+      await expect(gaps.getByRole('row', { name: 'Mobile 1 2' })).toBeVisible()
+      const warnings = dialog.locator('[data-heading-review-impact]')
+      await expect(warnings).toContainText('H3 Morning workshop · Mobile')
+      await expect(warnings).toContainText('H4 Evening studio · Desktop · Tablet · Mobile')
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('search-heading-levels-320.png') })
+      }
+      expect(await read()).toEqual(before)
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(batch.trigger).toBeFocused()
+      await expect(query).toHaveValue('Agenda heading')
+      await expect(panel.getByRole('status')).toContainText('Updated heading levels: 2')
+      await expect(canvas(page).locator('h3#morning-workshop > em')).toHaveText('Morning workshop')
+      await expect(canvas(page).locator('h4[data-sigil-id="evening-heading"]')).toHaveText(
+        'Evening studio',
+      )
+      const after = structuredClone(before)
+      after.root.children![2]!.children![0]!.tagName = 'h3'
+      after.root.children![3]!.children![1]!.tagName = 'h4'
+      expect(await read()).toEqual(after)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('跨區段文字排版可參照所選圖層、預覽後一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&limited-text-spacing')
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      await use(button(page, 'Mobile'))
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const heading = (id: string, label: string): ComponentNode => ({
+          id,
+          type: 'text',
+          tagName: 'h2',
+          name: 'Workshop title · ' + label,
+          content: 'Printmaking workshop',
+          style: {
+            'font-size': '18px',
+            'line-height': '1.5',
+            'font-weight': '400',
+            'letter-spacing': '0.025em',
+            'text-align': 'left',
+          },
+        })
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'morning-room',
+              type: 'section',
+              name: 'Morning room',
+              children: [
+                {
+                  ...heading('copy-sample', 'Keep sample'),
+                  style: {
+                    'font-size': '2rem',
+                    'line-height': '1.25',
+                    'letter-spacing': '4px',
+                    'text-align': 'end',
+                  },
+                  responsiveStyles: {
+                    tablet: { 'font-size': '1.5rem' },
+                    mobile: { 'font-weight': '650' },
+                  },
+                },
+                heading('morning-heading', 'Keep heading'),
+                ...Array.from({ length: 31 }, (_, index) =>
+                  heading('archive-heading-' + index, 'Archive'),
+                ),
+              ],
+            },
+            {
+              id: 'evening-room',
+              type: 'section',
+              name: 'Evening room',
+              children: [
+                heading('evening-heading', 'Keep heading'),
+                { id: 'unsupported', type: 'section', name: 'Workshop title · Keep container' },
+              ],
+            },
+            {
+              id: 'locked-room',
+              type: 'section',
+              locked: true,
+              children: [heading('locked-heading', 'Protected')],
+            },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers' })
+      const batch = layerSearchActions(page, panel, use)
+      await query.fill('Workshop title')
+      await expect(panel.locator('[data-layer-result="evening-heading"]')).toHaveCount(0)
+      await use(button(panel, 'Review matches'))
+      const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
+      await review.getByRole('searchbox', { name: 'Search matching layers' }).fill('keep')
+      await use(button(review, 'Select these 4 only'))
+      await use(button(review, 'Use selection'))
+      await batch.choose('Apply typography to matches (3)')
+      const dialog = page.getByRole('dialog', { name: 'Apply typography preset', exact: true })
+      const preset = dialog.getByRole('combobox', { name: 'Typography preset', exact: true })
+      const apply = button(dialog, 'Apply typography')
+      await expect(dialog).toContainText('Mobile · 3 layers selected')
+      await expect(dialog).toContainText('Locked layers skipped: 1.')
+      await expect(dialog).toContainText('Unsupported layers skipped: 1.')
+      await preset.selectOption('custom')
+      const custom = dialog.getByRole('textbox', { name: 'Font size', exact: true })
+      await custom.fill('20px')
+      await preset.selectOption('reference')
+      await expect(apply).toBeDisabled()
+      const source = dialog.getByRole('combobox', { name: 'Reference layer', exact: true })
+      await source.selectOption('copy-sample')
+      const group = dialog.getByRole('group', { name: 'Typography values to use' })
+      const field = (name: string) => group.getByRole('checkbox', { name, exact: true })
+      await expect(field('Font size')).toHaveAccessibleDescription('1.5rem')
+      await expect(field('Line height')).toHaveAccessibleDescription('1.25')
+      await expect(field('Font weight')).toHaveAccessibleDescription('650')
+      await expect(field('Letter spacing')).toBeDisabled()
+      await expect(field('Letter spacing')).toHaveAccessibleDescription('Unavailable')
+      await expect(field('Text alignment')).toHaveAccessibleDescription('end')
+      await expect(field('Text alignment')).not.toBeChecked()
+      await use(field('Text alignment'), 'Space')
+      await use(field('Font weight'), 'Space')
+      await preset.selectOption('custom')
+      await expect(custom).toHaveValue('20px')
+      await preset.selectOption('reference')
+      await expect(source).toHaveValue('copy-sample')
+      await expect(field('Font weight')).not.toBeChecked()
+      await expect(field('Text alignment')).toBeChecked()
+      await use(dialog.getByText('Review selected layers', { exact: true }))
+      await expect(dialog.getByText('Reference layer kept', { exact: true })).toBeVisible()
+      await expect(dialog.getByRole('status')).toHaveText('2 layers will change')
+      const open = button(dialog, 'Preview typography')
+      await expect(open).toBeInViewport({ ratio: 1 })
+      await use(open)
+      const location = dialog.locator('.sigil-style-preview-location')
+      await expect(location).toContainText('Morning room › Workshop title · Keep heading')
+      await use(button(dialog, 'Next component'))
+      await expect(location).toContainText('Evening room › Workshop title · Keep heading')
+      if (touch) await expect(location.locator('span')).toBeInViewport({ ratio: 1 })
+      await use(button(dialog, 'Compare both'))
+      const styles = button(dialog, 'Style differences')
+      await expect(styles).toBeEnabled()
+      await use(styles)
+      const differences = dialog.getByRole('region', { name: 'Style differences', exact: true })
+      await expect(
+        differences.getByRole('row', { name: /^font-size/ }).getByRole('cell'),
+      ).toHaveText(['18px', '24px'])
+      await expect(
+        differences.getByRole('row', { name: /^line-height/ }).getByRole('cell'),
+      ).toHaveText(['27px', '30px'])
+      await expect(differences.getByRole('row', { name: /^font-weight/ })).toHaveCount(0)
+      const alignment = differences.getByRole('row', { name: /^text-align/ })
+      await expect(alignment.getByRole('cell')).toHaveText(['left', 'end'])
+      await expect(
+        differences.getByRole('row', { name: /^letter-spacing/ }).getByRole('cell'),
+      ).toHaveText(['0.45px', '0.6px'])
+      await expect(differences).toBeInViewport({ ratio: 1 })
+      await expect(apply).toBeInViewport({ ratio: 1 })
+      if (touch) {
+        const values = differences.locator('.sigil-style-difference-scroll')
+        await button(differences, 'Close style differences').press('Tab')
+        await expect(values).toBeFocused()
+        await values.press('End')
+        await expect(alignment).toBeInViewport({ ratio: 1 })
+      }
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('search-typography-320.png') })
+      }
+      expect(await read()).toEqual(before)
+      await use(button(differences, 'Close style differences'))
+      await expect(styles).toBeInViewport({ ratio: 1 })
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(batch.trigger).toBeFocused()
+      await expect(query).toHaveValue('Workshop title')
+      await expect(panel.getByRole('status')).toContainText('Updated typography: 2')
+      const after = structuredClone(before)
+      for (const target of [
+        after.root.children![0]!.children![1]!,
+        after.root.children![1]!.children![0]!,
+      ]) {
+        target.responsiveStyles = {
+          mobile: { 'font-size': '1.5rem', 'line-height': '1.25', 'text-align': 'end' },
+        }
+      }
+      expect(await read()).toEqual(after)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
       expect(errors).toEqual([])
     })
 
@@ -632,7 +1403,7 @@ for (const touch of [false, true]) {
               type: 'section',
               name: 'Morning room',
               children: [
-                link('morning-link', '#early'),
+                { ...link('morning-link', '#early'), hiddenOn: ['mobile'] },
                 link('keep-link', '#keep'),
                 { ...link('locked-link', '#staff'), locked: true },
                 { id: 'note', type: 'text', name: 'Workshop link note', content: 'Bring a pen' },
@@ -735,12 +1506,35 @@ for (const touch of [false, true]) {
       await expect(dialog.getByText('#host', { exact: true })).toHaveCount(0)
       await expect(apply).toBeInViewport()
       await use(reviewLinks)
+      await address.fill('#desktop-target')
+      await expect(dialog.getByRole('status')).toContainText('Mobile (30 links)')
+      await expect(apply).toBeDisabled()
       await dialog
         .getByRole('combobox', { name: 'Destination type', exact: true })
         .selectOption('section')
       const sections = dialog.getByRole('combobox', { name: 'Page section', exact: true })
+      const findSection = dialog.getByRole('searchbox', { name: 'Search page sections' })
+      await findSection.fill('desktop details')
+      const conflict = dialog.locator('.sigil-layer-link-section-search [data-conflict]')
+      await expect(conflict).toHaveText('This section is hidden · Mobile (30 links)')
+      await expect(conflict).toBeInViewport({ ratio: 1 })
+      await expect(dialog.getByText('Desktop details · #desktop-target')).toBeVisible()
       await expect(sections.locator('option[value="desktop-target"]')).toHaveCount(0)
+      await expect(apply).toBeDisabled()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('search-link-reachability-320.png') })
+      await findSection.fill('confirmed')
+      if (!touch) {
+        await findSection.press('ArrowDown')
+        await expect(sections).toBeFocused()
+      }
       await sections.selectOption('confirmed')
+      await findSection.fill('no matching workshop')
+      await expect(dialog.getByText('No matching available sections.')).toBeVisible()
+      await expect(sections.locator('option:checked')).toHaveText(/^Current selection · /)
+      await findSection.press('Escape')
+      await expect(findSection).toHaveValue('')
+      await expect(sections).toHaveValue('confirmed')
       await expect(dialog.getByRole('status')).toContainText('30 links will change')
       await expect(dialog.getByRole('status')).toContainText('#confirmed')
       if (touch && info.project.name === 'chromium')
@@ -1112,12 +1906,20 @@ test('Studio 從搜尋更名圖層後，畫布上的報名文字與連結維持�
   await expect(find).toBeFocused()
   await find.fill('報名')
   await dialog.getByRole('textbox', { name: '取代為' }).fill('報名項目')
+  await dialog
+    .getByRole('listitem')
+    .nth(1)
+    .getByRole('checkbox', { name: '更名「報名」' })
+    .press('Space')
+  await dialog.getByRole('button', { name: '只看保留原名（1）' }).press('Enter')
+  await expect(dialog.getByRole('listitem')).toHaveCount(1)
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked()
   await dialog.getByRole('button', { name: '套用名稱', exact: true }).press('Enter')
   await expect(actions.trigger).toBeFocused()
   await expect(query).toHaveValue('報名')
   await expect(panel.locator('[data-layer-result] .sigil-layer-search-name')).toHaveText([
     '報名項目',
-    '報名項目',
+    '報名',
     '報名項目',
   ])
   await expect(canvas(page).getByRole('link', { name: '報名', exact: true })).toHaveAttribute(
@@ -1211,6 +2013,8 @@ test.describe('320 px 觸控', () => {
     const state = drawer.getByRole('combobox', { name: '圖層狀態' })
     const clearKind = drawer.getByRole('button', { name: '移除元件類型篩選「連結」' })
     const clearState = drawer.getByRole('button', { name: '移除圖層狀態篩選「已鎖定」' })
+    const clearQuery = drawer.getByRole('button', { name: '清除關鍵字', exact: true })
+    const resetFilters = drawer.getByRole('button', { name: '清除篩選', exact: true })
     const matches = drawer.locator('[data-layer-result]')
     await query.fill('報名')
     await filters.tap()
@@ -1228,6 +2032,15 @@ test.describe('320 px 觸控', () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     if (info.project.name === 'chromium')
       await page.screenshot({ path: info.outputPath('compact-layer-filters-320.png') })
+
+    await clearQuery.tap()
+    await expect(query).toHaveValue('')
+    await expect(query).toBeFocused()
+    await expect(clearQuery).toBeHidden()
+    await expect(filters).toHaveText('篩選 (2)')
+    await expect(clearKind).toBeVisible()
+    await expect(clearState).toBeVisible()
+    await query.fill('報名')
 
     await clearState.press('Enter')
     await expect(clearKind).toBeFocused()
@@ -1247,6 +2060,17 @@ test.describe('320 px 觸控', () => {
     await expect(filters).toBeFocused()
     await expect(filters).toHaveText('篩選')
     await expect(filters).toHaveAttribute('aria-expanded', 'false')
+    await expect(query).toHaveValue('報名')
+    await expect(matches).toHaveCount(3)
+    await filters.tap()
+    await kind.selectOption('link')
+    await state.selectOption('locked')
+    expect((await resetFilters.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await resetFilters.tap()
+    await expect(kind).toHaveValue('all')
+    await expect(state).toHaveValue('all')
+    await expect(kind).toBeFocused()
+    await expect(resetFilters).toBeHidden()
     await expect(query).toHaveValue('報名')
     await expect(matches).toHaveCount(3)
     await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()

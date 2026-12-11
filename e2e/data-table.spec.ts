@@ -1,13 +1,806 @@
 import { expect, test, type Locator } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
+import type { HistoryEngine } from '@cluion/sigil-core'
+import { blockDataTable } from '@cluion/sigil-blocks'
+import { tableToolsButton, useDataTableTool } from './data-table-tools.js'
 
 // Inspect scriptless comparison frames from their owning page.
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+
+for (const width of [320, 500]) {
+  const touch = width === 320
+  test.describe(`Table tools at ${width}px`, () => {
+    test.use({ viewport: { width, height: 720 }, hasTouch: touch })
+
+    test('keeps the grid in place and returns focus when compact table tools close', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.getByRole('dialog')
+      const tools = tableToolsButton(dialog)
+      const panel = dialog.getByRole('group', { name: 'Table tools', exact: true })
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const importData = button('Import data')
+      const copyData = button('Copy & download')
+      const body = dialog.locator('.sigil-dt-body')
+      const geometry = () => body.evaluate((node) => [node.clientHeight, node.scrollTop])
+
+      await expect(tools).toHaveAttribute('aria-expanded', 'false')
+      await expect(panel).toBeHidden()
+      await expect(dialog.getByRole('textbox', { name: 'Row 1, column 1, Time' })).toBeInViewport({
+        ratio: 1,
+      })
+      const initial = await geometry()
+      await use(tools)
+      await expect(tools).toHaveAttribute('aria-expanded', 'true')
+      await expect(panel).toBeInViewport({ ratio: 1 })
+      await expect(panel.getByRole('button')).toHaveText([
+        'Import data',
+        'Copy & download',
+        'Find cells',
+        'Go to cell',
+        'Review table changes',
+        'Preview table layout',
+      ])
+      await expect(panel.getByText('Move within a column:', { exact: false })).toBeVisible()
+      expect(await geometry()).toEqual(initial)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('compact-table-tools.png'),
+          animations: 'disabled',
+        })
+      if (touch) await dialog.getByRole('heading', { name: 'Edit data table' }).tap()
+      else {
+        await page.keyboard.press('Tab')
+        await expect(importData).toBeFocused()
+        await page.keyboard.press('Escape')
+        await expect(tools).toBeFocused()
+      }
+      await expect(panel).toBeHidden()
+      await expect(dialog).toHaveAccessibleName('Edit data table')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('compact-table-grid.png'),
+          animations: 'disabled',
+        })
+
+      const cell = dialog.getByRole('textbox', { name: 'Row 2, column 2, Session' })
+      await cell.fill('Printmaking and collage')
+      const beforeTool = await geometry()
+      await useDataTableTool(dialog, copyData, use)
+      await expect(dialog).toHaveAccessibleName('Export spreadsheet data')
+      await use(button('Back'))
+      await expect(tools).toBeFocused()
+      await expect(tools).toHaveAttribute('aria-expanded', 'false')
+      expect(await geometry()).toEqual(beforeTool)
+      await expect(cell).toHaveValue('Printmaking and collage')
+
+      if (!touch) {
+        await page.setViewportSize({ width: 1380, height: 900 })
+        await expect(tools).toBeHidden()
+        await expect(importData).toBeFocused()
+        await page.setViewportSize({ width, height: 720 })
+        await expect(tools).toHaveAttribute('aria-expanded', 'true')
+        await expect(importData).toBeFocused()
+        await page.keyboard.press('Escape')
+        await expect(tools).toBeFocused()
+        await expect(panel).toBeHidden()
+      }
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      await expect(
+        page.frameLocator('.sigil-canvas-iframe').getByText('Printmaking and collage'),
+      ).toBeVisible()
+    })
+  })
+}
 
 for (const width of [1440, 320]) {
   const touch = width === 320
   test.describe(`SDK data table at ${width}px`, () => {
     test.use({ viewport: { width, height: touch ? 720 : 900 }, hasTouch: touch })
+    test('goes directly to an addressed draft cell or header without staging a change', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const rowPage = dialog.getByRole('combobox', { name: 'Show rows' })
+      const columnPage = dialog.getByRole('combobox', { name: 'Show columns' })
+      const openAddress = () => useDataTableTool(dialog, button('Go to cell'), use)
+      const address = dialog.getByRole('textbox', { name: 'Spreadsheet address' })
+      await useDataTableTool(dialog, button('Import data'), use)
+      await dialog
+        .getByRole('textbox', { name: 'Spreadsheet data' })
+        .fill(
+          [
+            'Time\tWorkshop\tRoom\tSeats\tKit\tStaff\tNotes',
+            ...Array.from(
+              { length: 8 },
+              (_, index) => `10:00\tSession ${index + 1}\tA\t20\tPaper\tAlex\tDoor`,
+            ),
+          ].join('\n'),
+        )
+      await use(button('Import into draft'))
+      await dialog.getByRole('textbox', { name: 'Row 1, column 1, Time' }).focus()
+
+      await openAddress()
+      await expect(address).toBeFocused()
+      await expect(address).toHaveValue('A2')
+      await address.fill('F999')
+      await use(button('Go'))
+      await expect(address).toBeFocused()
+      await expect(address).toHaveAttribute('aria-invalid', 'true')
+      await expect(dialog.getByRole('status')).toHaveText('Enter a cell address from A1 to G9.')
+      await address.press('Escape')
+      await expect(touch ? tableToolsButton(dialog) : button('Go to cell')).toBeFocused()
+      await expect(rowPage).toHaveValue('0')
+      await expect(columnPage).toHaveValue('0')
+
+      await openAddress()
+      await address.fill(' ＄ｆ＄８ ')
+      await expect(dialog.getByRole('status')).toHaveText('Row 7, column 6, Staff')
+      if (info.project.name === 'chromium')
+        await dialog.screenshot({
+          path: info.outputPath(`table-address-${width}.png`),
+          animations: 'disabled',
+        })
+      if (touch) {
+        expect((await button('Go').boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await use(button('Go'))
+      } else await address.press('Enter')
+      const staff = dialog.getByRole('textbox', { name: 'Row 7, column 6, Staff', exact: true })
+      await expect(staff).toBeFocused()
+      await expect(staff).toBeInViewport()
+      await expect(rowPage).toHaveValue('1')
+      await expect(columnPage).toHaveValue('1')
+      const rowLabels = dialog.getByRole('combobox', { name: 'Row label column' })
+      await expect(rowLabels).toHaveValue('first')
+      await expect(dialog.getByRole('group', { name: 'Row 7 · 10:00', exact: true })).toBeVisible()
+      await rowLabels.focus()
+      await rowLabels.selectOption('1')
+      await expect(rowLabels).toBeFocused()
+      const sessionRow = dialog.getByRole('group', { name: 'Row 7 · Session 7', exact: true })
+      await expect(
+        sessionRow.getByRole('textbox', { name: 'Row 7, column 6, Staff' }),
+      ).toBeVisible()
+      await rowLabels.selectOption('-1')
+      await expect(dialog.getByRole('group', { name: 'Row 7', exact: true })).toBeVisible()
+      await expect(sessionRow).toHaveCount(0)
+      await rowLabels.selectOption('1')
+      if (touch && info.project.name === 'chromium') {
+        await staff.scrollIntoViewIfNeeded()
+        await dialog.screenshot({
+          path: info.outputPath('table-row-labels-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await staff.fill('Ari')
+
+      await openAddress()
+      await expect(address).toHaveValue('F8')
+      await address.fill('G1')
+      await expect(dialog.getByRole('status')).toHaveText('Column 7 header · Notes')
+      await use(button('Go'))
+      await expect(dialog.locator('[data-data-table-header="6"]')).toBeFocused()
+      await use(button('Undo change'))
+      await expect(staff).toHaveValue('Alex')
+      await use(button('Redo change'))
+      await expect(staff).toHaveValue('Ari')
+      const rows = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] tbody tr')
+      await expect(rows).toHaveCount(2)
+      await use(button('Apply table'))
+      await expect(rows).toHaveCount(8)
+      await expect(rows.nth(6).getByRole('cell').nth(5)).toHaveText('Ari')
+    })
+
+    test('sets row headers in a reviewable draft and exports native table headings', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const firstCell = table.locator('tbody tr').first().locator(':scope > :first-child')
+      const id = (await firstCell.getAttribute('data-sigil-id'))!
+      const dialog = page.getByRole('dialog')
+      const button = (name: string | RegExp) => dialog.getByRole('button', { name, exact: true })
+      const rowHeaders = dialog.getByRole('checkbox', { name: 'Use first column as row headers' })
+
+      await use(edit)
+      await expect(rowHeaders).not.toBeChecked()
+      await expect(rowHeaders).toHaveAccessibleDescription(
+        'Gives screen readers a label for each row.',
+      )
+      if (touch) await rowHeaders.locator('..').tap()
+      else await rowHeaders.press('Space')
+      await expect(rowHeaders).toBeChecked()
+      await expect(table.locator('tbody th')).toHaveCount(0)
+      await use(button('Undo change'))
+      await expect(rowHeaders).not.toBeChecked()
+      await expect(rowHeaders).toBeFocused()
+      await use(button('Redo change'))
+      await expect(rowHeaders).toBeChecked()
+      expect(await dialog.evaluate((node) => node.scrollWidth - node.clientWidth)).toBe(0)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('row-headers-320.png'),
+          animations: 'disabled',
+        })
+
+      await useDataTableTool(dialog, button('Review table changes'), use)
+      await dialog.getByRole('combobox', { name: 'Change type' }).selectOption('settings')
+      const setting = dialog
+        .getByRole('listitem')
+        .filter({ hasText: 'Use first column as row headers' })
+      await expect(setting.locator('dd')).toHaveText(['Off', 'On'])
+      await use(setting.getByRole('button', { name: /^Restore original/ }))
+      await expect(setting).toHaveCount(0)
+      await use(button('Back to table'))
+      await expect(rowHeaders).not.toBeChecked()
+      await use(button('Undo change'))
+      await expect(rowHeaders).toBeChecked()
+      await use(button('Keep for later'))
+      await use(edit)
+      await expect(rowHeaders).toBeChecked()
+
+      await useDataTableTool(dialog, button('Preview table layout'), use)
+      await use(button(/^Mobile · /))
+      const preview = dialog.frameLocator('iframe').locator('[data-table-block] table')
+      await expect(preview.locator('th[scope=row]')).toHaveText(['09:00', '10:00'])
+      await expect(preview.locator('th[scope=col]')).toHaveText(['Time', 'Session', 'Room'])
+      await use(button('Current table'))
+      await expect(preview.locator('th[scope=row]')).toHaveCount(0)
+      await use(button('Table draft'))
+      await expect(preview.locator('th[scope=row]')).toHaveCount(2)
+      await expect(table.locator('tbody th')).toHaveCount(0)
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      await expect(table.getByRole('rowheader')).toHaveText(['09:00', '10:00'])
+      await expect(firstCell).toHaveAttribute('data-sigil-id', id)
+      await expect(firstCell).toHaveAttribute('scope', 'row')
+
+      const html = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML(),
+      )
+      const reader = await page.context().newPage()
+      try {
+        await reader.setContent(html)
+        const exported = reader.getByRole('table', { name: 'Workshop timetable' })
+        await expect(exported.getByRole('rowheader')).toHaveText(['09:00', '10:00'])
+        await expect(exported.getByRole('columnheader')).toHaveText(['Time', 'Session', 'Room'])
+        await expect(exported.locator('tbody th[scope=row]')).toHaveCount(2)
+      } finally {
+        await reader.close()
+      }
+      await use(edit)
+      await expect(rowHeaders).toBeChecked()
+      if (touch) await rowHeaders.locator('..').tap()
+      else await rowHeaders.press('Space')
+      await use(button('Apply table'))
+      await expect(table.getByRole('rowheader')).toHaveCount(0)
+      await expect(firstCell).toHaveAttribute('data-sigil-id', id)
+      await expect(firstCell).not.toHaveAttribute('scope', /./)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect(table.getByRole('rowheader')).toHaveCount(2)
+    })
+
+    test('undoes and redoes paged table draft edits without changing the canvas until apply', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const canvas = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const rows = canvas.locator('tbody tr')
+      const undo = button('Undo change')
+      const redo = button('Redo change')
+      const originalCaption = (await canvas.locator('caption').textContent()) ?? ''
+      await expect(undo).toBeDisabled()
+      await expect(redo).toBeDisabled()
+
+      await useDataTableTool(dialog, button('Import data'), use)
+      await dialog
+        .getByRole('textbox', { name: 'Spreadsheet data' })
+        .fill(
+          [
+            'Time\tWorkshop\tRoom\tSeats\tKit\tStaff',
+            ...Array.from({ length: 7 }, (_, i) => `10:00\tSession ${i + 1}\tA\t20\tPaper\tAlex`),
+          ].join('\n'),
+        )
+      await use(button('Import into draft'))
+      const rowPage = dialog.getByRole('combobox', { name: 'Show rows' })
+      const colPage = dialog.getByRole('combobox', { name: 'Show columns' })
+      await expect(rowPage).toBeVisible()
+      await use(undo)
+      await expect(rowPage).toHaveCount(0)
+      await expect(undo).toBeDisabled()
+      await use(redo)
+      await rowPage.selectOption('1')
+      await colPage.selectOption('1')
+      const staff = dialog.getByRole('textbox', { name: 'Row 7, column 6, Staff' })
+      await staff.fill('Mei')
+      await staff.press('End')
+      await page.keyboard.insertText(' Lin')
+      await expect(staff).toHaveValue('Mei Lin')
+      const caption = dialog.getByRole('textbox', { name: 'Table caption' })
+      await caption.fill('Volunteer schedule')
+      await caption.press('ControlOrMeta+z')
+      await expect(caption).toHaveValue(originalCaption)
+      await expect(staff).toHaveValue('Mei Lin')
+
+      await page.keyboard.press('ControlOrMeta+z')
+      await expect(staff).toHaveValue('Alex')
+      const focus = touch ? staff.locator('..') : staff
+      await expect(focus).toBeFocused()
+      await expect(staff).toBeInViewport()
+      if (info.project.name === 'chromium')
+        await info.attach(`table-draft-history-${width}`, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      await page.keyboard.press('ControlOrMeta+Shift+z')
+      await expect(staff).toHaveValue('Mei Lin')
+      await expect(focus).toBeFocused()
+      await staff.fill('Kai')
+      await expect(redo).toBeDisabled()
+      await expect(rows).toHaveCount(2)
+      await expect(undo).toBeInViewport()
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      await expect(rows.last().getByRole('cell').last()).toHaveText('Kai')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(rows).toHaveCount(2)
+    })
+
+    test('moves selected rows and columns together across search and pages in one draft edit each', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      await use(edit)
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string | RegExp) => dialog.getByRole('button', { name, exact: true })
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const sessions = Array.from(
+        { length: 9 },
+        (_, index) => `Session ${String(index + 1).padStart(2, '0')}`,
+      )
+      await useDataTableTool(dialog, button('Import data'), use)
+      await dialog
+        .getByRole('textbox', { name: 'Spreadsheet data' })
+        .fill(
+          [
+            'Time\tSession\tRoom\tOwner',
+            ...sessions.map((name, index) => `10:00\t${name}\tRoom ${index + 1}\tLin`),
+          ].join('\n'),
+        )
+      await use(button('Import into draft'))
+      await use(button('Apply table'))
+      const originalNames = table.locator('tbody td:nth-child(2)')
+      await expect(originalNames).toHaveText(sessions)
+      const ids = await originalNames.evaluateAll((cells) =>
+        cells.map((cell) => cell.getAttribute('data-sigil-id')),
+      )
+      const before = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+      )
+
+      await use(edit)
+      await use(button('Arrange rows & columns'))
+      const multi = button('Move multiple')
+      await use(multi)
+      await expect(multi).toHaveAttribute('aria-pressed', 'true')
+      await expect(button('Move…')).toBeDisabled()
+      const rowSearch = dialog.getByRole('searchbox', { name: 'Search cell contents' })
+      const check = async (name: RegExp) => {
+        const control = dialog.getByRole('checkbox', { name })
+        if (touch) await control.tap()
+        else await control.press('Space')
+        await expect(control).toBeChecked()
+      }
+      await use(button('Next results'))
+      await check(/^Row 8\b/)
+      await rowSearch.fill('Session 02')
+      await check(/^Row 2\b/)
+      await expect(dialog.getByText('2 rows selected', { exact: true })).toBeVisible()
+      await rowSearch.fill('')
+      const review = button('Show selected only')
+      await use(review)
+      await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('selected-table-rows.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button('Move…'))
+      await rowSearch.fill('Session 08')
+      await expect(dialog.getByText('No matching items.', { exact: true })).toBeVisible()
+      await use(button('Back'))
+      await expect(review).toHaveAttribute('aria-pressed', 'true')
+      await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+      await expect(button('Move…')).toBeFocused()
+
+      await use(button('Move…'))
+      await rowSearch.fill('Session 05')
+      await use(button(/^Row 5\b/))
+      await use(button('Move after'))
+      await expect(dialog.getByText('Moved 2 items in the draft, starting at Row 5.')).toBeVisible()
+      await expect(button(/^Row 5\b.*Session 02/)).toBeFocused()
+      await expect(originalNames).toHaveText(sessions)
+      await use(button('Back'))
+      await use(button('Undo change'))
+      await expect(button('Undo change')).toBeDisabled()
+      await use(button('Redo change'))
+
+      await use(button('Arrange rows & columns'))
+      await use(button('Columns'))
+      await use(multi)
+      await check(/^Column 3\b/)
+      await check(/^Column 1\b/)
+      await use(button('Move…'))
+      await dialog.getByRole('searchbox', { name: 'Search column headers' }).fill('Owner')
+      await use(button(/^Column 4\b/))
+      await use(button('Move after'))
+      await expect(
+        dialog.getByText('Moved 2 items in the draft, starting at Column 3.'),
+      ).toBeVisible()
+      await use(button('Back'))
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      await expect(table.locator('thead th')).toHaveText(['Session', 'Owner', 'Time', 'Room'])
+      const order = [0, 2, 3, 4, 1, 7, 5, 6, 8]
+      const movedNames = table.locator('tbody td:first-child')
+      await expect(movedNames).toHaveText(order.map((index) => sessions[index]!))
+      await expect(table.locator('tbody td:last-child')).toHaveText(
+        order.map((index) => `Room ${index + 1}`),
+      )
+      expect(
+        await movedNames.evaluateAll((cells) =>
+          cells.map((cell) => cell.getAttribute('data-sigil-id')),
+        ),
+      ).toEqual(order.map((index) => ids[index]))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(before)
+    })
+
+    test('adjusts column width in the device preview and exports the reviewed draft', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      await use(edit)
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string | RegExp) => dialog.getByRole('button', { name, exact: true })
+      const header = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-table-block] thead th')
+        .nth(1)
+      const headerId = await header.getAttribute('data-sigil-id')
+      const preview = dialog.locator('.sigil-dt-layout-frame iframe')
+      const version = () =>
+        preview.evaluate((el: HTMLIFrameElement) => {
+          const cell = el.contentDocument?.querySelector<HTMLElement>('table thead th:nth-child(2)')
+          return { minWidth: cell?.style.minWidth, width: cell?.getBoundingClientRect().width ?? 0 }
+        })
+      const openPreview = () => useDataTableTool(dialog, button('Preview table layout'), use)
+      await openPreview()
+      await use(button(/^Mobile · /))
+      const original = await version()
+      expect(original.minWidth).toBe('')
+      await use(button('Adjust column widths'))
+      await dialog.getByRole('combobox', { name: 'Column', exact: true }).selectOption('1')
+      const input = dialog.getByRole('spinbutton', {
+        name: 'Minimum column width (px)',
+        exact: true,
+      })
+      await input.fill('0')
+      await expect(input).toHaveAttribute('aria-invalid', 'true')
+      await expect(button('Set in draft')).toBeDisabled()
+      await input.fill('280')
+      await use(button('Set in draft'))
+      await expect.poll(async () => (await version()).minWidth).toBe('280px')
+      expect((await version()).width).toBeGreaterThanOrEqual(280)
+      await expect(header).not.toHaveAttribute('style', /min-width: 280px/)
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('table-column-width-320.png') })
+      }
+      await use(button('Current table'))
+      await expect.poll(version).toEqual(original)
+      await use(button('Table draft'))
+      await use(button(/^Desktop · /))
+      await expect.poll(async () => (await version()).minWidth).toBe('280px')
+      await use(button('Back to table'))
+
+      await useDataTableTool(dialog, button('Review table changes'), use)
+      await dialog.getByRole('combobox', { name: 'Change type' }).selectOption('settings')
+      const setting = dialog.getByRole('listitem').filter({ hasText: 'Minimum width of column 2' })
+      await expect(setting.locator('dd')).toHaveText(['Automatic', '280px'])
+      await use(setting.getByRole('button', { name: /^Restore original/ }))
+      await expect(setting).toHaveCount(0)
+      await use(button('Back to table'))
+      await use(button('Undo change'))
+      await use(button('Apply table'))
+      await expect(header).toHaveAttribute('style', /min-width: 280px/)
+      await expect(header).toHaveAttribute('data-sigil-id', headerId!)
+      const html = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML(),
+      )
+      const reader = await page.context().newPage()
+      try {
+        await reader.setContent(html)
+        await expect(reader.getByRole('columnheader', { name: 'Session' })).toHaveCSS(
+          'min-width',
+          '280px',
+        )
+      } finally {
+        await reader.close()
+      }
+
+      await use(edit)
+      await openPreview()
+      await use(button('Adjust column widths'))
+      await dialog.getByRole('combobox', { name: 'Column', exact: true }).selectOption('1')
+      await use(button('Use automatic width'))
+      await expect.poll(async () => (await version()).minWidth).toBe('')
+      await use(button('Apply table'))
+      await expect(header).not.toHaveAttribute('style', /min-width: 280px/)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(header).toHaveAttribute('style', /min-width: 280px/)
+    })
+
+    test('keeps fixed headers visible when scrolling a long table preview and export', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const node = blockDataTable({
+        caption: 'Workshop schedule',
+        headers: ['Time', 'Session', 'Room', 'Facilitator'],
+        rows: Array.from({ length: 24 }, (_, i) => [
+          `${9 + (i % 8)}:00`,
+          `Workshop ${i + 1}`,
+          `Studio ${i + 1}`,
+          'Lee',
+        ]),
+      })
+      await page.evaluate((table) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children: [table] })
+        engine.select(table.id)
+      }, node)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string | RegExp) => dialog.getByRole('button', { name, exact: true })
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      const tool = (name: string) => useDataTableTool(dialog, button(name), use)
+      const canvas = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block]')
+      const select = dialog.getByRole('combobox', { name: 'Fixed header · Scroll area height' })
+      const preview = dialog.locator('.sigil-dt-layout-frame iframe')
+      const measure = () =>
+        preview.evaluate((frame: HTMLIFrameElement) => {
+          const wrap = frame.contentDocument?.querySelector<HTMLElement>('[data-table-block]')
+          if (!wrap) throw new Error('Table layout preview is unavailable')
+          const head = wrap.querySelector('thead')!
+          const top = wrap.getBoundingClientRect().top
+          return {
+            height: wrap.clientHeight,
+            setting: wrap.dataset.tableScrollHeight,
+            scrollTop: wrap.scrollTop,
+            head: head.getBoundingClientRect().top - top,
+            first: wrap.querySelector('tbody tr')!.getBoundingClientRect().top - top,
+          }
+        })
+
+      await use(edit)
+      await tool('Preview table layout')
+      await use(button(/^Mobile · /))
+      await select.selectOption('240')
+      await expect.poll(async () => (await measure()).setting).toBe('240')
+      expect((await measure()).height).toBeLessThanOrEqual(240)
+      await dialog.getByRole('region', { name: 'Scroll preview content' }).press('PageDown')
+      await expect.poll(async () => (await measure()).scrollTop).toBeGreaterThan(100)
+      const scrolled = await measure()
+      expect(Math.abs(scrolled.head)).toBeLessThan(2)
+      expect(scrolled.first).toBeLessThan(0)
+      await expect(canvas).not.toHaveAttribute('data-table-scroll-height')
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('fixed-table-header-320.png') })
+      }
+      await use(button('Current table'))
+      await expect(select).toBeHidden()
+      await expect.poll(async () => (await measure()).height).toBeGreaterThan(480)
+      await use(button('Table draft'))
+      await expect(select).toHaveValue('240')
+      await use(button('Back to table'))
+
+      await tool('Review table changes')
+      const change = dialog.getByRole('listitem').filter({ hasText: 'Fixed header' })
+      await expect(change.locator('dd')).toHaveText(['Off', '240 px'])
+      await use(change.getByRole('button', { name: /^Open in draft/ }))
+      await expect(select).toBeFocused()
+      await select.selectOption('360')
+      await expect.poll(async () => (await measure()).setting).toBe('360')
+      await use(button('Apply table'))
+      await expect(canvas).toHaveAttribute('data-table-scroll-height', '360')
+      const canvasHeader = canvas.locator('thead')
+      await page.evaluate(
+        (id) => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select(id),
+        (await canvasHeader.getAttribute('data-sigil-id'))!,
+      )
+      await expect(canvasHeader).toHaveAttribute('data-sigil-selected', '1')
+      await expect(canvasHeader).toHaveCSS('position', 'sticky')
+      await expect(canvasHeader).toHaveCSS('z-index', '2')
+      const html = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML(),
+      )
+      const reader = await page.context().newPage()
+      try {
+        await reader.setViewportSize({ width: 375, height: 720 })
+        await reader.setContent(html)
+        const wrap = reader.locator('[data-table-block]')
+        await wrap.focus()
+        const offsets = await wrap.evaluate((el: HTMLElement) => {
+          el.scrollTop = 240
+          el.scrollLeft = el.scrollWidth
+          const { top, left } = el.getBoundingClientRect()
+          const header = el.querySelector('thead th')!.getBoundingClientRect()
+          return {
+            top: header.top - top,
+            left: header.left - left,
+            scroll: el.scrollTop,
+            horizontal: el.scrollLeft,
+          }
+        })
+        expect(offsets.scroll).toBeGreaterThan(100)
+        expect(offsets.horizontal).toBeGreaterThan(0)
+        expect(Math.abs(offsets.top)).toBeLessThanOrEqual(2)
+        expect(Math.abs(offsets.left)).toBeLessThanOrEqual(2)
+        await reader.emulateMedia({ media: 'print' })
+        await expect(wrap).toHaveCSS('max-block-size', 'none')
+      } finally {
+        await reader.close()
+      }
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(canvas).not.toHaveAttribute('data-table-scroll-height')
+    })
+
+    test('compares the table draft at mobile width and returns to the edited cell', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const snapshot = () =>
+        page.evaluate(() => {
+          const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+          return {
+            doc: editor.toJSON(),
+            history: (editor.engine as HistoryEngine).getHistory().currentId,
+          }
+        })
+      const initial = await snapshot()
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string | RegExp) => dialog.getByRole('button', { name, exact: true })
+      const canvas = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      await useDataTableTool(dialog, button('Import data'), use)
+      await dialog
+        .getByRole('textbox', { name: 'Spreadsheet data' })
+        .fill(
+          'Time\tSession\tRoom\tMaterials\tInstructor\n09:00\tEngraving\tPrint studio\tInk and paper\tKai',
+        )
+      await use(button('Import into draft'))
+      const cell = dialog.locator('[data-data-table-row="0"][data-data-table-column="1"]')
+      await cell.fill('Woodblock printing')
+      await cell.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(2, 6))
+      await useDataTableTool(dialog, button('Preview table layout'), use)
+      await expect(button('Table draft')).toBeFocused()
+      await use(button(/^Mobile · /))
+      const frame = dialog.locator('iframe')
+      await expect(frame).toHaveAttribute('sandbox', 'allow-same-origin')
+      const tableLayout = () =>
+        frame.evaluate((element: HTMLIFrameElement) => {
+          const wrapper = element.contentDocument?.querySelector<HTMLElement>('[data-table-block]')
+          const headers = [...(wrapper?.querySelectorAll('thead th') ?? [])]
+          return {
+            headers: headers.map((header) => header.textContent),
+            session: wrapper?.querySelector('tbody td:nth-child(2)')?.textContent,
+            width: element.contentWindow?.innerWidth,
+            firstColumn: headers[0] && element.contentWindow?.getComputedStyle(headers[0]).position,
+            scroll: wrapper?.scrollLeft,
+            remaining: wrapper && wrapper.scrollWidth - wrapper.clientWidth,
+          }
+        })
+      await expect.poll(tableLayout).toMatchObject({
+        headers: ['Time', 'Session', 'Room', 'Materials', 'Instructor'],
+        session: 'Woodblock printing',
+        width: 375,
+        firstColumn: 'sticky',
+      })
+      const preview = dialog.getByRole('region', { name: 'Scroll preview content' })
+      expect((await tableLayout()).remaining).toBeGreaterThan(0)
+      await preview.press('ArrowRight')
+      expect((await tableLayout()).scroll).toBeGreaterThan(0)
+      await preview.press('ArrowLeft')
+      await expect.poll(async () => (await tableLayout()).scroll).toBe(0)
+      await use(button('Current table'))
+      await expect.poll(tableLayout).toMatchObject({
+        headers: ['Time', 'Session', 'Room'],
+        session: 'Welcome',
+        width: 375,
+      })
+      await use(button('Table draft'))
+      await expect.poll(async () => (await tableLayout()).session).toBe('Woodblock printing')
+      expect(await snapshot()).toEqual(initial)
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('table-draft-mobile.png'),
+          animations: 'disabled',
+        })
+
+      if (touch) await use(button('Back to table'))
+      else await button('Table draft').press('Escape')
+      await expect(cell).toBeFocused()
+      await expect(cell).toHaveValue('Woodblock printing')
+      expect(
+        await cell.evaluate((field: HTMLTextAreaElement) => [
+          field.selectionStart,
+          field.selectionEnd,
+        ]),
+      ).toEqual([2, 6])
+      await useDataTableTool(dialog, button('Preview table layout'), use)
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      await expect(canvas.locator('thead th')).toHaveText([
+        'Time',
+        'Session',
+        'Room',
+        'Materials',
+        'Instructor',
+      ])
+      await expect(canvas.locator('tbody td:nth-child(2)')).toHaveText('Woodblock printing')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await snapshot()).toEqual(initial)
+    })
+
     test('reviews and fills only blank cells across a chosen row range', async ({ page }, info) => {
       await page.emulateMedia({ reducedMotion: 'reduce' })
       await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
@@ -20,7 +813,7 @@ for (const width of [1440, 320]) {
       const canvas = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
       const rooms = canvas.locator('tbody td:nth-child(6)')
       const original = ['', 'Annex', '', '', '', 'Studio B', ' ', 'Annex', '']
-      await use(dialog.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(dialog, dialog.getByRole('button', { name: 'Import data' }), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(
@@ -41,15 +834,17 @@ for (const width of [1440, 320]) {
       await use(edit)
       await dialog.locator('[data-data-table-header="5"]').focus()
       await use(dialog.getByRole('button', { name: 'Arrange rows & columns' }))
-      const fill = dialog.getByRole('button', { name: 'Fill blanks…' })
+      const fill = dialog.getByRole('button', { name: 'Fill column…' })
       await use(fill)
-      await expect(dialog.getByRole('heading', { name: 'Fill blank cells' })).toBeVisible()
+      await expect(dialog.getByRole('heading', { name: 'Fill column' })).toBeVisible()
       const text = dialog.getByRole('textbox', { name: 'Text to fill' })
       const start = dialog.getByRole('spinbutton', { name: 'First data row' })
       const end = dialog.getByRole('spinbutton', { name: 'Last data row' })
       const status = dialog.getByRole('status')
       const stage = dialog.getByRole('button', { name: 'Fill draft' })
-      await expect(dialog.getByText('Column 6 · Room', { exact: true })).toBeVisible()
+      await expect(
+        dialog.locator('.sigil-dt-fill').getByText('Column 6 · Room', { exact: true }),
+      ).toBeVisible()
       await expect(stage).toBeDisabled()
       await text.press('Escape')
       await expect(fill).toBeFocused()
@@ -153,6 +948,127 @@ for (const width of [1440, 320]) {
       await expect(rooms).toHaveText(normalized)
     })
 
+    test('reviews column replacements and clearing with exceptions across preview pages', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const original = [
+        'Outdoor',
+        'Annex',
+        'Studio B',
+        '',
+        'North hall',
+        'Studio A',
+        'Library',
+        'South hall',
+        '',
+        'Garden',
+        '',
+        'Lobby',
+      ]
+      const tableNode = blockDataTable({
+        caption: 'Workshop rooms',
+        headers: ['Session', 'Room'],
+        rows: original.map((room, i) => [`Session ${i + 1}`, room]),
+      })
+      await page.evaluate((node) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children: [node] })
+        engine.select(node.id)
+      }, tableNode)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const rooms = table.locator('tbody td:nth-child(2)')
+      const roomIds = () =>
+        rooms.evaluateAll((cells) => cells.map((cell) => cell.getAttribute('data-sigil-id')))
+      const stage = button('Fill draft')
+      const openFill = async () => {
+        await use(edit)
+        await dialog.locator('[data-data-table-header="1"]').focus()
+        await use(button('Arrange rows & columns'))
+        await use(button('Fill column…'))
+      }
+      const from = dialog.getByRole('spinbutton', { name: 'First data row' })
+      const through = dialog.getByRole('spinbutton', { name: 'Last data row' })
+      const status = dialog.getByRole('status')
+      const method = dialog.getByRole('combobox', { name: 'Fill method' })
+      const scope = dialog.getByRole('combobox', { name: 'Apply to' })
+      const row = (number: number) =>
+        dialog.getByRole('checkbox', { name: `Row ${number}`, exact: true })
+      const toggleRow = (number: number) => (touch ? row(number).tap() : row(number).press('Space'))
+      await expect(rooms).toHaveText(original)
+      const ids = await roomIds()
+      await openFill()
+      await expect(scope).toHaveValue('blank')
+      await scope.selectOption('range')
+      await expect(stage).toBeDisabled()
+      await from.fill('2')
+      await through.fill('11')
+      await dialog.getByRole('textbox', { name: 'Text to fill' }).fill('Studio A')
+      await expect(status).toHaveText('Cells to update: 9. Existing values to replace: 6.')
+      const annex = dialog.getByRole('listitem').filter({
+        has: page.getByRole('checkbox', { name: 'Row 2', exact: true }),
+      })
+      await expect(annex.locator('dd')).toHaveText(['Annex', 'Studio A'])
+      await expect(row(6)).toHaveCount(0)
+      await toggleRow(2)
+      await expect(row(2)).not.toBeChecked()
+      if (!touch) await expect(row(2)).toBeFocused()
+      await use(button('Next values'))
+      await expect(row(11)).toBeVisible()
+      await toggleRow(11)
+      await use(button('Previous values'))
+      await expect(row(2)).not.toBeChecked()
+      await expect(status).toHaveText('Cells to update: 7. Existing values to replace: 5.')
+      if (touch && info.project.name === 'chromium') {
+        await annex.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('table-column-review-320.png') })
+      }
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      await expect(rooms).toHaveText(original)
+      await use(stage)
+      const thirdRoom = dialog.getByRole('textbox', { name: 'Row 3, column 2, Room' })
+      await expect(thirdRoom).toHaveValue('Studio A')
+      await use(button('Undo change'))
+      await expect(thirdRoom).toHaveValue('Studio B')
+      await use(button('Redo change'))
+      await expect(thirdRoom).toHaveValue('Studio A')
+      await use(button('Apply table'))
+      await expect(rooms).toHaveText(
+        original.map((value, i) => (i >= 2 && i < 10 ? 'Studio A' : value)),
+      )
+      expect(await roomIds()).toEqual(ids)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(rooms).toHaveText(original)
+
+      await openFill()
+      await method.selectOption('clear')
+      await expect(scope).toBeHidden()
+      await from.fill('2')
+      await through.fill('2')
+      await expect(status).toHaveText('Cells to clear: 1.')
+      await expect(annex.locator('dd')).toHaveText(['Annex', 'Blank'])
+      const clearDraft = button('Clear in draft')
+      await toggleRow(2)
+      await expect(clearDraft).toBeDisabled()
+      await toggleRow(2)
+      await use(clearDraft)
+      await expect(dialog.getByRole('textbox', { name: 'Row 2, column 2, Room' })).toHaveValue('')
+      await expect(rooms).toHaveText(original)
+      await use(button('Apply table'))
+      await expect(rooms.nth(1)).toHaveText('')
+      expect(await roomIds()).toEqual(ids)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(rooms).toHaveText(original)
+    })
+
     test('previews time and number sequences by row, then stages both in one undo step', async ({
       page,
     }, info) => {
@@ -174,7 +1090,7 @@ for (const width of [1440, 320]) {
       const existingTimes = Array.from({ length: 12 }, (_, i) =>
         i === 0 ? '22:45' : i === 2 ? 'Break' : '',
       )
-      await use(button('Import data'))
+      await useDataTableTool(dialog, button('Import data'), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(
@@ -193,7 +1109,7 @@ for (const width of [1440, 320]) {
       const openFill = async (column: number) => {
         await dialog.locator(`[data-data-table-header="${column}"]`).focus()
         await use(button('Arrange rows & columns'))
-        await use(button('Fill blanks…'))
+        await use(button('Fill column…'))
       }
       const method = dialog.getByRole('combobox', { name: 'Fill method' })
       const firstRow = dialog.getByRole('spinbutton', { name: 'First data row' })
@@ -285,7 +1201,7 @@ for (const width of [1440, 320]) {
       await expect(numbers).toHaveText(existingNumbers)
     })
 
-    test('moves between cells in the same column across table pages with Alt+Enter', async ({
+    test('moves across table pages with Tab and Alt+Enter and returns from actions with F6', async ({
       page,
     }, info) => {
       await page.emulateMedia({ reducedMotion: 'reduce' })
@@ -297,7 +1213,7 @@ for (const width of [1440, 320]) {
       const dialog = page.locator('[data-data-table-dialog]')
       const canvas = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
       const rows = canvas.locator('tbody tr')
-      await use(dialog.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(dialog, dialog.getByRole('button', { name: 'Import data' }), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(
@@ -311,11 +1227,30 @@ for (const width of [1440, 320]) {
       const columnPage = dialog.getByRole('combobox', { name: 'Show columns' })
       await columnPage.selectOption('1')
       const hint = dialog.getByText('Move within a column:', { exact: false })
+      if (touch) await use(tableToolsButton(dialog))
       await expect(hint).toBeVisible()
+      await expect(hint).toContainText('F6 switches between cells and table actions')
+      if (touch) await use(tableToolsButton(dialog))
+      const previousHeader = dialog.locator('[data-data-table-header="4"]')
       const header = dialog.locator('[data-data-table-header="5"]')
       const first = dialog.getByRole('textbox', { name: 'Row 1, column 6, Staff' })
+      const firstByRow = dialog.getByRole('textbox', { name: 'Row 1, column 1, Time' })
       const sixth = dialog.getByRole('textbox', { name: 'Row 6, column 6, Staff' })
+      const seventhByRow = dialog.getByRole('textbox', { name: 'Row 7, column 1, Time' })
       const seventh = dialog.getByRole('textbox', { name: 'Row 7, column 6, Staff' })
+      const apply = dialog.getByRole('button', { name: 'Apply table', exact: true })
+      await header.press('Shift+Tab')
+      await expect(previousHeader).toBeFocused()
+      await expect(columnPage).toHaveValue('0')
+      await page.keyboard.press('Tab')
+      await expect(header).toBeFocused()
+      await expect(columnPage).toHaveValue('1')
+      await page.keyboard.press('Tab')
+      await expect(firstByRow).toBeFocused()
+      await expect(columnPage).toHaveValue('0')
+      await page.keyboard.press('Shift+Tab')
+      await expect(header).toBeFocused()
+
       await header.press('Alt+Enter')
       await expect(first).toBeFocused()
       await page.keyboard.press('Alt+Shift+Enter')
@@ -347,10 +1282,40 @@ for (const width of [1440, 320]) {
       expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
 
       await seventh.fill('Ari')
-      await page.keyboard.press('Alt+Shift+Enter')
+      await seventh.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(1, 3))
+      await page.keyboard.press('F6')
+      await expect(apply).toBeFocused()
+      await page.keyboard.press('F6')
+      await expect(seventh).toBeFocused()
+      await expect(seventh).toHaveValue('Ari')
+      expect(
+        await seventh.evaluate((field: HTMLTextAreaElement) => [
+          field.selectionStart,
+          field.selectionEnd,
+        ]),
+      ).toEqual([1, 3])
+      await page.keyboard.press('Tab')
+      await expect(dialog.getByRole('button', { name: 'Add row', exact: true })).toBeFocused()
+      await page.keyboard.press('Shift+Tab')
+      await expect(seventh).toBeFocused()
+
+      await columnPage.selectOption('0')
+      await seventhByRow.press('Shift+Tab')
       await expect(sixth).toBeFocused()
       await expect(sixth).toHaveValue('Mei\nDoor 2')
       await expect(rowPage).toHaveValue('0')
+      await expect(columnPage).toHaveValue('1')
+      await page.keyboard.press('Tab')
+      await expect(seventhByRow).toBeFocused()
+      await expect(seventhByRow).toBeInViewport()
+      await expect(rowPage).toHaveValue('1')
+      await expect(columnPage).toHaveValue('0')
+      await page.keyboard.press('Shift+Tab')
+      await expect(sixth).toBeFocused()
+      await page.keyboard.press('Alt+Enter')
+      await expect(seventh).toBeFocused()
+      await page.keyboard.press('Alt+Shift+Enter')
+      await expect(sixth).toBeFocused()
       await expect(rows).toHaveCount(2)
       await page.keyboard.press('Control+Enter')
       await expect(dialog).toBeHidden()
@@ -383,7 +1348,7 @@ for (const width of [1440, 320]) {
       }
 
       await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
-      await use(importData)
+      await useDataTableTool(grid, importData, use)
       await grid.getByRole('combobox', { name: 'Data format' }).selectOption('csv')
       await source.fill('Time,10:30,13:00\nWorkshop,"Cut, fold","Print\non paper"\nRoom,Studio A,')
       await expect(preview.getByRole('columnheader')).toHaveText(['Time', '10:30', '13:00'])
@@ -409,7 +1374,7 @@ for (const width of [1440, 320]) {
       await use(stage)
       await expect(table.getByRole('columnheader')).toHaveText(['Time', 'Session', 'Room'])
 
-      await use(importData)
+      await useDataTableTool(grid, importData, use)
       await expect(swap).not.toBeChecked()
       await use(grid.getByRole('button', { name: 'Update cells' }))
       await grid.getByRole('combobox', { name: 'Start at column' }).selectOption('1')
@@ -452,7 +1417,7 @@ for (const width of [1440, 320]) {
       const grid = page.getByRole('dialog', { name: 'Edit data table' })
       const apply = grid.getByRole('button', { name: 'Apply table' })
       await use(edit)
-      await use(grid.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(grid, grid.getByRole('button', { name: 'Import data' }), use)
       await grid
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(
@@ -507,6 +1472,12 @@ for (const width of [1440, 320]) {
         })
       await use(sort.getByRole('button', { name: 'Sort draft' }))
       await expect(session).toHaveText(original)
+      const firstSession = grid.locator('[data-data-table-row="0"][data-data-table-column="1"]')
+      await expect(firstSession).toHaveValue('A later')
+      await use(grid.getByRole('button', { name: 'Undo change', exact: true }))
+      await expect(firstSession).toHaveValue('A early')
+      await use(grid.getByRole('button', { name: 'Redo change', exact: true }))
+      await expect(firstSession).toHaveValue('A later')
       await use(apply)
       await expect(session).toHaveText([
         'A later',
@@ -548,7 +1519,7 @@ for (const width of [1440, 320]) {
         'Later A',
       ]
       await use(edit)
-      await use(dialog.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(dialog, dialog.getByRole('button', { name: 'Import data' }), use)
       await dialog.getByRole('textbox', { name: 'Spreadsheet data' }).fill(
         [
           'Room\tTime\tSession',
@@ -657,6 +1628,99 @@ for (const width of [1440, 320]) {
       await expect(sessions).toHaveText(original)
     })
 
+    test('removes blank rows with a preview, preserves referenced rows, and undoes the update', async ({
+      page,
+    }, info) => {
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const capacity = table.locator('tbody td:nth-child(2)')
+      await use(edit)
+      await useDataTableTool(dialog, button('Import data'), use)
+      await dialog
+        .getByRole('textbox', { name: 'Spreadsheet data' })
+        .fill('Room\tCapacity\n\t0\n\t\n" \n "\t \n\t12')
+      await use(button('Import into draft'))
+      await use(button('Apply table'))
+      const original = ['0', '', '', '12']
+      await expect(capacity).toHaveText(original)
+      const id = (await capacity.nth(1).getAttribute('data-sigil-id'))!
+      await page.evaluate((cellId) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(cellId, { attributes: { id: 'reserved-capacity' } })
+        engine.insert(engine.getTree().id, {
+          id: 'blank-row-reference',
+          type: 'text',
+          tagName: 'a',
+          attributes: { href: '#reserved-capacity' },
+          content: 'Go to reserved capacity',
+        })
+        engine.select(cellId)
+      }, id)
+      const document = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON())
+      const before = await document()
+      await use(edit)
+      await use(button('Arrange rows & columns'))
+      const find = button('Find blank rows…')
+      await use(find)
+      await expect(dialog).toHaveAccessibleName('Review blank rows')
+      const referenced = dialog.getByRole('checkbox', { name: 'Remove blank row 2' })
+      const blank = dialog.getByRole('checkbox', { name: 'Remove blank row 3' })
+      await expect(dialog.getByRole('checkbox')).toHaveCount(2)
+      await expect(dialog.getByRole('combobox')).toHaveCount(0)
+      await expect(referenced).toBeFocused()
+      if (!touch) {
+        await referenced.press('Escape')
+        await expect(find).toBeFocused()
+        await use(find)
+      }
+      const stage = button('Remove selected rows from draft')
+      await expect(stage).toBeDisabled()
+      await expect(dialog.getByRole('alert').filter({ hasText: 'would break' })).toBeVisible()
+      await use(button('Clear selection'))
+      await expect(referenced).not.toBeChecked()
+      await expect(blank).not.toBeChecked()
+      await expect(stage).toBeDisabled()
+      await use(button('Select all removable blank rows'))
+      await expect(referenced).toBeChecked()
+      await expect(blank).toBeChecked()
+      await use(button('Show referenced row 2'))
+      await expect(referenced).toBeFocused()
+      if (touch) await dialog.getByText('Remove blank row 2', { exact: true }).tap()
+      else await referenced.press('Space')
+      await expect(stage).toBeEnabled()
+      await expect(dialog.getByRole('status').filter({ hasText: 'blank rows' })).toHaveText(
+        '2 blank rows · 1 row selected.',
+      )
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (info.project.name === 'chromium') {
+        await info.attach(`blank-rows-${width}`, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await use(stage)
+      expect(await document()).toEqual(before)
+      await use(button('Apply table'))
+      await expect(capacity).toHaveText(['0', '', '12'])
+      await expect(capacity.nth(1)).toHaveAttribute('id', 'reserved-capacity')
+      await expect(capacity.nth(1)).toHaveAttribute('data-sigil-id', id)
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+        ),
+      ).toBe(true)
+      await expect(capacity).toHaveText(original)
+      expect(await document()).toEqual(before)
+    })
+
     test('inserts a timetable, edits a named cell, and keeps a host update during review', async ({
       page,
     }, info) => {
@@ -677,7 +1741,7 @@ for (const width of [1440, 320]) {
       const apply = dlg.getByRole('button', { name: 'Apply table' })
       const caption = dlg.getByRole('textbox', { name: 'Table caption' })
       await caption.fill('Saturday workshops')
-      await use(dlg.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(dlg, dlg.getByRole('button', { name: 'Import data' }), use)
       await dlg
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill('Time\tWorkshop\tRoom\n10:00\t"Cut & fold\nwith paper"\tStudio A\n13:00\tLinocut\t')
@@ -805,7 +1869,7 @@ for (const width of [1440, 320]) {
         await page.bringToFront()
       }
       if (touch) {
-        await use(action('paste'))
+        await useDataTableTool(dialog, action('paste'), use)
         await use(dialog.getByRole('button', { name: 'Update cells', exact: true }))
         await source.press('ControlOrMeta+v')
       } else await target.press('ControlOrMeta+v')
@@ -857,6 +1921,200 @@ for (const width of [1440, 320]) {
       await expect(rows.locator('td')).toHaveText(original)
     })
 
+    test('updates spreadsheet data by matching headers and reviewing the destination', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const rows = table.locator('tbody tr')
+      const original = await rows.locator('td').allTextContents()
+      const cell = rows.nth(1).locator('td').nth(1)
+      const cellId = (await cell.getAttribute('data-sigil-id'))!
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Edit data table' })
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const status = dialog.getByRole('status')
+      const row = dialog.getByRole('spinbutton', { name: 'Start at row' })
+      const usePaste = button('Import into draft')
+      await useDataTableTool(dialog, button('Import data'), use)
+      await use(button('Match columns'))
+      await row.fill('2')
+      const source = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
+      await source.fill(
+        'room\tＳｅｓｓｉｏｎ\tTrack\tNotes\n\tPrintmaking\t10:30\tDiscard\nSouth Studio\tExtra session\t11:00\tDiscard',
+      )
+      const mapping = (name: string) => dialog.getByRole('combobox', { name, exact: true })
+      const room = mapping('Column 1 · room')
+      const session = mapping('Column 2 · Ｓｅｓｓｉｏｎ')
+      const track = mapping('Column 3 · Track')
+      const notes = mapping('Column 4 · Notes')
+      await expect(room).toHaveValue('2')
+      await expect(session).toHaveValue('1')
+      await expect(track).toHaveValue('')
+      await expect(notes).toHaveValue('')
+      await expect(dialog.getByText('Column mapping (2 of 4)', { exact: true })).toBeVisible()
+      await track.focus()
+      await track.selectOption({ label: 'Room' })
+      await expect(track).toBeFocused()
+      await expect(room).toHaveAttribute('aria-invalid', 'true')
+      await expect(track).toHaveAttribute('aria-invalid', 'true')
+      await expect(usePaste).toBeDisabled()
+      await expect(status).toContainText('Multiple source columns map to the same column')
+      await track.selectOption({ label: 'Time' })
+      await expect(dialog.getByText('Column mapping (3 of 4)', { exact: true })).toBeVisible()
+      await source.fill((await source.inputValue()).replace('Printmaking', 'Print workshop'))
+      await expect(track).toHaveValue('0')
+
+      const preview = dialog.locator('[data-data-table-paste-preview]')
+      const previewRow = preview.getByRole('row', { name: /^Row 2/ })
+      const keep = dialog.getByRole('checkbox', {
+        name: 'Keep existing values when the source is blank',
+      })
+      await expect(keep).toBeChecked()
+      await expect(preview.getByRole('columnheader')).toHaveText(['Time', 'Session', 'Room'])
+      await expect(previewRow.getByRole('cell')).toHaveText([
+        '10:30',
+        'Print workshop',
+        original[5]!,
+      ])
+      await expect(status).toContainText(
+        'Destination: rows 2–3 · Existing cells updated: 2. Cleared: 0. New rows: 1.',
+      )
+      await keep.uncheck()
+      await expect(previewRow.getByRole('cell')).toHaveText(['10:30', 'Print workshop', 'Blank'])
+      await expect(status).toContainText('Existing cells updated: 3. Cleared: 1. New rows: 1.')
+      await keep.check()
+      expect(
+        await dialog.evaluate(
+          (el) =>
+            el.querySelector('.sigil-dt-body')!.scrollWidth -
+            el.querySelector('.sigil-dt-body')!.clientWidth,
+        ),
+      ).toBe(0)
+      if (info.project.name === 'chromium') {
+        await preview.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('spreadsheet-column-mapping.png'),
+          animations: 'disabled',
+        })
+      }
+      await expect(rows.locator('td')).toHaveText(original)
+      await use(usePaste)
+      await expect(
+        dialog.locator('[data-data-table-row="1"][data-data-table-column="1"]'),
+      ).toHaveValue('Print workshop')
+      await expect(rows.locator('td')).toHaveText(original)
+      await use(button('Apply table'))
+      await expect(rows.nth(1).locator('td')).toHaveText(['10:30', 'Print workshop', original[5]!])
+      await expect(rows.nth(2).locator('td')).toHaveText(['11:00', 'Extra session', 'South Studio'])
+      await expect(cell).toHaveAttribute('data-sigil-id', cellId)
+      await expect(table.getByRole('columnheader')).toHaveText(['Time', 'Session', 'Room'])
+      expect(
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+        ),
+      ).toBe(true)
+      await expect(rows.locator('td')).toHaveText(original)
+    })
+
+    test('matches shuffled spreadsheet rows by SKU and previews skipped records', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const use = (button: Locator) => (touch ? button.tap() : button.press('Enter'))
+      if (touch) await use(page.locator('.sigil-sdk-block-library-toggle'))
+      await use(page.locator('button.sigil-block-item[data-block-id="data-table"]'))
+      const edit = page.getByRole('button', { name: 'Edit data table', exact: true })
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const source = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
+      const table = page.frameLocator('.sigil-canvas-iframe').locator('[data-table-block] table')
+      const prices = table.locator('tbody tr td:nth-child(2)')
+      await use(edit)
+      await useDataTableTool(dialog, button('Import data'), use)
+      await source.fill(
+        'SKU\tPrice\nA-01\t10\nB-02\t20\nD-04\t40\nD-04\t41\nX-05\t50\nY-06\t60\nZ-07\t70\nC-08\t80',
+      )
+      await use(button('Import into draft'))
+      await use(button('Apply table'))
+      const original = await prices.allTextContents()
+      const id = (await prices.last().getAttribute('data-sigil-id'))!
+
+      await use(edit)
+      await use(button('Add column'))
+      await dialog.locator('[data-data-table-header="2"]').fill('Temporary code')
+      await useDataTableTool(dialog, button('Import data'), use)
+      await use(button('Match columns'))
+      const key = dialog.getByRole('combobox', { name: 'Match rows by', exact: true })
+      await key.selectOption({ label: 'Column 3 · Temporary code' })
+      await expect(dialog.getByRole('spinbutton', { name: 'Start at row' })).toBeHidden()
+      const spreadsheet =
+        'Price\tCode\n88\t C-08 \n12\tA-01\n99\tB-02\n98\tB-02\n97\tD-04\n96\tD-09\n95\t\n94\tMissing\n93\tc-08'
+      await source.fill(spreadsheet)
+      const stage = button('Import into draft')
+      const status = dialog.getByRole('status')
+      await expect(stage).toBeDisabled()
+
+      await use(button('Back to table'))
+      await use(button('Remove last column'))
+      await use(button('Remove from draft'))
+      await useDataTableTool(dialog, button('Import data'), use)
+      await expect(source).toHaveValue(spreadsheet)
+      await expect(stage).toBeDisabled()
+      await expect(status).toHaveText('Choose a matching column again')
+      await key.selectOption({ label: 'Column 1 · SKU' })
+      await expect(status).toHaveText('Map a source column to the matching column.')
+      await dialog
+        .getByRole('combobox', { name: 'Column 2 · Code', exact: true })
+        .selectOption({ label: 'SKU' })
+      await expect(status).toContainText('Rows matched: 2 · Skipped: 7.')
+      const report = dialog.locator('details.sigil-dt-key-review')
+      if (touch) await report.locator('summary').tap()
+      else await report.locator('summary').press('Enter')
+      const results = report.getByRole('listitem')
+      await expect(results.locator('span')).toHaveText([
+        'Matches table row 8',
+        'Matches table row 1',
+        'Skipped: duplicate source value',
+        'Skipped: duplicate source value',
+        'Skipped: duplicate table value',
+        'Skipped: value absent from table',
+        'Skipped: blank value',
+        'Skipped: value absent from table',
+      ])
+      await expect(results.first().locator('strong')).toHaveText('Source row 1 · C-08')
+      await report.getByRole('combobox', { name: 'Show source rows' }).selectOption('1')
+      await expect(results.locator('strong')).toHaveText(['Source row 9 · c-08'])
+      await expect(results.locator('span')).toHaveText(['Skipped: value absent from table'])
+      const preview = dialog.locator('[data-data-table-paste-preview]')
+      await expect(preview.getByRole('rowheader')).toHaveText(['Row 8', 'Row 1'])
+      await expect(preview.locator('tbody').getByRole('cell')).toHaveText(['88', '12'])
+      await expect(prices).toHaveText(original)
+      if (info.project.name === 'chromium') {
+        await status.scrollIntoViewIfNeeded()
+        await info.attach(`spreadsheet-row-matches-${width}`, {
+          body: await page.screenshot({ animations: 'disabled' }),
+          contentType: 'image/png',
+        })
+      }
+      await use(stage)
+      const price = dialog.getByRole('textbox', { name: 'Row 8, column 2, Price' })
+      await expect(price).toHaveValue('88')
+      const focus = touch ? price.locator('..') : price
+      await expect(focus).toBeFocused()
+      await use(button('Undo change'))
+      await expect(price).toHaveValue('80')
+      await use(button('Redo change'))
+      await expect(price).toHaveValue('88')
+      await expect(prices).toHaveText(original)
+      await use(button('Apply table'))
+      await expect(prices).toHaveText(['12', '20', '40', '41', '50', '60', '70', '88'])
+      await expect(prices.last()).toHaveAttribute('data-sigil-id', id)
+    })
+
     test('moves the correct duplicate column across pages without losing cell identity', async ({
       page,
     }, info) => {
@@ -875,7 +2133,7 @@ for (const width of [1440, 320]) {
       const cells = table.locator('tbody tr').first().locator('td')
       const initial = ['Time', 'Topic', 'Room', 'Seats', 'Level', 'Kit', 'Notes', 'Room']
       await use(edit)
-      await use(action('paste'))
+      await useDataTableTool(dialog, action('paste'), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(
@@ -901,6 +2159,8 @@ for (const width of [1440, 320]) {
         { headerId: movedHeaderId, cellId: movedCellId },
       )
       await use(edit)
+      const rowLabels = dialog.getByRole('combobox', { name: 'Row label column' })
+      await rowLabels.selectOption('7')
       await use(action('arrange'))
       await expect(order('columns')).toHaveAttribute('aria-pressed', 'true')
       await expect(entry(7)).toHaveAttribute('aria-pressed', 'true')
@@ -943,6 +2203,11 @@ for (const width of [1440, 320]) {
       await use(order('confirm-remove'))
       await expect(dialog.locator('.sigil-dt-arrange-status')).toContainText('Removed Column 9')
       await use(action('arrange-back'))
+      await expect(rowLabels).toHaveValue('2')
+      await dialog.getByRole('combobox', { name: 'Show columns' }).selectOption('1')
+      await expect(
+        dialog.getByRole('group', { name: 'Row 1 · Print Room', exact: true }),
+      ).toBeVisible()
       await expect(columnHeaders).toHaveText(initial)
       await use(action('apply'))
       const revised = ['Time', 'Topic', 'Room', 'Assistant', 'Room', 'Seats', 'Level', 'Kit']
@@ -988,7 +2253,7 @@ for (const width of [1440, 320]) {
       )
       sessionRows[5] = '15:00\tWoodcut\tRoom B\t18\t"Bring paper\nWear an apron"'
       await use(edit)
-      await use(action('paste'))
+      await useDataTableTool(dialog, action('paste'), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill([originalHeaders.join('\t'), ...sessionRows].join('\n'))
@@ -1080,14 +2345,18 @@ for (const width of [1440, 320]) {
         ].join('\t'),
       )
       await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
-      await use(dialog.getByRole('button', { name: 'Import data', exact: true }))
+      await useDataTableTool(
+        dialog,
+        dialog.getByRole('button', { name: 'Import data', exact: true }),
+        use,
+      )
       const editor = page.locator('[data-data-table-dialog]')
       await editor
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(['Time\tSession\tRoom\tSeats\tLevel\tKit\tNotes', ...sessions].join('\n'))
       await use(editor.getByRole('button', { name: 'Import into draft', exact: true }))
       await expect(rows).toHaveCount(2)
-      await use(command)
+      await useDataTableTool(dialog, command, use)
       await expect(query).toBeFocused()
       await query.fill('b1   briefing')
       await expect(results.getByRole('listitem')).toHaveCount(12)
@@ -1101,8 +2370,8 @@ for (const width of [1440, 320]) {
       await query.press('ArrowDown')
       await expect(results.getByRole('button').first()).toBeFocused()
       await query.press('Escape')
-      await expect(command).toBeFocused()
-      await use(command)
+      await expect(touch ? tableToolsButton(dialog) : command).toBeFocused()
+      await useDataTableTool(dialog, command, use)
       await expect(query).toHaveValue('b1   briefing')
       await expect(scope).toHaveValue('6')
       await use(find.getByRole('button', { name: 'Show more cells', exact: true }))
@@ -1171,12 +2440,20 @@ for (const width of [1440, 320]) {
           [1, 6, 12].includes(index) ? 'Review supplies' : 'Bring paper',
         ].join('\t'),
       )
-      await use(grid.getByRole('button', { name: 'Import data', exact: true }))
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Import data', exact: true }),
+        use,
+      )
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(['Time\tSession\tRoom\tSeats\tLevel\tKit\tReview notes', ...sessions].join('\n'))
       await use(dialog.getByRole('button', { name: 'Import into draft', exact: true }))
-      await use(grid.getByRole('button', { name: 'Find cells', exact: true }))
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Find cells', exact: true }),
+        use,
+      )
       await query.fill('review')
       await scope.selectOption('6')
       await expect(find.getByRole('status')).toHaveText('4 matching cells.')
@@ -1255,13 +2532,17 @@ for (const width of [1440, 320]) {
           [1, 6, 12, 14].includes(index) ? '' : 'Bring paper',
         ].join('\t'),
       )
-      await use(grid.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(grid, grid.getByRole('button', { name: 'Import data' }), use)
       const dialog = page.locator('[data-data-table-dialog]')
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(['Time\tSession\tRoom\tSeats\tLevel\tKit\tNotes', ...sessions].join('\n'))
       await use(dialog.getByRole('button', { name: 'Import into draft' }))
-      await use(grid.getByRole('button', { name: 'Find cells', exact: true }))
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Find cells', exact: true }),
+        use,
+      )
       const query = find.getByRole('searchbox', { name: 'Search cell contents' })
       const scope = find.getByRole('combobox', { name: 'Search column' })
       const blank = find.getByRole('checkbox', { name: 'Blank cells only' })
@@ -1365,12 +2646,18 @@ for (const width of [1440, 320]) {
           '\t',
         ),
       )
-      await use(grid.getByRole('button', { name: 'Import data' }))
+      await useDataTableTool(grid, grid.getByRole('button', { name: 'Import data' }), use)
       await dialog
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(['Time\tSession\tRoom\tSeats\tLevel\tNotes', ...entries].join('\n'))
       await use(dialog.getByRole('button', { name: 'Import into draft' }))
-      await use(grid.getByRole('button', { name: 'Find cells', exact: true }))
+      const rowLabels = grid.getByRole('combobox', { name: 'Row label column' })
+      await rowLabels.selectOption('1')
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Find cells', exact: true }),
+        use,
+      )
       const blank = find.getByRole('checkbox', { name: 'Blank cells only' })
       const column = find.getByRole('combobox', { name: 'Search column' })
       const query = find.getByRole('searchbox', { name: 'Search cell contents' })
@@ -1395,6 +2682,10 @@ for (const width of [1440, 320]) {
       const resumed = grid.getByText('Resumed your table draft.', { exact: true })
       await expect(resumed).toBeInViewport({ ratio: 1 })
       await expect(notes).toHaveValue('Bring scissors')
+      await expect(rowLabels).toHaveValue('1')
+      await expect(
+        grid.getByRole('group', { name: 'Row 7 · Session 7', exact: true }),
+      ).toBeVisible()
       if (!touch) await expect(notes).toBeFocused()
       expect(await grid.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
       if (info.project.name === 'chromium')
@@ -1435,7 +2726,11 @@ for (const width of [1440, 320]) {
       const review = page.getByRole('dialog', { name: 'Preview replacements', exact: true })
       const preview = find.getByRole('button', { name: 'Preview replacements', exact: true })
       await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
-      await use(grid.getByRole('button', { name: 'Import data', exact: true }))
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Import data', exact: true }),
+        use,
+      )
       const dialog = page.locator('[data-data-table-dialog]')
       const data = Array.from(
         { length: 14 },
@@ -1445,7 +2740,11 @@ for (const width of [1440, 320]) {
         .getByRole('textbox', { name: 'Spreadsheet data' })
         .fill(['Session\tRoom\tNotes', ...data].join('\n'))
       await use(dialog.getByRole('button', { name: 'Import into draft', exact: true }))
-      await use(grid.getByRole('button', { name: 'Find cells', exact: true }))
+      await useDataTableTool(
+        grid,
+        grid.getByRole('button', { name: 'Find cells', exact: true }),
+        use,
+      )
       await find.getByRole('searchbox').fill('b1')
       await find.getByRole('combobox', { name: 'Search column' }).selectOption('1')
       await use(find.getByRole('button', { name: 'Replace text', exact: true }))

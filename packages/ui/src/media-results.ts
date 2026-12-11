@@ -1,18 +1,111 @@
 import { createId, type AssetItem, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { galleryImageFilename, type PageImage, type PageImageLocation } from './page-images.js'
+import { getImageObjectCrop, type ImageSize } from './image-crop-geometry.js'
 
 const PAGE_SIZE = 36
 const gridKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
 const gridShortcuts = gridKeys.join(' ')
+const controlSelectors = {
+  card: '[data-media-index]',
+  preview: '[data-media-preview-index]',
+  usage: '[data-media-usage-index]',
+} as const
 
 export const mediaShapes = ['all', 'landscape', 'portrait', 'square', 'unknown'] as const
 export type MediaShape = (typeof mediaShapes)[number]
-export type MediaOrder = 'default' | 'name' | 'resolution' | 'usage'
+export type MediaOrder = 'default' | 'name' | 'resolution' | 'usage' | 'frame'
+export type MediaResultControl = keyof typeof controlSelectors
+const mediaFormatNames = {
+  jpeg: 'JPEG',
+  png: 'PNG',
+  webp: 'WebP',
+  avif: 'AVIF',
+  gif: 'GIF',
+  svg: 'SVG',
+} as const
+type NamedMediaFormat = keyof typeof mediaFormatNames
+export type MediaFormat = NamedMediaFormat | 'other' | 'unknown'
+export const mediaFormats = [
+  ...(Object.keys(mediaFormatNames) as NamedMediaFormat[]),
+  'other',
+  'unknown',
+] as const
 
-interface Dimensions {
-  width: number
-  height: number
+const mediaFormatAliases = new Map<string, NamedMediaFormat>([
+  ['jpg', 'jpeg'],
+  ['pjpeg', 'jpeg'],
+  ['x-png', 'png'],
+  ['svg+xml', 'svg'],
+])
+
+function knownMediaFormat(subtype = ''): NamedMediaFormat | undefined {
+  return Object.hasOwn(mediaFormatNames, subtype)
+    ? (subtype as NamedMediaFormat)
+    : mediaFormatAliases.get(subtype)
+}
+
+function mediaFormatOf(item: AssetItem, filename: string): MediaFormat {
+  const mime =
+    typeof item.mimeType === 'string'
+      ? item.mimeType.split(';', 1)[0]?.trim().toLowerCase()
+      : undefined
+  const embedded =
+    typeof item.url === 'string' && /^data:(image\/[\w.+-]+)[;,]/i.exec(item.url)?.[1]
+  const type = mime && mime !== 'application/octet-stream' ? mime : embedded || undefined
+  const subtype = type && /^image\/([\w.+-]+)$/i.exec(type)?.[1]?.toLowerCase()
+  if (type && type !== 'image/*') {
+    return subtype ? (knownMediaFormat(subtype) ?? 'other') : 'unknown'
+  }
+  return knownMediaFormat(/\.([a-z]+)$/i.exec(filename)?.[1]?.toLowerCase()) ?? 'unknown'
+}
+
+export function mediaFormatName(format?: MediaFormat): string | undefined {
+  return format && format !== 'unknown' && format !== 'other' ? mediaFormatNames[format] : undefined
+}
+
+export type MediaMinimumSize = Partial<ImageSize> & {
+  includeUnknown?: true
+  minFrameCoverage?: number
+}
+
+export function mediaFrameCoverage(dimensions?: ImageSize, frame?: ImageSize): number | undefined {
+  if (!dimensions || !frame) return
+  const crop = getImageObjectCrop(dimensions, frame, 'cover', 'center')
+  return crop && crop.width * crop.height
+}
+
+export function mediaFrameCoverageLabel(i18n: I18n | undefined, coverage: number | undefined) {
+  const locale =
+    (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? document.documentElement.lang
+  const english = /^en(?:-|$)/i.test(locale)
+  if (coverage === undefined)
+    return uiText(
+      i18n,
+      'media.frame_size_unknown',
+      english ? 'Original size unknown' : '原圖尺寸未知',
+    )
+  const template = uiText(
+    i18n,
+    'media.frame_coverage',
+    english ? 'Cover retains {percent}%' : '填滿保留 {percent}%',
+  )
+  return template.replace('{percent}', String(Math.floor((coverage + Number.EPSILON) * 100)))
+}
+
+export function meetsMediaMinimumSize(
+  dimensions: ImageSize | undefined,
+  minimum: MediaMinimumSize | undefined,
+  frame?: ImageSize,
+): boolean {
+  if (!minimum) return true
+  if (!dimensions) return minimum.includeUnknown === true
+  return (
+    dimensions.width >= (minimum.width ?? 0) &&
+    dimensions.height >= (minimum.height ?? 0) &&
+    (minimum.minFrameCoverage === undefined ||
+      (mediaFrameCoverage(dimensions, frame) ?? 0) + Number.EPSILON >= minimum.minFrameCoverage)
+  )
 }
 
 interface Result {
@@ -21,8 +114,9 @@ interface Result {
   filename?: string
   uses?: number
   locations?: readonly PageImageLocation[]
-  dimensions?: Dimensions
+  dimensions?: ImageSize
   shape: Exclude<MediaShape, 'all'>
+  format: MediaFormat
 }
 
 function pixelCount(result: Result): number {
@@ -37,13 +131,15 @@ export interface MediaPreviewResult {
   filename?: string
   uses?: number
   locations?: readonly PageImageLocation[]
+  frame?: ImageSize
+  format?: MediaFormat
 }
 
 function normalize(value: string): string {
   return value.normalize('NFKC').toLowerCase().trim()
 }
 
-function dimensionsOf(item?: AssetItem): Dimensions | undefined {
+function dimensionsOf(item?: AssetItem): ImageSize | undefined {
   const { width, height } = item ?? {}
   if (
     typeof width === 'number' &&
@@ -59,6 +155,7 @@ function dimensionsOf(item?: AssetItem): Dimensions | undefined {
 export function indexAsset(item: AssetItem, page?: PageImage): Result {
   const filename = galleryImageFilename(item.url)
   const dimensions = dimensionsOf(item) ?? dimensionsOf(page)
+  const format = mediaFormatOf(item, filename)
   const shape = !dimensions
     ? 'unknown'
     : dimensions.width === dimensions.height
@@ -72,13 +169,20 @@ export function indexAsset(item: AssetItem, page?: PageImage): Result {
   return {
     item,
     keywords: normalize(
-      [item.name ?? item.id, filename, size, ...(page?.searchTerms ?? [])].join(' '),
+      [
+        item.name ?? item.id,
+        filename,
+        size,
+        mediaFormatName(format),
+        ...(page?.searchTerms ?? []),
+      ].join(' '),
     ),
     filename: filename || undefined,
     uses: page?.uses,
     locations: page?.locations,
     dimensions,
     shape,
+    format,
   }
 }
 
@@ -87,7 +191,7 @@ export function createMediaResults(
   i18n: I18n | undefined,
   onPick: (item: AssetItem) => void,
   signal: AbortSignal,
-  onPreview?: (index: number, returnToPreviewButton?: boolean) => void,
+  onPreview?: (index: number, control: MediaResultControl) => void,
   selected?: (item: AssetItem) => boolean | undefined,
 ) {
   const grid = document.createElement('div')
@@ -105,21 +209,32 @@ export function createMediaResults(
   let current: Result | undefined
   let activeIndex = 0
   let currentOrder: MediaOrder = 'default'
+  let frameCoverage: Map<Result, number | undefined> | undefined
+  let frame: ImageSize | undefined
   const names = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
   const comparators: Record<Exclude<MediaOrder, 'default'>, (a: Result, b: Result) => number> = {
     name: (a, b) => names.compare(a.item.name ?? a.item.id, b.item.name ?? b.item.id),
     resolution: (a, b) => pixelCount(b) - pixelCount(a),
     usage: (a, b) => (b.uses ?? 0) - (a.uses ?? 0),
+    frame: (a, b) =>
+      (frameCoverage?.get(b) ?? -1) - (frameCoverage?.get(a) ?? -1) ||
+      pixelCount(b) - pixelCount(a),
   }
 
   function pageUses(count: number) {
     return uiText(i18n, 'media.page_uses', '本頁使用 {count} 次').replace('{count}', String(count))
   }
 
+  function actionLabel(action: 'preview' | 'usage') {
+    return action === 'usage'
+      ? uiText(i18n, 'media.view_locations', '查看位置')
+      : uiText(i18n, 'media.view_full_image', '查看大圖')
+  }
+
   function append(from: number, to: number) {
     const fragment = document.createDocumentFragment()
     for (let index = from; index < Math.min(matches.length, to); index++) {
-      const { item, uses, filename, dimensions } = matches[index]!
+      const { item, uses, locations, filename, dimensions, format } = matches[index]!
       const tile = document.createElement('div')
       tile.className = 'sigil-media-tile'
       const card = document.createElement('button')
@@ -152,13 +267,34 @@ export function createMediaResults(
         descriptions.push(file.id)
         card.append(file)
       }
-      if (dimensions) {
-        const size = document.createElement('span')
-        size.id = grid.id + '-dimensions-' + index
-        size.className = 'sigil-media-dimensions'
-        size.textContent = `${dimensions.width} × ${dimensions.height} px`
-        descriptions.push(size.id)
-        card.append(size)
+      const formatName = mediaFormatName(format)
+      if (dimensions || formatName) {
+        const metadata = document.createElement('span')
+        metadata.className = 'sigil-media-metadata'
+        if (formatName) {
+          const label = document.createElement('span')
+          label.id = grid.id + '-format-' + index
+          label.textContent = formatName
+          descriptions.push(label.id)
+          metadata.append(label)
+        }
+        if (dimensions) {
+          const size = document.createElement('span')
+          size.id = grid.id + '-dimensions-' + index
+          size.className = 'sigil-media-dimensions'
+          size.textContent = `${dimensions.width} × ${dimensions.height} px`
+          descriptions.push(size.id)
+          metadata.append(size)
+        }
+        card.append(metadata)
+      }
+      if (frameCoverage) {
+        const fit = document.createElement('span')
+        fit.id = grid.id + '-frame-' + index
+        fit.className = 'sigil-media-frame-coverage'
+        fit.textContent = mediaFrameCoverageLabel(i18n, frameCoverage.get(matches[index]!))
+        descriptions.push(fit.id)
+        card.append(fit)
       }
       if (uses !== undefined) {
         const usage = document.createElement('span')
@@ -180,17 +316,25 @@ export function createMediaResults(
       }
       tile.append(card)
       if (onPreview) {
-        const preview = document.createElement('button')
-        preview.type = 'button'
-        preview.className = 'sigil-media-open-preview'
-        preview.tabIndex = card.tabIndex
-        preview.setAttribute('aria-keyshortcuts', gridShortcuts)
-        preview.dataset.mediaPreviewIndex = String(index)
-        preview.textContent = uiText(i18n, 'media.view_full_image', '查看大圖')
-        preview.id = grid.id + '-view-' + index
-        preview.setAttribute('aria-labelledby', preview.id + ' ' + label.id)
-        if (descriptions.length) preview.setAttribute('aria-describedby', descriptions.join(' '))
-        tile.append(preview)
+        const actions = document.createElement('div')
+        actions.className = 'sigil-media-tile-actions'
+        for (const action of locations?.length
+          ? (['preview', 'usage'] as const)
+          : (['preview'] as const)) {
+          const button = document.createElement('button')
+          button.type = 'button'
+          button.className = 'sigil-media-open-preview'
+          button.tabIndex = card.tabIndex
+          button.setAttribute('aria-keyshortcuts', gridShortcuts)
+          if (action === 'usage') button.dataset.mediaUsageIndex = String(index)
+          else button.dataset.mediaPreviewIndex = String(index)
+          button.textContent = actionLabel(action)
+          button.id = grid.id + '-' + action + '-' + index
+          button.setAttribute('aria-labelledby', button.id + ' ' + label.id)
+          if (descriptions.length) button.setAttribute('aria-describedby', descriptions.join(' '))
+          actions.append(button)
+        }
+        tile.append(actions)
       }
       fragment.append(tile)
     }
@@ -206,27 +350,22 @@ export function createMediaResults(
     for (const button of grid.children[index]?.querySelectorAll('button') ?? []) button.tabIndex = 0
   }
 
-  function focusResult(index: number, preview = true): boolean {
-    if (
-      (preview && !onPreview) ||
-      !matches[index] ||
-      !grid.isConnected ||
-      grid.closest('[hidden],[inert]')
-    )
-      return false
+  function focusResult(index: number, control: MediaResultControl = 'preview'): boolean {
+    if (!matches[index] || !grid.isConnected || grid.closest('[hidden],[inert]')) return false
     if (index >= grid.childElementCount)
       append(grid.childElementCount, Math.ceil((index + 1) / PAGE_SIZE) * PAGE_SIZE)
     const tile = grid.children[index]!
-    const button = tile.querySelector<HTMLButtonElement>(
-      preview ? '[data-media-preview-index]' : '[data-media-index]',
-    )!
+    const button =
+      tile.querySelector<HTMLButtonElement>(controlSelectors[control]) ??
+      (control === 'usage' ? tile.querySelector<HTMLButtonElement>(controlSelectors.preview) : null)
+    if (!button) return false
     setTabStop(index)
     button.focus({ preventScroll: true })
     const viewport = grid.getBoundingClientRect()
-    const control = button.getBoundingClientRect()
-    if (control.top < viewport.top || control.bottom > viewport.bottom) {
+    const bounds = button.getBoundingClientRect()
+    if (bounds.top < viewport.top || bounds.bottom > viewport.bottom) {
       const row = tile.getBoundingClientRect()
-      const target = row.height <= grid.clientHeight ? row : control
+      const target = row.height <= grid.clientHeight ? row : bounds
       if (target.top < viewport.top) grid.scrollTop += target.top - viewport.top
       else if (target.bottom > viewport.bottom) grid.scrollTop += target.bottom - viewport.bottom
     }
@@ -237,10 +376,12 @@ export function createMediaResults(
   function controlAt(target: EventTarget | null) {
     const button = target instanceof Element ? target.closest('button') : null
     if (!button || !grid.contains(button)) return
-    const preview = button.dataset.mediaPreviewIndex !== undefined
-    const index = Number(button.dataset.mediaPreviewIndex ?? button.dataset.mediaIndex)
-    const result = matches[index]
-    if (result) return { index, preview, result }
+    const { mediaUsageIndex, mediaPreviewIndex, mediaIndex } = button.dataset
+    const control: MediaResultControl =
+      mediaUsageIndex !== undefined ? 'usage' : mediaPreviewIndex !== undefined ? 'preview' : 'card'
+    const index = Number(mediaUsageIndex ?? mediaPreviewIndex ?? mediaIndex)
+    const item = matches[index]?.item
+    if (item) return { index, control, item }
   }
 
   function columns(): number {
@@ -277,11 +418,11 @@ export function createMediaResults(
         return
       const control = controlAt(event.target)
       if (!control) return
-      const { index, preview } = control
+      const { index, control: action } = control
       if (event.shiftKey) {
-        if (event.key !== 'Enter' || !onPreview || preview) return
+        if (event.key !== 'Enter' || !onPreview || action !== 'card') return
         event.preventDefault()
-        if (!event.repeat) onPreview(index, false)
+        if (!event.repeat) onPreview(index, action)
         return
       }
       if (!gridKeys.includes(event.key)) return
@@ -311,7 +452,7 @@ export function createMediaResults(
           next = last
       }
       event.preventDefault()
-      if (next >= 0 && next !== index) focusResult(next, preview)
+      if (next >= 0 && next !== index) focusResult(next, action)
     },
     { signal },
   )
@@ -321,17 +462,17 @@ export function createMediaResults(
     () => {
       const start = grid.childElementCount
       if (more.hidden) return
-      focusResult(start, false)
+      focusResult(start, 'card')
     },
     { signal },
   )
   grid.addEventListener(
     'click',
     (event) => {
-      const control = controlAt(event.target)
-      if (!control) return
-      if (control.preview) onPreview?.(control.index)
-      else onPick(control.result.item)
+      const hit = controlAt(event.target)
+      if (!hit) return
+      if (hit.control === 'card') onPick(hit.item)
+      else onPreview?.(hit.index, hit.control)
     },
     { signal },
   )
@@ -348,13 +489,17 @@ export function createMediaResults(
     )
     more.textContent = uiText(i18n, 'media.more', '顯示更多圖片')
     for (const card of grid.querySelectorAll<HTMLButtonElement>('button[data-media-index]')) {
+      const result = matches[Number(card.dataset.mediaIndex)]!
       const usage = card.querySelector('.sigil-media-uses')
-      if (usage) usage.textContent = pageUses(matches[Number(card.dataset.mediaIndex)]!.uses!)
+      if (usage) usage.textContent = pageUses(result.uses!)
+      const fit = card.querySelector('.sigil-media-frame-coverage')
+      if (fit) fit.textContent = mediaFrameCoverageLabel(i18n, frameCoverage?.get(result))
       const badge = card.querySelector('.sigil-media-current')
       if (badge) badge.textContent = uiText(i18n, 'media.current', '使用中')
     }
-    for (const preview of grid.querySelectorAll('button[data-media-preview-index]')) {
-      preview.textContent = uiText(i18n, 'media.view_full_image', '查看大圖')
+    for (const action of ['preview', 'usage'] as const) {
+      for (const button of grid.querySelectorAll(controlSelectors[action]))
+        button.textContent = actionLabel(action)
     }
   }
   return {
@@ -384,16 +529,20 @@ export function createMediaResults(
         uses: result.uses,
         locations: result.locations,
         filename: result.filename,
+        format: result.format,
+        frame,
         index,
         total: matches.length,
       }
     },
     focusResult,
+    controlAt,
     render(
       items: Result[],
       query: string,
       limit = PAGE_SIZE,
       order: MediaOrder = 'default',
+      frameSize?: ImageSize,
     ): number {
       const previous = order === currentOrder ? matches[activeIndex]?.item : undefined
       currentOrder = order
@@ -403,6 +552,10 @@ export function createMediaResults(
       matches = terms.length
         ? items.filter((result) => terms.every((term) => result.keywords.includes(term)))
         : items
+      frame = frameSize
+      frameCoverage =
+        frameSize &&
+        new Map(matches.map((result) => [result, mediaFrameCoverage(result.dimensions, frameSize)]))
       if (order !== 'default') matches = [...matches].sort(comparators[order])
       activeIndex = previous
         ? Math.max(

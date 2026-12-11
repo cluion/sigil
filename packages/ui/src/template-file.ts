@@ -15,7 +15,7 @@ const collectionStart = `{"format":"${collectionFormat}","version":${version},"t
 const collectionEnd = '\n]}\n'
 const types = new Set(['section', 'column', 'text', 'image', 'button'])
 const tags = new Set(
-  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i u s mark small blockquote cite ul ol li dl dt dd a button img picture source figure figcaption details summary table caption thead tbody tfoot tr th td hr br'.split(
+  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i u s mark sup sub small blockquote cite ul ol li dl dt dd a button img picture source figure figcaption details summary table caption thead tbody tfoot tr th td hr br'.split(
     ' ',
   ),
 )
@@ -25,7 +25,7 @@ const nodeFields = new Set(
   ),
 )
 const attributes = new Set(
-  'id class src srcset href target rel alt title role lang dir type open hidden width height loading decoding referrerpolicy tabindex start value colspan rowspan scope media sizes data-faq-accordion data-keyboard-focus-ring data-interaction-feedback data-mobile-image data-mobile-picture data-image-link data-table-block'.split(
+  'id class src srcset href target rel alt title role lang dir type open hidden width height loading decoding referrerpolicy tabindex start value colspan rowspan scope media sizes data-faq-accordion data-keyboard-focus-ring data-interaction-feedback data-mobile-image data-mobile-picture data-image-link data-table-block data-table-scroll-height'.split(
     ' ',
   ),
 )

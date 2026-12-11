@@ -1,6 +1,6 @@
 import type { ResponsiveDevice } from '@cluion/sigil-core'
 
-export const draftViews = ['all', 'pinned', 'recent'] as const
+export const draftViews = ['all', 'pinned', 'recent', 'archived'] as const
 export type DraftView = (typeof draftViews)[number]
 
 export interface DraftSearchResult {
@@ -18,12 +18,22 @@ export interface DraftSearchState {
 export interface DraftSearchReview {
   draftKeys: string[]
   offset: number
+  switcherScope?: 'all' | 'recent'
+  completed?: readonly DraftReviewMark[]
+}
+
+export interface DraftReviewMark {
+  draftKey: string
+  id: string
+  device: ResponsiveDevice
+  text: string
 }
 
 const navigationKey = 'sigil-demo-activity-navigation-v1'
 export const draftPinPrefix = 'sigil-demo-activity-pin-v1:'
 export const draftGroupPrefix = 'sigil-demo-activity-group-v1:'
 export const draftLabelPrefix = 'sigil-demo-activity-label-v1:'
+export const draftArchivePrefix = 'sigil-demo-activity-archive-v1:'
 const recentLimit = 12
 
 type DraftNavigation = {
@@ -41,6 +51,28 @@ export function normalizeDraftGroup(input: string): string | undefined {
 export function normalizeDraftLabel(input: string): string | undefined {
   const label = input.trim().normalize('NFC')
   return label.length <= 80 && !/[\p{Cc}\p{Cs}]/u.test(label) ? label : undefined
+}
+
+function readReviewMarks(value: unknown, draftKeys: ReadonlySet<string>): DraftReviewMark[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((mark: unknown) => {
+    if (
+      !mark ||
+      typeof mark !== 'object' ||
+      !('draftKey' in mark) ||
+      typeof mark.draftKey !== 'string' ||
+      !draftKeys.has(mark.draftKey) ||
+      !('id' in mark) ||
+      typeof mark.id !== 'string' ||
+      !mark.id ||
+      !('device' in mark) ||
+      (mark.device !== 'desktop' && mark.device !== 'tablet' && mark.device !== 'mobile') ||
+      !('text' in mark) ||
+      typeof mark.text !== 'string'
+    )
+      return []
+    return [{ draftKey: mark.draftKey, id: mark.id, device: mark.device, text: mark.text }]
+  })
 }
 
 function readSearch(value: unknown): DraftSearchState | undefined {
@@ -94,10 +126,22 @@ function readSearch(value: unknown): DraftSearchState | undefined {
     review.offset < 0
   )
     return state
-  const draftKeys = [
-    ...new Set(review.draftKeys.filter((key): key is string => typeof key === 'string' && !!key)),
-  ]
-  if (draftKeys.includes(draftKey)) state.review = { draftKeys, offset: review.offset }
+  const draftKeys = new Set(
+    review.draftKeys.filter((key): key is string => typeof key === 'string' && !!key),
+  )
+  if (draftKeys.has(draftKey)) {
+    const scope = 'switcherScope' in review ? review.switcherScope : undefined
+    const completed = readReviewMarks(
+      'completed' in review ? review.completed : undefined,
+      draftKeys,
+    )
+    state.review = {
+      draftKeys: [...draftKeys],
+      offset: review.offset,
+      ...(scope === 'all' || scope === 'recent' ? { switcherScope: scope } : {}),
+      ...(completed.length && { completed }),
+    }
+  }
   return state
 }
 
@@ -170,6 +214,13 @@ export function createDraftShortcuts(win: Window) {
     setDraftLabel(key: string, label: string) {
       if (label) win.localStorage.setItem(draftLabelPrefix + key, label)
       else win.localStorage.removeItem(draftLabelPrefix + key)
+    },
+    isArchived(key: string): boolean {
+      return win.localStorage.getItem(draftArchivePrefix + key) === '1'
+    },
+    setArchived(key: string, archived: boolean) {
+      if (archived) win.localStorage.setItem(draftArchivePrefix + key, '1')
+      else win.localStorage.removeItem(draftArchivePrefix + key)
     },
     readPins(storageKeys: readonly string[]): ReadonlySet<string> {
       const pins = new Set(

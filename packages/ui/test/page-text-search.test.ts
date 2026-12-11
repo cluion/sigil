@@ -28,6 +28,81 @@ function mount(root: ComponentNode) {
 }
 
 describe('頁面文字尋找與取代', () => {
+  it('keeps a chapter scope within its heading and subheadings on every searched device', () => {
+    const root = page(
+      text('before', 'Check the schedule'),
+      text('arrival', 'Arrival', { tagName: 'h2' }),
+      text('access-route', 'Check the route'),
+      text('doors', 'Doors', { tagName: 'h3' }),
+      text('accessibility', 'Check the ramp', { hiddenOn: ['desktop'] }),
+      text('departure', 'Departure', { tagName: 'h2', hiddenOn: ['mobile'] }),
+      text('after', 'Check the exit'),
+    )
+    const chapter = { chapterId: 'arrival' }
+    expect(
+      searchPageText(root, 'Check', { ...chapter, device: 'mobile' }).map(({ nodeId }) => nodeId),
+    ).toEqual(['access-route', 'accessibility'])
+    expect(searchPageText(root, 'Check', chapter).map(({ nodeId }) => nodeId)).toEqual([
+      'access-route',
+    ])
+    const engine = mount(root)
+    const draft = new Map(
+      searchPageText(root, 'Check', { ...chapter, device: 'mobile' }).map((match) => [
+        match,
+        'Confirm',
+      ]),
+    )
+    expect(replaceReviewedPageText(engine, 'Check', draft, { ...chapter, device: 'mobile' })).toBe(
+      2,
+    )
+    expect(findNode(engine.getTree(), 'before')?.content).toBe('Check the schedule')
+    expect(findNode(engine.getTree(), 'after')?.content).toBe('Check the exit')
+    engine.update('arrival', { tagName: 'p' })
+    expect(searchPageText(engine.getTree(), 'Check', chapter)).toEqual([])
+  })
+
+  it('checks every authored device before searching or replacing device-only text', () => {
+    const root = page(
+      text('shared', 'Book a session'),
+      text('desktop-tablet', 'Book a session', { hiddenOn: ['mobile'] }),
+      text('mobile', 'Book a session', { hiddenOn: ['desktop', 'tablet'] }),
+      {
+        id: 'mobile-branch',
+        type: 'section',
+        style: { display: 'none' },
+        responsiveStyles: { mobile: { display: 'block' } },
+        children: [text('mobile-child', 'Book a session')],
+      },
+    )
+    expect(searchPageText(root, 'Book', { device: 'mobile' }).map((match) => match.nodeId)).toEqual(
+      ['shared', 'mobile', 'mobile-child'],
+    )
+    const options = { exactVisibility: 'mobile-only' } as const
+    const matches = searchPageText(root, 'Book', options)
+    expect(matches.map(({ nodeId, visibleOn }) => [nodeId, visibleOn])).toEqual([
+      ['mobile', ['mobile']],
+      ['mobile-child', ['mobile']],
+    ])
+    expect(
+      searchPageText(root, 'Book', { exactVisibility: 'shared' }).map((match) => match.nodeId),
+    ).toEqual(['shared'])
+
+    const reviewed = new Map(matches.map((match) => [match, 'Reserve']))
+    const stale = mount(root)
+    stale.update('mobile', { hiddenOn: [] })
+    expect(replaceReviewedPageText(stale, 'Book', reviewed, options)).toBe(0)
+    expect(findNode(stale.getTree(), 'mobile-child')?.content).toBe('Book a session')
+
+    const engine = mount(root)
+    expect(replaceReviewedPageText(engine, 'Book', reviewed, options)).toBe(2)
+    expect(findNode(engine.getTree(), 'mobile')?.content).toBe('Reserve a session')
+    expect(findNode(engine.getTree(), 'mobile-child')?.content).toBe('Reserve a session')
+    expect(findNode(engine.getTree(), 'shared')?.content).toBe('Book a session')
+    expect(findNode(engine.getTree(), 'desktop-tablet')?.content).toBe('Book a session')
+    engine.undo()
+    expect(engine.getTree()).toEqual(root)
+  })
+
   it('applies reviewed replacements literally and aborts the batch when an occurrence changed', () => {
     const root = page(text('first', 'Book / Book'), text('next', 'Book now'))
     const [first, second, third] = searchPageText(root, 'Book')
@@ -206,6 +281,41 @@ describe('頁面文字尋找與取代', () => {
     expect(searchPageText(page(text('mixed', 'ba—a—a')), 'a—a', { wholeWord: true })).toMatchObject(
       [{ nodeId: 'mixed', start: 3, end: 6 }],
     )
+  })
+
+  it('可選擇忽略 ASCII 全半形差異，並用原文位置取代', () => {
+    const original = '😀Ｂｏｏｋ（Ａ０３）　book(A03) XA03 Ｉ Ⅰ'
+    const root = page(text('codes', original), text('locked', 'Ａ０３', { locked: true }))
+    const engine = mount(root)
+    const options = { wholeWord: true, foldWidth: true }
+    const query = 'Book(A03)'
+    expect(searchPageText(root, query)).toHaveLength(1)
+    const matches = searchPageText(root, query, options)
+    expect(matches[0]).toMatchObject({ start: 2, end: 11 })
+    expect(matches.map(({ start, end, content }) => content.slice(start, end))).toEqual([
+      'Ｂｏｏｋ（Ａ０３）',
+      'book(A03)',
+    ])
+    expect(searchPageText(root, query, { ...options, matchCase: true })).toHaveLength(1)
+    expect(searchPageText(root, 'I', options)).toHaveLength(1)
+    expect(searchPageText(root, ') book', { foldWidth: true })).toHaveLength(1)
+    expect(searchPageText(root, 'A03', options)).toHaveLength(3)
+    expect(replaceOne(engine, query, 'Plan', matches[0]!)).toBe(0)
+    expect(replaceOne(engine, query, 'Plan', matches[0]!, options)).toBe(1)
+    expect(findNode(engine.getTree(), 'codes')?.content).toBe('😀Plan　book(A03) XA03 Ｉ Ⅰ')
+    engine.undo()
+    expect(replaceAll(engine, 'A03', 'B04', options)).toBe(2)
+    expect(findNode(engine.getTree(), 'codes')?.content).toBe(
+      '😀Ｂｏｏｋ（B04）　book(B04) XA03 Ｉ Ⅰ',
+    )
+    expect(findNode(engine.getTree(), 'locked')?.content).toBe('Ａ０３')
+    engine.undo()
+    expect(engine.getTree()).toEqual(root)
+    engine.update('codes', { content: original.replace('Ｂｏｏｋ（Ａ０３）', 'Book(A03)') })
+    expect(replaceReviewedPageText(engine, query, new Map([[matches[0]!, 'Plan']]), options)).toBe(
+      0,
+    )
+    engine.destroy()
   })
 
   it('沒有字詞切分器時仍會避開相鄰的 Unicode 字母與底線', () => {

@@ -1,10 +1,24 @@
 import { describe, expect, it } from 'vitest'
+import { dataTableCellAddress, parseDataTableCellAddress } from '../src/data-table-cell-address.js'
 import {
   blankDataTableCells,
   planDataTableReplacement,
   stageDataTableReplacement,
 } from '../src/data-table-cell-search.js'
 import type { DataTableDraft } from '../src/data-table-model.js'
+
+it('resolves copied spreadsheet addresses including headers and columns after Z', () => {
+  expect(parseDataTableCellAddress('A1', 28, 42)).toEqual({ column: 0 })
+  expect(parseDataTableCellAddress(' ＄ａａ＄４３ ', 28, 42)).toEqual({ row: 41, column: 26 })
+  expect(dataTableCellAddress({ column: 25 })).toBe('Z1')
+  expect(dataTableCellAddress({ row: 41, column: 26 })).toBe('AA43')
+})
+
+it('rejects ranges, invalid rows and addresses outside the current draft', () => {
+  for (const address of ['A0', 'A2:C5', '9A', 'G1', 'F10', 'F99999999999999999999', 'ZZZZZZZZZ1'])
+    expect(parseDataTableCellAddress(address, 6, 8)).toBeUndefined()
+  expect(parseDataTableCellAddress('F9', 6, 8)).toEqual({ row: 7, column: 5 })
+})
 
 function table(): DataTableDraft {
   return {

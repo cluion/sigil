@@ -8,6 +8,7 @@ import {
 } from '@cluion/sigil-core'
 import type { ColorPins } from './color-pins.js'
 import { uiText } from './i18n.js'
+import { createPageColorSearchTrigger } from './page-color-search.js'
 import {
   collectPageColors,
   getPageBackgroundInfo,
@@ -91,6 +92,15 @@ export function createColorField(
       accepts: acceptsColorValue,
       choose: chooseColor,
     })
+  const search = createPageColorSearchTrigger({
+    doc: el.ownerDocument,
+    i18n,
+    root: engine.getTree,
+    device,
+    acceptsColorValue,
+    choose: chooseColor,
+  })
+  palette.append(search.button)
   if (pinned) palette.append(pinned.element)
   palette.append(options, empty)
   const replace = pageColorAction && document.createElement('button')
@@ -143,6 +153,7 @@ export function createColorField(
     toggle.setAttribute('aria-expanded', 'false')
     palette.hidden = true
     pinned?.setOpen(false)
+    search.close()
   }
 
   function refresh(current: ComponentNode | null): void {
@@ -176,6 +187,7 @@ export function createColorField(
       control.dataset.styleSource = from ?? ''
       control.dataset.styleInherited = String(!!from && from !== device)
     }
+    text.dataset.styleEffective = value
     pinned?.setValue(text.value)
   }
 
@@ -185,7 +197,8 @@ export function createColorField(
 
   function apply(value: string): boolean {
     if (signal.aborted || engine.getSelection() !== node.id) return false
-    const current = findNode(engine.getTree(), node.id)
+    const before = engine.getTree()
+    const current = findNode(before, node.id)
     if (!current || current.locked) return false
     if (value && !isAuthoredColor(value)) {
       feedback(uiText(i18n, 'color.invalid', '請輸入有效的 CSS 色值'))
@@ -213,6 +226,8 @@ export function createColorField(
       } else updateDeviceStyle(engine, node.id, device, property, value)
     }
     sync()
+    if (value && currentValue === value && engine.getTree() !== before)
+      colorPins?.recordRecent(value)
     return true
   }
 
@@ -289,7 +304,11 @@ export function createColorField(
   text.addEventListener(
     'blur',
     (event) => {
-      if (event.relatedTarget instanceof Node && el.contains(event.relatedTarget)) return
+      if (
+        search.isOpen() ||
+        (event.relatedTarget instanceof Node && el.contains(event.relatedTarget))
+      )
+        return
       commit()
     },
     { signal },
@@ -321,6 +340,7 @@ export function createColorField(
     (event) => {
       if (
         event.target !== text &&
+        !search.isOpen() &&
         !(event.relatedTarget instanceof Node && el.contains(event.relatedTarget))
       )
         commit()
@@ -399,6 +419,7 @@ export function createColorField(
     destroy() {
       events.abort()
       unsubscribe()
+      search.close()
       pinned?.destroy()
     },
   }

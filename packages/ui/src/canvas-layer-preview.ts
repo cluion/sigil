@@ -1,4 +1,8 @@
-import { getCanvasTargetVisibility, revealCanvasTarget } from './canvas-visibility.js'
+import {
+  getCanvasTargetVisibility,
+  revealCanvasTarget,
+  visibleCanvasTargetBounds,
+} from './canvas-visibility.js'
 
 type Scroller = Window | Element
 interface Position {
@@ -16,16 +20,33 @@ export function createCanvasLayerPreview(
   container: HTMLElement,
   iframe: HTMLIFrameElement,
   resolve: (id: string) => Element | null,
+  marker: 'data-sigil-layer-preview' | 'data-sigil-insertion-location' = 'data-sigil-layer-preview',
 ) {
   let requested: string | null = null
   let marked: Element | null = null
+  let highlighted: Element | null = null
   const positions = new Map<Scroller, { original: Position; last: Position }>()
 
   function mark(element: Element | null): void {
     if (marked === element) return
-    marked?.removeAttribute('data-sigil-layer-preview')
+    marked?.removeAttribute(marker)
     marked = element
-    element?.setAttribute('data-sigil-layer-preview', '')
+    if (marker === 'data-sigil-layer-preview') element?.setAttribute('data-sigil-layer-preview', '')
+    else element?.setAttribute('data-sigil-insertion-location', '')
+  }
+
+  function highlight(id: string | null): void {
+    const target = id && requested === null ? resolve(id) : null
+    const visible =
+      target &&
+      target.checkVisibility?.({ visibilityProperty: true }) !== false &&
+      visibleCanvasTargetBounds(container, iframe, target)
+        ? target
+        : null
+    if (visible === highlighted) return
+    highlighted?.removeAttribute('data-sigil-layer-highlight')
+    highlighted = visible
+    highlighted?.setAttribute('data-sigil-layer-highlight', '')
   }
 
   function relinquishMovedScrollports(): void {
@@ -92,7 +113,9 @@ export function createCanvasLayerPreview(
 
   return {
     active: () => marked !== null,
+    highlight,
     show(id: string | null, options?: { keepScroll?: boolean }): boolean {
+      highlight(null)
       const changed = id !== requested
       requested = id
       if (id !== null) sync(changed || !marked)
@@ -100,6 +123,7 @@ export function createCanvasLayerPreview(
       return marked !== null
     },
     refresh() {
+      if (highlighted && !highlighted.isConnected) highlight(null)
       sync(false)
     },
   }

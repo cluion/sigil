@@ -1,23 +1,47 @@
-import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import {
+  createId,
+  type CommandCategory,
+  type CommandRegistry,
+  type I18n,
+  type ReactiveI18n,
+} from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { createOrderedItemPins } from './block-pins.js'
 import { createRecentItems } from './recent-blocks.js'
+import { contentSearchExcerpt, highlightSearchText } from './search-excerpt.js'
+import { commandCategoryLabels } from './workspace-command-categories.js'
+import type {
+  BookmarkReviewFilter,
+  CommandSearchScope,
+  CommandSearchSnapshot,
+  createCommandSearchHistory,
+} from './command-search-history.js'
 
 /** A command as presented in the current editor context. */
 export interface CommandPaletteItem {
   id: string
   label: string
+  /** Category used by the command palette's purpose filter. */
+  category?: CommandCategory
   /** A secondary line that can disambiguate results with the same label. */
   description?: string
   /** Display-ready keyboard shortcut for the host platform. */
   shortcut?: string
   /** Alternative names, translations, or shortcuts to include in search. */
   keywords?: readonly string[]
+  /** Authored text or media labels that can appear as a search excerpt. */
+  searchableContent?: readonly string[]
   /** Show dynamic entries in searches and their assigned Pinned or Recently used scope. */
   searchOnly?: boolean
   /** Hide entries that only exist while the palette is open from pin management. */
   pinnable?: boolean
   disabled?: boolean
+  /** Show a blocked command in literal searches with a next step for making it available. */
+  unavailableReason?: string
+}
+
+export interface BookmarkPaletteItem extends CommandPaletteItem {
+  review?: { note: string; completed: boolean }
 }
 
 export interface CommandPaletteOptions {
@@ -26,8 +50,13 @@ export interface CommandPaletteOptions {
   trigger?: HTMLElement
   initialQuery?: string
   initialResultId?: string
+  initialSecondary?: boolean
   /** Open the palette in a specific scope. */
   initialScope?: CommandScope
+  initialCategory?: CommandCategory
+  initialBookmarkReviewFilter?: BookmarkReviewFilter
+  /** A one-time confirmation after returning from an action on the selected command. */
+  initialStatus?: string
   /** Context-specific copy when using the palette to select another editor resource. */
   label?(key: keyof typeof labels): string | undefined
   /** Read the current command catalog, including availability for the current selection. */
@@ -41,6 +70,14 @@ export interface CommandPaletteOptions {
     preview?(id: string | null, options?: { keepScroll?: boolean }): boolean
     previewFrame?: HTMLIFrameElement
   }
+  /** Include bookmarked editor locations in their own scope and in global search. */
+  bookmarkSearch?: {
+    hasItems?(): boolean
+    items(): readonly BookmarkPaletteItem[]
+    location?(id: string): { layerId: string; hasSavedViewport: boolean } | undefined
+    select(id: string, keepCurrentViewport?: boolean): void
+    startReview?(ids: readonly string[], first: string, query: string): void
+  }
   /** Include English initials and single-letter spelling suggestions after literal matches. */
   approximateSearch?: boolean
   /** Pull structured filters out of the query before applying text matching. */
@@ -48,6 +85,8 @@ export interface CommandPaletteOptions {
     text: string
     accepts?: (item: CommandPaletteItem) => boolean
   }
+  /** Let a host start an asynchronous lookup when the user changes the query. */
+  onQueryChange?(query: string): void
   /** Let the caller narrow the catalog while retaining the current search text. */
   resultFilter?: {
     checked: boolean
@@ -56,22 +95,52 @@ export interface CommandPaletteOptions {
   }
   /** Read command IDs in most recently used order. The current catalog still controls availability. */
   getRecentCommands?(): readonly string[]
+  /** Retain recent search text during this editor session. */
+  searchHistory?: ReturnType<typeof createCommandSearchHistory>
   /** Optional workspace preferences for keeping frequently used commands. */
   commandPins?: Pick<ReturnType<typeof createCommandPins>, 'has' | 'toggle' | 'hasSessionChanges'> &
     Partial<Pick<ReturnType<typeof createCommandPins>, 'ids' | 'order' | 'move'>>
   /** Name a saved pin whose command is absent from the current catalog. */
   getPinnedCommandLabel?(id: string): string | undefined
+  /** Let workspace users edit the selected command's shortcut directly. */
+  shortcutEditor?: {
+    canAssign(id: string): boolean
+    get(id: string): string | undefined
+    open(selection: CommandPaletteSelection): void
+  }
   /** Called after the palette closes and restores focus. */
   run(id: string): void
   /** Offer another action with the ranked results from the active search. */
-  runSecondary?(id: string, results: readonly CommandPaletteItem[]): void
+  runSecondary?(
+    id: string,
+    results: readonly CommandPaletteItem[],
+    search: { query: string; scope: CommandSearchScope; secondarySelected: boolean },
+  ): void
+  /** Let the user choose an alternate action for the selected result and its filtered list. */
+  resultAction?: {
+    label(): string | undefined
+    run(
+      id: string,
+      results: readonly CommandPaletteItem[],
+      search: { query: string; scope: CommandSearchScope },
+    ): void
+  }
   onClose?(query: string): void
+}
+
+export interface CommandPaletteSelection {
+  query: string
+  scope?: CommandScope
+  category?: CommandCategory
+  bookmarkReviewFilter?: BookmarkReviewFilter
+  resultId: string
 }
 
 export interface CommandPaletteSearch {
   query: string
   resultIds: readonly string[]
   scope?: 'pinned-blocks'
+  category?: CommandCategory
 }
 
 const labels = {
@@ -83,6 +152,15 @@ const labels = {
   scope: ['指令範圍', 'Command scope'],
   all: ['所有指令', 'All commands'],
   recent: ['最近使用', 'Recently used'],
+  search_history: ['最近搜尋', 'Recent searches'],
+  history_back: ['返回搜尋', 'Back to search'],
+  history_clear: ['清除最近搜尋', 'Clear recent searches'],
+  history_cleared: ['已清除最近搜尋。', 'Recent searches cleared.'],
+  purpose: ['依用途篩選', 'Filter by purpose'],
+  purpose_all: ['所有用途', 'All purposes'],
+  purpose_count: ['{name}（{count}）', '{name} ({count})'],
+  purpose_empty: ['此用途沒有符合的指令。', 'No commands match in this category.'],
+  blocked_match: ['「{name}」目前無法執行。{reason}', '{name} is unavailable here. {reason}'],
   recent_badge: ['最近', 'Recent'],
   initials_match: ['縮寫', 'Initials'],
   spelling_match: ['相近拼字', 'Similar spelling'],
@@ -100,6 +178,33 @@ const labels = {
     '這個釘選區塊目前無法預覽。',
     'This pinned block is no longer available.',
   ],
+  bookmarks: ['元件書籤', 'Component bookmarks'],
+  bookmark_search: ['搜尋元件書籤', 'Search component bookmarks'],
+  bookmark_none: ['此頁還沒有固定元件書籤。', 'This page has no component bookmarks yet.'],
+  bookmark_empty: ['沒有符合的元件書籤。', 'No matching component bookmarks.'],
+  bookmark_one: ['1 筆書籤', '1 bookmark'],
+  bookmark_count: ['{count} 筆書籤', '{count} bookmarks'],
+  bookmark_range: ['第 {start}–{end} 筆，共 {count} 筆書籤', '{start}–{end} of {count} bookmarks'],
+  bookmark_more: ['顯示更多書籤', 'Show more bookmarks'],
+  bookmark_previous: ['上一批書籤', 'Previous bookmarks'],
+  bookmark_unavailable: [
+    '這筆元件書籤已無法定位。',
+    'This component bookmark is no longer available.',
+  ],
+  bookmark_preview_current: ['預覽採用目前的畫布尺寸。', 'Previewing at the current canvas size.'],
+  bookmark_preview_unavailable: [
+    '目前尺寸無法預覽此書籤。',
+    'This bookmark cannot be previewed at the current size.',
+  ],
+  bookmark_locate: ['前往書籤', 'Go to bookmark'],
+  bookmark_saved_size: ['使用書籤尺寸', 'Use bookmark size'],
+  bookmark_keep_size: ['沿用目前尺寸', 'Keep current size'],
+  bookmark_keep_size_keys: ['Shift+Enter 沿用目前尺寸', 'Shift+Enter to keep the current size'],
+  bookmark_review_status: ['校稿狀態', 'Review status'],
+  bookmark_review_all: ['全部書籤', 'All bookmarks'],
+  bookmark_review_pending: ['待校稿', 'Pending review'],
+  bookmark_review_completed: ['已完成', 'Completed'],
+  bookmark_start_review: ['開始畫布校稿', 'Start canvas review'],
   layers: ['圖層', 'Layers'],
   layer_search: ['搜尋圖層', 'Search layers'],
   layer_prompt: ['輸入圖層名稱、文字或 #錨點', 'Search by layer name, text, or #anchor'],
@@ -129,6 +234,8 @@ const labels = {
   finish_pins: ['完成固定指令', 'Done pinning'],
   pin: ['固定', 'Pin'],
   pin_selected: ['固定所選指令', 'Pin selected command'],
+  set_shortcut: ['設定快捷鍵', 'Set shortcut'],
+  edit_shortcut: ['修改快捷鍵', 'Edit shortcut'],
   unpin: ['取消固定', 'Unpin'],
   unpin_selected: ['取消固定所選指令', 'Unpin selected command'],
   pin_help: ['選取指令可固定或取消固定。', 'Select a command to pin or unpin it.'],
@@ -159,6 +266,7 @@ const labels = {
   result_action: ['結果動作', 'Result action'],
   primary_action: ['執行', 'Run'],
   secondary_action: ['預覽', 'Preview'],
+  result_action_keys: ['↑ ↓ 選擇 · Enter {action}', '↑ ↓ select · Enter to {action}'],
   secondary_keys: ['↑ ↓ 選擇 · Enter 預覽', '↑ ↓ to select · Enter to preview'],
   pin_keys: ['↑ ↓ 選擇 · Enter 切換固定', '↑ ↓ to select · Enter to toggle a pin'],
 } as const
@@ -192,8 +300,20 @@ const css = `
 }
 .sigil-command-palette[data-layer-preview]::backdrop {background:transparent;}
 .sigil-command-palette[data-layer-preview] > :not(style,.sigil-command-palette-layer-preview) {display:none;}
+.sigil-command-palette[data-search-history] > :not(style,header,.sigil-command-search-history) {display:none;}
+.sigil-command-palette[data-purpose-menu] > :not(style,header,.sigil-command-purpose-menu) {display:none;}
+.sigil-command-search-history {display:flex;flex-direction:column;min-block-size:0;gap:4px;padding-block-start:4px;}
+.sigil-command-search-history h3 {margin:0 14px;font-size:1rem;}
+.sigil-command-search-history ul {display:grid;gap:4px;list-style:none;min-block-size:0;overflow:auto;overscroll-behavior:contain;margin:0;padding:4px 14px 8px;}
+.sigil-command-search-history li button {inline-size:100%;display:grid;gap:2px;text-align:start;overflow-wrap:anywhere;padding:4px 8px;border:1px solid var(--palette-line);}
+.sigil-command-search-history li button:hover {background:var(--palette-active);}
+.sigil-command-purpose-menu li button[aria-pressed=true] {background:var(--palette-active);border-color:var(--palette-accent);}
+.sigil-command-search-history li small {color:var(--palette-muted);}
+.sigil-command-search-history footer button,.sigil-command-palette-search .sigil-command-search-history-trigger {border:1px solid var(--palette-line);}
+.sigil-command-palette .sigil-command-search-history footer {padding-inline:8px;gap:6px;}
 .sigil-command-palette-layer-preview {display:grid;gap:8px;padding:12px 14px;overflow:auto;}
 .sigil-command-palette-layer-preview p {margin:0;overflow-wrap:anywhere;color:var(--palette-muted);}
+.sigil-command-palette-layer-preview .sigil-command-bookmark-note {margin-block:4px;white-space:pre-wrap;color:var(--palette-text);}
 .sigil-command-palette-layer-preview h2 {overflow-wrap:anywhere;}
 .sigil-command-palette-layer-preview-steps {
   display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px;
@@ -209,7 +329,7 @@ const css = `
 .sigil-command-palette header {padding-top:4px;}
 .sigil-command-palette h2 {margin:0;font-size:1.125rem;line-height:1.2;}
 .sigil-command-palette button {font:inherit;color:inherit;cursor:pointer;background:transparent;border:0;border-radius:5px;min-inline-size:44px;min-block-size:44px;}
-.sigil-command-palette :is(input,button):focus-visible {outline:2px solid var(--palette-accent);outline-offset:-2px;}
+.sigil-command-palette :is(input,button,select):focus-visible {outline:2px solid var(--palette-accent);outline-offset:-2px;}
 .sigil-command-palette-search {display:flex;min-inline-size:0;align-items:center;gap:4px;padding-block:4px 12px;}
 .sigil-command-palette-search input {min-inline-size:0;flex:1;box-sizing:border-box;block-size:44px;border:1px solid var(--palette-border);border-radius:6px;padding:6px 10px;color:inherit;background:var(--palette-bg);font:inherit;font-size:1rem;}
 .sigil-command-palette-search input::placeholder {color:var(--palette-muted);opacity:1;}
@@ -217,10 +337,28 @@ const css = `
 .sigil-command-palette-scopes:not([hidden]) {display:flex;flex:none;flex-wrap:wrap;align-items:center;gap:4px;padding:0 14px 8px;}
 .sigil-command-palette-scopes button {padding:0 8px;color:var(--palette-muted);}
 .sigil-command-palette-scopes button[aria-pressed=true] {background:var(--palette-active);color:var(--palette-text);font-weight:600;}
-@media (max-width:480px) {.sigil-command-palette-scopes button {padding-inline:4px;}}
+.sigil-command-palette-scopes button.sigil-command-purpose-trigger {border:1px solid var(--palette-line);}
+.sigil-command-palette-scopes button.sigil-command-purpose-trigger[data-filtering] {background:var(--palette-active);color:var(--palette-text);font-weight:600;}
+@media (max-width:480px) {
+  .sigil-command-palette-clear:not([hidden]) {display:grid;place-items:center;flex:0 0 44px;}
+  .sigil-command-palette-clear > span {display:none;}
+  .sigil-command-palette-clear::after {content:'×';font-size:1.375rem;line-height:1;}
+  .sigil-command-palette-scopes:not([hidden]) {align-items:stretch;}
+  .sigil-command-palette-scopes button {
+    flex:1 1 min-content;max-inline-size:100%;padding:4px 2px;line-height:1.2;overflow-wrap:break-word;
+  }
+}
 .sigil-command-palette-actions {display:flex;flex:none;flex-wrap:wrap;gap:4px;padding:0 14px 8px;}
 .sigil-command-palette .sigil-command-palette-actions button {padding:4px 10px;border:1px solid var(--palette-line);}
 .sigil-command-palette .sigil-command-palette-actions button[aria-pressed=true] {border-color:var(--palette-accent);background:var(--palette-active);font-weight:600;}
+.sigil-command-bookmark-review {align-items:end;justify-content:space-between;gap:8px;}
+.sigil-command-bookmark-review label {display:grid;min-inline-size:0;gap:2px;color:var(--palette-muted);}
+.sigil-command-bookmark-review select {max-inline-size:100%;min-block-size:44px;padding:4px 8px;border:1px solid var(--palette-border);border-radius:5px;background:var(--palette-bg);color:var(--palette-text);font:inherit;}
+.sigil-command-bookmark-review button:not(:disabled) {background:var(--palette-active);border-color:var(--palette-accent);}
+.sigil-command-palette .sigil-command-bookmark-review button:disabled {cursor:default;color:var(--palette-muted);}
+@media (max-width:360px) {
+  .sigil-command-bookmark-review:not([hidden]) {display:grid;grid-template-columns:minmax(0,1fr);}
+}
 .sigil-command-palette-filter {display:flex;align-items:center;gap:8px;min-block-size:44px;
   margin:0 14px 8px;padding:4px 8px;box-sizing:border-box;border:1px solid var(--palette-line);border-radius:6px;cursor:pointer;}
 .sigil-command-palette-filter input {margin:0;inline-size:1rem;block-size:1rem;flex:none;accent-color:var(--palette-accent);}
@@ -233,14 +371,20 @@ const css = `
 }
 .sigil-command-palette [role=option][aria-disabled=true] {color:var(--palette-muted);cursor:default;}
 .sigil-command-palette-description {display:block;color:var(--palette-muted);font-size:12px;}
+.sigil-command-palette-description mark {
+  background:var(--palette-active);color:var(--palette-text);font-weight:650;
+}
 .sigil-command-palette kbd {font:12px/1.3 ui-monospace,monospace;color:var(--palette-muted);padding:2px 5px;border:1px solid var(--palette-line);border-radius:4px;text-align:center;max-inline-size:45%;}
 .sigil-command-palette-command-meta {display:flex;flex:none;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:4px;max-inline-size:48%;}
 .sigil-command-palette-command-meta kbd {max-inline-size:100%;}
 .sigil-command-palette :is(.sigil-command-palette-pin,.sigil-command-palette-recent,.sigil-command-palette-match) {padding:2px 5px;border:1px solid var(--palette-line);border-radius:4px;font-size:12px;color:var(--palette-muted);text-align:center;}
 .sigil-command-palette footer {padding-block:8px;color:var(--palette-muted);font-size:12px;border-block-start:1px solid var(--palette-line);flex-wrap:wrap;}
+.sigil-command-palette footer [data-prerequisite-announcement] {
+  position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;
+}
 .sigil-command-palette footer button {font-size:14px;color:var(--palette-text);}
 .sigil-command-palette footer .sigil-command-palette-manage {margin-inline-start:auto;padding:4px 8px;border:1px solid var(--palette-line);}
-.sigil-command-palette footer :is(.sigil-command-palette-arrange,.sigil-command-palette-pin-selected) {padding:4px 8px;border:1px solid var(--palette-line);}
+.sigil-command-palette footer :is(.sigil-command-palette-arrange,.sigil-command-palette-pin-selected,.sigil-command-palette-edit-shortcut) {padding:4px 8px;border:1px solid var(--palette-line);}
 .sigil-command-palette .sigil-command-palette-pin-selected:disabled {opacity:.55;cursor:default;}
 .sigil-command-palette-order {display:flex;gap:4px;}
 .sigil-command-palette-order button {padding:4px 8px;border:1px solid var(--palette-line);}
@@ -259,7 +403,22 @@ export function createCommandRecents(
   storageKey: string | false,
   onExternalChange: () => void,
 ) {
-  return createRecentItems(view, 'sigil:command-recents:', storageKey, onExternalChange)
+  const recent = createRecentItems(view, 'sigil:command-recents:', storageKey, onExternalChange)
+  return {
+    ...recent,
+    track(registry: CommandRegistry): CommandRegistry {
+      return {
+        list: () => registry.list(),
+        get: (id) => registry.get(id),
+        match: (event, ctx) => registry.match(event, ctx),
+        async run(id, ctx) {
+          const ran = await registry.run(id, ctx)
+          if (ran && id !== 'command-palette' && id !== 'open-pinned-commands') recent.record(id)
+          return ran
+        },
+      }
+    },
+  }
 }
 
 /** Keep command pins in the same workspace scope as the command palette history. */
@@ -278,9 +437,14 @@ export function createCommandPins(
   return { ...pins, toggle: (id: string) => pins.toggle(id, false) }
 }
 
-type CommandScope = 'all' | 'pinned' | 'recent' | 'pinned-blocks'
+type CommandScope = Exclude<CommandSearchScope, 'layers'>
 type SearchSuggestion = 'initials_match' | 'spelling_match'
-type CommandMatch = { command: CommandPaletteItem; rank: number; suggestion?: SearchSuggestion }
+type CommandMatch = {
+  command: CommandPaletteItem
+  rank: number
+  suggestion?: SearchSuggestion
+  excerpt?: string
+}
 
 function normalize(text: string) {
   return text.normalize('NFKC').toLowerCase().trim().replace(/\s+/g, ' ')
@@ -356,6 +520,7 @@ function matching(
     const keys = normalize(command.shortcut ?? '')
     let rank = 0
     let suggestion: SearchSuggestion | undefined
+    let excerpt: string | undefined
     if (
       query !== label &&
       query !== id &&
@@ -367,20 +532,28 @@ function matching(
       else {
         const fields = [id, label, keys, ...keywords].join(' ')
         const keyTerms = shortcutWords([keys, ...keywords].join(' ')).split(' ')
+        const missing = terms.filter((term) => !fields.includes(term))
         if (
-          terms.every((term) => fields.includes(term)) ||
+          !missing.length ||
           (shortcut && shortcut.split(' ').every((term) => keyTerms.includes(term)))
         ) {
           rank = 3
         } else {
-          if (allowSuggestions)
-            suggestion = searchSuggestion(query, terms, fields, [label, id, ...aliases])
-          if (!suggestion) continue
-          rank = suggestion === 'initials_match' ? 4 : 5
+          const content = command.searchableContent
+          const match = content && contentSearchExcerpt(content, missing)
+          if (match?.allTermsMatched) {
+            rank = 3
+            excerpt = match.text
+          } else {
+            if (allowSuggestions)
+              suggestion = searchSuggestion(query, terms, fields, [label, id, ...aliases])
+            if (!suggestion) continue
+            rank = suggestion === 'initials_match' ? 4 : 5
+          }
         }
       }
     }
-    matches.push({ command, rank, suggestion })
+    matches.push({ command, rank, suggestion, excerpt })
   }
   return matches.sort((a, b) => a.rank - b.rank)
 }
@@ -388,10 +561,20 @@ function matching(
 /** Opens the searchable command list. Refresh it when its editor context changes. */
 export function openCommandPalette(opts: CommandPaletteOptions): {
   close(): void
-  refresh(): void
+  refresh(preferredResultId?: string): void
   readSearch(): CommandPaletteSearch
 } {
-  const { mount, i18n, commandPins, runSecondary, resultFilter, layerSearch } = opts
+  const {
+    mount,
+    i18n,
+    commandPins,
+    shortcutEditor,
+    runSecondary,
+    resultFilter,
+    resultAction,
+    layerSearch,
+    bookmarkSearch,
+  } = opts
   const doc = mount.ownerDocument
   const win = doc.defaultView!
   const optionKey = /Mac|iPhone|iPad/i.test(win.navigator.platform)
@@ -421,7 +604,30 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   input.spellcheck = false
   const clear = doc.createElement('button')
   clear.type = 'button'
+  clear.className = 'sigil-command-palette-clear'
+  const clearLabel = doc.createElement('span')
+  clear.append(clearLabel)
   search.append(input, clear)
+  const historyTrigger = doc.createElement('button')
+  historyTrigger.type = 'button'
+  historyTrigger.className = 'sigil-command-search-history-trigger'
+  historyTrigger.hidden = true
+  search.append(historyTrigger)
+  const history = doc.createElement('section')
+  history.className = 'sigil-command-search-history'
+  history.hidden = true
+  history.id = title.id + '-search-history'
+  historyTrigger.setAttribute('aria-controls', history.id)
+  const historyTitle = doc.createElement('h3')
+  historyTitle.id = history.id + '-title'
+  history.setAttribute('aria-labelledby', historyTitle.id)
+  const historyList = doc.createElement('ul')
+  const historyFooter = doc.createElement('footer')
+  const historyBack = doc.createElement('button')
+  const historyClear = doc.createElement('button')
+  historyBack.type = historyClear.type = 'button'
+  historyFooter.append(historyBack, historyClear)
+  history.append(historyTitle, historyList, historyFooter)
   const scopes = doc.createElement('div')
   scopes.className = 'sigil-command-palette-scopes'
   scopes.setAttribute('role', 'group')
@@ -429,17 +635,43 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   const pinned = doc.createElement('button')
   const recent = doc.createElement('button')
   const layers = doc.createElement('button')
+  const bookmarks = doc.createElement('button')
   const pinnedBlocks = doc.createElement('button')
-  all.type = pinned.type = recent.type = layers.type = pinnedBlocks.type = 'button'
-  scopes.append(all, pinned, recent, layers, pinnedBlocks)
-  const actions = (runSecondary || layerSearch?.preview) && doc.createElement('div')
+  all.type = pinned.type = recent.type = layers.type = bookmarks.type = pinnedBlocks.type = 'button'
+  scopes.append(all, pinned, recent, layers, bookmarks, pinnedBlocks)
+  const purposeTrigger = doc.createElement('button')
+  purposeTrigger.type = 'button'
+  purposeTrigger.className = 'sigil-command-purpose-trigger'
+  purposeTrigger.hidden = true
+  scopes.append(purposeTrigger)
+  const purposeMenu = doc.createElement('section')
+  purposeMenu.className = 'sigil-command-search-history sigil-command-purpose-menu'
+  purposeMenu.id = title.id + '-purpose'
+  purposeMenu.hidden = true
+  purposeTrigger.setAttribute('aria-controls', purposeMenu.id)
+  purposeTrigger.setAttribute('aria-expanded', 'false')
+  const purposeTitle = doc.createElement('h3')
+  purposeTitle.id = purposeMenu.id + '-title'
+  purposeMenu.setAttribute('aria-labelledby', purposeTitle.id)
+  const purposeList = doc.createElement('ul')
+  const purposeFooter = doc.createElement('footer')
+  const purposeBack = doc.createElement('button')
+  purposeBack.type = 'button'
+  purposeFooter.append(purposeBack)
+  purposeMenu.append(purposeTitle, purposeList, purposeFooter)
+  const actions = (runSecondary || layerSearch?.preview || resultAction) && doc.createElement('div')
   const primary = actions && doc.createElement('button')
   const secondary = actions && doc.createElement('button')
+  const applyResultAction = resultAction && doc.createElement('button')
   if (actions && primary && secondary) {
     actions.className = 'sigil-command-palette-actions'
     actions.setAttribute('role', 'group')
     primary.type = secondary.type = 'button'
     actions.append(primary, secondary)
+    if (applyResultAction) {
+      applyResultAction.type = 'button'
+      actions.append(applyResultAction)
+    }
   }
   const filter = resultFilter && doc.createElement('label')
   const filterInput = filter && doc.createElement('input')
@@ -450,6 +682,22 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     filterInput.checked = resultFilter.checked
     filter.append(filterInput, filterCaption)
   }
+  const reviewControls = doc.createElement('div')
+  reviewControls.className = 'sigil-command-palette-actions sigil-command-bookmark-review'
+  reviewControls.hidden = true
+  const reviewLabel = doc.createElement('label')
+  const reviewCaption = doc.createElement('span')
+  const reviewSelect = doc.createElement('select')
+  const reviewOptions = (['all', 'pending', 'completed'] as const).map((value) => {
+    const option = doc.createElement('option')
+    option.value = value
+    reviewSelect.append(option)
+    return { option, value }
+  })
+  const startReview = doc.createElement('button')
+  startReview.type = 'button'
+  reviewLabel.append(reviewCaption, reviewSelect)
+  reviewControls.append(reviewLabel, startReview)
   const orderControls = doc.createElement('div')
   orderControls.className = 'sigil-command-palette-actions sigil-command-palette-order'
   orderControls.setAttribute('role', 'group')
@@ -463,6 +711,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   list.setAttribute('role', 'listbox')
   list.id = title.id + '-list'
   input.setAttribute('aria-controls', list.id)
+  reviewSelect.setAttribute('aria-controls', list.id)
   filterInput?.setAttribute('aria-controls', list.id)
   const footer = doc.createElement('footer')
   const status = doc.createElement('span')
@@ -480,6 +729,10 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   pinSelected.className = 'sigil-command-palette-pin-selected'
   pinSelected.setAttribute('aria-keyshortcuts', 'Alt+Enter')
   pinSelected.hidden = !commandPins
+  const editShortcut = doc.createElement('button')
+  editShortcut.type = 'button'
+  editShortcut.className = 'sigil-command-palette-edit-shortcut'
+  editShortcut.hidden = true
   const arrange = doc.createElement('button')
   arrange.type = 'button'
   arrange.className = 'sigil-command-palette-arrange'
@@ -487,7 +740,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   const keys = doc.createElement('span')
   keys.className = 'sigil-command-palette-keys'
   keys.setAttribute('aria-hidden', 'true')
-  footer.append(status, back, more, pinSelected, manage, arrange, keys)
+  footer.append(status, back, more, pinSelected, editShortcut, manage, arrange, keys)
   const layerPreview = doc.createElement('section')
   layerPreview.className = 'sigil-command-palette-layer-preview'
   layerPreview.hidden = true
@@ -496,10 +749,13 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   const layerPath = doc.createElement('p')
   layerPath.id = layerName.id + '-path'
   const layerPreviewNote = doc.createElement('p')
+  const bookmarkNote = doc.createElement('p')
+  bookmarkNote.className = 'sigil-command-bookmark-note'
+  bookmarkNote.id = title.id + '-bookmark-note'
   const layerPreviewLabel = doc.createElement('div')
   layerPreviewLabel.setAttribute('aria-live', 'polite')
   layerPreviewLabel.setAttribute('aria-atomic', 'true')
-  layerPreviewLabel.append(layerName, layerPath, layerPreviewNote)
+  layerPreviewLabel.append(layerName, layerPath, bookmarkNote, layerPreviewNote)
   const layerSteps = doc.createElement('div')
   layerSteps.className = 'sigil-command-palette-layer-preview-steps'
   layerSteps.setAttribute('role', 'group')
@@ -513,27 +769,39 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   const layerActions = doc.createElement('div')
   layerActions.className = 'sigil-command-palette-layer-preview-actions'
   const layerBack = doc.createElement('button')
+  const bookmarkKeepSize = doc.createElement('button')
+  bookmarkKeepSize.type = 'button'
+  bookmarkKeepSize.hidden = true
   const layerConfirm = doc.createElement('button')
   layerBack.type = layerConfirm.type = 'button'
   layerConfirm.toggleAttribute('data-primary', true)
-  layerActions.append(layerBack, layerConfirm)
+  layerActions.append(layerBack, bookmarkKeepSize, layerConfirm)
   layerPreview.append(layerPreviewLabel, layerSteps, layerActions)
   dialog.append(style, header, search, scopes, orderControls)
   if (actions) dialog.append(actions)
   if (filter) dialog.append(filter)
-  dialog.append(list, footer, layerPreview)
+  dialog.append(reviewControls, list, footer, layerPreview, history, purposeMenu)
   mount.append(dialog)
   let query = (input.value = opts.initialQuery ?? '')
+  let searchChanged = false
+  let activatedResultId: string | undefined
   let initialResultId = opts.initialResultId
   let commands: readonly CommandPaletteItem[] = []
-  let scope: CommandScope | 'layers' = opts.initialScope ?? 'all'
-  const isCommandScope = () => scope !== 'layers' && scope !== 'pinned-blocks'
+  let scope: CommandSearchScope = opts.initialScope ?? 'all'
+  let category = opts.initialCategory
+  let reviewFilter = opts.initialBookmarkReviewFilter ?? 'all'
+  const isCommandScope = () =>
+    scope !== 'layers' && scope !== 'pinned-blocks' && scope !== 'bookmarks'
   let managingPins = false
   let arrangingPins = false
   let previousOrderQuery = ''
-  let useSecondary = false
+  let useSecondary = !!runSecondary && opts.initialSecondary === true
+  let useResultAction = false
   let useLayerPreview = false
+  let useBookmarkPreview = false
   let results: CommandPaletteItem[] = []
+  let bookmarksById = new Map<string, BookmarkPaletteItem>()
+  let exactBlockedMatch: CommandPaletteItem | undefined
   let quickKeys: readonly string[] = []
   let selected = -1
   let choiceUnavailable = false
@@ -546,7 +814,11 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   const rows: HTMLElement[] = []
   const promotedRecents = new Set<string>()
   const suggestions = new Map<string, SearchSuggestion>()
+  const excerpts = new Map<string, string>()
   const unavailablePins = new Set<string>()
+  let historyRows: HTMLButtonElement[] = []
+  let purposeRows: HTMLButtonElement[] = []
+  let categoryTotals = new Map<CommandCategory, number>()
 
   function t(key: keyof typeof labels) {
     const locale =
@@ -555,6 +827,88 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       opts.label?.(key) ??
       uiText(i18n, 'command_palette.' + key, labels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0])
     )
+  }
+  function categoryName(key: CommandCategory) {
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+    return uiText(
+      i18n,
+      `command_palette.category_${key}`,
+      commandCategoryLabels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
+    )
+  }
+  function hasCategoryFilter() {
+    return !!category && isCommandScope() && !managingPins && !arrangingPins
+  }
+  function matchesCategory(item: CommandPaletteItem) {
+    return !hasCategoryFilter() || (item.category ?? 'other') === category
+  }
+  function renderCategories(items: readonly CommandPaletteItem[]) {
+    const totals = new Map<CommandCategory, number>()
+    for (const item of items) {
+      if (item.disabled) continue
+      const key = item.category ?? 'other'
+      totals.set(key, (totals.get(key) ?? 0) + 1)
+    }
+    categoryTotals = totals
+    purposeTrigger.hidden =
+      !isCommandScope() || managingPins || arrangingPins || (totals.size < 2 && !category)
+    purposeTrigger.textContent = category ? categoryName(category) : t('purpose')
+    purposeTrigger.setAttribute('aria-label', t('purpose'))
+    purposeTrigger.toggleAttribute('data-filtering', !!category)
+    if (category) purposeTrigger.setAttribute('aria-description', categoryName(category))
+    else purposeTrigger.removeAttribute('aria-description')
+  }
+  function renderPurposeMenu() {
+    purposeTitle.textContent = t('purpose')
+    purposeBack.textContent = t('history_back')
+    purposeList.replaceChildren()
+    purposeRows = []
+    const add = (name: string, key?: CommandCategory) => {
+      const row = doc.createElement('li')
+      const button = doc.createElement('button')
+      button.type = 'button'
+      button.textContent = name
+      button.setAttribute('aria-pressed', String(category === key))
+      button.addEventListener('click', () => {
+        closePurposeMenu()
+        setScope(scope, key, false)
+        if (purposeTrigger.hidden) input.focus({ preventScroll: true })
+      })
+      row.append(button)
+      purposeList.append(row)
+      purposeRows.push(button)
+    }
+    add(t('purpose_all'))
+    for (const key of Object.keys(commandCategoryLabels) as CommandCategory[]) {
+      const count = categoryTotals.get(key) ?? 0
+      if (!count && key !== category) continue
+      add(
+        t('purpose_count')
+          .replace('{name}', () => categoryName(key))
+          .replace('{count}', String(count)),
+        key,
+      )
+    }
+  }
+  function openPurposeMenu() {
+    if (!canInteract() || purposeTrigger.hidden) return
+    renderPurposeMenu()
+    purposeMenu.hidden = false
+    dialog.setAttribute('data-purpose-menu', '')
+    purposeTrigger.setAttribute('aria-expanded', 'true')
+    const active = purposeRows.find((button) => button.getAttribute('aria-pressed') === 'true')
+    const first = active ?? purposeRows[0]
+    first?.focus()
+  }
+  function closePurposeMenu() {
+    purposeMenu.hidden = true
+    dialog.removeAttribute('data-purpose-menu')
+    purposeTrigger.setAttribute('aria-expanded', 'false')
+    purposeRows = []
+    purposeList.replaceChildren()
+    const trigger = purposeTrigger.hidden ? input : purposeTrigger
+    trigger.focus({ preventScroll: true })
   }
 
   function select(index: number, reveal = false) {
@@ -566,7 +920,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         choiceUnavailable = false
         layerPreviewUnavailable = false
         announce()
-      }
+      } else if (status.hasAttribute('data-prerequisite-announcement')) announce()
       row.setAttribute('aria-selected', 'true')
       input.setAttribute('aria-activedescendant', row.id)
       if (reveal) row.scrollIntoView?.({ block: 'nearest' })
@@ -574,13 +928,48 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     earlier.disabled = selected <= 0
     later.disabled = selected < 0 || selected === results.length - 1
     const item = results[selected]
-    pinSelected.hidden = !commandPins || managingPins || arrangingPins || !isCommandScope()
+    pinSelected.hidden =
+      !commandPins ||
+      managingPins ||
+      arrangingPins ||
+      !isCommandScope() ||
+      (item !== undefined && bookmarksById.has(item.id)) ||
+      (!item && status.hasAttribute('data-prerequisite-announcement'))
     pinSelected.disabled = !item || !!item.disabled || item.pinnable === false
     const pinAction = t(item && commandPins?.has(item.id) ? 'unpin_selected' : 'pin_selected')
     pinSelected.textContent = pinAction
     pinSelected.title = pinAction + (optionKey ? ' (⌥Enter)' : ' (Alt+Enter)')
     if (item && row) pinSelected.setAttribute('aria-describedby', row.id)
     else pinSelected.removeAttribute('aria-describedby')
+    if (
+      shortcutEditor &&
+      item &&
+      row &&
+      !item.disabled &&
+      !managingPins &&
+      !arrangingPins &&
+      isCommandScope() &&
+      shortcutEditor.canAssign(item.id)
+    ) {
+      editShortcut.hidden = false
+      editShortcut.textContent = t(shortcutEditor.get(item.id) ? 'edit_shortcut' : 'set_shortcut')
+      editShortcut.setAttribute('aria-describedby', row.id)
+    } else {
+      if (doc.activeElement === editShortcut) input.focus({ preventScroll: true })
+      editShortcut.hidden = true
+      editShortcut.removeAttribute('aria-describedby')
+    }
+    updateAction()
+  }
+
+  function resultDescription(item: CommandPaletteItem) {
+    const review = bookmarksById.get(item.id)?.review
+    return [
+      item.description,
+      review && t(review.completed ? 'bookmark_review_completed' : 'bookmark_review_pending'),
+    ]
+      .filter(Boolean)
+      .join(' · ')
   }
 
   function renderPage(first: number) {
@@ -599,13 +988,29 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       row.setAttribute('aria-posinset', String(index + 1))
       row.setAttribute('aria-setsize', String(results.length))
       if (command.disabled) row.setAttribute('aria-disabled', 'true')
+      const unavailable = unavailablePins.has(command.id)
+      const reason = command.disabled || unavailable ? command.unavailableReason : undefined
       const label = doc.createElement('span')
       label.textContent = command.label
-      if (command.description) {
+      const detail = resultDescription(command)
+      if (detail) {
         const description = doc.createElement('small')
         description.className = 'sigil-command-palette-description'
-        description.textContent = command.description
+        description.textContent = detail
         label.append(description)
+      }
+      if (reason) {
+        const guidance = doc.createElement('small')
+        guidance.className = 'sigil-command-palette-description'
+        guidance.textContent = reason
+        label.append(guidance)
+      }
+      const excerpt = excerpts.get(command.id)
+      if (excerpt) {
+        const evidence = doc.createElement('small')
+        evidence.className = 'sigil-command-palette-description'
+        highlightSearchText(evidence, excerpt, normalize(query).split(' '))
+        label.append(evidence)
       }
       row.append(label)
       const isPinned = isCommandScope() && commandPins?.has(command.id) === true
@@ -621,7 +1026,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         row.setAttribute('aria-keyshortcuts', 'Alt+' + quickKey)
         meta.append(key)
       }
-      if (command.shortcut && !managingPins) {
+      if (command.shortcut && !managingPins && !reason) {
         const key = doc.createElement('kbd')
         key.textContent = command.shortcut
         meta.append(key)
@@ -638,7 +1043,6 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         recentStatus.textContent = t('recent_badge')
         meta.append(recentStatus)
       }
-      const unavailable = unavailablePins.has(command.id)
       if (unavailable) {
         const badge = doc.createElement('span')
         badge.className = 'sigil-command-palette-pin'
@@ -653,12 +1057,14 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       }
       if (managingPins) row.setAttribute('aria-checked', String(isPinned))
       const description = [
-        command.description,
+        detail,
+        reason,
+        excerpt,
         isPinned && t('pinned'),
         unavailable && t('pin_unavailable'),
         isRecent && t('recent'),
         suggestion && t(suggestion),
-        !managingPins && command.shortcut,
+        !managingPins && !reason && command.shortcut,
       ].filter(Boolean)
       if (description.length) row.setAttribute('aria-description', description.join(' · '))
       if (meta.childElementCount) row.append(meta)
@@ -675,8 +1081,10 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   function announce() {
     const searchingLayers = scope === 'layers'
     const searchingBlocks = scope === 'pinned-blocks'
-    if (searchingLayers && layerPreviewUnavailable) {
-      status.textContent = t('layer_preview_unavailable')
+    const searchingBookmarks = scope === 'bookmarks'
+    status.removeAttribute('data-prerequisite-announcement')
+    if (layerPreviewUnavailable) {
+      status.textContent = t(searchingLayers ? 'layer_preview_unavailable' : 'bookmark_unavailable')
       return
     }
     if (choiceUnavailable) {
@@ -685,12 +1093,32 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
           ? 'layer_unavailable'
           : searchingBlocks
             ? 'pinned_block_unavailable'
-            : 'unavailable',
+            : searchingBookmarks
+              ? 'bookmark_unavailable'
+              : 'unavailable',
       )
       return
     }
+    const blocked =
+      (selected < 0 ? exactBlockedMatch : undefined) ??
+      (isCommandScope() && results.every((item) => item.disabled)
+        ? results.find((item) => item.unavailableReason)
+        : undefined)
+    if (blocked) {
+      status.setAttribute('data-prerequisite-announcement', '')
+      status.textContent = t('blocked_match')
+        .replace('{name}', () => blocked.label)
+        .replace('{reason}', () => blocked.unavailableReason ?? '')
+      return
+    }
     let count = t(
-      searchingLayers ? 'layer_count' : searchingBlocks ? 'pinned_block_count' : 'count',
+      searchingLayers
+        ? 'layer_count'
+        : searchingBlocks
+          ? 'pinned_block_count'
+          : searchingBookmarks
+            ? 'bookmark_count'
+            : 'count',
     )
     if (!results.length) {
       const empty = { all: 'none', recent: 'none_recent', pinned: 'none_pinned' } as const
@@ -699,11 +1127,29 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
           ? t(query.trim() ? 'layer_empty' : 'layer_prompt')
           : scope === 'pinned-blocks'
             ? t(query.trim() ? 'pinned_block_empty' : 'pinned_block_none')
-            : t(query.trim() ? 'empty' : empty[scope])
+            : scope === 'bookmarks'
+              ? t(query.trim() || reviewFilter !== 'all' ? 'bookmark_empty' : 'bookmark_none')
+              : t(hasCategoryFilter() ? 'purpose_empty' : query.trim() ? 'empty' : empty[scope])
     } else if (results.length === 1)
-      count = t(searchingLayers ? 'layer_one' : searchingBlocks ? 'pinned_block_one' : 'one')
+      count = t(
+        searchingLayers
+          ? 'layer_one'
+          : searchingBlocks
+            ? 'pinned_block_one'
+            : searchingBookmarks
+              ? 'bookmark_one'
+              : 'one',
+      )
     else if (results.length > pageSize)
-      count = t(searchingLayers ? 'layer_range' : searchingBlocks ? 'pinned_block_range' : 'range')
+      count = t(
+        searchingLayers
+          ? 'layer_range'
+          : searchingBlocks
+            ? 'pinned_block_range'
+            : searchingBookmarks
+              ? 'bookmark_range'
+              : 'range',
+      )
         .replaceAll('{start}', String(pageStart + 1))
         .replaceAll('{end}', String(pageStart + rows.length))
     status.textContent = count.replaceAll('{count}', String(results.length))
@@ -723,6 +1169,19 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   function render(keepId?: string) {
     const recentIds = opts.getRecentCommands?.() ?? []
     const pinnedBlockIds = opts.getPinnedBlockIds?.() ?? []
+    const searchBookmarks = scope === 'bookmarks' || (scope === 'all' && !!query.trim())
+    const candidates =
+      bookmarkSearch &&
+      !managingPins &&
+      !arrangingPins &&
+      (searchBookmarks || !bookmarkSearch.hasItems)
+        ? bookmarkSearch.items()
+        : []
+    const commandIds = candidates.length ? new Set(commands.map(({ id }) => id)) : undefined
+    const bookmarkItems = candidates.filter(({ id }) => !commandIds?.has(id))
+    const hasBookmarks =
+      !!bookmarkItems.length || (!searchBookmarks && bookmarkSearch?.hasItems?.() === true)
+    bookmarksById = new Map(bookmarkItems.map((item) => [item.id, item]))
     const savedOrder = commandPins?.order?.() ?? []
     const livePins = commandPins?.ids?.().slice().sort()
     const orderedIds = livePins
@@ -734,6 +1193,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       livePins &&
       scope === 'pinned' &&
       !query.trim() &&
+      !category &&
       !managingPins &&
       !arrangingPins &&
       !runSecondary
@@ -766,14 +1226,30 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
             id,
             label: item?.label ?? opts.getPinnedCommandLabel?.(id) ?? id,
             description: item?.description,
+            unavailableReason: item?.unavailableReason,
             keywords: item?.keywords,
+            searchableContent: item?.searchableContent,
           }
         })
+      } else if (query.trim() && commandPins) {
+        catalog = [
+          ...pinnedCommands,
+          ...commands.filter(
+            (item) => item.disabled && item.unavailableReason && commandPins.has(item.id),
+          ),
+        ]
       }
     } else if (scope === 'layers') catalog = query.trim() ? (layerSearch?.items() ?? []) : []
     else if (scope === 'pinned-blocks') catalog = availableCommands(pinnedBlockIds)
-    else if (!query.trim()) {
-      const ordinary = catalog.filter((command) => !command.searchOnly)
+    else if (scope === 'bookmarks') {
+      catalog =
+        reviewFilter === 'all'
+          ? bookmarkItems
+          : bookmarkItems.filter(
+              ({ review }) => review && review.completed === (reviewFilter === 'completed'),
+            )
+    } else if (!query.trim()) {
+      const ordinary = catalog.filter((command) => hasCategoryFilter() || !command.searchOnly)
       if (!managingPins) {
         const front = [...pinnedCommands]
         const frontIds = new Set(pinnedCommands.map((command) => command.id))
@@ -785,18 +1261,25 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         }
         catalog = [...front, ...ordinary.filter((command) => !frontIds.has(command.id))]
       } else catalog = ordinary
-    }
-    if (managingPins) catalog = catalog.filter((command) => command.pinnable !== false)
+    } else if (scope === 'all' && bookmarkItems.length) catalog = [...catalog, ...bookmarkItems]
+    if (managingPins)
+      catalog = catalog.filter(
+        (command) => command.pinnable !== false && !(command.disabled && command.unavailableReason),
+      )
+    renderCategories(scope === 'all' ? commands : catalog)
     scopes.hidden =
       arrangingPins ||
       (!layerSearch &&
         !recentIds.length &&
         !pinIds.length &&
         !pinnedBlockIds.length &&
+        !hasBookmarks &&
+        purposeTrigger.hidden &&
         scope === 'all')
     recent.hidden = !recentIds.length && scope !== 'recent'
     pinned.hidden = !pinIds.length && scope !== 'pinned'
     layers.hidden = !layerSearch || managingPins
+    bookmarks.hidden = managingPins || (!hasBookmarks && scope !== 'bookmarks')
     pinnedBlocks.hidden = managingPins || (!pinnedBlockIds.length && scope !== 'pinned-blocks')
     if (filter) filter.hidden = !isCommandScope()
     for (const [control, key] of [
@@ -804,6 +1287,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       [pinned, 'pinned'],
       [recent, 'recent'],
       [layers, 'layers'],
+      [bookmarks, 'bookmarks'],
       [pinnedBlocks, 'pinned-blocks'],
     ] as const)
       control.setAttribute('aria-pressed', String(scope === key))
@@ -826,41 +1310,79 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
           ? 'layer_search'
           : scope === 'pinned-blocks'
             ? 'pinned_block_search'
-            : 'search',
+            : scope === 'bookmarks'
+              ? 'bookmark_search'
+              : 'search',
     )
     input.setAttribute('aria-label', prompt)
     input.placeholder = prompt
     const searchingBlocks = scope === 'pinned-blocks'
     list.setAttribute(
       'aria-label',
-      t(scope === 'layers' ? 'layers' : searchingBlocks ? 'pinned_blocks' : 'results'),
+      t(
+        scope === 'layers'
+          ? 'layers'
+          : searchingBlocks
+            ? 'pinned_blocks'
+            : scope === 'bookmarks'
+              ? 'bookmarks'
+              : 'results',
+      ),
     )
     more.textContent = t(
-      scope === 'layers' ? 'layer_more' : searchingBlocks ? 'pinned_block_more' : 'more',
+      scope === 'layers'
+        ? 'layer_more'
+        : searchingBlocks
+          ? 'pinned_block_more'
+          : scope === 'bookmarks'
+            ? 'bookmark_more'
+            : 'more',
     )
     back.textContent = t(
       scope === 'layers'
         ? 'layer_previous'
         : searchingBlocks
           ? 'pinned_block_previous'
-          : 'previous',
+          : scope === 'bookmarks'
+            ? 'bookmark_previous'
+            : 'previous',
     )
     orderControls.hidden = !arrangingPins
     orderControls.setAttribute('aria-label', t('arrange_group'))
     earlier.textContent = t('move_up')
     later.textContent = t('move_down')
-    updateAction()
     const search = isCommandScope() ? opts.refineSearch?.(query) : undefined
     const matches = matching(
-      search?.accepts ? catalog.filter(search.accepts) : catalog,
+      catalog.filter((item) => matchesCategory(item) && (!search?.accepts || search.accepts(item))),
       search?.text ?? query,
-      scope !== 'layers' && (opts.approximateSearch ?? false),
+      scope !== 'layers' && scope !== 'bookmarks' && (opts.approximateSearch ?? false),
     )
     suggestions.clear()
-    results = matches.map(({ command, suggestion }) => {
+    excerpts.clear()
+    const literalSearch = !!normalize(search?.text ?? query)
+    const visibleMatches = matches.filter(
+      ({ command, suggestion }) =>
+        !command.disabled || !command.unavailableReason || (literalSearch && !suggestion),
+    )
+    exactBlockedMatch =
+      isCommandScope() &&
+      literalSearch &&
+      !visibleMatches.some(({ rank, command }) => rank === 0 && !command.disabled)
+        ? visibleMatches.find(
+            ({ rank, command }) => rank === 0 && command.disabled && command.unavailableReason,
+          )?.command
+        : undefined
+    results = visibleMatches.map(({ command, suggestion, excerpt }) => {
       if (suggestion) suggestions.set(command.id, suggestion)
+      if (excerpt) excerpts.set(command.id, excerpt)
       return command
     })
+    reviewControls.hidden = scope !== 'bookmarks' || !bookmarkSearch?.startReview
+    reviewSelect.value = reviewFilter
+    startReview.hidden = reviewFilter !== 'pending'
+    startReview.disabled = results.every((item) => item.disabled)
+    if ((startReview.hidden || startReview.disabled) && doc.activeElement === startReview)
+      reviewSelect.focus({ preventScroll: true })
     const requestedId = keepId ?? initialResultId
     initialResultId = undefined
     let index =
@@ -868,32 +1390,108 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         ? -1
         : results.findIndex((command) => command.id === requestedId && !command.disabled)
     if (keepId !== undefined && index < 0) choiceUnavailable = true
-    if (index < 0 && !choiceUnavailable) index = results.findIndex((command) => !command.disabled)
+    if (index < 0 && !choiceUnavailable && !exactBlockedMatch)
+      index = results.findIndex((command) => !command.disabled)
     renderPage(Math.floor(Math.max(0, index) / pageSize) * pageSize)
     select(index, requestedId !== undefined)
     clear.hidden = query.length === 0
+    historyTrigger.hidden =
+      !!query.trim() || managingPins || arrangingPins || !opts.searchHistory?.list().length
+  }
+
+  function renderHistory() {
+    historyTitle.textContent = t('search_history')
+    historyBack.textContent = t('history_back')
+    historyClear.textContent = t('history_clear')
+    historyRows = []
+    const scopeCopy = {
+      all: 'all',
+      layers: 'layers',
+      pinned: 'pinned',
+      recent: 'recent',
+      'pinned-blocks': 'pinned_blocks',
+      bookmarks: 'bookmarks',
+    } as const satisfies Record<CommandSearchScope, keyof typeof labels>
+    const rows = (opts.searchHistory?.list() ?? []).map((entry) => {
+      const row = doc.createElement('li')
+      const button = doc.createElement('button')
+      button.type = 'button'
+      const review = entry.bookmarkReviewFilter
+        ? t(`bookmark_review_${entry.bookmarkReviewFilter}`)
+        : ''
+      const text = doc.createElement('strong')
+      text.textContent = entry.query || (entry.category ? categoryName(entry.category) : review)
+      const source = doc.createElement('small')
+      source.textContent = [
+        t(scopeCopy[entry.scope]),
+        entry.query && entry.category ? categoryName(entry.category) : '',
+        entry.query ? review : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      button.append(text, source)
+      button.addEventListener('click', () => restoreSearch(entry))
+      row.append(button)
+      historyRows.push(button)
+      return row
+    })
+    historyList.replaceChildren(...rows)
+  }
+  function openSearchHistory() {
+    if (!canInteract() || historyTrigger.hidden) return
+    renderHistory()
+    history.hidden = false
+    dialog.setAttribute('data-search-history', '')
+    historyTrigger.setAttribute('aria-expanded', 'true')
+    historyRows[0]?.focus()
+  }
+  function closeSearchHistory() {
+    history.hidden = true
+    dialog.removeAttribute('data-search-history')
+    historyTrigger.setAttribute('aria-expanded', 'false')
+    historyList.replaceChildren()
+    historyRows = []
+    input.focus({ preventScroll: true })
+  }
+  function restoreSearch(entry: CommandSearchSnapshot) {
+    if (!canInteract()) return
+    closeSearchHistory()
+    searchChanged = true
+    query = input.value = entry.query
+    initialResultId = entry.resultId
+    if (entry.scope === 'bookmarks') reviewFilter = entry.bookmarkReviewFilter ?? 'all'
+    const available =
+      (entry.scope !== 'layers' || layerSearch) &&
+      (entry.scope !== 'bookmarks' || opts.bookmarkSearch)
+    setScope(available ? entry.scope : 'all', entry.category)
   }
 
   function searchInput() {
+    searchChanged = true
     choiceUnavailable = false
     layerPreviewUnavailable = false
     query = input.value
     if (layerSearch && scope === 'all' && !managingPins && /^[@＠]/u.test(query)) {
       scope = 'layers'
+      category = undefined
       query = input.value = query.slice(1)
     }
+    opts.onQueryChange?.(query)
     render()
   }
 
-  function setScope(next: typeof scope) {
+  function setScope(next: typeof scope, nextCategory?: CommandCategory, focusSearch = true) {
+    if ((scope !== next || category !== nextCategory) && (query.trim() || nextCategory))
+      searchChanged = true
     scope = next
+    category = nextCategory
     choiceUnavailable = false
     layerPreviewUnavailable = false
     render()
-    input.focus({ preventScroll: true })
+    if (focusSearch) input.focus({ preventScroll: true })
   }
 
-  function refresh() {
+  function refresh(preferredResultId?: string) {
     if (closed) return
     const id = results[selected]?.id
     commands = opts.getCommands()
@@ -903,11 +1501,19 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     recent.textContent = t('recent')
     pinned.textContent = t('pinned')
     layers.textContent = t('layers')
+    bookmarks.textContent = t('bookmarks')
     pinnedBlocks.textContent = t('pinned_blocks')
+    reviewCaption.textContent = t('bookmark_review_status')
+    for (const { option, value } of reviewOptions)
+      option.textContent = t(`bookmark_review_${value}`)
+    startReview.textContent = t('bookmark_start_review')
     dismiss.textContent = t('close')
-    clear.textContent = t('clear')
+    clearLabel.textContent = t('clear')
+    historyTrigger.textContent = t('search_history')
+    clear.setAttribute('aria-label', clearLabel.textContent)
     layerBack.textContent = t('layer_back')
     layerConfirm.textContent = t('layer_confirm')
+    bookmarkKeepSize.textContent = t('bookmark_keep_size')
     layerSteps.setAttribute('aria-label', t('layer_preview_results'))
     previousLayer.textContent = t('layer_preview_previous')
     nextLayer.textContent = t('layer_preview_next')
@@ -915,7 +1521,21 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       actions.setAttribute('aria-label', t('result_action'))
     }
     if (filterCaption && resultFilter) filterCaption.textContent = resultFilter.label()
-    render(id)
+    if (preferredResultId !== undefined) {
+      initialResultId = preferredResultId
+      choiceUnavailable = false
+    }
+    render(preferredResultId === undefined ? id : undefined)
+    if (!purposeMenu.hidden) {
+      const index = purposeRows.indexOf(doc.activeElement as HTMLButtonElement)
+      renderPurposeMenu()
+      if (index >= 0) (purposeRows[index] ?? purposeBack).focus({ preventScroll: true })
+    }
+    if (!history.hidden) {
+      const index = historyRows.indexOf(doc.activeElement as HTMLButtonElement)
+      renderHistory()
+      if (index >= 0) historyRows[index]?.focus({ preventScroll: true })
+    }
     if (previewedLayer !== undefined) {
       const item = results[selected]
       if (item?.id === previewedLayer) renderLayerPreview(item, showLayerMarker(item.id))
@@ -930,35 +1550,65 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   function updateAction() {
     const searchingLayers = scope === 'layers'
     const searchingBlocks = scope === 'pinned-blocks'
-    const alternate = searchingLayers ? useLayerPreview : useSecondary
+    const id = results[selected]?.id
+    const selectedBookmark = id !== undefined && bookmarksById.has(id)
+    const location = id === undefined ? undefined : bookmarkLocation(id)
+    const locating = searchingLayers || selectedBookmark
+    const canPreview = !!layerSearch?.preview && (searchingLayers || !!location)
+    const actionLabel = !locating && isCommandScope() ? resultAction?.label() : undefined
+    if (!actionLabel) useResultAction = false
+    const resultActionActive = useResultAction && !!actionLabel
+    const alternate = searchingLayers
+      ? useLayerPreview
+      : selectedBookmark
+        ? useBookmarkPreview
+        : useSecondary
     if (actions && primary && secondary) {
+      const alternateAvailable = locating ? canPreview : scope !== 'bookmarks' && !!runSecondary
       actions.hidden =
-        managingPins ||
-        arrangingPins ||
-        searchingBlocks ||
-        !(searchingLayers ? layerSearch?.preview : runSecondary)
-      primary.textContent = t(searchingLayers ? 'layer_locate' : 'primary_action')
-      secondary.textContent = t(searchingLayers ? 'layer_preview' : 'secondary_action')
-      primary.setAttribute('aria-pressed', String(!alternate))
+        managingPins || arrangingPins || searchingBlocks || (!alternateAvailable && !actionLabel)
+      primary.hidden = secondary.hidden = !alternateAvailable
+      primary.textContent = t(locating ? 'layer_locate' : 'primary_action')
+      secondary.textContent = t(locating ? 'layer_preview' : 'secondary_action')
+      primary.setAttribute('aria-pressed', String(!alternate && !resultActionActive))
       secondary.setAttribute('aria-pressed', String(alternate))
+      if (actions.hidden && actions.contains(doc.activeElement))
+        input.focus({ preventScroll: true })
+      if (applyResultAction) {
+        applyResultAction.hidden = !actionLabel
+        applyResultAction.textContent = actionLabel ?? ''
+        applyResultAction.setAttribute('aria-pressed', String(resultActionActive))
+        if (applyResultAction.hidden && doc.activeElement === applyResultAction)
+          input.focus({ preventScroll: true })
+      }
     }
     keys.textContent = t(
       arrangingPins
         ? 'arrange_keys'
         : managingPins
           ? 'pin_keys'
-          : searchingLayers
+          : locating
             ? alternate
               ? 'layer_preview_active_keys'
-              : layerSearch?.preview
+              : canPreview
                 ? 'layer_preview_keys'
                 : 'layer_keys'
-            : searchingBlocks
-              ? 'layer_preview_active_keys'
-              : useSecondary
-                ? 'secondary_keys'
-                : 'keys',
-    ).replace('{keys}', optionKey ? '⌥Enter' : 'Alt+Enter')
+            : scope === 'bookmarks'
+              ? 'layer_keys'
+              : searchingBlocks
+                ? 'layer_preview_active_keys'
+                : resultActionActive
+                  ? 'result_action_keys'
+                  : useSecondary
+                    ? 'secondary_keys'
+                    : 'keys',
+    )
+      .replace('{keys}', optionKey ? '⌥Enter' : 'Alt+Enter')
+      .replace('{action}', actionLabel ?? '')
+    if (location?.hasSavedViewport) {
+      input.setAttribute('aria-keyshortcuts', 'Shift+Enter')
+      keys.textContent += ' · ' + t('bookmark_keep_size_keys')
+    } else input.removeAttribute('aria-keyshortcuts')
     if (quickKeys.length) {
       const range = quickKeys.length === 1 ? '1' : '1–' + quickKeys.length
       keys.textContent +=
@@ -1012,21 +1662,37 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
 
   function renderLayerPreview(item: CommandPaletteItem, visible: boolean) {
     layerName.textContent = item.label
-    layerPath.textContent = item.description ?? ''
-    layerPath.hidden = !item.description
-    if (item.description) dialog.setAttribute('aria-describedby', layerPath.id)
+    layerPath.textContent = resultDescription(item)
+    layerPath.hidden = !layerPath.textContent
+    bookmarkNote.textContent = bookmarksById.get(item.id)?.review?.note ?? ''
+    bookmarkNote.hidden = !bookmarkNote.textContent
+    const descriptionIds = [layerPath, bookmarkNote].filter((el) => !el.hidden).map(({ id }) => id)
+    if (descriptionIds.length) dialog.setAttribute('aria-describedby', descriptionIds.join(' '))
     else dialog.removeAttribute('aria-describedby')
-    layerPreviewNote.hidden = visible
-    layerPreviewNote.textContent = visible ? '' : t('layer_preview_unavailable')
-    const hasPrevious = adjacentResult(-1) >= 0
-    const hasNext = adjacentResult(1) >= 0
+    const isBookmark = bookmarksById.has(item.id)
+    const savedSize = bookmarkLocation(item.id)?.hasSavedViewport === true
+    layerPreviewNote.hidden = visible && !savedSize
+    layerPreviewNote.textContent = visible
+      ? savedSize
+        ? t('bookmark_preview_current')
+        : ''
+      : t(isBookmark ? 'bookmark_preview_unavailable' : 'layer_preview_unavailable')
+    layerConfirm.textContent = t(
+      isBookmark ? (savedSize ? 'bookmark_saved_size' : 'bookmark_locate') : 'layer_confirm',
+    )
+    bookmarkKeepSize.hidden = !savedSize
+    if (bookmarkKeepSize.hidden && doc.activeElement === bookmarkKeepSize)
+      layerConfirm.focus({ preventScroll: true })
+    const hasPrevious = adjacentResult(-1, isBookmark) >= 0
+    const hasNext = adjacentResult(1, isBookmark) >= 0
     const focusWasInSteps = layerSteps.contains(doc.activeElement)
     layerSteps.hidden = !hasPrevious && !hasNext
     previousLayer.setAttribute('aria-disabled', String(!hasPrevious))
     nextLayer.setAttribute('aria-disabled', String(!hasNext))
+    const locations = isBookmark ? results.filter(({ id }) => bookmarksById.has(id)) : results
     layerPosition.textContent = t('layer_preview_position')
-      .replace('{index}', String(selected + 1))
-      .replace('{count}', String(results.length))
+      .replace('{index}', String(locations.indexOf(item) + 1))
+      .replace('{count}', String(locations.length))
     if (layerSteps.hidden && focusWasInSteps) layerBack.focus({ preventScroll: true })
     positionLayerPreview()
   }
@@ -1044,19 +1710,29 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     dialog.dataset.layerPreview = atBottom ? 'top' : 'bottom'
   }
 
+  function bookmarkLocation(id: string) {
+    return bookmarksById.has(id) ? bookmarkSearch?.location?.(id) : undefined
+  }
+
+  function canPreviewLocation(id: string) {
+    return !!layerSearch?.preview && (scope === 'layers' || !!bookmarkLocation(id))
+  }
+
   function showLayerMarker(id: string): boolean {
-    const visible = layerSearch?.preview?.(id) === true
+    const layerId = scope === 'layers' ? id : bookmarkLocation(id)?.layerId
+    const visible = layerId !== undefined && layerSearch?.preview?.(layerId) === true
     if (!visible) layerSearch?.preview?.(null)
     return visible
   }
 
   function openLayerPreview(id: string) {
-    if (!canInteract() || scope !== 'layers' || !layerSearch?.preview) return
+    if (!canInteract() || !canPreviewLocation(id)) return
     const index = results.findIndex((item) => item.id === id && !item.disabled)
     const item = results[index]
     if (!item) return
     select(index, true)
-    if (!showLayerMarker(item.id)) {
+    const visible = showLayerMarker(item.id)
+    if (!visible && !bookmarksById.has(id)) {
       layerPreviewUnavailable = true
       announce()
       return
@@ -1064,7 +1740,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     previewedLayer = item.id
     layerPreviewUnavailable = false
     announce()
-    renderLayerPreview(item, true)
+    renderLayerPreview(item, visible)
     layerPreview.hidden = false
     dialog.setAttribute('aria-labelledby', layerName.id)
     layerBack.focus({ preventScroll: true })
@@ -1072,7 +1748,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
 
   function stepLayerPreview(direction: -1 | 1) {
     if (previewedLayer === undefined || !canInteract()) return
-    const index = adjacentResult(direction)
+    const index = adjacentResult(direction, bookmarksById.has(previewedLayer))
     const item = results[index]
     if (!item) return
     revealResult(index)
@@ -1096,7 +1772,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     input.focus({ preventScroll: true })
   }
 
-  function activate(id: string) {
+  function activate(id: string, useAlternate = useSecondary, keepCurrentViewport = false) {
     if (!canInteract()) return
     if (arrangingPins) {
       const index = results.findIndex((item) => item.id === id)
@@ -1117,8 +1793,35 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         return
       }
       endLayerPreview(true)
+      activatedResultId = id
       close()
       if (mount.isConnected && !mount.closest('[inert],[hidden]')) layerSearch.select(id)
+      return
+    }
+    if (scope === 'bookmarks' || bookmarksById.has(id)) {
+      if (!bookmarkSearch?.items().some((item) => item.id === id && !item.disabled)) {
+        endLayerPreview(false)
+        choiceUnavailable = true
+        render()
+        input.focus({ preventScroll: true })
+        return
+      }
+      if (
+        useBookmarkPreview &&
+        !keepCurrentViewport &&
+        previewedLayer === undefined &&
+        canPreviewLocation(id)
+      ) {
+        openLayerPreview(id)
+        return
+      }
+      endLayerPreview(true)
+      activatedResultId = id
+      close()
+      if (mount.isConnected && !mount.closest('[inert],[hidden]')) {
+        if (keepCurrentViewport) bookmarkSearch.select(id, true)
+        else bookmarkSearch.select(id)
+      }
       return
     }
     commands = opts.getCommands()
@@ -1133,6 +1836,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       scope !== 'pinned-blocks' || opts.getPinnedBlockIds?.().includes(id)
     if (
       !command ||
+      !matchesCategory(command) ||
       command.disabled ||
       !availableInScope() ||
       (managingPins && command.pinnable === false)
@@ -1146,20 +1850,33 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       togglePin(command)
       return
     }
+    activatedResultId = id
     close()
     if (
       mount.isConnected &&
       !mount.closest('[inert],[hidden]') &&
       availableInScope() &&
-      opts.getCommands().some((item) => item.id === id && !item.disabled)
+      opts.getCommands().some((item) => item.id === id && !item.disabled && matchesCategory(item))
     ) {
-      if (isCommandScope() && useSecondary && opts.runSecondary) opts.runSecondary(id, results)
+      if (isCommandScope() && useAlternate && runSecondary)
+        runSecondary(id, results, { query, scope, secondarySelected: useSecondary })
+      else if (isCommandScope() && useResultAction && resultAction?.label())
+        resultAction.run(id, results, { query, scope })
       else opts.run(id)
     }
   }
 
   function close() {
     if (closed) return
+    if (searchChanged)
+      opts.searchHistory?.record({
+        query: arrangingPins ? previousOrderQuery : query,
+        scope,
+        ...(category && { category }),
+        ...(scope === 'bookmarks' &&
+          reviewFilter !== 'all' && { bookmarkReviewFilter: reviewFilter }),
+        resultId: arrangingPins ? undefined : (activatedResultId ?? results[selected]?.id),
+      })
     closed = true
     endLayerPreview(false)
     events.abort()
@@ -1218,7 +1935,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     select(index, true)
   }
 
-  function adjacentResult(direction: 1 | -1): number {
+  function adjacentResult(direction: 1 | -1, bookmarksOnly = false): number {
     const start =
       selected >= 0
         ? selected + direction
@@ -1226,7 +1943,8 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
           ? pageStart
           : pageStart + rows.length - 1
     for (let index = start; index >= 0 && index < results.length; index += direction) {
-      if (!results[index]!.disabled) return index
+      const item = results[index]!
+      if (!item.disabled && (!bookmarksOnly || bookmarksById.has(item.id))) return index
     }
     return -1
   }
@@ -1278,7 +1996,9 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        if (previewedLayer !== undefined) returnFromLayerPreview()
+        if (!purposeMenu.hidden) closePurposeMenu()
+        else if (!history.hidden) closeSearchHistory()
+        else if (previewedLayer !== undefined) returnFromLayerPreview()
         else if (arrangingPins) setArrangingPins(false)
         else if (managingPins) setManagingPins(false)
         else close()
@@ -1289,31 +2009,51 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
           dismiss,
           input,
           clear,
+          historyTrigger,
           all,
           pinned,
           recent,
           layers,
+          bookmarks,
           pinnedBlocks,
+          purposeTrigger,
           earlier,
           later,
           primary,
           secondary,
+          applyResultAction,
           filterInput,
+          reviewSelect,
+          startReview,
           back,
           more,
           pinSelected,
+          editShortcut,
           manage,
           arrange,
         ]
         const stops = (
-          previewedLayer !== undefined
-            ? [previousLayer, nextLayer, layerBack, layerConfirm]
-            : normalStops
+          !purposeMenu.hidden
+            ? [dismiss, ...purposeRows, purposeBack]
+            : !history.hidden
+              ? [dismiss, ...historyRows, historyBack, historyClear]
+              : previewedLayer !== undefined
+                ? [previousLayer, nextLayer, layerBack, bookmarkKeepSize, layerConfirm]
+                : normalStops
         ).filter((el) => el && !el.closest('[hidden]') && !el.matches(':disabled'))
         const from = event.shiftKey ? stops[0] : stops.at(-1)
         if (doc.activeElement === from) {
           event.preventDefault()
           ;(event.shiftKey ? stops.at(-1) : stops[0])?.focus()
+        }
+        return
+      }
+      if (!history.hidden || !purposeMenu.hidden) {
+        const menuRows = purposeMenu.hidden ? historyRows : purposeRows
+        const index = menuRows.indexOf(event.target as HTMLButtonElement)
+        if (index >= 0 && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+          event.preventDefault()
+          menuRows[index + (event.key === 'ArrowUp' ? -1 : 1)]?.focus()
         }
         return
       }
@@ -1362,12 +2102,36 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
         !event.shiftKey
       ) {
         const id = results[selected]?.id
-        if (scope === 'layers' && layerSearch?.preview && id !== undefined) {
+        if (id !== undefined && canPreviewLocation(id)) {
           event.preventDefault()
           if (!event.repeat) openLayerPreview(id)
         } else if (!pinSelected.hidden && !pinSelected.disabled) {
           event.preventDefault()
           if (!event.repeat) toggleSelectedPin()
+        } else if (
+          isCommandScope() &&
+          runSecondary &&
+          !managingPins &&
+          !arrangingPins &&
+          id !== undefined
+        ) {
+          event.preventDefault()
+          if (!event.repeat) activate(id, true)
+        }
+        return
+      }
+      if (
+        event.target === input &&
+        event.key === 'Enter' &&
+        event.shiftKey &&
+        !event.altKey &&
+        !event.metaKey &&
+        !event.ctrlKey
+      ) {
+        const id = results[selected]?.id
+        if (id !== undefined && bookmarkLocation(id)?.hasSavedViewport) {
+          event.preventDefault()
+          if (!event.repeat) activate(id, false, true)
         }
         return
       }
@@ -1411,7 +2175,10 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
   more.addEventListener('click', () => turnPage(1), { signal })
   all.addEventListener('click', () => setScope('all'), { signal })
   layers.addEventListener('click', () => setScope('layers'), { signal })
+  bookmarks.addEventListener('click', () => setScope('bookmarks'), { signal })
   pinnedBlocks.addEventListener('click', () => setScope('pinned-blocks'), { signal })
+  purposeTrigger.addEventListener('click', openPurposeMenu, { signal })
+  purposeBack.addEventListener('click', closePurposeMenu, { signal })
   filterInput?.addEventListener(
     'change',
     () => {
@@ -1423,11 +2190,62 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     },
     { signal },
   )
+  reviewSelect.addEventListener(
+    'change',
+    () => {
+      const option = reviewOptions.find(({ value }) => value === reviewSelect.value)
+      if (!option || !canInteract() || reviewControls.hidden) return
+      reviewFilter = option.value
+      searchChanged = true
+      choiceUnavailable = false
+      layerPreviewUnavailable = false
+      initialResultId = results[selected]?.id
+      render()
+    },
+    { signal },
+  )
+  startReview.addEventListener(
+    'click',
+    () => {
+      if (!canInteract() || reviewControls.hidden || startReview.hidden || startReview.disabled)
+        return
+      initialResultId = results[selected]?.id
+      render()
+      const ids = results.filter((item) => !item.disabled).map(({ id }) => id)
+      const first = results[selected]?.id ?? ids[0]
+      if (!first) return
+      activatedResultId = first
+      close()
+      if (mount.isConnected && !mount.closest('[inert],[hidden]'))
+        bookmarkSearch?.startReview?.(ids, first, query)
+    },
+    { signal },
+  )
   recent.addEventListener('click', () => setScope('recent'), { signal })
   pinSelected.addEventListener('click', toggleSelectedPin, { signal })
+  editShortcut.addEventListener(
+    'click',
+    () => {
+      const item = results[selected]
+      if (!canInteract() || editShortcut.hidden || scope === 'layers' || !item || !shortcutEditor)
+        return
+      const selection = { query, scope, category, resultId: item.id }
+      close()
+      shortcutEditor.open(selection)
+    },
+    { signal },
+  )
   previousLayer.addEventListener('click', () => stepLayerPreview(-1), { signal })
   nextLayer.addEventListener('click', () => stepLayerPreview(1), { signal })
   layerBack.addEventListener('click', returnFromLayerPreview, { signal })
+  bookmarkKeepSize.addEventListener(
+    'click',
+    () => {
+      if (previewedLayer !== undefined && !bookmarkKeepSize.hidden)
+        activate(previewedLayer, false, true)
+    },
+    { signal },
+  )
   layerConfirm.addEventListener(
     'click',
     () => {
@@ -1435,14 +2253,19 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     },
     { signal },
   )
-  function setAction(next: boolean, event: MouseEvent) {
-    if (scope === 'layers') useLayerPreview = next
-    else useSecondary = next
+  function setAction(next: boolean | 'result', event: MouseEvent) {
+    if (scope === 'layers') useLayerPreview = next === true
+    else if (bookmarksById.has(results[selected]?.id ?? '')) useBookmarkPreview = next === true
+    else {
+      useSecondary = next === true
+      useResultAction = next === 'result'
+    }
     updateAction()
     if (event.detail === 0) input.focus({ preventScroll: true })
   }
   primary?.addEventListener('click', (event) => setAction(false, event), { signal })
   secondary?.addEventListener('click', (event) => setAction(true, event), { signal })
+  applyResultAction?.addEventListener('click', (event) => setAction('result', event), { signal })
   pinned.addEventListener('click', () => setScope('pinned'), { signal })
   arrange.addEventListener('click', () => setArrangingPins(!arrangingPins), { signal })
   earlier.addEventListener('click', () => movePin(-1, earlier), { signal })
@@ -1468,12 +2291,28 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     { signal },
   )
   dismiss.addEventListener('click', close, { signal })
+  historyTrigger.setAttribute('aria-expanded', 'false')
+  historyTrigger.addEventListener('click', openSearchHistory, { signal })
+  historyBack.addEventListener('click', closeSearchHistory, { signal })
+  historyClear.addEventListener(
+    'click',
+    () => {
+      opts.searchHistory?.clear()
+      searchChanged = false
+      closeSearchHistory()
+      render()
+      status.textContent = t('history_cleared')
+    },
+    { signal },
+  )
   dialog.addEventListener(
     'cancel',
     (event) => {
       event.preventDefault()
       if (composing || imeTimer !== undefined) return
-      if (previewedLayer !== undefined) returnFromLayerPreview()
+      if (!purposeMenu.hidden) closePurposeMenu()
+      else if (!history.hidden) closeSearchHistory()
+      else if (previewedLayer !== undefined) returnFromLayerPreview()
       else close()
     },
     { signal },
@@ -1501,11 +2340,15 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
     },
     { signal, capture: true, passive: true },
   )
-  const stopLocale = subscribeLocale(i18n, refresh)
+  const stopLocale = subscribeLocale(i18n, () => refresh())
   fit()
   refresh()
   dialog.showModal()
   if (opts.initialResultId) select(selected, true)
+  if (opts.initialStatus) {
+    status.removeAttribute('data-prerequisite-announcement')
+    status.textContent = opts.initialStatus
+  }
   input.focus({ preventScroll: true })
   return {
     close,
@@ -1514,6 +2357,7 @@ export function openCommandPalette(opts: CommandPaletteOptions): {
       query: arrangingPins ? previousOrderQuery : query,
       resultIds: results.filter((item) => !item.disabled).map((item) => item.id),
       ...(scope === 'pinned-blocks' && { scope }),
+      ...(hasCategoryFilter() && category && { category }),
     }),
   }
 }

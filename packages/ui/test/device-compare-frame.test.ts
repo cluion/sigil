@@ -240,7 +240,7 @@ describe('device comparison snapshot', () => {
     expect(original.dataset.sigilHidden).toBe('1')
   })
 
-  it('keeps nested browsing contexts, form actions and host scripts out of the copy', () => {
+  it('keeps form semantics for layout without exposing form actions or editable controls', () => {
     const root: ComponentNode = { id: 'module', type: 'section' }
     const source = createSource(root)
     const doc = source.contentDocument!
@@ -249,13 +249,49 @@ describe('device comparison snapshot', () => {
     nested.title = 'Map'
     const form = doc.createElement('form')
     form.action = '/checkout'
+    const checkbox = doc.createElement('input')
+    checkbox.id = 'subscribe'
+    checkbox.name = 'subscribe'
+    checkbox.type = 'checkbox'
+    checkbox.autofocus = true
+    const label = doc.createElement('label')
+    label.htmlFor = checkbox.id
+    label.textContent = 'Receive workshop updates'
+    const secret = doc.createElement('input')
+    secret.type = 'password'
+    secret.defaultValue = 'sample-password'
+    const disabled = doc.createElement('select')
+    disabled.disabled = true
+    form.append(checkbox, label, secret, disabled)
     const script = doc.createElement('script')
     script.type = 'application/json'
     script.textContent = '{}'
     node.append(nested, form, script)
     const preview = compare(root, source)
-    expect(preview.frame.contentDocument!.body.querySelector('iframe,form,script')).toBeNull()
-    expect(preview.frame.contentDocument!.body.textContent).toContain('Map')
+    const rendered = preview.frame.contentDocument!
+    expect(rendered.querySelector('iframe,script')).toBeNull()
+    expect(rendered.body.textContent).toContain('Map')
+    expect(preview.frame.getAttribute('sandbox')).toBe('allow-same-origin')
+    const copiedForm = rendered.querySelector('form')!
+    expect(copiedForm).not.toBeNull()
+    expect(copiedForm.hasAttribute('action')).toBe(false)
+    const copy = copiedForm.querySelector<HTMLInputElement>('#subscribe')!
+    expect(copy.name).toBe('subscribe')
+    expect(copy.disabled).toBe(false)
+    expect(copy.tabIndex).toBe(-1)
+    expect(copy.autofocus).toBe(false)
+    expect(copy.labels?.[0]?.textContent).toBe(label.textContent)
+    copy.labels?.[0]?.click()
+    copy.click()
+    expect(copy.checked).toBe(false)
+    expect(copy.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true }))).toBe(
+      false,
+    )
+    expect(copiedForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))).toBe(
+      false,
+    )
+    expect(copiedForm.querySelector<HTMLInputElement>('input[type=password]')?.value).toBe('')
+    expect(copiedForm.querySelector('select')?.disabled).toBe(true)
     expect(preview.reveal('missing')).toBe(false)
     preview.destroy()
     expect(preview.frame.isConnected).toBe(false)

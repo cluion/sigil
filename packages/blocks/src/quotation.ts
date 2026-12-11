@@ -1,4 +1,9 @@
-import { createId, isLinkDestination, type ComponentNode } from '@cluion/sigil-core'
+import {
+  cloneWithNewIds,
+  createId,
+  isLinkDestination,
+  type ComponentNode,
+} from '@cluion/sigil-core'
 import type { BlockDefinition } from './index.js'
 
 export interface QuotationBlockOptions {
@@ -136,4 +141,5 @@ export const quotationBlockDef: BlockDefinition = {
   ],
   preview: blockQuotation,
   create: blockQuotation,
+  createFromTemplate: cloneWithNewIds,
 }

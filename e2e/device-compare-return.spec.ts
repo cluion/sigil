@@ -1832,6 +1832,107 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('分享尺寸文字可保留欄位順序與自動高度，套用前可核對', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const label = (en: string, zh: string) => (touch ? en : zh)
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', {
+          configurable: true,
+          value: {
+            async writeText(value: string) {
+              if (document.documentElement.hasAttribute('data-clipboard-denied'))
+                throw Error('denied')
+              document.documentElement.setAttribute('data-copied-size', value)
+            },
+          },
+        })
+      })
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/activity/')
+      await use(button(page, label('Preview', '預覽')))
+      await use(button(page, label('Compare devices', '比較裝置')))
+      const comparison = compare(page)
+      await expect(comparison.locator('iframe')).toHaveCount(2)
+      const sizes = () =>
+        comparison.locator('iframe').evaluateAll((elements) =>
+          elements.map((element) => {
+            const win = (element as HTMLIFrameElement).contentWindow!
+            return [win.innerWidth, win.innerHeight]
+          }),
+        )
+      const before = await sizes()
+      const modal = page.getByRole('dialog', {
+        name: label('Comparison size pairs', '比較尺寸組合'),
+        exact: true,
+      })
+      const open = button(comparison, label('Size pairs', '尺寸組合'))
+      const disclosure = modal
+        .locator('summary')
+        .filter({ hasText: label('Size text', '尺寸文字') })
+      const text = modal.getByRole('textbox', { name: label('Sizes as text', '尺寸文字') })
+      const fill = button(modal, label('Fill size fields', '填入欄位'))
+      const copy = button(modal, label('Copy text', '複製文字'))
+      const apply = button(modal, label('Apply sizes', '套用尺寸'))
+      const firstWidth = modal.getByRole('spinbutton', {
+        name: label('First width (px)', '第一欄寬度 (px)'),
+      })
+      const firstHeight = modal.getByRole('spinbutton', {
+        name: label('First height (px)', '第一欄高度 (px)'),
+      })
+      const secondHeight = modal.getByRole('spinbutton', {
+        name: label('Second height (px)', '第二欄高度 (px)'),
+      })
+
+      await use(open)
+      await use(disclosure)
+      await expect(text).toHaveValue(`${before[0]![0]} px / ${before[1]![0]} px`)
+      await text.fill('768 / 412x0')
+      await use(fill)
+      await expect(text).toHaveAttribute('aria-invalid', 'true')
+      await expect(text).toBeFocused()
+      await expect(firstWidth).toHaveValue(String(before[0]![0]))
+      await text.fill('７６８px ／ 412x915')
+      await use(fill)
+      await expect(text).toBeHidden()
+      await expect(firstWidth).toHaveValue('768')
+      await expect(firstHeight).toHaveValue('')
+      await expect(secondHeight).toHaveValue('915')
+      await expect(apply).toBeFocused()
+      expect(await sizes()).toEqual(before)
+      await use(apply)
+      await expect.poll(async () => (await sizes()).map(([width]) => width)).toEqual([768, 412])
+      await expect.poll(async () => (await sizes())[1]?.[1]).toBe(915)
+
+      const shared = '768 px / 412 × 915 px'
+      await use(open)
+      await use(disclosure)
+      await expect(text).toHaveValue(shared)
+      await use(copy)
+      await expect(page.locator('html')).toHaveAttribute('data-copied-size', shared)
+      await expect(
+        modal.getByText(label('Copied both preview sizes.', '已複製兩欄尺寸。')),
+      ).toBeVisible()
+      if (touch && info.project.name === 'chromium') {
+        expect(await modal.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({
+          path: info.outputPath('share-size-pair-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await page.evaluate(() => document.documentElement.setAttribute('data-clipboard-denied', ''))
+      await use(copy)
+      await expect(text).toBeFocused()
+      await expect
+        .poll(() =>
+          text.evaluate((input: HTMLInputElement) => [input.selectionStart, input.selectionEnd]),
+        )
+        .toEqual([0, shared.length])
+      await expect(
+        modal.getByText(label('Copy the selected sizes manually.', '請手動複製已選取的尺寸文字。')),
+      ).toBeVisible()
+      expect(errors).toEqual([])
+    })
+
     test('儲存相同寬度的不同高度，編輯後可從預設重開', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
@@ -2370,6 +2471,7 @@ for (const touch of [false, true]) {
       await use(button(comparison, touch ? 'Close' : '關閉'))
       await use(launch)
       await sizes(1024, 375)
+      await expect(pairButton).toBeEnabled()
       await use(pairButton)
       await expect(recent.getByRole('button')).toHaveCount(2)
       await expect(recent.getByRole('button').first()).toHaveAccessibleName(/768 px \/ 390 px/)
@@ -2379,7 +2481,9 @@ for (const touch of [false, true]) {
       await page.reload()
       await use(button(page, touch ? 'Preview' : '預覽'))
       await use(launch)
+      await expect(pairButton).toBeEnabled()
       await use(pairButton)
+      await expect(pairs).toBeVisible()
       await expect(recent).toBeHidden()
       await expect(apply(pairs, 480, 481)).toBeVisible()
       expect(errors).toEqual([])

@@ -18,10 +18,11 @@ const styles = `
 .sigil-layer-names-dialog {
   --names-bg:var(--sigil-color-surface,#fff); --names-muted:var(--sigil-color-muted,#475569); --names-danger:var(--sigil-color-danger,#b42318);
   box-sizing:border-box; width:min(28rem,calc(100% - 24px)); max-height:calc(100dvh - 24px);
-  overflow:auto; padding:16px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:12px;
+  overflow:hidden; padding:0; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:12px;
   color:var(--sigil-color-text,#0f172a); background:var(--names-bg);
   font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif); box-shadow:0 16px 56px #0f172a35;
 }
+.sigil-layer-names-dialog[open] {display:flex;flex-direction:column;}
 .sigil-layer-names-dialog[data-pasting] {width:min(34rem,calc(100% - 24px));}
 .sigil-layer-names-dialog.sigil-theme-dark {
   --names-bg:var(--sigil-color-surface,#1e293b);
@@ -30,9 +31,16 @@ const styles = `
 }
 .sigil-layer-names-dialog::backdrop { background:#0f172a70; }
 .sigil-layer-names-dialog [hidden] { display:none; }
-.sigil-layer-names-dialog form { display:grid; gap:12px; }
+.sigil-layer-names-dialog form {display:flex;flex-direction:column;min-block-size:0;}
+.sigil-layer-names-body {
+  display:flex;flex-direction:column;gap:12px;min-block-size:0;padding:12px 16px;
+  overflow:auto;overscroll-behavior:contain;scroll-padding-block:8px;
+}
+.sigil-layer-names-body > * {flex:none;}
 .sigil-layer-names-dialog :is(h2,p,ol) { margin:0; overflow-wrap:anywhere; }
-.sigil-layer-names-dialog h2 { font-size:1.125rem; }
+.sigil-layer-names-dialog h2 {
+  flex:none;padding:12px 16px;border-block-end:1px solid var(--sigil-color-border,#cbd5e1);font-size:1.125rem;
+}
 .sigil-layer-names-fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
 .sigil-layer-names-dialog label { display:grid; gap:4px; font-weight:600; }
 .sigil-layer-names-dialog :is(input,select,textarea,button) {
@@ -52,18 +60,24 @@ const styles = `
 .sigil-layer-names-preview li { padding:4px 0; }
 .sigil-layer-names-preview :is(span,small) { color:var(--names-muted); }
 .sigil-layer-names-preview small {display:block;}
+.sigil-layer-names-review {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;}
+.sigil-layer-names-review [aria-pressed=true] {
+  background:var(--sigil-color-accent-soft,#eef2ff); color:var(--sigil-color-accent-hover,#4338ca);
+}
+.sigil-layer-names-dialog .sigil-layer-name-option {
+  display:flex;align-items:center;gap:8px;min-inline-size:0;font-weight:400;
+}
+.sigil-layer-name-option:has(input:not([hidden])) {cursor:pointer;}
+.sigil-layer-name-option input[type=checkbox] {
+  flex:none;inline-size:1.125rem;block-size:1.125rem;min-block-size:0;margin:0;accent-color:var(--sigil-color-accent,#4338ca);
+}
+.sigil-layer-name-option > span {min-inline-size:0;color:inherit;}
+.sigil-layer-names-preview [data-keep-name] strong {color:var(--names-muted);font-weight:400;text-decoration:line-through;}
 .sigil-layer-names-pages {display:flex;align-items:center;justify-content:space-between;gap:8px;}
 .sigil-layer-names-pages p {text-align:center;font-variant-numeric:tabular-nums;}
-.sigil-layer-names-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px; }
-.sigil-layer-names-dialog[data-search-matches] {scroll-padding-block:3.75rem 4.75rem;}
-.sigil-layer-names-dialog[data-search-matches] :is(h2,.sigil-layer-names-actions) {
-  position:sticky; z-index:1; background:var(--names-bg);
-}
-.sigil-layer-names-dialog[data-search-matches] h2 {
-  inset-block-start:-16px; margin-block-start:-16px; padding-block:16px 6px;
-}
-.sigil-layer-names-dialog[data-search-matches] .sigil-layer-names-actions {
-  inset-block-end:-16px; margin-block-end:-16px; padding-block:6px 16px;
+.sigil-layer-names-actions {
+  display:flex;flex:none;flex-wrap:wrap;justify-content:flex-end;gap:8px;
+  padding:10px 16px;border-block-start:1px solid var(--sigil-color-border,#cbd5e1);
 }
 .sigil-layer-names-dialog button[type=submit]:not(:disabled) {
   background:var(--sigil-color-accent,#4338ca); color:var(--sigil-color-on-accent,#fff); border-color:transparent;
@@ -72,6 +86,7 @@ const styles = `
 @media (pointer:coarse),(max-width:480px) {
   .sigil-layer-names-dialog :is(input,select,textarea,button) { min-height:44px; }
   .sigil-layer-names-dialog :is(input,select,textarea) { font-size:16px; }
+  .sigil-layer-name-option:has(input:not([hidden])) {min-block-size:44px;}
 }
 `
 
@@ -96,12 +111,13 @@ export function openLayerNamesDialog(
   const doc = trigger.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-layer-names-dialog'
-  dialog.toggleAttribute('data-search-matches', !!search)
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   const style = doc.createElement('style')
   style.textContent = styles
   const form = doc.createElement('form')
   form.noValidate = true
+  const body = doc.createElement('div')
+  body.className = 'sigil-layer-names-body'
   const title = doc.createElement('h2')
   title.id = 'sigil-layer-names-' + createId()
   dialog.setAttribute('aria-labelledby', title.id)
@@ -171,8 +187,16 @@ export function openLayerNamesDialog(
     return { label, caption }
   }
   const preview = doc.createElement('ol')
+  preview.id = title.id + '-preview'
   preview.className = 'sigil-layer-names-preview'
   preview.tabIndex = 0
+  const reviewTools = doc.createElement('div')
+  reviewTools.className = 'sigil-layer-names-review'
+  const reviewHint = doc.createElement('p')
+  const showKept = doc.createElement('button')
+  showKept.type = 'button'
+  showKept.setAttribute('aria-controls', preview.id)
+  reviewTools.append(reviewHint, showKept)
   const pages = doc.createElement('div')
   pages.className = 'sigil-layer-names-pages'
   const previousPage = doc.createElement('button')
@@ -194,32 +218,43 @@ export function openLayerNamesDialog(
   const apply = doc.createElement('button')
   apply.type = 'submit'
   actions.append(cancel, apply)
-  form.append(
-    title,
+  body.append(
     scope,
     methodField.label,
     help,
     numberingFields,
     replacementFields,
     pasteField.label,
+    reviewTools,
     preview,
     pages,
     status,
-    actions,
   )
+  form.append(title, body, actions)
   dialog.append(style, form)
 
-  const previewRows = members.slice(0, PREVIEW_PAGE_SIZE).map(() => {
+  const memberOrder = new Map(members.map(({ id }, index) => [id, index + 1]))
+  const previewRows = members.slice(0, PREVIEW_PAGE_SIZE).map((_, index) => {
     const row = doc.createElement('li')
+    const option = doc.createElement('label')
+    option.className = 'sigil-layer-name-option'
+    const include = doc.createElement('input')
+    include.type = 'checkbox'
+    const summary = doc.createElement('span')
     const before = doc.createElement('span')
     const arrow = doc.createElement('span')
     arrow.textContent = ' → '
     const after = doc.createElement('strong')
     const detail = doc.createElement('small')
-    row.append(before, arrow, after, detail)
+    detail.id = preview.id + '-context-' + index
+    summary.append(before, arrow, after, detail)
+    option.append(include, summary)
+    row.append(option)
     preview.append(row)
-    return { row, before, arrow, after, detail }
+    return { row, include, before, arrow, after, detail }
   })
+  const keepNames = new Set<string>()
+  let keptOnly = false
   let page = 0
   const sourceContext = createTransferSourceContext(richText)
   const displayNames = new Map<string, string>()
@@ -362,18 +397,35 @@ export function openLayerNamesDialog(
         )
   }
 
-  function renderPreview(changes: Map<ComponentNode, string>, pasting: boolean) {
+  function renderPreview(
+    changes: Map<ComponentNode, string>,
+    kept: ComponentNode[],
+    pasting: boolean,
+  ) {
+    if (!changes.size) keptOnly = false
+    reviewTools.hidden = !changes.size
+    reviewHint.textContent =
+      keptOnly && !kept.length
+        ? text('no_kept', '目前沒有保留原名的圖層', 'No layers are keeping their names')
+        : text('include_help', '勾選要更名的圖層', 'Select the layers to rename')
+    showKept.hidden = !kept.length && !keptOnly
+    showKept.setAttribute('aria-pressed', String(keptOnly))
+    showKept.textContent = text(
+      'only_kept',
+      '只看保留原名（{count}）',
+      'Only kept names ({count})',
+    ).replace('{count}', String(kept.length))
     const showAll = !stale && (pasting || (search && !changes.size))
-    const items = showAll ? members : [...changes.keys()]
+    const items = keptOnly ? kept : showAll ? members : [...changes.keys()]
     const lastPage = Math.max(0, Math.ceil(items.length / PREVIEW_PAGE_SIZE) - 1)
     page = Math.min(page, lastPage)
     const offset = page * PREVIEW_PAGE_SIZE
     preview.hidden = !items.length
-    preview.start = offset + 1
-    for (const [index, { row, before, arrow, after, detail }] of previewRows.entries()) {
+    for (const [index, { row, include, before, arrow, after, detail }] of previewRows.entries()) {
       const node = items[offset + index]
       row.hidden = !node
       if (!node) continue
+      row.value = memberOrder.get(node.id)!
       const oldName = displayName(node)
       const newName = changes.get(node)
       const excerpt = pasting || search ? sourceContext(node, oldName)[0] : undefined
@@ -381,6 +433,16 @@ export function openLayerNamesDialog(
       const location = [search?.paths.get(node.id), htmlId && '#' + htmlId, excerpt]
         .filter(Boolean)
         .join(' · ')
+      include.value = node.id
+      include.hidden = newName === undefined
+      include.checked = !keepNames.has(node.id)
+      row.toggleAttribute('data-keep-name', newName !== undefined && !include.checked)
+      include.setAttribute(
+        'aria-label',
+        text('include_name', '更名「{name}」', 'Rename “{name}”').replace('{name}', () => oldName),
+      )
+      if (location) include.setAttribute('aria-describedby', detail.id)
+      else include.removeAttribute('aria-describedby')
       before.textContent = oldName
       arrow.hidden = after.hidden = newName === undefined
       after.textContent = newName ?? ''
@@ -442,7 +504,9 @@ export function openLayerNamesDialog(
         : pasting
           ? reviewPastedNames(changes)
           : reviewNumbering(changes)
-    renderPreview(changes, pasting)
+    const kept = [...changes.keys()].filter(({ id }) => keepNames.has(id))
+    renderPreview(changes, kept, pasting)
+    for (const node of kept) changes.delete(node)
     if (failed && !stale)
       message = text('failure', '無法套用名稱，請重試。', 'Could not apply the names. Try again.')
     else if (changes.size) {
@@ -454,6 +518,17 @@ export function openLayerNamesDialog(
               '將更新 {count} 個圖層名稱。',
               '{count} layer names will change.',
             ).replace('{count}', String(changes.size))
+    }
+    if (kept.length) {
+      const keptSummary =
+        kept.length === 1
+          ? text('kept_one', '1 個圖層保留原名。', '1 layer will keep its name.')
+          : text(
+              'kept_count',
+              '{count} 個圖層保留原名。',
+              '{count} layers will keep their names.',
+            ).replace('{count}', String(kept.length))
+      message = [message, keptSummary].filter(Boolean).join(' ')
     }
     if (status.textContent !== message) status.textContent = message
     apply.disabled = !changes.size
@@ -544,9 +619,26 @@ export function openLayerNamesDialog(
   }
 
   form.addEventListener('input', (event) => {
-    if (event.target === method) page = 0
+    if (event.target === method) {
+      keptOnly = false
+      page = 0
+    }
+    const toggled = previewRows.find(({ include }) => include === event.target)
+    if (toggled) {
+      const { include } = toggled
+      if (include.checked) keepNames.delete(include.value)
+      else keepNames.add(include.value)
+    }
     failed = false
     review()
+    if (toggled?.row.hidden) showKept.focus({ preventScroll: true })
+  })
+  showKept.addEventListener('click', () => {
+    keptOnly = !keptOnly
+    page = 0
+    review()
+    preview.scrollTop = 0
+    if (showKept.hidden) preview.focus()
   })
   for (const [button, step] of [
     [previousPage, -1],

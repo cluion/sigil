@@ -1,5 +1,14 @@
 import type { DataTableDraft } from './data-table-model.js'
 
+export function previewBlankDataTableRows(draft: DataTableDraft) {
+  const candidates = draft.rows.flatMap((row, index) =>
+    row.cells.every((value) => !value.trim()) ? [{ row: index }] : [],
+  )
+  const keepsFirst = candidates.length > 0 && candidates.length === draft.rows.length
+  if (keepsFirst) candidates.shift()
+  return { candidates, keepsFirst }
+}
+
 export function previewDuplicateDataTableRows(
   draft: DataTableDraft,
   columns: readonly number[],

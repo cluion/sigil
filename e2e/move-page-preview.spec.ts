@@ -232,6 +232,61 @@ test('Studio 可在單一副本設定中取消、還原文案及直接建立副�
   expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
 })
 
+test('Studio 可指定整張卡片的副本份數、預覽各份錨點並一次復原', async ({ page }) => {
+  const errors = await openStudioTransfer(page)
+  const row = page.getByRole('treeitem', { name: '報名資料', exact: true })
+  await row.press('Shift+F10')
+  await page.getByRole('menuitem', { name: '複製到指定位置', exact: true }).press('Enter')
+  const dialog = page.getByRole('dialog', { name: '複製到指定位置', exact: true })
+  const copies = dialog.getByRole('spinbutton', { name: '副本份數' })
+  await expect(copies).toHaveValue('1')
+  await dialog
+    .getByRole('combobox', { name: '目的地', exact: true })
+    .selectOption('transfer-target')
+  for (const invalid of ['0', '2.5', '21', '']) {
+    await copies.fill(invalid)
+    await expect(copies).toHaveAttribute('aria-invalid', 'true')
+    await expect(copies).toHaveAccessibleDescription('請輸入 1 到 20 的整數。')
+    await expect(button(dialog, '建立副本')).toBeDisabled()
+    await expect(button(dialog, '預覽版面')).toBeHidden()
+  }
+  await copies.fill('2')
+  await expect(copies).toHaveAttribute('aria-invalid', 'false')
+  await dialog.getByRole('radio', { name: '移動', exact: true }).check()
+  const move = page.getByRole('dialog', { name: '移動元件', exact: true })
+  await expect(move.getByRole('spinbutton', { name: '副本份數' })).toBeHidden()
+  await move.getByRole('radio', { name: '建立副本', exact: true }).check()
+  await expect(copies).toHaveValue('2')
+  await button(dialog, '預覽版面').press('Enter')
+
+  const read = () =>
+    preview(dialog).evaluate((frame: HTMLIFrameElement) =>
+      Array.from(frame.contentDocument?.querySelectorAll('#arrival > section') ?? [], (card) => ({
+        anchor: card.querySelector('h2')?.id,
+        link: card.querySelector('[data-preview-link]')?.textContent,
+      })),
+    )
+  await expect.poll(read).toEqual([
+    { anchor: 'workshop-guide-copy', link: '查看報到' },
+    { anchor: 'workshop-guide-copy-2', link: '查看報到' },
+  ])
+  await expect(canvas(page).locator('#arrival > section')).toHaveCount(0)
+  await expect(button(dialog, '返回放置設定')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(copies).toHaveValue('2')
+  await button(dialog, '建立 2 份副本').press('Enter')
+  await expect(dialog).toBeHidden()
+  const cards = canvas(page).locator('#arrival > section')
+  await expect(cards).toHaveCount(2)
+  await expect(cards.nth(0).locator('a')).toHaveAttribute('href', '#workshop-guide-copy')
+  await expect(cards.nth(1).locator('a')).toHaveAttribute('href', '#workshop-guide-copy-2')
+  await expect(canvas(page).locator('#registration > a')).toHaveAttribute('href', '#workshop-guide')
+  await button(page, '復原').press('Enter')
+  await expect(cards).toHaveCount(0)
+  await expect(button(page, '復原')).toBeDisabled()
+  expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
+})
+
 test.describe('320 px placement preview', () => {
   test.use({ viewport: { width: 320, height: 780 }, hasTouch: true })
 
@@ -332,6 +387,85 @@ test.describe('320 px placement preview', () => {
     )
     await expect(copy).toHaveCount(0)
     await expect(canvas(page).locator('#arrival > a')).toHaveCount(0)
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
+  })
+
+  test('SDK repeats a sibling group with distinct anchors and commits the whole preview in one step', async ({
+    page,
+  }, info) => {
+    const errors = await openMobileTransfer(page)
+    await expect(canvas(page).locator('#workshop-guide')).toBeVisible()
+    await page.evaluate(() => {
+      const editor = (window as unknown as { __sigil: SigilEditor }).__sigil
+      editor.engine.update('station', { attributes: { id: 'workshop-guide-copy' } })
+    })
+    const before = await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+    )
+    await button(page, 'Search commands').tap()
+    const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+    await palette.getByRole('combobox').fill('Copy to')
+    await palette.getByRole('option', { name: 'Copy to', exact: true }).tap()
+    const dialog = page.getByRole('dialog', { name: 'Copy to', exact: true })
+    await button(dialog, 'Select siblings').tap()
+    await dialog.getByRole('checkbox', { name: /查看報到/ }).check()
+    await button(dialog, 'Select siblings').tap()
+    await button(dialog, 'Edit copy text').tap()
+    await dialog.getByRole('textbox', { name: '報到須知', exact: true }).fill('Afternoon check-in')
+    await button(dialog, 'Edit copy text').tap()
+    const copies = dialog.getByRole('spinbutton', { name: 'Number of copies' })
+    await copies.fill('3')
+    await expect(copies).toHaveAccessibleDescription(/2 per copy · 6 new components/)
+    await dialog
+      .getByRole('combobox', { name: 'Destination', exact: true })
+      .selectOption('transfer-target')
+    await dialog.getByRole('combobox', { name: 'Placement', exact: true }).selectOption('first')
+    await expect(dialog.getByRole('region', { name: 'Placement preview' })).toContainText(
+      'Insert copies (6)',
+    )
+    const action = button(dialog, 'Create 3 copies')
+    if (info.project.name === 'chromium') {
+      await copies.scrollIntoViewIfNeeded()
+      await page.screenshot({
+        path: info.outputPath('repeated-copy-settings.png'),
+        animations: 'disabled',
+      })
+    }
+    await button(dialog, 'Preview layout').tap()
+    const result = ['workshop-guide-copy-2', 'workshop-guide-copy-3', 'workshop-guide-copy-4']
+    await expect
+      .poll(() =>
+        preview(dialog).evaluate((frame: HTMLIFrameElement) =>
+          Array.from(frame.contentDocument?.querySelectorAll('#arrival > h2') ?? [], (heading) => [
+            heading.id,
+            heading.textContent,
+            heading.nextElementSibling?.matches('[data-preview-link]'),
+          ]),
+        ),
+      )
+      .toEqual(result.map((id) => [id, 'Afternoon check-in', true]))
+    await expect(canvas(page).locator('#arrival > h2')).toHaveCount(0)
+    await expect(action).toBeInViewport({ ratio: 0.99 })
+    await action.tap()
+    await expect(dialog).toBeHidden()
+    await expect(canvas(page).locator('#arrival > h2')).toHaveText(
+      result.map(() => 'Afternoon check-in'),
+    )
+    for (const id of result)
+      await expect(canvas(page).locator(`#arrival > #${id} + a`)).toHaveAttribute('href', '#' + id)
+    await expect(canvas(page).locator('#arrival > h3')).toHaveAttribute('id', 'workshop-guide-copy')
+    await expect(canvas(page).locator('#registration > a')).toHaveAttribute(
+      'href',
+      '#workshop-guide',
+    )
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+    )
+    await expect(canvas(page).locator('#arrival > h2')).toHaveCount(0)
+    expect(
+      await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+    ).toEqual(before)
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
     expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])
   })

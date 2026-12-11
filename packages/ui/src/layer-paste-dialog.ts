@@ -3,6 +3,7 @@ import {
   type ComponentNode,
   type Engine,
   type I18n,
+  type PageLinkCatalog,
   type ReactiveI18n,
   type ResponsiveDevice,
   type RichTextResolver,
@@ -28,9 +29,10 @@ import {
 } from './layer-clipboard.js'
 import {
   inspectLayerPasteLinks,
+  resolveLayerPasteLinkChoice,
   retargetLayerPasteLinks,
+  type LayerPasteLinkChoice,
   type LayerPasteLinkGroup,
-  type LayerPasteLinkTarget,
 } from './layer-paste-links.js'
 import {
   inspectLayerPasteReferences,
@@ -53,6 +55,7 @@ import {
 import { createMovePlacementPreview, movePlacementPreviewStyles } from './move-placement-preview.js'
 import { siblingText } from './move-source-picker.js'
 import { openPageIdReferenceDialog } from './page-id-reference-dialog.js'
+import { createPageLinkAction } from './page-link-picker.js'
 import type { PageIdReferenceIssue, PageIdReferenceReport } from './page-id-references.js'
 import type { SiblingTransferResult } from './sibling-transfer.js'
 import { createTransferDestinationContext } from './transfer-destination-context.js'
@@ -136,6 +139,8 @@ const styles = `
 .sigil-layer-paste-link-list li { display:grid; gap:4px; min-width:0; overflow-wrap:anywhere; }
 .sigil-layer-paste-link-list li + li { padding-block-start:8px; border-block-start:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-layer-paste-link-list small,.sigil-layer-paste-link-note { color:var(--move-muted); }
+.sigil-layer-paste-page-link { justify-self:start; }
+.sigil-layer-paste-link-changes { margin:0; padding-inline-start:1.3em; overflow-wrap:anywhere; }
 .sigil-layer-paste-references { display:grid; justify-items:start; gap:6px; }
 .sigil-layer-paste-references > p { color:var(--move-muted); }
 .sigil-layer-paste-reference-actions { display:flex; flex-wrap:wrap; gap:6px; }
@@ -156,6 +161,7 @@ export function openLayerPasteDialog(options: {
   recent?: readonly LayerClipboardSnapshot[]
   initialPlacement?: LayerPasteTarget
   i18n?: I18n
+  linkPages?: PageLinkCatalog
   richText?: Pick<RichTextResolver, 'supports'>
   getCanvasDocument?: () => Document | null
   getDevice?: () => ResponsiveDevice
@@ -215,6 +221,8 @@ export function openLayerPasteDialog(options: {
   linkReview.append(linkSummary, linkList)
   const layoutLinkNote = doc.createElement('p')
   layoutLinkNote.className = 'sigil-layer-paste-link-note'
+  const layoutLinkChanges = doc.createElement('ul')
+  layoutLinkChanges.className = 'sigil-layer-paste-link-changes'
   const referenceReview = doc.createElement('section')
   referenceReview.className = 'sigil-layer-paste-references'
   referenceReview.hidden = true
@@ -272,6 +280,7 @@ export function openLayerPasteDialog(options: {
     i18n,
     target.caption,
     reuseDestination,
+    (child, destination) => describeAnchor(child, destination).name,
   )
   const edge = field(position, 'position')
   const anchorQuery = field(searchAnchor, 'anchor-query')
@@ -334,7 +343,8 @@ export function openLayerPasteDialog(options: {
         count: number
       }
     | undefined
-  const linkChoices = new Map<string, LayerPasteLinkTarget>()
+  const linkChoices = new Map<string, LayerPasteLinkChoice>()
+  let linkPickerEvents: AbortController | undefined
   function readDestinations() {
     return acceptsFlowComponents(describedRoot, richText)
       ? describeDestinations(describedRoot, exclude, context, richText, i18n)
@@ -394,9 +404,17 @@ export function openLayerPasteDialog(options: {
   function updateLinkSummary() {
     let remaining = 0
     let changed = 0
+    const changes = doc.createDocumentFragment()
     for (const group of prepared?.groups ?? []) {
-      if (linkChoices.has(group.fragment)) changed += group.sources.length
-      else remaining += group.sources.length
+      const choice = linkChoices.get(group.fragment)
+      if (choice) {
+        changed += group.sources.length
+        const item = doc.createElement('li')
+        const href = doc.createElement('bdi')
+        href.textContent = 'pageHref' in choice ? choice.pageHref : choice.href
+        item.append('#' + group.fragment + ' → ', href)
+        changes.append(item)
+      } else remaining += group.sources.length
     }
     const pending = remaining
       ? translate('links_pending', '{n} 個頁內連結待核對', '{n} pasted links to review').replace(
@@ -415,6 +433,12 @@ export function openLayerPasteDialog(options: {
     linkReview.hidden = !remaining && !changed
     layoutLinkNote.textContent = linkSummary.textContent
     layoutLinkNote.hidden = linkReview.hidden
+    layoutLinkChanges.setAttribute(
+      'aria-label',
+      translate('link_changes', '連結新目的地', 'New link destinations'),
+    )
+    layoutLinkChanges.hidden = !changed
+    layoutLinkChanges.replaceChildren(changes)
     updateReferenceSummary()
   }
 
@@ -522,12 +546,15 @@ export function openLayerPasteDialog(options: {
   })
 
   function renderLinkReview() {
+    linkPickerEvents?.abort()
+    linkPickerEvents = undefined
     const focused = linkList.contains(doc.activeElement)
       ? (doc.activeElement as HTMLElement)
       : undefined
     const focusedFragment = focused?.dataset.linkFragment
     const rows = doc.createDocumentFragment()
     for (const group of prepared?.groups ?? []) {
+      const catalog = group.canReplace ? options.linkPages : undefined
       const row = doc.createElement('li')
       const title = doc.createElement('strong')
       title.textContent = '#' + group.fragment
@@ -564,7 +591,7 @@ export function openLayerPasteDialog(options: {
         .filter(Boolean)
         .join(' · ')
       row.append(title, issue)
-      if (group.targets.length) {
+      if (group.targets.length || catalog) {
         const choice = doc.createElement('select')
         choice.dataset.linkFragment = group.fragment
         choice.setAttribute(
@@ -579,18 +606,57 @@ export function openLayerPasteDialog(options: {
           option('', translate('link_keep', '保留原連結', 'Keep original link')),
           ...group.targets.map((target) => option(target.id, target.label + ' · ' + target.href)),
         )
-        choice.value = linkChoices.get(group.fragment)?.id ?? ''
-        choice.addEventListener('change', () => {
-          const target = group.targets.find(({ id }) => id === choice.value)
+        const pageOption = option(createId())
+        function showChoice() {
+          const selected = linkChoices.get(group.fragment)
+          if (selected && 'pageHref' in selected) {
+            pageOption.textContent = selected.pageHref
+            choice.append(pageOption)
+            choice.value = pageOption.value
+          } else {
+            pageOption.remove()
+            choice.value = selected?.id ?? ''
+          }
+        }
+        function changeChoice(target?: LayerPasteLinkChoice) {
           if (target) linkChoices.set(group.fragment, target)
           else linkChoices.delete(group.fragment)
+          showChoice()
           if (reason === 'link-choices-changed') {
             reason = undefined
             announce(false)
           }
           updateLinkSummary()
+        }
+        showChoice()
+        choice.addEventListener('change', () => {
+          if (choice.value !== pageOption.value)
+            changeChoice(group.targets.find(({ id }) => id === choice.value))
         })
         row.append(choice)
+        if (catalog) {
+          linkPickerEvents ??= new AbortController()
+          const pickPage = createPageLinkAction(
+            doc,
+            catalog,
+            i18n,
+            linkPickerEvents.signal,
+            (pageHref) => {
+              if (!prepared?.groups.includes(group)) return
+              const selected = resolveLayerPasteLinkChoice(group, { pageHref })
+              if (selected) {
+                changeChoice(selected)
+                choice.focus({ preventScroll: true })
+              }
+            },
+            trigger,
+          )
+          pickPage.classList.add('sigil-layer-paste-page-link')
+          title.id = 'sigil-paste-link-' + createId()
+          pickPage.setAttribute('aria-describedby', title.id)
+          pickPage.dataset.linkFragment = group.fragment
+          row.append(pickPage)
+        }
       } else {
         const unavailable = doc.createElement('small')
         unavailable.textContent = translate(
@@ -605,8 +671,11 @@ export function openLayerPasteDialog(options: {
     linkList.replaceChildren(rows)
     updateLinkSummary()
     if (focused) {
-      const matching = Array.from(linkList.querySelectorAll('select')).find(
-        (control) => control.dataset.linkFragment === focusedFragment,
+      const matching = Array.from(
+        linkList.querySelectorAll<HTMLElement>('[data-link-fragment]'),
+      ).find(
+        (control) =>
+          control.dataset.linkFragment === focusedFragment && control.tagName === focused.tagName,
       )
       ;(matching ?? (linkReview.hidden ? search : linkSummary)).focus({ preventScroll: true })
     }
@@ -639,9 +708,7 @@ export function openLayerPasteDialog(options: {
           prepared = { plan, groups, references: inspectLayerPasteReferences(plan, i18n, richText) }
           for (const [fragment, previous] of linkChoices) {
             const group = groups.find((entry) => entry.fragment === fragment)
-            const chosen = group?.targets.find(
-              ({ id, href }) => id === previous.id && href === previous.href,
-            )
+            const chosen = group && resolveLayerPasteLinkChoice(group, previous)
             if (chosen) linkChoices.set(fragment, chosen)
             else {
               linkChoices.delete(fragment)
@@ -762,7 +829,15 @@ export function openLayerPasteDialog(options: {
   }
   function render(
     preferred = destination.value,
-    { requireChoice = false, destinationChanged = false } = {},
+    {
+      requireChoice = false,
+      destinationChanged = false,
+      placement,
+    }: {
+      requireChoice?: boolean
+      destinationChanged?: boolean
+      placement?: LayerPastePlacement
+    } = {},
   ) {
     const matches = destinationMatches(described.targets, searchTerms(search.value))
     const keep = matches.some((item) => item.node.id === preferred)
@@ -775,6 +850,10 @@ export function openLayerPasteDialog(options: {
       destination.value = ''
     }
     if (destination.value !== preferred || destinationChanged) resetAnchor()
+    if (keep && placement) {
+      position.value = placement.edge
+      anchorId = 'anchorId' in placement ? placement.anchorId : ''
+    }
     destination.disabled = matches.length === 0
     if (!matches.length) reason = 'no-results'
     else if (requireChoice && !keep) reason = 'unavailable'
@@ -866,6 +945,7 @@ export function openLayerPasteDialog(options: {
     pagePreview?.destroy()
     pagePreview = undefined
     layoutLinkNote.remove()
+    layoutLinkChanges.remove()
     layoutReferenceNote.remove()
     layout.hidden = true
     settings.hidden = false
@@ -905,7 +985,7 @@ export function openLayerPasteDialog(options: {
         i18n,
         onBack: () => leaveLayout(),
       })
-      layout.append(layoutLinkNote, layoutReferenceNote)
+      layout.append(layoutLinkNote, layoutLinkChanges, layoutReferenceNote)
       scroll.scrollTop = 0
       pagePreview.focus()
     } catch {
@@ -919,6 +999,7 @@ export function openLayerPasteDialog(options: {
   function finish(result?: SiblingTransferResult) {
     if (closed) return
     closed = true
+    linkPickerEvents?.abort()
     referenceDialog?.close()
     pagePreview?.destroy()
     searchKeys.dispose()
@@ -977,15 +1058,16 @@ export function openLayerPasteDialog(options: {
     anchorLimit = anchorPageSize
     renderPosition(true)
   })
-  function reuseDestination(id: string) {
+  function reuseDestination(id: string, placement?: LayerPastePlacement) {
     if (closed || applying || searchKeys.isComposing()) return
     refreshDestinations()
-    if (closed || id === destination.value || !described.targets.some(({ node }) => node.id === id))
-      return
+    const target = described.targets.find(({ node }) => node.id === id)
+    if (closed || !target || (id === destination.value && !placement)) return
+    if (placement && layerPasteIndex(target.node.children ?? [], placement) === undefined) return
     search.value = ''
     reason = undefined
     destinationHistory.close()
-    render(id, { destinationChanged: true })
+    render(id, { destinationChanged: true, placement })
     position.focus()
   }
   copy.addEventListener('change', () => {
@@ -1041,6 +1123,7 @@ export function openLayerPasteDialog(options: {
     if (closed || confirm.disabled || !prepared || applying || searchKeys.isComposing()) return
     const { plan, groups } = prepared
     const targetId = plan.target.id
+    const placement = selectedPlacement()
     applying = true
     let result: SiblingTransferResult | null = null
     try {
@@ -1056,7 +1139,7 @@ export function openLayerPasteDialog(options: {
       applying = false
     }
     if (result) {
-      rememberTransferDestination(engine, targetId)
+      rememberTransferDestination(engine, targetId, placement)
       finish(result)
     } else announce(false)
   })

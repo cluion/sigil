@@ -4,6 +4,7 @@ import {
   type Engine,
   type HistoryEngine,
   type I18n,
+  type PageLinkCatalog,
   type ReactiveI18n,
   type ResponsiveDevice,
   type RichTextResolver,
@@ -11,6 +12,7 @@ import {
 import { subscribeLocale, uiText } from './i18n.js'
 import {
   applyLinkRepair,
+  canRetargetRepair,
   inspectLinkRepairs,
   linkRepairSourceDevices,
   type LinkRepairGroup,
@@ -21,11 +23,13 @@ import { pageDevices } from './component-path.js'
 import { pageLinkSearchKey } from './page-links.js'
 import { deviceLabel } from './style-device.js'
 import { createLinkRepairPreview } from './link-repair-preview.js'
+import { createPageLinkAction } from './page-link-picker.js'
 
 export interface LinkRepairDialogOptions {
   mount: HTMLElement
   engine: Engine
   i18n?: I18n
+  linkPages?: PageLinkCatalog
   richText?: Pick<RichTextResolver, 'supports'>
   canvasFrame?: HTMLIFrameElement
   getDevice?(): ResponsiveDevice
@@ -82,7 +86,7 @@ const copy = {
   noGroups: ['沒有符合的連結群組。', 'No matching link groups.'],
   placeholder: ['名稱、標題或錨點', 'Name, heading or anchor'],
   empty: ['沒有待修復的頁內連結。', 'No page links found to repair.'],
-  noTargets: ['找不到適用的目的區段。', 'No eligible destinations found.'],
+  noTargets: ['本頁沒有適用的目的區段。', 'No eligible destinations on this page.'],
   noMatches: ['沒有符合的目的區段。', 'No matching destinations.'],
   more: ['顯示更多', 'Show more'],
   back: ['返回', 'Back'],
@@ -110,6 +114,8 @@ const copy = {
     'Created {anchor} on this destination and kept the original addresses of {count}.',
   ],
   retargeted: ['已將 {count} 改為指向 {anchor}。', 'Updated {count} to point to {anchor}.'],
+  retargetPage: ['將 {count} 從 {old} 改用此網址。', 'Replace {old} with this address on {count}.'],
+  retargetedPage: ['已將 {count} 改用此網址。', 'Updated {count} to use this address.'],
   stale: [
     '頁面內容已變更。請重新核對來源與目的區段。',
     'The page changed. Review the sources and destination again.',
@@ -169,6 +175,7 @@ const styles = `
 .sigil-link-repair-list {display:grid;gap:6px;}
 .sigil-link-repair-dialog .sigil-link-repair-choice {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 12px;align-items:center;text-align:start;width:100%;padding:8px 10px;}
 .sigil-link-repair-choice:hover {border-color:var(--lr-accent);}
+.sigil-link-repair-page-picker {justify-self:start;}
 .sigil-link-repair-choice strong,.sigil-link-repair-choice small {min-width:0;overflow-wrap:anywhere;}
 .sigil-link-repair-choice small {grid-column:1/-1;color:var(--lr-muted);font-size:.86rem;}
 .sigil-link-repair-choice span:not([class]) {color:var(--lr-muted);font-size:.83rem;}
@@ -301,7 +308,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   let group: LinkRepairGroup | undefined
   let sourceIds: ReadonlySet<string> | undefined
   let matchingSourceIds: ReadonlySet<string> = new Set()
-  let target: LinkRepairTarget | undefined
+  let target: LinkRepairTarget | { mode: 'page'; href: string; label: string } | undefined
   let original: LinkRepairTarget | undefined
   let choices: readonly LinkRepairTarget[] = []
   let stage: Stage = 'groups'
@@ -351,6 +358,17 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     return el
   }
   const closeButton = button('close', () => finish('done'))
+  const pagePickerEvents = new AbortController()
+  const pagePicker =
+    opts.linkPages &&
+    createPageLinkAction(doc, opts.linkPages, i18n, pagePickerEvents.signal, (href, label) => {
+      if (stage !== 'targets' || !group || !canRetargetRepair(group, sourceIds) || !editable())
+        return
+      target = { mode: 'page', href, label }
+      changeStage('preview')
+      heading.focus()
+    })
+  pagePicker?.classList.add('sigil-link-repair-page-picker')
   const sourceReview = opts.canvasFrame && makeSourceReview(opts.canvasFrame)
   const resetGroupFilters = button('resetGroupFilters', () => {
     search.value = ''
@@ -397,6 +415,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     required,
     detail,
     showOriginal,
+    ...(pagePicker ? [pagePicker] : []),
     searchLabel,
     filters,
     filterStatus,
@@ -650,7 +669,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       empty.textContent = t(
         sourceIds?.size === 0
           ? 'noSourcesSelected'
-          : sourceIds && group?.sources.some((source) => source.locked && sourceIds?.has(source.id))
+          : group?.sources.some((source) => source.locked && (sourceIds?.has(source.id) ?? true))
             ? 'lockedSelection'
             : terms.length && choices.length
               ? 'noMatches'
@@ -807,13 +826,18 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       selectAllSources.indeterminate = !selectAllSources.checked && !!scopedSources.length
       if (!keepSourceRows) showSources()
     }
-    required.hidden = group?.reason !== 'hidden' || detail.hidden
+    required.hidden = group?.reason !== 'hidden' || detail.hidden || target?.mode === 'page'
     if (!required.hidden) {
       const devices = pageDevices.filter((device) =>
         scopedSources.some((source) => source.devices.includes(device)),
       )
       required.hidden = !devices.length
       required.textContent = t('required', { devices: deviceNames(devices) })
+    }
+    if (pagePicker) {
+      pagePicker.hidden = stage !== 'targets'
+      pagePicker.disabled =
+        !group || !engine.updateLinkDestinations || !canRetargetRepair(group, sourceIds)
     }
     showOriginal.hidden = stage !== 'targets' || original?.mode !== 'show-original'
     if (original?.mode === 'show-original') {
@@ -831,48 +855,59 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
       const name = doc.createElement('strong'),
         info = doc.createElement('small'),
         description = doc.createElement('p')
-      const values = {
-        anchor: '#' + target.anchor,
-        old: '#' + group.fragment,
-        count: countText(scopedSources.length),
-        devices: target.mode === 'show-original' ? deviceNames(target.showOn) : '',
-      }
-      name.textContent = target.label
-      info.textContent = [
-        target.context,
-        t(
+      if (target.mode === 'page') {
+        const address = doc.createElement('bdi')
+        name.textContent = target.label
+        address.textContent = target.href
+        description.textContent = t(stage === 'done' ? 'retargetedPage' : 'retargetPage', {
+          count: countText(scopedSources.length),
+          old: '#' + group.fragment,
+        })
+        preview.replaceChildren(name, address, description)
+      } else {
+        const values = {
+          anchor: '#' + target.anchor,
+          old: '#' + group.fragment,
+          count: countText(scopedSources.length),
+          devices: target.mode === 'show-original' ? deviceNames(target.showOn) : '',
+        }
+        name.textContent = target.label
+        info.textContent = [
+          target.context,
+          t(
+            target.mode === 'show-original'
+              ? 'visibility'
+              : target.mode === 'retarget'
+                ? 'retarget'
+                : 'assign',
+            values,
+          ),
+        ]
+          .filter(Boolean)
+          .join(' · ')
+        description.textContent = t(
           target.mode === 'show-original'
-            ? 'visibility'
-            : target.mode === 'retarget'
-              ? 'retarget'
-              : 'assign',
-          values,
-        ),
-      ]
-        .filter(Boolean)
-        .join(' · ')
-      description.textContent = t(
-        target.mode === 'show-original'
-          ? stage === 'done'
-            ? 'shown'
-            : 'showDetail'
-          : target.mode === 'assign'
             ? stage === 'done'
-              ? 'assigned'
-              : 'assignDetail'
-            : target.mode === 'create-and-retarget'
+              ? 'shown'
+              : 'showDetail'
+            : target.mode === 'assign'
               ? stage === 'done'
-                ? 'createdAndRetargeted'
-                : 'createAndRetarget'
-              : stage === 'done'
-                ? 'retargeted'
-                : 'retargetDetail',
-        values,
-      )
-      preview.replaceChildren(name, info, description)
+                ? 'assigned'
+                : 'assignDetail'
+              : target.mode === 'create-and-retarget'
+                ? stage === 'done'
+                  ? 'createdAndRetargeted'
+                  : 'createAndRetarget'
+                : stage === 'done'
+                  ? 'retargeted'
+                  : 'retargetDetail',
+          values,
+        )
+        preview.replaceChildren(name, info, description)
+      }
     }
     destinationPreview?.show(
-      stage === 'preview' ? target : undefined,
+      stage === 'preview' && target?.mode !== 'page' ? target : undefined,
       group &&
         pageDevices.filter((device) =>
           scopedSources.some((source) => source.unavailableOn?.includes(device)),
@@ -886,10 +921,15 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
     if (stage === 'preview') {
       foot.append(
         button('back', () => {
-          const returningToOriginal = target?.mode === 'show-original'
+          const priorMode = target?.mode
           target = undefined
           changeStage('targets')
-          ;(returningToOriginal ? showOriginal : search).focus()
+          ;(priorMode === 'page'
+            ? pagePicker
+            : priorMode === 'show-original'
+              ? showOriginal
+              : search
+          )?.focus()
         }),
       )
       if (issue) foot.append(button('refresh', refresh))
@@ -991,6 +1031,7 @@ export function openLinkRepairDialog(opts: LinkRepairDialogOptions): { close(): 
   function finish(reason: 'done' | 'dismiss') {
     if (closed) return
     closed = true
+    pagePickerEvents.abort()
     unsub()
     unsubLocale()
     sourceReview?.destroy()

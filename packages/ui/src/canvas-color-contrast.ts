@@ -1,12 +1,22 @@
-import type { ComponentNode, I18n, ResponsiveDevice, SigilDoc } from '@cluion/sigil-core'
+import {
+  createId,
+  type ComponentNode,
+  type I18n,
+  type ResponsiveDevice,
+  type SigilDoc,
+} from '@cluion/sigil-core'
 import type { AppearancePreviewFeedback } from './canvas-appearance-controls.js'
 import { createDeviceCompareFrame } from './device-compare-frame.js'
 import { uiText } from './i18n.js'
+import { searchExcerpt } from './search-excerpt.js'
 import {
   createTextContrastReader,
   formatTextContrastRatio,
   isolatedTextContrast,
+  suggestCanvasBackgroundContrastColors,
+  suggestTextContrastColors,
   type TextContrastMeasurement,
+  type TextContrastPaint,
   type TextContrastReason,
 } from './text-contrast.js'
 
@@ -18,11 +28,18 @@ export interface CanvasColorContrastOptions {
   root: ComponentNode
   i18n?: I18n
   stylesheets?: SigilDoc['stylesheets']
-  projectedColor(): Pick<ComponentNode, 'style' | 'responsiveStyles'> | undefined
+  background?: true
+  projectedColor(value?: string): Pick<ComponentNode, 'style' | 'responsiveStyles'> | undefined
 }
 
 type Measured = Extract<TextContrastMeasurement, { kind: 'measured' }>
-type Summary = { weakest?: Measured; manual?: TextContrastReason }
+type Summary = {
+  measuredCount: number
+  weakest?: Measured
+  sample?: string
+  fill?: string
+  manual?: TextContrastReason
+}
 type State = Parameters<AppearancePreviewFeedback['refresh']>[0]
 
 const labels = {
@@ -43,6 +60,10 @@ const labels = {
   color: ['無法判讀色值', 'Color could not be measured'],
   overlap: ['有重疊內容', 'Overlapping content'],
   previewControl: ['請在實際畫布核對互動元件', 'Verify this control on the live canvas'],
+  suggest: ['試用達標色 {color}', 'Preview passing color {color}'],
+  suggestBackground: ['試用達標底色 {color}', 'Preview passing background {color}'],
+  inspect: ['檢查文字對比', 'Check text contrast'],
+  sample: ['文字「{text}」', 'Text “{text}”'],
 } as const
 
 function nextFrame(win: Window, signal: AbortSignal): Promise<void> {
@@ -58,7 +79,12 @@ function nextFrame(win: Window, signal: AbortSignal): Promise<void> {
   })
 }
 
-async function measure(target: Element, win: Window, signal: AbortSignal): Promise<Summary> {
+async function measure(
+  target: Element,
+  win: Window,
+  signal: AbortSignal,
+  onPaint?: (paint: TextContrastPaint) => void,
+): Promise<Summary> {
   const doc = target.ownerDocument
   const reader = createTextContrastReader(doc)
   let deadline = win.performance.now() + 5
@@ -70,17 +96,20 @@ async function measure(target: Element, win: Window, signal: AbortSignal): Promi
     }
   }
   const walker = doc.createTreeWalker(target, 4 /* SHOW_TEXT */)
-  const summary: Summary = {}
+  const summary: Summary = { measuredCount: 0 }
   for (let text = walker.nextNode(); text; text = walker.nextNode()) {
     signal.throwIfAborted()
-    const result = isolatedTextContrast(text as Text, reader.measure(text as Text))
+    const result = isolatedTextContrast(text as Text, reader.measure(text as Text, onPaint))
     if (result.kind === 'manual') summary.manual ??= result.reason
+    if (result.kind === 'measured') summary.measuredCount++
     if (
       result.kind === 'measured' &&
       (!summary.weakest ||
         result.ratio / result.threshold < summary.weakest.ratio / summary.weakest.threshold)
-    )
+    ) {
       summary.weakest = result
+      summary.sample = searchExcerpt(text.textContent ?? '', [])
+    }
     if (win.performance.now() >= deadline) {
       await nextFrame(win, signal)
       deadline = win.performance.now() + 5
@@ -91,29 +120,53 @@ async function measure(target: Element, win: Window, signal: AbortSignal): Promi
 
 export function createCanvasColorContrast(
   options: CanvasColorContrastOptions,
+  choose: (value: string) => void,
+  accepts?: (value: string) => boolean,
 ): AppearancePreviewFeedback {
   const { mount, iframe, id, device } = options
   const doc = mount.ownerDocument
   const win = doc.defaultView!
-  const element = doc.createElement('p')
-  element.className = 'sigil-appearance-contrast'
-  element.setAttribute('role', 'status')
-  element.setAttribute('aria-atomic', 'true')
+  const element = doc.createElement('div')
+  element.className = 'sigil-appearance-contrast-panel'
+  const toggle = options.background ? doc.createElement('button') : undefined
+  const status = doc.createElement('p')
+  status.className = 'sigil-appearance-contrast'
+  status.setAttribute('role', 'status')
+  status.setAttribute('aria-atomic', 'true')
+  const suggest = doc.createElement('button')
+  suggest.type = 'button'
+  suggest.className = 'sigil-appearance-contrast-suggestion'
+  suggest.hidden = true
+  const swatch = doc.createElement('span')
+  swatch.className = 'sigil-appearance-swatch'
+  swatch.setAttribute('aria-hidden', 'true')
+  const caption = doc.createElement('span')
+  suggest.append(swatch, caption)
+  element.append(status, suggest)
+  if (toggle) {
+    const controlsId = 'sigil-background-contrast-' + createId()
+    status.id = controlsId
+    suggest.id = controlsId + '-suggestion'
+    toggle.type = 'button'
+    toggle.setAttribute('aria-controls', `${status.id} ${suggest.id}`)
+    element.prepend(toggle)
+  }
   const source = doc.createElement('div')
   source.className = 'sigil-appearance-contrast-source'
   source.setAttribute('aria-hidden', 'true')
   source.inert = true
-  const frameMount = doc.createElement('div')
-  source.append(frameMount)
 
   const events = new AbortController()
+  let inspecting = !options.background
   let state: State | undefined
   let viewport = { width: 0, height: 0 }
   let preview: ReturnType<typeof createDeviceCompareFrame> | undefined
   let work: AbortController | undefined
   let timer: number | undefined
   let report: Summary | 'unavailable' | undefined
+  let suggestion: string | undefined
   let observedDocument: Document | undefined
+  let frameEvents: AbortController | undefined
 
   function t(key: keyof typeof labels) {
     return uiText(
@@ -125,6 +178,16 @@ export function createCanvasColorContrast(
 
   function render() {
     if (!state) return
+    if (toggle) {
+      toggle.textContent = t('inspect')
+      toggle.setAttribute('aria-expanded', String(inspecting))
+      status.hidden = !inspecting
+      if (!inspecting) {
+        status.textContent = ''
+        suggest.hidden = true
+        return
+      }
+    }
     let message: string
     if (!report) message = t('measuring')
     else if (report === 'unavailable') message = t('unavailable')
@@ -133,11 +196,45 @@ export function createCanvasColorContrast(
       const outcome = ratio < threshold ? 'fail' : report.manual ? 'partial' : 'pass'
       const minimum = t('target').replace('{ratio}', () => formatTextContrastRatio(threshold))
       message = `${t(state.variant)} ${formatTextContrastRatio(ratio)} · ${minimum} · ${t(outcome)}`
+      const sample = report.sample
+      if (options.background && sample)
+        message += ' · ' + t('sample').replace('{text}', () => sample)
       if (report.manual && outcome === 'fail') message += ' · ' + t('partial')
     } else if (report.manual) message = `${t('manual')} · ${t(report.manual)}`
     else message = t('hidden')
-    if (element.textContent !== message) element.textContent = message
+    if (status.textContent !== message) status.textContent = message
+    const color = suggestion
+    suggest.hidden = !color
+    suggest.disabled = !!work
+    if (color) {
+      swatch.style.backgroundColor = color
+      caption.textContent = t(options.background ? 'suggestBackground' : 'suggest').replace(
+        '{color}',
+        () => color,
+      )
+    }
   }
+
+  suggest.addEventListener(
+    'click',
+    () => {
+      if (!work && suggestion) choose(suggestion)
+    },
+    { signal: events.signal },
+  )
+  toggle?.addEventListener(
+    'click',
+    () => {
+      inspecting = !inspecting
+      if (inspecting) schedule()
+      else {
+        releasePreview()
+        report = suggestion = undefined
+        render()
+      }
+    },
+    { signal: events.signal },
+  )
 
   function canvasSize() {
     return {
@@ -149,32 +246,34 @@ export function createCanvasColorContrast(
   function ensurePreview(size: typeof viewport) {
     const resized = size.width !== viewport.width || size.height !== viewport.height
     viewport = size
-    frameMount.style.width = size.width + 'px'
-    frameMount.style.height = size.height + 'px'
+    source.style.width = size.width + 'px'
+    source.style.height = size.height + 'px'
     if (preview) {
-      if (resized) {
-        preview.setDevice(device, t('original'), size.width)
-        preview.resizeForLayout(preview.capturePosition())
-      }
+      if (resized) preview.setDevice(device, t('original'), size.width, undefined, size.height)
       return preview
     }
-    mount.append(source)
-    preview = createDeviceCompareFrame(frameMount, {
+    if (!source.isConnected) mount.append(source)
+    preview = createDeviceCompareFrame(source, {
       canvasFrame: iframe,
       device,
       root: options.root,
       viewportWidth: size.width,
+      viewportHeight: size.height,
       stylesheets: options.stylesheets,
       title: t('original'),
       onReady() {
         const inner = preview?.frame.contentDocument
         if (inner && inner !== observedDocument) {
           observedDocument = inner
+          frameEvents?.abort()
+          frameEvents = new AbortController()
+          const { signal } = frameEvents
           const refreshLayout = () => schedule(false)
-          inner.addEventListener('load', refreshLayout, { capture: true, signal: events.signal })
-          inner.fonts?.addEventListener('loadingdone', refreshLayout, { signal: events.signal })
+          inner.addEventListener('load', refreshLayout, { capture: true, signal })
+          inner.defaultView?.addEventListener('resize', refreshLayout, { signal })
+          inner.fonts?.addEventListener('loadingdone', refreshLayout, { signal })
         }
-        if (!work || report === 'unavailable') schedule()
+        if (!work) schedule(false)
       },
     })
     return preview
@@ -182,46 +281,126 @@ export function createCanvasColorContrast(
 
   async function read(controller: AbortController) {
     const { signal } = controller
+    let measured = false
+    let verifiedSuggestion: string | undefined
     try {
       const size = canvasSize()
       if (!size.width || !size.height) {
         report = 'unavailable'
         return
       }
-      const sample = ensurePreview(size)
-      sample.setComparedStyles(id, options.projectedColor())
-      await nextFrame(win, signal)
+      let sample = ensurePreview(size)
+      const original = options.projectedColor()
+      const editable = state?.editable
+      const paints: TextContrastPaint[] = []
+      const collectPaint = editable ? (paint: TextContrastPaint) => paints.push(paint) : undefined
+      let summary = await measurePreview(original, collectPaint)
+      if (!summary) {
+        // WebKit can keep the new child document at zero size after its host is laid out.
+        sample.destroy()
+        preview = undefined
+        sample = ensurePreview(size)
+        summary = await measurePreview(original, collectPaint)
+      }
       signal.throwIfAborted()
-      const inner = sample.frame.contentDocument
-      const target = inner?.querySelector(`[data-sigil-id="${CSS.escape(id)}"]`)
-      if (!inner || !target) {
-        report = 'unavailable'
+      report = summary ?? 'unavailable'
+      measured = !!summary
+      if (
+        !editable ||
+        !summary?.weakest ||
+        summary.manual ||
+        summary.weakest.ratio >= summary.weakest.threshold
+      )
         return
+      render()
+
+      try {
+        const candidates = options.background
+          ? suggestCanvasBackgroundContrastColors(paints, summary.fill ?? '')
+          : suggestTextContrastColors(paints)
+        for (const value of candidates) {
+          if (accepts?.(value) === false) continue
+          const projected = options.projectedColor(value)
+          if (!projected) continue
+          const trial = await measurePreview(projected)
+          signal.throwIfAborted()
+          if (
+            trial?.weakest &&
+            !trial.manual &&
+            trial.weakest.ratio >= trial.weakest.threshold &&
+            (!options.background || trial.measuredCount === summary.measuredCount)
+          ) {
+            verifiedSuggestion = value
+            break
+          }
+        }
+      } finally {
+        if (!signal.aborted) sample.setComparedStyles(id, original)
       }
-      // The isolated frame uses the settled style without finishing animations on the canvas.
-      for (const animation of inner.getAnimations?.() ?? []) {
-        if ('transitionProperty' in animation) animation.finish()
+
+      async function measurePreview(
+        color: ReturnType<typeof options.projectedColor>,
+        onPaint?: (paint: TextContrastPaint) => void,
+      ) {
+        sample.setComparedStyles(id, color)
+        await nextFrame(win, signal)
+        signal.throwIfAborted()
+        const inner = sample.frame.contentDocument
+        const target = inner?.querySelector(`[data-sigil-id="${CSS.escape(id)}"]`)
+        const frameView = inner?.defaultView
+        if (
+          !inner ||
+          !target ||
+          frameView?.innerWidth !== size.width ||
+          frameView.innerHeight !== size.height
+        )
+          return
+        // Read the settled preview style without finishing animations on the live canvas.
+        for (const animation of inner.getAnimations?.() ?? []) {
+          if ('transitionProperty' in animation) animation.finish()
+        }
+        const fill = options.background
+          ? frameView.getComputedStyle(target).backgroundColor
+          : undefined
+        const summary = await measure(target, win, signal, onPaint)
+        return { ...summary, fill }
       }
-      const summary = await measure(target, win, signal)
-      signal.throwIfAborted()
-      report = summary
     } catch {
-      if (!signal.aborted) report = 'unavailable'
+      if (!signal.aborted && !measured) report = 'unavailable'
     } finally {
       if (work === controller) work = undefined
-      if (!signal.aborted) render()
+      if (!signal.aborted) {
+        suggestion = verifiedSuggestion
+        render()
+      }
     }
   }
 
   function schedule(clearPrevious = true) {
     if (!state || events.signal.aborted) return
+    if (!inspecting) return render()
     win.clearTimeout(timer)
     work?.abort()
-    if (clearPrevious) report = undefined
-    render()
+    if (clearPrevious) {
+      suggestion = undefined
+      report = undefined
+    }
     const controller = new AbortController()
     work = controller
+    render()
     timer = win.setTimeout(() => void read(controller), 140)
+  }
+
+  function releasePreview() {
+    frameEvents?.abort()
+    frameEvents = undefined
+    observedDocument = undefined
+    win.clearTimeout(timer)
+    work?.abort()
+    work = undefined
+    preview?.destroy()
+    preview = undefined
+    source.remove()
   }
 
   const observer =
@@ -234,7 +413,10 @@ export function createCanvasColorContrast(
   return {
     element,
     refresh(next) {
-      const changed = state?.value !== next.value || state?.variant !== next.variant
+      const changed =
+        state?.value !== next.value ||
+        state?.variant !== next.variant ||
+        state.editable !== next.editable
       state = next
       if (changed) schedule()
       else render()
@@ -242,10 +424,7 @@ export function createCanvasColorContrast(
     destroy() {
       events.abort()
       observer?.disconnect()
-      win.clearTimeout(timer)
-      work?.abort()
-      preview?.destroy()
-      source.remove()
+      releasePreview()
     },
   }
 }

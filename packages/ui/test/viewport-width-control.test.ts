@@ -140,4 +140,57 @@ describe('畫布寬度控制項', () => {
       mount.remove()
     }
   })
+
+  it('applies the canvas dimensions together and copies an automatic pane height into the draft', () => {
+    const mount = document.createElement('div')
+    document.body.append(mount)
+    let current = { width: 1024, height: 500 as number | null }
+    let canvasHeight = 844
+    const control = createViewportWidthControl({
+      mount,
+      getCurrentWidth: () => current.width,
+      getViewportWidth: () => current.width,
+      getReferenceWidth: () => 390,
+      getReferenceHeight: () => canvasHeight,
+      getOtherPreviewSize: () => ({ width: 540 }),
+      setViewportWidth: (width) => {
+        current.width = width
+      },
+      resetViewportWidth() {},
+      previewSize: {
+        readHeight: () => current.height,
+        set: (width, height) => {
+          current = { width: width ?? current.width, height }
+        },
+      },
+    })
+    mount.append(control.button)
+    const byText = (caption: string) =>
+      [...mount.querySelectorAll('dialog button')].find(
+        (button) => button.textContent === caption,
+      ) as HTMLButtonElement
+    try {
+      control.open()
+      byText('使用畫布尺寸 390 × 844 px').click()
+      expect(current).toEqual({ width: 390, height: 844 })
+      expect(document.activeElement).toBe(control.button)
+      control.open()
+      byText('填入另一欄 540 px，自動高度').click()
+      const [width, height] = mount.querySelectorAll<HTMLInputElement>('dialog input')
+      expect(width?.value).toBe('540')
+      expect(height?.value).toBe('')
+      expect(current).toEqual({ width: 390, height: 844 })
+      expect(document.activeElement).toBe(width)
+      byText('套用').click()
+      expect(current).toEqual({ width: 540, height: null })
+
+      canvasHeight = 0
+      control.open()
+      byText('使用畫布 390 px').click()
+      expect(current).toEqual({ width: 390, height: null })
+    } finally {
+      control.destroy()
+      mount.remove()
+    }
+  })
 })

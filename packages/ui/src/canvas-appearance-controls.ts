@@ -104,6 +104,7 @@ export interface AppearancePreviewFeedback {
     value: string
     variant: 'original' | 'preview' | 'inherited'
     language: 0 | 1
+    editable: boolean
   }): void
   destroy(): void
 }
@@ -116,6 +117,7 @@ const styles = `
  border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));border-radius:7px;font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);}
 .sigil-theme-dark .sigil-appearance-controls {color-scheme:dark;}
 .sigil-appearance-controls--floating {position:absolute;z-index:9;inset:auto 4px 4px;}
+.sigil-appearance-controls[data-appearance-tool=text-color] {block-size:min(18rem,var(--sigil-appearance-max-block,50dvh));}
 .sigil-appearance-controls [hidden] {display:none;}
 .sigil-appearance-title {display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:4px;}
 .sigil-appearance-editor {display:grid;grid-template-rows:minmax(0,1fr) auto;gap:4px;min-block-size:0;align-self:stretch;}
@@ -191,13 +193,18 @@ ${canvasColorPaletteStyles}
 .sigil-appearance-switch {display:grid;gap:8px;min-block-size:0;align-self:stretch;overflow:auto;padding:4px;}
 .sigil-appearance-controls button:disabled {opacity:.55;}
 .sigil-appearance-controls [role=status] {flex-basis:100%;margin:0;color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
+.sigil-appearance-contrast-panel {display:flex;flex:1 1 100%;flex-wrap:wrap;align-items:center;gap:4px 8px;min-inline-size:0;}
 .sigil-appearance-controls .sigil-appearance-contrast {
-  box-sizing:border-box;min-block-size:calc(2lh + 8px);padding:4px 8px;border-radius:5px;line-height:1.45;overflow-wrap:anywhere;
+  box-sizing:border-box;flex:1 1 16rem;min-block-size:calc(2lh + 8px);padding:4px 8px;border-radius:5px;line-height:1.45;overflow-wrap:anywhere;
   background:var(--sigil-color-surface-2,var(--chrome-tint,#f1f5f9));
   color:var(--sigil-color-text,var(--chrome-text,#172033));font-variant-numeric:tabular-nums;
 }
+.sigil-appearance-contrast-suggestion {
+  display:inline-flex;align-items:center;gap:6px;max-inline-size:100%;text-align:start;
+}
+.sigil-appearance-contrast-suggestion span:last-child {overflow-wrap:anywhere;}
 .sigil-appearance-contrast-source {
-  position:absolute;inset:0 auto auto 0;inline-size:0;block-size:0;overflow:hidden;pointer-events:none;opacity:0;
+  position:fixed;inset:0 auto auto 0;overflow:hidden;pointer-events:none;opacity:0;
 }
 .sigil-appearance-controls [role=status]:empty {display:none;}
 @media(pointer:coarse),(max-width:760px){.sigil-appearance-controls :is(input,select,textarea,button){min-height:44px;}.sigil-appearance-controls :is(input,select,textarea){font-size:16px;}}
@@ -248,7 +255,10 @@ export function createCanvasAppearanceControls<Scope extends string>(
       | 'text-wrap'
       | 'text-align'
       | 'text-color'
+      | 'overflow'
+      | 'sticky'
     primary: Scope
+    initialScope?: Scope
     scopes?: Readonly<Partial<Record<Scope, Copy>>>
     labels: AppearanceLabels
     presets: readonly {
@@ -264,10 +274,11 @@ export function createCanvasAppearanceControls<Scope extends string>(
     announceDetail?: boolean
     pinDetail?: boolean
     compactInheritance?: boolean
-    feedback?: AppearancePreviewFeedback
+    feedback?: (choose: (value: string) => void) => AppearancePreviewFeedback
   },
 ) {
   const { container, mount, device, i18n, draft, labels, primary, scopes } = options
+  const initial = options.initialScope ?? primary
   const doc = mount.ownerDocument
   function languageIndex(): 0 | 1 {
     const locale =
@@ -319,7 +330,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
       select.append(choice)
       return [{ property, choice, label }]
     })
-    select.value = primary
+    select.value = initial
     control.append(select)
     field.append(caption, control)
     return { field, caption, select, entries }
@@ -331,7 +342,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
           issue = undefined
           refresh()
         })
-  let chosenValue = draft.value(primary)
+  let chosenValue = draft.value(initial)
   field?.write(chosenValue)
   const detail = doc.createElement('small')
   detail.className = 'sigil-appearance-detail'
@@ -405,7 +416,20 @@ export function createCanvasAppearanceControls<Scope extends string>(
   if (options.detail) (options.pinDetail ? heading : fields).append(detail)
   if (scopeFields) fields.append(scopeFields.field)
   if (field) fields.append(field.element)
-  if (options.feedback) fields.append(options.feedback.element)
+  const feedback = options.feedback?.((value) => {
+    if (
+      !field ||
+      editor.hidden ||
+      draft.protected(scope) ||
+      draft.comparison.showingOriginal ||
+      inheriting
+    )
+      return
+    field.write(value)
+    updateInput()
+    ;(apply.disabled ? cancel : apply).focus({ preventScroll: true })
+  })
+  if (feedback) fields.append(feedback.element)
   fields.append(presets, previewActions)
   editor.append(fields, commitActions)
   const confirmation = doc.createElement('div')
@@ -427,7 +451,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
   mount.append(style, form)
 
   let result: ReturnType<typeof draft.set> = 'unchanged'
-  let scope = primary
+  let scope = initial
   let inheriting = false
   let issue: 'failed' | 'inheritFailed' | undefined
   let pendingSwitch: { tool: CanvasAppearanceTool; trigger: HTMLButtonElement } | undefined
@@ -524,9 +548,10 @@ export function createCanvasAppearanceControls<Scope extends string>(
             : undefined)
     const message = original ? text('originalShown') : note ? text(note) : ''
     if (status.textContent !== message) status.textContent = message
-    options.feedback?.refresh({
+    feedback?.refresh({
       language,
       value: draft.value(scope),
+      editable: !frozen && result !== 'invalid' && result !== 'unsupported',
       variant: original
         ? 'original'
         : inheriting
@@ -641,7 +666,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
     destroy() {
       stopLocale()
       field?.destroy?.()
-      options.feedback?.destroy()
+      feedback?.destroy()
       style.remove()
       form.remove()
     },

@@ -1,10 +1,13 @@
 import {
   createId,
+  DATA_TABLE_SCROLL_HEIGHTS,
   findComponentPath,
   findNode,
+  isDataTableBlock,
   listHtmlReferencesAffectedByRemoval,
   updateNode,
   type ComponentNode,
+  type ComponentUpdate,
   type Engine,
   type HistoryEngine,
   type Patch,
@@ -12,28 +15,41 @@ import {
   type SigilDoc,
 } from '@cluion/sigil-core'
 import { isOpaqueComponent } from './component-name.js'
-import { attribute } from './link-destination.js'
+import { attribute, attributeKey } from './link-destination.js'
+import { isViewportDimension } from './viewport-width.js'
 
 export interface DataTableItemIdentity {
   id?: string
   styleSourceId?: string
 }
 
+export interface DataTableHeader extends DataTableItemIdentity {
+  text: string
+  minWidth?: string | null
+}
+
 export interface DataTableDraft {
   caption: string
-  headers: (DataTableItemIdentity & { text: string })[]
+  rowHeaders?: boolean
+  scrollHeight?: DataTableScrollHeight | null
+  headers: DataTableHeader[]
   rows: (DataTableItemIdentity & { cells: string[] })[]
 }
+
+export type DataTableScrollHeight = (typeof DATA_TABLE_SCROLL_HEIGHTS)[number]
+const scrollHeightAttribute = 'data-table-scroll-height'
 
 export interface DataTableOptions {
   richText?: Pick<RichTextResolver, 'supports'>
   validateDocument?(doc: SigilDoc): string | undefined
+  acceptsStyleDeclaration?(property: string, value: string): boolean
   canEdit?(): boolean
 }
 
 export interface DataTableState {
   tableId: string
   table: ComponentNode
+  scrollWrapper?: ComponentNode
   draft: DataTableDraft
 }
 
@@ -44,11 +60,11 @@ const structuralHistory = new WeakMap<
     before: WeakRef<ComponentNode>
     previousId: number
     currentId: number
-    tableId: string
+    targetId: string
   }
 >()
 
-/** Replay a reviewed shape edit only between its recorded document snapshots. */
+/** Replay a reviewed table replacement only between its recorded document snapshots. */
 export function dataTableHistoryPatch(
   engine: Engine,
   before: ComponentNode,
@@ -64,12 +80,12 @@ export function dataTableHistoryPatch(
   if (history?.currentId !== (undo ? edit.previousId : edit.currentId)) return
   const options = { richText }
   if (
-    !canEditDataTable(before, edit.tableId, options) ||
-    !canEditDataTable(after, edit.tableId, options)
+    !canEditDataTable(before, edit.targetId, options) ||
+    !canEditDataTable(after, edit.targetId, options)
   )
     return
-  const table = findNode(after, edit.tableId)
-  if (table) return { type: 'replace', id: table.id, node: table }
+  const node = findNode(after, edit.targetId)
+  if (node) return { type: 'replace', id: node.id, node }
 }
 
 interface TableParts {
@@ -80,6 +96,7 @@ interface TableParts {
   headers: ComponentNode[]
   body: ComponentNode
   rows: ComponentNode[]
+  rowHeaders: boolean
 }
 
 function tag(node: ComponentNode | undefined) {
@@ -121,6 +138,21 @@ function locate(root: ComponentNode, id: string) {
   return location
 }
 
+function scrollWrapper(root: ComponentNode, id: string, table: ComponentNode) {
+  return locate(root, id).path.find(
+    (node) => node.children?.[0] === table && isDataTableBlock(node),
+  )
+}
+
+export function readDataTableScrollHeight(value: unknown): DataTableScrollHeight | undefined {
+  return DATA_TABLE_SCROLL_HEIGHTS.find((height) => height === value)
+}
+
+export function dataTableBaseline(state: DataTableState): string {
+  const height = attribute(state.scrollWrapper, scrollHeightAttribute)
+  return JSON.stringify(height === undefined ? state.table : [state.table, height])
+}
+
 function inspect(table: ComponentNode, options: DataTableOptions): TableParts | null {
   const editable = (n: ComponentNode) =>
     !owned(n, options) &&
@@ -128,7 +160,7 @@ function inspect(table: ComponentNode, options: DataTableOptions): TableParts | 
   const branch = (n: ComponentNode | undefined, expectedTag: string): n is ComponentNode =>
     !!n && tag(n) === expectedTag && editable(n) && !n.content && !!n.children
   const plainText = (n: ComponentNode) => editable(n) && !n.children?.length
-  const cell = (n: ComponentNode, expectedTag: 'th' | 'td') => {
+  const cell = (n: ComponentNode, expectedTag: 'th' | 'td', expectedScope?: 'col' | 'row') => {
     const scope = attribute(n, 'scope')?.toLowerCase()
     return (
       tag(n) === expectedTag &&
@@ -136,7 +168,7 @@ function inspect(table: ComponentNode, options: DataTableOptions): TableParts | 
       (attribute(n, 'rowspan') ?? '1') === '1' &&
       (attribute(n, 'colspan') ?? '1') === '1' &&
       attribute(n, 'headers') === undefined &&
-      (scope === undefined || (expectedTag === 'th' && scope === 'col'))
+      (scope === expectedScope || (expectedScope === 'col' && scope === undefined))
     )
   }
 
@@ -157,19 +189,22 @@ function inspect(table: ComponentNode, options: DataTableOptions): TableParts | 
   if (!branch(headerRow, 'tr')) return null
   const headers = headerRow.children!
   const rows = body.children!
+  const rowHeaders = tag(rows[0]?.children?.[0]) === 'th'
   if (
     !headers.length ||
-    !headers.every((n) => cell(n, 'th')) ||
+    !headers.every((n) => cell(n, 'th', 'col')) ||
     !rows.length ||
     !rows.every(
       (row) =>
         branch(row, 'tr') &&
         row.children!.length === headers.length &&
-        row.children!.every((n) => cell(n, 'td')),
+        row.children!.every((n, index) =>
+          rowHeaders && index === 0 ? cell(n, 'th', 'row') : cell(n, 'td'),
+        ),
     )
   )
     return null
-  return { table, caption, head, headerRow, headers, body, rows }
+  return { table, caption, head, headerRow, headers, body, rows, rowHeaders }
 }
 
 function parts(root: ComponentNode, id: string, options: DataTableOptions) {
@@ -201,12 +236,21 @@ export function readDataTable(
     if (!id) return null
     const current = parts(root, id, options)
     if (!current) return null
+    const wrapper = scrollWrapper(root, id, current.table)
+    const height = readDataTableScrollHeight(attribute(wrapper, scrollHeightAttribute))
     return {
       table: current.table,
       tableId: current.table.id,
+      ...(wrapper && { scrollWrapper: wrapper }),
       draft: {
         caption: current.caption?.content ?? '',
-        headers: current.headers.map((n) => ({ id: n.id, text: n.content ?? '' })),
+        ...(current.rowHeaders && { rowHeaders: true }),
+        ...(height && { scrollHeight: height }),
+        headers: current.headers.map((n) => ({
+          id: n.id,
+          text: n.content ?? '',
+          ...(n.style?.['min-width'] !== undefined && { minWidth: n.style['min-width'] }),
+        })),
         rows: current.rows.map((row) => ({
           id: row.id,
           cells: row.children!.map((n) => n.content ?? ''),
@@ -219,7 +263,7 @@ export function readDataTable(
 }
 
 type Result =
-  | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' | 'referenced' }
+  | { status: 'applied' | 'unchanged' | 'stale' | 'invalid' | 'referenced' | 'cell-role' }
   | { status: 'rejected'; message: string }
 
 function withChildren(node: ComponentNode, children: ComponentNode[]): ComponentNode {
@@ -258,18 +302,27 @@ function hasRevision(actual: ComponentNode, expected: ComponentNode): boolean {
   return (
     actual.id === expected.id &&
     tag(actual) === tag(expected) &&
+    attribute(actual, 'scope') === attribute(expected, 'scope') &&
+    actual.style?.['min-width'] === expected.style?.['min-width'] &&
     (actual.content ?? '') === (expected.content ?? '') &&
     (actual.children?.length ?? 0) === (expected.children?.length ?? 0) &&
     (expected.children ?? []).every((child, index) => hasRevision(actual.children![index]!, child))
   )
 }
 
-function revise(current: TableParts, draft: DataTableDraft) {
+export function parseDataTableColumnWidth(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^\d+px$/.test(value)) return
+  const width = Number(value.slice(0, -2))
+  if (isViewportDimension(width)) return width
+}
+
+function revise(current: TableParts, draft: DataTableDraft, options: DataTableOptions) {
   const columns = new Map(current.headers.map((n, index) => [n.id, index]))
   const rowsById = new Map(current.rows.map((n) => [n.id, n]))
   if (
     !draft ||
     typeof draft.caption !== 'string' ||
+    (draft.rowHeaders !== undefined && typeof draft.rowHeaders !== 'boolean') ||
     !Array.isArray(draft.headers) ||
     !draft.headers.length ||
     !draft.headers.every((h) => h && typeof h.text === 'string' && h.text.trim()) ||
@@ -299,15 +352,34 @@ function revise(current: TableParts, draft: DataTableDraft) {
   const stylePositions = draft.headers.map(({ styleSourceId }, index) =>
     styleSourceId === undefined ? positions[index] : columns.get(styleSourceId),
   )
-  const headers = draft.headers.map((header, i) => {
+  const headers: ComponentNode[] = []
+  let sized = false
+  for (const [i, header] of draft.headers.entries()) {
     const pos = positions[i]
     const stylePos = stylePositions[i] ?? current.headers.length - 1
-    return text(
+    let node = text(
       pos === undefined ? fresh('th', current.headers[stylePos]) : current.headers[pos]!,
       header.text,
     )
-  })
+    if (header.minWidth !== undefined && header.minWidth !== (node.style?.['min-width'] ?? null)) {
+      const style = { ...node.style }
+      if (header.minWidth === null) delete style['min-width']
+      else {
+        if (
+          parseDataTableColumnWidth(header.minWidth) === undefined ||
+          options.acceptsStyleDeclaration?.('min-width', header.minWidth) === false
+        )
+          return null
+        style['min-width'] = header.minWidth
+      }
+      node = { ...node, style: Object.keys(style).length ? style : undefined }
+      sized = true
+    }
+    headers.push(node)
+  }
   const head = withChildren(current.head, [withChildren(current.headerRow, headers)])
+  const rowHeaders = draft.rowHeaders ?? current.rowHeaders
+  let conflictingRole = false
   const rows = draft.rows.map((draftRow) => {
     const old = draftRow.id === undefined ? undefined : rowsById.get(draftRow.id)
     const styleSource =
@@ -317,10 +389,23 @@ function revise(current: TableParts, draft: DataTableDraft) {
       const pos = positions[i]
       const existing = pos === undefined ? undefined : old?.children?.[pos]
       const stylePos = stylePositions[i] ?? sample.children!.length - 1
-      return text(existing ?? fresh('td', sample.children![stylePos]), value)
+      const cell = existing ?? fresh('td', sample.children![stylePos])
+      const heading = rowHeaders && i === 0
+      const tagName = heading ? 'th' : 'td'
+      if (tag(cell) === tagName) return text(cell, value)
+      const role = attribute(cell, 'role')
+      if (role !== undefined && role.trim().toLowerCase() !== (heading ? 'rowheader' : 'cell')) {
+        conflictingRole = true
+        return cell
+      }
+      const attributes = { ...cell.attributes }
+      if (heading) attributes.scope = 'row'
+      else delete attributes[attributeKey(cell, 'scope')]
+      return text({ ...cell, tagName, attributes }, value)
     })
     return withChildren(old ?? fresh('tr', sample), cells)
   })
+  if (conflictingRole) return 'cell-role'
   const caption = current.caption ?? (draft.caption ? fresh('caption') : undefined)
   const children = [
     ...(caption ? [text(caption, draft.caption)] : []),
@@ -328,12 +413,13 @@ function revise(current: TableParts, draft: DataTableDraft) {
     withChildren(current.body, rows),
   ]
   const structural =
+    rowHeaders !== current.rowHeaders ||
     caption !== current.caption ||
     headers.length !== current.headers.length ||
     draft.headers.some((header, i) => header.id !== current.headers[i]?.id) ||
     rows.length !== current.rows.length ||
     draft.rows.some((row, i) => row.id !== current.rows[i]?.id)
-  return { table: withChildren(current.table, children), structural, updates }
+  return { table: withChildren(current.table, children), structural, sized, updates }
 }
 
 export function referencedDataTableRows(
@@ -354,6 +440,43 @@ export function referencedDataTableRows(
       rows.add(row.id)
   }
   return { count, rows }
+}
+
+/** Build the same table revision for a detached layout preview. */
+export function previewDataTable(
+  root: ComponentNode,
+  expected: DataTableState,
+  draft: DataTableDraft,
+  options: DataTableOptions,
+): ComponentNode | undefined {
+  const current = parts(root, expected.tableId, options)
+  if (!current || current.table !== expected.table) return
+  const wrapper = scrollWrapper(root, expected.tableId, current.table)
+  if (wrapper !== expected.scrollWrapper) return
+  const next = revise(current, draft, options)
+  if (!next || next === 'cell-role') return
+  const target = tableUpdate(current.table, next.table, wrapper, draft.scrollHeight)
+  if (target) return updateNode(root, target.id, target.patch)
+}
+
+function tableUpdate(
+  current: ComponentNode,
+  next: ComponentNode,
+  wrapper: ComponentNode | undefined,
+  height: DataTableDraft['scrollHeight'],
+): { id: string; patch: ComponentUpdate } | undefined {
+  if (height === undefined || height === (attribute(wrapper, scrollHeightAttribute) ?? null))
+    return { id: current.id, patch: { children: next.children } }
+  if (!wrapper || (height !== null && !readDataTableScrollHeight(height))) return
+  return {
+    id: wrapper.id,
+    patch: {
+      ...(next !== current && { children: [next] }),
+      ...(height === null
+        ? { removeAttributes: [scrollHeightAttribute] }
+        : { attributes: { [scrollHeightAttribute]: height } }),
+    },
+  }
 }
 
 function removedTableParts(before: ComponentNode, after: ComponentNode) {
@@ -388,9 +511,15 @@ export function applyDataTable(
   try {
     const current = parts(root, expected.tableId, options)
     if (!live() || !current || current.table !== expected.table) return { status: 'stale' }
-    const next = revise(current, draft)
+    const wrapper = scrollWrapper(root, expected.tableId, current.table)
+    if (wrapper !== expected.scrollWrapper) return { status: 'stale' }
+    const next = revise(current, draft, options)
     if (!next) return { status: 'invalid' }
-    if (next.table === current.table) return { status: 'unchanged' }
+    if (next === 'cell-role') return { status: next }
+    const target = tableUpdate(current.table, next.table, wrapper, draft.scrollHeight)
+    if (!target) return { status: 'invalid' }
+    const changesScroll = target.id !== expected.tableId
+    if (!changesScroll && next.table === current.table) return { status: 'unchanged' }
     if (
       next.structural &&
       listHtmlReferencesAffectedByRemoval(root, removedTableParts(current.table, next.table)).length
@@ -399,7 +528,7 @@ export function applyDataTable(
     if (options.richText || options.validateDocument) {
       const candidate = {
         ...engine.toJSON(),
-        root: updateNode(root, expected.tableId, { children: next.table.children }),
+        root: updateNode(root, target.id, target.patch),
       }
       if (options.richText && !parts(candidate.root, expected.tableId, options))
         return { status: 'invalid' }
@@ -413,12 +542,19 @@ export function applyDataTable(
     }
     if (!live()) return { status: 'stale' }
     const history = engine as Partial<HistoryEngine>
-    const previousId = next.structural ? history.getHistory?.().currentId : undefined
-    if (!next.structural && engine.updateTextContents) engine.updateTextContents(next.updates)
-    else engine.update(expected.tableId, { children: next.table.children })
+    const replace = next.structural || next.sized || changesScroll
+    const previousId = replace ? history.getHistory?.().currentId : undefined
+    if (!replace && engine.updateTextContents) engine.updateTextContents(next.updates)
+    else engine.update(target.id, target.patch)
     const after = engine.getTree()
     const updated = findNode(after, expected.tableId)
     if (!updated || !hasRevision(updated, next.table)) return { status: 'stale' }
+    if (
+      changesScroll &&
+      (attribute(findNode(after, target.id) ?? undefined, scrollHeightAttribute) ?? null) !==
+        draft.scrollHeight
+    )
+      return { status: 'stale' }
     if (previousId !== undefined) {
       const current = history.getHistory?.()
       if (
@@ -431,7 +567,7 @@ export function applyDataTable(
           before: new WeakRef(root),
           previousId,
           currentId: current.currentId,
-          tableId: expected.tableId,
+          targetId: target.id,
         })
     }
     if (

@@ -10,8 +10,19 @@ import { subscribeLocale, uiText } from './i18n.js'
 import type { LinkNameReviewResume } from './link-name-dialog.js'
 import type { ControlNameKind } from './link-name-review.js'
 import type { PageIdReferenceResume } from './page-id-reference-dialog.js'
+import type {
+  PageQualityFindingLocation,
+  PageQualityFindingNavigation,
+} from './page-quality-dialog.js'
+import type { PageQualityFindingsPoint } from './page-quality-findings-panel.js'
 import type { PageTextContrastReviewResume } from './page-text-contrast-dialog.js'
-import type { PageTextResumePoint } from './page-text-dialog.js'
+import type {
+  PageTextResumePoint,
+  PageTextVisitScan,
+  ReturnToPageTextResults,
+} from './page-text-dialog.js'
+import { trackPageTextReviewEdit } from './page-text-review-edits.js'
+import type { PageTextMatch } from './page-text-search.js'
 
 interface VisitOptions {
   mount: HTMLElement
@@ -29,7 +40,11 @@ interface VisitLabel {
 
 export function createPageReviewVisit<Review>(
   options: VisitOptions,
-  cue: VisitLabel & { className: string; labelFor?(review: Review): VisitLabel | undefined },
+  cue: VisitLabel & {
+    className: string
+    labelFor?(review: Review): VisitLabel | undefined
+    onUpdate?(review: Review | undefined, editing: boolean): void
+  },
 ) {
   const { mount, engine, i18n } = options
   const button = mount.ownerDocument.createElement('button')
@@ -43,6 +58,7 @@ export function createPageReviewVisit<Review>(
   function update() {
     button.hidden = !current || !editing
     translate()
+    cue.onUpdate?.(current?.review, editing)
   }
   function take(matches?: (review: Review) => boolean) {
     const visit = current
@@ -108,23 +124,474 @@ export function createIdReferenceReviewVisit(options: VisitOptions) {
   })
 }
 
-export function createPageTextReviewVisit(options: VisitOptions) {
-  return createPageReviewVisit<PageTextResumePoint>(options, {
-    className: 'sigil-return-page-text',
-    key: 'page_text.return',
-    fallback: '返回文字搜尋',
-    labelFor(review) {
-      if (review.review) {
-        const locale =
-          (options.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
-          options.mount.ownerDocument.documentElement.lang
-        return {
-          key: 'page_text.return_review',
-          fallback: /^en(?:-|$)/i.test(locale) ? 'Return to replacement preview' : '返回取代預覽',
-        }
-      }
+const qualityVisitStyles = `
+.sigil-quality-visit {
+  --quality-visit-text:var(--sigil-color-text,var(--chrome-text,#172033));
+  --quality-visit-surface:var(--sigil-color-surface,var(--chrome-surface,#fff));
+  --quality-visit-border:var(--sigil-color-border,var(--chrome-line,#cbd5e1));
+}
+.sigil-theme-dark .sigil-quality-visit {
+  --quality-visit-text:var(--sigil-color-text,var(--chrome-text,#f1f5f9));
+  --quality-visit-surface:var(--sigil-color-surface,var(--chrome-surface,#1e293b));
+  --quality-visit-border:var(--sigil-color-border,var(--chrome-line,#475569));
+}
+.sigil-quality-visit:not([data-navigation]):not([hidden]) {display:contents;}
+.sigil-quality-visit[data-navigation]:not([hidden]) {
+  display:grid;gap:4px 8px;min-inline-size:0;padding:4px 8px 8px;
+  color:var(--quality-visit-text);font:13px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
+  border-block-end:1px solid var(--quality-visit-border);
+}
+.sigil-quality-visit p {margin:0;overflow-wrap:anywhere;}
+.sigil-quality-visit-controls {display:flex;gap:4px;align-items:center;flex-wrap:wrap;}
+.sigil-quality-visit[data-navigation] .sigil-return-quality-findings {margin:0;margin-inline-start:auto;}
+.sigil-quality-visit button {min-block-size:44px;min-inline-size:44px;max-inline-size:100%;}
+.sigil-quality-visit button:not(.sigil-return-quality-findings) {
+  background:var(--quality-visit-surface);color:var(--quality-visit-text);
+  border:1px solid var(--quality-visit-border);border-radius:6px;font:inherit;padding:4px 8px;
+}
+.sigil-quality-visit button:disabled {opacity:.55;cursor:default;}
+.sigil-quality-visit button:focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;}
+@media (min-width:720px) {
+  .sigil-quality-visit[data-navigation]:not([hidden]) {grid-template-columns:minmax(0,1fr) auto;align-items:center;}
+}
+`
+
+const qualityVisitCopy = {
+  previous: ['上一筆', 'Previous'],
+  next: ['下一筆', 'Next'],
+  previousFinding: ['上一筆待修正問題', 'Previous outstanding finding'],
+  nextFinding: ['下一筆待修正問題', 'Next outstanding finding'],
+  position: ['第 {position} 筆，共 {total} 筆', 'Finding {position} of {total}'],
+  cleared: ['已從此範圍排除', 'Resolved in this review'],
+} as const
+
+export function createQualityFindingsVisit(
+  options: VisitOptions & {
+    canvas: Pick<CanvasHandle, 'getDevice' | 'getViewportWidth' | 'setDevice' | 'setViewportWidth'>
+  },
+) {
+  const { canvas, engine, i18n, mount } = options
+  const doc = mount.ownerDocument
+  const bar = doc.createElement('section')
+  bar.className = 'sigil-quality-visit'
+  const style = doc.createElement('style')
+  style.textContent = qualityVisitStyles
+  const status = doc.createElement('p')
+  status.setAttribute('role', 'status')
+  const controls = doc.createElement('div')
+  controls.className = 'sigil-quality-visit-controls'
+  const previous = doc.createElement('button')
+  const next = doc.createElement('button')
+  previous.type = next.type = 'button'
+  previous.className = next.className = 'sigil-btn'
+  bar.append(style, status, controls)
+  mount.prepend(bar)
+
+  type Scan = {
+    navigation: PageQualityFindingNavigation
+    reveal(target: PageQualityFindingLocation, width?: number): void
+  }
+  type Session = {
+    point: PageQualityFindingsPoint
+    index: number
+    scan?: Scan
+    widths: Map<ResponsiveDevice, number>
+  }
+  let active: Session | undefined
+  let scheduled = false
+  let disposed = false
+
+  const control = createPageReviewVisit<Session>(
+    { ...options, mount: controls },
+    {
+      className: 'sigil-return-quality-findings',
+      key: 'page_quality.return_findings',
+      fallback: '返回問題明細',
+      onUpdate(session, editing) {
+        active = editing ? session : undefined
+        bar.hidden = !active
+        refresh()
+      },
     },
+  )
+  controls.prepend(previous, next)
+
+  function t(key: keyof typeof qualityVisitCopy) {
+    const locale = (i18n as Partial<ReactiveI18n>).getLocale?.() ?? doc.documentElement.lang
+    return uiText(
+      i18n,
+      'page_quality.visit_' + key,
+      qualityVisitCopy[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
+    )
+  }
+
+  function candidate(session: Session, step: number) {
+    const navigation = session.scan?.navigation
+    if (!navigation) return
+    const device = canvas.getDevice()
+    for (
+      let index = session.index + step;
+      index >= 0 && index < navigation.labels.length;
+      index += step
+    ) {
+      const target = navigation.locate(index, device)
+      if (target) return { index, target }
+    }
+  }
+
+  function refresh() {
+    const session = active
+    const navigation = session?.scan?.navigation
+    bar.toggleAttribute('data-navigation', !!navigation)
+    status.hidden = previous.hidden = next.hidden = !navigation
+    if (!session || !navigation) return
+    previous.textContent = t('previous')
+    next.textContent = t('next')
+    previous.setAttribute('aria-label', t('previousFinding'))
+    next.setAttribute('aria-label', t('nextFinding'))
+    previous.disabled = !candidate(session, -1)
+    next.disabled = !candidate(session, 1)
+    const place = t('position')
+      .replace('{position}', String(session.index + 1))
+      .replace('{total}', String(navigation.labels.length))
+    const present = navigation.locate(session.index, canvas.getDevice())
+    const message = [
+      place,
+      present?.label ?? navigation.labels[session.index],
+      present ? '' : t('cleared'),
+    ]
+      .filter(Boolean)
+      .join(' · ')
+    if (status.textContent !== message) status.textContent = message
+  }
+
+  function step(direction: number) {
+    const session = active
+    if (!session?.scan || !options.canReturn() || !options.prepareReturn() || active !== session)
+      return
+    const match = candidate(session, direction)
+    if (!match) {
+      refresh()
+      return
+    }
+    const width = canvas.getViewportWidth?.()
+    if (width != null) session.widths.set(canvas.getDevice(), width)
+    session.point = match.target.point
+    session.index = match.index
+    options.beforeVisit?.()
+    if (active === session && options.canReturn())
+      session.scan.reveal(match.target, session.widths.get(match.target.device))
+    refresh()
+  }
+
+  previous.addEventListener('click', () => step(-1))
+  next.addEventListener('click', () => step(1))
+  const stopLocale = subscribeLocale(i18n, refresh)
+  const stopEngine = engine.subscribe((event) => {
+    if (!active?.scan || scheduled || (event.type !== 'tree' && event.type !== 'patch')) return
+    scheduled = true
+    queueMicrotask(() => {
+      scheduled = false
+      if (!disposed) refresh()
+    })
   })
+
+  return {
+    setEditing: control.setEditing,
+    take(matches?: (point: PageQualityFindingsPoint) => boolean) {
+      return control.take(matches && ((session) => matches(session.point)))?.point
+    },
+    visit(
+      id: string,
+      review: PageQualityFindingsPoint,
+      reopen: (point: PageQualityFindingsPoint) => void,
+      reveal: () => void,
+      scan?: Scan,
+    ) {
+      const device = canvas.getDevice()
+      const width = canvas.getViewportWidth?.() ?? null
+      control.visit(
+        id,
+        {
+          point: review,
+          index: scan?.navigation.index ?? 0,
+          scan,
+          widths: new Map(width === null ? [] : [[device, width]]),
+        },
+        (session) => {
+          if (canvas.getDevice() !== device || (canvas.getViewportWidth?.() ?? null) !== width) {
+            if (width === null) canvas.setDevice(device)
+            else canvas.setViewportWidth?.(width)
+          }
+          if (options.canReturn()) reopen(session.point)
+        },
+        reveal,
+      )
+    },
+    destroy() {
+      disposed = true
+      active = undefined
+      control.destroy()
+      stopLocale()
+      stopEngine()
+      bar.remove()
+    },
+  }
+}
+
+const textVisitStyles = `
+.sigil-page-text-visit:not([data-navigation]):not([hidden]) {display:contents;}
+.sigil-page-text-visit[data-navigation]:not([hidden]) {
+  display:flex;align-items:center;flex-wrap:wrap;gap:4px;padding:4px 8px 6px;
+  color:var(--sigil-color-text,var(--chrome-text,#172033));
+  font:13px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
+  border-block-end:1px solid var(--sigil-color-border,var(--chrome-line,#cbd5e1));
+}
+.sigil-canvas-actions:has(> .sigil-inline-edit-controls:not([hidden])) > .sigil-page-text-visit {
+  display:none;
+}
+.sigil-page-text-visit-steps:not([hidden]) {display:flex;gap:4px;align-items:center;}
+.sigil-page-text-visit-steps > button,
+.sigil-page-text-visit .sigil-page-text-visit-edit:not([hidden]) {
+  min-block-size:44px;min-inline-size:44px;padding:0;font-size:16px;
+  color:inherit;background:var(--sigil-color-surface,var(--chrome-surface,#fff));
+  border:1px solid var(--sigil-color-border,var(--chrome-line,#cbd5e1));border-radius:6px;
+}
+.sigil-page-text-visit .sigil-page-text-visit-edit:not([hidden]) {
+  font:inherit;font-weight:600;padding-inline:6px;
+}
+.sigil-page-text-visit-steps > button[aria-disabled="true"] {opacity:.55;cursor:default;}
+.sigil-page-text-visit :is(.sigil-page-text-visit-edit, .sigil-page-text-visit-steps > button):focus-visible {
+  outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;
+}
+.sigil-page-text-visit-steps > [role="status"] {min-inline-size:7ch;text-align:center;font-variant-numeric:tabular-nums;}
+.sigil-page-text-visit[data-navigation] > .sigil-return-page-text {margin:0;margin-inline-start:auto;}
+`
+
+const textVisitCopy = {
+  group: ['在畫布核對文字', 'Review text on canvas'],
+  previous_occurrence: ['上一處命中', 'Previous search match'],
+  next_occurrence: ['下一處命中', 'Next search match'],
+  occurrence_changed: ['原命中已變更', 'Original match changed'],
+  edit_occurrence: ['編輯此處', 'Edit match'],
+  edit_occurrence_unavailable: ['目前無法編輯此處', 'This match is unavailable for editing'],
+} as const
+
+export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(): void }) {
+  const { mount, engine, i18n } = options
+  const doc = mount.ownerDocument
+  const bar = doc.createElement('div')
+  bar.className = 'sigil-page-text-visit'
+  const style = doc.createElement('style')
+  style.textContent = textVisitStyles
+  const steps = doc.createElement('div')
+  steps.className = 'sigil-page-text-visit-steps'
+  const status = doc.createElement('span')
+  status.setAttribute('role', 'status')
+  status.setAttribute('aria-atomic', 'true')
+  const previous = doc.createElement('button')
+  const next = doc.createElement('button')
+  const edit = doc.createElement('button')
+  previous.type = next.type = edit.type = 'button'
+  previous.className = next.className = 'sigil-btn'
+  edit.className = 'sigil-btn sigil-page-text-visit-edit'
+  edit.setAttribute('aria-keyshortcuts', 'F2')
+  previous.textContent = '←'
+  next.textContent = '→'
+  steps.append(previous, status, next)
+  bar.append(style)
+  mount.prepend(bar)
+
+  type Navigation = {
+    scan: PageTextVisitScan
+    reveal(match: PageTextMatch): void
+    canEdit?(match: PageTextMatch): boolean
+    edit?(
+      match: PageTextMatch,
+      point: () => PageTextResumePoint,
+      handlers: Pick<ReturnToPageTextResults, 'onCommit' | 'onExit'>,
+    ): boolean
+  }
+  type Session = { point: PageTextResumePoint; navigation?: Navigation; editUnavailable?: boolean }
+  let active: Session | undefined
+  const control = createPageReviewVisit<Session>(
+    { ...options, mount: bar },
+    {
+      className: 'sigil-return-page-text',
+      key: 'page_text.return',
+      fallback: '返回文字搜尋',
+      onUpdate(session, editing) {
+        active = editing ? session : undefined
+        bar.hidden = !active
+        if (!active) options.clearMatch?.()
+        refresh()
+      },
+      labelFor({ point }) {
+        if (point.review) {
+          return {
+            key: 'page_text.return_review',
+            fallback: english() ? 'Return to replacement preview' : '返回取代預覽',
+          }
+        }
+      },
+    },
+  )
+  bar.prepend(steps, edit)
+
+  function english() {
+    const locale = (i18n as Partial<ReactiveI18n>).getLocale?.() ?? doc.documentElement.lang
+    return /^en(?:-|$)/i.test(locale)
+  }
+
+  function t(key: keyof typeof textVisitCopy) {
+    return uiText(i18n, 'page_text.' + key, textVisitCopy[key][english() ? 1 : 0])
+  }
+
+  function refresh() {
+    const location = active?.navigation?.scan(active.point)
+    const editable = location?.current && active?.navigation?.canEdit?.(location.current)
+    edit.hidden = !editable
+    if (editable) {
+      edit.textContent = t('edit_occurrence')
+      edit.title = edit.textContent + ' (F2)'
+    }
+    const show = !!location && (location.total > 1 || !location.current || active?.editUnavailable)
+    steps.hidden = !show
+    bar.toggleAttribute('data-navigation', !!show || !!editable)
+    if (!show) return location
+    steps.setAttribute('role', 'group')
+    steps.setAttribute('aria-label', t('group'))
+    previous.setAttribute('aria-label', t('previous_occurrence'))
+    next.setAttribute('aria-label', t('next_occurrence'))
+    previous.hidden = next.hidden = location.total < 2
+    previous.setAttribute('aria-disabled', String(!location.previous))
+    next.setAttribute('aria-disabled', String(!location.next))
+    const message = !location.current
+      ? t('occurrence_changed')
+      : active?.editUnavailable
+        ? t('edit_occurrence_unavailable')
+        : `${location.position + 1} / ${location.total}`
+    if (status.textContent !== message) status.textContent = message
+    return location
+  }
+
+  function step(direction: 'previous' | 'next') {
+    const session = active
+    const navigation = session?.navigation
+    if (!session || !navigation || !options.canReturn()) return
+    if (!navigation.scan(session.point)[direction]) return
+    if (!options.prepareReturn() || session !== active) return
+    const target = navigation.scan(session.point)[direction]
+    if (target) {
+      session.point = target.point
+      session.editUnavailable = false
+      options.beforeVisit?.()
+      if (session === active && options.canReturn()) navigation.reveal(target.match)
+    }
+    refresh()
+  }
+
+  function editCurrent() {
+    const session = active
+    const navigation = session?.navigation
+    if (!session || !navigation?.edit || edit.hidden || !options.canReturn()) return
+    if (!options.prepareReturn() || session !== active || !options.canReturn()) return
+    const match = navigation.scan(session.point).current
+    if (!match || !navigation.canEdit?.(match)) {
+      refresh()
+      return
+    }
+    const started = navigation.edit(match, () => session.point, {
+      onCommit(change) {
+        const { point } = session
+        const review = point.review
+        if (session !== active || !review) return
+        const original = review.entries.find(({ match }) => match.nodeId === change.nodeId)
+        if (!original) return
+        const edits = trackPageTextReviewEdit(review.edits, original.match.content, change)
+        if (edits !== review.edits) {
+          session.point = { ...point, review: { ...review, edits } }
+          refresh()
+        }
+      },
+      onExit() {
+        if (session !== active || !options.canReturn()) return
+        const current = refresh()?.current
+        if (current && engine.getSelection() === current.nodeId) navigation.reveal(current)
+        if (!edit.hidden) edit.focus({ preventScroll: true })
+      },
+    })
+    if (session === active) {
+      session.editUnavailable = !started
+      if (!started) refresh()
+    }
+  }
+
+  previous.addEventListener('click', () => step('previous'))
+  next.addEventListener('click', () => step('next'))
+  edit.addEventListener('click', editCurrent)
+  bar.addEventListener('keydown', (event) => {
+    if (
+      edit.hidden ||
+      event.key !== 'F2' ||
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) editCurrent()
+  })
+  const stopLocale = subscribeLocale(i18n, refresh)
+  const stopEngine = engine.subscribe((event) => {
+    if (active && (event.type === 'tree' || event.type === 'patch' || event.type === 'selection')) {
+      active.editUnavailable = false
+      refresh()
+    }
+  })
+
+  return {
+    setEditing: control.setEditing,
+    take(matches?: (point: PageTextResumePoint) => boolean) {
+      return control.take(matches && ((session) => matches(session.point)))?.point
+    },
+    visit(
+      id: string,
+      point: PageTextResumePoint,
+      reopen: (point: PageTextResumePoint) => void,
+      reveal: (focusToolbar?: boolean) => void,
+      navigation?: Navigation,
+    ) {
+      control.visit(
+        id,
+        { point, navigation },
+        (session) => reopen(session.point),
+        () => {
+          const location = navigation?.scan(point)
+          const target = location?.next ? next : location?.previous ? previous : undefined
+          reveal(!navigation)
+          refresh()
+          if (!navigation) return
+          const focus =
+            target ??
+            (edit.hidden ? bar.querySelector<HTMLElement>('.sigil-return-page-text') : edit)
+          focus?.focus({ preventScroll: true })
+        },
+      )
+    },
+    destroy() {
+      control.destroy()
+      stopLocale()
+      stopEngine()
+      bar.remove()
+      active = undefined
+    },
+  }
 }
 
 export function createLinkNameReviewVisit(

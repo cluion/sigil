@@ -126,6 +126,19 @@ for (const studio of [true, false]) {
         const event = layout.getByRole('radio', { name: studio ? '活動頁' : 'Event page' })
         await expect(event).toBeChecked()
         await expect(event).toBeFocused()
+        const customize = layout.getByText(studio ? '自訂版型' : 'Customize layout', {
+          exact: true,
+        })
+        const headline = layout.getByRole('textbox', {
+          name: studio ? '主標題' : 'Main heading',
+          exact: true,
+        })
+        const introduction = layout.getByRole('textbox', {
+          name: studio ? '開場文字' : 'Introduction',
+          exact: true,
+        })
+        await use(customize)
+        await headline.fill('Discard this draft')
         await use(button(layout, 'Cancel', '取消'))
         await expect(startLayout).toBeFocused()
 
@@ -142,6 +155,7 @@ for (const studio of [true, false]) {
         await expect(preview.getByRole('heading', { level: 1 })).toHaveText(
           studio ? '週末手作工作坊' : 'Weekend craft workshop',
         )
+        await expect(headline).toBeHidden()
         if (touch) await layout.getByText(studio ? '作品集' : 'Portfolio', { exact: true }).tap()
         else await event.press('ArrowRight')
         const portfolioTitle = studio ? '設計作品集' : 'Design portfolio'
@@ -174,24 +188,68 @@ for (const studio of [true, false]) {
         await expect(portfolio).toBeChecked()
         await expect(previewDevice).toHaveValue('mobile')
         await expect.poll(columns).toBe(1)
+
+        await use(customize)
+        await expect(headline).toHaveValue(portfolioTitle)
+        const about = layout.getByRole('checkbox', {
+          name: studio ? '關於我' : 'About me',
+          exact: true,
+        })
+        const insertLayout = button(layout, 'Insert layout', '插入版型')
+        const chosenTitle = studio ? '河岸設計 <作品集>' : 'River studio <portfolio>'
+        const chosenIntro = studio
+          ? '從研究到實作的三個專案。'
+          : 'Three projects from research to launch.'
+        await headline.fill('  ')
+        await expect(headline).toHaveAccessibleDescription(
+          studio ? '請輸入主標題。' : 'Enter a main heading.',
+        )
+        await expect(insertLayout).toBeDisabled()
+        await headline.fill(chosenTitle)
+        await introduction.fill(chosenIntro)
+        if (touch) await about.tap()
+        else await about.press('Space')
+        await expect(about).not.toBeChecked()
+        await expect(preview.getByRole('heading', { level: 1 })).toHaveText(chosenTitle)
+        await expect(preview.getByText(chosenIntro, { exact: true })).toBeVisible()
+        await expect(
+          preview.getByRole('heading', { name: studio ? '關於我' : 'About me' }),
+        ).toHaveCount(0)
+
+        if (touch) await layout.getByText(studio ? '文章' : 'Article', { exact: true }).tap()
+        else await portfolio.press('ArrowRight')
+        const introDefault = await introduction.inputValue()
+        await introduction.fill('')
+        await expect(preview.getByText(introDefault, { exact: true })).toHaveCount(0)
+        await use(button(layout, 'Reset layout content', '還原版型內容'))
+        await expect(headline).toBeFocused()
+        await expect(introduction).toHaveValue(introDefault)
+        if (touch) await layout.getByText(studio ? '作品集' : 'Portfolio', { exact: true }).tap()
+        else await article.press('ArrowLeft')
+        await expect(headline).toHaveValue(chosenTitle)
+        await expect(about).not.toBeChecked()
+        await expect(previewDevice).toHaveValue('mobile')
         await expect(canvas.getByRole('heading', { name: portfolioTitle })).toHaveCount(0)
+        await expect(canvas.getByRole('heading', { name: chosenTitle })).toHaveCount(0)
         await expect.poll(canvasWidth).toBe(initialWidth)
         if (info.project.name === 'chromium' && touch)
           await page.screenshot({
-            path: info.outputPath(`starter-layout-${studio ? 'studio' : 'sdk'}-320.png`),
+            path: info.outputPath(`customized-layout-${studio ? 'studio' : 'sdk'}-320.png`),
+            animations: 'disabled',
           })
-        await use(button(layout, 'Insert layout', '插入版型'))
+        await use(insertLayout)
         await expect(layout).toBeHidden()
-        await expect(selected).toHaveText(portfolioTitle)
+        await expect(selected).toHaveText(chosenTitle)
+        await expect(canvas.getByText(chosenIntro, { exact: true })).toBeVisible()
         await expect(canvas.getByRole('heading', { level: 2 })).toHaveText(
-          studio ? ['精選作品', '關於我'] : ['Selected work', 'About me'],
+          studio ? '精選作品' : 'Selected work',
         )
         await expect(
           page.getByRole('toolbar', { name: studio ? '元件操作' : 'Component actions' }),
         ).toBeFocused()
         await undo()
         await expect(guide).toBeVisible()
-        await expect(canvas.getByRole('heading', { name: portfolioTitle })).toHaveCount(0)
+        await expect(canvas.getByRole('heading', { name: chosenTitle })).toHaveCount(0)
         const sandboxDenial =
           "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
         expect(errors.filter((error) => error !== sandboxDenial)).toEqual([])

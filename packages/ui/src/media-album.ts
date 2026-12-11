@@ -7,7 +7,14 @@ import {
   type Style,
 } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
-import { imageFramingRatios } from './image-crop-geometry.js'
+import {
+  getImageCrop,
+  imageFramingRatios,
+  panImageCrop,
+  type FocusPoint,
+  type ImageCrop,
+  type ImageSize,
+} from './image-crop-geometry.js'
 import { galleryImageFilename } from './page-images.js'
 import {
   albumColumnOptions,
@@ -27,6 +34,7 @@ export interface MediaAlbumPhoto {
   item: AssetItem
   alt: string
   caption: string
+  cropFocus?: FocusPoint
 }
 
 interface AlbumOptions {
@@ -59,6 +67,15 @@ const words = {
   edit_captions: ['編輯圖說', 'Edit captions'],
   finish_captions: ['完成編輯', 'Done editing'],
   caption_photo: ['照片', 'Photo'],
+  edit_crop: ['調整裁切焦點', 'Adjust crop focus'],
+  finish_crop: ['完成構圖', 'Done adjusting crop'],
+  horizontal_focus: ['水平焦點', 'Horizontal focus'],
+  vertical_focus: ['垂直焦點', 'Vertical focus'],
+  center_focus: ['置中', 'Center crop'],
+  pan_crop: ['可拖曳已選照片調整構圖。', 'Drag the selected photo to adjust its crop.'],
+  photo_fits: ['目前比例可完整顯示這張照片。', 'This photo fits the frame without cropping.'],
+  crop_loading: ['照片載入後即可調整。', 'Crop controls are available after the photo loads.'],
+  crop_unavailable: ['無法載入這張照片。', 'Could not load this photo.'],
   back_to_arrangement: ['返回編排', 'Back to arrangement'],
   preview_device: ['預覽裝置', 'Preview device'],
   desktop: ['桌面', 'Desktop'],
@@ -148,14 +165,22 @@ ${reorderDragStyles}
 .sigil-album-preview-devices button {flex:1;}
 .sigil-album-preview-devices button[aria-pressed=true] {background:var(--media-fill);color:var(--media-ink);border-color:var(--media-accent);font-weight:650;}
 .sigil-album-layout-fields {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));align-items:end;gap:8px;}
-.sigil-album-caption-fields {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:8px;}
+.sigil-album-photo-fields {display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:8px;}
+.sigil-album-preview[data-photo-editor=crop] .sigil-album-photo-fields {grid-template-columns:minmax(0,1fr);}
+.sigil-album-crop-controls {display:grid;gap:6px;min-width:0;}
+.sigil-album-crop-ranges {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.sigil-album-crop-ranges input[type=range] {padding:0;border:0;background:transparent;accent-color:var(--media-accent);}
+.sigil-album-crop-tools {display:flex;align-items:center;flex-wrap:wrap;gap:6px 10px;}
+.sigil-album-crop-tools p {flex:1 1 10rem;}
 .sigil-album-preview select {box-sizing:border-box;width:100%;min-width:0;min-height:44px;padding:5px 8px;border:1px solid var(--media-edge);border-radius:6px;background:var(--media-paper);color:var(--media-ink);font:inherit;font-size:16px;}
 .sigil-album-preview select:focus-visible {outline:2px solid var(--media-accent);outline-offset:-2px;}
 .sigil-album-preview-scroll {overflow:auto;overscroll-behavior:contain;border:1px solid var(--media-edge);border-radius:8px;background:var(--media-fill);padding:8px;}
 .sigil-album-preview-scroll:focus-visible {outline:2px solid var(--media-accent);outline-offset:-2px;}
 .sigil-album-preview-grid {box-sizing:border-box;margin-inline:auto;padding:12px;background:var(--media-paper);border:1px solid var(--media-edge);border-radius:6px;}
-.sigil-album-preview[data-editing-captions] figure {cursor:pointer;}
-.sigil-album-preview[data-editing-captions] figure[data-caption-photo=true] {outline:2px solid var(--media-accent);outline-offset:2px;}
+.sigil-album-preview[data-photo-editor] figure {cursor:pointer;}
+.sigil-album-preview[data-photo-editor] figure[data-preview-photo=true] {outline:2px solid var(--media-accent);outline-offset:2px;}
+.sigil-album-preview img[data-crop-draggable] {cursor:grab;touch-action:none;user-select:none;}
+.sigil-album-preview img[data-crop-dragging] {cursor:grabbing;}
 .sigil-album-footer-actions {display:flex;flex-wrap:wrap;gap:6px;margin-inline-start:auto;}
 @media(max-width:520px) {
   .sigil-album-layout-fields {grid-template-columns:repeat(2,minmax(0,1fr));}
@@ -169,6 +194,7 @@ ${reorderDragStyles}
 `
 
 const gapChoices = Object.keys(albumGaps) as (keyof typeof albumGaps)[]
+const centerFocus: Readonly<FocusPoint> = { x: 50, y: 50 }
 
 function applyStyle(el: HTMLElement, style: Readonly<Style>) {
   for (const [property, value] of Object.entries(style)) el.style.setProperty(property, value)
@@ -233,7 +259,7 @@ export function createMediaAlbum(opts: AlbumOptions) {
   const { signal } = events
   let ordered: Draft[] = []
   const selected = new Map<string, Draft>()
-  const clearedNotes = new Map<string, Pick<Draft, 'alt' | 'caption'>>()
+  const clearedNotes = new Map<string, Pick<Draft, 'alt' | 'caption' | 'cropFocus'>>()
   const rowDraft = new WeakMap<Element, Draft>()
   let revision = 0
   let destroyed = false
@@ -246,8 +272,21 @@ export function createMediaAlbum(opts: AlbumOptions) {
   const customColumns: NonNullable<MediaAlbumLayout['columns']> = {}
   let gap: NonNullable<MediaAlbumLayout['gap']> = 'standard'
   let photoRatio: MediaAlbumLayout['photoRatio']
-  let captionDraft: Draft | undefined
-  let editingCaptions = false
+  let previewPhoto: Draft | undefined
+  let photoEditor: 'caption' | 'crop' | undefined
+  let cropDrag:
+    | {
+        pointer: number
+        img: HTMLImageElement
+        photo: Draft
+        start: FocusPoint
+        crop: ImageCrop
+        frame: ImageSize
+        x: number
+        y: number
+        point: FocusPoint
+      }
+    | undefined
   function t(key: keyof typeof words) {
     if (key === 'rejected' && opts.destination) key = 'rejected_additions'
     const locale =
@@ -314,30 +353,65 @@ export function createMediaAlbum(opts: AlbumOptions) {
   const columnField = layoutField(['auto', ...albumColumnOptions.map(String)])
   const gapField = layoutField(gapChoices)
   const ratioField = layoutField(['', ...imageFramingRatios])
-  const captionFields = doc.createElement('div')
-  captionFields.className = 'sigil-album-caption-fields'
-  captionFields.id = preview.id + '-captions'
-  captionFields.hidden = true
+  const photoFields = doc.createElement('div')
+  photoFields.className = 'sigil-album-photo-fields'
+  photoFields.id = preview.id + '-photo'
+  photoFields.hidden = true
   const captionToggle = doc.createElement('button')
   captionToggle.type = 'button'
   captionToggle.dataset.albumAction = 'edit-captions'
-  captionToggle.setAttribute('aria-controls', captionFields.id)
+  captionToggle.setAttribute('aria-controls', photoFields.id)
+  const cropToggle = doc.createElement('button')
+  cropToggle.type = 'button'
+  cropToggle.dataset.albumAction = 'edit-crop'
+  cropToggle.setAttribute('aria-controls', photoFields.id)
   const photoLabel = doc.createElement('label')
   const photoLabelText = doc.createElement('span')
-  const captionPhoto = doc.createElement('select')
-  photoLabel.append(photoLabelText, captionPhoto)
+  const photoSelect = doc.createElement('select')
+  photoLabel.append(photoLabelText, photoSelect)
   const captionLabel = doc.createElement('label')
   const captionLabelText = doc.createElement('span')
   const captionInput = doc.createElement('input')
   captionInput.type = 'text'
   captionLabel.append(captionLabelText, captionInput)
-  captionFields.append(photoLabel, captionLabel)
+  const cropControls = doc.createElement('div')
+  cropControls.className = 'sigil-album-crop-controls'
+  const focusRanges = doc.createElement('div')
+  focusRanges.className = 'sigil-album-crop-ranges'
+  const cropTools = doc.createElement('div')
+  cropTools.className = 'sigil-album-crop-tools'
+  const cropHint = doc.createElement('p')
+  cropHint.id = preview.id + '-crop-hint'
+  const resetCrop = doc.createElement('button')
+  resetCrop.type = 'button'
+  cropTools.append(cropHint, resetCrop)
+  function focusRange() {
+    const label = doc.createElement('label')
+    const name = doc.createElement('span')
+    const value = doc.createElement('span')
+    value.setAttribute('aria-hidden', 'true')
+    const text = doc.createElement('span')
+    text.append(name, ' · ', value)
+    const input = doc.createElement('input')
+    input.type = 'range'
+    input.min = '0'
+    input.max = '100'
+    input.step = '1'
+    input.setAttribute('aria-describedby', cropHint.id)
+    label.append(text, input)
+    focusRanges.append(label)
+    return { name, input, value }
+  }
+  const focusX = focusRange()
+  const focusY = focusRange()
+  cropControls.append(focusRanges, cropTools)
+  photoFields.append(photoLabel, captionLabel, cropControls)
   const previewToolbar = doc.createElement('div')
   previewToolbar.className = 'sigil-album-preview-toolbar'
-  previewToolbar.append(previewDevices, captionToggle)
+  previewToolbar.append(previewDevices, captionToggle, cropToggle)
   const previewOptions = doc.createElement('div')
   previewOptions.className = 'sigil-album-preview-options'
-  previewOptions.append(previewToolbar, layoutFields, captionFields)
+  previewOptions.append(previewToolbar, layoutFields, photoFields)
   preview.append(previewOptions, previewScroll)
   const deviceButtons = devices.map((option) => {
     const button = doc.createElement('button')
@@ -346,9 +420,10 @@ export function createMediaAlbum(opts: AlbumOptions) {
     button.addEventListener(
       'click',
       () => {
+        cancelCropDrag()
         device = option
         updatePreviewLayout()
-        if (editingCaptions) revealCaptionPhoto()
+        if (photoEditor) revealPreviewPhoto()
         else previewScroll.scrollTop = 0
       },
       { signal },
@@ -438,11 +513,10 @@ export function createMediaAlbum(opts: AlbumOptions) {
     () => {
       if (layoutFields.hidden || preview.hidden || !active() || submitting) return
       photoRatio = imageFramingRatios.find((ratio) => ratio === ratioField.select.value)
-      const photoStyle = albumImageStyle(photoRatio)
-      for (const img of previewGrid.querySelectorAll('img')) {
-        img.style.setProperty('aspect-ratio', photoStyle['aspect-ratio'] ?? '')
-        img.style.setProperty('object-fit', photoStyle['object-fit'] ?? '')
-      }
+      previewGrid
+        .querySelectorAll('img')
+        .forEach((img, index) => paintPhotoCrop(img, ordered[index]?.cropFocus))
+      refreshLocale()
     },
     { signal },
   )
@@ -460,18 +534,22 @@ export function createMediaAlbum(opts: AlbumOptions) {
     }
   }
   function renderPreview() {
-    const photoStyle = albumImageStyle(photoRatio)
+    cancelCropDrag()
     const options: HTMLOptionElement[] = []
     const figures = ordered.map((photo, index) => {
-      const { item, alt, caption } = photo
+      const { item, alt, caption, cropFocus } = photo
       const figure = doc.createElement('figure')
-      figure.dataset.captionPhotoIndex = String(index)
+      figure.dataset.previewPhotoIndex = String(index)
       applyStyle(figure, photoFigureStyle)
       const img = doc.createElement('img')
       img.loading = 'lazy'
+      img.draggable = false
+      img.onload = img.onerror = () => {
+        if (img === selectedImage()) refreshCropControls()
+      }
       img.src = item.url
       img.alt = alt
-      applyStyle(img, photoStyle)
+      applyStyle(img, albumImageStyle(photoRatio, cropFocus))
       figure.append(img)
       paintCaption(figure, caption)
       const option = doc.createElement('option')
@@ -481,19 +559,22 @@ export function createMediaAlbum(opts: AlbumOptions) {
       return figure
     })
     previewGrid.replaceChildren(...figures)
-    captionPhoto.replaceChildren(...options)
-    selectCaptionPhoto(Math.max(0, captionDraft ? ordered.indexOf(captionDraft) : 0))
+    photoSelect.replaceChildren(...options)
+    selectPreviewPhoto(Math.max(0, previewPhoto ? ordered.indexOf(previewPhoto) : 0))
     updatePreviewLayout()
   }
-  function selectCaptionPhoto(index: number) {
-    captionDraft = ordered[index]
-    captionPhoto.selectedIndex = index
-    captionInput.value = captionDraft?.caption ?? ''
-    previewGrid.querySelector('[data-caption-photo]')?.removeAttribute('data-caption-photo')
-    previewGrid.children[index]?.setAttribute('data-caption-photo', 'true')
+  function selectPreviewPhoto(index: number) {
+    if (previewPhoto !== ordered[index]) cancelCropDrag()
+    previewGrid.querySelector('[data-crop-draggable]')?.removeAttribute('data-crop-draggable')
+    previewPhoto = ordered[index]
+    photoSelect.selectedIndex = index
+    captionInput.value = previewPhoto?.caption ?? ''
+    previewGrid.querySelector('[data-preview-photo]')?.removeAttribute('data-preview-photo')
+    previewGrid.children[index]?.setAttribute('data-preview-photo', 'true')
+    refreshCropControls()
   }
-  function revealCaptionPhoto() {
-    const figure = previewGrid.children[captionPhoto.selectedIndex]
+  function revealPreviewPhoto() {
+    const figure = previewGrid.children[photoSelect.selectedIndex]
     if (!figure) return
     const region = previewScroll.getBoundingClientRect()
     const target = figure.getBoundingClientRect()
@@ -501,52 +582,221 @@ export function createMediaAlbum(opts: AlbumOptions) {
       previewScroll.scrollTop += target.top - region.top
     }
   }
-  captionToggle.addEventListener(
-    'click',
-    () => {
-      if (!active() || preview.hidden || submitting) return
-      editingCaptions = !editingCaptions
-      refreshLocale()
-      if (editingCaptions) {
-        revealCaptionPhoto()
-        captionPhoto.focus({ preventScroll: true })
-      }
-    },
-    { signal },
-  )
-  captionPhoto.addEventListener(
+  function togglePhotoEditor(editor: 'caption' | 'crop') {
+    if (!active() || preview.hidden || submitting || (editor === 'crop' && !photoRatio)) return
+    cancelCropDrag()
+    photoEditor = photoEditor === editor ? undefined : editor
+    refreshLocale()
+    if (photoEditor) {
+      revealPreviewPhoto()
+      photoSelect.focus({ preventScroll: true })
+    }
+  }
+  captionToggle.addEventListener('click', () => togglePhotoEditor('caption'), { signal })
+  cropToggle.addEventListener('click', () => togglePhotoEditor('crop'), { signal })
+  photoSelect.addEventListener(
     'change',
     () => {
-      if (!active() || preview.hidden || !editingCaptions || submitting) return
-      selectCaptionPhoto(captionPhoto.selectedIndex)
-      revealCaptionPhoto()
+      if (!active() || preview.hidden || !photoEditor || submitting) return
+      selectPreviewPhoto(photoSelect.selectedIndex)
+      revealPreviewPhoto()
     },
     { signal },
   )
   previewGrid.addEventListener(
     'click',
     (event) => {
-      if (!active() || preview.hidden || !editingCaptions || submitting) return
+      if (!active() || preview.hidden || !photoEditor || submitting) return
       const figure = event.target instanceof Element ? event.target.closest('figure') : null
       if (figure?.parentElement === previewGrid)
-        selectCaptionPhoto(Number(figure.dataset.captionPhotoIndex))
+        selectPreviewPhoto(Number(figure.dataset.previewPhotoIndex))
     },
     { signal },
   )
   captionInput.addEventListener(
     'input',
     () => {
-      if (!active() || preview.hidden || !editingCaptions || !captionDraft || submitting) return
-      const field = captionDraft.row?.caption.input ?? captionInput
+      if (!active() || preview.hidden || photoEditor !== 'caption' || !previewPhoto || submitting)
+        return
+      const field = previewPhoto.row?.caption.input ?? captionInput
       if (field !== captionInput) field.value = captionInput.value
-      setPhotoText(captionDraft, 'caption', field)
-      const figure = previewGrid.children[captionPhoto.selectedIndex]
+      setPhotoText(previewPhoto, 'caption', field)
+      const figure = previewGrid.children[photoSelect.selectedIndex]
       if (figure) paintCaption(figure, captionInput.value)
     },
     { signal },
   )
+  function selectedImage(): HTMLImageElement | null {
+    return previewGrid.children[photoSelect.selectedIndex]?.querySelector('img') ?? null
+  }
+  function cropFor(img: HTMLImageElement | null) {
+    if (!img?.naturalWidth || !img.naturalHeight || !photoRatio) return
+    const [width, height] = photoRatio.split(' / ').map(Number)
+    return getImageCrop(
+      { width: img.naturalWidth, height: img.naturalHeight },
+      { width: width!, height: height! },
+      'cover',
+      centerFocus,
+    )
+  }
+  function paintPhotoCrop(img: HTMLImageElement, point?: FocusPoint) {
+    const style = albumImageStyle(photoRatio, point)
+    for (const property of ['aspect-ratio', 'object-fit', 'object-position'])
+      img.style.setProperty(property, style[property] ?? '')
+  }
+  function refreshCropControls(point: FocusPoint = previewPhoto?.cropFocus ?? centerFocus) {
+    const img = selectedImage()
+    const crop = photoEditor === 'crop' ? cropFor(img) : undefined
+    img?.toggleAttribute('data-crop-draggable', !!crop)
+    focusX.input.disabled = !crop || crop.width === 1
+    focusY.input.disabled = !crop || crop.height === 1
+    for (const [slider, value] of [
+      [focusX, point.x],
+      [focusY, point.y],
+    ] as const) {
+      slider.input.value = String(value)
+      slider.input.setAttribute('aria-valuetext', `${value}%`)
+      slider.value.textContent = `${value}%`
+    }
+    resetCrop.disabled = !previewPhoto?.cropFocus
+    const message = t(
+      crop
+        ? 'pan_crop'
+        : img?.naturalWidth
+          ? 'photo_fits'
+          : img?.complete
+            ? 'crop_unavailable'
+            : 'crop_loading',
+    )
+    if (cropHint.textContent !== message) cropHint.textContent = message
+  }
+  function setCropFocus(point: FocusPoint) {
+    if (!active() || photoEditor !== 'crop' || !previewPhoto || !photoRatio || submitting) return
+    const previous = previewPhoto.cropFocus ?? centerFocus
+    if (previous.x !== point.x || previous.y !== point.y) {
+      previewPhoto.cropFocus = point.x === 50 && point.y === 50 ? undefined : point
+      revision++
+      if (issue === 'rejected') clearError()
+    }
+    const img = selectedImage()
+    if (img) paintPhotoCrop(img, previewPhoto.cropFocus)
+    refreshCropControls()
+  }
+  for (const [axis, field] of [
+    ['x', focusX],
+    ['y', focusY],
+  ] as const) {
+    field.input.addEventListener(
+      'input',
+      () => {
+        const value = field.input.valueAsNumber
+        if (field.input.disabled || !Number.isFinite(value)) return
+        cancelCropDrag()
+        setCropFocus({ ...(previewPhoto?.cropFocus ?? centerFocus), [axis]: value })
+      },
+      { signal },
+    )
+  }
+  resetCrop.addEventListener(
+    'click',
+    () => {
+      cancelCropDrag()
+      setCropFocus(centerFocus)
+      const field = focusX.input.disabled ? focusY.input : focusX.input
+      ;(field.disabled ? photoSelect : field).focus({ preventScroll: true })
+    },
+    { signal },
+  )
+
+  function releaseCropDrag() {
+    const drag = cropDrag
+    cropDrag = undefined
+    drag?.img.removeAttribute('data-crop-dragging')
+    if (drag?.img.hasPointerCapture?.(drag.pointer)) drag.img.releasePointerCapture(drag.pointer)
+    return drag
+  }
+  function cancelCropDrag() {
+    const drag = releaseCropDrag()
+    if (!drag) return
+    paintPhotoCrop(drag.img, drag.photo.cropFocus)
+    refreshCropControls()
+  }
+  previewGrid.addEventListener(
+    'pointerdown',
+    (event) => {
+      const img = selectedImage()
+      if (
+        event.button !== 0 ||
+        cropDrag ||
+        event.target !== img ||
+        !img ||
+        !previewPhoto ||
+        !img.hasAttribute('data-crop-draggable') ||
+        submitting
+      )
+        return
+      const crop = cropFor(img)
+      const { width, height } = img.getBoundingClientRect()
+      if (!crop || !width || !height) return
+      const start = previewPhoto.cropFocus ?? centerFocus
+      cropDrag = {
+        pointer: event.pointerId,
+        img,
+        photo: previewPhoto,
+        start,
+        crop,
+        frame: { width, height },
+        x: event.clientX,
+        y: event.clientY,
+        point: start,
+      }
+      img.setAttribute('data-crop-dragging', '')
+      img.setPointerCapture?.(event.pointerId)
+      event.preventDefault()
+    },
+    { signal },
+  )
+  function moveCropDrag(event: PointerEvent) {
+    const drag = cropDrag
+    if (drag?.pointer !== event.pointerId) return
+    const rect = drag.img.getBoundingClientRect()
+    if (rect.width !== drag.frame.width || rect.height !== drag.frame.height)
+      return cancelCropDrag()
+    const point = panImageCrop(
+      drag.crop,
+      drag.start,
+      drag.frame,
+      event.clientX - drag.x,
+      event.clientY - drag.y,
+    )
+    if (!point) return
+    drag.point = { x: Math.round(point.x), y: Math.round(point.y) }
+    paintPhotoCrop(drag.img, drag.point)
+    refreshCropControls(drag.point)
+  }
+  previewGrid.addEventListener('pointermove', moveCropDrag, { signal })
+  previewGrid.addEventListener(
+    'pointerup',
+    (event) => {
+      if (cropDrag?.pointer !== event.pointerId) return
+      moveCropDrag(event)
+      const drag = releaseCropDrag()
+      if (drag) setCropFocus(drag.point)
+    },
+    { signal },
+  )
+  for (const event of ['pointercancel', 'lostpointercapture'] as const)
+    previewGrid.addEventListener(
+      event,
+      (e) => {
+        if (cropDrag?.pointer === e.pointerId) cancelCropDrag()
+      },
+      { signal },
+    )
+
   function closePreview(restoreFocus = true): boolean {
     if (preview.hidden) return false
+    cancelCropDrag()
     preview.hidden = true
     previewGrid.replaceChildren()
     refreshLocale()
@@ -562,7 +812,7 @@ export function createMediaAlbum(opts: AlbumOptions) {
       renderPreview()
       preview.hidden = false
       refreshLocale()
-      if (editingCaptions) revealCaptionPhoto()
+      if (photoEditor) revealPreviewPhoto()
       else previewScroll.scrollTop = 0
       deviceButtons[devices.indexOf(device)]!.focus({ preventScroll: true })
     },
@@ -594,14 +844,24 @@ export function createMediaAlbum(opts: AlbumOptions) {
       deviceButtons[index]!.textContent = t(option)
     })
     if (previewing) {
-      captionToggle.textContent = t(editingCaptions ? 'finish_captions' : 'edit_captions')
-      captionToggle.setAttribute('aria-expanded', String(editingCaptions))
-      preview.toggleAttribute('data-editing-captions', editingCaptions)
-      captionFields.hidden = !editingCaptions
-      layoutFields.hidden = editingCaptions || !canAdjustLayout
+      captionToggle.textContent = t(photoEditor === 'caption' ? 'finish_captions' : 'edit_captions')
+      captionToggle.setAttribute('aria-expanded', String(photoEditor === 'caption'))
+      cropToggle.textContent = t(photoEditor === 'crop' ? 'finish_crop' : 'edit_crop')
+      cropToggle.setAttribute('aria-expanded', String(photoEditor === 'crop'))
+      cropToggle.hidden = !canAdjustLayout || !photoRatio
+      if (photoEditor) preview.dataset.photoEditor = photoEditor
+      else delete preview.dataset.photoEditor
+      photoFields.hidden = !photoEditor
+      captionLabel.hidden = photoEditor !== 'caption'
+      cropControls.hidden = photoEditor !== 'crop'
+      layoutFields.hidden = !!photoEditor || !canAdjustLayout
       photoLabelText.textContent = t('caption_photo')
       captionLabelText.textContent = t('caption')
+      focusX.name.textContent = t('horizontal_focus')
+      focusY.name.textContent = t('vertical_focus')
+      resetCrop.textContent = t('center_focus')
       refreshLayoutFields()
+      refreshCropControls(cropDrag?.point)
     }
     reviewPosition.textContent = t('review_position')
     feedback.textContent = positionUpdated
@@ -705,6 +965,8 @@ export function createMediaAlbum(opts: AlbumOptions) {
     refreshLocale()
   }
   function remove(draft: Draft) {
+    if (draft.cropFocus)
+      clearedNotes.set(draft.item.url, { alt: '', caption: '', cropFocus: draft.cropFocus })
     selected.delete(draft.item.url)
     ordered.splice(ordered.indexOf(draft), 1)
     draft.row?.el.remove()
@@ -723,7 +985,12 @@ export function createMediaAlbum(opts: AlbumOptions) {
   }
   function append(item: AssetItem, alt?: string) {
     const saved = clearedNotes.get(item.url)
-    const draft = { item: { ...item }, alt: alt ?? saved?.alt ?? '', caption: saved?.caption ?? '' }
+    const draft = {
+      item: { ...item },
+      alt: alt ?? saved?.alt ?? '',
+      caption: saved?.caption ?? '',
+      ...(saved?.cropFocus && { cropFocus: saved.cropFocus }),
+    }
     clearedNotes.delete(item.url)
     selected.set(item.url, draft)
     ordered.push(draft)
@@ -834,10 +1101,11 @@ export function createMediaAlbum(opts: AlbumOptions) {
             }
           }
         }
-        const photos = ordered.map(({ item, alt, caption }) => ({
+        const photos = ordered.map(({ item, alt, caption, cropFocus }) => ({
           item: { ...item },
           alt,
           caption,
+          ...(photoRatio && cropFocus && { cropFocus: { ...cropFocus } }),
         }))
         const result =
           Object.keys(customColumns).length || gap !== 'standard' || photoRatio
@@ -872,10 +1140,10 @@ export function createMediaAlbum(opts: AlbumOptions) {
       for (const { url } of items) {
         const draft = selected.get(url)
         if (!draft) continue
-        const { alt, caption, row } = draft
-        if (alt || caption) clearedNotes.set(url, { alt, caption })
+        const { alt, caption, cropFocus } = draft
+        if (alt || caption || cropFocus) clearedNotes.set(url, { alt, caption, cropFocus })
         selected.delete(url)
-        row?.el.remove()
+        draft.row?.el.remove()
       }
       if (ordered.length === selected.size) return
       ordered = ordered.filter(({ item }) => selected.has(item.url))
@@ -910,8 +1178,9 @@ export function createMediaAlbum(opts: AlbumOptions) {
     refreshLocale,
     destroy() {
       destroyed = true
+      cancelCropDrag()
       events.abort()
-      captionDraft = undefined
+      previewPhoto = undefined
       selected.clear()
       clearedNotes.clear()
       ordered.length = 0

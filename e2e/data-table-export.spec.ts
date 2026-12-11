@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import { expect, test, type Locator } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import { readRangePaste, readTablePaste } from '../packages/ui/src/data-table-dialog-paste.js'
+import { tableToolsButton, useDataTableTool } from './data-table-tools.js'
 
 for (const touch of [false, true]) {
   test.describe(touch ? 'Export a table at 320px' : 'Export a table with the keyboard', () => {
@@ -28,7 +29,7 @@ for (const touch of [false, true]) {
       const workshop = '紙雕\t"東側"\n二樓'
       await cell(0, 1).fill(workshop)
       await cell(1, 1).fill('=1+2')
-      await use(action('copy-data'))
+      await useDataTableTool(dialog, action('copy-data'), use)
       await expect(dialog).toHaveAccessibleName('Export spreadsheet data')
       if (!touch) {
         await page.keyboard.press('Tab')
@@ -103,7 +104,7 @@ for (const touch of [false, true]) {
         await manual.press('ControlOrMeta+c')
       } else await expect(feedback).toContainText('Copied.')
       await use(action('copy-back'))
-      await expect(action('copy-data')).toBeFocused()
+      await expect(touch ? tableToolsButton(dialog) : action('copy-data')).toBeFocused()
       await cell(0, 2).press('ControlOrMeta+v')
       const source = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
       await expect(source).toBeVisible()
@@ -135,7 +136,7 @@ for (const touch of [false, true]) {
       const format = dialog.getByRole('combobox', { name: 'Data format' })
       const preview = dialog.locator('[data-data-table-paste-preview]')
 
-      await use(action('paste'))
+      await useDataTableTool(dialog, action('paste'), use)
       await page.evaluate(() => {
         const state = window as Window & { releaseSpreadsheetFile?: () => Promise<void> }
         const read = File.prototype.arrayBuffer
@@ -213,7 +214,7 @@ for (const touch of [false, true]) {
 
       await use(action('use-paste'))
       await expect(headers).toHaveText(['Time', 'Session', 'Room'])
-      await use(action('paste'))
+      await useDataTableTool(dialog, action('paste'), use)
       await use(dialog.getByRole('button', { name: 'Update cells', exact: true }))
       await dialog.getByRole('spinbutton', { name: 'Start at row' }).fill('2')
       await dialog.getByRole('combobox', { name: 'Start at column' }).selectOption('1')
@@ -225,7 +226,7 @@ for (const touch of [false, true]) {
       await expect(format).toHaveValue('tsv')
       await expect(preview.locator('tbody').getByRole('cell')).toHaveText(['新版備註', '追加說明'])
       await use(action('use-paste'))
-      await use(action('copy-data'))
+      await useDataTableTool(dialog, action('copy-data'), use)
       const download = page.waitForEvent('download')
       await use(action('download-csv'))
       const exported = await download

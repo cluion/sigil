@@ -1,11 +1,14 @@
-import type { I18n } from '@cluion/sigil-core'
+import { createId, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
+import { createOrderedItemPins } from './block-pins.js'
 import { uiText } from './i18n.js'
+import { deviceLabel } from './style-device.js'
 
 export interface StyleSearchField {
   element: HTMLElement
   property: string
   label: string
   reveal?: () => HTMLElement | undefined
+  readValue?: () => { value: string; source: ResponsiveDevice | null }
 }
 
 export interface StyleFieldLocation {
@@ -13,11 +16,54 @@ export interface StyleFieldLocation {
   focus?: () => boolean
 }
 
-export interface StyleSearchPreferences {
-  recent: string[]
-  pinned: Set<string>
-  pinnedExpanded: boolean
+export function createStyleSearchPreferences(view: Window | null, scope: string | false = false) {
+  let onPinChange: (() => void) | undefined
+  let root: string | undefined
+  let selection: string | null = null
+  const pinned = createOrderedItemPins(
+    view,
+    'sigil:style-field-pin:',
+    'sigil:style-field-pin-order:',
+    scope,
+    () => onPinChange?.(),
+  )
+  const preferences = {
+    recent: [] as string[],
+    pinned,
+    pinnedExpanded: true,
+    retainSearch: false,
+    search: undefined as { query: string; source: string } | undefined,
+    updateTarget(rootId: string, nodeId: string | null) {
+      if (root !== rootId) {
+        preferences.search = undefined
+        preferences.retainSearch = false
+      } else if (!preferences.retainSearch && selection !== nodeId) {
+        preferences.search = undefined
+      }
+      root = rootId
+      selection = nodeId
+    },
+    watchPins(refresh: () => void, signal: AbortSignal) {
+      onPinChange = refresh
+      signal.addEventListener(
+        'abort',
+        () => {
+          if (onPinChange === refresh) onPinChange = undefined
+        },
+        { once: true },
+      )
+    },
+  }
+  return preferences
 }
+
+export type StyleSearchPreferences = ReturnType<typeof createStyleSearchPreferences>
+
+const sourceOptions = [
+  ['all', '所有來源'],
+  ['current', '目前裝置'],
+  ['inherited', '沿用上層'],
+] as const
 
 function normalize(text: string): string {
   return text
@@ -39,12 +85,26 @@ export function mountStyleSearch(
   nested: readonly StyleSearchField[],
   preferences: StyleSearchPreferences,
   signal: AbortSignal,
+  device: ResponsiveDevice,
   i18n?: I18n,
 ) {
   const { recent: recentProperties, pinned } = preferences
+  const search = (preferences.search ??= { query: '', source: 'all' })
   const doc = context.ownerDocument
   const root = doc.createElement('div')
   root.className = 'sigil-style-search'
+  const controls = doc.createElement('div')
+  controls.className = 'sigil-style-search-controls'
+  const sourceFilter = doc.createElement('select')
+  sourceFilter.className = 'sigil-input'
+  sourceFilter.setAttribute('aria-label', uiText(i18n, 'style.search_source', '樣式來源'))
+  for (const [key, label] of sourceOptions) {
+    const option = doc.createElement('option')
+    option.value = key
+    option.textContent = uiText(i18n, 'style.search_source_' + key, label)
+    sourceFilter.append(option)
+  }
+  sourceFilter.value = search.source
   const input = doc.createElement('input')
   input.type = 'search'
   input.className = 'sigil-input'
@@ -52,6 +112,15 @@ export function mountStyleSearch(
   input.setAttribute('aria-label', input.placeholder)
   input.autocomplete = 'off'
   input.spellcheck = false
+  input.value = search.query
+  controls.append(sourceFilter, input)
+
+  const retainLabel = doc.createElement('label')
+  retainLabel.className = 'sigil-style-search-retain'
+  const retain = doc.createElement('input')
+  retain.type = 'checkbox'
+  retain.checked = preferences.retainSearch
+  retainLabel.append(retain, uiText(i18n, 'style.search_retain', '跨元件保留搜尋'))
 
   const recentHeading = doc.createElement('p')
   recentHeading.className = 'sigil-style-search-recent'
@@ -68,14 +137,23 @@ export function mountStyleSearch(
   pinnedFields.hidden = true
   pinnedFields.open = preferences.pinnedExpanded
   const pinnedSummary = doc.createElement('summary')
+  const reorder = doc.createElement('button')
+  reorder.type = 'button'
+  reorder.className = 'sigil-btn sigil-style-pins-reorder'
+  reorder.textContent = uiText(i18n, 'style.search_pin_reorder', '排序欄位')
+  reorder.setAttribute('aria-pressed', 'false')
+  reorder.hidden = true
   const pinnedList = doc.createElement('ul')
   pinnedList.className = 'sigil-style-search-results'
   pinnedList.setAttribute(
     'aria-label',
     uiText(i18n, 'style.search_pinned_list', '已釘選的樣式欄位'),
   )
-  pinnedFields.append(pinnedSummary, pinnedList)
-  root.append(input, status, recentHeading, results, pinnedFields)
+  const pinStatus = doc.createElement('p')
+  pinStatus.className = status.className
+  pinStatus.setAttribute('role', 'status')
+  pinnedFields.append(pinnedSummary, reorder, pinnedList, pinStatus)
+  root.append(controls, status, recentHeading, results, retainLabel, pinnedFields)
   context.after(root)
 
   const entries = Array.from(sections).flatMap(([panel, heading]) => {
@@ -105,7 +183,54 @@ export function mountStyleSearch(
   let pinsInResults = false
   const fieldsByProperty = new Map(entries.map((entry) => [entry.property, entry]))
   const resultPins = new Map<string, HTMLButtonElement>()
+  const resultValues: (() => void)[] = []
+  const pinnedValues: (() => void)[] = []
   let renderedPins: { property: string; enabled: boolean }[] = []
+  let reordering = false
+  let renderedReordering = false
+
+  function readValue(entry: StyleSearchField) {
+    const authored = entry.readValue?.()
+    return {
+      value: (authored?.value ?? entry.element.dataset.styleEffective)?.trim(),
+      source: authored ? authored.source : entry.element.dataset.styleSource,
+    }
+  }
+
+  function addValue(
+    button: HTMLButtonElement,
+    entry: StyleSearchField,
+    refreshers: (() => void)[],
+  ): void {
+    const detail = doc.createElement('small')
+    detail.id = 'sigil-style-search-value-' + createId()
+    detail.className = 'sigil-style-search-value'
+    detail.setAttribute('aria-hidden', 'true')
+    detail.hidden = true
+    button.append(detail)
+    function refreshValue() {
+      const { value, source } = readValue(entry)
+      let caption = ''
+      if (value && (source === 'desktop' || source === 'tablet' || source === 'mobile')) {
+        const label = deviceLabel(source, i18n)
+        const origin =
+          source !== device
+            ? `${uiText(i18n, 'style.inherit', '繼承')} ${label}`
+            : source === 'desktop'
+              ? uiText(i18n, 'style.base', '基礎樣式')
+              : `${label} ${uiText(i18n, 'style.override', '覆寫')}`
+        caption = `${value} · ${origin}`
+      }
+      if (detail.textContent === caption) return
+      detail.textContent = caption
+      detail.title = caption
+      detail.hidden = !caption
+      if (caption) button.setAttribute('aria-describedby', detail.id)
+      else button.removeAttribute('aria-describedby')
+    }
+    refreshers.push(refreshValue)
+    refreshValue()
+  }
 
   function jump(entry: (typeof entries)[number]): boolean {
     if (signal.aborted || !available(entry.element, entry.panel)) return false
@@ -115,7 +240,7 @@ export function mountStyleSearch(
     if (index !== -1) recentProperties.splice(index, 1)
     recentProperties.unshift(entry.property)
     recentProperties.length = Math.min(3, recentProperties.length)
-    input.value = ''
+    if (!preferences.retainSearch) input.value = ''
     showRecent = false
     refresh()
     if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) {
@@ -157,39 +282,57 @@ export function mountStyleSearch(
     button.textContent = pressed ? '★' : '☆'
   }
 
-  function renderPinned(): void {
-    const next = [...pinned].map((property) => {
+  function pinnedOrder(): string[] {
+    const ids = new Set(pinned.ids().filter((property) => /^[a-z][a-z0-9-]{0,127}$/.test(property)))
+    return [...new Set([...pinned.order(), ...ids])].filter((property) => ids.has(property))
+  }
+
+  function renderPinned(moved?: { property: string; direction: -1 | 1 }): void {
+    const order = pinnedOrder()
+    const next = order.map((property) => {
       const entry = fieldsByProperty.get(property)
       return { property, entry, enabled: !!entry && available(entry.element, entry.panel) }
     })
+    if (next.length < 2) reordering = false
     if (
+      renderedReordering === reordering &&
       next.length === renderedPins.length &&
       next.every(
         ({ property, enabled }, index) =>
           property === renderedPins[index]?.property && enabled === renderedPins[index]?.enabled,
       )
-    )
+    ) {
+      if (pinnedFields.open) for (const refreshValue of pinnedValues) refreshValue()
       return
+    }
+    renderedReordering = reordering
     renderedPins = next
-    const hadFocus = pinnedList.contains(doc.activeElement)
+    pinnedValues.length = 0
+    const active = doc.activeElement
+    const hadFocus = pinnedList.contains(active) || (active === reorder && next.length < 2)
     pinnedFields.hidden = !next.length
+    reorder.hidden = next.length < 2
+    reorder.setAttribute('aria-pressed', String(reordering))
     pinnedSummary.textContent = uiText(
       i18n,
       'style.search_pinned',
       '已釘選欄位（{count}）',
     ).replace('{count}', String(next.length))
     pinnedList.replaceChildren(
-      ...next.map(({ property, entry, enabled }) => {
+      ...next.map(({ property, entry, enabled }, index) => {
         const name = entry?.label ?? property
         const item = doc.createElement('li')
         item.className = 'sigil-style-field-actions'
+        item.dataset.pinnedStyleField = property
         const locate = doc.createElement('button')
         locate.type = 'button'
         locate.className = 'sigil-btn'
         locate.textContent = name
         locate.disabled = !enabled
-        if (entry && enabled) locate.addEventListener('click', () => jump(entry))
-        if (!enabled) {
+        if (entry && enabled) {
+          locate.addEventListener('click', () => jump(entry))
+          addValue(locate, entry, pinnedValues)
+        } else {
           const hint = doc.createElement('small')
           hint.textContent = uiText(i18n, 'style.search_pin_unavailable', '目前無法使用此欄位')
           locate.append(hint)
@@ -197,38 +340,101 @@ export function mountStyleSearch(
         const remove = pinButton(name, true)
         remove.textContent = '★'
         remove.addEventListener('click', () => togglePin(property, name))
-        item.append(locate, remove)
+        item.append(locate)
+        if (reordering) {
+          item.classList.add('sigil-style-field-reordering')
+          for (const direction of [-1, 1] as const) {
+            const move = doc.createElement('button')
+            move.type = 'button'
+            move.className = 'sigil-btn sigil-style-pin-step'
+            move.dataset.stylePinMove = String(direction)
+            move.textContent = direction < 0 ? '↑' : '↓'
+            move.disabled = !order[index + direction]
+            const label =
+              direction < 0
+                ? uiText(i18n, 'style.search_pin_earlier', '上移「{name}」')
+                : uiText(i18n, 'style.search_pin_later', '下移「{name}」')
+            move.setAttribute(
+              'aria-label',
+              label.replace('{name}', () => name),
+            )
+            move.addEventListener('click', () => {
+              const change = pinned.move(property, direction, pinnedOrder())
+              if (!change) return
+              renderPinned({ property, direction })
+              updatePinStatus(
+                uiText(i18n, 'style.search_pin_moved', '「{name}」已移至第 {position} 位。')
+                  .replace('{name}', () => name)
+                  .replace('{position}', String(change.position)),
+              )
+            })
+            item.append(move)
+          }
+        }
+        item.append(remove)
         return item
       }),
     )
+    if (moved) {
+      const row = Array.from(pinnedList.children).find(
+        (item) => (item as HTMLElement).dataset.pinnedStyleField === moved.property,
+      )
+      const target =
+        row?.querySelector<HTMLButtonElement>(
+          `[data-style-pin-move="${moved.direction}"]:enabled`,
+        ) ?? row?.querySelector<HTMLButtonElement>('[data-style-pin-move]:enabled')
+      ;(target ?? reorder).focus({ preventScroll: true })
+      target?.scrollIntoView({ block: 'nearest' })
+      return
+    }
     if (hadFocus) (next.length ? pinnedSummary : input).focus({ preventScroll: true })
   }
 
+  function updatePinStatus(message = ''): void {
+    pinStatus.textContent = [
+      message,
+      pinned.hasSessionChanges()
+        ? uiText(i18n, 'style.search_pin_temporary', '變更只保留在此次開啟的編輯器。')
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
+  }
+
   function togglePin(property: string, label: string): void {
-    if (!pinned.delete(property)) {
-      pinned.add(property)
+    pinned.toggle(property, false)
+    if (pinned.has(property)) {
       pinnedFields.open = true
       preferences.pinnedExpanded = true
     }
     const button = resultPins.get(property)
     if (button) paintPin(button, label, pinned.has(property))
     renderPinned()
+    updatePinStatus()
   }
 
   function refresh(): void {
+    search.query = input.value
+    search.source = sourceFilter.value
     renderPinned()
     const words = input.value.normalize('NFKC').split(/\s+/).map(normalize).filter(Boolean)
     const query = words.join('')
-    const recent = !query && showRecent
-    const matches = query
+    const scoped = search.source !== 'all'
+    const searching = !!query || scoped
+    retainLabel.hidden = !searching && !retain.checked
+    const recent = !searching && showRecent
+    const matches = searching
       ? entries
           .filter(
-            ({ terms, section, element, panel }) =>
-              (terms.some((term) => term.includes(query)) ||
+            (entry) =>
+              available(entry.element, entry.panel) &&
+              (!query ||
+                entry.terms.some((term) => term.includes(query)) ||
                 words.every(
-                  (word) => section.includes(word) || terms.some((term) => term.includes(word)),
+                  (word) =>
+                    entry.section.includes(word) || entry.terms.some((term) => term.includes(word)),
                 )) &&
-              available(element, panel),
+              (!scoped || matchesSource(entry)),
           )
           .sort((a, b) => rank(a.terms) - rank(b.terms))
       : recent
@@ -237,36 +443,47 @@ export function mountStyleSearch(
             return entry && available(entry.element, entry.panel) ? [entry] : []
           })
         : []
+    function matchesSource(entry: StyleSearchField) {
+      const { value, source } = readValue(entry)
+      return (
+        !!value && !!source && (search.source === 'current' ? source === device : source !== device)
+      )
+    }
     function rank(terms: string[]): number {
       if (terms.includes(query)) return 0
       if (terms.some((term) => term.startsWith(query))) return 1
       return terms.some((term) => term.includes(query)) ? 2 : 3
     }
     let message = ''
-    if (query) {
+    if (searching) {
       message = matches.length
         ? uiText(i18n, 'style.search_count', '找到 {count} 個欄位').replace(
             '{count}',
             String(matches.length),
           )
-        : uiText(i18n, 'style.search_empty', '找不到符合的欄位，試試「內距」或「padding」。')
+        : scoped
+          ? uiText(i18n, 'style.search_source_empty', '此來源沒有符合的欄位。')
+          : uiText(i18n, 'style.search_empty', '找不到符合的欄位，試試「內距」或「padding」。')
     }
     if (status.textContent !== message) status.textContent = message
     recentHeading.hidden = !recent || !matches.length
     if (recentHeading.hidden) results.removeAttribute('aria-label')
     else results.setAttribute('aria-label', recentHeading.textContent!)
     if (
-      pinsInResults === !!query &&
+      pinsInResults === searching &&
       matches.length === visible.length &&
       matches.every((entry, i) => entry === visible[i])
-    )
+    ) {
+      for (const refreshValue of resultValues) refreshValue()
       return
+    }
     const restoreFocus = results.contains(doc.activeElement)
     const focusedEntry = visible[resultButtons.findIndex((button) => button === doc.activeElement)]
     visible = matches
-    pinsInResults = !!query
+    pinsInResults = searching
     resultButtons = []
     resultPins.clear()
+    resultValues.length = 0
     results.replaceChildren()
     results.hidden = !matches.length
     for (const entry of matches) {
@@ -282,6 +499,7 @@ export function mountStyleSearch(
           ? [entry.heading.textContent, entry.property].join(' · ')
           : entry.property
       button.append(name, detail)
+      addValue(button, entry, resultValues)
       button.addEventListener('click', () => {
         if (!jump(entry) && !signal.aborted) {
           input.focus()
@@ -289,7 +507,7 @@ export function mountStyleSearch(
         }
       })
       item.append(button)
-      if (query) {
+      if (searching) {
         item.className = 'sigil-style-field-actions'
         const pin = pinButton(entry.label, false)
         paintPin(pin, entry.label, pinned.has(entry.property))
@@ -318,10 +536,38 @@ export function mountStyleSearch(
     refresh()
   }
   input.addEventListener('input', refresh, { signal })
+  sourceFilter.addEventListener('change', refresh, { signal })
+  retain.addEventListener(
+    'change',
+    () => {
+      preferences.retainSearch = retain.checked
+      refresh()
+      if (retainLabel.hidden) input.focus({ preventScroll: true })
+    },
+    { signal },
+  )
+  reorder.addEventListener(
+    'click',
+    () => {
+      reordering = !reordering
+      renderPinned()
+      updatePinStatus()
+    },
+    { signal },
+  )
+  preferences.watchPins(() => {
+    for (const [property, button] of resultPins) {
+      const entry = fieldsByProperty.get(property)
+      if (entry) paintPin(button, entry.label, pinned.has(property))
+    }
+    renderPinned()
+    updatePinStatus()
+  }, signal)
   pinnedFields.addEventListener(
     'toggle',
     () => {
       preferences.pinnedExpanded = pinnedFields.open
+      if (pinnedFields.open) for (const refreshValue of pinnedValues) refreshValue()
     },
     { signal },
   )
@@ -345,11 +591,15 @@ export function mountStyleSearch(
     'keydown',
     (event) => {
       if (event.isComposing || event.keyCode === 229) return
-      if (event.key === 'Escape' && (input.value || !recentHeading.hidden)) {
+      if (
+        event.key === 'Escape' &&
+        (input.value || search.source !== 'all' || !recentHeading.hidden)
+      ) {
         event.preventDefault()
         event.stopPropagation()
         input.focus()
         input.value = ''
+        sourceFilter.value = 'all'
         showRecent = false
         refresh()
       } else if (event.key === 'Enter' && event.target === input && resultButtons[0]) {
@@ -374,11 +624,11 @@ export function mountStyleSearch(
     },
     { signal },
   )
-  renderPinned()
+  refresh()
 
   return {
     refresh() {
-      if (!input.value && !showRecent && !pinned.size) return
+      if (!input.value && search.source === 'all' && !showRecent && !pinned.hasPins()) return
       queueMicrotask(() => {
         if (!signal.aborted) refresh()
       })

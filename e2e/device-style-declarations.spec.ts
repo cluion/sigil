@@ -123,6 +123,14 @@ for (const touch of [false, true]) {
     test('貼上 CSS 可定位錯誤、預覽修改並一次套用至目前裝置', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.insert(engine.getTree().id, {
+          id: 'preview-scroll-tail',
+          type: 'section',
+          style: { 'min-height': '900px' },
+        })
+      })
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       const panel = page.locator('.sigil-sdk-settings')
       await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
@@ -184,10 +192,163 @@ for (const touch of [false, true]) {
       await capture(page, info, touch ? 'css-paste-review-320' : 'css-paste-review')
       await use(dialog.getByRole('button', { name: 'Preview layout' }))
       const preview = dialog.locator('iframe[title="Style preview"]')
+      const previewDevice = dialog.getByRole('combobox', { name: 'Preview device', exact: true })
+      await expect(previewDevice).toHaveValue('mobile')
       await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('37px')
       await expect.poll(() => readHeadingStyle(preview, 'padding-bottom')).toBe('31px')
+      await previewDevice.selectOption('tablet')
+      await expect(previewDevice).toHaveAccessibleDescription('Applying saves Mobile styles.')
+      await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('24px')
+      await previewDevice.selectOption('mobile')
+      await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('37px')
       await use(dialog.getByRole('button', { name: 'Before', exact: true }))
       await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('21px')
+      await use(dialog.getByRole('button', { name: 'Compare both', exact: true }))
+      const computedStyles = dialog.getByRole('button', { name: 'Style differences', exact: true })
+      await expect(computedStyles).toBeEnabled()
+      await use(computedStyles)
+      const differences = dialog.getByRole('region', { name: 'Style differences', exact: true })
+      await expect(
+        differences.getByRole('row', { name: /^font-size/ }).getByRole('cell'),
+      ).toHaveText(['21px', '37px'])
+      await expect(
+        differences.getByRole('row', { name: /^padding-bottom/ }).getByRole('cell'),
+      ).toHaveText(['0px', '31px'])
+      await use(differences.getByRole('button', { name: 'Close style differences', exact: true }))
+
+      const beforeFrame = dialog.locator('iframe[title="Before"]')
+      const afterFrame = dialog.locator('iframe[title="After"]')
+      const overlay = dialog.getByRole('button', { name: 'Overlay comparison', exact: true })
+      const divider = dialog.getByRole('slider', { name: 'Overlay divider position' })
+      const panes = dialog.locator('.sigil-style-preview-panes')
+      await use(overlay)
+      await expect(overlay).toHaveAttribute('aria-pressed', 'true')
+      await expect(divider).toHaveValue('50')
+      await expect(divider).toHaveAttribute('aria-valuetext', '50% before, 50% after')
+      await expect(dialog.getByRole('button', { name: 'Sync scrolling', exact: true })).toBeHidden()
+      await expect
+        .poll(async () => {
+          const boxes = await Promise.all([beforeFrame.boundingBox(), afterFrame.boundingBox()])
+          return (
+            boxes.every((box) => box && box.width > 0 && box.height > 0) &&
+            JSON.stringify(boxes[0]) === JSON.stringify(boxes[1])
+          )
+        })
+        .toBe(true)
+      await capture(page, info, touch ? 'css-overlay-comparison-320' : 'css-overlay-comparison')
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('style-overlay-320.png'),
+          animations: 'disabled',
+        })
+      }
+      const rangeBox = (await divider.boundingBox())!
+      if (touch) {
+        await divider.tap({ position: { x: rangeBox.width * 0.72, y: rangeBox.height / 2 } })
+      } else {
+        await page.mouse.move(rangeBox.x + rangeBox.width / 2, rangeBox.y + rangeBox.height / 2)
+        await page.mouse.down()
+        await page.mouse.move(rangeBox.x + rangeBox.width * 0.72, rangeBox.y + rangeBox.height / 2)
+        await page.mouse.up()
+      }
+      await expect
+        .poll(() => divider.evaluate((element: HTMLInputElement) => element.valueAsNumber))
+        .toBeGreaterThan(55)
+      await divider.press('Home')
+      await expect(divider).toHaveValue('0')
+      await expect(panes).toHaveAttribute('data-overlay-end', '')
+      await divider.press('End')
+      await expect(divider).toHaveValue('100')
+      await divider.press('ArrowLeft')
+      await expect(divider).toHaveValue('99')
+      await expect(panes).not.toHaveAttribute('data-overlay-end')
+      await expect(panes).toHaveCSS('--st-overlay-reveal', '99%')
+      await expect.poll(() => readHeadingStyle(beforeFrame, 'font-size')).toBe('21px')
+      await expect.poll(() => readHeadingStyle(afterFrame, 'font-size')).toBe('37px')
+      const afterViewport = panes
+        .locator('.sigil-style-preview-pane')
+        .last()
+        .locator('[role=region]')
+      await afterViewport.evaluate((node) => {
+        node.scrollTop = 90
+      })
+      const scrollY = (node: HTMLIFrameElement) => node.contentWindow!.scrollY
+      await expect
+        .poll(async () => {
+          const [original, changed] = await Promise.all([
+            beforeFrame.evaluate(scrollY),
+            afterFrame.evaluate(scrollY),
+          ])
+          return changed > 20 && Math.abs(original - changed) <= 1
+        })
+        .toBe(true)
+      const scrollBoundary = dialog.getByText('One preview has reached its scroll limit.', {
+        exact: true,
+      })
+      await afterViewport.evaluate((node) => {
+        node.scrollTop = node.scrollHeight
+      })
+      await expect(scrollBoundary).toBeVisible()
+      await afterViewport.evaluate((node) => {
+        node.scrollTop = 0
+      })
+      await expect(scrollBoundary).toBeHidden()
+      await use(dialog.getByRole('button', { name: 'Before', exact: true }))
+      await expect(panes).not.toHaveAttribute('data-comparing')
+      await expect(divider).toBeHidden()
+      await use(overlay)
+      await expect(divider).toHaveValue('99')
+      await expect(panes).toHaveAttribute('data-overlay', '')
+
+      const widthButton = dialog.getByRole('button', { name: /^Preview width \(/ })
+      const widthDialog = page.getByRole('dialog', { name: 'Preview width', exact: true })
+      const widthInput = widthDialog.getByRole('spinbutton', { name: 'Width (px)', exact: true })
+      const applyWidth = widthDialog.getByRole('button', { name: 'Apply', exact: true })
+      const initialWidth = await afterFrame.evaluate((frame) => getComputedStyle(frame).width)
+      await use(widthButton)
+      await expect(widthInput).toBeFocused()
+      await widthInput.fill('0')
+      await use(applyWidth)
+      await expect(widthDialog.getByRole('alert')).toContainText('Enter a whole number')
+      await expect(afterFrame).toHaveCSS('width', initialWidth)
+      await widthInput.fill('480')
+      await capture(page, info, 'css-preview-breakpoint-picker')
+      await use(widthDialog.getByRole('button', { name: '480 px · Mobile', exact: true }))
+      await expect(widthButton).toBeFocused()
+      await expect(previewDevice).toHaveValue('mobile')
+      await expect(beforeFrame).toHaveCSS('width', '480px')
+      await expect(afterFrame).toHaveCSS('width', '480px')
+      await expect.poll(() => readHeadingStyle(beforeFrame, 'font-size')).toBe('21px')
+      await expect.poll(() => readHeadingStyle(afterFrame, 'font-size')).toBe('37px')
+
+      await use(widthButton)
+      await widthInput.fill('481')
+      await use(applyWidth)
+      await expect(previewDevice).toHaveValue('tablet')
+      await expect(previewDevice).toHaveAccessibleDescription('Applying saves Mobile styles.')
+      await expect(beforeFrame).toHaveCSS('width', '481px')
+      await expect(afterFrame).toHaveCSS('width', '481px')
+      await expect.poll(() => readHeadingStyle(beforeFrame, 'font-size')).toBe('24px')
+      await expect.poll(() => readHeadingStyle(afterFrame, 'font-size')).toBe('24px')
+      await capture(page, info, 'css-preview-breakpoint-comparison')
+
+      await use(dialog.getByRole('button', { name: 'Back to review', exact: true }))
+      await use(dialog.getByRole('button', { name: 'Preview layout', exact: true }))
+      await expect(overlay).toHaveAttribute('aria-pressed', 'true')
+      await expect(divider).toHaveValue('99')
+      await use(dialog.getByRole('button', { name: 'Compare both', exact: true }))
+      await expect(overlay).toHaveAttribute('aria-pressed', 'false')
+      await expect(divider).toBeHidden()
+      await expect(
+        dialog.getByRole('button', { name: 'Sync scrolling', exact: true }),
+      ).toBeVisible()
+      await expect(previewDevice).toHaveValue('tablet')
+      await expect(afterFrame).toHaveCSS('width', '481px')
+      await previewDevice.selectOption('mobile')
+      await expect(afterFrame).toHaveCSS('width', '480px')
+      await use(widthButton)
+      await use(widthDialog.getByRole('button', { name: 'Use device preset', exact: true }))
+      await expect(afterFrame).toHaveCSS('width', '375px')
       await expect(title).toHaveCSS('font-size', '21px')
       expect(await read()).toEqual(before)
       await use(apply)
@@ -212,7 +373,241 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
-    test('edits a stored declaration in place and previews its original cascade order', async ({
+    test('批次貼上 CSS 可搜尋、逐項核對與套用勾選的宣告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          responsiveStyles: { mobile: { padding: '10px', 'padding-left': '12px' } },
+        })
+      })
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      await use(page.getByRole('button', { name: 'Mobile', exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      await use(declarations.getByRole('button', { name: 'Paste CSS declarations', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Paste CSS declarations' })
+      const source = dialog.getByRole('textbox', { name: 'CSS declarations' })
+      const review = dialog.getByRole('button', { name: 'Review declarations', exact: true })
+      const previewAction = dialog.getByRole('button', { name: 'Preview layout', exact: true })
+      const apply = dialog.getByRole('button', { name: 'Apply declarations', exact: true })
+      const select = (name: string) => dialog.getByRole('checkbox', { name, exact: true })
+      const all = select('Select all declarations')
+      const allResults = select('Select all results')
+      const search = dialog.getByRole('searchbox', { name: 'Search CSS properties or values' })
+      const clear = dialog.getByRole('button', { name: 'Clear search', exact: true })
+      const selected = dialog.getByRole('button', { name: 'Show selected', exact: true })
+      const backToSearch = dialog.getByRole('button', { name: 'Back to search', exact: true })
+      const rows = dialog.getByRole('listitem')
+      const status = dialog.getByRole('status', { name: '' }).filter({ hasText: /selected/ })
+      await source.fill('padding-left: 31px;\npadding: 18px;\noutline-offset: 5px;')
+      await use(review)
+      await expect(all).toBeChecked()
+      await expect(status).toHaveText('3 of 3 selected')
+      await toggle(all)
+      await expect(status).toHaveText('Nothing is selected.')
+      await expect(previewAction).toBeDisabled()
+      await expect(apply).toBeDisabled()
+      await expect(selected).toBeDisabled()
+      await toggle(all)
+      await search.fill('31px')
+      await expect(rows).toHaveCount(1)
+      await use(selected)
+      await expect(search).toBeHidden()
+      await expect(rows).toHaveCount(3)
+      await expect(select('padding-left')).toHaveAccessibleDescription(
+        'Later shorthand padding expands to 18px for this property.',
+      )
+      await capture(page, info, 'css-paste-review-all-selected')
+      await toggle(select('padding'))
+      await expect(rows).toHaveCount(2)
+      await expect(select('outline-offset')).toBeFocused()
+      await expect(select('padding-left')).toHaveAccessibleDescription('')
+      await toggle(select('outline-offset'))
+      await expect(select('padding-left')).toBeFocused()
+      await toggle(select('padding-left'))
+      await expect(rows).toHaveCount(0)
+      await expect(backToSearch).toBeFocused()
+      await expect(status).toHaveText('Nothing is selected.')
+      await expect(apply).toBeDisabled()
+      await use(backToSearch)
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('31px')
+      await search.fill('ＰＡＤＤＩＮＧ-left 12PX')
+      await expect(rows).toHaveCount(1)
+      await expect(select('padding-left')).toBeVisible()
+      await toggle(allResults)
+      await expect(status).toHaveText('1 of 3 selected')
+      await search.fill('5px')
+      await expect(rows).toHaveCount(1)
+      await expect(select('outline-offset')).toBeVisible()
+      await toggle(allResults)
+      await expect(status).toHaveText('2 of 3 selected · 1 outside search')
+      await search.fill('no results')
+      await expect(rows).toHaveCount(0)
+      await expect(allResults).toBeDisabled()
+      await expect(status).toHaveText(
+        'No matching declarations · 2 of 3 selected · 2 outside search',
+      )
+      if (touch) await use(clear)
+      else await search.press('Escape')
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue('')
+      await expect(all).toBeChecked({ indeterminate: true })
+      await expect(select('padding')).not.toBeChecked()
+      await expect(status).toHaveText('2 of 3 selected')
+      await search.fill('31px')
+      await expect(status).toHaveText('2 of 3 selected · 1 outside search')
+      await use(selected)
+      await expect(rows).toHaveCount(2)
+
+      const preview = dialog.locator('iframe[title="Style preview"]')
+      await use(previewAction)
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('31px')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-right')).toBe('10px')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          responsiveStyles: { mobile: { padding: '14px' } },
+        })
+      })
+      await expect(dialog.getByRole('alert')).toContainText('The page changed.')
+      await expect(apply).toBeHidden()
+      await use(review)
+      await expect(search).toBeHidden()
+      await expect(rows).toHaveCount(2)
+      await expect(status).toHaveText('2 of 3 selected')
+      await use(previewAction)
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('31px')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-right')).toBe('14px')
+      await use(dialog.getByRole('button', { name: 'Back to review', exact: true }))
+      await expect(backToSearch).toBeVisible()
+      await use(backToSearch)
+      await expect(search).toHaveValue('31px')
+      await use(clear)
+      await expect(select('padding')).not.toBeChecked()
+
+      const read = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          const node = engine.getTree().children!.find(({ id }) => id === 'heading')!
+          return {
+            desktop: node.style,
+            tablet: node.responsiveStyles?.tablet,
+            mobile: Object.entries(node.responsiveStyles?.mobile ?? {}),
+          }
+        })
+      const before = await read()
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      expect(await read()).toEqual({
+        ...before,
+        mobile: [
+          ...before.mobile.filter(([name]) => name !== 'padding-left'),
+          ['padding-left', '31px'],
+          ['outline-offset', '5px'],
+        ],
+      })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('批次貼上 CSS 可調整所選順序，依新順序預覽與套用', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      const device = touch ? 'Mobile' : 'Desktop'
+      await page.evaluate((target) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const style = { 'padding-left': '31px', 'outline-offset': '5px', padding: '18px' }
+        engine.update(
+          'heading',
+          target === 'Desktop' ? { style } : { responsiveStyles: { mobile: style } },
+        )
+      }, device)
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      await use(page.getByRole('button', { name: device, exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      await use(declarations.getByRole('button', { name: 'Paste CSS declarations', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Paste CSS declarations', exact: true })
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const rows = dialog.getByRole('listitem')
+      const properties = rows.locator('strong code')
+      const left = dialog.getByRole('checkbox', { name: 'padding-left', exact: true })
+      const source = 'padding-left: 31px;\noutline-offset: 5px;\npadding: 18px;'
+      await dialog.getByRole('textbox', { name: 'CSS declarations' }).fill(source)
+      await use(button('Review declarations'))
+      await expect(button('Apply declarations')).toBeDisabled()
+      await toggle(dialog.getByRole('checkbox', { name: 'outline-offset', exact: true }))
+      await use(button('Show selected'))
+      await expect(properties).toHaveText(['padding-left', 'padding'])
+      await expect(left).toHaveAccessibleDescription(
+        'Later shorthand padding expands to 18px for this property.',
+      )
+      const up = button('Move up · padding-left')
+      const down = button('Move down · padding-left')
+      await expect(up).toBeDisabled()
+      await use(down)
+      await expect(properties).toHaveText(['padding', 'padding-left'])
+      await expect(left).toHaveAccessibleDescription('')
+      await expect(up).toBeFocused()
+      await expect(down).toBeDisabled()
+      await expect(dialog.getByRole('status')).toHaveText(
+        '2 of 3 selected · padding-left moved to position 2',
+      )
+      await capture(page, info, 'css-paste-reordered-selection')
+
+      await use(button('Back to search'))
+      await expect(properties).toHaveText(['padding', 'outline-offset', 'padding-left'])
+      await use(button('Show selected'))
+      await use(button('Preview layout'))
+      const preview = dialog.locator('iframe[title="Style preview"]')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('31px')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-right')).toBe('18px')
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', { style: { 'font-size': '33px' } })
+      })
+      await expect(dialog.getByRole('alert')).toContainText('The page changed.')
+      await expect(dialog.getByRole('textbox', { name: 'CSS declarations' })).toHaveValue(source)
+      await use(button('Review declarations'))
+      await expect(properties).toHaveText(['padding', 'padding-left'])
+
+      const read = () =>
+        page.evaluate((target) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          const node = engine.getTree().children!.find(({ id }) => id === 'heading')!
+          return Object.entries(
+            (target === 'Desktop' ? node.style : node.responsiveStyles?.mobile) ?? {},
+          )
+        }, device)
+      const before = await read()
+      await use(button('Apply declarations'))
+      await expect(dialog).toBeHidden()
+      expect(await read()).toEqual([
+        ...before.filter(([key]) => key !== 'padding' && key !== 'padding-left'),
+        ['padding', '18px'],
+        ['padding-left', '31px'],
+      ])
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('previews editing a declaration in place or moving it after a shorthand', async ({
       page,
     }, info) => {
       const errors = await prepareDemo(page)
@@ -302,6 +697,42 @@ for (const touch of [false, true]) {
         (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
       )
       expect(await read()).toEqual(before)
+
+      await use(edit('padding-left'))
+      const moveLast = dialog.getByRole('checkbox', { name: 'Move to end of device declarations' })
+      await expect(moveLast).not.toBeChecked()
+      await expect(moveLast).toHaveAccessibleDescription(
+        'Later shorthand padding also sets this property.',
+      )
+      await expect(input).toHaveValue('13px')
+      await moveLast.check()
+      await use(review)
+      await expect(
+        dialog.getByText('This declaration will be applied last on this device.'),
+      ).toBeVisible()
+      await use(preview)
+      await expect.poll(() => readHeadingStyle(frame, 'padding-left')).toBe('13px')
+      await expect.poll(() => readHeadingStyle(frame, 'padding-right')).toBe('22px')
+      await expect(title).toHaveCSS('padding-left', '22px')
+      if (touch) await capture(page, info, 'move-css-declaration-preview-320')
+      await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(edit('padding-left')).toBeFocused()
+      await expect(title).toHaveCSS('padding-left', '13px')
+      await expect(title).toHaveCSS('padding-right', '22px')
+      const moved = await read()
+      expect(moved.mobile).toEqual([
+        ...before.mobile.filter(([key]) => key !== 'padding-left'),
+        ['padding-left', '13px'],
+      ])
+      expect(moved.desktop).toEqual(before.desktop)
+      expect(moved.tablet).toEqual(before.tablet)
+      expect(moved.history).not.toBe(before.history)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      await expect(title).toHaveCSS('padding-left', '22px')
       expect(errors).toEqual([])
     })
 
@@ -1472,6 +1903,244 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('shares a responsive declaration using the chosen draft and restores earlier inputs', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          style: { 'font-size': '16px' },
+          responsiveStyles: {
+            tablet: { 'font-size': '22px', 'letter-spacing': '2px' },
+            mobile: { 'font-size': '28px', 'padding-bottom': '7px' },
+          },
+        })
+      })
+      const snapshot = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          const child = engine.getTree().children!.find(({ id }) => id === 'heading')!
+          return {
+            style: child.style,
+            layers: child.responsiveStyles,
+            step: engine.getHistory().currentId,
+          }
+        })
+      const before = await snapshot()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      await use(declarations.getByRole('button', { name: 'Compare devices', exact: true }))
+      const comparison = page.getByRole('dialog', { name: 'Compare device declarations' })
+      await comparison.getByRole('searchbox').fill('font-size')
+      const edit = comparison.getByRole('button', {
+        name: 'Edit device values for font-size',
+        exact: true,
+      })
+      await use(edit)
+
+      const editor = page.getByRole('dialog', { name: 'Edit values across devices' })
+      const desktop = editor.getByRole('textbox', { name: 'Desktop', exact: true })
+      const tablet = editor.getByRole('textbox', { name: 'Tablet', exact: true })
+      const mobile = editor.getByRole('textbox', { name: 'Mobile', exact: true })
+      await desktop.fill('18px')
+      await tablet.fill('26px')
+      await mobile.fill('invalid px')
+      await use(editor.getByText('Share one declaration', { exact: true }))
+      const source = editor.getByRole('combobox', { name: 'Shared value source', exact: true })
+      await expect(source.locator('option[value="mobile"]')).toHaveJSProperty('disabled', true)
+      await mobile.fill('31px')
+      const stage = editor.getByRole('button', { name: 'Use as shared draft', exact: true })
+      const restore = editor.getByRole('button', { name: 'Restore previous inputs', exact: true })
+      await source.selectOption({ label: 'Mobile · 31px' })
+      if (touch && info.project.name === 'chromium') {
+        await stage.scrollIntoViewIfNeeded()
+        await page.screenshot({ path: info.outputPath('share-declaration-320.png') })
+      }
+      await use(stage)
+      await expect(restore).toBeFocused()
+      await expect(desktop).toHaveValue('31px')
+      await expect(tablet).toHaveValue('')
+      await expect(mobile).toHaveValue('')
+      await expect(mobile).toHaveAccessibleDescription(/Wider declaration · Desktop · 31px/)
+      expect(await snapshot()).toEqual(before)
+
+      await use(restore)
+      await expect(source).toBeFocused()
+      await expect(source).toHaveValue('mobile')
+      await expect(desktop).toHaveValue('18px')
+      await expect(tablet).toHaveValue('26px')
+      await expect(mobile).toHaveValue('31px')
+      await use(stage)
+      await use(editor.getByRole('button', { name: 'Preview layout', exact: true }))
+      const preview = editor.locator('iframe[title="Style preview"]')
+      const device = editor.getByRole('combobox', { name: 'Preview device', exact: true })
+      for (const item of ['desktop', 'tablet', 'mobile']) {
+        await device.selectOption(item)
+        await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('31px')
+      }
+      await use(editor.getByRole('button', { name: 'Before', exact: true }))
+      await expect.poll(() => readHeadingStyle(preview, 'font-size')).toBe('28px')
+      expect(await snapshot()).toEqual(before)
+      await use(editor.getByRole('button', { name: 'Apply device values', exact: true }))
+      await expect(editor).toBeHidden()
+      await expect(edit).toBeFocused()
+      const after = await snapshot()
+      expect(after.style).toMatchObject({ 'font-size': '31px' })
+      expect(after.layers?.tablet).toEqual({ 'letter-spacing': '2px' })
+      expect(after.layers?.mobile).toEqual({ 'padding-bottom': '7px' })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await snapshot()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
+    test('edits one CSS property across devices, previews inheritance and undoes the batch', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          style: { 'padding-left': '16px', padding: '12px' },
+          responsiveStyles: {
+            tablet: { 'padding-left': '24px', 'letter-spacing': '2px' },
+            mobile: { 'padding-left': '40px', 'padding-bottom': '7px' },
+          },
+        })
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      await use(declarations.getByRole('button', { name: 'Compare devices', exact: true }))
+      const comparison = page.getByRole('dialog', { name: 'Compare device declarations' })
+      const search = comparison.getByRole('searchbox')
+      const pairs = comparison.getByRole('combobox', { name: 'Differences between devices' })
+      await pairs.selectOption('tablet_mobile')
+      await search.fill('40px')
+      const edit = comparison.getByRole('button', {
+        name: 'Edit device values for padding-left',
+        exact: true,
+      })
+      await use(edit)
+      const editor = page.getByRole('dialog', { name: 'Edit values across devices', exact: true })
+      const desktop = editor.getByRole('textbox', { name: 'Desktop', exact: true })
+      const tablet = editor.getByRole('textbox', { name: 'Tablet', exact: true })
+      const mobile = editor.getByRole('textbox', { name: 'Mobile', exact: true })
+      const previewButton = editor.getByRole('button', { name: 'Preview layout', exact: true })
+      const apply = editor.getByRole('button', { name: 'Apply device values', exact: true })
+      const inheritTablet = editor.getByRole('button', { name: 'Use inheritance on Tablet' })
+      const inheritMobile = editor.getByRole('button', { name: 'Use inheritance on Mobile' })
+      const copyTablet = editor.getByRole('button', { name: 'Use wider value on Tablet' })
+      const copyMobile = editor.getByRole('button', { name: 'Use wider value on Mobile' })
+      await expect(desktop).toHaveValue('16px')
+      await expect(tablet).toHaveValue('24px')
+      await expect(mobile).toHaveValue('40px')
+      await expect(mobile).toHaveAccessibleDescription(/Wider declaration · Tablet · 24px/)
+      await expect(apply).toBeDisabled()
+      await desktop.fill('unset px')
+      await expect(tablet).toHaveAccessibleDescription(
+        /Correct the CSS value on the wider device first/,
+      )
+      await use(previewButton)
+      await expect(desktop).toHaveAttribute('aria-invalid', 'true')
+      await expect(desktop).toBeFocused()
+
+      await desktop.fill('20px')
+      await use(inheritTablet)
+      await expect(tablet).toHaveValue('')
+      await expect(mobile).toHaveAccessibleDescription(/Wider declaration · Desktop · 20px/)
+      await use(copyTablet)
+      await expect(tablet).toBeFocused()
+      await expect(tablet).toHaveValue('20px')
+      await tablet.fill('34px')
+      await use(inheritMobile)
+      await expect(mobile).toBeFocused()
+      await expect(mobile).toHaveValue('')
+      await expect(mobile).toHaveAccessibleDescription(/Wider declaration · Tablet · 34px/)
+      if (touch) expect((await copyMobile.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await use(copyMobile)
+      await expect(mobile).toBeFocused()
+      await expect(mobile).toHaveValue('34px')
+      await use(inheritMobile)
+      await expect(mobile).toHaveValue('')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', { responsiveStyles: { tablet: { 'padding-left': '31px' } } })
+      })
+      await expect(apply).toBeDisabled()
+      await expect(copyMobile).toBeDisabled()
+      await expect(tablet).toHaveValue('34px')
+      await use(editor.getByRole('button', { name: 'Reload current values', exact: true }))
+      await expect(desktop).toHaveValue('20px')
+      await expect(mobile).toHaveValue('')
+      await expect(tablet).toHaveValue('31px')
+      await tablet.fill('32px')
+      await expect(mobile).toHaveAccessibleDescription(/Wider declaration · Tablet · 32px/)
+      if (touch) {
+        await expect(
+          editor.getByRole('heading', { name: 'Edit values across devices' }),
+        ).toBeInViewport({ ratio: 1 })
+        if (info.project.name === 'chromium') {
+          await page.screenshot({ path: info.outputPath('responsive-inheritance-320.png') })
+        }
+      }
+      if (touch) await capture(page, info, 'responsive-declaration-values-320')
+      const read = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          const node = engine.getTree().children!.find(({ id }) => id === 'heading')!
+          return {
+            style: Object.entries(node.style ?? {}),
+            layers: node.responsiveStyles,
+            history: (engine as HistoryEngine).getHistory().currentId,
+          }
+        })
+      const before = await read()
+      await use(previewButton)
+      const preview = editor.locator('iframe[title="Style preview"]')
+      const device = editor.getByRole('combobox', { name: 'Preview device', exact: true })
+      await device.selectOption('mobile')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('32px')
+      await use(editor.getByRole('button', { name: 'Before', exact: true }))
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('40px')
+      await use(editor.getByRole('button', { name: 'After', exact: true }))
+      await device.selectOption('desktop')
+      await expect.poll(() => readHeadingStyle(preview, 'padding-left')).toBe('12px')
+      expect(await read()).toEqual(before)
+      await use(apply)
+      await expect(editor).toBeHidden()
+      await expect(edit).toBeFocused()
+      await expect(search).toHaveValue('40px')
+      await expect(pairs).toHaveValue('tablet_mobile')
+      const after = await read()
+      expect(after.style).toEqual(
+        before.style.map(([property, value]) => [
+          property,
+          property === 'padding-left' ? '20px' : value,
+        ]),
+      )
+      expect(after.layers?.tablet).toMatchObject({
+        'padding-left': '32px',
+        'letter-spacing': '2px',
+      })
+      expect(after.layers?.mobile).not.toHaveProperty('padding-left')
+      expect(after.layers?.mobile?.['padding-bottom']).toBe('7px')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
     test('edits a device comparison cell in place and keeps the row when the value stops matching', async ({
       page,
     }, info) => {
@@ -1946,6 +2615,216 @@ for (const touch of [false, true]) {
     test.use({
       viewport: { width: touch ? 320 : 1360, height: touch ? 620 : 810 },
       hasTouch: touch,
+    })
+
+    test('跨裝置找出後續簡寫，顯示來源和展開值', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          style: { 'padding-left': '12px', 'outline-offset': '1px' },
+          responsiveStyles: {
+            tablet: { padding: '22px 32px', 'outline-offset': '4px' },
+            mobile: { 'padding-left': '19px' },
+          },
+        })
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      const compare = declarations.getByRole('button', { name: 'Compare devices', exact: true })
+      await use(compare)
+      const dialog = page.getByRole('dialog', { name: 'Compare device declarations' })
+      const differences = dialog.getByRole('combobox', { name: 'Differences between devices' })
+      const search = dialog.getByRole('searchbox', { name: 'Search properties or values' })
+      await differences.selectOption({ label: 'Declarations with later shorthands' })
+      const rows = dialog.getByRole('listitem')
+      await expect(rows).toHaveCount(1)
+      await expect(rows.first().getByRole('heading')).toContainText('padding-left')
+      const desktop = rows.first().locator('dl > div').nth(0)
+      const tablet = rows.first().locator('dl > div').nth(1)
+      const mobile = rows.first().locator('dl > div').nth(2)
+      await expect(desktop).toContainText('12px')
+      await expect(tablet).toContainText('From Desktop')
+      await expect(
+        tablet.getByRole('button', { name: /12px.*Go to padding-left/ }),
+      ).toHaveAccessibleDescription('padding (Tablet) → 32px')
+      await expect(mobile).toContainText('19px')
+      await expect(mobile).not.toContainText('padding (Tablet)')
+      await search.fill('32px')
+      await expect(rows).toHaveCount(1)
+      await expect(tablet.getByText('padding (Tablet) → 32px', { exact: true })).toBeInViewport({
+        ratio: 1,
+      })
+      await capture(page, info, 'comparison-later-shorthand')
+      await search.fill('22px')
+      await expect(rows).toHaveCount(0)
+      await search.fill('')
+      await expect(rows).toHaveCount(1)
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', { responsiveStyles: { tablet: { 'padding-left': '15px' } } })
+      })
+      await expect(rows).toHaveCount(0)
+      await use(dialog.getByRole('button', { name: 'Close', exact: true }))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await use(compare)
+      await differences.selectOption({ label: 'Declarations with later shorthands' })
+      await expect(rows).toHaveCount(1)
+      await expect(tablet).toContainText('padding (Tablet) → 32px')
+      expect(errors).toEqual([])
+    })
+
+    test('從手機欄編輯平板簡寫，可切換裝置預覽並回到原欄位', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          style: { 'padding-left': '12px' },
+          responsiveStyles: { tablet: { padding: '22px 32px' } },
+        })
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-sdk-settings')
+      await use(panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }))
+      const declarations = panel.locator('.sigil-device-declarations')
+      await use(declarations.locator('summary'))
+      await use(declarations.getByRole('button', { name: 'Compare devices', exact: true }))
+      const comparison = page.getByRole('dialog', { name: 'Compare device declarations' })
+      const differences = comparison.getByRole('combobox', { name: 'Differences between devices' })
+      const search = comparison.getByRole('searchbox', { name: 'Search properties or values' })
+      await differences.selectOption('later_shorthands')
+      await search.fill('32px')
+      const mobile = comparison.getByRole('listitem').locator('dl > div').nth(2)
+      const editShorthand = (expanded: string) =>
+        mobile.getByRole('button', {
+          name: `padding (Tablet) → ${expanded} · Edit padding on Tablet`,
+          exact: true,
+        })
+      const editor = page.getByRole('dialog', { name: 'Edit CSS declaration', exact: true })
+      const value = editor.getByRole('textbox', { name: 'CSS value' })
+      await use(editShorthand('32px'))
+      await expect(editor).toHaveAccessibleDescription('Workshop agenda · Tablet · padding')
+      await expect(value).toHaveValue('22px 32px')
+      await use(editor.getByRole('button', { name: 'Cancel', exact: true }))
+      await expect(editShorthand('32px')).toBeFocused()
+
+      await use(editShorthand('32px'))
+      await value.fill('22px 40px')
+      await use(editor.getByRole('button', { name: 'Review declarations', exact: true }))
+      const openPreview = editor.getByRole('button', { name: 'Preview layout', exact: true })
+      await use(openPreview)
+      const preview = editor.locator('iframe[title="Style preview"]')
+      const device = editor.getByRole('combobox', { name: 'Preview device', exact: true })
+      const padding = () => expect.poll(() => readHeadingStyle(preview, 'padding-left'))
+      const width = (frame: Locator) =>
+        frame.evaluate((el: HTMLIFrameElement) => el.contentWindow?.innerWidth)
+      await expect(device).toHaveValue('mobile')
+      await expect(device).toHaveAccessibleDescription('Applying saves Tablet styles.')
+      await expect.poll(() => width(preview)).toBe(375)
+      await padding().toBe('40px')
+      await capture(page, info, 'comparison-shorthand-device-preview')
+      await use(editor.getByRole('button', { name: 'Before', exact: true }))
+      await padding().toBe('32px')
+      await device.selectOption('tablet')
+      await expect.poll(() => width(preview)).toBe(768)
+      await padding().toBe('32px')
+      await use(editor.getByRole('button', { name: 'After', exact: true }))
+      await padding().toBe('40px')
+      await device.selectOption('desktop')
+      const canvas = page.locator('.sigil-canvas-iframe')
+      await expect.poll(() => width(preview)).toBe(touch ? 1024 : await width(canvas))
+      await expect
+        .poll(() =>
+          preview.evaluate(
+            (el: HTMLIFrameElement) => el.contentWindow?.matchMedia('(max-width: 768px)').matches,
+          ),
+        )
+        .toBe(false)
+      await padding().toBe('12px')
+      await expect(device).toHaveAccessibleDescription('Applying saves Tablet styles.')
+      await use(editor.getByRole('button', { name: 'Back to review', exact: true }))
+      await use(openPreview)
+      await expect(device).toHaveValue('desktop')
+      await padding().toBe('12px')
+
+      const compareBoth = editor.getByRole('button', { name: 'Compare both', exact: true })
+      const computedStyles = editor.getByRole('button', { name: 'Style differences', exact: true })
+      const details = editor.getByRole('region', { name: 'Style differences', exact: true })
+      await use(compareBoth)
+      await expect(computedStyles).toBeEnabled()
+      await use(computedStyles)
+      await expect(details.getByRole('status')).toHaveText('Style values match at this width.')
+      await device.selectOption('mobile')
+      await expect(
+        details.getByRole('row', { name: /^padding-left/ }).getByRole('cell'),
+      ).toHaveText(['32px', '40px'])
+      await expect(details.getByRole('row', { name: /^padding / }).getByRole('cell')).toHaveText([
+        '22px 32px',
+        '22px 40px',
+      ])
+      await use(details.getByRole('button', { name: 'Close style differences', exact: true }))
+      await expect(computedStyles).toBeFocused()
+      const beforeFrame = editor.locator('iframe[title="Before"]')
+      const afterFrame = editor.locator('iframe[title="After"]')
+      await expect.poll(() => width(beforeFrame)).toBe(375)
+      await expect.poll(() => width(afterFrame)).toBe(375)
+      await expect.poll(() => readHeadingStyle(beforeFrame, 'padding-left')).toBe('32px')
+      await expect.poll(() => readHeadingStyle(afterFrame, 'padding-left')).toBe('40px')
+      const beforePane = (await editor
+        .getByRole('region', { name: 'Before', exact: true })
+        .boundingBox())!
+      const afterPane = (await editor
+        .getByRole('region', { name: 'After', exact: true })
+        .boundingBox())!
+      if (touch) expect(afterPane.y).toBeGreaterThanOrEqual(beforePane.y + beforePane.height)
+      else expect(afterPane.x).toBeGreaterThanOrEqual(beforePane.x + beforePane.width)
+      expect(Math.min(beforePane.height, afterPane.height)).toBeGreaterThanOrEqual(95)
+      await capture(page, info, 'comparison-shorthand-before-after')
+
+      const syncScroll = editor.getByRole('button', { name: 'Sync scrolling', exact: true })
+      await use(syncScroll)
+      await use(editor.getByRole('button', { name: 'Back to review', exact: true }))
+      await use(openPreview)
+      await expect(device).toHaveValue('mobile')
+      await expect(compareBoth).toBeFocused()
+      await expect(compareBoth).toHaveAttribute('aria-pressed', 'true')
+      await expect(syncScroll).toHaveAttribute('aria-pressed', 'true')
+      await expect.poll(() => readHeadingStyle(beforeFrame, 'padding-left')).toBe('32px')
+      await expect.poll(() => readHeadingStyle(afterFrame, 'padding-left')).toBe('40px')
+      await use(editor.getByRole('button', { name: 'Apply declarations', exact: true }))
+      await expect(editor).toBeHidden()
+      await expect(search).toHaveValue('32px')
+      await expect(differences).toHaveValue('later_shorthands')
+      await expect(editShorthand('40px')).toBeFocused()
+      await expect(
+        comparison.getByText('padding on Tablet changed from 22px 32px to 22px 40px'),
+      ).toBeVisible()
+      await capture(page, info, 'comparison-edited-shorthand')
+      await search.fill('40px')
+      await expect(editShorthand('40px')).toBeVisible()
+
+      const styles = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const heading = engine.getTree().children!.find(({ id }) => id === 'heading')!
+        engine.update(engine.getTree().id, { locked: true })
+        return [
+          heading.style?.['padding-left'],
+          heading.responsiveStyles?.tablet?.padding,
+          heading.responsiveStyles?.mobile?.padding,
+        ]
+      })
+      expect(styles).toEqual(['12px', '22px 40px', undefined])
+      await expect(editShorthand('40px')).toHaveCount(0)
+      await expect(mobile.getByText('padding (Tablet) → 40px', { exact: true })).toBeVisible()
+      expect(errors).toEqual([])
     })
 
     test('可找出與上層儲存同值的覆寫，預覽簡寫影響後再移除', async ({ page }, info) => {

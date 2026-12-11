@@ -148,6 +148,28 @@ describe('批次修改連結對話框', () => {
     expect(apply.disabled).toBe(true)
   })
 
+  it('從網址或區段搜尋顯示受影響的裝置和連結數，維持套用限制', () => {
+    const { dialog, address, targets, status, mode, apply, set } = setup({
+      ...section('desktop', 'Desktop schedule'),
+      hiddenOn: ['mobile'],
+    })
+    set(address, '#desktop')
+    expect(status.textContent).toBe('This section is hidden · Mobile (2 links)')
+    expect(apply.disabled).toBe(true)
+    set(mode, 'section')
+    const search = dialog.querySelector<HTMLInputElement>('input[type=search]')!
+    search.value = 'desktop schedule'
+    search.dispatchEvent(new Event('input'))
+    expect([...targets.options].map(({ value }) => value)).toEqual([''])
+    const unavailable = dialog.querySelector<HTMLDetailsElement>(
+      '.sigil-layer-link-section-picker details',
+    )!
+    expect(unavailable.open).toBe(true)
+    expect(unavailable.textContent).toContain('Desktop schedule · #desktop')
+    expect(unavailable.textContent).toContain('Mobile (2 links)')
+    expect(apply.disabled).toBe(true)
+  })
+
   it('切換類型與語系時保留草稿，並預覽電話格式', () => {
     const { engine, mode, address, apply, status, set, submit, i18n } = setup()
     set(address, 'https://example.com/new')

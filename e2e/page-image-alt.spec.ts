@@ -1,4 +1,5 @@
 import { expect, test, type Locator } from '@playwright/test'
+import { readFile } from 'node:fs/promises'
 import type { SigilEditor } from '@cluion/sigil'
 import { responsiveImageSourceMedia, type ComponentNode } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
@@ -105,6 +106,150 @@ for (const studio of [true, false]) {
       await expect(alt).toBeFocused()
       await use(done)
       await expect(poster).toHaveAttribute('alt', posterDescription)
+      expect(errors).toEqual([])
+    })
+
+    test('edits a photo caption from the canvas with a draft preview', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const src = '/canvas-caption.webp'
+      await page.route('**/canvas-caption.webp', (route) =>
+        route.fulfill({ path: 'examples/laravel/public/workshop-printmaking.webp' }),
+      )
+      const figure: ComponentNode = {
+        id: 'photo-figure',
+        type: 'section',
+        tagName: 'figure',
+        style: { margin: '16px 0' },
+        children: [
+          {
+            id: 'figure-photo',
+            type: 'image',
+            attributes: { alt: 'Workshop photo', src },
+            style: { width: '180px', height: '100px', 'object-fit': 'cover' },
+          },
+          {
+            id: 'figure-caption',
+            type: 'text',
+            tagName: 'figcaption',
+            content: 'Original caption',
+          },
+        ],
+      }
+      if (studio) {
+        await page.addInitScript((figure) => {
+          localStorage.setItem(
+            'sigil-demo-activity-v1',
+            JSON.stringify({
+              version: 1,
+              root: { id: 'editor-page', type: 'section', children: [figure] },
+            }),
+          )
+        }, figure)
+        await page.goto('/activity/')
+      } else {
+        await page.goto('/fixtures/viewport-sdk.html?sections&caption-approval')
+        await page.evaluate((figure) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children: [figure] })
+        }, figure)
+      }
+
+      const local = (en: string, zh: string) => (studio ? zh : en)
+      const use = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const photo = canvas.getByRole('img', { name: 'Workshop photo' })
+      const canvasCaption = canvas.locator('[data-sigil-id="photo-figure"] figcaption')
+      const toolbar = page.getByRole('toolbar', { name: local('Component actions', '元件操作') })
+      const name = local('Edit photo caption', '編輯照片圖說')
+      const edit = toolbar.getByRole('button', { name, exact: true })
+      const dialog = page.getByRole('dialog', { name, exact: true })
+      const field = dialog.getByRole('textbox', { name: local('Photo caption', '相片圖說') })
+      const preview = dialog.locator('.sigil-photo-caption-preview')
+      const apply = dialog.getByRole('button', {
+        name: local('Apply caption', '套用圖說'),
+        exact: true,
+      })
+      const undo = page.getByRole('button', { name: local('Undo', '復原'), exact: true })
+
+      await expect(photo).toBeInViewport()
+      const position = (await photo.boundingBox())!
+      const x = position.x + position.width / 2
+      const y = position.y + position.height / 2
+      if (studio) await page.mouse.click(x, y)
+      else await page.touchscreen.tap(x, y)
+      await expect(photo).toHaveAttribute('data-sigil-selected', '1')
+      if (!(await edit.isVisible()))
+        await use(
+          toolbar.getByRole('button', { name: local('More component actions', '更多元件操作') }),
+        )
+      await use(edit)
+      await expect(field).toBeFocused()
+      await expect(field).toHaveValue('Original caption')
+      await expect(preview.locator('canvas')).toBeVisible()
+      await field.fill('Draft that will be cancelled')
+      await expect(preview.locator('figcaption')).toHaveText('Draft that will be cancelled')
+      await expect(canvasCaption).toHaveText('Original caption')
+      await field.dispatchEvent('compositionstart')
+      await dialog.dispatchEvent('cancel', { cancelable: true })
+      await expect(field).toHaveValue('Draft that will be cancelled')
+      await field.dispatchEvent('compositionend')
+      if (studio) await field.press('Escape')
+      else await use(dialog.getByRole('button', { name: 'Cancel', exact: true }))
+      await expect(dialog).toBeHidden()
+      await expect(edit).toBeFocused()
+
+      await use(edit)
+      if (!studio) {
+        await field.fill('Needs approval')
+        await use(apply)
+        await expect(dialog.getByRole('alert')).toHaveText('Review this caption before publishing.')
+        await expect(canvasCaption).toHaveText('Original caption')
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update('figure-caption', { content: 'Caption from another edit' })
+        })
+        await expect(field).toHaveValue('Needs approval')
+        await expect(apply).toBeDisabled()
+        await expect(preview.locator('figcaption')).toBeHidden()
+        await use(dialog.getByRole('button', { name: 'Reload caption', exact: true }))
+        await expect(field).toHaveValue('Caption from another edit')
+      }
+      await field.fill('Ink and paper\nOpening demonstration')
+      await expect(preview.locator('figcaption')).toHaveText('Ink and paper Opening demonstration')
+      expect(await dialog.evaluate((el) => el.scrollWidth - el.clientWidth)).toBe(0)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('canvas-photo-caption.png'),
+          animations: 'disabled',
+        })
+      }
+      if (studio) await field.press('ControlOrMeta+Enter')
+      else await use(apply)
+      await expect(dialog).toBeHidden()
+      await expect(edit).toBeFocused()
+      await expect(canvasCaption).toHaveText('Ink and paper Opening demonstration')
+      await expect(photo).toHaveAttribute('alt', 'Workshop photo')
+
+      await use(edit)
+      await use(
+        dialog.getByRole('button', { name: local('Remove caption', '移除圖說'), exact: true }),
+      )
+      const confirm = dialog.getByRole('button', {
+        name: local('Confirm removal', '確認移除'),
+        exact: true,
+      })
+      await expect(confirm).toBeFocused()
+      await expect(canvasCaption).toHaveText('Ink and paper Opening demonstration')
+      await use(confirm)
+      await expect(dialog).toBeHidden()
+      await expect(canvasCaption).toHaveCount(0)
+      if (studio) await use(undo)
+      else
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+        )
+      await expect(canvasCaption).toHaveText('Ink and paper Opening demonstration')
+      await expect(photo).toHaveAttribute('data-sigil-selected', '1')
       expect(errors).toEqual([])
     })
 
@@ -361,6 +506,110 @@ test('全頁校稿可勾選跨區段草稿，一次套用與復原', async ({ pa
   expect(await photo(1).getAttribute('alt')).toBeNull()
   await expect(undo).toBeDisabled()
   expect(errors).toEqual([])
+})
+
+test.describe('320 px 圖片描述試算表', () => {
+  test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+  test('下載指定裝置的圖片，貼回後保留草稿並略過鎖定與已變更的描述', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: ['first', 'second', 'locked', 'draft', 'changed', 'desktop'].map((id) => ({
+          id,
+          name: 'Workshop photo',
+          type: 'image',
+          locked: id === 'locked',
+          hiddenOn: id === 'desktop' ? ['mobile'] : undefined,
+          attributes: {
+            src: 'https://placehold.co/200x120.svg',
+            ...(id === 'changed' && { alt: 'Original' }),
+          },
+        })),
+      })
+    })
+    const button = (scope: Locator | typeof page, name: string) =>
+      scope.getByRole('button', { name, exact: true })
+    await button(page, 'Search commands').tap()
+    await page.getByRole('combobox', { name: 'Search commands' }).fill('Image alternative text')
+    await page.getByRole('option', { name: 'Image alternative text', exact: true }).tap()
+    const audit = page.getByRole('dialog', { name: 'Image alternative text', exact: true })
+    const alt = audit.getByRole('textbox', { name: 'Alternative text', exact: true })
+    const device = audit.getByRole('combobox', { name: 'Image visibility device' })
+    await device.selectOption('mobile')
+    await audit.locator('[data-image-id="draft"]').tap()
+    await alt.fill('Keep this manual draft')
+    const spreadsheet = button(audit, 'Spreadsheet editing')
+    await spreadsheet.tap()
+    const worksheet = audit.getByRole('region', {
+      name: 'Edit image descriptions in a spreadsheet',
+    })
+    const pending = page.waitForEvent('download')
+    await button(worksheet, 'Download matching images TSV').tap()
+    const download = await pending
+    expect(download.suggestedFilename()).toBe('sigil-image-descriptions.tsv')
+    const path = info.outputPath('image-descriptions.tsv')
+    await download.saveAs(path)
+    const [header, ...lines] = (await readFile(path, 'utf8')).replace(/^\uFEFF/u, '').split('\r\n')
+    expect(header?.split('\t').slice(0, 2)).toEqual(['Image ID', 'New description'])
+    const rows = lines.map((line) => line.split('\t'))
+    expect(rows.map(([id]) => id).sort()).toEqual([
+      'sigil:changed',
+      'sigil:draft',
+      'sigil:first',
+      'sigil:locked',
+      'sigil:second',
+    ])
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update('changed', { attributes: { alt: 'Updated by another editor' } })
+    })
+    for (const row of rows) row[1] = 'Description for ' + row[0]?.slice('sigil:'.length)
+    const input = worksheet.getByRole('textbox', { name: 'Paste image description rows' })
+    const table = [header, ...rows.map((row) => row.join('\t'))].join('\n')
+    await input.fill(table)
+    await expect(worksheet.getByText('2 descriptions ready, 3 skipped.')).toBeVisible()
+    await expect(worksheet.getByText(/existing draft was kept/)).toBeVisible()
+    await expect(worksheet.getByText(/a parent is locked/)).toBeVisible()
+    await expect(worksheet.getByText(/current description has changed/)).toBeVisible()
+    await input.press('Escape')
+    await expect(spreadsheet).toBeFocused()
+    await spreadsheet.tap()
+    await expect(input).toHaveValue(table)
+    const stage = button(worksheet, 'Add drafts and review')
+    await expect(stage).toBeEnabled()
+    await stage.scrollIntoViewIfNeeded()
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('image-worksheet-320.png'),
+        animations: 'disabled',
+      })
+    await stage.tap()
+    const review = audit.getByRole('region', { name: 'Review image description drafts' })
+    await expect(review.getByText('2 of 3 drafts selected')).toBeVisible()
+    await expect(
+      review.locator('[data-alt-draft-id="draft"]').getByRole('checkbox'),
+    ).not.toBeChecked()
+    await expect(review.getByText('Keep this manual draft')).toBeVisible()
+    const canvas = page.frameLocator('.sigil-canvas-iframe')
+    const image = (id: string) => canvas.locator(`[data-sigil-id="${id}"]`)
+    expect(await image('first').getAttribute('alt')).toBeNull()
+    expect(await image('second').getAttribute('alt')).toBeNull()
+    await button(review, 'Apply selected descriptions').tap()
+    await expect(image('first')).toHaveAttribute('alt', 'Description for first')
+    await expect(image('second')).toHaveAttribute('alt', 'Description for second')
+    await expect(image('changed')).toHaveAttribute('alt', 'Updated by another editor')
+    expect(await image('locked').getAttribute('alt')).toBeNull()
+    expect(await image('draft').getAttribute('alt')).toBeNull()
+    await expect(alt).toHaveValue('Keep this manual draft')
+    await expect(device).toHaveValue('mobile')
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+    expect(await image('first').getAttribute('alt')).toBeNull()
+    expect(await image('second').getAttribute('alt')).toBeNull()
+    await expect(image('changed')).toHaveAttribute('alt', 'Updated by another editor')
+    expect(errors).toEqual([])
+  })
 })
 
 test('SDK draft review keeps a changed description when applying the other selected draft', async ({

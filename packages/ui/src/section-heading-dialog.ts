@@ -8,14 +8,19 @@ import {
 import { componentDisplayName } from './component-name.js'
 import { headingLevelDialogStyles } from './heading-level-dialog.js'
 import {
+  createMatchingHeadingPreview,
   createSelectedHeadingPreview,
   createSectionHeadingPreview,
+  readMatchingHeadingLevels,
   readSelectedHeadingLevels,
   readSectionHeadingLevels,
+  type HeadingLevelChoice,
+  type MatchingHeadingLevels,
   type SelectedHeadingLevels,
   type SectionHeadingLevels,
 } from './heading-level-review.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { attribute } from './link-destination.js'
 
 const copy = {
   title: ['調整章節層級', 'Change section heading levels'],
@@ -37,6 +42,14 @@ const copy = {
   tablet: ['平板', 'Tablet'],
   mobile: ['手機', 'Mobile'],
   more: ['顯示更多標題', 'Show more headings'],
+  raise: ['升一級（H3 → H2）', 'Raise one level (H3 → H2)'],
+  lower: ['降一級（H2 → H3）', 'Lower one level (H2 → H3)'],
+  gap_counts: ['各裝置的原生標題跳級數', 'Native heading gaps by device'],
+  device: ['裝置', 'Device'],
+  before: ['套用前', 'Before'],
+  after: ['套用後', 'After'],
+  locked: ['略過 {count} 個鎖定的圖層。', 'Locked layers skipped: {count}.'],
+  unsupported: ['略過 {count} 個不支援此操作的圖層。', 'Unsupported layers skipped: {count}.'],
   cancel: ['取消', 'Cancel'],
   apply: ['套用章節層級', 'Apply section levels'],
 } as const
@@ -52,18 +65,38 @@ const selectedCopy: Partial<Record<keyof typeof copy, readonly [string, string]>
   apply: ['套用標題層級', 'Apply heading level'],
 }
 
-type HeadingLevels = SectionHeadingLevels | SelectedHeadingLevels
+const matchingCopy: typeof selectedCopy = {
+  title: ['批次調整相符標題層級', 'Set heading levels for matches'],
+  level: ['標題層級變更', 'Heading level change'],
+  impacts: ['套用後新增或擴大的跳級', 'New or widened level gaps'],
+  unavailable: [
+    '無法整批套用此變更，請選擇其他層級。',
+    'This change cannot be applied to all selected headings. Choose another level.',
+  ],
+}
+
+type HeadingLevels = SectionHeadingLevels | SelectedHeadingLevels | MatchingHeadingLevels
 type HeadingLevelsOptions = {
   engine: Engine
   trigger: HTMLElement
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
-  onClose?(applied: boolean): void
-} & ({ scope: SectionHeadingLevels } | { scope: SelectedHeadingLevels; isCurrent(): boolean })
+  onClose?(applied: boolean, count: number): void
+} & (
+  | { scope: SectionHeadingLevels }
+  | { scope: SelectedHeadingLevels; isCurrent(): boolean }
+  | {
+      scope: MatchingHeadingLevels
+      isCurrent(): boolean
+      search: { paths: ReadonlyMap<string, string>; lockedCount: number; unsupportedCount: number }
+    }
+)
 
 export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void {
   const { engine, scope, trigger, i18n, richText } = opts
   const section = 'selectionId' in scope ? scope : undefined
+  const matching = 'matching' in scope
+  const search = 'search' in opts ? opts.search : undefined
   const doc = trigger.ownerDocument
   const events = new AbortController()
   const { signal } = events
@@ -80,6 +113,13 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
   border-block-end:1px solid var(--hl-line);padding-block:7px;overflow-wrap:anywhere;
 }
 .sigil-section-heading-dialog [data-section-level-row] small {font-variant-numeric:tabular-nums;}
+.sigil-section-heading-dialog [data-section-level-row] [data-section-level-path] {display:block;}
+.sigil-section-heading-dialog [data-heading-gap-counts] {
+  inline-size:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;}
+.sigil-section-heading-dialog [data-heading-gap-counts] caption {text-align:start;font-weight:650;padding-block-end:4px;}
+.sigil-section-heading-dialog [data-heading-gap-counts] :is(th,td) {
+  padding:4px 8px;text-align:start;border-block-end:1px solid var(--hl-line);}
+.sigil-section-heading-dialog [data-heading-gap-counts] thead {background:var(--hl-fill);}
 .sigil-section-heading-dialog [role=alert] {color:var(--hl-accent);}
 `
   const title = doc.createElement('h2')
@@ -109,14 +149,36 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     item.disabled = candidate > (section?.maximum ?? 6)
     level.append(item)
   }
+  const shifts = matching
+    ? (['raise', 'lower'] as const).map((key) => {
+        const item = doc.createElement('option')
+        item.value = key
+        item.disabled = scope.headings.some(({ level }) => level === (key === 'raise' ? 1 : 6))
+        level.append(item)
+        return { key, item }
+      })
+    : []
   level.value = initialLevel ? String(initialLevel) : ''
   field.append(caption, level)
   const note = doc.createElement('p')
+  const skipped = doc.createElement('p')
+  skipped.hidden = !search || !(search.lockedCount || search.unsupportedCount)
   const list = doc.createElement('ul')
   list.setAttribute('role', 'list')
   const impact = doc.createElement('aside')
   impact.dataset.headingReviewImpact = ''
   impact.setAttribute('aria-live', 'polite')
+  const gapCounts = doc.createElement('table')
+  gapCounts.dataset.headingGapCounts = ''
+  const gapCaption = gapCounts.createCaption()
+  const gapHead = gapCounts.createTHead().insertRow()
+  const gapColumns = (['device', 'before', 'after'] as const).map((key) => {
+    const cell = doc.createElement('th')
+    cell.scope = 'col'
+    gapHead.append(cell)
+    return { cell, key }
+  })
+  const gapBody = gapCounts.createTBody()
   const status = doc.createElement('p')
   status.setAttribute('role', 'alert')
   function button() {
@@ -129,13 +191,20 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
   const apply = button()
   apply.dataset.headingReviewAction = 'apply'
   const footer = doc.createElement('footer')
-  body.append(field, note, context, list, more, impact, status)
+  body.append(field, note)
+  if (matching) body.append(skipped, gapCounts, impact)
+  body.append(context, list, more)
+  if (!matching) body.append(impact)
+  body.append(status)
   footer.append(cancel, apply)
   dialog.append(style, header, body, footer)
   function previewPlan(current: HeadingLevels) {
-    return 'selectionId' in current
-      ? createSectionHeadingPreview(current, richText)
-      : createSelectedHeadingPreview(current, richText)
+    if ('matching' in current) return createMatchingHeadingPreview(current, richText)
+    const plan =
+      'selectionId' in current
+        ? createSectionHeadingPreview(current, richText)
+        : createSelectedHeadingPreview(current, richText)
+    return (choice: HeadingLevelChoice) => (typeof choice === 'number' ? plan(choice) : undefined)
   }
   const plan = previewPlan(scope)
   let limit = 32
@@ -148,8 +217,21 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
     const selected = !section && selectedCopy[key]
-    const prefix = selected ? 'selected_heading_levels.' : 'section_levels.'
-    return uiText(i18n, prefix + key, (selected || copy[key])[/^en(?:-|$)/i.test(locale) ? 1 : 0])
+    const match = matching && matchingCopy[key]
+    const prefix = match
+      ? 'matching_heading_levels.'
+      : selected
+        ? 'selected_heading_levels.'
+        : 'section_levels.'
+    return uiText(
+      i18n,
+      prefix + key,
+      (match || selected || copy[key])[/^en(?:-|$)/i.test(locale) ? 1 : 0],
+    )
+  }
+  function choice(): HeadingLevelChoice {
+    const value = level.value
+    return value === 'raise' || value === 'lower' ? value : Number(value)
   }
   function current() {
     return (
@@ -163,7 +245,16 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     title.textContent = t('title')
     caption.textContent = t('level')
     if (placeholder) placeholder.textContent = t('choose_level')
+    for (const { key, item } of shifts) item.textContent = t(key)
     note.textContent = t('scope')
+    if (search && !skipped.hidden) {
+      skipped.textContent = (['locked', 'unsupported'] as const)
+        .flatMap((key) => {
+          const count = key === 'locked' ? search.lockedCount : search.unsupportedCount
+          return count ? [t(key).replace('{count}', String(count))] : []
+        })
+        .join(' ')
+    }
     context.textContent = t('headings').replace('{count}', String(scope.headings.length))
     list.setAttribute('aria-label', context.textContent)
     more.textContent = t('more')
@@ -174,6 +265,14 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
       row.dataset.sectionLevelRow = node.id
       const name = doc.createElement('span')
       name.textContent = componentDisplayName(node, { i18n, richText })
+      const path = search?.paths.get(node.id)
+      if (path) {
+        const detail = doc.createElement('small')
+        detail.dataset.sectionLevelPath = ''
+        const anchor = attribute(node, 'id')
+        detail.textContent = anchor ? path + ' · #' + anchor : path
+        name.append(detail)
+      }
       const change = doc.createElement('small')
       const target = preview?.updates.get(node.id)
       change.textContent = target ? `H${level} → H${target}` : 'H' + level
@@ -182,6 +281,21 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     })
     list.replaceChildren(...rows)
     more.hidden = rows.length === scope.headings.length
+    gapCounts.hidden = stale || !preview?.gapCounts
+    if (preview?.gapCounts) {
+      gapCaption.textContent = t('gap_counts')
+      for (const { cell, key } of gapColumns) cell.textContent = t(key)
+      gapBody.replaceChildren()
+      for (const { device, before, after } of preview.gapCounts) {
+        const row = gapBody.insertRow()
+        const label = doc.createElement('th')
+        label.scope = 'row'
+        label.textContent = t(device)
+        row.append(label)
+        row.insertCell().textContent = String(before)
+        row.insertCell().textContent = String(after)
+      }
+    }
     const warnings = preview?.impacts ?? []
     const heading = doc.createElement('h3')
     heading.textContent = t('impacts')
@@ -201,12 +315,12 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     apply.disabled = stale || !preview
     status.textContent = stale
       ? t('stale')
-      : Number(level.value) !== initialLevel && !preview
+      : choice() !== initialLevel && !preview
         ? t('unavailable')
         : ''
     status.hidden = !status.textContent
   }
-  function finish(applied = false) {
+  function finish(count = 0) {
     if (closed) return
     closed = true
     events.abort()
@@ -216,7 +330,7 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     dialog.remove()
     if (trigger.isConnected && !trigger.closest('[hidden],[inert]'))
       trigger.focus({ preventScroll: true })
-    opts.onClose?.(applied)
+    opts.onClose?.(count > 0, count)
   }
   function checkCurrent() {
     if (current()) return true
@@ -230,7 +344,7 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
     'change',
     () => {
       if (!checkCurrent()) return
-      preview = plan(Number(level.value))
+      preview = plan(choice())
       if (checkCurrent()) render()
     },
     { signal },
@@ -256,6 +370,7 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
       if (working || !preview || !checkCurrent()) return
       working = true
       try {
+        const ids = scope.headings.map(({ node }) => node.id)
         const fresh =
           'selectionId' in scope
             ? readSectionHeadingLevels(
@@ -264,27 +379,27 @@ export function openHeadingLevelsDialog(opts: HeadingLevelsOptions): () => void 
                 scope.selectionId,
                 richText,
               )
-            : readSelectedHeadingLevels(
-                scope.root,
-                scope.parentId,
-                scope.headings.map(({ node }) => node.id),
-                richText,
-              )
+            : 'matching' in scope
+              ? readMatchingHeadingLevels(scope.root, ids, richText)
+              : readSelectedHeadingLevels(scope.root, scope.parentId, ids, richText)
         const sameScope =
           fresh?.headings.length === scope.headings.length &&
           fresh.headings.every((heading, index) => heading.node === scope.headings[index]!.node)
-        const next = sameScope && fresh ? previewPlan(fresh)(Number(level.value)) : undefined
+        const next = sameScope && fresh ? previewPlan(fresh)(choice()) : undefined
         if (!next || !checkCurrent()) {
           preview = undefined
           render()
           return
         }
-        if (JSON.stringify(next.impacts) !== JSON.stringify(preview?.impacts)) {
+        if (
+          JSON.stringify([next.impacts, next.gapCounts]) !==
+          JSON.stringify([preview?.impacts, preview?.gapCounts])
+        ) {
           preview = next
           render()
           return
         }
-        if (engine.updateHeadingLevels?.(scope.root, next.updates)) finish(true)
+        if (engine.updateHeadingLevels?.(scope.root, next.updates)) finish(next.updates.size)
         else if (checkCurrent()) {
           preview = undefined
           render()

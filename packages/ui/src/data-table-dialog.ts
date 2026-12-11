@@ -1,16 +1,32 @@
-import { createId, type Engine, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import {
+  createId,
+  matchShortcut,
+  type Engine,
+  type I18n,
+  type ReactiveI18n,
+} from '@cluion/sigil-core'
 import { createDataTableArrange } from './data-table-arrange.js'
+import { dataTableCellAddress, parseDataTableCellAddress } from './data-table-cell-address.js'
 import { createDataTableCopyView } from './data-table-copy-view.js'
 import { planDataTableReplacement, type DataTableCellLocation } from './data-table-cell-search.js'
 import type { DataTableAxis } from './data-table-draft-order.js'
-import { createDataTableDuplicateView } from './data-table-duplicate-view.js'
+import {
+  createDataTableDuplicateView,
+  type DataTableRowReview,
+} from './data-table-duplicate-view.js'
 import { createDataTableFillView } from './data-table-fill-view.js'
 import { createDataTableFindView } from './data-table-find-view.js'
+import {
+  createDataTableLayoutPreview,
+  type DataTablePreviewContext,
+} from './data-table-layout-preview.js'
 import { createDataTableReplaceView } from './data-table-replace-view.js'
 import { createDataTableReviewView } from './data-table-review-view.js'
 import type { DataTableDraftChange } from './data-table-draft-review.js'
 import {
   applyDataTable,
+  dataTableBaseline,
+  previewDataTable,
   readDataTable,
   referencedDataTableRows,
   type DataTableDraft,
@@ -29,6 +45,7 @@ export interface DataTableDialogOptions extends DataTableOptions {
   nodeId: string
   i18n?: I18n
   trigger?: HTMLElement
+  preview?: DataTablePreviewContext
   workspaceSessionStorageKey?: string | false
   onClose?(reason: 'done' | 'dismiss'): void
   onApplied?(tableId: string): void
@@ -37,11 +54,21 @@ export interface DataTableDialogOptions extends DataTableOptions {
 const words = {
   title: ['編輯資料表格', 'Edit data table'],
   caption: ['表格標題', 'Table caption'],
+  rowHeaders: ['使用首欄作為列標題', 'Use first column as row headers'],
+  rowHeadersHelp: [
+    '讓螢幕閱讀器讀出每列的時間或項目名稱。',
+    'Gives screen readers a label for each row.',
+  ],
+  rowHeadersRole: [
+    '有儲存格的自訂角色和新的列標題設定衝突。請調整列標題設定或欄位順序，再套用表格。',
+    'A custom cell role conflicts with the new row headers. Change the row-header setting or column order and apply again.',
+  ],
   headers: ['欄標題', 'Column headers'],
   column: ['第 {n} 欄', 'Column {n}'],
   row: ['資料列 {n}', 'Row {n}'],
   cell: ['第 {r} 列，第 {c} 欄，{name}', 'Row {r}, column {c}, {name}'],
   size: ['{rows} 列資料，{cols} 欄', '{rows} data rows · {cols} columns'],
+  tools: ['表格工具', 'Table tools'],
   paste: ['匯入資料', 'Import data'],
   copyData: ['複製或下載', 'Copy & download'],
   copyTitle: ['輸出試算表資料', 'Export spreadsheet data'],
@@ -49,6 +76,18 @@ const words = {
   downloadTsv: ['下載 TSV', 'Download TSV'],
   downloadCsv: ['下載 CSV', 'Download CSV'],
   find: ['尋找儲存格', 'Find cells'],
+  goToCell: ['前往儲存格', 'Go to cell'],
+  cellAddress: ['試算表位置', 'Spreadsheet address'],
+  cellAddressHint: [
+    '例如 B4。第 1 列是欄標題，第 2 列起是資料。',
+    'For example, B4. Row 1 contains the column headers. Data starts on row 2.',
+  ],
+  cellAddressRange: [
+    '請輸入 A1 至 {last} 內的儲存格位置。',
+    'Enter a cell address from A1 to {last}.',
+  ],
+  cellAddressHeader: ['第 {column} 欄的標題「{name}」', 'Column {column} header · {name}'],
+  go: ['前往', 'Go'],
   blankReview: ['校對空白儲存格', 'Review blank cells'],
   nextBlank: ['下一個空白格', 'Next blank cell'],
   backToBlanks: ['返回空白清單', 'Back to blank cells'],
@@ -59,21 +98,36 @@ const words = {
   replaceBack: ['返回搜尋', 'Back to search'],
   stageReplace: ['取代所選', 'Replace selected'],
   review: ['核對表格變更', 'Review table changes'],
+  layout: ['預覽表格版面', 'Preview table layout'],
+  layoutUnavailable: [
+    '目前無法預覽表格。草稿已保留。',
+    'Could not preview the layout. Your draft is still here.',
+  ],
+  layoutChanged: [
+    '頁面已變更。請重新預覽表格版面。',
+    'The page changed. Reopen the layout preview.',
+  ],
   arrange: ['調整列與欄', 'Arrange rows & columns'],
   back: ['返回表格', 'Back to table'],
   arrangeBack: ['返回', 'Back'],
   sort: ['依欄排序', 'Sort by column'],
   stageSort: ['排序至草稿', 'Sort draft'],
   duplicates: ['檢查重複資料列', 'Review duplicate rows'],
+  blankRows: ['檢查空白資料列', 'Review blank rows'],
   removeDuplicates: ['從草稿移除所選列', 'Remove selected rows from draft'],
   referenced: [
     '套用後會有頁內參照失去目標。請保留被參照的表格項目，再套用草稿。',
     'Applying would break page references. Keep the referenced table items and apply the draft again.',
   ],
-  fill: ['填入空白儲存格', 'Fill blank cells'],
+  fill: ['填入欄位', 'Fill column'],
   stageFill: ['填入至草稿', 'Fill draft'],
+  stageClear: ['從草稿清空', 'Clear in draft'],
   use: ['匯入至草稿', 'Import into draft'],
   apply: ['套用表格', 'Apply table'],
+  undo: ['復原草稿', 'Undo change'],
+  redo: ['重做草稿', 'Redo change'],
+  undone: ['已復原上一步草稿修改。', 'Undid the last draft change.'],
+  redone: ['已重做草稿修改。', 'Redid the draft change.'],
   cancel: ['取消', 'Cancel'],
   suspend: ['稍後繼續', 'Keep for later'],
   resumed: ['已恢復暫存的表格草稿。', 'Resumed your table draft.'],
@@ -98,9 +152,13 @@ const words = {
   keep: ['保留', 'Keep'],
   pagesRows: ['顯示資料列', 'Show rows'],
   pagesColumns: ['顯示欄', 'Show columns'],
+  rowLabelColumn: ['列識別欄', 'Row label column'],
+  firstRowLabel: ['首欄（預設）', 'First column (default)'],
+  rowNumbersOnly: ['只顯示列號', 'Row numbers only'],
+  rowLabelChoice: ['第 {n} 欄 · {name}', 'Column {n} · {name}'],
   columnNavigation: [
-    '同欄移動：Alt+Enter 到下一列，Alt+Shift+Enter 到上一列。Mac 使用 Option。',
-    'Move within a column: Alt+Enter goes down, Alt+Shift+Enter goes up. On Mac, use Option.',
+    'Tab／Shift+Tab 依序跨頁移動。F6 切換儲存格與表格操作。同欄移動：Alt+Enter 到下一列，Alt+Shift+Enter 到上一列。Mac 使用 Option。',
+    'Tab and Shift+Tab move through cells across pages. F6 switches between cells and table actions. Move within a column: Alt+Enter goes down, Alt+Shift+Enter goes up. On Mac, use Option.',
   ],
   range: ['{from} 至 {to}', '{from} to {to}'],
   header: ['第 {column} 欄需要欄標題。', 'Column {column} needs a header.'],
@@ -116,6 +174,11 @@ const words = {
 
 type Word = keyof typeof words
 type CellReview = 'blank' | 'match'
+type DraftLocation = 'caption' | 'rowHeaders' | DataTableCellLocation
+interface DraftStep {
+  draft: DataTableDraft
+  location: DraftLocation
+}
 const viewTitles = {
   grid: 'title',
   paste: 'title',
@@ -125,11 +188,14 @@ const viewTitles = {
   duplicates: 'duplicates',
   fill: 'fill',
   find: 'find',
+  address: 'goToCell',
   replace: 'reviewReplace',
   review: 'review',
+  layout: 'layout',
 } as const satisfies Record<string, Word>
 const rowsPerPage = 6
 const columnsPerPage = 5
+const draftHistoryLimit = 30
 
 function fitTextRows(field: HTMLTextAreaElement) {
   field.rows = field.value.split('\n', 6).length
@@ -173,10 +239,24 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     caption = doc.createElement('textarea')
   caption.dataset.dataTableCaption = ''
   captionField.append(captionLabel, caption)
+  const rowHeadersField = styled(doc.createElement('label'), 'sigil-dt-row-headers')
+  const rowHeaders = doc.createElement('input')
+  const rowHeadersLabel = doc.createElement('span')
+  const rowHeadersHelp = styled(doc.createElement('p'), 'sigil-dt-hint')
+  rowHeaders.type = 'checkbox'
+  rowHeadersHelp.id = title.id + '-row-headers-help'
+  rowHeaders.setAttribute('aria-describedby', rowHeadersHelp.id)
+  rowHeadersField.append(rowHeaders, rowHeadersLabel)
+  const semantics = styled(doc.createElement('div'), 'sigil-dt-semantics')
+  semantics.append(rowHeadersField, rowHeadersHelp)
   const pages = styled(doc.createElement('div'), 'sigil-dt-pages'),
-    navigationHint = styled(doc.createElement('p'), 'sigil-dt-hint'),
+    navigationHint = styled(doc.createElement('p'), 'sigil-dt-hint sigil-dt-keyboard-hint'),
     grid = styled(doc.createElement('div'), 'sigil-dt-grid'),
     shape = styled(doc.createElement('div'), 'sigil-dt-shape')
+  const rowLabelField = styled(doc.createElement('label'), 'sigil-dt-row-label-field')
+  const rowLabelCaption = doc.createElement('span')
+  const rowLabelPicker = doc.createElement('select')
+  rowLabelField.append(rowLabelCaption, rowLabelPicker)
   const removal = styled(doc.createElement('div'), 'sigil-dt-remove'),
     removeMessage = doc.createElement('strong')
   const notice = styled(doc.createElement('div'), 'sigil-dt-notice'),
@@ -202,13 +282,17 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       state.tableId,
     )
   const checkpoint = session?.read()
-  const currentBaseline = state ? JSON.stringify(state.table) : ''
+  const currentBaseline = state ? dataTableBaseline(state) : ''
   let baseline = checkpoint?.baseline ?? currentBaseline
   let restored = !!checkpoint
   let restoreConflict = baseline !== currentBaseline
   let draft: DataTableDraft = structuredClone(
     checkpoint?.draft ?? state?.draft ?? { caption: '', headers: [], rows: [] },
   )
+  let rowLabelColumn = checkpoint?.rowLabelColumn
+  const past: DraftStep[] = [],
+    future: DraftStep[] = []
+  let editingField: HTMLTextAreaElement | undefined
   let stale = restoreConflict,
     closed = false,
     writing = false,
@@ -221,17 +305,28 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     colPage = 0,
     pendingRemoval: 'row' | 'column' | undefined
   let restorePasteCell: PasteOrigin | undefined
+  let pasteScroll = 0
+  let copyScroll = 0
   let pasteReady = false
   let sortOrigin = { row: 0, scroll: 0 }
   let duplicateOrigin = 0
+  let rowReview: DataTableRowReview = 'duplicates'
   let fillOrigin = 0
   let findOrigin = 0
+  let addressOrigin = 0
   let cellReview: CellReview | undefined
   let replaceOrigin = 0
   let reviewOrigin = 0
   let failure: string | undefined
   let suspendFailed = false
   let observedTree = engine.getTree()
+  let layoutOrigin: { scrollTop: number; field?: HTMLTextAreaElement } | undefined
+  let lastGridField: HTMLTextAreaElement | undefined
+  gridView.addEventListener('focusin', (event) => {
+    const field = event.target as HTMLTextAreaElement
+    if (field.tagName === 'TEXTAREA') lastGridField = field
+  })
+  gridView.addEventListener('focusout', () => (editingField = undefined))
   const captions = new Map<HTMLButtonElement, Word>()
   function live() {
     return !closed && dialog.isConnected && dialog.open && !mount.closest('[hidden],[inert]')
@@ -246,10 +341,113 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     })
     return node
   }
+  const undoDraft = button('undo-draft', 'undo', () => stepDraft('undo'))
+  const redoDraft = button('redo-draft', 'redo', () => stepDraft('redo'))
+  undoDraft.setAttribute('aria-keyshortcuts', 'Control+Z Meta+Z')
+  redoDraft.setAttribute('aria-keyshortcuts', 'Control+Shift+Z Meta+Shift+Z Control+Y')
+  const historyControls = styled(doc.createElement('div'), 'sigil-dt-history')
+  const historyStatus = styled(doc.createElement('span'), 'sigil-dt-history-status')
+  historyStatus.setAttribute('role', 'status')
+  historyControls.append(undoDraft, redoDraft, historyStatus)
+
+  function draftLocation(): DraftLocation {
+    if (lastGridField === caption) return 'caption'
+    return { row: activeAxis === 'row' ? activeRow : undefined, column: activeColumn }
+  }
+
+  function renderHistory() {
+    const unavailable = !state || stale || opts.canEdit?.() === false
+    undoDraft.disabled = unavailable || !past.length
+    redoDraft.disabled = unavailable || !future.length
+  }
+
+  function rememberDraft(location = draftLocation(), field?: HTMLTextAreaElement) {
+    if (field && editingField === field) return
+    editingField = field
+    // Draft updates replace changed rows and fields so older snapshots can share the rest.
+    past.push({ draft, location })
+    if (past.length > draftHistoryLimit) past.shift()
+    future.length = 0
+    historyStatus.textContent = ''
+    renderHistory()
+  }
+
+  function stepDraft(direction: 'undo' | 'redo') {
+    if (!live() || composing || view !== 'grid' || opts.canEdit?.() === false) return
+    checkCurrent()
+    if (!state || stale) return
+    const from = direction === 'undo' ? past : future
+    const to = direction === 'undo' ? future : past
+    const step = from.pop()
+    if (!step) return
+    to.push({ draft, location: step.location })
+    editingField = undefined
+    followRowLabelColumn(step.draft, true)
+    draft = step.draft
+    failure = pendingRemoval = undefined
+    activeRow = Math.min(activeRow, draft.rows.length - 1)
+    activeColumn = Math.min(activeColumn, draft.headers.length - 1)
+    if (typeof step.location !== 'string') {
+      const { row, column } = step.location
+      activeAxis = row === undefined ? 'column' : 'row'
+      if (row !== undefined) activeRow = Math.min(row, draft.rows.length - 1)
+      activeColumn = Math.min(column, draft.headers.length - 1)
+    }
+    rowPage = Math.floor(activeRow / rowsPerPage)
+    colPage = Math.floor(activeColumn / columnsPerPage)
+    render()
+    const field =
+      step.location === 'caption'
+        ? caption
+        : activeAxis === 'row'
+          ? cellField(activeRow, activeColumn)
+          : headerField(activeColumn)
+    if (step.location === 'rowHeaders') rowHeaders.focus()
+    else if (doc.defaultView?.matchMedia('(pointer: coarse)').matches) focusFieldLabel(field)
+    else field?.focus()
+    historyStatus.textContent = t(direction === 'undo' ? 'undone' : 'redone')
+  }
+
+  function writeRowHeaders(checked: boolean) {
+    if (checked === !!draft.rowHeaders) return
+    rememberDraft('rowHeaders')
+    draft = { ...draft, rowHeaders: checked }
+    failure = undefined
+    renderStatus()
+  }
+
+  function writeDraftText(
+    location: Exclude<DraftLocation, 'rowHeaders'>,
+    value: string,
+    field?: HTMLTextAreaElement,
+  ) {
+    if (location === 'caption') {
+      if (draft.caption === value) return
+      rememberDraft(location, field)
+      draft = { ...draft, caption: value }
+    } else if (location.row === undefined) {
+      const header = draft.headers[location.column]!
+      if (header.text === value) return
+      rememberDraft(location, field)
+      const headers = draft.headers.slice()
+      headers[location.column] = { ...header, text: value }
+      draft = { ...draft, headers }
+    } else {
+      const row = draft.rows[location.row]!
+      if (row.cells[location.column] === value) return
+      rememberDraft(location, field)
+      const cells = row.cells.slice(),
+        rows = draft.rows.slice()
+      cells[location.column] = value
+      rows[location.row] = { ...row, cells }
+      draft = { ...draft, rows }
+    }
+  }
   const pasteButton = button('paste', 'paste', () =>
     openPaste({ row: activeRow, column: activeColumn }),
   )
   function openPaste(origin: PasteOrigin, clipboard?: string) {
+    pasteScroll = body.scrollTop
     view = 'paste'
     restorePasteCell = clipboard === undefined ? undefined : origin
     pendingRemoval = undefined
@@ -263,13 +461,17 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     paste.leave()
     view = 'grid'
     render()
+    body.scrollTop = pasteScroll
     if (restorePasteCell) focusCell(restorePasteCell.row, restorePasteCell.column)
-    else pasteButton.focus()
+    else focusTool(pasteButton)
   }
   const back = button('back', 'back', backFromPaste)
   const use = button('use-paste', 'use', () => {
     const staged = paste.stage()
     if (!staged) return
+    if (staged.draft !== draft) rememberDraft(staged.origin ?? { column: 0 })
+    if (!staged.origin && staged.draft !== draft && rowLabelColumn !== -1)
+      rowLabelColumn = undefined
     draft = staged.draft
     view = 'grid'
     paste.reset()
@@ -297,6 +499,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     },
   })
   const copyButton = button('copy-data', 'copyData', () => {
+    copyScroll = body.scrollTop
     view = 'copy'
     pendingRemoval = undefined
     failure = undefined
@@ -308,7 +511,8 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   function backFromCopy() {
     view = 'grid'
     render()
-    copyButton.focus()
+    body.scrollTop = copyScroll
+    focusTool(copyButton)
   }
   const copyBack = button('copy-back', 'arrangeBack', backFromCopy)
   const copyTsv = button('copy-tsv', 'copyTsv', () => void copy.copy())
@@ -326,6 +530,98 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     },
   })
   const findButton = button('find', 'find', openFind)
+  const addressButton = button('go-to-cell', 'goToCell', openAddress)
+  const addressForm = styled(doc.createElement('form'), 'sigil-dt-address')
+  addressForm.id = title.id + '-address'
+  const addressLabel = doc.createElement('label')
+  const addressCaption = doc.createElement('span')
+  const address = doc.createElement('input')
+  address.type = 'text'
+  address.maxLength = 32
+  address.autocomplete = 'off'
+  address.autocapitalize = 'characters'
+  address.spellcheck = false
+  addressLabel.append(addressCaption, address)
+  const addressHint = styled(doc.createElement('p'), 'sigil-dt-hint')
+  const addressStatus = doc.createElement('p')
+  addressHint.id = addressForm.id + '-hint'
+  addressStatus.id = addressForm.id + '-status'
+  addressStatus.setAttribute('role', 'status')
+  addressStatus.setAttribute('aria-atomic', 'true')
+  address.setAttribute('aria-describedby', `${addressHint.id} ${addressStatus.id}`)
+  addressForm.append(addressLabel, addressHint, addressStatus)
+  const addressBack = button('address-back', 'back', backFromAddress)
+  const addressApply = doc.createElement('button')
+  addressApply.type = 'submit'
+  addressApply.dataset.dataTableAction = 'address-go'
+  addressApply.setAttribute('form', addressForm.id)
+  captions.set(addressApply, 'go')
+
+  function openAddress() {
+    addressOrigin = body.scrollTop
+    pendingRemoval = undefined
+    address.value = dataTableCellAddress({
+      row: activeAxis === 'row' ? activeRow : undefined,
+      column: activeColumn,
+    })
+    address.removeAttribute('aria-invalid')
+    view = 'address'
+    render()
+    body.scrollTop = 0
+    address.focus()
+    address.select()
+  }
+
+  function backFromAddress() {
+    view = 'grid'
+    render()
+    body.scrollTop = addressOrigin
+    focusTool(addressButton)
+  }
+
+  function readAddress() {
+    return parseDataTableCellAddress(address.value, draft.headers.length, draft.rows.length)
+  }
+
+  function renderAddress() {
+    addressCaption.textContent = t('cellAddress')
+    addressHint.textContent = t('cellAddressHint')
+    const location = readAddress()
+    if (location) {
+      const { row, column } = location
+      const name = cellLabel(draft.headers[column]!.text, column)
+      addressStatus.textContent =
+        row === undefined
+          ? t('cellAddressHeader', { column: column + 1, name })
+          : t('cell', { r: row + 1, c: column + 1, name })
+    } else if (address.getAttribute('aria-invalid') === 'true') {
+      addressStatus.textContent = t('cellAddressRange', {
+        last: dataTableCellAddress({
+          row: draft.rows.length - 1,
+          column: draft.headers.length - 1,
+        }),
+      })
+    } else addressStatus.textContent = ''
+  }
+
+  address.addEventListener('input', (event) => {
+    if ((event as InputEvent).isComposing || composing) return
+    address.removeAttribute('aria-invalid')
+    renderAddress()
+  })
+  addressForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (!live() || view !== 'address' || composing) return
+    const location = readAddress()
+    if (!location) {
+      address.setAttribute('aria-invalid', 'true')
+      renderAddress()
+      address.focus()
+      return
+    }
+    focusDraftCell(location, cellReview)
+  })
+
   function openFind() {
     findOrigin = body.scrollTop
     view = 'find'
@@ -339,7 +635,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     view = 'grid'
     render()
     body.scrollTop = findOrigin
-    findButton.focus({ preventScroll: true })
+    focusTool(findButton)
   }
   const findBack = button('find-back', 'back', backFromFind)
   const find = createDataTableFindView({
@@ -359,10 +655,10 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     },
     onSelect(location, reviewingBlanks) {
       if (!live() || view !== 'find' || composing) return
-      showFoundCell(location, reviewingBlanks ? 'blank' : 'match')
+      focusDraftCell(location, reviewingBlanks ? 'blank' : 'match')
     },
   })
-  function showFoundCell({ row, column }: DataTableCellLocation, review?: CellReview) {
+  function focusDraftCell({ row, column }: DataTableCellLocation, review?: CellReview) {
     activeColumn = column
     activeAxis = row === undefined ? 'column' : 'row'
     if (row !== undefined) activeRow = row
@@ -385,7 +681,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
             { row: activeAxis === 'row' ? activeRow : undefined, column: activeColumn },
             direction,
           )
-    if (next) showFoundCell(next, cellReview)
+    if (next) focusDraftCell(next, cellReview)
     else openFind()
   }
   const matchBar = styled(doc.createElement('div'), 'sigil-dt-cell-review')
@@ -410,6 +706,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     checkCurrent()
     const result = replace.stage(draft)
     if (!result) return
+    rememberDraft()
     draft = result.draft
     failure = undefined
     backFromReplace(result.count)
@@ -441,7 +738,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     render()
     body.scrollTop = reviewOrigin
     if (reviewButton.disabled) errorText.focus()
-    else reviewButton.focus({ preventScroll: true })
+    else focusTool(reviewButton)
   }
   const reviewBack = button('review-back', 'back', backFromReview)
   function canUseReview() {
@@ -449,20 +746,36 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     checkCurrent()
     return !stale
   }
+  function draftWithColumnWidth(column: number, minWidth: string | null) {
+    const header = draft.headers[column]
+    if (!header || (header.minWidth ?? null) === minWidth) return
+    const headers = draft.headers.slice()
+    headers[column] = { ...header, minWidth }
+    return { ...draft, headers }
+  }
   function openReviewChange(change: DataTableDraftChange) {
     if (!canUseReview()) return
-    if (change.kind === 'text') {
+    if (change.kind === 'rowHeaders') {
+      view = 'grid'
+      render()
+      rowHeaders.focus()
+    } else if (change.kind === 'columnWidth') {
+      focusDraftCell({ column: change.column })
+    } else if (change.kind === 'scrollHeight') {
+      openLayout()
+      if (view === 'layout') layout.focusScroll()
+    } else if (change.kind === 'text') {
       if (change.column === undefined) {
         view = 'grid'
         render()
         caption.focus()
-      } else showFoundCell({ row: change.row, column: change.column })
+      } else focusDraftCell({ row: change.row, column: change.column })
     } else if (change.after !== undefined) {
       const location =
         change.kind === 'column'
           ? { column: change.after }
           : { row: change.after, column: activeColumn }
-      showFoundCell(location)
+      focusDraftCell(location)
     }
   }
   const review = createDataTableReviewView({
@@ -472,15 +785,111 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     openChange: openReviewChange,
     restore(change) {
       if (!canUseReview()) return false
-      const { before, row, column } = change
-      if (column === undefined) draft.caption = before
-      else if (row === undefined) draft.headers[column]!.text = before
-      else draft.rows[row]!.cells[column] = before
+      if (change.kind === 'rowHeaders') writeRowHeaders(change.before)
+      else if (change.kind === 'columnWidth') {
+        const next = draftWithColumnWidth(change.column, change.before)
+        if (!next) return false
+        rememberDraft({ column: change.column })
+        draft = next
+      } else if (change.kind === 'scrollHeight') {
+        rememberDraft()
+        draft = { ...draft, scrollHeight: change.before }
+      } else {
+        const { before, row, column } = change
+        writeDraftText(column === undefined ? 'caption' : { row, column }, before)
+      }
       failure = undefined
       renderStatus()
       return true
     },
   })
+  const layout = createDataTableLayoutPreview(doc, i18n, {
+    columns: () => draft.headers,
+    scrollHeight: () => (state?.scrollWrapper ? (draft.scrollHeight ?? null) : undefined),
+    setScrollHeight(height) {
+      if (!state?.scrollWrapper || (draft.scrollHeight ?? null) === height) return
+      return stageLayoutDraft({ ...draft, scrollHeight: height })
+    },
+    resize(column, minWidth) {
+      const next = draftWithColumnWidth(column, minWidth)
+      if (next) return stageLayoutDraft(next, { column })
+    },
+  })
+  const layoutButton = button('layout', 'layout', openLayout)
+  function stageLayoutDraft(next: DataTableDraft, location?: DraftLocation) {
+    if (!state || !live() || view !== 'layout' || composing || opts.canEdit?.() === false) return
+    checkCurrent()
+    if (stale) return
+    const tree = engine.getTree()
+    let preview: ReturnType<typeof previewDataTable>
+    try {
+      preview = previewDataTable(tree, state, next, opts)
+    } catch {
+      return
+    }
+    if (!preview || engine.getTree() !== tree || !live() || view !== 'layout') return
+    rememberDraft(location)
+    draft = next
+    return preview
+  }
+  function openLayout() {
+    if (
+      !state ||
+      !live() ||
+      (view !== 'grid' && view !== 'review') ||
+      composing ||
+      opts.canEdit?.() === false
+    )
+      return
+    checkCurrent()
+    if (stale || focusInvalidHeader()) return
+    layoutOrigin = {
+      scrollTop: body.scrollTop,
+      field: lastGridField?.isConnected ? lastGridField : undefined,
+    }
+    try {
+      const source = engine.toJSON()
+      const next = previewDataTable(engine.getTree(), state, draft, opts)
+      if (!next) throw new Error('Invalid table layout')
+      failure = undefined
+      pendingRemoval = undefined
+      view = 'layout'
+      render()
+      body.scrollTop = 0
+      layout.open(source, next, state.tableId, opts.preview, activeColumn)
+    } catch {
+      failure = t('layoutUnavailable')
+      backFromLayout()
+      errorText.focus()
+    }
+  }
+  function backFromLayout() {
+    const origin = layoutOrigin
+    layoutOrigin = undefined
+    layout.close()
+    view = 'grid'
+    render()
+    if (stale) {
+      errorText.focus()
+      return
+    }
+    body.scrollTop = origin?.scrollTop ?? 0
+    const field = origin?.field
+    const { dataTableHeader, dataTableRow, dataTableColumn } = field?.dataset ?? {}
+    const target =
+      field === caption
+        ? caption
+        : dataTableHeader !== undefined
+          ? headerField(Number(dataTableHeader))
+          : dataTableRow !== undefined
+            ? cellField(Number(dataTableRow), Number(dataTableColumn))
+            : undefined
+    if (target && field) {
+      target.focus()
+      target.setSelectionRange(field.selectionStart, field.selectionEnd, field.selectionDirection)
+    } else focusTool(layoutButton)
+  }
+  const layoutBack = button('layout-back', 'back', backFromLayout)
   const cancel = button('cancel', 'cancel', () => finish('done'))
   const suspend = button('suspend', 'suspend', () => {
     if (!state || !session || !baseline || opts.canEdit?.() === false) return
@@ -491,6 +900,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
         axis: activeAxis,
         row: activeRow,
         column: activeColumn,
+        rowLabelColumn,
         reviewingBlanks: cellReview === 'blank',
         reviewingMatches: cellReview === 'match',
         find: find.capture(),
@@ -511,6 +921,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (staged) showStagedCell(staged)
   })
   function showStagedCell(staged: { draft: DataTableDraft; row: number; column: number }) {
+    rememberDraft({ row: staged.row, column: staged.column })
     draft = staged.draft
     activeAxis = 'row'
     activeRow = staged.row
@@ -554,7 +965,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     render()
     arrange.refresh()
     body.scrollTop = duplicateOrigin
-    arrange.focusDuplicates()
+    arrange.focusRowReview(rowReview)
   }
   function backFromSort() {
     view = 'arrange'
@@ -582,7 +993,10 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     id: title.id,
     getDraft: () => draft,
     canStage: () => live() && view === 'fill' && !stale && !composing && opts.canEdit?.() !== false,
-    onReady(ready) {
+    onReady(ready, clearing) {
+      const key = clearing ? 'stageClear' : 'stageFill'
+      captions.set(fillApply, key)
+      fillApply.textContent = t(key)
       fillApply.disabled = !ready
     },
   })
@@ -599,13 +1013,14 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       body.scrollTop = 0
       sort.open(axis === 'column' ? index : activeColumn)
     },
-    onDuplicates() {
+    onReviewRows(mode) {
       if (!live() || stale || composing || opts.canEdit?.() === false) return
       duplicateOrigin = body.scrollTop
+      rowReview = mode
       view = 'duplicates'
       render()
       body.scrollTop = 0
-      duplicates.open()
+      duplicates.open(mode)
     },
     onFill(index) {
       if (!live() || stale || composing || opts.canEdit?.() === false) return
@@ -616,6 +1031,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       fill.open(index)
     },
     onChange(next) {
+      rememberDraft()
       const row = draft.rows[activeRow]
       const column = draft.headers[activeColumn]
       const nextRow = next.rows.findIndex(
@@ -624,6 +1040,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       const nextColumn = column ? next.headers.indexOf(column) : -1
       activeRow = nextRow >= 0 ? nextRow : Math.min(activeRow, next.rows.length - 1)
       activeColumn = nextColumn >= 0 ? nextColumn : Math.min(activeColumn, next.headers.length - 1)
+      followRowLabelColumn(next)
       draft = next
       failure = undefined
       renderDimensions()
@@ -661,9 +1078,13 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (!state || !latest || latest.tableId !== state.tableId) return
     session?.clear()
     state = latest
-    baseline = JSON.stringify(latest.table)
+    baseline = dataTableBaseline(latest)
     restored = restoreConflict = false
     suspendFailed = false
+    past.length = future.length = 0
+    editingField = undefined
+    historyStatus.textContent = ''
+    followRowLabelColumn(latest.draft)
     draft = structuredClone(latest.draft)
     cellReview = undefined
     rowPage = colPage = 0
@@ -677,15 +1098,20 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     caption.focus()
   })
   const addRow = button('add-row', 'addRow', () => {
-    draft.rows.push({ cells: draft.headers.map(() => '') })
+    rememberDraft({ row: draft.rows.length, column: 0 })
+    draft = { ...draft, rows: [...draft.rows, { cells: draft.headers.map(() => '') }] }
     rowPage = Math.floor((draft.rows.length - 1) / rowsPerPage)
     colPage = 0
     editedShape()
     focusCell(draft.rows.length - 1, 0)
   })
   const addColumn = button('add-column', 'addColumn', () => {
-    draft.headers.push({ text: '' })
-    for (const row of draft.rows) row.cells.push('')
+    rememberDraft({ column: draft.headers.length })
+    draft = {
+      ...draft,
+      headers: [...draft.headers, { text: '' }],
+      rows: draft.rows.map((row) => ({ ...row, cells: [...row.cells, ''] })),
+    }
     colPage = Math.floor((draft.headers.length - 1) / columnsPerPage)
     editedShape()
     focusHeader(draft.headers.length - 1)
@@ -705,13 +1131,19 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   })
   const confirm = button('confirm-remove', 'confirm', () => {
     if (pendingRemoval === 'row' && draft.rows.length > 1) {
-      draft.rows.pop()
+      rememberDraft({ row: draft.rows.length - 1, column: activeColumn })
+      draft = { ...draft, rows: draft.rows.slice(0, -1) }
       rowPage = Math.min(rowPage, Math.floor((draft.rows.length - 1) / rowsPerPage))
       editedShape()
       addRow.focus()
     } else if (pendingRemoval === 'column' && draft.headers.length > 1) {
-      draft.headers.pop()
-      for (const row of draft.rows) row.cells.pop()
+      rememberDraft({ column: draft.headers.length - 1 })
+      if (rowLabelColumn === draft.headers.length - 1) rowLabelColumn = undefined
+      draft = {
+        ...draft,
+        headers: draft.headers.slice(0, -1),
+        rows: draft.rows.map((row) => ({ ...row, cells: row.cells.slice(0, -1) })),
+      }
       colPage = Math.min(colPage, Math.floor((draft.headers.length - 1) / columnsPerPage))
       editedShape()
       addColumn.focus()
@@ -719,11 +1151,64 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   })
   removal.append(removeMessage, keep, confirm)
   shape.append(addRow, removeRow, addColumn, removeColumn)
-  gridView.append(captionField, pages, navigationHint, grid, shape, removal)
+  gridView.append(captionField, semantics, pages, navigationHint, grid, shape, removal)
   notice.append(reload)
+  const compactTools = doc.defaultView?.matchMedia('(max-width: 620px)')
+  let toolsOpen = false
+  const toolbar = styled(doc.createElement('div'), 'sigil-dt-toolbar')
+  const toolsButton = button('tools', 'tools', () => {
+    toolsOpen = !toolsOpen
+    renderTools()
+  })
   const transfer = styled(doc.createElement('div'), 'sigil-dt-transfer')
-  transfer.append(pasteButton, copyButton, findButton, reviewButton)
-  head.append(heading, transfer)
+  transfer.id = title.id + '-tools'
+  transfer.setAttribute('role', 'group')
+  toolsButton.setAttribute('aria-controls', transfer.id)
+  transfer.append(pasteButton, copyButton, findButton, addressButton, reviewButton, layoutButton)
+  toolbar.append(toolsButton, transfer)
+  head.append(heading, toolbar)
+  function renderTools() {
+    const compact = !!compactTools?.matches
+    const available = view === 'grid' && !!state
+    if (!available || !compact) toolsOpen = false
+    const hintParent = compact ? transfer : gridView
+    if (navigationHint.parentElement !== hintParent) {
+      if (compact) transfer.append(navigationHint)
+      else gridView.insertBefore(navigationHint, grid)
+    }
+    toolbar.hidden = !available
+    dialog.toggleAttribute('data-compact-tools', compact)
+    toolsButton.hidden = !available || !compact
+    toolsButton.setAttribute('aria-expanded', String(toolsOpen))
+    transfer.hidden = !available || (compact && !toolsOpen)
+  }
+  function closeTools(restoreFocus = false) {
+    if (!toolsOpen) return
+    toolsOpen = false
+    renderTools()
+    if (restoreFocus) toolsButton.focus({ preventScroll: true })
+  }
+  function focusTool(tool: HTMLButtonElement) {
+    const target = compactTools?.matches ? toolsButton : tool
+    target.focus({ preventScroll: true })
+  }
+  function resizeTools() {
+    const focused = doc.activeElement
+    if (compactTools?.matches && transfer.contains(focused)) toolsOpen = true
+    renderTools()
+    if (toolsButton.hidden && focused === toolsButton) {
+      const fallback = transfer.querySelector<HTMLButtonElement>('button:not([hidden], :disabled)')
+      const target = fallback ?? title
+      target.focus({ preventScroll: true })
+    }
+  }
+  compactTools?.addEventListener('change', resizeTools)
+  dialog.addEventListener('focusin', (event) => {
+    if (!toolbar.contains(event.target as Node)) closeTools()
+  })
+  dialog.addEventListener('pointerdown', (event) => {
+    if (!toolbar.contains(event.target as Node)) closeTools(transfer.contains(doc.activeElement))
+  })
   body.append(
     notice,
     gridView,
@@ -734,10 +1219,13 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     duplicates.el,
     fill.el,
     find.el,
+    addressForm,
     replace.el,
     review.el,
+    layout.el,
   )
   foot.append(
+    historyControls,
     arrangeButton,
     cancel,
     suspend,
@@ -745,9 +1233,12 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     arrangeBack,
     copyBack,
     findBack,
+    addressBack,
+    addressApply,
     replaceBack,
     replaceApply,
     reviewBack,
+    layoutBack,
     downloadTsv,
     downloadCsv,
     copyTsv,
@@ -783,6 +1274,16 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   }
   function focusCell(row: number, col: number) {
     cellField(row, col)?.focus()
+  }
+  function moveAcrossPages(row: number | undefined, column: number, backwards: boolean) {
+    const columns = draft.headers.length
+    const index = ((row ?? -1) + 1) * columns + column + (backwards ? -1 : 1)
+    if (index < 0 || index >= (draft.rows.length + 1) * columns) return false
+    const nextRow = Math.floor(index / columns) - 1
+    const nextColumn = index % columns
+    if (nextRow < 0 ? headerField(nextColumn) : cellField(nextRow, nextColumn)) return false
+    focusDraftCell({ row: nextRow < 0 ? undefined : nextRow, column: nextColumn }, cellReview)
+    return true
   }
   function moveInColumn(row: number | undefined, col: number, backwards: boolean) {
     if (backwards && row === undefined) return
@@ -838,8 +1339,58 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   function cellLabel(header: string, col: number) {
     return header.trim() || t('column', { n: col + 1 })
   }
+  function followRowLabelColumn(next: DataTableDraft, keepEditedPosition = false) {
+    const index = rowLabelColumn
+    if (index === undefined || index < 0) return
+    const header = draft.headers[index]
+    const nextIndex = next.headers.findIndex(
+      (item) => item === header || (!!header?.id && item.id === header.id),
+    )
+    if (nextIndex >= 0) rowLabelColumn = nextIndex
+    else if (!keepEditedPosition || header?.id || next.headers.length !== draft.headers.length)
+      rowLabelColumn = undefined
+  }
+  function rowLabelChoice(col: number) {
+    const text = draft.headers[col]?.text.trim()
+    return text
+      ? t('rowLabelChoice', { n: col + 1, name: text.replace(/\s+/gu, ' ') })
+      : t('column', { n: col + 1 })
+  }
+  function renderRowLabelPicker() {
+    if (draft.headers.length <= columnsPerPage) return
+    rowLabelCaption.textContent = t('rowLabelColumn')
+    const option = (value: string, text: string) => {
+      const item = doc.createElement('option')
+      item.value = value
+      item.textContent = text
+      return item
+    }
+    rowLabelPicker.replaceChildren(
+      option('first', t('firstRowLabel')),
+      ...draft.headers.map((_, col) => option(String(col), rowLabelChoice(col))),
+      option('-1', t('rowNumbersOnly')),
+    )
+    rowLabelPicker.value = rowLabelColumn === undefined ? 'first' : String(rowLabelColumn)
+    pages.append(rowLabelField)
+  }
+  rowLabelPicker.addEventListener('change', () => {
+    if (!live() || view !== 'grid' || composing) return
+    const value = rowLabelPicker.value
+    const index = Number(value)
+    rowLabelColumn =
+      !value ||
+      value === 'first' ||
+      !Number.isInteger(index) ||
+      index < -1 ||
+      index >= draft.headers.length
+        ? undefined
+        : index
+    renderGrid()
+  })
   function updateColumnLabel(col: number) {
     const name = cellLabel(draft.headers[col]!.text, col)
+    const option = rowLabelPicker.options.item(col + 1)
+    if (option?.value === String(col)) option.textContent = rowLabelChoice(col)
     for (const input of grid.querySelectorAll<HTMLTextAreaElement>(
       '[data-data-table-column="' + col + '"]',
     )) {
@@ -854,8 +1405,22 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     const group = doc.createElement('fieldset'),
       legend = doc.createElement('legend')
     legend.textContent = row === undefined ? t('headers') : t('row', { n: row + 1 })
-    group.append(legend)
     const first = colPage * columnsPerPage
+    const labelColumn = rowLabelColumn ?? 0
+    if (
+      row !== undefined &&
+      labelColumn >= 0 &&
+      (labelColumn < first || labelColumn >= first + columnsPerPage)
+    ) {
+      const label = draft.rows[row]!.cells[labelColumn]?.trim().replace(/\s+/gu, ' ')
+      if (label) {
+        const context = styled(doc.createElement('span'), 'sigil-dt-row-label')
+        context.textContent = label
+        legend.title = label
+        legend.append(' · ', context)
+      }
+    }
+    group.append(legend)
     for (let col = first; col < Math.min(first + columnsPerPage, draft.headers.length); col++) {
       const label = doc.createElement('label'),
         name = styled(doc.createElement('span'), 'sigil-dt-cell-name'),
@@ -873,7 +1438,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
         field.value = draft.rows[row]!.cells[col]!
       }
       fitTextRows(field)
-      field.setAttribute('aria-keyshortcuts', 'Alt+Enter Alt+Shift+Enter')
+      field.setAttribute('aria-keyshortcuts', 'Alt+Enter Alt+Shift+Enter F6')
       field.addEventListener('focus', () => {
         activeAxis = row === undefined ? 'column' : 'row'
         activeColumn = col
@@ -881,8 +1446,6 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       })
       field.addEventListener('keydown', (event) => {
         if (
-          event.key !== 'Enter' ||
-          !event.altKey ||
           event.ctrlKey ||
           event.metaKey ||
           event.defaultPrevented ||
@@ -893,9 +1456,17 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
           !live()
         )
           return
-        event.preventDefault()
-        event.stopPropagation()
-        moveInColumn(row, col, event.shiftKey)
+        if (event.key === 'Enter' && event.altKey) {
+          event.preventDefault()
+          event.stopPropagation()
+          moveInColumn(row, col, event.shiftKey)
+        } else if (
+          event.key === 'Tab' &&
+          !event.altKey &&
+          moveAcrossPages(row, col, event.shiftKey)
+        ) {
+          event.preventDefault()
+        }
       })
       if (row !== undefined)
         field.addEventListener('paste', (event) => {
@@ -914,10 +1485,8 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
         })
       field.addEventListener('input', () => {
         fitTextRows(field)
-        if (row === undefined) {
-          draft.headers[col]!.text = field.value
-          updateColumnLabel(col)
-        } else draft.rows[row]!.cells[col] = field.value
+        writeDraftText({ row, column: col }, field.value, field)
+        if (row === undefined) updateColumnLabel(col)
         if (failure) {
           failure = undefined
           field.removeAttribute('aria-invalid')
@@ -958,12 +1527,14 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     reload.hidden = !(stale || showResume) || !state
     reload.textContent = t(stale ? 'reload' : 'discardCheckpoint')
     save.disabled = use.disabled = unavailable
+    renderHistory()
     nextBlank.disabled = previousMatch.disabled = nextMatch.disabled = unavailable
     use.disabled ||= !pasteReady
     pasteButton.disabled = arrangeButton.disabled = unavailable
-    reviewButton.disabled = unavailable
+    layoutButton.disabled = reviewButton.disabled = unavailable
     review.el.hidden = view !== 'review' || unavailable
     copyButton.disabled = findButton.disabled = !state
+    rowHeaders.disabled = unavailable || opts.canEdit?.() === false
     addRow.disabled = addColumn.disabled = unavailable
     removeRow.disabled = unavailable || draft.rows.length <= 1
     removeColumn.disabled = unavailable || draft.headers.length <= 1
@@ -980,12 +1551,17 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       : ''
   }
   function render() {
-    if (view !== 'grid') cellReview = undefined
-    title.textContent = t(viewTitles[view])
+    if (view !== 'grid' && view !== 'layout') cellReview = undefined
+    title.textContent = t(
+      view === 'duplicates' && rowReview === 'blank' ? 'blankRows' : viewTitles[view],
+    )
     for (const [node, key] of captions) node.textContent = t(key)
     renderDimensions()
-    transfer.hidden = gridView.hidden = arrangeButton.hidden = view !== 'grid' || !state
-    save.hidden = (view !== 'grid' && view !== 'review') || !state
+    const showGrid = view === 'grid' && !!state
+    renderTools()
+    transfer.setAttribute('aria-label', t('tools'))
+    gridView.hidden = arrangeButton.hidden = historyControls.hidden = !showGrid
+    save.hidden = (view !== 'grid' && view !== 'review' && view !== 'layout') || !state
     paste.el.hidden = back.hidden = use.hidden = view !== 'paste'
     arrange.el.hidden = arrangeBack.hidden = view !== 'arrange'
     sort.el.hidden = sortBack.hidden = sortApply.hidden = view !== 'sort'
@@ -998,23 +1574,30 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       downloadCsv.hidden =
         view !== 'copy'
     find.el.hidden = findBack.hidden = view !== 'find'
+    addressForm.hidden = addressBack.hidden = addressApply.hidden = view !== 'address'
+    if (view === 'address') renderAddress()
     replace.el.hidden = replaceBack.hidden = replaceApply.hidden = view !== 'replace'
     reviewBack.hidden = view !== 'review'
+    layoutBack.hidden = layout.el.hidden = view !== 'layout'
     cancel.hidden = view !== 'grid'
     suspend.hidden = view !== 'grid' || !state
     findButton.hidden = !!cellReview
-    matchBar.hidden = !cellReview || !state
+    matchBar.hidden = view !== 'grid' || !cellReview || !state
     matchBar.setAttribute('aria-label', t(cellReview === 'blank' ? 'blankReview' : 'matchReview'))
     backToBlanks.hidden = nextBlank.hidden = cellReview !== 'blank'
     backToMatches.hidden = previousMatch.hidden = nextMatch.hidden = cellReview !== 'match'
     if (view === 'grid' && state) {
       captionLabel.textContent = t('caption')
+      rowHeadersLabel.textContent = t('rowHeaders')
+      rowHeadersHelp.textContent = t('rowHeadersHelp')
+      rowHeaders.checked = !!draft.rowHeaders
       navigationHint.textContent = t('columnNavigation')
       caption.value = draft.caption
       fitTextRows(caption)
       pages.replaceChildren()
       pageSelect('row', draft.rows.length, rowsPerPage, rowPage)
       pageSelect('column', draft.headers.length, columnsPerPage, colPage)
+      renderRowLabelPicker()
       pages.hidden = !pages.childElementCount
       renderGrid()
     }
@@ -1029,7 +1612,11 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (!state || writing || closed) return
     const latest = selectedTable()
     const wasStale = stale
-    stale = restoreConflict || !latest || latest.table !== state.table
+    stale =
+      restoreConflict ||
+      !latest ||
+      latest.table !== state.table ||
+      latest.scrollWrapper !== state.scrollWrapper
     const revealError =
       stale && !wasStale && view === 'review' && dialog.contains(doc.activeElement)
     renderStatus()
@@ -1042,13 +1629,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (view === 'find' && stale !== wasStale) find.refresh()
     if (view === 'replace' && stale !== wasStale) replace.refresh()
   }
-  function apply() {
-    if (!state || (view !== 'grid' && view !== 'review') || composing || writing) return
-    checkCurrent()
-    if (stale) {
-      errorText.focus()
-      return
-    }
+  function focusInvalidHeader() {
     const blank = draft.headers.findIndex((header) => !header.text.trim())
     if (blank >= 0) {
       failure = t('header', { column: blank + 1 })
@@ -1059,8 +1640,18 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       field?.setAttribute('aria-invalid', 'true')
       field?.setAttribute('aria-describedby', errorText.id)
       focusHeader(blank)
+      return true
+    }
+    return false
+  }
+  function apply() {
+    if (!state || save.hidden || composing || writing) return
+    checkCurrent()
+    if (stale) {
+      errorText.focus()
       return
     }
+    if (focusInvalidHeader()) return
     let applied: boolean
     writing = true
     try {
@@ -1079,7 +1670,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
           failure =
             result.status === 'rejected'
               ? result.message
-              : t(result.status === 'referenced' ? 'referenced' : 'invalid')
+              : t(result.status === 'cell-role' ? 'rowHeadersRole' : result.status)
         }
         renderStatus()
         errorText.focus()
@@ -1099,27 +1690,47 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (applied) opts.onApplied?.(tableId)
   }
   caption.addEventListener('input', () => {
-    draft.caption = caption.value
+    writeDraftText('caption', caption.value, caption)
     fitTextRows(caption)
+  })
+  rowHeaders.addEventListener('change', () => {
+    checkCurrent()
+    if (view === 'grid' && live() && !rowHeaders.disabled && !composing)
+      writeRowHeaders(rowHeaders.checked)
+    else rowHeaders.checked = !!draft.rowHeaders
+  })
+  gridView.addEventListener('beforeinput', (event) => {
+    const { inputType, isComposing } = event as InputEvent
+    if (event.defaultPrevented || !event.cancelable || isComposing || composing) return
+    if (inputType !== 'historyUndo' && inputType !== 'historyRedo') return
+    event.preventDefault()
+    stepDraft(inputType === 'historyUndo' ? 'undo' : 'redo')
   })
   dialog.addEventListener('compositionstart', () => {
     composing = true
   })
   dialog.addEventListener('compositionend', () => {
     composing = false
+    if (view === 'address') {
+      address.removeAttribute('aria-invalid')
+      renderAddress()
+    }
     if (view === 'fill') fill.refresh()
     if (view === 'duplicates') duplicates.refreshReferences()
   })
   function escape() {
-    if (view === 'arrange') arrange.back()
+    if (toolsOpen) closeTools(true)
+    else if (view === 'arrange') arrange.back()
     else if (view === 'sort') backFromSort()
     else if (view === 'duplicates') backFromDuplicates()
     else if (view === 'fill') backFromFill()
     else if (view === 'paste') backFromPaste()
     else if (view === 'copy') backFromCopy()
     else if (view === 'find') backFromFind()
+    else if (view === 'address') backFromAddress()
     else if (view === 'replace') backFromReplace()
     else if (view === 'review') backFromReview()
+    else if (view === 'layout') backFromLayout()
     else if (cellReview) openFind()
     else finish('done')
   }
@@ -1130,6 +1741,40 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   dialog.addEventListener('close', () => finish('done'))
   dialog.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || composing || event.keyCode === 229) return
+    if (
+      event.key === 'F6' &&
+      view === 'grid' &&
+      state &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey
+    ) {
+      const target = gridView.contains(doc.activeElement)
+        ? save.disabled
+          ? suspend
+          : save
+        : lastGridField?.isConnected
+          ? lastGridField
+          : (cellField(activeRow, activeColumn) ?? headerField(activeColumn) ?? caption)
+      event.preventDefault()
+      event.stopPropagation()
+      if (!event.repeat) target.focus()
+      return
+    }
+    if (view === 'grid' && (event.ctrlKey || event.metaKey)) {
+      const undo = matchShortcut('mod+z', event)
+      if (
+        undo ||
+        matchShortcut('mod+shift+z', event) ||
+        (event.ctrlKey && matchShortcut('mod+y', event))
+      ) {
+        event.preventDefault()
+        event.stopPropagation()
+        stepDraft(undo ? 'undo' : 'redo')
+        return
+      }
+    }
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -1139,11 +1784,12 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
       if (view === 'paste') use.click()
       else if (view === 'fill') fillApply.click()
       else if (view === 'duplicates') duplicateApply.click()
-      else if (view === 'grid' || view === 'review') save.click()
+      else if (view === 'address') addressForm.requestSubmit()
+      else if (!save.hidden) save.click()
     } else if (event.key === 'Tab') {
       const stops = [
         ...dialog.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), textarea:not(:disabled), select:not(:disabled), input:not(:disabled), details > summary:first-of-type',
+          'button:not(:disabled), textarea:not(:disabled), select:not(:disabled), input:not(:disabled), details > summary:first-of-type, .sigil-dt-layout-frame [tabindex="0"]',
         ),
       ].filter((item) => !item.closest('[hidden],[inert]'))
       if (event.shiftKey && doc.activeElement === stops[0]) {
@@ -1158,9 +1804,15 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   })
   const stopEngine = engine.subscribe((event) => {
     const tree = engine.getTree()
+    const pageChanged = tree !== observedTree || event.type === 'metadata'
     if (event.type === 'selection' || tree !== observedTree) {
       observedTree = tree
       checkCurrent()
+    }
+    if (!writing && view === 'layout' && (stale || pageChanged)) {
+      if (!stale) failure = t('layoutChanged')
+      backFromLayout()
+      errorText.focus()
     }
   })
   const stopLocale = subscribeLocale(i18n, () => {
@@ -1179,6 +1831,7 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     if (view === 'find') find.refresh()
     if (view === 'replace') replace.refresh()
     if (view === 'review') review.refresh()
+    if (view === 'layout') layout.refresh()
     if (dataTableHeader !== undefined) focusHeader(Number(dataTableHeader))
     else if (dataTableRow !== undefined && dataTableColumn !== undefined)
       focusCell(Number(dataTableRow), Number(dataTableColumn))
@@ -1189,7 +1842,9 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
   function finish(reason: 'done' | 'dismiss') {
     if (closed) return
     closed = true
+    layout.close()
     paste.leave()
+    compactTools?.removeEventListener('change', resizeTools)
     stopEngine()
     stopLocale()
     if (dialog.open) dialog.close()

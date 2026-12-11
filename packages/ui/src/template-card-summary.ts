@@ -12,6 +12,7 @@ import { isOpaqueComponent } from './component-name.js'
 import { hasDocumentChildren, pageDevices } from './component-path.js'
 import { hiddenHeadingContent, visibleSectionDevices } from './layer-section.js'
 import { attribute } from './link-destination.js'
+import { galleryImageFilename } from './page-images.js'
 
 export interface TemplateCardSummary {
   title: string
@@ -85,6 +86,27 @@ export function templateCardSummary(
   includeChild?: (child: ComponentNode, parent: ComponentNode) => boolean,
   parentVisibility = pageVisibility,
 ): TemplateCardSummary {
+  return readTemplateCard(root, richText, registry, includeChild, parentVisibility)
+}
+
+export function templateCardContent(
+  root: ComponentNode,
+  richText?: Pick<RichTextResolver, 'supports'>,
+  registry: Pick<TypeRegistry, 'get'> = defaultRegistry,
+): { summary: TemplateCardSummary; terms: string[] } {
+  const terms = new Set<string>()
+  const summary = readTemplateCard(root, richText, registry, undefined, pageVisibility, terms)
+  return { summary, terms: [...terms] }
+}
+
+function readTemplateCard(
+  root: ComponentNode,
+  richText: Pick<RichTextResolver, 'supports'> | undefined,
+  registry: Pick<TypeRegistry, 'get'>,
+  includeChild: ((child: ComponentNode, parent: ComponentNode) => boolean) | undefined,
+  parentVisibility: SummaryVisibility,
+  terms?: Set<string>,
+): TemplateCardSummary {
   const copies: Copy[] = []
   let image: TemplateCardSummary['image']
   let remaining = nodeLimit
@@ -105,10 +127,11 @@ export function templateCardSummary(
     }
     if (tag === 'img') {
       if (!visible.length) return
-      const alt = excerpt(attribute(node, 'alt') ?? '', 120)
+      const description = attribute(node, 'alt') ?? ''
+      const alt = excerpt(description, 120)
       const desktop = attribute(node, 'src')?.trim()
-      if (!image && desktop) {
-        image = { desktop, alt }
+      if (desktop && (!image || terms)) {
+        const photo: NonNullable<TemplateCardSummary['image']> = { desktop, alt }
         for (const device of ['tablet', 'mobile'] as const) {
           const source = responsivePicture && findResponsivePictureSource(responsivePicture, device)
           const url = readResponsiveImageSource(source)?.url
@@ -119,7 +142,15 @@ export function templateCardSummary(
             url !== desktop &&
             !richText?.supports(source)
           )
-            image[device] = url
+            photo[device] = url
+        }
+        image ??= photo
+        if (terms) {
+          if (alt) terms.add(excerpt(description, textBudget))
+          for (const url of [photo.desktop, photo.tablet, photo.mobile]) {
+            const filename = galleryImageFilename(url)
+            if (filename) terms.add(filename)
+          }
         }
       }
       if (group && alt && group.text.length < textBudget) group.text += ' ' + alt + ' '
@@ -166,6 +197,12 @@ export function templateCardSummary(
     }
   }
   visit(root, parentVisibility)
+  if (terms) {
+    for (const { text } of copies) {
+      const clean = text.replace(/\s+/gu, ' ').trim()
+      if (clean) terms.add(clean)
+    }
+  }
   const snippets = copies
     .map(({ kind, text }) => ({ kind, text: excerpt(text, 120) }))
     .filter(({ text }) => text)

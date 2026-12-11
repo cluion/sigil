@@ -57,6 +57,38 @@ describe('reviewing differences between document snapshots', () => {
     ])
   })
 
+  it('tracks one component inside an inserted or removed branch and locates its surviving container', () => {
+    const original = doc(group('stage', [text('other', 'Same label')]))
+    const section = group('stage', [group('slot', [text('chosen', 'Same label')]), text('other')])
+    const inserted = doc(section)
+    const scope = { componentId: 'chosen' }
+    expect(comparePageDocuments(original, inserted, scope)).toMatchObject([
+      {
+        id: 'chosen',
+        kinds: ['added'],
+        revealId: 'chosen',
+        after: { parent: { node: { id: 'slot' } } },
+      },
+    ])
+    expect(comparePageDocuments(inserted, original, scope)).toMatchObject([
+      { id: 'chosen', kinds: ['removed'], revealId: 'stage' },
+    ])
+  })
+
+  it('ignores unrelated edits and index shifts while reporting the selected component crossing a sibling', () => {
+    const a = text('a', 'Same label')
+    const b = text('b', 'Same label')
+    const scope = { componentId: 'a' }
+    const initial = doc(a, b, text('drop'))
+    const changed = doc(text('new'), a, { ...b, content: 'Edit to the other label' })
+    expect(comparePageDocuments(initial, changed, scope)).toEqual([])
+    expect(
+      comparePageDocuments(changed, doc(text('new'), b, { ...a, name: 'Renamed' }), scope),
+    ).toMatchObject([
+      { id: 'a', kinds: ['moved', 'edited'], fields: [{ field: 'name', after: 'Renamed' }] },
+    ])
+  })
+
   it('reports draft metadata, attributes, style overrides and CSS cascade order', () => {
     const before = doc(
       text('node', 'Same', {
@@ -270,6 +302,75 @@ describe('reviewing differences between document snapshots', () => {
     engine.redo()
     expect(engine.getTree()).toBe(restored.root)
     expect(engine.toJSON().meta).toBe(restored.meta)
+  })
+
+  it('projects and applies class edits together while preserving legacy attributes on undo', () => {
+    const engine = createEngine({
+      doc: doc(
+        group('left', [text('plain', 'First', { className: 'old keep' })]),
+        group('right', [text('legacy', 'Second', { attributes: { CLASS: 'old', title: 'Keep' } })]),
+        { ...group('locked', [text('protected', 'Third', { className: 'old' })]), locked: true },
+      ),
+    })
+    const expected = engine.toJSON()
+    const components = new Map([
+      ['plain', { className: 'keep new' }],
+      ['legacy', { className: '' }],
+      ['protected', { className: 'new' }],
+    ])
+    expect(engine.restorePageFields!(expected, { components })).toBe(false)
+    expect(engine.getTree()).toBe(expected.root)
+    expect(engine.canUndo()).toBe(false)
+    components.delete('protected')
+    const draft = engine.previewPageFields!(expected, { components })
+    expect(engine.getTree()).toBe(expected.root)
+    expect(draft?.root.children?.[1]?.children?.[0]).toEqual(
+      text('legacy', 'Second', { className: '', attributes: { title: 'Keep' } }),
+    )
+    expect(engine.restorePageFields!(expected, { components })).toBe(true)
+    expect(engine.toJSON()).toEqual(draft)
+    expect(engine.getHistory().entries).toHaveLength(2)
+    expect(engine.restorePageFields!(expected, { components })).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(expected.root)
+    engine.redo()
+    expect(engine.toJSON()).toEqual(draft)
+  })
+
+  it('projects, records, and restores class edits and stylesheet rules as one change', () => {
+    const sheets = [{ id: 'main', rules: '.old { color: red }' }]
+    const engine = createEngine({
+      doc: { ...doc(text('notice', 'Notice', { className: 'old' })), stylesheets: sheets },
+    })
+    const before = engine.toJSON()
+    const nextStylesheets = [{ id: 'main', rules: '.new { color: red }' }]
+    const edits = {
+      components: new Map([['notice', { className: 'new' }]]),
+      stylesheets: nextStylesheets,
+    }
+    const projection = engine.previewPageFields!(before, edits)
+    expect(projection?.root.children?.[0]?.className).toBe('new')
+    expect(projection?.stylesheets).toEqual(nextStylesheets)
+    expect(engine.toJSON()).toEqual(before)
+    expect(engine.canUndo()).toBe(false)
+
+    const event = vi.fn()
+    engine.subscribe(event)
+    expect(engine.restorePageFields!(before, edits)).toBe(true)
+    expect(engine.toJSON()).toEqual(projection)
+    expect(event).toHaveBeenCalledWith({ type: 'stylesheets' })
+    expect(engine.getHistory().entries).toHaveLength(2)
+    engine.undo()
+    expect(engine.toJSON()).toEqual(before)
+    engine.redo()
+    expect(engine.toJSON()).toEqual(projection)
+
+    engine.undo()
+    engine.updateStylesheets!(before.stylesheets, [{ id: 'main', rules: '.old { color: blue }' }])
+    const changed = engine.toJSON()
+    expect(engine.previewPageFields!(before, edits)).toBeUndefined()
+    expect(engine.restorePageFields!(before, edits)).toBe(false)
+    expect(engine.toJSON()).toEqual(changed)
   })
 
   it('leaves the entire draft intact when a batch target is locked or the metadata is stale', () => {

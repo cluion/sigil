@@ -1,8 +1,9 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const button = (root: Page | Locator, name: string) =>
+  root.getByRole('button', { name, exact: true })
 const viewport = (page: Page) => page.locator('.sigil-canvas-viewport')
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 
@@ -218,6 +219,73 @@ test.describe('320 px touch viewport', () => {
     await expect(commands).toBeFocused()
     await expect(settings).toBeVisible()
     await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    expect(errors).toEqual([])
+  })
+
+  test('SDK enters canvas focus from the space selector and keeps actions in one row', async ({
+    page,
+  }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&theme=dark')
+    const editor = page.locator('.sigil-sdk')
+    const space = editor.getByRole('combobox', { name: 'Workspace space', exact: true })
+    const divider = editor.getByRole('separator', { name: 'Resize canvas and panels' })
+    const heading = canvas(page).getByRole('heading', { name: 'Workshop agenda', exact: true })
+    const toolbar = editor.getByRole('toolbar', { name: 'Component actions', exact: true })
+    const more = button(toolbar, 'More component actions')
+    const primary = button(toolbar, 'Edit text')
+    const panels = button(editor, 'Show editing panels')
+    const snapshot = () =>
+      page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        return { document: engine.toJSON(), selection: engine.getSelection() }
+      })
+    await expect(heading).toBeVisible()
+    await page.evaluate(() =>
+      (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('heading'),
+    )
+    await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    await divider.press('Shift+ArrowUp')
+    await expect(space).toHaveValue('custom')
+    const initialRatio = await divider.getAttribute('aria-valuenow')
+    await expect(toolbar).toBeVisible()
+    const initialToolHeight = (await toolbar.boundingBox())!.height
+    const before = await snapshot()
+
+    await space.selectOption({ label: 'Focus canvas' })
+    await expect(editor).toHaveAttribute('data-canvas-focus', '')
+    await expect(panels).toBeFocused()
+    await expect(space).toBeHidden()
+    await expect(divider).toBeHidden()
+    await expect(toolbar).toHaveAttribute('data-canvas-priority', '')
+    await expect(primary).toBeVisible()
+    await expect(more).toBeVisible()
+    const toolHeight = (await toolbar.boundingBox())!.height
+    expect(toolHeight).toBeLessThan(initialToolHeight)
+    expect(toolHeight).toBeLessThanOrEqual(56)
+    expect(await toolbar.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+    expect((await more.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+    await expect(toolbar).toHaveCSS('background-color', 'rgb(30, 41, 59)')
+    await expect(heading).toBeInViewport()
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('sdk-focused-actions-320.png') })
+
+    await more.press('Enter')
+    const search = toolbar.getByRole('searchbox', { name: 'Search component actions' })
+    await expect(search).toBeFocused()
+    await search.fill('opacity')
+    await expect(button(toolbar, 'Adjust opacity')).toBeVisible()
+    await search.press('Escape')
+    await expect(more).toBeFocused()
+    await expect(search).toBeHidden()
+    await panels.tap()
+
+    await expect(space).toBeFocused()
+    await expect(space).toHaveValue('custom')
+    await expect(divider).toHaveAttribute('aria-valuenow', initialRatio!)
+    await expect(toolbar).not.toHaveAttribute('data-canvas-priority')
+    await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+    expect(await snapshot()).toEqual(before)
     expect(errors).toEqual([])
   })
 

@@ -6,6 +6,7 @@ export interface LinkTargetVisit {
   sourceId: string
   targetId: string
   query: string
+  reachableOnly?: boolean
   kind: 'link' | 'image'
   device?: ResponsiveDevice
 }
@@ -17,6 +18,11 @@ export function restoreLinkTargetField(container: HTMLElement, visit: LinkTarget
       : '.sigil-link-fields:not(.sigil-image-link-field)',
   )
   if (!fields) return
+  const reachable = fields.querySelector<HTMLInputElement>('[data-link-target-reachable]')
+  if (reachable && !reachable.disabled && reachable.checked !== !!visit.reachableOnly) {
+    reachable.checked = !!visit.reachableOnly
+    reachable.dispatchEvent(new Event('change', { bubbles: true }))
+  }
   const search = fields.querySelector<HTMLInputElement>('[data-link-target-query]')
   if (search && !search.disabled) {
     search.value = visit.query

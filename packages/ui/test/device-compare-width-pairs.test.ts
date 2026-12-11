@@ -1,5 +1,23 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { createCompareWidthPairs } from '../src/device-compare-width-pairs.js'
+import {
+  createCompareWidthPairs,
+  parseCompareSizePairText,
+} from '../src/device-compare-width-pairs.js'
+
+describe('comparison size text', () => {
+  it('parses two ordered panes with fixed or automatic heights', () => {
+    expect(parseCompareSizePairText('1024 px / 390 × 844 px')).toEqual([1024, 390, [null, 844]])
+    expect(parseCompareSizePairText('４１２px X ９１５px ／ 768')).toEqual([412, 768, [915, null]])
+    expect(parseCompareSizePairText('768 / 480')).toEqual([768, 480])
+  })
+
+  it.each(['390 × 844', '0 / 390', '390x0 / 480', '390 / 7681', '390.5 / 480', '390 / 480 / 768'])(
+    'rejects %s without producing a partial pair',
+    (text) => {
+      expect(parseCompareSizePairText(text)).toBeUndefined()
+    },
+  )
+})
 
 describe('comparison width pairs', () => {
   beforeEach(() => localStorage.clear())

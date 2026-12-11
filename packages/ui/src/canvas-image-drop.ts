@@ -1,20 +1,39 @@
-import type {
-  ComponentNode,
-  Engine,
-  I18n,
-  ReactiveI18n,
-  RichTextResolver,
-  TypeRegistry,
+import {
+  findComponentPath,
+  readResponsiveImageSource,
+  type ComponentNode,
+  type Engine,
+  type I18n,
+  type ImageSourceDevice,
+  type ReactiveI18n,
+  type RichTextResolver,
+  type TypeRegistry,
 } from '@cluion/sigil-core'
 import { blockPlacementContext } from './block-placement.js'
 import { measureInsert, type InsertPosition } from './canvas-block-insert-geometry.js'
-import { iframeClientPoint } from './canvas-overlay-geometry.js'
-import { componentDisplayName } from './component-name.js'
+import {
+  canvasAncestors,
+  iframeClientPoint,
+  measureCanvasOverlay,
+} from './canvas-overlay-geometry.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { uiText } from './i18n.js'
+import { supportsImageFraming } from './image-framing.js'
+import { droppedImageReplacementLabel, renderedImageSourceId } from './image-source-replacement.js'
+import { readResponsiveImageSourceState } from './mobile-image-source.js'
+
+type DropReplacementSource = 'default' | ImageSourceDevice
 
 export interface CanvasImageFileDrop {
   available(): boolean
   open(id: string, position: InsertPosition | undefined, files: File[], ignored: number): boolean
+  /** Review one file dropped onto an editable image and return a callback for closing the review. */
+  replace?(
+    id: string,
+    trigger: HTMLElement,
+    source: DropReplacementSource,
+    file: File,
+  ): (() => void) | undefined
   onFailure?(reason: 'files' | 'position'): void
   onPasteFailure?(): void
 }
@@ -29,12 +48,15 @@ const styles = `
 .sigil-image-drop-line,.sigil-image-drop-label {position:absolute;z-index:3;pointer-events:none;}
 .sigil-image-drop-line {background:var(--sigil-color-accent,#4338ca);border-radius:2px;
   box-shadow:0 0 0 1px var(--sigil-color-surface,#fff);}
+.sigil-image-drop-line[data-replace] {box-sizing:border-box;background:transparent;
+  border:2px solid var(--sigil-color-accent,#4338ca);border-radius:4px;}
 .sigil-image-drop-label {box-sizing:border-box;max-inline-size:min(14rem,calc(100% - 16px));padding:5px 9px;
   border:1px solid var(--sigil-color-accent,#4338ca);border-radius:6px;
   background:var(--sigil-color-surface,#fff);color:var(--sigil-color-text,#172033);
   font:600 13px/1.35 var(--sigil-font-sans,system-ui,sans-serif);overflow-wrap:anywhere;}
 .sigil-image-drop-line[hidden],.sigil-image-drop-label[hidden] {display:none;}
 @media (forced-colors:active) {.sigil-image-drop-line {background:Highlight;}}
+@media (forced-colors:active) {.sigil-image-drop-line[data-replace] {background:transparent;border-color:Highlight;}}
 `
 
 const imageExtension = /\.(?:avif|bmp|gif|heic|heif|jpe?g|png|svg|tiff?|webp)$/i
@@ -76,12 +98,85 @@ export function createCanvasImageDrop(
   let target: ReturnType<typeof measure>
   let cachedTree: ComponentNode | undefined
   const contexts = new Map<string, ReturnType<typeof blockPlacementContext>>()
+  let replacementAnchor:
+    | { id: string; sourceId: string; node?: ComponentNode; source?: DropReplacementSource }
+    | undefined
 
   function canOfferFiles() {
     return options.available() && options.visible() && !container.closest('[hidden],[inert]')
   }
 
-  function measure(event: DragEvent) {
+  function measureReplacement(
+    tree: ComponentNode,
+    image: HTMLImageElement,
+    id: string,
+    point: { x: number; y: number },
+  ) {
+    const rect = image.getBoundingClientRect()
+    const insetX = Math.min(rect.width / 4, 24)
+    const insetY = Math.min(rect.height / 4, 24)
+    if (
+      rect.width < 32 ||
+      rect.height < 32 ||
+      point.x < rect.left + insetX ||
+      point.x > rect.right - insetX ||
+      point.y < rect.top + insetY ||
+      point.y > rect.bottom - insetY
+    )
+      return
+
+    const sourceId = renderedImageSourceId(image)
+    if (!sourceId) return
+    if (replacementAnchor?.id !== id || replacementAnchor.sourceId !== sourceId) {
+      const path = findComponentPath(tree, id)
+      const node = path.at(-1)
+      const parent = path.at(-2)
+      replacementAnchor = { id, sourceId }
+      if (
+        !node ||
+        !supportsImageFraming(node) ||
+        path.some((part) => part.locked || isOpaqueComponent(part, options))
+      )
+        return
+      if (sourceId === id) {
+        if (image.getAttribute('srcset')?.trim()) return
+        replacementAnchor = { id, sourceId, node, source: 'default' }
+      } else {
+        const source = readResponsiveImageSource(
+          parent?.children?.find((child) => child.id === sourceId),
+        )
+        if (!source || !readResponsiveImageSourceState(tree, id, source.device, options)?.canEdit)
+          return
+        replacementAnchor = { id, sourceId, node, source: source.device }
+      }
+    }
+    const { node, source } = replacementAnchor
+    if (!node || !source) return
+    const geometry = measureCanvasOverlay(
+      container,
+      iframe,
+      image,
+      canvasAncestors(iframe),
+      canvasAncestors(image),
+    )
+    if (!geometry || geometry.width < 8 || geometry.height < 8) return
+    return {
+      tree,
+      id,
+      anchor: node,
+      geometry: {
+        position: 'replace' as const,
+        sourceId,
+        source,
+        left: geometry.frameX + geometry.left * geometry.fx,
+        top: geometry.frameY + geometry.top * geometry.fy,
+        width: geometry.width,
+        height: geometry.height,
+      },
+    }
+  }
+
+  function measure(event: DragEvent, allowReplacement: boolean) {
     if (!canOfferFiles()) return
     const frameDoc = iframe.contentDocument
     if (!frameDoc) return
@@ -95,7 +190,12 @@ export function createCanvasImageDrop(
     if (!id || !el || tree.locked) return
     if (tree !== cachedTree) {
       contexts.clear()
+      replacementAnchor = undefined
       cachedTree = tree
+    }
+    if (allowReplacement && options.replace && el.localName === 'img') {
+      const replacement = measureReplacement(tree, el as HTMLImageElement, id, point)
+      if (replacement) return replacement
     }
     if (!contexts.has(id))
       contexts.set(id, blockPlacementContext(tree, id, options.richText, options.registry))
@@ -137,14 +237,21 @@ export function createCanvasImageDrop(
 
   function paint(next: NonNullable<typeof target>) {
     const first = !target
-    const moved = target?.id !== next.id || target.geometry.position !== next.geometry.position
-    target = next
+    const previous = target?.geometry
     const { geometry: g, anchor } = next
+    const moved =
+      target?.id !== next.id ||
+      previous?.position !== g.position ||
+      (g.position === 'replace' &&
+        previous?.position === 'replace' &&
+        previous.sourceId !== g.sourceId)
+    target = next
     line.hidden = label.hidden = false
+    line.toggleAttribute('data-replace', g.position === 'replace')
     line.style.left = g.left + 'px'
     line.style.top = g.top + 'px'
-    line.style.width = (g.vertical ? 2 : g.length) + 'px'
-    line.style.height = (g.vertical ? g.length : 2) + 'px'
+    line.style.width = (g.position === 'replace' ? g.width : g.vertical ? 2 : g.length) + 'px'
+    line.style.height = (g.position === 'replace' ? g.height : g.vertical ? g.length : 2) + 'px'
     if (moved) {
       const { i18n } = options
       const locale =
@@ -155,11 +262,13 @@ export function createCanvasImageDrop(
         richText: options.richText,
         root: next.id === next.tree.id,
       })
-      label.textContent = uiText(
-        i18n,
-        'media.drop_' + g.position,
-        copy[g.position][language],
-      ).replace('{name}', () => name)
+      label.textContent =
+        g.position === 'replace'
+          ? droppedImageReplacementLabel(name, g.source, doc, i18n)
+          : uiText(i18n, 'media.drop_' + g.position, copy[g.position][language]).replace(
+              '{name}',
+              () => name,
+            )
     }
     const left = container.scrollLeft + 8
     const top = container.scrollTop + 8
@@ -190,7 +299,7 @@ export function createCanvasImageDrop(
     const items = Array.from(data.items).filter((item) => item.kind === 'file')
     const next =
       !items.length || items.some((item) => !item.type || /^image\//i.test(item.type))
-        ? measure(event)
+        ? measure(event, items.length === 1)
         : undefined
     data.dropEffect = next ? 'copy' : 'none'
     if (next) paint(next)
@@ -201,11 +310,14 @@ export function createCanvasImageDrop(
     const data = fileTransfer(event)
     if (!data) return
     const previous = target
-    const next = measure(event)
-    clear()
-    if (!canOfferFiles()) return
     const offered = Array.from(data.files)
     const files = offered.filter(isImage)
+    const next = measure(
+      event,
+      previous?.geometry.position === 'replace' && offered.length === 1 && files.length === 1,
+    )
+    clear()
+    if (!canOfferFiles()) return
     if (!files.length) {
       options.onFailure?.('files')
       return
@@ -215,10 +327,21 @@ export function createCanvasImageDrop(
       !next ||
       previous.tree !== next.tree ||
       previous.id !== next.id ||
-      previous.geometry.position !== next.geometry.position ||
-      !options.open(next.id, next.geometry.position, files, offered.length - files.length)
-    )
+      previous.geometry.position !== next.geometry.position
+    ) {
       options.onFailure?.('position')
+      return
+    }
+    if (next.geometry.position === 'replace') {
+      if (
+        previous.geometry.position === 'replace' &&
+        previous.geometry.sourceId === next.geometry.sourceId &&
+        options.replace?.(next.id, overlay, next.geometry.source, files[0]!)
+      )
+        return
+    } else if (options.open(next.id, next.geometry.position, files, offered.length - files.length))
+      return
+    options.onFailure?.('position')
   }
 
   function deferComponentPaste(event: KeyboardEvent, run: () => void): boolean {

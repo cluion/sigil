@@ -77,10 +77,10 @@ function readPlainTextRange(
   return { text, start, end }
 }
 
-export function readPlainTextSelection(element: HTMLElement) {
+export function readPlainTextSelection(element: HTMLElement, purpose: 'list' | 'draft' = 'list') {
   const selection = element.ownerDocument.getSelection()
   if (selection?.rangeCount !== 1) return
-  return readPlainTextRange(element, selection.getRangeAt(0), 'list')
+  return readPlainTextRange(element, selection.getRangeAt(0), purpose)
 }
 
 export function readPlainTextDraft(element: HTMLElement): string {

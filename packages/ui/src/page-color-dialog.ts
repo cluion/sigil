@@ -87,7 +87,7 @@ const captions = {
   moreSourceMatches: ['顯示更多結果', 'Show more results'],
   destination: ['新顏色', 'New color'],
   picker: ['挑選新顏色', 'Pick new color'],
-  pinned: ['釘選色票', 'Pinned colors'],
+  pinned: ['工作區色票', 'Workspace swatches'],
   uses: ['使用位置', 'Color uses'],
   search: ['搜尋使用位置', 'Search color uses'],
   filters: ['篩選位置', 'Filter uses'],
@@ -1236,21 +1236,16 @@ export function openPageColorDialog(opts: PageColorDialogOptions): { close(): vo
     }
     applying = true
     let affected = 0
+    const color = replacement.value.trim()
     try {
-      affected = applyPageColorReplacement(
-        engine,
-        device,
-        group,
-        chosen,
-        replacement.value.trim(),
-        opts,
-      )
+      affected = applyPageColorReplacement(engine, device, group, chosen, color, opts)
     } catch {
       notice = 'failed'
     } finally {
       applying = false
     }
     if (affected) {
+      opts.colorPins?.recordRecent(color)
       finish(affected)
       return
     }

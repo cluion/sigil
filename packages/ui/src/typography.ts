@@ -12,7 +12,8 @@ import type { DeviceStyleValue } from './style-device.js'
 export type TypographyProperty = 'font-size' | 'line-height' | 'font-weight' | 'letter-spacing'
 /** 宿主回傳此文字屬性和值是否可保存。 */
 export type AcceptsTypographyValue = (property: TypographyProperty, value: string) => boolean
-export type TypographyFieldProperty = TypographyProperty | 'font-family' | 'text-wrap-style'
+export type TypographyFieldProperty =
+  TypographyProperty | 'font-family' | 'text-wrap-style' | 'text-align'
 
 export const textAlignmentChoices = [
   ['left', '靠左', 'Left'],
@@ -59,6 +60,7 @@ const properties: TypographyFieldProperty[] = [
   ...(Object.keys(presets.body) as TypographyProperty[]),
   'font-family',
   'text-wrap-style',
+  'text-align',
 ]
 const shorthands = new Map<string, readonly TypographyFieldProperty[]>([
   ['all', properties],
@@ -146,14 +148,14 @@ export function sameTypography(
   return current?.trim().replace(/\s*,\s*/g, ',') === requested.trim().replace(/\s*,\s*/g, ',')
 }
 
-export function typographyInheritanceChanges(
+export function typographyInheritanceChanges<Property extends TypographyFieldProperty>(
   node: ComponentNode,
   device: ResponsiveBreakpoint,
-  requested: readonly TypographyProperty[],
-): { patch: Style; shorthand: TypographyProperty[] } {
+  requested: readonly Property[],
+): { patch: Style; shorthand: Property[] } {
   const layer = node.responsiveStyles?.[device]
   const patch: Style = {}
-  const shorthand: TypographyProperty[] = []
+  const shorthand: Property[] = []
   const declarations = Object.entries(layer ?? {}).filter(([, value]) => value.trim())
   for (const property of requested) {
     const shared = declarations.some(([key]) =>

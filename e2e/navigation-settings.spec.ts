@@ -148,7 +148,7 @@ for (const studio of [true, false]) {
       await select(ids.menu)
       await run('export-component-html')
       const exported = page.getByRole('dialog', {
-        name: t('匯出元件 HTML', 'Export component HTML'),
+        name: t('匯出元件', 'Export component'),
       })
       const html = exported.getByRole('textbox', { name: t('HTML 片段', 'HTML fragment') })
       await expect(html).toHaveValue(/<nav[^>]*aria-label="Workshop navigation"/)

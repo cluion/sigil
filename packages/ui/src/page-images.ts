@@ -42,8 +42,19 @@ export type PreparePageImageLocation = (
   location: PageImageLocation,
   url: string,
 ) =>
-  | { device: ResponsiveDevice; reveal(): void; preview?(): PageImageLocationPreview | undefined }
+  | {
+      device: ResponsiveDevice
+      reveal(resume?: PageImageLocationResume): void
+      preview?(): PageImageLocationPreview | undefined
+    }
   | undefined
+
+export interface PageImageLocationResume {
+  query: string
+  offset: number
+  name?: string
+  sequence?: readonly { componentId: string; offset: number }[]
+}
 
 export interface PageImageLocationPreview extends Pick<SigilDoc, 'meta' | 'stylesheets'> {
   root: ComponentNode

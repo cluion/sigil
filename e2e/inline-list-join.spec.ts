@@ -153,11 +153,7 @@ test.describe('320px 清單觸控合併', () => {
     await merge.tap({ trial: true })
     const actions = await expectTouchActions(page, toolbar, [
       '完成編輯',
-      '粗體',
-      '斜體',
-      '底線',
-      '刪除線',
-      '標示重點',
+      '文字格式',
       '新增下一項',
       mergeButton,
       '加入連結',

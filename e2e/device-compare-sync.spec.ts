@@ -132,6 +132,159 @@ async function screenshot(page: Page, info: TestInfo, name: string) {
     })
 }
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '手機比較頁面位置' : '桌面比較頁面位置', () => {
+    test.use({ hasTouch: touch, viewport: { width: touch ? 320 : 1440, height: 800 } })
+
+    test('單次對齊保留獨立捲動，找不到對應元件時停在原處', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const dialog = await openStudio(page, guide())
+      const desktop = viewport(dialog, 0)
+      const mobile = viewport(dialog, 1)
+      const alignDesktop = button(dialog, '依第一欄的閱讀位置對齊另一欄')
+      const alignMobile = button(dialog, '依第二欄的閱讀位置對齊另一欄')
+      const sync = button(dialog, '同步捲動')
+      const back = button(dialog, '返回閱讀位置')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      async function moveTo(pane: Locator, id: string, progress = 0.45) {
+        await pane.evaluate(
+          (el, { id, progress }) => {
+            const frame = el.querySelector('iframe')!
+            const scale = frame.getBoundingClientRect().width / frame.offsetWidth
+            const target = frame.contentDocument!.querySelector('[data-sigil-id="' + id + '"]')!
+            const { top, height } = target.getBoundingClientRect()
+            el.scrollTop += (top + height * progress - frame.clientHeight / 4) * scale
+          },
+          { id, progress },
+        )
+        await expect.poll(async () => (await reading(pane)).id).toBe(id)
+      }
+      await expect(alignDesktop).toBeEnabled()
+      await expect(alignMobile).toBeEnabled()
+      await moveTo(desktop, 'card-1')
+      await moveTo(mobile, 'mobile-map')
+      const unmatched = [(await reading(desktop)).y, (await reading(mobile)).y]
+      await use(alignMobile)
+      await expect(dialog.getByText('此處沒有可同步顯示的元件。')).toBeVisible()
+      await expect(back).toBeHidden()
+      expect((await reading(desktop)).y).toBeCloseTo(unmatched[0]!, 0)
+      expect((await reading(mobile)).y).toBeCloseTo(unmatched[1]!, 0)
+
+      await moveTo(mobile, 'card-5', 0.12)
+      const original = [await reading(desktop), await reading(mobile)]
+      await use(alignMobile)
+      await expect(desktop).toBeFocused()
+      await expect(sync).toHaveAttribute('aria-pressed', 'false')
+      await expect(dialog.getByText('此處沒有可同步顯示的元件。')).toBeHidden()
+      await expect.poll(async () => (await reading(desktop)).id).toBe('card-5')
+      expect((await reading(mobile)).y).toBeCloseTo(original[1]!.y, 0)
+      expect(
+        Math.abs((await reading(desktop)).progress - (await reading(mobile)).progress),
+      ).toBeLessThan(0.08)
+      const aligned = (await reading(desktop)).y
+      if (touch && info.project.name === 'chromium') {
+        expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({ path: info.outputPath('one-time-pane-alignment.png') })
+      }
+      await moveTo(mobile, 'card-2')
+      await settle(page)
+      expect((await reading(desktop)).y).toBeCloseTo(aligned, 0)
+      await use(back)
+      await expect(mobile).toBeFocused()
+      await expect.poll(async () => (await reading(desktop)).y).toBeCloseTo(original[0]!.y, 0)
+      await expect.poll(async () => (await reading(mobile)).y).toBeCloseTo(original[1]!.y, 0)
+
+      await use(alignDesktop)
+      await expect(mobile).toBeFocused()
+      await expect.poll(async () => (await reading(mobile)).id).toBe('card-1')
+      await use(sync)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await use(alignDesktop)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await use(button(dialog, '只顯示第一欄預覽'))
+      await expect(alignDesktop).toBeHidden()
+      await expect(alignMobile).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
+    test('沒有標題的長頁可分欄或一起跳轉，再返回原本的閱讀位置', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const dialog = await openStudio(page, guide())
+      const desktop = viewport(dialog, 0)
+      const mobile = viewport(dialog, 1)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const y = async (pane: Locator) => (await reading(pane)).y
+      const percentage = (pane: Locator) =>
+        pane.evaluate((node) => {
+          const root = node.querySelector('iframe')!.contentDocument!.scrollingElement!
+          return (root.scrollTop * 100) / (root.scrollHeight - root.clientHeight)
+        })
+      await expect(button(dialog, '跳至章節')).toBeEnabled()
+      await desktop.evaluate((node) => {
+        node.scrollTop = 160
+      })
+      await mobile.evaluate((node) => {
+        node.scrollTop = 240
+      })
+      await expect.poll(() => y(desktop)).toBeGreaterThan(0)
+      await expect.poll(() => y(mobile)).toBeGreaterThan(0)
+      const sync = button(dialog, '同步捲動')
+      if (!touch) {
+        await use(sync)
+        await expect(sync).toHaveAttribute('aria-pressed', 'true')
+        await settle(page)
+      }
+      const before = [await y(desktop), await y(mobile)]
+      const sections = page.getByRole('dialog', { name: '跳至章節', exact: true })
+      const positions = sections.locator('.sigil-preview-sections-position')
+      const scope = sections.getByRole('combobox', { name: '前往位置的預覽欄' })
+      await use(button(dialog, '跳至章節'))
+      await expect(positions).toHaveJSProperty('open', true)
+      await expect(scope).toBeFocused()
+      await expect(button(sections, '下載比較結果')).toBeHidden()
+      const mobileOption = scope.getByRole('option', { name: /手機.*375 px/ })
+      await scope.selectOption({
+        index: await mobileOption.evaluate((node: HTMLOptionElement) => node.index),
+      })
+      await use(button(sections, '頁尾'))
+      await expect(sections).toBeHidden()
+      await expect(mobile).toBeFocused()
+      await expect.poll(() => percentage(mobile)).toBeGreaterThan(99.9)
+      expect(await y(desktop)).toBeCloseTo(before[0]!, 0)
+      if (!touch) await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await use(button(dialog, '返回閱讀位置'))
+      await expect.poll(() => y(mobile)).toBeCloseTo(before[1]!, 0)
+      await expect.poll(() => y(desktop)).toBeCloseTo(before[0]!, 0)
+
+      await use(button(dialog, '跳至章節'))
+      await scope.selectOption({ label: '兩欄各自前往' })
+      const range = sections.getByRole('slider', { name: '跳轉百分比' })
+      const targetPercent = touch ? 50 : 3
+      if (touch) await range.fill(String(targetPercent))
+      else {
+        await range.press('Home')
+        for (let step = 0; step < targetPercent; step++) await range.press('ArrowRight')
+      }
+      const go = button(sections, `前往 ${targetPercent}%`)
+      await expect(go).toBeVisible()
+      if (touch && info.project.name === 'chromium') {
+        expect(await sections.evaluate((node) => node.scrollWidth <= node.clientWidth + 1)).toBe(
+          true,
+        )
+        await page.screenshot({ path: info.outputPath('compare-page-position-320.png') })
+      }
+      await use(go)
+      await expect(sections).toBeHidden()
+      for (const pane of [desktop, mobile])
+        await expect.poll(() => percentage(pane)).toBeCloseTo(targetPercent, 1)
+      await use(button(dialog, '返回閱讀位置'))
+      await expect.poll(() => y(desktop)).toBeCloseTo(before[0]!, 0)
+      await expect.poll(() => y(mobile)).toBeCloseTo(before[1]!, 0)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('從長頁預覽開啟裝置比較，直接接續兩種版面的閱讀位置', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 800 })
   const errors = await prepareDemo(page)

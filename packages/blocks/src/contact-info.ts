@@ -1,4 +1,5 @@
 import {
+  cloneWithNewIds,
   createId,
   isLinkDestination,
   isValidComponentName,
@@ -148,4 +149,5 @@ export const contactInfoBlockDef: BlockDefinition = {
   keywords: ['contact', 'email', 'phone', 'venue', '聯絡方式', '電子郵件', '電話', '地點'],
   preview: blockContactInfo,
   create: blockContactInfo,
+  createFromTemplate: cloneWithNewIds,
 }

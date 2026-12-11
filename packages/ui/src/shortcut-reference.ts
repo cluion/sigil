@@ -6,12 +6,15 @@ import {
   type ReactiveI18n,
 } from '@cluion/sigil-core'
 import { shortcutWords } from './command-palette.js'
+import { readCustomCommandShortcut, type createCommandShortcuts } from './command-shortcuts.js'
 import { downloadFile } from './download-file.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { paragraphSplitShortcut } from './inline-edit-controls.js'
 
 const labels = {
   title: ['快捷鍵', 'Keyboard shortcuts'],
   close: ['關閉', 'Close'],
+  back_to_commands: ['返回指令', 'Back to commands'],
   search: ['搜尋指令或快捷鍵', 'Search commands or keys'],
   capture: ['按鍵查找', 'Find by keystroke'],
   recording_hint: ['按下一組快捷鍵，或按 Esc 取消。', 'Press a shortcut, or press Esc to cancel.'],
@@ -30,7 +33,40 @@ const labels = {
     '無法下載快捷鍵清單，請再試一次。',
     'Could not download the shortcut list. Try again.',
   ],
+  customize: ['自訂快捷鍵', 'Customize shortcuts'],
+  back_to_list: ['返回快捷鍵清單', 'Back to shortcut list'],
+  command_count: ['{count} 個指令', '{count} commands'],
+  one_command: ['1 個指令', '1 command'],
+  no_commands: ['找不到符合的指令。', 'No matching commands.'],
+  unassigned: ['未設定快捷鍵', 'No shortcut'],
+  add: ['新增', 'Add'],
+  edit: ['修改', 'Edit'],
+  add_for: ['新增「{command}」的快捷鍵', 'Add shortcut for {command}'],
+  edit_for: ['修改「{command}」的快捷鍵', 'Edit shortcut for {command}'],
+  shortcut_for: ['「{command}」的自訂快捷鍵', 'Custom shortcut for {command}'],
+  press_keys: ['按下新的組合鍵', 'Press a new key combination'],
+  valid_keys: [
+    '同時按住 Ctrl＋Alt 或 ⌘＋⌥，再按 A–Z。也可以加按 Shift。',
+    'Hold Ctrl+Alt or ⌘+⌥ and press A–Z. You can also hold Shift.',
+  ],
+  invalid: [
+    '請同時按住 Ctrl＋Alt 或 ⌘＋⌥，再按 A–Z。',
+    'Use Ctrl+Alt or ⌘+⌥ with a letter from A–Z.',
+  ],
+  reserved: ['這組快捷鍵由瀏覽器保留。', 'This shortcut is reserved by the browser.'],
+  conflict: ['「{command}」已使用這組快捷鍵。', 'This shortcut is already used by {command}.'],
+  apply: ['儲存快捷鍵', 'Save shortcut'],
+  cancel: ['取消', 'Cancel'],
+  remove: ['移除自訂快捷鍵', 'Remove custom shortcut'],
+  saved: ['已儲存快捷鍵。', 'Shortcut saved.'],
+  saved_session: ['快捷鍵僅保留在這次工作階段。', 'Shortcut saved for this session.'],
+  removed: ['已移除自訂快捷鍵。', 'Custom shortcut removed.'],
+  removed_session: ['已在這次工作階段移除快捷鍵。', 'Shortcut removed for this session.'],
   layers_menu: ['開啟選取圖層的操作選單', 'Open layer actions from a focused row'],
+  layers_select_siblings: [
+    '從焦點圖層選取全部可編輯同層圖層',
+    'Select all editable siblings of the focused layer',
+  ],
   focus_next_pane: ['焦點移至下一個面板', 'Focus the next editor pane'],
   focus_previous_pane: ['焦點移至上一個面板', 'Focus the previous editor pane'],
   zoom_in_canvas: ['放大編輯畫布', 'Zoom in on the editing canvas'],
@@ -40,6 +76,7 @@ const labels = {
   emphasis: ['切換斜體', 'Toggle italic'],
   link: ['編輯選取文字的連結', 'Edit link for selected text'],
   cancel_text: ['取消目前的行內文字編輯', 'Cancel inline text editing'],
+  split_paragraph: ['在游標位置分割段落', 'Split the paragraph at the caret'],
   previous_text: ['套用並編輯同容器的上一段文字', 'Apply and edit the previous sibling text'],
   next_text: ['套用並編輯同容器的下一段文字', 'Apply and edit the next sibling text'],
   proofread_previous: ['前往上一處校稿位置', 'Edit the previous search match'],
@@ -58,6 +95,7 @@ const contextual = {
     ['focus_next_pane', 'f6'],
     ['focus_previous_pane', 'shift+f6'],
     ['layers_menu', 'shift+f10'],
+    ['layers_select_siblings', 'mod+a'],
     ['zoom_in_canvas', '='],
     ['zoom_out_canvas', '-'],
     ['zoom_reset_canvas', '0'],
@@ -67,6 +105,7 @@ const contextual = {
     ['emphasis', 'mod+i'],
     ['link', 'mod+k'],
     ['cancel_text', 'escape'],
+    ['split_paragraph', paragraphSplitShortcut],
     ['previous_text', 'alt+shift+enter'],
     ['next_text', 'alt+enter'],
     ['proofread_previous', 'shift+f1'],
@@ -188,6 +227,15 @@ const css = `
   border-block-end-width:2px;border-radius:5px;background:var(--key-soft);color:var(--key-text);
   font:600 .89em/1 var(--sigil-font-sans,system-ui,sans-serif);}
 .sigil-shortcut-empty {margin:14px 0;color:var(--key-muted);}
+.sigil-shortcut-dialog .sigil-shortcut-primary {border-color:var(--key-accent);background:var(--key-selected);color:var(--key-accent);font-weight:600;}
+.sigil-shortcut-unassigned {color:var(--key-muted);}
+.sigil-shortcut-editor {display:grid;gap:12px;padding:16px 14px;overflow:auto;}
+.sigil-shortcut-editor h3 {margin:0;font-size:1rem;overflow-wrap:anywhere;}
+.sigil-shortcut-editor label {display:grid;gap:6px;font-weight:600;}
+.sigil-shortcut-editor input {width:100%;cursor:text;}
+.sigil-shortcut-editor input[aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
+.sigil-shortcut-editor [role=status] {min-block-size:2.9em;}
+.sigil-shortcut-actions {display:flex;gap:8px;flex-wrap:wrap;}
 @media (max-width:430px) {
   .sigil-shortcut-row dt {flex-basis:100%;}
   .sigil-shortcut-scopes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;}
@@ -200,9 +248,14 @@ export function openShortcutReference(opts: {
   i18n?: I18n
   commands(): readonly Pick<CommandDefinition, 'id' | 'label' | 'shortcut'>[]
   initialScope?: Scope
-  onClose?(): void
+  initialCommandId?: string
+  assignments?: Pick<
+    ReturnType<typeof createCommandShortcuts>,
+    'canAssign' | 'get' | 'check' | 'set'
+  >
+  onClose?(restoreFocus: boolean, assignmentMessage?: string): void
 }) {
-  const { mount, trigger, i18n } = opts
+  const { mount, trigger, i18n, assignments } = opts
   const doc = mount.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-shortcut-dialog'
@@ -259,13 +312,42 @@ export function openShortcutReference(opts: {
   resultsHead.className = 'sigil-shortcut-results-head'
   const download = doc.createElement('button')
   download.type = 'button'
-  resultsHead.append(status, download)
+  const customize = doc.createElement('button')
+  customize.type = 'button'
+  customize.className = 'sigil-shortcut-primary'
+  customize.hidden = !assignments
+  resultsHead.append(status, download, customize)
   controls.append(search, filters, resultsHead)
   const list = doc.createElement('div')
   list.className = 'sigil-shortcut-list'
   list.setAttribute('role', 'region')
   list.tabIndex = 0
-  dialog.append(styles, head, controls, list)
+  const editor = doc.createElement('section')
+  editor.className = 'sigil-shortcut-editor'
+  editor.hidden = true
+  const editorTitle = doc.createElement('h3')
+  editorTitle.id = title.id + '-editor'
+  editor.setAttribute('aria-labelledby', editorTitle.id)
+  const recordLabel = doc.createElement('label')
+  const recordCaption = doc.createElement('span')
+  const recordInput = doc.createElement('input')
+  recordInput.type = 'text'
+  recordInput.readOnly = true
+  const recordStatus = doc.createElement('p')
+  recordStatus.id = title.id + '-record-status'
+  recordStatus.setAttribute('role', 'status')
+  recordInput.setAttribute('aria-describedby', recordStatus.id)
+  recordLabel.append(recordCaption, recordInput)
+  const actions = doc.createElement('div')
+  actions.className = 'sigil-shortcut-actions'
+  const save = doc.createElement('button')
+  const cancel = doc.createElement('button')
+  const remove = doc.createElement('button')
+  for (const button of [save, cancel, remove]) button.type = 'button'
+  save.className = 'sigil-shortcut-primary'
+  actions.append(save, cancel, remove)
+  editor.append(editorTitle, recordLabel, recordStatus, actions)
+  dialog.append(styles, head, controls, list, editor)
   const events = new AbortController()
   const { signal } = events
   let scope = opts.initialScope ?? 'all'
@@ -274,6 +356,17 @@ export function openShortcutReference(opts: {
   let closed = false
   let found = 0
   let displayed: { area: Area; entries: Entry[] }[] = []
+  let customizing = false
+  const directEdit =
+    opts.initialCommandId && assignments?.canAssign(opts.initialCommandId)
+      ? opts.initialCommandId
+      : undefined
+  let draft:
+    | { id: string; key?: string; error?: ReturnType<NonNullable<typeof assignments>['check']> }
+    | undefined
+  let listScroll = 0
+  let notice: 'saved' | 'saved_session' | 'removed' | 'removed_session' | undefined
+  const editButtons = new Map<string, HTMLButtonElement>()
 
   function t(key: keyof typeof labels) {
     const locale =
@@ -291,7 +384,14 @@ export function openShortcutReference(opts: {
     const name = t('capture')
     if (capture.textContent !== name) capture.textContent = name
     capture.setAttribute('aria-pressed', String(active))
-    const message = t(active ? 'recording_hint' : found === 1 ? 'one' : 'count').replace(
+    const count = customizing
+      ? found === 1
+        ? 'one_command'
+        : 'command_count'
+      : found === 1
+        ? 'one'
+        : 'count'
+    const message = t(active ? 'recording_hint' : (notice ?? count)).replace(
       '{count}',
       String(found),
     )
@@ -335,14 +435,78 @@ export function openShortcutReference(opts: {
       })
       values.append(chord)
     }
+    if (customizing) {
+      if (!entry.keys.length) {
+        const unassigned = doc.createElement('span')
+        unassigned.className = 'sigil-shortcut-unassigned'
+        unassigned.textContent = t('unassigned')
+        values.append(unassigned)
+      }
+      const edit = doc.createElement('button')
+      const hasCustomKey = assignments?.get(entry.id) !== undefined
+      edit.type = 'button'
+      edit.textContent = t(hasCustomKey ? 'edit' : 'add')
+      edit.setAttribute(
+        'aria-label',
+        t(hasCustomKey ? 'edit_for' : 'add_for').replace('{command}', () => entry.label),
+      )
+      edit.onclick = () => {
+        startAssignment(entry.id)
+        renderEditor()
+        recordInput.focus({ preventScroll: true })
+      }
+      editButtons.set(entry.id, edit)
+      values.append(edit)
+    }
     row.append(term, values)
     return row
   }
 
+  function startAssignment(id: string) {
+    listScroll = list.scrollTop
+    draft = { id }
+    controls.hidden = true
+    list.hidden = true
+    editor.hidden = false
+  }
+
+  function renderEditor() {
+    if (!draft || !assignments) return
+    const { id, error } = draft
+    const commands = opts.commands()
+    const commandLabel = (id: string) => commands.find((command) => command.id === id)?.label ?? id
+    const heading = directEdit ? title : editorTitle
+    heading.textContent = t('shortcut_for').replace('{command}', () => commandLabel(id))
+    recordCaption.textContent = t('press_keys')
+    const existing = assignments.get(id)
+    const key = error?.kind === 'invalid' ? undefined : (draft.key ?? existing)
+    const style = platform.value as KeyStyle
+    recordInput.value = key ? keycaps(key, style).join(style === 'mac' ? '' : '+') : ''
+    recordInput.setAttribute('aria-invalid', String(!!error))
+    recordStatus.textContent =
+      error?.kind === 'conflict'
+        ? t('conflict').replace('{command}', () => commandLabel(error.id))
+        : t(error?.kind ?? 'valid_keys')
+    save.textContent = t('apply')
+    save.disabled = !draft.key || !!error || draft.key === existing
+    cancel.textContent = t(directEdit ? 'back_to_commands' : 'cancel')
+    remove.textContent = t('remove')
+    remove.hidden = !existing
+  }
+
   function render() {
+    if (directEdit) {
+      if (draft?.key) draft.error = assignments?.check(draft.id, draft.key)
+      renderEditor()
+      return
+    }
     title.textContent = t('title')
     dismiss.textContent = t('close')
     download.textContent = t('download')
+    download.hidden = customizing
+    customize.textContent = t(customizing ? 'back_to_list' : 'customize')
+    capture.hidden = customizing
+    scopes.hidden = customizing
     caption.textContent = t('search')
     platform.setAttribute('aria-label', t('platform'))
     scopes.setAttribute('aria-label', t('scope'))
@@ -353,21 +517,22 @@ export function openShortcutReference(opts: {
     }
     const sections: HTMLElement[] = []
     const matches = matcher()
+    const focused = [...editButtons].find(([, button]) => button === doc.activeElement)?.[0]
+    editButtons.clear()
     let count = 0
     displayed = []
     for (const area of areas) {
-      if (scope !== 'all' && scope !== area) continue
-      const entries: Entry[] = contextual[area].map(([id, key]) => ({
-        id,
-        label: t(id),
-        keys: [key],
-      }))
+      if (customizing ? area !== 'workspace' : scope !== 'all' && scope !== area) continue
+      const entries: Entry[] = customizing
+        ? []
+        : contextual[area].map(([id, key]) => ({ id, label: t(id), keys: [key] }))
       if (area === 'workspace') {
         for (const { id, label, shortcut } of opts.commands()) {
           const keys = (Array.isArray(shortcut) ? shortcut : shortcut ? [shortcut] : []).filter(
             (key) => key.trim(),
           )
-          if (keys.length) entries.push({ id, label: label ?? id, keys })
+          if (customizing ? assignments?.canAssign(id) : keys.length)
+            entries.push({ id, label: label ?? id, keys })
         }
       }
       const matched = entries.filter(matches)
@@ -385,13 +550,70 @@ export function openShortcutReference(opts: {
     if (!sections.length) {
       const empty = doc.createElement('p')
       empty.className = 'sigil-shortcut-empty'
-      empty.textContent = t('none')
+      empty.textContent = t(customizing ? 'no_commands' : 'none')
       sections.push(empty)
     }
     list.replaceChildren(...sections)
+    if (focused) (editButtons.get(focused) ?? input).focus({ preventScroll: true })
     found = count
     setCapture(capturing)
+    if (draft) {
+      if (draft.key) draft.error = assignments?.check(draft.id, draft.key)
+      renderEditor()
+    }
   }
+
+  function toggleCustomize() {
+    customizing = !customizing
+    notice = undefined
+    if (recorded) input.value = ''
+    recorded = undefined
+    capturing = false
+    list.scrollTop = 0
+    render()
+    input.focus({ preventScroll: true })
+  }
+
+  function finishAssignment() {
+    if (!draft) return
+    if (directEdit) {
+      close()
+      return
+    }
+    const { id } = draft
+    draft = undefined
+    controls.hidden = false
+    list.hidden = false
+    editor.hidden = true
+    render()
+    list.scrollTop = listScroll
+    ;(editButtons.get(id) ?? input).focus()
+  }
+
+  function updateAssignment(key: string | undefined) {
+    if (!draft || !assignments) return
+    const result = assignments.set(draft.id, key)
+    if (!result.ok) {
+      draft.error = result.error
+      renderEditor()
+      recordInput.focus({ preventScroll: true })
+      return
+    }
+    if (key) notice = result.persistent ? 'saved' : 'saved_session'
+    else notice = result.persistent ? 'removed' : 'removed_session'
+    finishAssignment()
+  }
+
+  customize.addEventListener('click', toggleCustomize, { signal })
+  save.addEventListener(
+    'click',
+    () => {
+      if (draft?.key) updateAssignment(draft.key)
+    },
+    { signal },
+  )
+  cancel.addEventListener('click', finishAssignment, { signal })
+  remove.addEventListener('click', () => updateAssignment(undefined), { signal })
 
   download.addEventListener(
     'click',
@@ -431,7 +653,7 @@ export function openShortcutReference(opts: {
       !trigger.matches(':disabled')
     )
       trigger.focus({ preventScroll: true })
-    opts.onClose?.()
+    opts.onClose?.(restore, directEdit && notice ? t(notice) : undefined)
   }
 
   for (const { key, button } of scopeButtons)
@@ -448,6 +670,7 @@ export function openShortcutReference(opts: {
     'input',
     () => {
       recorded = undefined
+      notice = undefined
       list.scrollTop = 0
       render()
     },
@@ -480,12 +703,17 @@ export function openShortcutReference(opts: {
     )
   }
   dismiss.addEventListener('click', () => close(), { signal })
+  function escape() {
+    if (draft) finishAssignment()
+    else if (capturing) setCapture(false)
+    else if (customizing) toggleCustomize()
+    else close()
+  }
   dialog.addEventListener(
     'cancel',
     (event) => {
       event.preventDefault()
-      if (capturing) setCapture(false)
-      else close()
+      escape()
     },
     { signal },
   )
@@ -515,15 +743,34 @@ export function openShortcutReference(opts: {
       ) {
         event.preventDefault()
         event.stopPropagation()
-        if (capturing) setCapture(false)
-        else close()
+        escape()
         return
       }
       if (event.key === 'Tab') {
-        if (event.target === (event.shiftKey ? dismiss : list)) {
+        const first = directEdit ? recordInput : dismiss
+        const last = draft
+          ? remove.hidden
+            ? cancel
+            : remove
+          : ([...editButtons.values()].at(-1) ?? list)
+        if (event.target === (event.shiftKey ? first : last)) {
           event.preventDefault()
-          ;(event.shiftKey ? list : dismiss).focus({ preventScroll: true })
+          ;(event.shiftKey ? last : first).focus({ preventScroll: true })
         }
+        return
+      }
+      if (draft && assignments && event.target === recordInput) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (
+          ['Meta', 'Control', 'Alt', 'AltGraph', 'Shift', 'Dead', 'Unidentified'].includes(
+            event.key,
+          )
+        )
+          return
+        draft.key = readCustomCommandShortcut(event)
+        draft.error = draft.key ? assignments.check(draft.id, draft.key) : { kind: 'invalid' }
+        renderEditor()
         return
       }
       if (!capturing || event.target !== capture) return
@@ -546,11 +793,17 @@ export function openShortcutReference(opts: {
   const stopLocale = subscribeLocale(i18n, render)
   mount.append(dialog)
   try {
+    if (directEdit) {
+      dismiss.hidden = true
+      editorTitle.hidden = true
+      editor.removeAttribute('aria-labelledby')
+      startAssignment(directEdit)
+    }
     render()
     dialog.showModal()
-    input.focus({ preventScroll: true })
+    ;(directEdit ? recordInput : input).focus({ preventScroll: true })
   } catch {
     close(false)
   }
-  return closed ? undefined : { close }
+  return closed ? undefined : { close, refresh: render }
 }

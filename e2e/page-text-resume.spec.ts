@@ -1,6 +1,6 @@
 import { expect, test, type Locator } from '@playwright/test'
 import type { SigilDoc } from '@cluion/sigil-core'
-import { prepareDemo } from './demo-fixture'
+import { openCompactTextSearchOptions, prepareDemo } from './demo-fixture'
 
 const original = '上午場次、下午場次、晚上場次'
 const revised = '上午場次、下午班、晚上加開班'
@@ -71,11 +71,16 @@ function deviceProofreadingDocument(): SigilDoc {
   }
 }
 
-async function activeRange(owner: Locator) {
-  return owner.evaluate((el) => {
+async function activeRange(owner: Locator, readHighlight = false) {
+  return owner.evaluate((el, readHighlight) => {
     const selection = el.ownerDocument.getSelection()
-    if (!selection?.rangeCount || !el.contains(selection.anchorNode)) return null
-    const range = selection.getRangeAt(0)
+    const highlight = el.ownerDocument.defaultView?.CSS.highlights?.get('sigil-page-text-match')
+    const range = readHighlight
+      ? (highlight?.values().next().value as Range | undefined)
+      : selection?.rangeCount
+        ? selection.getRangeAt(0)
+        : undefined
+    if (!range || !el.contains(range.startContainer)) return null
     const prefix = el.ownerDocument.createRange()
     prefix.selectNodeContents(el)
     prefix.setEnd(range.startContainer, range.startOffset)
@@ -93,8 +98,8 @@ async function activeRange(owner: Locator) {
       x + line.right <= Math.min(frameBox.right, viewport.right, host.innerWidth) + 1 &&
       y + line.top >= Math.max(y, viewport.top, 0) - 1 &&
       y + line.bottom <= Math.min(frameBox.bottom, viewport.bottom, host.innerHeight) + 1
-    return { text: selection.toString(), start: prefix.toString().length, visible }
-  })
+    return { text: range.toString(), start: prefix.toString().length, visible }
+  }, readHighlight)
 }
 
 for (const width of [1440, 375]) {
@@ -124,6 +129,7 @@ for (const width of [1440, 375]) {
       await act(button('尋找與取代'))
       await query.fill('場次')
       await replacement.fill('梯次')
+      await openCompactTextSearchOptions(dialog)
       await dialog.getByRole('checkbox', { name: '區分大小寫', exact: true }).check()
       await act(button('下一批結果'))
       await act(list.locator('[aria-posinset="36"]'))
@@ -234,6 +240,7 @@ for (const width of [1440, 375]) {
       const frame = page.frameLocator('iframe[title="編輯畫布"]')
       const mobile = frame.locator('[data-sigil-id="mobile-copy"]')
       const desktop = frame.locator('[data-sigil-id="desktop-copy"]')
+      const tablet = frame.locator('[data-sigil-id="tablet-copy"]')
       const act = (control: Locator) => (touch ? control.tap() : control.click())
       const canvasWidth = () =>
         frame.locator('html').evaluate((el) => el.ownerDocument.defaultView!.innerWidth)
@@ -250,6 +257,7 @@ for (const width of [1440, 375]) {
       if (touch) await button('更多工具').tap()
       await act(button('尋找與取代'))
       await query.fill('場次')
+      await openCompactTextSearchOptions(dialog)
       await expect(device).toHaveValue('current')
       await expect(list.getByRole('option')).toHaveCount(2)
       await device.selectOption('mobile')
@@ -274,6 +282,71 @@ for (const width of [1440, 375]) {
       }
 
       const mobileResult = list.getByRole('option', { name: /手機專用/ })
+      await act(mobileResult)
+      await act(button('跳到畫布'))
+      const canvasReview = page.getByRole('group', { name: '在畫布核對文字' })
+      const place = canvasReview.getByRole('status')
+      const nextMatch = button('下一處命中')
+      const previousMatch = button('上一處命中')
+      const editMatch = button('編輯此處')
+      const returnToSearch = button('返回文字搜尋')
+      await expect(place).toHaveText('1 / 4')
+      await expect(previousMatch).toBeDisabled()
+      await expect
+        .poll(() => activeRange(mobile, true))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      if (touch) {
+        for (const control of [nextMatch, previousMatch, returnToSearch, editMatch]) {
+          const hit = (await control.boundingBox())!
+          expect(Math.min(hit.width, hit.height)).toBeGreaterThanOrEqual(44 - 0.01)
+          expect(hit.x).toBeGreaterThanOrEqual(0)
+          expect(hit.x + hit.width).toBeLessThanOrEqual(width + 1)
+        }
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('edit-exact-match-375.png'),
+            animations: 'disabled',
+          })
+        await editMatch.tap()
+        await expect(canvasReview).toBeHidden()
+        await expect
+          .poll(() => activeRange(mobile))
+          .toEqual({ text: '場次', start: 2, visible: true })
+        await button('取消編輯').tap()
+        await expect
+          .poll(() => activeRange(mobile, true))
+          .toEqual({ text: '場次', start: 2, visible: true })
+      } else await expect(nextMatch).toBeFocused()
+      await act(nextMatch)
+      await expect(place).toHaveText('2 / 4')
+      await expect.poll(canvasWidth).toBe(originalWidth)
+      await expect
+        .poll(() => activeRange(desktop, true))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      await act(nextMatch)
+      await expect(place).toHaveText('3 / 4')
+      await act(nextMatch)
+      await expect(place).toHaveText('4 / 4')
+      await expect(nextMatch).toBeDisabled()
+      await expect(editMatch).toBeHidden()
+      await expect(tablet).not.toHaveAttribute('contenteditable', 'true')
+      await expect
+        .poll(() => activeRange(tablet, true))
+        .toEqual({ text: '場次', start: 2, visible: true })
+      if (info.project.name === 'chromium' && touch)
+        await page.screenshot({
+          path: info.outputPath('canvas-proofreading-375.png'),
+          animations: 'disabled',
+        })
+      await act(previousMatch)
+      await expect(place).toHaveText('3 / 4')
+      await act(returnToSearch)
+      await expect(canvasReview).toBeHidden()
+      await expect(list.getByRole('option', { selected: true })).toContainText('共用說明')
+      await expect(device).toHaveValue('all')
+      await expect(dialog.getByRole('textbox')).toHaveValue('梯次')
+      await expect.poll(canvasWidth).toBe(originalWidth)
+
       async function editMobile() {
         await act(mobileResult)
         if (touch) await act(button('在畫布編輯'))
@@ -333,12 +406,17 @@ for (const width of [1440, 375]) {
       await act(button('跳到畫布'))
       await expect(dialog).toBeHidden()
       await expect(desktop).toHaveAttribute('data-sigil-hidden', '1')
-      const tablet = frame.locator('[data-sigil-id="tablet-copy"]')
       await expect(tablet).not.toHaveAttribute('data-sigil-hidden', '1')
       await expect(tablet).toHaveAttribute('data-sigil-selected', '1')
       await expect(tablet).toHaveText('平板場次')
+      await expect
+        .poll(() => activeRange(tablet, true))
+        .toEqual({
+          text: '場次',
+          start: 2,
+          visible: true,
+        })
 
-      const returnToSearch = button('返回文字搜尋')
       const hitTarget = (await returnToSearch.boundingBox())!
       expect(hitTarget.height).toBeGreaterThanOrEqual(44)
       expect(hitTarget.x + hitTarget.width).toBeLessThanOrEqual(width)
@@ -350,6 +428,7 @@ for (const width of [1440, 375]) {
       }
       await act(returnToSearch)
       await expect(returnToSearch).toBeHidden()
+      await expect.poll(() => activeRange(tablet, true)).toBeNull()
       await expect(list).toBeFocused()
       await expect(tabletResult).toHaveAttribute('aria-selected', 'true')
       await expect(button('在畫布編輯')).toBeDisabled()
@@ -408,10 +487,9 @@ test('嵌入版以鍵盤在畫布來回校稿，到首尾時返回搜尋', async
   await expect.poll(() => activeRange(last)).toEqual({ text: 'session', start: 8, visible: true })
 
   await expect(resume).toHaveAttribute('aria-keyshortcuts', 'F2')
-  for (let stop = 0; stop < 8; stop++) {
-    await page.keyboard.press('Tab')
-    if (await resume.evaluate((el) => el.ownerDocument.activeElement === el)) break
-  }
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Done editing', exact: true })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(resume).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(list).toBeFocused()

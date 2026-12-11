@@ -9,19 +9,24 @@ import {
   type SigilDoc,
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
-import type {
-  ImageSourceReplacementRow,
-  ImageSourceReplacementSlot,
+import {
+  renderedImageSourceId,
+  type ImageSourceReplacementRow,
+  type ImageSourceReplacementSlot,
 } from './image-source-replacement.js'
 import type { PageImageVariant } from './page-images.js'
-import type { CanvasImageFrame } from './image-framing-preview.js'
-import { createImageSourceCropPreview } from './image-source-crop-preview.js'
-import type { FocusPoint } from './image-crop-geometry.js'
+import { sameImageFrame, type CanvasImageFrame } from './image-framing-preview.js'
+import { createImageSourceCropPreview, editableCropFocus } from './image-source-crop-preview.js'
+import { getImageCrop, type FocusPoint } from './image-crop-geometry.js'
 import type { CompareImageSourceChange } from './device-compare-frame.js'
+import { unavailableCompareImage } from './compare-image-sources.js'
+import { previewSectionAvailable } from './preview-sections.js'
+import { deviceLabel } from './style-device.js'
 import {
   createStyleChangesPreviewPanel,
   previewCaptions,
   styleChangesPreviewStyles,
+  type StylePreviewView,
 } from './style-transfer-preview-panel.js'
 
 type SourceFrame = { sourceId: string; frame?: CanvasImageFrame }
@@ -55,15 +60,27 @@ export interface ImageSourceCanvasScope {
   ids: ReadonlySet<string>
 }
 
+interface ImageSourceBatchSelection {
+  ids: ReadonlySet<string>
+  query: string
+  variant: string
+  start: number
+  expanded: ReadonlySet<string>
+  body: number
+  list: number
+}
+
 export interface ImageSourceReview {
   current: AssetItem
   rows: readonly ImageSourceReplacementRow[]
   singleFrame?: SingleSource
   singleLayout?: SingleSource & ImageSourceLayout
+  batchSelection?: { draft?: ImageSourceBatchSelection }
   prepareLayout?(ids: ReadonlySet<string>): ImageSourceLayout | undefined
   canvasSources?: { frame: HTMLIFrameElement; read(): ImageSourceCanvasScope | undefined }
   description?: SourceDescription
   readFrame?(row: ImageSourceReplacementRow): SourceFrame | undefined
+  readSelectedFrames?(ids: ReadonlySet<string>): Iterable<SingleSource>
   focus?: { device: ResponsiveDevice; accepts(point: FocusPoint): boolean }
   apply(
     ids: ReadonlySet<string>,
@@ -88,8 +105,16 @@ const labels = {
   layout_previous: ['上一張', 'Previous'],
   layout_next: ['下一張', 'Next'],
   layout_scope: [
-    '目前畫布可預覽 {shown} / {total} 個所選圖源。',
-    '{shown} of {total} selected sources can be previewed on this canvas.',
+    '此寬度可預覽 {shown} / {total} 個所選圖源。',
+    '{shown} of {total} selected sources can be previewed at this width.',
+  ],
+  layout_no_change: [
+    '此寬度看不到所選圖源的替換效果。可切換裝置或寬度查看。',
+    'No selected source changes are visible at this width. Try another device or width.',
+  ],
+  layout_missing_image: [
+    '未載入的外站圖源會留白，版面高度可能不同。',
+    'Unloaded external sources appear blank and may affect layout height.',
   ],
   layout_unavailable: [
     '目前的畫布沒有可預覽的所選圖源。',
@@ -160,6 +185,12 @@ const labels = {
   overlay: ['疊圖對照', 'Overlay comparison'],
   divider: ['比較分隔位置', 'Comparison divider'],
   pan_hint: ['拖曳新圖可調整焦點', 'Drag the new image to adjust focus'],
+  crop_guide: ['查看新圖取景範圍', 'Show crop on the full image'],
+  crop_guide_control: ['新圖取景框', 'New image crop guide'],
+  crop_guide_hint: [
+    '點一下想保留的位置，或拖曳取景框。',
+    'Tap the area to keep, or drag the crop frame.',
+  ],
   focus_horizontal: ['新圖水平焦點', 'New image horizontal focus'],
   focus_vertical: ['新圖垂直焦點', 'New image vertical focus'],
   focus_desktop: ['桌面樣式', 'Desktop style'],
@@ -168,6 +199,15 @@ const labels = {
   focus_reset: ['還原焦點', 'Reset focus'],
   focus_rejected: ['無法套用這個焦點值。', 'This focus value could not be applied.'],
   focus_count: ['{count} 處已調整焦點', '{count} with adjusted focus'],
+  focus_copy: ['複製焦點到所選畫框', 'Copy focus to selected frames'],
+  focus_copy_undo: ['撤銷上次複製焦點', 'Undo last focus copy'],
+  focus_copy_done: ['已複製焦點到 {count} 處畫框。', 'Copied focus to {count} frames.'],
+  focus_copy_one: ['已複製焦點到 1 處畫框。', 'Copied focus to 1 frame.'],
+  focus_copy_none: [
+    '其他所選畫框已調整焦點，或無法沿用此次裁切方向。',
+    'The other selected frames already have focus edits or cannot use this crop direction.',
+  ],
+  focus_copy_undone: ['已撤銷上次複製的焦點。', 'The last focus copy was undone.'],
   edit_alt: ['編輯圖片描述', 'Edit image description'],
   alt_label: ['替代文字', 'Alternative text'],
   alt_devices: [
@@ -307,6 +347,19 @@ const css = `
 .sigil-image-source-focus>div span {font-variant-numeric:tabular-nums;color:var(--image-review-muted);}
 .sigil-image-source-focus input {inline-size:100%;min-block-size:44px;margin:0;accent-color:var(--sigil-color-accent,#4f46e5);}
 .sigil-image-source-focus p {grid-column:1/-1;}
+.sigil-image-source-focus-actions:not([hidden]) {display:flex;flex-wrap:wrap;gap:6px;}
+.sigil-image-source-guide {grid-column:1/-1;min-inline-size:0;}
+.sigil-image-source-guide summary {min-block-size:44px;align-content:center;cursor:pointer;}
+.sigil-image-source-guide-surface {position:relative;max-inline-size:100%;margin-inline:auto;
+  scroll-margin-block:4px;cursor:crosshair;touch-action:none;user-select:none;-webkit-user-select:none;}
+.sigil-image-source-guide-surface[data-panning] {cursor:grabbing;}
+.sigil-image-source-guide-surface:focus-visible,.sigil-image-source-guide summary:focus-visible {
+  outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:2px;}
+.sigil-image-source-guide-surface canvas,.sigil-image-source-guide-mask {position:absolute;inset:0;inline-size:100%;block-size:100%;pointer-events:none;}
+.sigil-image-source-guide-mask {overflow:hidden;}
+.sigil-image-source-guide-mask span {position:absolute;box-sizing:border-box;border:2px solid white;
+  box-shadow:inset 0 0 0 1px #11182799,0 0 0 999px #11182799;}
+.sigil-image-source-guide p {padding-block-end:6px;color:var(--image-review-muted);}
 @media (max-width:480px) {
   .sigil-image-source-filter {flex:1 0 100%;}
   .sigil-image-source-filter select {flex:1;}
@@ -342,6 +395,21 @@ const css = `
 .sigil-image-source-review .sigil-style-target-preview {block-size:clamp(14rem,54dvh,38rem);}
 .sigil-image-source-review .sigil-style-target-preview:has([data-comparing]) {block-size:clamp(18rem,58dvh,40rem);}
 .sigil-image-source-review .sigil-style-preview-viewport {border-radius:6px;}
+.sigil-image-source-layout-scope {color:var(--image-review-muted);font-size:.875rem;}
+.sigil-image-source-review .sigil-style-preview-device select {
+  box-sizing:border-box;min-block-size:44px;padding:4px 6px;color:inherit;background:var(--st-bg);
+  border:1px solid var(--st-line);border-radius:6px;
+}
+@media (max-width:520px) {
+  .sigil-image-source-review .sigil-style-preview-switch {
+    flex:1 1 100%;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);
+  }
+  .sigil-image-source-review .sigil-style-preview-switch button {padding-inline:4px;}
+  .sigil-image-source-review .sigil-style-preview-device > label {
+    grid-template-columns:fit-content(45%) minmax(0,1fr);
+  }
+  .sigil-image-source-review .sigil-style-target-preview:has([data-comparing]) {min-block-size:24rem;}
+}
 .sigil-image-source-review .sigil-style-preview-switch button[aria-pressed=true] {
   border-color:var(--st-accent);background:var(--image-review-active);color:var(--st-accent);
 }
@@ -423,6 +491,8 @@ export function openImageSourceReview(options: {
   const { trigger, i18n, replacement, review } = options
   const { singleFrame, singleLayout } = review
   const single = singleFrame ?? singleLayout
+  const batchSelection = single ? undefined : review.batchSelection
+  const draft = batchSelection?.draft
   const doc = trigger.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-image-source-review'
@@ -442,12 +512,15 @@ export function openImageSourceReview(options: {
     ]),
   )
   const allIds = [...rowIds.values()].flat()
-  const selected = new Set(allIds)
-  const expanded = new Set<string>()
+  const selected = new Set(draft ? allIds.filter((id) => draft.ids.has(id)) : allIds)
+  const expanded = new Set(draft?.expanded)
   const staged = new Map<string, SourceFocus>()
+  let lastFocusCopy = new Map<string, SourceFocus>()
+  let focusCopyResult:
+    number | 'focus_copy_none' | 'focus_copy_undone' | 'layout_stale' | 'focus_rejected' | undefined
   const showSourceCount = review.rows.some((row) => row.sources.length > 1)
   const pageSize = 16
-  let start = 0
+  let start = draft?.start ?? 0
   let closed = false
   let failed = false
   let noMatches = false
@@ -539,12 +612,20 @@ export function openImageSourceReview(options: {
   frameNavigation.append(previousFrame, nextFrame)
   framePanel.append(frameHead, dimensions, frameNavigation)
   if (canvasComparison) framePanel.append(canvasComparison.el)
+  const focusActions = doc.createElement('div')
+  focusActions.className = 'sigil-image-source-focus-actions'
+  const copyFocus = button(copySelectedFocus)
+  const undoFocusCopy = button(undoCopiedFocus)
+  focusActions.hidden = copyFocus.hidden = undoFocusCopy.hidden = true
+  focusActions.append(copyFocus, undoFocusCopy)
+  framePanel.append(focusActions)
   const frameButtons = new Map<string, HTMLButtonElement>()
   const syncRows: Array<() => void> = []
   let shownFrame: { entry: Match; sourceId: string; frame: CanvasImageFrame } | undefined
   let listPosition: { body: number; list: number } | undefined
   const search = doc.createElement('input')
   search.type = 'search'
+  search.value = draft?.query ?? ''
   const list = doc.createElement('ol')
   list.id = title.id + '-list'
   list.setAttribute('role', 'list')
@@ -570,6 +651,8 @@ export function openImageSourceReview(options: {
       sourceFilter.append(option)
       return { key, option }
     })
+  if (draft && filterOptions.some(({ option }) => option.value === draft.variant))
+    sourceFilter.value = draft.variant
   filters.append(search)
   if (!single && (variants.size > 1 || review.canvasSources)) {
     const label = doc.createElement('label')
@@ -668,12 +751,15 @@ export function openImageSourceReview(options: {
   body.className = 'sigil-image-source-review-body'
   body.append(pair, framePanel)
   const layoutScope = doc.createElement('p')
+  layoutScope.className = 'sigil-image-source-layout-scope'
+  layoutScope.setAttribute('role', 'status')
   layoutScope.hidden = true
   const layoutMount = doc.createElement('section')
   layoutMount.hidden = true
   layoutMount.className = 'sigil-style-target-preview'
   if (singleLayout || viewLayout) body.append(layoutScope, layoutMount)
   let layoutPreview: ReturnType<typeof createStyleChangesPreviewPanel> | undefined
+  let layoutView: StylePreviewView | undefined
   let layoutPosition: { body: number; list: number } | undefined
   if (description) body.append(description.el)
   body.append(filters, canvasCaption, matchActions, status, list, nav)
@@ -789,13 +875,14 @@ export function openImageSourceReview(options: {
     const pending = staged.get(row.componentId)
     canvasComparison.show(
       frame,
-      focus && frame.element.style.getPropertyPriority('object-position') !== 'important'
+      focus
         ? {
             point: pending?.sourceId === sourceId ? pending.point : undefined,
             change(point) {
               if (point && !focus.accepts(point)) return false
               if (point) staged.set(row.componentId, { sourceId, point })
               else staged.delete(row.componentId)
+              focusCopyResult = undefined
               counts()
               return true
             },
@@ -807,11 +894,77 @@ export function openImageSourceReview(options: {
     body.scrollTop = 0
   }
 
+  function copySelectedFocus() {
+    const source = shownFrame
+    const focus = review.focus
+    const size = canvasComparison?.readReplacementSize()
+    if (!source || !focus || !size || !review.readSelectedFrames) return
+    const row = source.entry.row
+    const pending = staged.get(row.componentId)
+    if (!pending || pending.sourceId !== source.sourceId || !selected.has(pending.sourceId)) return
+    const live = review.readFrame?.(row)
+    if (live?.sourceId !== source.sourceId || !sameImageFrame(source.frame, live.frame)) {
+      focusCopyResult = 'layout_stale'
+      counts()
+      return
+    }
+    const crop = getImageCrop(size, source.frame.frame, source.frame.fit, pending.point)
+    if (!crop) return
+    const axis = crop.width < 1 ? 'x' : 'y'
+    const copied = new Map<string, SourceFocus>()
+    try {
+      for (const target of review.readSelectedFrames(selected)) {
+        const id = target.row.componentId
+        if (staged.has(id)) continue
+        const initial = editableCropFocus(target.frame)
+        if (!initial || initial[axis] === pending.point[axis]) continue
+        const targetCrop = getImageCrop(size, target.frame.frame, target.frame.fit, initial)
+        if (!targetCrop || (targetCrop.width < 1 ? 'x' : 'y') !== axis) continue
+        const point = { ...initial, [axis]: pending.point[axis] }
+        if (focus.accepts(point)) copied.set(id, { sourceId: target.sourceId, point })
+      }
+    } catch {
+      focusCopyResult = 'focus_rejected'
+      counts()
+      return
+    }
+    if (copied.size) {
+      for (const [id, draft] of copied) staged.set(id, draft)
+      lastFocusCopy = copied
+    }
+    focusCopyResult = copied.size || 'focus_copy_none'
+    counts()
+  }
+
+  function undoCopiedFocus() {
+    for (const [id, draft] of lastFocusCopy) {
+      if (staged.get(id) !== draft) continue
+      staged.delete(id)
+      if (shownFrame?.entry.row.componentId === id && shownFrame.sourceId === draft.sourceId)
+        canvasComparison?.clearDraftFocus()
+    }
+    lastFocusCopy.clear()
+    focusCopyResult = 'focus_copy_undone'
+    counts()
+    ;(copyFocus.hidden ? closeFrame : copyFocus).focus({ preventScroll: true })
+  }
+
   function counts() {
     const locations = [...rowIds.values()].filter((ids) =>
       ids.some((id) => selected.has(id)),
     ).length
     const alt = description ? description.read() : undefined
+    const frameId = shownFrame?.entry.row.componentId
+    const frameDraft = frameId === undefined ? undefined : staged.get(frameId)
+    copyFocus.hidden =
+      !review.readSelectedFrames ||
+      locations < 2 ||
+      !frameDraft ||
+      frameDraft.sourceId !== shownFrame?.sourceId
+    undoFocusCopy.hidden = !Array.from(lastFocusCopy).some(
+      ([id, draft]) => staged.get(id) === draft,
+    )
+    focusActions.hidden = copyFocus.hidden && undoFocusCopy.hidden
     viewSelected.disabled = !selected.size
     apply.disabled = !selected.size || failed || !!alt?.issue
     apply.textContent = t(single ? 'apply_crop' : locations === 1 ? 'apply_one' : 'apply').replace(
@@ -873,6 +1026,16 @@ export function openImageSourceReview(options: {
     if (noMatches && !failed && !layout)
       message = selectionReturn && !selected.size ? t('selected_empty') : t('empty') + ' ' + message
     if (layoutIssue) message = [message, t(layoutIssue)].filter(Boolean).join(' · ')
+    if (focusCopyResult !== undefined) {
+      const copyMessage =
+        typeof focusCopyResult === 'number'
+          ? t(focusCopyResult === 1 ? 'focus_copy_one' : 'focus_copy_done').replace(
+              '{count}',
+              String(focusCopyResult),
+            )
+          : t(focusCopyResult)
+      message = [message, copyMessage].filter(Boolean).join(' · ')
+    }
     if (viewLayout) viewLayout.disabled = failed || !selected.size
     if (status.textContent !== message) status.textContent = message
     status.hidden = !message
@@ -1137,12 +1300,44 @@ export function openImageSourceReview(options: {
     else if (layout && !single) backKey = 'layout_back'
     back.textContent = t(backKey)
     if (viewLayout) viewLayout.textContent = t('layout_selected')
-    layoutScope.hidden = !layout || layout.draftImageSources.size === selected.size
-    if (layout && !layoutScope.hidden)
-      layoutScope.textContent = t('layout_scope')
-        .replace('{shown}', String(layout.draftImageSources.size))
-        .replace('{total}', String(selected.size))
+    refreshLayoutScope(layoutPreview?.frame)
     layoutPreview?.translate(layoutTargets())
+  }
+
+  function refreshLayoutScope(frame?: HTMLIFrameElement) {
+    const content = frame?.contentDocument
+    if (!layout || !content?.querySelector('[data-sigil-id]')) {
+      layoutScope.hidden = true
+      return
+    }
+    let shown = 0
+    let missingImage = false
+    const ids = new Set(layout.rows.map(({ componentId }) => componentId))
+    const concealed = new Map<Element, boolean>()
+    for (const image of content.querySelectorAll<HTMLImageElement>('img[data-sigil-id]')) {
+      if (!ids.has(image.dataset.sigilId!) || !previewSectionAvailable(image, concealed)) continue
+      if (!image.getClientRects().length) continue
+      const id = renderedImageSourceId(image)
+      if (!id) continue
+      if (layout.draftImageSources.has(id)) shown++
+      else if (
+        image.parentElement
+          ?.querySelector('source[data-sigil-id="' + CSS.escape(id) + '"]')
+          ?.getAttribute('srcset')
+          ?.includes(unavailableCompareImage)
+      )
+        missingImage = true
+    }
+    const scope = !shown
+      ? t('layout_no_change')
+      : shown < selected.size
+        ? t('layout_scope')
+            .replace('{shown}', String(shown))
+            .replace('{total}', String(selected.size))
+        : ''
+    const message = [scope, missingImage ? t('layout_missing_image') : ''].filter(Boolean).join(' ')
+    if (layoutScope.textContent !== message) layoutScope.textContent = message
+    layoutScope.hidden = !message
   }
 
   function showLayout(plan: ImageSourceLayout) {
@@ -1171,7 +1366,9 @@ export function openImageSourceReview(options: {
         stylesheets: plan.readStylesheets(),
         styleLayers,
         targets: layoutTargets(),
-        initialView: {
+        previewDeviceLabel: (target) => deviceLabel(target, i18n),
+        widthControl: { mount: dialog, i18n, getReferenceWidth: () => plan.viewportWidth },
+        initialView: layoutView ?? {
           device: plan.device,
           index: 0,
           after: true,
@@ -1182,8 +1379,10 @@ export function openImageSourceReview(options: {
         text(key) {
           if (key === 'frame') return t('layout_frame')
           if (key === 'previous' || key === 'next') return t(`layout_${key}`)
+          if (key === 'editing_device') return ''
           return uiText(i18n, 'style.bulk_' + key, previewCaptions[key][uiLanguageIndex()])
         },
+        onViewportChange: refreshLayoutScope,
         onEscape: single ? close : closeLayout,
       })
     } catch {
@@ -1200,6 +1399,7 @@ export function openImageSourceReview(options: {
 
   function closeLayout() {
     if (!layout) return
+    layoutView = layoutPreview?.captureView() ?? layoutView
     layoutPreview?.destroy()
     layoutPreview = undefined
     layout = undefined
@@ -1292,6 +1492,8 @@ export function openImageSourceReview(options: {
     previous.textContent = t('previous')
     next.textContent = t('next')
     closeFrame.textContent = t('close_frame')
+    copyFocus.textContent = t('focus_copy')
+    undoFocusCopy.textContent = t('focus_copy_undo')
     frameNavigation.setAttribute('aria-label', t('frame_navigation'))
     previousFrame.textContent = t('previous_frame')
     nextFrame.textContent = t('next_frame')
@@ -1310,6 +1512,9 @@ export function openImageSourceReview(options: {
       overlay: t('overlay'),
       divider: t('divider'),
       panHint: t('pan_hint'),
+      cropGuide: t('crop_guide'),
+      cropGuideControl: t('crop_guide_control'),
+      cropGuideHint: t('crop_guide_hint'),
     })
     nameComparison()
     render()
@@ -1380,6 +1585,18 @@ export function openImageSourceReview(options: {
   function close(): void {
     if (closed) return
     closed = true
+    if (batchSelection) {
+      const position = selectionReturn ?? layoutPosition ?? listPosition
+      batchSelection.draft = {
+        ids: new Set(selected),
+        query: selectionReturn?.query ?? search.value,
+        variant: selectionReturn?.variant ?? sourceFilter.value,
+        start: selectionReturn?.start ?? start,
+        expanded: new Set(expanded),
+        body: position?.body ?? body.scrollTop,
+        list: position?.list ?? list.scrollTop,
+      }
+    }
     canvasEvents.abort()
     sizeObserver?.disconnect()
     if (canvasRefresh !== undefined) canvasWindow?.cancelAnimationFrame(canvasRefresh)
@@ -1407,6 +1624,10 @@ export function openImageSourceReview(options: {
       singleFrame.frame,
     )
     back.focus()
+  } else if (draft) {
+    body.scrollTop = draft.body
+    list.scrollTop = draft.list
+    search.focus({ preventScroll: true })
   } else search.focus()
   return { close }
 }

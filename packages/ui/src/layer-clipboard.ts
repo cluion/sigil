@@ -25,6 +25,8 @@ export interface LayerClipboardSnapshot {
 /** Embedders can share a validated clipboard between editor instances. */
 export interface LayerClipboard {
   read(): LayerClipboardSnapshot | null
+  /** Notify the editor when a shared clipboard changes outside its own copy action. */
+  subscribe?(listener: () => void): () => void
   /** Older snapshots, newest first, excluding the entry returned by read(). */
   readRecent?(): readonly LayerClipboardSnapshot[]
   write(snapshot: LayerClipboardSnapshot): void

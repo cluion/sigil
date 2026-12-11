@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type TestInfo } from '@playwrigh
 import type { SigilApp } from '@cluion/sigil-app'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
-import { prepareDemo } from './demo-fixture'
+import { layerSearchActions, prepareDemo } from './demo-fixture'
 
 // Trace snapshots would inject JavaScript into the scriptless preview.
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
@@ -14,8 +14,96 @@ const modal = (page: Page) => page.getByRole('dialog', { name: '批次套用樣�
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const activityKey = 'sigil-demo-activity-v1'
 const pigment = { 'background-color': '#254d63', color: '#ffffff', 'border-radius': '18px' }
-const beforeColors = ['rgb(250, 238, 214)', 'rgb(231, 240, 237)']
+const beforeColors = ['rgb(250, 238, 214)', 'rgb(231, 240, 237)'] as const
 const brushed = 'rgb(37, 77, 99)'
+
+test('SDK 從圖層搜尋套用已複製樣式，文件變動後可重新核對', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'sample',
+          type: 'section',
+          name: 'Sample',
+          style: { opacity: '0.8', padding: '8px 18px 14px 6px' },
+        },
+        ...['morning', 'evening', 'weekend'].map((id) => ({
+          id,
+          type: 'section',
+          children: [
+            {
+              id: id + '-card',
+              type: 'section',
+              name: 'Example card',
+              content: id,
+              style: { padding: '4px 6px' },
+            },
+          ],
+        })),
+      ],
+    })
+    engine.select('sample')
+  })
+  const read = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const panel = page.locator('.sigil-layer-search')
+  const query = panel.getByRole('searchbox', { name: 'Search layers' })
+  const batch = layerSearchActions(page, panel, (control) => control.press('Enter'))
+  await query.fill('Example card')
+  await batch.trigger.press('ArrowDown')
+  await expect(batch.item('Apply copied styles (3)')).toHaveCount(0)
+  await batch.menu.getByRole('menuitem').first().press('Escape')
+  await button(page, 'Copy styles').press('Enter')
+  await batch.choose('Apply copied styles (3)')
+  const dialog = page.getByRole('dialog', { name: 'Apply styles to search matches', exact: true })
+  await expect(dialog.getByRole('checkbox', { name: 'Example card' })).toHaveCount(3)
+  await expect(button(dialog, 'Apply to 3 components')).toBeEnabled()
+  await button(dialog, 'Preview changes').press('Enter')
+  await expect(dialog.locator('iframe')).toBeVisible()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update('evening-card', { locked: true })
+  })
+  await expect(dialog).toBeHidden()
+  await expect(canvas(page).locator('[data-sigil-id="morning-card"]')).toHaveCSS('opacity', '1')
+  const updated = await read()
+  await batch.choose('Apply copied styles (2)')
+  await expect(dialog.getByRole('checkbox', { name: 'Example card', checked: true })).toHaveCount(2)
+  await dialog.getByRole('combobox', { name: 'Apply on devices' }).selectOption('mobile')
+  await button(dialog, 'Preview changes').press('Enter')
+  await button(dialog, 'Compare both').press('Enter')
+  const styles = button(dialog, 'Style differences')
+  await expect(styles).toBeEnabled()
+  await styles.press('Enter')
+  const differences = dialog.getByRole('region', { name: 'Style differences', exact: true })
+  await expect(differences.getByRole('row', { name: /^padding-top/ }).getByRole('cell')).toHaveText(
+    ['4px', '8px'],
+  )
+  await expect(differences.getByRole('row', { name: /^padding-left/ })).toHaveCount(0)
+  const previewDevice = dialog.getByRole('combobox', { name: 'Preview device' })
+  await previewDevice.selectOption('desktop')
+  await expect(differences.getByRole('status')).toHaveText('Style values match at this width.')
+  expect(await read()).toEqual(updated)
+  await button(dialog, 'Apply to 2 components').press('Enter')
+  await expect(dialog).toBeHidden()
+  await expect(query).toHaveValue('Example card')
+  await expect(batch.trigger).toBeFocused()
+  await expect(panel.getByRole('status')).toContainText('Updated styles: 2')
+  const expected = structuredClone(updated)
+  for (const index of [1, 3]) {
+    expected.root.children![index]!.children![0]!.responsiveStyles = {
+      mobile: { opacity: '0.8', padding: '8px 18px 14px 6px' },
+    }
+  }
+  expect(await read()).toEqual(expected)
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  expect(await read()).toEqual(updated)
+  expect(errors).toEqual([])
+})
 
 test('SDK previews copied styles on the same component and refreshes after a live edit', async ({
   page,
@@ -145,20 +233,17 @@ function studioDoc(): SigilDoc {
   }
 }
 
-async function openStudio(page: Page, publicHost = false) {
+async function openStudio(page: Page, publicHost = false, initial = studioDoc()) {
   if (publicHost) {
     await page.goto('/')
-    await page.evaluate(
-      (data) => localStorage.setItem('sigil-demo', JSON.stringify(data)),
-      studioDoc(),
-    )
+    await page.evaluate((data) => localStorage.setItem('sigil-demo', JSON.stringify(data)), initial)
     await button(page, '讀 localStorage').click()
   } else {
     await page.addInitScript(
       ({ key, doc }) => {
         if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(doc))
       },
-      { key: activityKey, doc: studioDoc() },
+      { key: activityKey, doc: initial },
     )
     await page.goto('/activity/')
   }
@@ -243,6 +328,97 @@ async function capture(page: Page, info: TestInfo, name: string) {
       body: await page.screenshot({ animations: 'disabled' }),
       contentType: 'image/png',
     })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '批次樣式宣告 320 px 觸控' : '批次樣式宣告鍵盤操作', () => {
+    test.use({ viewport: { width: touch ? 320 : 1380, height: 812 }, hasTouch: touch })
+
+    test('在批次視窗縮小宣告範圍並保留目標，預覽與套用使用相同宣告', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const initial = studioDoc()
+      initial.root.children![1]!.children![0]!.style!.color = pigment.color
+      await openStudio(page, true, initial)
+      await copyBrand(page, touch)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const toggle = (control: Locator) => (touch ? control.tap() : control.press('Space'))
+      const read = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilApp }).__sigil.engine.toJSON())
+      const before = await read()
+      await use(batch(page))
+      const dialog = modal(page)
+      const search = dialog.getByRole('searchbox')
+      await dialog.getByRole('combobox', { name: '套用裝置', exact: true }).selectOption('desktop')
+      await search.fill('報名卡')
+      await use(button(dialog, '勾選相符元件（2）'))
+      await use(dialog.getByText('CSS 宣告（3/3）', { exact: true }))
+      const property = (name: string) => dialog.getByRole('checkbox', { name, exact: true })
+      const chosen = (id: string) =>
+        dialog.locator(`[data-style-target="${id}"]`).getByRole('checkbox')
+      const two = button(dialog, '套用至 2 個元件')
+      const one = button(dialog, '套用至 1 個元件')
+      await toggle(property('background-color'))
+      await toggle(property('border-radius'))
+      await expect(dialog.getByText('CSS 宣告（1/3）', { exact: true })).toBeVisible()
+      await expect(chosen('paper')).toBeChecked()
+      await expect(chosen('paper')).toBeDisabled()
+      await expect(one).toBeEnabled()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('batch-declarations-320.png') })
+
+      const preview = button(dialog, '預覽變更')
+      await use(preview)
+      const frame = dialog.locator('iframe')
+      await expect
+        .poll(() => readPreview(frame))
+        .toMatchObject({ id: 'ink', background: beforeColors[1] })
+      await use(button(dialog, '同時對照'))
+      const differences = button(dialog, '樣式差異')
+      await expect(differences).toBeEnabled()
+      await use(differences)
+      const table = dialog.getByRole('region', { name: '樣式差異', exact: true })
+      await expect(table.getByRole('row', { name: /^color/ }).getByRole('cell')).toHaveText([
+        'rgb(32, 39, 50)',
+        'rgb(255, 255, 255)',
+      ])
+      await expect(table.getByRole('row', { name: /^background-color/ })).toHaveCount(0)
+      expect(await read()).toEqual(before)
+      await use(button(dialog, '返回選取'))
+      await expect(search).toHaveValue('報名卡')
+      await expect(property('background-color')).not.toBeChecked()
+      await toggle(property('border-radius'))
+      await expect(two).toBeEnabled()
+      await toggle(property('border-radius'))
+      await toggle(property('color'))
+      await expect(preview).toBeDisabled()
+      await expect(dialog.getByText('CSS 宣告（0/3）', { exact: true })).toBeVisible()
+      await toggle(property('color'))
+      await use(button(dialog, '查看已選（2）'))
+      await dialog.getByRole('searchbox', { name: '搜尋已選元件' }).fill('上午場')
+      await use(button(dialog, '取消勾選相符元件（1）'))
+      await dialog.getByRole('searchbox', { name: '搜尋已選元件' }).fill('')
+      await toggle(property('border-radius'))
+      await expect(chosen('paper')).toHaveCount(0)
+      await expect(one).toBeEnabled()
+      await use(one)
+      await expect(dialog).toBeHidden()
+      const expected = structuredClone(before)
+      Object.assign(expected.root.children![2]!.children![0]!.style!, {
+        color: pigment.color,
+        'border-radius': pigment['border-radius'],
+      })
+      expect(await read()).toEqual(expected)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilApp<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect(await read()).toEqual(before)
+      await use(batch(page))
+      await expect(dialog.getByText('CSS 宣告（3/3）', { exact: true })).toBeVisible()
+      await use(button(dialog, '取消'))
+      if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+      expect(errors).toEqual([])
+    })
+  })
 }
 
 test('Studio 依路徑挑選兩張同名卡，以手機外觀一次套用、復原並儲存', async ({ page }, info) => {
@@ -837,6 +1013,114 @@ test('搜尋超過一頁的卡片時，顯示更多與勾選全部相符元件�
 
 test.describe('320px 手機', () => {
   test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+  test('將複製的 CSS 宣告套用到核對後的跨容器圖層', async ({ page }, info) => {
+    await page.setViewportSize({ width: 320, height: 568 })
+    const errors = await prepareDemo(page)
+    const initial = studioDoc()
+    const source = initial.root.children![0]!
+    source.attributes = { id: '報名卡來源' }
+    const morning = initial.root.children![1]!.children![0]!
+    morning.style!['background-color'] = pigment['background-color']
+    morning.responsiveStyles!.mobile!['background-color'] = '#faeed6'
+    const evening = initial.root.children![2]!.children![0]!
+    evening.responsiveStyles!.mobile!['background-color'] = '#e7f0ed'
+    initial.root.children!.push({
+      id: 'archived',
+      type: 'text',
+      tagName: 'p',
+      name: '報名卡 · 草稿',
+      content: '稍後公開',
+    })
+    await openStudio(page, true, initial)
+    await copyBrand(page, true)
+    await page.getByText(/^逐項勾選 CSS 宣告/, { exact: false }).tap()
+    for (const property of ['color', 'border-radius']) {
+      await page.getByRole('checkbox', { name: property, exact: true }).tap()
+    }
+    const drawer = page.locator('[data-compact-panel="settings"]')
+    await button(drawer, '圖層').tap()
+    const panel = drawer.locator('.sigil-layer-search')
+    const query = panel.getByRole('searchbox', { name: '搜尋圖層', exact: true })
+    await query.fill('報名卡')
+    await button(panel, '核對相符圖層').tap()
+    const review = page.getByRole('dialog', { name: '核對相符圖層', exact: true })
+    await review.getByRole('checkbox', { name: '報名卡 · 草稿', exact: true }).tap()
+    await button(review, '使用所選範圍').tap()
+    const actions = layerSearchActions(page, panel, (control) => control.tap(), '批次操作')
+    await actions.choose('套用已複製的樣式（2）')
+    const dialog = page.getByRole('dialog', { name: '套用樣式至相符圖層', exact: true })
+    await expect(dialog.locator('[data-style-target]')).toHaveCount(2)
+    const device = dialog.getByRole('combobox', { name: '套用裝置' })
+    const targetCheck = (id: string) =>
+      dialog.locator('[data-style-target="' + id + '"]').getByRole('checkbox')
+    await device.selectOption('desktop')
+    await expect(targetCheck('paper')).toBeDisabled()
+    await targetCheck('ink').tap()
+    await device.selectOption('tablet+mobile')
+    await expect(targetCheck('paper')).toBeChecked()
+    await expect(targetCheck('ink')).not.toBeChecked()
+    await targetCheck('ink').tap()
+    const apply = button(dialog, '套用至 2 個元件')
+    const read = () =>
+      page.evaluate(() => (window as unknown as { __sigil: SigilApp }).__sigil.engine.toJSON())
+    const before = await read()
+    await expect(button(dialog, '預覽變更')).toBeInViewport({ ratio: 1 })
+    await button(dialog, '預覽變更').tap()
+    const previewDevice = dialog.getByRole('combobox', { name: '預覽裝置', exact: true })
+    await previewDevice.selectOption('mobile')
+    await expect
+      .poll(() => readPreview(dialog.locator('iframe'), '[data-sigil-id="paper"]'))
+      .toMatchObject({ background: brushed, size: '18px' })
+    await button(dialog, '下一個元件').tap()
+    await expect(dialog.locator('.sigil-style-preview-location')).toContainText('晚間場')
+    const width = dialog.getByRole('button', { name: /^預覽寬度/ })
+    await width.tap()
+    const widthDialog = dialog.getByRole('dialog', { name: '預覽寬度', exact: true })
+    await widthDialog.getByRole('spinbutton').fill('420')
+    await button(widthDialog, '套用').tap()
+    await button(dialog, '同時對照').tap()
+    const beforePane = dialog.locator('iframe[title="套用前"]')
+    const afterPane = dialog.locator('iframe[title="套用後"]')
+    await expect
+      .poll(() => readPreview(beforePane, '[data-sigil-id="ink"]'))
+      .toMatchObject({ width: 420, background: beforeColors[1] })
+    await expect
+      .poll(() => readPreview(afterPane, '[data-sigil-id="ink"]'))
+      .toMatchObject({ width: 420, background: brushed })
+    const styles = button(dialog, '樣式差異')
+    await expect(styles).toBeEnabled()
+    await expect(beforePane).toBeInViewport({ ratio: 0.95 })
+    await expect(afterPane).toBeInViewport({ ratio: 0.95 })
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('search-copied-styles-compare-320.png') })
+    await styles.tap()
+    const differences = dialog.getByRole('region', { name: '樣式差異', exact: true })
+    await expect(
+      differences.getByRole('row', { name: /^background-color/ }).getByRole('cell'),
+    ).toHaveText([beforeColors[1], brushed])
+    await expect(differences.getByRole('row')).toHaveCount(2)
+    await expect(differences).toBeInViewport({ ratio: 1 })
+    await expect(apply).toBeInViewport({ ratio: 1 })
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('search-copied-styles-320.png') })
+    expect(await read()).toEqual(before)
+    await apply.tap()
+    await expect(dialog).toBeHidden()
+    await expect(query).toHaveValue('報名卡')
+    await expect(actions.trigger).toBeFocused()
+    await expect(panel.getByRole('status')).toContainText('已更新 2 個圖層的樣式')
+    const after = structuredClone(before)
+    after.root.children![1]!.children![0]!.responsiveStyles!.mobile!['background-color'] =
+      pigment['background-color']
+    const target = after.root.children![2]!.children![0]!
+    target.responsiveStyles!.tablet = { 'background-color': pigment['background-color'] }
+    target.responsiveStyles!.mobile!['background-color'] = pigment['background-color']
+    expect(await read()).toEqual(after)
+    await page.evaluate(() => (window as unknown as { __sigil: SigilApp }).__sigil.engine.undo())
+    expect(await read()).toEqual(before)
+    expect(errors).toEqual([])
+  })
+
   test('直接勾選顯示中的卡片並套用，取消時回到原設定抽屜', async ({ page }, info) => {
     const errors = await prepareDemo(page)
     await openStudio(page)

@@ -1,12 +1,7 @@
-import {
-  createId,
-  type ComponentNode,
-  type RichTextResolver,
-  type Style,
-  type TypeRegistry,
-} from '@cluion/sigil-core'
+import type { ComponentNode, RichTextResolver, TypeRegistry } from '@cluion/sigil-core'
 import { findComponentPath } from './component-path.js'
 import { attribute } from './link-destination.js'
+import { canAbsorbPlainText, continuePlainText } from './plain-text-editing.js'
 import {
   editableTextSurface,
   managedDescendant,
@@ -77,20 +72,6 @@ export function readInlineListItem(
   return { list, item, index: list.children!.indexOf(item) }
 }
 
-const continuationAttributes = ['class', 'style', 'lang', 'dir']
-
-function continuation(item: ComponentNode, content: string): ComponentNode {
-  const next: ComponentNode = { id: createId(), type: 'text', tagName: 'li', content }
-  if (item.className !== undefined) next.className = item.className
-  if (item.style) next.style = item.style
-  if (item.responsiveStyles) next.responsiveStyles = item.responsiveStyles
-  if (item.hiddenOn?.length) next.hiddenOn = [...item.hiddenOn]
-  for (const [key, value] of Object.entries(item.attributes ?? {})) {
-    if (continuationAttributes.includes(key.toLowerCase())) (next.attributes ??= {})[key] = value
-  }
-  return next
-}
-
 function adapterClaimsList(
   root: ComponentNode,
   list: ComponentNode,
@@ -140,7 +121,7 @@ export function planInlineListEdit(
   const caret = lines[last]!.length
   lines[last] += after
   const first = (item.content ?? '') === lines[0] ? item : { ...item, content: lines[0]! }
-  const added = lines.slice(1).map((line) => continuation(item, line))
+  const added = lines.slice(1).map((line) => continuePlainText(item, 'li', line))
   const children = [
     ...list.children!.slice(0, index),
     first,
@@ -155,47 +136,6 @@ export function planInlineListEdit(
   )
     return
   return { list, item, children, focusId: added.at(-1)?.id ?? item.id, caret }
-}
-
-function sameDeclarations(left?: Style, right?: Style): boolean {
-  if (left === right) return true
-  const keys = Object.keys(left ?? {})
-  const other = Object.keys(right ?? {})
-  // Order is significant for overlapping shorthand and longhand declarations.
-  return (
-    keys.length === other.length &&
-    keys.every((key, i) => key === other[i] && left![key] === right![key])
-  )
-}
-
-function compatibleAttributes(left: ComponentNode, right: ComponentNode): boolean {
-  if (!left.attributes && !right.attributes) return true
-  const leftValues = new Map<string, string>()
-  for (const [name, value] of Object.entries(left.attributes ?? {})) {
-    const key = name.toLowerCase()
-    if (!continuationAttributes.includes(key)) continue
-    if (leftValues.has(key) && leftValues.get(key) !== value) return false
-    leftValues.set(key, value)
-  }
-  const matching = new Set<string>()
-  for (const [name, value] of Object.entries(right.attributes ?? {})) {
-    const key = name.toLowerCase()
-    if (!leftValues.has(key) || leftValues.get(key) !== value) return false
-    matching.add(key)
-  }
-  return matching.size === leftValues.size
-}
-
-function canAbsorb(left: ComponentNode, right: ComponentNode): boolean {
-  return (
-    compatibleAttributes(left, right) &&
-    (left.className ?? '') === (right.className ?? '') &&
-    (left.hiddenOn ?? []).every((device) => right.hiddenOn?.includes(device)) &&
-    (right.hiddenOn ?? []).every((device) => left.hiddenOn?.includes(device)) &&
-    sameDeclarations(left.style, right.style) &&
-    sameDeclarations(left.responsiveStyles?.tablet, right.responsiveStyles?.tablet) &&
-    sameDeclarations(left.responsiveStyles?.mobile, right.responsiveStyles?.mobile)
-  )
 }
 
 type JoinDirection = 'backward' | 'forward'
@@ -215,7 +155,7 @@ function readJoinPair(
   if (!neighbor || neighbor.id === id || !editableItem(neighbor, richText)) return
   const left = backward ? neighbor : item
   const right = backward ? item : neighbor
-  if (!canAbsorb(left, right)) return
+  if (!canAbsorbPlainText(left, right)) return
   return { list, item, neighbor, left, rightIndex: backward ? index : index + 1 }
 }
 

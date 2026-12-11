@@ -38,14 +38,20 @@ import {
   isOrderedListStart,
   orderedListStartRange,
   parseBlockText,
+  parsePastedSpreadsheet,
   pastedTextDefinition,
   pastedTextFormats,
   pastedTextTag,
-  type ReadPastedInline,
   type PastedTextBlock,
 } from './block-text-import.js'
 import { uiText } from './i18n.js'
 import { createReorderDrag, reorderDragStyles } from './reorder-drag.js'
+import { selectTextareaLine } from './select-textarea-range.js'
+import {
+  spreadsheetPasteErrorText,
+  type SpreadsheetPasteError,
+} from './spreadsheet-paste-feedback.js'
+import type { SpreadsheetFormat } from './spreadsheet-tsv.js'
 import {
   createBlockCategoryFilter,
   templateCategoryFilterStyles,
@@ -98,11 +104,21 @@ const labels = {
   paste: ['貼上文字', 'Paste text'],
   paste_body: ['要加入的文字', 'Text to add'],
   paste_hint: ['段落之間留一個空白行。', 'Separate paragraphs with a blank line.'],
+  paste_format: ['貼上格式', 'Paste format'],
+  paste_text_format: ['文字或 Markdown', 'Text or Markdown'],
+  paste_tsv_format: ['試算表（TSV）', 'Spreadsheet (TSV)'],
+  paste_csv_format: ['CSV（逗號）', 'CSV (comma-separated)'],
+  paste_spreadsheet_source: ['試算表資料', 'Spreadsheet data'],
+  paste_spreadsheet_hint: [
+    '貼上從試算表複製的儲存格，第一列須為欄標題。',
+    'Paste cells copied from your spreadsheet with column headers in the first row.',
+  ],
+  paste_spreadsheet_locate: ['前往錯誤行', 'Go to line'],
   paste_markdown: ['辨識 Markdown 格式', 'Recognize Markdown formatting'],
   edit_markdown: ['辨識 Markdown 行內格式', 'Recognize Markdown inline formatting'],
   markdown_support: [
-    '支援標題、清單、粗體、斜體、行內程式碼與連結。',
-    'Supports headings, lists, bold, italics, inline code, and links.',
+    '支援標題、清單、表格、粗體、斜體、行內程式碼與連結。',
+    'Supports headings, lists, tables, bold, italics, inline code, and links.',
   ],
   markdown_inline_support: [
     '支援粗體、斜體、行內程式碼與連結。',
@@ -115,17 +131,34 @@ const labels = {
   ],
   paste_count: ['將加入 {count} 個文字區塊', '{count} text blocks to add'],
   paste_one: ['將加入 1 個文字區塊', '1 text block to add'],
+  paste_table_count: [
+    '將加入 {count} 個區塊，含 {tables} 個表格',
+    'Blocks to add: {count} (tables: {tables})',
+  ],
   paste_paragraph: ['段落', 'Paragraph'],
   paste_heading: ['標題 H{level}', 'Heading H{level}'],
   paste_ordered_list: ['編號清單（{count} 項）', 'Numbered list ({count})'],
   paste_bulleted_list: ['項目符號清單（{count} 項）', 'Bulleted list ({count})'],
+  paste_table: ['表格（{columns} 欄、{rows} 列）', 'Table (columns: {columns}, rows: {rows})'],
   paste_add: ['加入這批', 'Add to batch'],
   edit_pasted: ['編輯貼上的文字', 'Edit pasted text'],
+  edit_pasted_table: ['編輯貼上的表格', 'Edit pasted table'],
+  edit_table_row: ['編輯表格 {name}', 'Edit table {name}'],
+  edit_table_source: ['Markdown 表格', 'Markdown table'],
+  edit_table_invalid: [
+    '請保留一個含欄名和資料列的表格。每列的欄位數不可超過欄名數。',
+    'Keep one table with named columns and at least one data row. Each row must fit the header.',
+  ],
   edit_template: ['編輯範本文案', 'Edit template copy'],
+  edit_block_copy: ['編輯區塊文案', 'Edit block copy'],
   edit_template_row: ['編輯 {name} 的文案', 'Edit copy for {name}'],
   template_changed: [
     '範本已變更。請返回清單重新選取。',
     'This template changed. Return to the list and choose it again.',
+  ],
+  block_copy_changed: [
+    '區塊已變更。請返回清單重新選取。',
+    'This block changed. Return to the list and choose it again.',
   ],
   save_copy: ['套用文案', 'Apply copy'],
   edit_format: ['文字格式', 'Text format'],
@@ -139,6 +172,7 @@ const labels = {
   edit_text: ['文字內容', 'Text content'],
   edit_list_items: ['清單項目（每行一項）', 'List items (one per line)'],
   save_text: ['套用文字', 'Apply text'],
+  save_table: ['套用表格', 'Apply table'],
   cancel_edit: ['取消修改', 'Cancel edit'],
   edit: ['編輯文字 {name}', 'Edit text {name}'],
   preview_back: ['返回區塊順序', 'Back to block order'],
@@ -393,6 +427,12 @@ ${blockCopyEditorStyles}
   background:transparent;color:inherit;font:inherit;
 }
 .sigil-block-batch-text textarea {min-block-size:6rem;resize:vertical;}
+.sigil-block-batch-text .sigil-block-batch-spreadsheet-source {
+  font-family:var(--sigil-font-mono,ui-monospace,monospace);white-space:pre;tab-size:4;
+}
+.sigil-block-batch-text .sigil-block-batch-locate-line:not([hidden]) {
+  justify-self:start;min-block-size:44px;max-inline-size:100%;
+}
 .sigil-block-batch-text-format :is(select,input) {min-block-size:36px;padding:4px 6px;}
 .sigil-block-batch-markdown-choice {
   display:flex;align-items:center;gap:8px;min-block-size:44px;
@@ -711,6 +751,20 @@ export function openBlockBatchDialog(options: {
   selectionHistory.append(undoSelection, redoSelection)
   const pasteBody = doc.createElement('div')
   pasteBody.className = 'sigil-block-batch-text'
+  const sourceFormatLabel = doc.createElement('label')
+  sourceFormatLabel.className = 'sigil-block-batch-text-content'
+  const sourceFormat = doc.createElement('select')
+  for (const [value, key] of [
+    ['text', 'paste_text_format'],
+    ['tsv', 'paste_tsv_format'],
+    ['csv', 'paste_csv_format'],
+  ] as const) {
+    const option = doc.createElement('option')
+    option.value = value
+    option.textContent = text(key)
+    sourceFormat.append(option)
+  }
+  sourceFormatLabel.append(text('paste_format'), sourceFormat)
   const textFormat = doc.createElement('div')
   textFormat.className = 'sigil-block-batch-text-format'
   const formatLabel = doc.createElement('label')
@@ -745,6 +799,14 @@ export function openBlockBatchDialog(options: {
   const pasteHint = doc.createElement('p')
   pasteHint.id = title.id + '-paste-hint'
   pasteHint.textContent = text('paste_hint')
+  const tableError = doc.createElement('p')
+  tableError.id = title.id + '-table-error'
+  tableError.className = startError.className
+  tableError.setAttribute('aria-live', 'polite')
+  const locateLine = doc.createElement('button')
+  locateLine.type = 'button'
+  locateLine.className = 'sigil-block-batch-locate-line'
+  locateLine.textContent = text('paste_spreadsheet_locate')
   const pasteMarkdownChoice = doc.createElement('label')
   pasteMarkdownChoice.className = 'sigil-block-batch-markdown-choice'
   const pasteMarkdown = doc.createElement('input')
@@ -756,7 +818,17 @@ export function openBlockBatchDialog(options: {
   markdownHelp.setAttribute('aria-live', 'polite')
   pasteMarkdown.setAttribute('aria-describedby', markdownHelp.id)
   pasteMarkdownChoice.append(pasteMarkdown, markdownCaption)
-  pasteBody.append(textFormat, startError, pasteLabel, pasteHint, pasteMarkdownChoice, markdownHelp)
+  pasteBody.append(
+    sourceFormatLabel,
+    textFormat,
+    startError,
+    pasteLabel,
+    tableError,
+    locateLine,
+    pasteHint,
+    pasteMarkdownChoice,
+    markdownHelp,
+  )
   const previewStage = doc.createElement('div')
   previewStage.className = 'sigil-block-batch-preview'
   const draftPreviewStage = doc.createElement('div')
@@ -807,14 +879,24 @@ export function openBlockBatchDialog(options: {
   let closed = false
   let draftingText = false
   let pickingTarget = false
-  let editingText: { index: number; originalPaste: string; originalMarkdown: boolean } | undefined
+  let editingText:
+    | {
+        index: number
+        originalPaste: string
+        originalMarkdown: boolean
+        originalFormat: string
+        table: boolean
+      }
+    | undefined
   let editingTemplate:
     | { index: number; def: BlockDef; original: ComponentNode; edits: Map<string, string> }
     | undefined
   const templateFields = new WeakMap<ComponentNode, ReturnType<typeof readBlockCopyFields>>()
   const pastedDrafts: BlockBatchDraft['pasted'] = options.draft?.pasted ?? new WeakMap()
   let pastedBlocks: PastedTextBlock[] = []
-  let markdownReader: ReadPastedInline | 'loading' | 'failed' | undefined
+  let editedTextBlock: PastedTextBlock | undefined
+  let spreadsheetError: SpreadsheetPasteError | undefined
+  let markdownReader: typeof import('./block-markdown-inline.js') | 'loading' | 'failed' | undefined
   type CandidatePreview = { kind: 'candidate'; def: BlockDef; scrollTop: number }
   let previewMode: { kind: 'batch' } | CandidatePreview | undefined
   let previewPlacementOpen = false
@@ -1162,22 +1244,26 @@ export function openBlockBatchDialog(options: {
       removePreview()
     }
     if (entry.kind === 'text') {
+      const { block, markdown } = entry
       editingText = {
         index,
         originalPaste: pasteInput.value,
         originalMarkdown: pasteMarkdown.checked,
+        originalFormat: sourceFormat.value,
+        table: 'table' in block,
       }
-      const { block, markdown } = entry
+      sourceFormat.value = ('table' in block ? block.spreadsheetFormat : undefined) ?? 'text'
       format.value = pastedTextTag(block)
       startInput.value = String('listTag' in block ? (block.start ?? 1) : 1)
-      pasteInput.value = 'text' in block ? block.text : block.items.join('\n')
+      pasteInput.value =
+        'table' in block ? block.table : 'text' in block ? block.text : block.items.join('\n')
       pasteMarkdown.checked = markdown
       changeMarkdown()
     } else {
       const { original } = entry.draft
       const edits = new Map(entry.draft.edits)
       editingTemplate = { index, def, original, edits }
-      copyEditor.load(entry.fields, edits)
+      copyEditor.load(entry.fields, edits, { fromTemplate: !!def.templateSource })
       refresh()
     }
     if (fromPreview) openDraftPreview()
@@ -1226,9 +1312,11 @@ export function openBlockBatchDialog(options: {
           const button = doc.createElement('button')
           button.type = 'button'
           button.textContent = symbol
-          const caption = text(
-            action === 'edit' && editable?.kind === 'template' ? 'edit_template_row' : action,
-          ).replace('{name}', () => name)
+          let captionKey: Parameters<typeof text>[0] = action
+          if (action === 'edit' && editable?.kind === 'template') captionKey = 'edit_template_row'
+          if (action === 'edit' && editable?.kind === 'text' && 'table' in editable.block)
+            captionKey = 'edit_table_row'
+          const caption = text(captionKey).replace('{name}', () => name)
           button.setAttribute('aria-label', caption)
           button.title = caption
           const target = index + offset
@@ -1328,7 +1416,7 @@ export function openBlockBatchDialog(options: {
     neighbours.hidden =
       pickingTarget || hidePlacement || !!editingTemplate || !neighbours.textContent
     const message = staleTemplate
-      ? text('template_changed')
+      ? text(editingTemplate?.def.templateSource ? 'template_changed' : 'block_copy_changed')
       : candidate
         ? failed
         : !destination
@@ -1341,8 +1429,9 @@ export function openBlockBatchDialog(options: {
     if (notice.textContent !== message) notice.textContent = message
     notice.hidden = !message
     const editing = !!editingText || !!editingTemplate
+    const spreadsheet = !!selectedSpreadsheetFormat()
     if (staleTemplate && draftPreviewOpen) closeDraftPreview()
-    showDraftPreview.hidden = !editing
+    showDraftPreview.hidden = !editing && !(draftingText && spreadsheet)
     showDraftPreview.disabled = staleTemplate || applying
     showDraftPreview.textContent = text(draftPreviewOpen ? 'hide_draft' : 'preview_draft')
     showDraftPreview.setAttribute('aria-expanded', String(draftPreviewOpen))
@@ -1351,11 +1440,17 @@ export function openBlockBatchDialog(options: {
     reconfirm.hidden = editing || !offeredDestination
     reconfirm.disabled = applying
     recovery.hidden = pickingTarget || (!message && !offeredDestination)
-    const progress = draftingText
-      ? pastedBlocks.length === 1
-        ? text('paste_one')
-        : text('paste_count').replace('{count}', String(pastedBlocks.length))
-      : text('selected').replace('{count}', String(picked.length))
+    let progress = text('selected').replace('{count}', String(picked.length))
+    if (draftingText && spreadsheet)
+      progress = pastedBlocks[0] ? pastedCategory(pastedBlocks[0]) : ''
+    else if (draftingText) {
+      const tables = pastedBlocks.filter((block) => 'table' in block).length
+      progress = text(
+        tables ? 'paste_table_count' : pastedBlocks.length === 1 ? 'paste_one' : 'paste_count',
+      )
+        .replace('{count}', String(pastedBlocks.length))
+        .replace('{tables}', String(tables))
+    }
     if (count.textContent !== progress) count.textContent = progress
     count.hidden = pickingTarget || editing
     const chosen =
@@ -1367,13 +1462,21 @@ export function openBlockBatchDialog(options: {
     const editingList = !!editingText && (format.value === 'ol' || format.value === 'ul')
     const editingStart = !!editingText && format.value === 'ol'
     const invalidStart = editingStart && !isOrderedListStart(startInput.valueAsNumber)
+    const editingTable = !!editingText?.table
+    const invalidTable = spreadsheet
+      ? !!spreadsheetError && !!pasteInput.value
+      : editingTable && typeof markdownReader === 'object' && !editedTextBlock
     title.textContent = text(
       pickingTarget
         ? 'change_target'
         : editingTemplate
-          ? 'edit_template'
+          ? editingTemplate.def.templateSource
+            ? 'edit_template'
+            : 'edit_block_copy'
           : editingText
-            ? 'edit_pasted'
+            ? editingTable
+              ? 'edit_pasted_table'
+              : 'edit_pasted'
             : draftingText
               ? 'paste'
               : candidate
@@ -1390,16 +1493,40 @@ export function openBlockBatchDialog(options: {
     pasteBody.hidden = !(draftingText || editingText)
     copyEditor.element.hidden = !editingTemplate
     const caption = text(
-      editingText ? (editingList ? 'edit_list_items' : 'edit_text') : 'paste_body',
+      spreadsheet
+        ? 'paste_spreadsheet_source'
+        : editingTable
+          ? 'edit_table_source'
+          : editingText
+            ? editingList
+              ? 'edit_list_items'
+              : 'edit_text'
+            : 'paste_body',
     )
     if (pasteCaption.data !== caption) pasteCaption.data = caption
-    textFormat.hidden = !editingText
+    sourceFormatLabel.hidden = !draftingText && !(editingTable && spreadsheet)
+    sourceFormat.options[0]!.hidden = editingTable
+    sourceFormat.options[0]!.disabled = editingTable
+    textFormat.hidden = !editingText || editingTable
     startLabel.hidden = !editingStart
     startError.hidden = !invalidStart
     startInput.setAttribute('aria-invalid', String(invalidStart))
-    pasteHint.hidden = !!editingText
+    pasteHint.hidden = !!editingText && !spreadsheet
+    pasteHint.textContent = text(spreadsheet ? 'paste_spreadsheet_hint' : 'paste_hint')
+    pasteInput.spellcheck = !spreadsheet
+    pasteInput.classList.toggle('sigil-block-batch-spreadsheet-source', spreadsheet)
+    pasteMarkdownChoice.hidden = editingTable || spreadsheet
+    tableError.hidden = !invalidTable
+    const errorText =
+      spreadsheet && spreadsheetError
+        ? spreadsheetPasteErrorText(doc, i18n, spreadsheetError)
+        : text('edit_table_invalid')
+    if (invalidTable && tableError.textContent !== errorText) tableError.textContent = errorText
+    locateLine.hidden = !(spreadsheet && spreadsheetError && 'line' in spreadsheetError)
+    if (invalidTable) pasteInput.setAttribute('aria-invalid', 'true')
+    else pasteInput.removeAttribute('aria-invalid')
     markdownCaption.data = text(editingText ? 'edit_markdown' : 'paste_markdown')
-    markdownHelp.hidden = !pasteMarkdown.checked
+    markdownHelp.hidden = !useMarkdown() || (editingTable && typeof markdownReader === 'object')
     const markdownMessage = text(
       markdownReader === 'loading'
         ? 'markdown_loading'
@@ -1410,7 +1537,8 @@ export function openBlockBatchDialog(options: {
             : 'markdown_support',
     )
     if (markdownHelp.textContent !== markdownMessage) markdownHelp.textContent = markdownMessage
-    if (editingText) pasteInput.removeAttribute('aria-describedby')
+    if (invalidTable) pasteInput.setAttribute('aria-describedby', tableError.id)
+    else if (editingText && !spreadsheet) pasteInput.removeAttribute('aria-describedby')
     else pasteInput.setAttribute('aria-describedby', pasteHint.id)
     refreshPickerFilters()
     positionControl.el.hidden =
@@ -1462,7 +1590,9 @@ export function openBlockBatchDialog(options: {
       editingTemplate
         ? 'save_copy'
         : editingText
-          ? 'save_text'
+          ? editingTable
+            ? 'save_table'
+            : 'save_text'
           : draftingText
             ? 'paste_add'
             : candidate
@@ -1473,11 +1603,11 @@ export function openBlockBatchDialog(options: {
                 ? 'insert'
                 : 'review',
     )
-    const waitingForMarkdown = pasteMarkdown.checked && typeof markdownReader !== 'function'
+    const waitingForMarkdown = useMarkdown() && typeof markdownReader !== 'object'
     apply.disabled = editingTemplate
       ? staleTemplate || applying
       : editingText
-        ? !pasteInput.value.trim() || invalidStart || applying || waitingForMarkdown
+        ? !editedTextBlock || applying || waitingForMarkdown
         : draftingText
           ? !pastedBlocks.length || applying || waitingForMarkdown
           : candidate
@@ -1521,11 +1651,13 @@ export function openBlockBatchDialog(options: {
 
   function returnFromTextEdit() {
     if (!editingText) return
-    const { index, originalPaste, originalMarkdown } = editingText
+    const { index, originalPaste, originalMarkdown, originalFormat } = editingText
     closeDraftPreview()
     editingText = undefined
     pasteInput.value = originalPaste
     pasteMarkdown.checked = originalMarkdown
+    sourceFormat.value = originalFormat
+    spreadsheetError = undefined
     returnFromBlockEdit(index)
   }
 
@@ -1560,6 +1692,7 @@ export function openBlockBatchDialog(options: {
     } else if (editingText) {
       returnFromTextEdit()
     } else if (draftingText) {
+      closeDraftPreview()
       draftingText = false
       refresh()
       showPaste.focus({ preventScroll: true })
@@ -1657,9 +1790,12 @@ export function openBlockBatchDialog(options: {
   function readDraftPreview() {
     if (editingTemplate && options.isCurrent(editingTemplate.def))
       return projectBlockCopy(editingTemplate.original, editingTemplate.edits)
-    if (!editingText || (pasteMarkdown.checked && typeof markdownReader !== 'function')) return
-    const block = formatPastedText(pasteInput.value, format.value, startInput.valueAsNumber)
-    if (block) return pastedDefinition(block).preview?.()
+    if (draftingText && selectedSpreadsheetFormat()) {
+      const block = pastedBlocks[0]
+      return block && pastedDefinition(block).preview?.()
+    }
+    if (!editingText || (useMarkdown() && typeof markdownReader !== 'object')) return
+    if (editedTextBlock) return pastedDefinition(editedTextBlock).preview?.()
   }
 
   function scheduleDraftPreview() {
@@ -1703,21 +1839,41 @@ export function openBlockBatchDialog(options: {
       refresh()
     } else openDraftPreview()
   })
+  function selectedSpreadsheetFormat(): SpreadsheetFormat | undefined {
+    const value = sourceFormat.value
+    return value === 'tsv' || value === 'csv' ? value : undefined
+  }
+
+  function useMarkdown() {
+    return !selectedSpreadsheetFormat() && pasteMarkdown.checked
+  }
+
   function updatePastedBlocks() {
-    if (!editingText) pastedBlocks = parseBlockText(pasteInput.value, pasteMarkdown.checked)
+    const readTables =
+      typeof markdownReader === 'object' ? markdownReader.readMarkdownTables : undefined
+    const spreadsheet = selectedSpreadsheetFormat()
+    spreadsheetError = undefined
+    if (spreadsheet) {
+      const parsed = parsePastedSpreadsheet(pasteInput.value, spreadsheet)
+      if (!parsed.ok) spreadsheetError = parsed.error
+      if (editingText) editedTextBlock = parsed.ok ? parsed.block : undefined
+      else pastedBlocks = parsed.ok ? [parsed.block] : []
+    } else if (editingText?.table) {
+      const source = pasteInput.value.trim()
+      const block = readTables?.(source).get(0)?.block
+      editedTextBlock = block?.table === source ? block : undefined
+    } else if (editingText)
+      editedTextBlock = formatPastedText(pasteInput.value, format.value, startInput.valueAsNumber)
+    else pastedBlocks = parseBlockText(pasteInput.value, useMarkdown(), readTables)
     refresh()
     scheduleDraftPreview()
   }
   function changeMarkdown() {
-    if (
-      pasteMarkdown.checked &&
-      typeof markdownReader !== 'function' &&
-      markdownReader !== 'loading'
-    ) {
+    if (useMarkdown() && typeof markdownReader !== 'object' && markdownReader !== 'loading') {
       markdownReader = 'loading'
       void import('./block-markdown-inline.js').then(
-        ({ readInlineMarkdown }) => {
-          markdownReader = readInlineMarkdown
+        (module) => {
+          markdownReader = module
           if (!closed) updatePastedBlocks()
         },
         () => {
@@ -1735,8 +1891,19 @@ export function openBlockBatchDialog(options: {
     updatePastedBlocks()
     pasteInput.focus()
   })
-  pasteInput.addEventListener('input', updatePastedBlocks)
+  pasteInput.addEventListener('input', (event) => {
+    if (!(event as InputEvent).isComposing) updatePastedBlocks()
+  })
+  pasteInput.addEventListener('compositionend', updatePastedBlocks)
   pasteMarkdown.addEventListener('change', changeMarkdown)
+  sourceFormat.addEventListener('change', () => {
+    if (draftingText && !selectedSpreadsheetFormat()) closeDraftPreview()
+    changeMarkdown()
+  })
+  locateLine.addEventListener('click', () => {
+    if (spreadsheetError && 'line' in spreadsheetError)
+      selectTextareaLine(pasteInput, spreadsheetError.line)
+  })
   format.addEventListener('change', updatePastedBlocks)
   startInput.addEventListener('input', updatePastedBlocks)
 
@@ -1748,6 +1915,10 @@ export function openBlockBatchDialog(options: {
   }
 
   function pastedCategory(block: PastedTextBlock): string {
+    if ('table' in block)
+      return text('paste_table')
+        .replace('{columns}', String(block.headers.length))
+        .replace('{rows}', String(block.rows.length))
     if ('listTag' in block)
       return text(block.listTag === 'ol' ? 'paste_ordered_list' : 'paste_bulleted_list').replace(
         '{count}',
@@ -1760,13 +1931,15 @@ export function openBlockBatchDialog(options: {
 
   function pastedDefinition(block: PastedTextBlock): BlockDef {
     const readInline =
-      pasteMarkdown.checked && typeof markdownReader === 'function' ? markdownReader : undefined
+      useMarkdown() && typeof markdownReader === 'object'
+        ? markdownReader.readInlineMarkdown
+        : undefined
     return pastedTextDefinition(block, pastedCategory(block), readInline)
   }
 
   function definePastedText(block: PastedTextBlock): BlockDef {
     const def = pastedDefinition(block)
-    pastedDrafts.set(def, { block, markdown: pasteMarkdown.checked })
+    pastedDrafts.set(def, { block, markdown: useMarkdown() })
     return def
   }
 
@@ -1865,14 +2038,9 @@ export function openBlockBatchDialog(options: {
       returnFromTemplateEdit()
       return
     }
-    if (
-      (editingText || draftingText) &&
-      pasteMarkdown.checked &&
-      typeof markdownReader !== 'function'
-    )
-      return
+    if ((editingText || draftingText) && useMarkdown() && typeof markdownReader !== 'object') return
     if (editingText) {
-      const draft = formatPastedText(pasteInput.value, format.value, startInput.valueAsNumber)
+      const draft = editedTextBlock
       if (!draft) return
       const updated = definePastedText(draft)
       options.stageText([updated])
@@ -1882,12 +2050,13 @@ export function openBlockBatchDialog(options: {
       return
     }
     if (draftingText) {
-      const blocks = parseBlockText(pasteInput.value, pasteMarkdown.checked).map(definePastedText)
+      const blocks = pastedBlocks.map(definePastedText)
       if (!blocks.length) return
       options.stageText(blocks)
       picked = picked.concat(blocks)
       clearOrderHistory()
       clearSelectionHistory()
+      closeDraftPreview()
       pasteInput.value = ''
       pastedBlocks = []
       draftingText = false

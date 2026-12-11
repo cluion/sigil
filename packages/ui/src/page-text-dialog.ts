@@ -16,11 +16,19 @@ import {
 } from './component-path.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { describeLayerScope } from './layer-scope-name.js'
+import { indexLayerSections } from './layer-section.js'
 import { createPageTextLocations } from './page-text-locations.js'
 import { projectPageTextChanges, type PageTextChange } from './page-text-projection.js'
 import { openPageTextReplacementEditor } from './page-text-replacement-editor.js'
+import {
+  pageTextMatchAfterReviewEdits,
+  type PageTextEdit,
+  type PageTextReviewEdits,
+} from './page-text-review-edits.js'
 import { normalizeSearchText } from './search-excerpt.js'
 import {
+  matchesPageTextExactVisibility,
+  pageTextExactVisibilityScopes,
   pageTextMatchDevice,
   pageTextKinds,
   pageTextReplacement,
@@ -29,6 +37,7 @@ import {
   searchPageText,
   type PageTextMatch,
   type PageTextKind,
+  type PageTextLockStatus,
   type PageTextSearchOptions,
 } from './page-text-search.js'
 
@@ -43,6 +52,10 @@ const captions = {
   allDevices: ['所有裝置', 'All devices'],
   textKind: ['文字類型', 'Text type'],
   allText: ['所有文字', 'All text'],
+  lockStatus: ['鎖定狀態', 'Lock status'],
+  allLocks: ['所有狀態', 'All states'],
+  unlockedOnly: ['只看未鎖定', 'Unlocked only'],
+  lockedOnly: ['只看已鎖定', 'Locked only'],
   heading: ['標題', 'Headings'],
   link: ['連結', 'Links'],
   button: ['按鈕', 'Buttons'],
@@ -51,6 +64,7 @@ const captions = {
   tablet: ['平板', 'Tablet'],
   mobile: ['手機', 'Mobile'],
   scope_page: ['整個頁面', 'Entire page'],
+  scope_chapter: ['章節 · {chapter}', 'Section · {chapter}'],
   scope_unavailable: ['原範圍已失效', 'Previous scope unavailable'],
   scope_reset: [
     '原搜尋範圍已失效，可改選整個頁面。',
@@ -59,6 +73,11 @@ const captions = {
   match_case: ['區分大小寫', 'Match case'],
   preserve_case: ['保留大小寫', 'Preserve case'],
   whole_word: ['整詞比對', 'Whole words'],
+  fold_width: ['忽略全半形差異', 'Ignore ASCII width'],
+  fold_width_hint: [
+    '比對時視全形與半形英數、ASCII 符號和空格為相同。',
+    'Treat fullwidth and halfwidth ASCII letters, numbers, punctuation and spaces as equivalent.',
+  ],
   highlighted_only: ['只看標示重點', 'Highlighted text only'],
   highlights_count: ['找到 {count} 處重點', 'Highlights ({count})'],
   highlights_empty: ['這個範圍沒有標示重點。', 'There are no highlights in this scope.'],
@@ -70,6 +89,10 @@ const captions = {
   prompt: ['輸入要尋找的文字', 'Enter text to find'],
   previous: ['上一批結果', 'Previous results'],
   next: ['下一批結果', 'Next results'],
+  jump_chapter: ['跳到章節', 'Jump to section'],
+  outside_chapters: ['章節之外', 'Outside sections'],
+  chapter_match_count: ['{count} 處', '{count} matches'],
+  chapter_match_one: ['{count} 處', '{count} match'],
   open_context: ['查看原文', 'View source text'],
   close_context: ['返回搜尋結果', 'Back to results'],
   source_context: ['命中元件的原文', 'Source text of the matching component'],
@@ -87,8 +110,13 @@ const captions = {
   review_view_included: ['將套用', 'Included'],
   review_view_skipped: ['保留原文', 'Kept original'],
   review_view_custom: ['已自訂文案', 'Custom text'],
+  review_device: ['顯示裝置', 'Visible on'],
+  review_device_any: ['不限裝置', 'Any device'],
+  review_device_shared: ['所有裝置皆顯示', 'Shared across devices'],
+  review_device_only: ['只在{device}顯示', '{device} only'],
   review_clear_filter: ['清除預覽篩選', 'Clear preview filters'],
   review_check_matches: ['勾選符合的 {count} 處', 'Select {count} matching changes'],
+  review_only_matches: ['只勾選符合項目', 'Select only matching changes'],
   review_filtered: ['顯示 {count} / {total} 處', 'Showing {count} of {total} changes'],
   review_empty: [
     '找不到符合的項目，可調整或清除預覽篩選。',
@@ -126,6 +154,7 @@ const captions = {
   pick_matches: ['勾選多處', 'Select matches'],
   finish_picking: ['結束勾選', 'Exit selection'],
   search_options: ['搜尋選項', 'Search options'],
+  active_search_options: ['搜尋選項（已啟用 {count} 項）', 'Search options ({count} active)'],
   pick_keys: [
     '按空白鍵勾選或取消目前這一處。',
     'Press Space to select or clear the current match.',
@@ -198,18 +227,37 @@ const styles = `
 .sigil-page-text-fields label { display: grid; gap: 4px; min-width: 0; font-weight: 600; }
 .sigil-page-text-dialog :is(button, select, input:not([type=checkbox])) {
   box-sizing: border-box; border: 1px solid var(--find-border); border-radius: 6px;
-  background: var(--find-bg); color: inherit; font: inherit; min-height: 34px; padding: 5px 9px;
+  background-color: var(--find-bg); color: inherit; font: inherit; min-height: 34px; padding: 5px 9px;
 }
 .sigil-page-text-dialog :is(button, input:not([type=checkbox])) { appearance: none; }
 .sigil-page-text-dialog :is(select, input:not([type=checkbox])) { min-width: 0; width: 100%; font-weight: 400; }
+.sigil-page-text-dialog select {
+  -webkit-appearance:none;appearance:none;padding-inline-end:24px;text-overflow:ellipsis;
+  background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),
+    linear-gradient(135deg,currentColor 50%,transparent 50%);
+  background-position:right 12px center,right 8px center;
+  background-size:4px 4px;background-repeat:no-repeat;
+}
+.sigil-page-text-dialog select:dir(rtl) {background-position:left 8px center,left 12px center;}
+.sigil-page-text-dialog .sigil-page-text-chapter-jump {inline-size:auto;max-inline-size:100%;}
+@media (forced-colors:active) {
+  .sigil-page-text-dialog select {appearance:auto;background-image:none;}
+}
 .sigil-page-text-fields .sigil-page-text-scope { grid-column: 1 / -1; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 10px; }
 .sigil-page-text-filters { grid-column:1 / -1; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 10px; }
 .sigil-page-text-filters label { grid-template-columns:max-content minmax(0,1fr); align-items:center; }
+.sigil-page-text-filters .sigil-page-text-lock-filter {grid-column:1 / -1;}
+@media(min-width:840px) {
+  .sigil-page-text-filters {grid-template-columns:repeat(3,minmax(0,1fr));}
+  .sigil-page-text-filters .sigil-page-text-lock-filter {grid-column:auto;}
+  .sigil-page-text-fields .sigil-page-text-filters label {grid-template-columns:minmax(0,1fr);}
+}
 .sigil-page-text-flags { display:flex; align-items:center; flex-wrap:wrap; gap:4px 10px; }
 .sigil-page-text-case { display: inline-flex; align-items: center; gap: 6px; }
 .sigil-page-text-case input { accent-color: var(--find-accent); margin: 0; }
 .sigil-page-text-status { color: var(--find-muted); overflow-wrap: anywhere; }
 .sigil-page-text-dialog button { cursor: pointer; }
+.sigil-page-text-dialog [data-find-action=compact-options] {display:none;}
 .sigil-page-text-dialog button:not(:disabled):hover { background: var(--find-tint); }
 .sigil-page-text-dialog :is(button, input, select, .sigil-page-text-list, .sigil-page-text-source):focus-visible { outline: 2px solid var(--sigil-color-focus, var(--find-accent)); outline-offset: 1px; }
 .sigil-page-text-dialog button:disabled { opacity: .55; cursor: default; }
@@ -236,13 +284,14 @@ const styles = `
 .sigil-page-text-location { display:block; color:var(--find-muted); font-weight:400; font-size:.875em; overflow-wrap:anywhere; }
 .sigil-page-text-occurrence { margin-inline-start: 8px; font-size: .875em; font-weight: 400; color: var(--find-muted); font-variant-numeric: tabular-nums; }
 .sigil-page-text-match-devices { margin-inline-start: 8px; font-size:.875em; font-weight:400; color:var(--find-muted); }
+.sigil-page-text-review-match-devices { display:block; font-size:.875em; font-weight:400; color:var(--find-muted); }
 .sigil-page-text-locked { margin-inline-start: 8px; font-size: .875em; font-weight: 400; color: var(--find-muted); }
 .sigil-page-text-context { color: var(--find-muted); white-space: pre-wrap; }
 .sigil-page-text-context mark { color: var(--find-mark-text); background: var(--find-mark); border-radius: 2px; font-weight: 700; }
 .sigil-page-text-source-panel { display:grid; gap:6px; min-inline-size:0; }
 .sigil-page-text-source-panel .sigil-page-text-name { overflow-wrap:anywhere; }
 .sigil-page-text-source { max-block-size:min(34dvh,18rem); overflow:auto; overscroll-behavior:contain; padding:8px 10px; border:1px solid var(--find-border); border-radius:6px; color:var(--find-text); overflow-wrap:anywhere; }
-.sigil-page-text-source mark { box-shadow:0 0 0 2px var(--find-accent); }
+.sigil-page-text-source mark { box-shadow:0 0 0 2px var(--find-accent); scroll-margin-block:4px; }
 .sigil-page-text-source-nav { display:flex; align-items:center; justify-content:space-between; gap:6px; }
 .sigil-page-text-source-nav button { min-inline-size:44px; }
 .sigil-page-text-source-nav button:dir(rtl) { transform:scaleX(-1); }
@@ -253,6 +302,9 @@ const styles = `
   display:grid;grid-template-columns:minmax(0,1fr) minmax(7rem,.7fr);align-items:end;gap:6px;
 }
 .sigil-page-text-review-filters > label {display:grid;min-inline-size:0;gap:3px;}
+.sigil-page-text-review-filters:has(.sigil-page-text-review-device:not([hidden])) {
+  grid-template-columns:minmax(0,1.2fr) repeat(2,minmax(0,1fr));
+}
 .sigil-page-text-review-filter-actions:not([hidden]) {
   grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;
 }
@@ -274,13 +326,31 @@ const styles = `
 .sigil-page-text-actions kbd { margin-inline-start: 5px; color: var(--find-muted); font: .85em/1 var(--sigil-font-mono, monospace); }
 .sigil-page-text-dialog button.sigil-page-text-primary:not(:disabled) { background: var(--find-accent); color: var(--find-on-accent); border-color: var(--find-accent); }
 @media(max-width: 480px) {
-  .sigil-page-text-panel { padding: 12px; gap: 8px; }
+  .sigil-page-text-panel { padding:12px;gap:8px;scroll-padding-block:48px 108px; }
+  .sigil-page-text-head,.sigil-page-text-actions {position:sticky;z-index:1;background:var(--find-bg);}
+  .sigil-page-text-head {inset-block-start:0;}
   .sigil-page-text-fields { grid-template-columns: minmax(0,1fr); gap: 6px; }
+  .sigil-page-text-dialog [data-find-action=compact-options]:not([hidden]) {
+    display:block;justify-self:start;text-align:start;
+  }
+  .sigil-page-text-dialog:not([data-picking],[data-compact-options]) :is(.sigil-page-text-filters,.sigil-page-text-flags) {
+    display:none;
+  }
+  .sigil-page-text-flags:not([hidden]) {
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px 8px;inline-size:100%;
+  }
+  .sigil-page-text-list[role=listbox] {flex:none;}
   .sigil-page-text-fields label, .sigil-page-text-fields .sigil-page-text-scope { grid-template-columns: 6.5em minmax(0,1fr); align-items: center; gap: 4px; }
   .sigil-page-text-filters { grid-template-columns:minmax(0,1.32fr) minmax(0,1fr); gap:6px; }
   .sigil-page-text-fields .sigil-page-text-filters label { grid-template-columns:minmax(0,1fr); }
-  .sigil-page-text-filters select { padding-inline:6px; }
-  .sigil-page-text-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .sigil-page-text-fields .sigil-page-text-filters .sigil-page-text-device-filter {
+    grid-column:1/-1;grid-template-columns:6.5em minmax(0,1fr);
+  }
+  .sigil-page-text-filters .sigil-page-text-lock-filter {grid-column:auto;}
+  .sigil-page-text-filters select { padding-inline-start:6px; }
+  .sigil-page-text-actions {
+    display:grid;grid-template-columns:repeat(2,minmax(0,1fr));inset-block-end:0;
+  }
   .sigil-page-text-actions:has([data-find-action=confirm]:not([hidden])) { grid-template-columns: minmax(0,1fr) minmax(0,1.45fr); }
   .sigil-page-text-actions:not(.sigil-page-text-actions--edit) [data-find-action=reveal] { grid-column: 1 / -1; }
   .sigil-page-text-actions [data-find-action=replace_picked] { grid-column: 1 / -1; }
@@ -288,6 +358,12 @@ const styles = `
   .sigil-page-text-pick-group-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); inline-size:100%; }
   .sigil-page-text-comparison { grid-template-columns: minmax(0,1fr); }
   .sigil-page-text-review-filters:not([hidden]) {grid-template-columns:repeat(2,minmax(0,1fr));}
+  .sigil-page-text-review-filters:has(.sigil-page-text-review-device:not([hidden])) {
+    grid-template-columns:repeat(2,minmax(0,1fr));
+  }
+  .sigil-page-text-review-filters:has(.sigil-page-text-review-device:not([hidden])) > label:first-child {
+    grid-column:1/-1;
+  }
   .sigil-page-text-dialog[data-reviewing] :is(.sigil-page-text-fields, .sigil-page-text-flags) {display:none;}
   .sigil-page-text-dialog[data-reviewing] .sigil-page-text-review-rule {
     display:block;flex:none;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--find-muted);
@@ -308,10 +384,13 @@ export interface PageTextResumePoint {
   matchCase: boolean
   preserveCase?: boolean
   wholeWord?: boolean
+  foldWidth?: boolean
   deviceScope?: PageTextDeviceScope
   textKind?: PageTextKind
+  lockStatus?: PageTextLockStatus
   highlightedOnly?: boolean
-  scope?: { rootId: string; sourceId: string; containerId?: string }
+  compactOptionsOpen?: boolean
+  scope?: { rootId: string; sourceId: string; containerId?: string; chapterId?: string }
   match: Pick<PageTextMatch, 'nodeId' | 'content' | 'start' | 'end'>
   index: number
   nextNodeId?: string
@@ -323,6 +402,8 @@ export interface PageTextResumePoint {
 
 const reviewViews = ['all', 'included', 'skipped', 'custom'] as const
 type ReviewView = (typeof reviewViews)[number]
+const reviewDevices = ['all', ...pageDevices, ...pageTextExactVisibilityScopes] as const
+type ReviewDevice = (typeof reviewDevices)[number]
 
 interface PageTextReviewResume {
   mode: 'all' | 'selected'
@@ -332,6 +413,8 @@ interface PageTextReviewResume {
   optionsOpen?: boolean
   filter?: ReviewView
   filterQuery?: string
+  filterDevice?: ReviewDevice
+  edits?: PageTextReviewEdits
   entries: readonly {
     match: PageTextResumePoint['match']
     included: boolean
@@ -339,13 +422,26 @@ interface PageTextReviewResume {
   }[]
 }
 
+type VisitTarget = { match: PageTextMatch; point: PageTextResumePoint }
+
+export type PageTextVisitScan = (point: PageTextResumePoint) => {
+  position: number
+  total: number
+  current?: PageTextMatch
+  previous?: VisitTarget
+  next?: VisitTarget
+}
+
 function occurrenceKey({ nodeId, start, end }: PageTextResumePoint['match']) {
   return JSON.stringify([nodeId, start, end])
 }
 
-type PageTextDeviceScope = 'current' | 'all' | ResponsiveDevice
+type PageTextDeviceScope = 'current' | ReviewDevice
 
 export type ReturnToPageTextResults = ((editedNodeId?: string) => void) & {
+  replacementPreview?: boolean
+  onCommit?(edit: PageTextEdit): void
+  onExit?(): void
   next?(editedNodeId: string, offset?: number): void
   previous?(editedNodeId: string, offset?: number): void
 }
@@ -368,10 +464,13 @@ function resumePointFor(
     | 'matchCase'
     | 'preserveCase'
     | 'wholeWord'
+    | 'foldWidth'
     | 'scope'
     | 'deviceScope'
     | 'textKind'
+    | 'lockStatus'
     | 'highlightedOnly'
+    | 'compactOptionsOpen'
   >,
   matches: PageTextMatch[],
   index: number,
@@ -387,11 +486,88 @@ function resumePointFor(
   }
 }
 
+function createVisitScan(
+  engine: Engine,
+  searchOptions: PageTextSearchOptions,
+  original: PageTextMatch[],
+  opened: PageTextResumePoint,
+  reviewed?: readonly { index: number; reviewIndex: number }[],
+): PageTextVisitScan {
+  const entries: readonly { index: number; reviewIndex?: number }[] =
+    reviewed ?? original.map((_, index) => ({ index }))
+  const source = engine.getTree()
+  let tree = source
+  let latest:
+    | {
+        matches: Map<string, PageTextMatch>
+        content: Map<string, string>
+      }
+    | undefined
+  return (point) => {
+    const currentTree = engine.getTree()
+    if (tree !== currentTree) {
+      tree = currentTree
+      if (tree === source) latest = undefined
+      else {
+        const live = tree.id === source.id ? searchPageText(tree, opened.query, searchOptions) : []
+        latest = {
+          matches: new Map(live.map((match) => [occurrenceKey(match), match])),
+          content: new Map(live.map(({ nodeId, content }) => [nodeId, content])),
+        }
+      }
+    }
+
+    function matchAt(index: number) {
+      const saved = original[entries[index]?.index ?? -1]
+      if (!saved || !latest) return saved
+      const anchor = point.review?.edits
+        ? pageTextMatchAfterReviewEdits(saved, latest.content.get(saved.nodeId), point.review.edits)
+        : saved
+      if (!anchor) return
+      const live = latest.matches.get(occurrenceKey(anchor))
+      if (live?.content !== anchor.content) return
+      if (opened.review) {
+        if (live.locked) return
+        const filter = opened.review.filterDevice
+        const exact = pageTextExactVisibilityScopes.find((item) => item === filter)
+        if (exact && !matchesPageTextExactVisibility(live.visibleOn ?? [], exact)) return
+        const device = pageDevices.find((item) => item === filter)
+        if (device && !live.visibleOn?.includes(device)) return
+      }
+      return live
+    }
+
+    const position = reviewed
+      ? reviewed.findIndex(({ reviewIndex }) => reviewIndex === point.review?.focusIndex)
+      : point.index
+    function adjacent(direction: -1 | 1): VisitTarget | undefined {
+      for (let at = position + direction; at >= 0 && at < entries.length; at += direction) {
+        const match = matchAt(at)
+        if (!match) continue
+        const entry = entries[at]!
+        const next = resumePointFor(point, original, entry.index)
+        next.match = match
+        if (point.review && entry.reviewIndex !== undefined)
+          next.review = { ...point.review, focusIndex: entry.reviewIndex }
+        return { match, point: next }
+      }
+    }
+
+    return {
+      position,
+      total: entries.length,
+      current: matchAt(position),
+      previous: adjacent(-1),
+      next: adjacent(1),
+    }
+  }
+}
+
 function resumeCallback(
   session: {
     engine: Engine
     rootId: string
-    readOptions: Pick<PageTextSearchOptions, 'device' | 'devices' | 'richText'>
+    readOptions: Pick<PageTextSearchOptions, 'device' | 'devices' | 'exactVisibility' | 'richText'>
     onResume: NonNullable<PageTextDialogOptions['onResume']>
     onEditMatch: NonNullable<PageTextDialogOptions['onEditMatch']>
     canEditMatch?: PageTextDialogOptions['canEditMatch']
@@ -412,18 +588,23 @@ function resumeCallback(
       matchCase,
       preserveCase,
       wholeWord,
+      foldWidth,
       scope,
       deviceScope,
       textKind,
+      lockStatus,
       highlightedOnly,
     } = point
     const matches = searchPageText(root, query, {
       ...readOptions,
       matchCase,
       wholeWord,
+      foldWidth,
       textKind,
+      lockStatus,
       highlightedOnly,
       scopeId: scope?.containerId,
+      chapterId: scope?.chapterId,
     })
     let index = matchIndexAtNode(root, matches, editedNodeId)
     if (index === undefined) {
@@ -452,10 +633,13 @@ function resumeCallback(
           matchCase,
           ...(preserveCase && { preserveCase }),
           wholeWord,
+          foldWidth,
           scope,
           deviceScope,
           textKind,
+          ...(lockStatus && { lockStatus }),
           ...(highlightedOnly && { highlightedOnly }),
+          ...(point.compactOptionsOpen && { compactOptionsOpen: true }),
         },
         matches,
         index,
@@ -509,7 +693,12 @@ export interface PageTextDialogOptions {
   onClose?: () => void
   onReveal?: (nodeId: string, device?: ResponsiveDevice) => void
   /** Reveal the selected result and retain enough context to reopen the search. */
-  onVisitMatch?: (match: PageTextMatch, point: PageTextResumePoint) => void
+  onVisitMatch?: (
+    match: PageTextMatch,
+    point: PageTextResumePoint,
+    device?: ResponsiveDevice,
+    scan?: PageTextVisitScan,
+  ) => void
   canEditMatch?: (match: PageTextMatch) => boolean
   /** Return true after focusing the range. When returning, pass the edited node ID if formatting split the text. */
   onEditMatch?: (match: PageTextMatch, backToResults?: ReturnToPageTextResults) => boolean
@@ -517,10 +706,14 @@ export interface PageTextDialogOptions {
   onResume?: (point: PageTextResumePoint) => void
   resume?: PageTextResumePoint
   initialQuery?: string
+  /** Start with the authored chapter containing this heading. */
+  initialChapterId?: string
   initialMatchCase?: boolean
   initialWholeWord?: boolean
+  initialFoldWidth?: boolean
   onQueryChange?: (query: string, matchCase: boolean) => void
   onWholeWordChange?: (wholeWord: boolean) => void
+  onFoldWidthChange?: (foldWidth: boolean) => void
 }
 
 export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void } {
@@ -590,6 +783,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   fieldOptions.id = title.id + '-filter-fields'
   fields.append(fieldOptions)
   const filters = part(doc.createElement('div'), 'filters')
+  filters.id = title.id + '-filters'
   function filterField<Value extends string>(values: readonly Value[], initial?: Value) {
     const label = doc.createElement('label')
     const caption = doc.createElement('span')
@@ -604,15 +798,25 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     label.append(caption, control)
     return { label, caption, control, choices }
   }
-  const deviceFilter = filterField(
-    ['current', 'all', ...pageDevices] as const,
-    opts.resume?.deviceScope,
-  )
+  const deviceFilter = filterField(['current', ...reviewDevices] as const, opts.resume?.deviceScope)
+  deviceFilter.label.className = 'sigil-page-text-device-filter'
   const { control: deviceControl } = deviceFilter
   const textFilter = filterField(['all', ...pageTextKinds] as const, opts.resume?.textKind)
-  filters.append(deviceFilter.label, textFilter.label)
-  fieldOptions.append(scopeLabel, filters)
-  const scopeSource = opts.resume ? opts.resume.scope?.sourceId : engine.getSelection()
+  const lockFilter = filterField(['all', 'unlocked', 'locked'] as const, opts.resume?.lockStatus)
+  lockFilter.label.className = 'sigil-page-text-lock-filter'
+  filters.append(deviceFilter.label, textFilter.label, lockFilter.label)
+  fieldOptions.append(scopeLabel)
+  const compactOptions = button(fieldOptions, 'compact-options', () => {
+    compactOptionsOpen = !compactOptionsOpen
+    updateControls()
+    compactOptions.focus({ preventScroll: true })
+  })
+  fieldOptions.append(filters)
+  const chapterId = opts.resume?.scope?.chapterId ?? opts.initialChapterId
+  let chapterScope = opts.resume ? !!opts.resume.scope?.chapterId : !!chapterId
+  const scopeSource = opts.resume
+    ? opts.resume.scope?.sourceId
+    : (chapterId ?? engine.getSelection())
   const scopeRootId = opts.resume?.scope?.rootId ?? engine.getTree().id
   let scopeId = opts.resume?.scope?.containerId
   let scopeUnavailable = false
@@ -620,6 +824,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   const summary = part(doc.createElement('div'), 'summary')
   const flags = part(doc.createElement('div'), 'flags')
   flags.id = title.id + '-filter-flags'
+  compactOptions.setAttribute('aria-controls', `${filters.id} ${flags.id}`)
   function checkOption(parent: HTMLElement, checked = false) {
     const label = part(doc.createElement('label'), 'case')
     const input = doc.createElement('input')
@@ -632,6 +837,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   }
   const matchCase = checkOption(flags, opts.resume?.matchCase ?? !!opts.initialMatchCase)
   const wholeWord = checkOption(flags, opts.resume?.wholeWord ?? !!opts.initialWholeWord)
+  const foldWidth = checkOption(flags, opts.resume?.foldWidth ?? !!opts.initialFoldWidth)
   const highlightedOnly = checkOption(flags, opts.resume?.highlightedOnly)
   const preserveCase = checkOption(flags, opts.resume?.preserveCase)
   const status = part(doc.createElement('span'), 'status')
@@ -646,6 +852,13 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   searchOptions.setAttribute('aria-controls', `${fieldOptions.id} ${flags.id}`)
   const contextToggle = button(summary, 'context', () => setContext(!contextOpen))
   summary.append(status)
+  const chapterJump = part(doc.createElement('select'), 'chapter-jump')
+  chapterJump.hidden = true
+  const chapterPrompt = doc.createElement('option')
+  chapterPrompt.value = ''
+  chapterPrompt.disabled = true
+  chapterJump.append(chapterPrompt)
+  summary.append(chapterJump)
   const list = part(doc.createElement('div'), 'list')
   list.id = title.id + '-results'
   toggle.setAttribute('aria-controls', list.id)
@@ -689,9 +902,26 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   reviewQuery.autocomplete = 'off'
   reviewQueryLabel.append(reviewQueryCaption, reviewQuery)
   const reviewFilter = filterField(reviewViews)
+  const reviewDevice = filterField(reviewDevices)
+  reviewDevice.label.className = 'sigil-page-text-review-device'
   const reviewFilterActions = part(doc.createElement('div'), 'review-filter-actions')
-  reviewFilters.append(reviewQueryLabel, reviewFilter.label, reviewFilterActions)
+  reviewFilters.append(
+    reviewQueryLabel,
+    reviewFilter.label,
+    reviewDevice.label,
+    reviewFilterActions,
+  )
   const reviewSelection = checkOption(reviewFilterActions)
+  const reviewOnly = button(reviewFilterActions, 'review_only_matches', () => {
+    if (!armed || reviewOnly.hidden || pending || composing || replacementEditor) return
+    approved = new Set(
+      reviewEntries.map(({ match }) => match).filter((match) => changesOccurrence(match)),
+    )
+    refreshReview(reviewStart)
+    updateControls()
+    const target = reviewSelection.label.hidden ? reviewFilter.control : reviewSelection.input
+    target.focus({ preventScroll: true })
+  })
   const reviewClear = button(reviewFilterActions, 'review_clear_filter', () => {
     resetReviewFilters()
     refreshReview(0)
@@ -795,6 +1025,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   const selected = new Set<PageTextMatch>()
   let picking = false
   let pickOptionsOpen = false
+  let compactOptionsOpen = opts.resume?.compactOptionsOpen ?? false
   let dropped = 0
   let reviewDropped = 0
   let armed: 'all' | 'selected' | undefined
@@ -809,6 +1040,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   let reviewStart = 0
   let reviewOptionsOpen = false
   let reviewEntries: { match: PageTextMatch; at: number }[] = []
+  let chapterJumpEntries: readonly (PageTextMatch | { match: PageTextMatch })[] | undefined
   let composing: HTMLElement | null = null
   let reported = 0
   let reportKind: 'replaced' | 'deleted' | 'changed' = 'replaced'
@@ -825,16 +1057,35 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   let lastQuery = query.input.value
   let lastMatchCase = matchCase.input.checked
   let lastWholeWord = wholeWord.input.checked
+  let lastFoldWidth = foldWidth.input.checked
   function deviceName(device: ResponsiveDevice) {
     return uiText(i18n, `device.${device}`, t(device))
   }
-  function searchDevices(): readonly ResponsiveDevice[] | undefined {
-    const scope = deviceControl.value as PageTextDeviceScope
-    if (scope === 'current') return
-    return scope === 'all' ? pageDevices : [scope]
+  function targetDevice(value: string) {
+    return pageDevices.find((device) => value === device || value === `${device}-only`)
+  }
+  function deviceScopeName(value: string) {
+    const device = targetDevice(value)
+    if (!device) return t('review_device_shared')
+    const name = deviceName(device)
+    return value === device ? name : t('review_device_only').replace('{device}', () => name)
+  }
+  function searchDeviceOptions() {
+    const scope = deviceControl.value
+    const device = pageDevices.find((item) => item === scope)
+    const exactVisibility = pageTextExactVisibilityScopes.find((item) => item === scope)
+    return {
+      device: opts.device,
+      devices: scope === 'all' ? pageDevices : device ? [device] : undefined,
+      exactVisibility,
+    }
   }
   function selectedKind() {
     return pageTextKinds.find((kind) => kind === textFilter.control.value)
+  }
+  function selectedLockStatus(): PageTextLockStatus | undefined {
+    const value = lockFilter.control.value
+    if (value === 'unlocked' || value === 'locked') return value
   }
   function browsingHighlights() {
     return highlightedOnly.input.checked && !query.input.value
@@ -844,12 +1095,14 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       matchCase: matchCase.input.checked,
       preserveCase: preserveCase.input.checked,
       wholeWord: wholeWord.input.checked,
+      foldWidth: foldWidth.input.checked,
       textKind: selectedKind(),
+      lockStatus: selectedLockStatus(),
       highlightedOnly: highlightedOnly.input.checked,
       richText: opts.richText,
-      device: opts.device,
-      devices: searchDevices(),
+      ...searchDeviceOptions(),
       scopeId,
+      chapterId: chapterScope ? chapterId : undefined,
     }
   }
   function formatPosition(position: string) {
@@ -891,7 +1144,25 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     wholePage.value = ''
     const choices = doc.createDocumentFragment()
     choices.append(wholePage)
+    let chapterOption: HTMLOptionElement | undefined
+    if (chapterId) {
+      const sectionTitle = samePage
+        ? indexLayerSections(tree, opts.richText).headingTitles.get(chapterId)
+        : undefined
+      if (chapterScope && !sectionTitle) scopeUnavailable = true
+      if (sectionTitle || chapterScope) {
+        chapterOption = doc.createElement('option')
+        chapterOption.value = chapterId
+        chapterOption.dataset.pageTextChapter = ''
+        chapterOption.textContent = sectionTitle
+          ? t('scope_chapter').replace('{chapter}', () => sectionTitle)
+          : t('scope_unavailable')
+        chapterOption.disabled = !sectionTitle
+        choices.append(chapterOption)
+      }
+    }
     for (const [id, label] of labels) {
+      if (id === chapterOption?.value) continue
       if (id === scopeId && scopeUnavailable) continue
       const option = doc.createElement('option')
       option.value = id
@@ -906,8 +1177,9 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       choices.append(missing)
     }
     scopeControl.replaceChildren(choices)
-    scopeControl.value = scopeId ?? ''
-    scopeLabel.hidden = !labels.size && !scopeId
+    if (chapterScope && chapterOption) chapterOption.selected = true
+    else scopeControl.value = scopeId ?? ''
+    scopeLabel.hidden = !labels.size && !scopeId && !chapterOption
   }
   function replacementFor(match: PageTextMatch) {
     return pageTextReplacement(
@@ -1060,17 +1332,29 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   }
   function resetReviewFilters() {
     reviewFilter.control.value = 'all'
+    reviewDevice.control.value = 'all'
     reviewQuery.value = ''
   }
   function reviewNarrowed() {
-    return reviewFilter.control.value !== 'all' || !!normalizeSearchText(reviewQuery.value)
+    return (
+      reviewFilter.control.value !== 'all' ||
+      reviewDevice.control.value !== 'all' ||
+      !!normalizeSearchText(reviewQuery.value)
+    )
   }
   function collectReviewEntries() {
     const filter = reviewFilter.control.value
+    const scope = reviewDevice.control.value
+    const device = targetDevice(scope)
+    const exactVisibility = pageTextExactVisibilityScopes.find((item) => item === scope)
     const query = normalizeSearchText(reviewQuery.value)
     const words = query ? query.split(' ') : []
     reviewEntries = []
     for (const [at, match] of planned.entries()) {
+      const visibleOn = match.visibleOn ?? []
+      if (exactVisibility) {
+        if (!matchesPageTextExactVisibility(visibleOn, exactVisibility)) continue
+      } else if (device && !visibleOn.includes(device)) continue
       if (filter === 'custom' && !customReplacements.has(match)) continue
       if (filter === 'included' || filter === 'skipped') {
         const included = approved.has(match) && changesOccurrence(match)
@@ -1086,7 +1370,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       reviewEntries.push({ match, at })
     }
   }
-  function updateReviewSelection() {
+  function updateReviewSelection(approvedCount = changesToApply().changes.size) {
     let eligible = 0
     let included = 0
     if (armed && reviewOptionsOpen) {
@@ -1100,6 +1384,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     reviewSelection.input.checked = eligible > 0 && included === eligible
     reviewSelection.input.indeterminate = included > 0 && included < eligible
     reviewSelection.caption.data = t('review_check_matches', eligible)
+    reviewOnly.hidden = !eligible || approvedCount <= included
     reviewFilterActions.hidden = !eligible && reviewClear.hidden
   }
   function reviewFallback() {
@@ -1145,10 +1430,19 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       const name = part(doc.createElement('span'), 'name')
       name.textContent = match.name
       const path = locationOf(match)
-      if (path) {
-        name.append(locationLabel(path))
-        check.setAttribute('aria-description', path)
+      if (path) name.append(locationLabel(path))
+      let deviceCaption: string | undefined
+      if (deviceControl.value === 'all' && match.visibleOn) {
+        deviceCaption =
+          match.visibleOn.length === pageDevices.length
+            ? t('review_device_shared')
+            : match.visibleOn.map(deviceName).join(' / ')
+        const devices = part(doc.createElement('span'), 'review-match-devices')
+        devices.textContent = deviceCaption
+        name.append(devices)
       }
+      const description = [path, deviceCaption].filter(Boolean).join(' · ')
+      if (description) check.setAttribute('aria-description', description)
       choice.append(check, name)
       const header = part(doc.createElement('div'), 'review-head')
       const tools = part(doc.createElement('div'), 'review-tools')
@@ -1288,6 +1582,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     const box = contextText.getBoundingClientRect()
     if (mark.top < box.top || mark.bottom > box.bottom)
       contextText.scrollTop += mark.top - box.top - box.height / 3
+    currentOccurrence.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }
   function renderContext(active: PageTextMatch | undefined) {
     contextToggle.textContent = t(contextOpen ? 'close_context' : 'open_context')
@@ -1323,6 +1618,39 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     afterOccurrence.data = active.content.slice(active.end)
     showOccurrence()
   }
+  function renderChapterJump() {
+    const entries = armed ? reviewEntries : matches
+    if (chapterJumpEntries === entries) return
+    chapterJumpEntries = entries
+    const groups = new Map<string | undefined, { first: number; count: number }>()
+    entries.forEach((entry, at) => {
+      const match = 'match' in entry ? entry.match : entry
+      const id = locations?.chapterFor(match.nodeId)
+      const group = groups.get(id)
+      if (group) group.count++
+      else groups.set(id, { first: at, count: 1 })
+    })
+    chapterJump.hidden = groups.size < 2
+    if (chapterJump.hidden) {
+      chapterJump.replaceChildren(chapterPrompt)
+      return
+    }
+    const choices = Array.from(groups, ([id, { first, count }]) => {
+      const option = doc.createElement('option')
+      const chapter = id ? locations?.chapter(id, formatPosition) : undefined
+      option.value = String(first)
+      option.textContent = [
+        chapter?.name ?? t('outside_chapters'),
+        chapter?.path,
+        t(count === 1 ? 'chapter_match_one' : 'chapter_match_count', count),
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      return option
+    })
+    chapterJump.replaceChildren(chapterPrompt, ...choices)
+    chapterJump.selectedIndex = 0
+  }
   function updateControls() {
     const active = matches[index]
     const browsing = browsingHighlights()
@@ -1357,7 +1685,10 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       )
     const textKind = selectedKind()
     if (armed && textKind) pieces.push(t('textKind') + ' · ' + t(textKind))
+    if (armed && pageTextExactVisibilityScopes.some((item) => item === deviceControl.value))
+      pieces.push(deviceScopeName(deviceControl.value))
     if (armed && highlightedOnly.input.checked) pieces.push(t('highlighted_only'))
+    if (armed && foldWidth.input.checked) pieces.push(t('fold_width'))
     if (armed && preserveCase.input.checked && replacement.input.value)
       pieces.push(t('preserve_case'))
     if (reachedBoundary) pieces.unshift(t(reachedBoundary))
@@ -1386,6 +1717,23 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     toggle.setAttribute('aria-pressed', String(picking))
     searchOptions.hidden = !picking || !!armed
     searchOptions.setAttribute('aria-expanded', String(pickOptionsOpen && !armed))
+    compactOptions.hidden = picking || !!armed
+    compactOptions.setAttribute('aria-expanded', String(compactOptionsOpen))
+    dialog.toggleAttribute('data-picking', picking)
+    dialog.toggleAttribute('data-compact-options', compactOptionsOpen)
+    const activeOptions = [
+      deviceControl.value !== 'current',
+      !!textKind,
+      !!selectedLockStatus(),
+      matchCase.input.checked,
+      wholeWord.input.checked,
+      foldWidth.input.checked,
+      highlightedOnly.input.checked,
+      preserveCase.input.checked,
+    ].filter(Boolean).length
+    compactOptions.textContent = activeOptions
+      ? t('active_search_options', activeOptions)
+      : t('search_options')
     fieldOptions.hidden = flags.hidden = picking && (!pickOptionsOpen || !!armed)
     back.hidden = confirm.hidden = !armed
     confirm.disabled = !approvedCount
@@ -1404,8 +1752,9 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     reviewFilterToggle.hidden = !armed
     reviewFilterToggle.setAttribute('aria-expanded', String(!!armed && reviewOptionsOpen))
     reviewFilters.hidden = !armed || !reviewOptionsOpen
+    reviewDevice.label.hidden = deviceControl.value !== 'all'
     reviewClear.hidden = !reviewNarrowed()
-    updateReviewSelection()
+    updateReviewSelection(approvedCount)
     review.hidden = !armed || !reviewEntries.length
     reviewEmpty.hidden = !armed || !!reviewEntries.length
     if (!armed && planned.length) {
@@ -1430,6 +1779,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     }
     renderPickGroup(active)
     renderContext(active)
+    renderChapterJump()
   }
   function renderResults(force = false) {
     if (picking) {
@@ -1519,7 +1869,6 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     if (contextOpen && !contextPanel.hidden) {
       contextText.focus({ preventScroll: true })
       showOccurrence()
-      contextText.scrollIntoView?.({ block: 'nearest' })
     } else if (matches.length) {
       list.focus({ preventScroll: true })
       list.children[index - start]?.scrollIntoView?.({ block: 'nearest' })
@@ -1635,11 +1984,19 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
         matchCase: matchCase.input.checked,
         ...(preserveCase.input.checked && { preserveCase: true }),
         wholeWord: wholeWord.input.checked,
+        foldWidth: foldWidth.input.checked,
         textKind: selectedKind(),
+        lockStatus: selectedLockStatus(),
         ...(highlightedOnly.input.checked && { highlightedOnly: true }),
+        ...(compactOptionsOpen && { compactOptionsOpen: true }),
         deviceScope: deviceControl.value as PageTextDeviceScope,
         scope: scopeSource
-          ? { rootId: scopeRootId, sourceId: scopeSource, containerId: scopeId }
+          ? {
+              rootId: scopeRootId,
+              sourceId: scopeSource,
+              containerId: scopeId,
+              chapterId: chapterScope ? chapterId : undefined,
+            }
           : undefined,
       },
       matches,
@@ -1660,26 +2017,44 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       optionsOpen: reviewOptionsOpen,
       filter: reviewFilter.control.value as ReviewView,
       filterQuery: reviewQuery.value,
+      filterDevice: reviewDevice.control.value as ReviewDevice,
       entries: planned.map((match) => ({
         match,
         included: approved.has(match),
         replacement: customReplacements.get(match),
       })),
     }
+    const device = targetDevice(reviewDevice.control.value)
+    const reviewedPoint = { ...point, review }
+    const indices = new Map(matches.map((entry, index) => [entry, index]))
+    const scan = createVisitScan(
+      engine,
+      options(),
+      matches,
+      reviewedPoint,
+      reviewEntries.map(({ match, at }) => ({ index: indices.get(match)!, reviewIndex: at })),
+    )
     close()
-    visit(match, { ...point, review })
+    visit(match, reviewedPoint, device, scan)
   }
 
   function restoreReview(draft: PageTextReviewResume) {
     const current = new Map(matches.map((match) => [occurrenceKey(match), match]))
+    const content = new Map(matches.map(({ nodeId, content }) => [nodeId, content]))
     let focus: number | undefined
     picking = draft.mode === 'selected' && matches.length > 0
     preferChapter = draft.preferChapter
     pickOptionsOpen = draft.pickOptionsOpen
     for (const [savedIndex, entry] of draft.entries.entries()) {
-      const key = occurrenceKey(entry.match)
+      const anchor = pageTextMatchAfterReviewEdits(
+        entry.match,
+        content.get(entry.match.nodeId),
+        draft.edits,
+      )
+      if (!anchor) continue
+      const key = occurrenceKey(anchor)
       const match = current.get(key)
-      if (!match || match.content !== entry.match.content || !canReplace(match)) continue
+      if (!match || match.content !== anchor.content || !canReplace(match)) continue
       current.delete(key)
       if (focus === undefined && savedIndex >= draft.focusIndex) focus = planned.length
       planned.push(match)
@@ -1697,6 +2072,12 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     reviewOptionsOpen = draft.optionsOpen ?? false
     reviewFilter.control.value =
       draft.filter && reviewViews.includes(draft.filter) ? draft.filter : 'all'
+    reviewDevice.control.value =
+      deviceControl.value === 'all' &&
+      draft.filterDevice &&
+      reviewDevices.includes(draft.filterDevice)
+        ? draft.filterDevice
+        : 'all'
     reviewQuery.value = draft.filterQuery ?? ''
     collectReviewEntries()
     const offset = reviewEntries.findIndex((entry) => entry.at >= at)
@@ -1713,8 +2094,9 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     const hit = matches[index]
     if (!hit || pending || composing) return
     const point = opts.onVisitMatch && captureResult()
+    const scan = point && createVisitScan(engine, options(), matches, point)
     close()
-    if (point && opts.onVisitMatch) opts.onVisitMatch(hit, point)
+    if (point && opts.onVisitMatch) opts.onVisitMatch(hit, point, undefined, scan)
     else if (opts.onReveal) {
       if (hit.visibleOn)
         opts.onReveal(hit.nodeId, pageTextMatchDevice(hit, opts.device ?? 'desktop'))
@@ -1737,7 +2119,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
         {
           engine,
           rootId: scopeRootId,
-          readOptions: { device: opts.device, devices: searchDevices(), richText: opts.richText },
+          readOptions: { ...searchDeviceOptions(), richText: opts.richText },
           onResume: opts.onResume,
           onEditMatch: opts.onEditMatch,
           canEditMatch: opts.canEditMatch,
@@ -1783,26 +2165,41 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       if (value === 'current') {
         option.textContent = t('currentDevice') + ' · ' + deviceName(opts.device ?? 'desktop')
       } else {
-        option.textContent = value === 'all' ? t('allDevices') : deviceName(value)
+        option.textContent = value === 'all' ? t('allDevices') : deviceScopeName(value)
       }
     }
     textFilter.caption.textContent = t('textKind')
     for (const { option, value } of textFilter.choices)
       option.textContent = t(value === 'all' ? 'allText' : value)
+    lockFilter.caption.textContent = t('lockStatus')
+    for (const { option, value } of lockFilter.choices)
+      option.textContent = t(
+        value === 'all' ? 'allLocks' : value === 'unlocked' ? 'unlockedOnly' : 'lockedOnly',
+      )
     renderScope(engine.getTree(), true)
     matchCase.caption.data = t('match_case')
     wholeWord.caption.data = t('whole_word')
+    foldWidth.caption.data = t('fold_width')
+    foldWidth.label.title = t('fold_width_hint')
+    foldWidth.input.setAttribute('aria-description', foldWidth.label.title)
     highlightedOnly.caption.data = t('highlighted_only')
     preserveCase.caption.data = t('preserve_case')
     reviewFilterToggle.textContent = t('review_filter')
     reviewQueryCaption.data = t('review_query')
     reviewFilter.caption.textContent = t('review_view')
+    reviewDevice.caption.textContent = t('review_device')
     reviewClear.textContent = t('review_clear_filter')
+    reviewOnly.textContent = t('review_only_matches')
     reviewEmpty.textContent = t('review_empty')
     for (const { option, value } of reviewFilter.choices)
       option.textContent = t(`review_view_${value}`)
+    for (const { option, value } of reviewDevice.choices)
+      option.textContent = value === 'all' ? t('review_device_any') : deviceScopeName(value)
     list.setAttribute('aria-label', t('list'))
     review.setAttribute('aria-label', t('review'))
+    chapterPrompt.textContent = t('jump_chapter')
+    chapterJump.setAttribute('aria-label', chapterPrompt.textContent)
+    chapterJumpEntries = undefined
     contextText.setAttribute('aria-label', t('source_context'))
     previousOccurrence.title = t('previous_occurrence')
     nextOccurrence.title = t('next_occurrence')
@@ -1838,6 +2235,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       const queryChanged =
         lastQuery !== query.input.value || lastMatchCase !== matchCase.input.checked
       const boundaryChanged = lastWholeWord !== wholeWord.input.checked
+      const widthChanged = lastFoldWidth !== foldWidth.input.checked
       if (queryChanged) {
         lastQuery = query.input.value
         lastMatchCase = matchCase.input.checked
@@ -1847,7 +2245,11 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
         lastWholeWord = wholeWord.input.checked
         opts.onWholeWordChange?.(lastWholeWord)
       }
-      if (queryChanged || boundaryChanged) search()
+      if (widthChanged) {
+        lastFoldWidth = foldWidth.input.checked
+        opts.onFoldWidthChange?.(lastFoldWidth)
+      }
+      if (queryChanged || boundaryChanged || widthChanged) search()
     }
   }
   for (const input of [query.input, replacement.input]) {
@@ -1874,7 +2276,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       { signal },
     )
   }
-  for (const { input } of [matchCase, wholeWord, preserveCase])
+  for (const { input } of [matchCase, wholeWord, foldWidth, preserveCase])
     input.addEventListener('change', () => updateInput(input), { signal })
   function applyReviewFilters() {
     if (!armed) return
@@ -1891,6 +2293,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   )
   reviewQuery.addEventListener('compositionend', applyReviewFilters, { signal })
   reviewFilter.control.addEventListener('change', applyReviewFilters, { signal })
+  reviewDevice.control.addEventListener('change', applyReviewFilters, { signal })
   reviewSelection.input.addEventListener(
     'change',
     () => {
@@ -1912,7 +2315,9 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   scopeControl.addEventListener(
     'change',
     () => {
-      scopeId = scopeControl.value || undefined
+      chapterScope =
+        scopeControl.selectedOptions[0]?.hasAttribute('data-page-text-chapter') === true
+      scopeId = chapterScope ? undefined : scopeControl.value || undefined
       scopeUnavailable = false
       reported = 0
       editUnavailable = false
@@ -1922,7 +2327,12 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     },
     { signal },
   )
-  for (const control of [deviceControl, textFilter.control, highlightedOnly.input]) {
+  for (const control of [
+    deviceControl,
+    textFilter.control,
+    lockFilter.control,
+    highlightedOnly.input,
+  ]) {
     control.addEventListener(
       'change',
       () => {
@@ -1939,6 +2349,26 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     () => {
       preferChapter = groupScope.control.value === 'chapter'
       renderPickGroup(matches[index])
+    },
+    { signal },
+  )
+  chapterJump.addEventListener(
+    'change',
+    () => {
+      const value = chapterJump.value
+      chapterJump.selectedIndex = 0
+      if (!value || pending || composing || replacementEditor) return
+      const at = Number(value)
+      if (!armed) {
+        select(at)
+        return
+      }
+      const target = reviewEntries[at]
+      if (!target) return
+      renderReview(Math.floor(at / pageSize) * pageSize)
+      updateControls()
+      const control = review.querySelector<HTMLButtonElement>(`[data-review-edit="${target.at}"]`)
+      ;(control ?? review).focus()
     },
     { signal },
   )

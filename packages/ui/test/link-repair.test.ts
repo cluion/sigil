@@ -162,6 +162,27 @@ describe('修復頁內連結', () => {
     expect(engine.getTree()).toBe(before)
   })
 
+  it('只改指已選且可編輯的來源至有效的跨頁網址', () => {
+    const engine = engineWith(first, { ...second, locked: true }, heading)
+    const before = engine.getTree()
+    const group = inspectLinkRepairs(before).groups[0]!
+    const choice = { mode: 'page', href: '/workshops?day=2#arrival' } as const
+    const sourceIds = new Set(['first'])
+    expect(applyLinkRepair(engine, group, choice)).toBe('unavailable')
+    expect(
+      applyLinkRepair(engine, group, { ...choice, href: '//site.example' }, { sourceIds }),
+    ).toBe('unavailable')
+    expect(engine.getTree()).toBe(before)
+    expect(applyLinkRepair(engine, group, choice, { sourceIds })).toBe('applied')
+    expect(engine.getTree().children?.[0]?.attributes).toEqual({
+      HREF: choice.href,
+      target: '_blank',
+    })
+    expect(engine.getTree().children?.slice(1)).toEqual(before.children?.slice(1))
+    engine.undo()
+    expect(engine.getTree()).toBe(before)
+  })
+
   it('只改指選取的來源，避開未修復來源的舊錨點並可一次復原', () => {
     const engine = engineWith(
       { ...link('desktop', '#old-schedule'), locked: true, hiddenOn: ['mobile', 'tablet'] },

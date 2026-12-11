@@ -5,6 +5,7 @@ import {
   pageImageLocationVariants,
   type PageImageLocation,
   type PageImageLocationPreview,
+  type PageImageLocationResume,
   type PreparePageImageLocation,
 } from './page-images.js'
 
@@ -159,8 +160,23 @@ export function createMediaUsageList(
   }
   function revealLocation(index?: number) {
     const destination = destinationAt(index)
-    if (destination) destination.reveal()
-    else if (previewing) showPreviewFailure()
+    if (destination) {
+      const match = matches.findIndex((entry) => entry.index === index)
+      destination.reveal({
+        query: search.value,
+        offset: match < 0 ? offset : Math.floor(match / pageSize) * pageSize,
+        sequence: matches.flatMap(({ item }, position) =>
+          item.componentId
+            ? [
+                {
+                  componentId: item.componentId,
+                  offset: Math.floor(position / pageSize) * pageSize,
+                },
+              ]
+            : [],
+        ),
+      })
+    } else if (previewing) showPreviewFailure()
     else status.textContent = t('unavailable')
   }
   function adjacentPreview(delta: -1 | 1) {
@@ -352,7 +368,7 @@ export function createMediaUsageList(
     list.setAttribute('aria-label', label)
     search.setAttribute('aria-label', t('search'))
     search.placeholder = t('search')
-    search.hidden = locations.length <= pageSize
+    search.hidden = locations.length <= pageSize && !search.value
     previous.textContent = t('previous')
     next.textContent = t('next')
     findMatches()
@@ -389,6 +405,7 @@ export function createMediaUsageList(
   )
   return {
     el,
+    focus: () => list.focus({ preventScroll: true }),
     refresh,
     closePreview,
     set(next: readonly PageImageLocation[] | undefined) {
@@ -399,6 +416,24 @@ export function createMediaUsageList(
       search.value = ''
       list.replaceChildren()
       el.hidden = true
+    },
+    restore(point: PageImageLocationResume, componentId: string, fallback: HTMLElement) {
+      el.hidden = false
+      search.value = point.query
+      findMatches()
+      const match = matches.findIndex(({ item }) => item.componentId === componentId)
+      offset =
+        match >= 0
+          ? Math.floor(match / pageSize) * pageSize
+          : Math.min(point.offset, Math.max(0, Math.ceil(matches.length / pageSize) - 1) * pageSize)
+      refresh()
+      const index = matches[match]?.index
+      const button =
+        index === undefined
+          ? null
+          : list.querySelector<HTMLElement>(`[data-media-location="${index}"]`)
+      const focus = button ?? (!search.hidden ? search : !list.hidden ? list : fallback)
+      focus.focus()
     },
   }
 }

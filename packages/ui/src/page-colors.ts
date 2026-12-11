@@ -158,6 +158,32 @@ export function nativeColorHex(value: string): string | undefined {
   return rgbHex(ctx.getImageData(0, 0, 1, 1).data.subarray(0, 3))
 }
 
+export type PageColorSource = { node: ComponentNode; parent?: PageColorSource }
+
+/** Walk authored colors in document order using the active device's style cascade. */
+export function* pageColorUses(root: ComponentNode, device: ResponsiveDevice) {
+  const shorthands = new Map<string, string | undefined>()
+  const stack: PageColorSource[] = [{ node: root }]
+  while (stack.length) {
+    const source = stack.pop()!
+    const { node } = source
+    const style = getEffectiveStyle(node, device)
+    if (style.color) yield { source, property: 'color' as const, value: style.color.trim() }
+    const property = backgroundProperty(style)
+    let background = property ? style[property]!.trim() : undefined
+    if (property === 'background') {
+      const shorthand = background!
+      if (!shorthands.has(shorthand)) shorthands.set(shorthand, readShorthand(shorthand))
+      background = shorthands.get(shorthand)
+    }
+    if (background) yield { source, property: 'background-color' as const, value: background }
+    if (node.children) {
+      for (let i = node.children.length - 1; i >= 0; i--)
+        stack.push({ node: node.children[i]!, parent: source })
+    }
+  }
+}
+
 /** 依頁面順序收集目前裝置可複用的文字色與背景底色。 */
 export function collectPageColors(
   root: ComponentNode,
@@ -167,31 +193,14 @@ export function collectPageColors(
   const colors: string[] = []
   const keys = new Set<string>()
   const checked = new Set<string>()
-  const shorthands = new Map<string, string | undefined>()
-  function add(raw: string | undefined): void {
-    const value = raw?.trim()
-    if (!value || checked.has(value) || colors.length >= PALETTE_SIZE) return
+  for (const { value } of pageColorUses(root, device)) {
+    if (!value || checked.has(value)) continue
     checked.add(value)
     const key = reusableColorKey(value)
-    if (!key || keys.has(key) || acceptsColorValue?.(value) === false) return
+    if (!key || keys.has(key) || acceptsColorValue?.(value) === false) continue
     keys.add(key)
     colors.push(value)
-  }
-
-  const stack = [root]
-  while (stack.length && colors.length < PALETTE_SIZE) {
-    const node = stack.pop()!
-    const style = getEffectiveStyle(node, device)
-    add(style.color)
-    const property = backgroundProperty(style)
-    if (property === 'background') {
-      const shorthand = style[property]!.trim()
-      if (!shorthands.has(shorthand)) shorthands.set(shorthand, readShorthand(shorthand))
-      add(shorthands.get(shorthand))
-    } else if (property) add(style[property])
-    if (node.children && colors.length < PALETTE_SIZE) {
-      for (let i = node.children.length - 1; i >= 0; i--) stack.push(node.children[i]!)
-    }
+    if (colors.length >= PALETTE_SIZE) break
   }
   return colors
 }

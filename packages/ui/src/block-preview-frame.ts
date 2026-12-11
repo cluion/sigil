@@ -1,6 +1,8 @@
 import {
   createRenderer,
   createTypeRegistry,
+  DATA_TABLE_READER_CSS,
+  DATA_TABLE_SCROLL_HEIGHTS,
   getEffectiveStyle,
   isHiddenOnDevice,
   mobileImageFallback,
@@ -22,10 +24,11 @@ import { recalledPreviewPhoto, rememberPreviewPhoto } from './preview-photo-memo
 
 type Device = ResponsiveDevice
 export const BLOCK_PREVIEW_DEVICE_WIDTHS = { desktop: 960, tablet: 768, mobile: 375 } as const
+export const BLOCK_PREVIEW_IMAGE_LIMIT = 12
 const limit = 200
 const registry = createTypeRegistry()
 const tags = new Set(
-  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i u s mark small code blockquote cite ul ol li dl dt dd a button form fieldset legend label input textarea select optgroup option img figure figcaption details summary hr br table caption thead tbody tfoot tr td th'.split(
+  'section div article header footer main nav aside p span h1 h2 h3 h4 h5 h6 strong em b i u s mark sup sub small code blockquote cite ul ol li dl dt dd a button form fieldset legend label input textarea select optgroup option img figure figcaption details summary hr br table caption thead tbody tfoot tr td th'.split(
     ' ',
   ),
 )
@@ -82,6 +85,9 @@ export type BlockPreviewPage = Pick<SigilDoc, 'meta' | 'stylesheets'> & {
   viewportWidth?: number
   viewportDevice?: Device
   incoming?: readonly ComponentNode[]
+  /** Sources explicitly reused from the current page in a replacement preview. */
+  reusedImageSources?: readonly string[]
+  embeddedMediaOnly?: boolean
   focus?: {
     node: ComponentNode
     outline: boolean
@@ -93,7 +99,12 @@ export interface BlockPreviewContext {
   root: ComponentNode
   page: BlockPreviewPage
 }
-type PageImages = { base: string; origin: string }
+type PageImages = {
+  base: string
+  origin: string
+  reusedImageSources?: ReadonlySet<string>
+  embeddedMediaOnly?: boolean
+}
 
 // Use the static layout vocabulary of the native blocks. CSS resource functions,
 // custom properties, escapes and raw declarations never reach a live style sheet.
@@ -150,7 +161,7 @@ function canvasImages(frame?: HTMLIFrameElement) {
         loaded = decoded
       }
       const image = loaded.get(url.href)
-      if (checked.size >= 12) return
+      if (checked.size >= BLOCK_PREVIEW_IMAGE_LIMIT) return
       if (!image || (image.currentSrc || image.src) !== url.href) {
         const previous = fromPicture ? recalledPreviewPhoto(doc, url.href) : undefined
         if (previous) checked.set(url.href, previous)
@@ -183,6 +194,7 @@ function projection(
   focus?: BlockPreviewPage['focus'],
   blockIndexes?: ReadonlyMap<ComponentNode, number>,
   preserveComponentIds = false,
+  sourceIds?: Map<string, string>,
 ) {
   let count = 0,
     limited = false,
@@ -208,6 +220,7 @@ function projection(
   ): ComponentNode {
     count++
     const id = preserveComponentIds ? source.id : String(count)
+    sourceIds?.set(source.id, id)
     const attrs: Record<string, string> = {}
     const isIncoming = incoming?.has(source) === true
     if (isIncoming) attrs['data-sigil-incoming-block'] = ''
@@ -216,13 +229,23 @@ function projection(
     if (focus && focusNodes?.has(source))
       attrs['data-sigil-preview-focus'] = focus.outline ? 'outlined' : ''
     const sampleContent = inSample || isIncoming
-    const pageAssets = sampleContent ? undefined : page
+    const pageAssets = sampleContent || page?.embeddedMediaOnly ? undefined : page
     if (page) {
       for (const key of ['id', 'class', 'lang', 'dir']) {
         const value = attribute(source, key)
         if (value !== undefined) attrs[key] = value
       }
       if (source.className) attrs.class = source.className
+      if (
+        source.tagName?.toLowerCase() === 'div' &&
+        attribute(source, 'data-table-block') === 'v1'
+      ) {
+        attrs['data-table-block'] = 'v1'
+        const height = DATA_TABLE_SCROLL_HEIGHTS.find(
+          (height) => height === attribute(source, 'data-table-scroll-height'),
+        )
+        if (height) attrs['data-table-scroll-height'] = height
+      }
     }
     const raw = attribute(source, 'style') ?? ''
     const style: Record<string, string> = {}
@@ -290,11 +313,19 @@ function projection(
         ? compareImageSrcset(attribute(source, 'srcset') ?? '', pageAssets.base, pageAssets.origin)
         : ''
       const nativePicture = !!pageAssets && (pictureHasSources || !!pageSrc || !!pageSet)
+      const reusedSrc =
+        sampleContent && !page?.embeddedMediaOnly && page?.reusedImageSources?.has(src)
+          ? compareImageUrl(src, page.base, page.origin)
+          : ''
       const allowed = nativePicture
         ? undefined
         : embedded
           ? { src }
-          : imageFor(src, pictureUrl !== undefined)
+          : /^https?:\/\//i.test(reusedSrc)
+            ? { src: reusedSrc }
+            : page?.embeddedMediaOnly
+              ? undefined
+              : imageFor(src, pictureUrl !== undefined)
       if (nativePicture || allowed) {
         if (allowed) pictures.set(id, allowed)
         else {
@@ -376,9 +407,14 @@ function projection(
       attrs.tabindex = '-1'
     } else if (tag === 'details' && attribute(source, 'open') !== undefined) {
       attrs.open = ''
-    } else if (tag === 'ol') {
-      const start = attribute(source, 'start')?.trim()
-      if (start && /^-?\d+$/.test(start)) attrs.start = start
+    } else if (tag === 'ol' || tag === 'li') {
+      const key = tag === 'ol' ? 'start' : 'value'
+      const number = attribute(source, key)?.trim()
+      if (number && /^[+-]?\d+$/.test(number)) attrs[key] = number
+      if (tag === 'ol' && attribute(source, 'reversed') !== undefined) attrs.reversed = ''
+    } else if (tag === 'th') {
+      const scope = attribute(source, 'scope')?.toLowerCase()
+      if (scope === 'row' || scope === 'col') attrs.scope = scope
     }
     if (
       shown &&
@@ -461,7 +497,10 @@ export function createBlockPreviewFrame(
     batchBlocks?: readonly ComponentNode[]
     batchLocation?: { openDisclosures?: boolean; onVisibility?(visible: boolean): void }
     preserveComponentIds?: boolean
+    locateSourceComponents?: boolean
+    refreshImagesOnDeviceChange?: boolean
     keepLocatedComponentInView?: boolean
+    verticalScrollTarget?(): Element | undefined
     onComponentVisibility?(visible: boolean): void
     onReadingInteraction?(): void
   },
@@ -470,13 +509,13 @@ export function createBlockPreviewFrame(
   getViewportWidth(): number
   fitViewport(): void
   setDevice(device: Device, viewportWidth?: number): void
-  setNode(node: ComponentNode): void
+  setNode(node: ComponentNode, opts?: { refreshImages?: boolean }): void
   setReadingLink(listener?: (anchor: DeviceCompareReading | undefined) => void): void
   readAnchor(): DeviceCompareReading | undefined
   followAnchor(anchor: DeviceCompareReading): boolean
   readPosition(): BlockPreviewPosition | undefined
   restorePosition(position: BlockPreviewPosition): void
-  locateComponent?(id: string): void
+  locateComponent?(id?: string): boolean
   locateBatchBlock?(index: number, reveal?: boolean): boolean
   readBatchBlockVisibility?(): ReadonlyMap<number, boolean>
   destroy(): void
@@ -514,7 +553,7 @@ export function createBlockPreviewFrame(
   let destroyed = false
   const renderer = createRenderer()
   const mountedImages = new Map<string, { element: HTMLImageElement; photo: PreviewImage }>()
-  const imageFor = canvasImages(opts.canvasFrame)
+  let imageFor = canvasImages(opts.canvasFrame)
   const win = doc.defaultView
   let scale = 1
   let componentCount = 0
@@ -530,6 +569,10 @@ export function createBlockPreviewFrame(
   let selectedComponent: string | undefined
   let markedComponent: HTMLElement | undefined
   let locatedScrollTop: number | undefined
+  const sourceIds =
+    opts.locateSourceComponents && !opts.preserveComponentIds
+      ? new Map<string, string>()
+      : undefined
   const locationObserver =
     opts.keepLocatedComponentInView && win?.ResizeObserver
       ? new win.ResizeObserver(keepLocationInView)
@@ -537,6 +580,8 @@ export function createBlockPreviewFrame(
   const pageImages = opts.page && {
     base: opts.canvasFrame?.contentDocument?.baseURI ?? doc.baseURI,
     origin: doc.location.origin,
+    reusedImageSources: opts.page.reusedImageSources && new Set(opts.page.reusedImageSources),
+    embeddedMediaOnly: opts.page.embeddedMediaOnly,
   }
   function label(key: Caption) {
     const locale =
@@ -710,15 +755,19 @@ export function createBlockPreviewFrame(
     }
   }
 
-  function locateComponent(id: string) {
-    if (destroyed) return
+  function locateComponent(id?: string) {
+    if (destroyed) return false
     selectedComponent = id
     locationObserver?.disconnect()
     locatedScrollTop = undefined
     markedComponent?.removeAttribute('data-sigil-preview-current')
-    const target = frame.contentDocument?.querySelector<HTMLElement>(
-      `[data-sigil-id="${CSS.escape(id)}"]`,
-    )
+    const renderedId = id === undefined || !sourceIds ? id : sourceIds.get(id)
+    const target =
+      renderedId === undefined
+        ? undefined
+        : frame.contentDocument?.querySelector<HTMLElement>(
+            `[data-sigil-id="${CSS.escape(renderedId)}"]`,
+          )
     if (target) openCanvasDisclosures(target)
     markedComponent = target && visibleTarget(target) ? target : undefined
     if (markedComponent) {
@@ -733,6 +782,7 @@ export function createBlockPreviewFrame(
       }
     }
     opts.onComponentVisibility?.(!!markedComponent)
+    return !!markedComponent
   }
 
   function readBatchBlockVisibility() {
@@ -752,8 +802,9 @@ export function createBlockPreviewFrame(
     return result
   }
 
-  function render() {
+  function render(refreshImages = false) {
     if (destroyed) return
+    if (refreshImages) imageFor = canvasImages(opts.canvasFrame)
     frame.title = label(opts.page ? 'page' : device)
     view.setAttribute('aria-label', label('scroll'))
     const inner = frame.contentDocument
@@ -773,9 +824,12 @@ export function createBlockPreviewFrame(
       // Firefox resolves a meta policy's 'self' against about:blank in this frame.
       const origin = doc.location.origin
       const imageOrigin = /^https?:\/\/[a-z\d.:[\]-]+$/i.test(origin) ? origin : "'self'"
-      policy.content = `default-src 'none'; img-src ${imageOrigin} data:${opts.page ? ' blob:' : ''}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`
+      const imageSources = opts.page?.embeddedMediaOnly
+        ? 'data:'
+        : `${imageOrigin} data:${opts.page ? ' blob:' : ''}`
+      policy.content = `default-src 'none'; img-src ${imageSources}; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'`
       const sheet = inner.createElement('style')
-      sheet.textContent = frameStyle
+      sheet.textContent = opts.page ? frameStyle + DATA_TABLE_READER_CSS : frameStyle
       if (locationObserver) {
         // Use the selected location as images acquire their intrinsic sizes.
         inner.documentElement.style.overflowAnchor = 'none'
@@ -802,6 +856,7 @@ export function createBlockPreviewFrame(
       })
     }
     const focus = opts.page?.focus
+    sourceIds?.clear()
     const preview = projection(
       node,
       device,
@@ -812,8 +867,14 @@ export function createBlockPreviewFrame(
       focus,
       blockIndexes,
       opts.preserveComponentIds,
+      sourceIds,
     )
     componentCount = preview.count
+    if (refreshImages) {
+      for (const id of mountedImages.keys()) {
+        if (!preview.pictures.has(id)) mountedImages.delete(id)
+      }
+    }
     renderer.mount(preview.root, inner.body)
     // Assign the source only after adoption into the restricted frame. Keep each
     // loaded native image when switching devices to preserve decoding and CSS cropping.
@@ -882,9 +943,9 @@ export function createBlockPreviewFrame(
   win?.addEventListener('blur', frameFocus)
   if (opts.onReadingInteraction) view.addEventListener('focus', opts.onReadingInteraction)
   view.addEventListener('keydown', (event) => {
-    const target = frame.contentDocument?.scrollingElement
+    const target = opts.verticalScrollTarget?.() ?? frame.contentDocument?.scrollingElement
     if (!target || event.isComposing || event.altKey || event.metaKey || event.ctrlKey) return
-    const page = frame.clientHeight * 0.9
+    const page = Math.min(frame.clientHeight, target.clientHeight) * 0.9
     const delta: Record<string, number> = {
       ArrowUp: -40,
       ArrowDown: 40,
@@ -939,7 +1000,7 @@ export function createBlockPreviewFrame(
     readPosition,
     restorePosition,
     ...(blockIndexes && { locateBatchBlock, readBatchBlockVisibility }),
-    ...(opts.preserveComponentIds && { locateComponent }),
+    ...((opts.preserveComponentIds || opts.locateSourceComponents) && { locateComponent }),
     setDevice(next, width) {
       const deviceChanged = next !== device
       if (destroyed || (!deviceChanged && width === viewportWidth)) return
@@ -952,8 +1013,9 @@ export function createBlockPreviewFrame(
       const anchor = hasTarget ? reading?.capture(readingPort) : undefined
       device = next
       viewportWidth = width
-      if (deviceChanged) render()
-      else {
+      if (deviceChanged) {
+        render(opts.refreshImagesOnDeviceChange)
+      } else {
         size()
         if (opts.batchLocation && selectedBlock !== undefined) locateBatchBlock(selectedBlock)
         if (selectedComponent !== undefined) locateComponent(selectedComponent)
@@ -961,18 +1023,21 @@ export function createBlockPreviewFrame(
       if (position) restorePosition(position)
       else if (anchor) followAnchor(anchor)
     },
-    setNode(next) {
-      if (next === node || destroyed) return
+    setNode(next, { refreshImages = false } = {}) {
+      if (destroyed || (next === node && !refreshImages)) return
       const anchor = reading?.capture(readingPort)
       node = next
-      render()
+      render(refreshImages)
       if (anchor) followAnchor(anchor)
     },
     destroy,
   }
 }
 
-export function createBlockPreviewReadingLink(onMatch: (matched: boolean) => void) {
+export function createBlockPreviewReadingLink(
+  onMatch: (matched: boolean) => void,
+  { alignOnConnect = true } = {},
+) {
   type Frame = Pick<
     ReturnType<typeof createBlockPreviewFrame>,
     'setReadingLink' | 'readAnchor' | 'followAnchor'
@@ -1035,7 +1100,7 @@ export function createBlockPreviewReadingLink(onMatch: (matched: boolean) => voi
       matches = targetMatches
       primary.setReadingLink((anchor) => syncFrom('primary', anchor))
       secondary.setReadingLink((anchor) => syncFrom('secondary', anchor))
-      align()
+      if (alignOnConnect) align()
     },
     align,
     disconnect,

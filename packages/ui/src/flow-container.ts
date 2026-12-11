@@ -5,7 +5,7 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 
-const flowContainers = new Set([
+export const flowContainerTags = [
   'div',
   'section',
   'main',
@@ -16,7 +16,8 @@ const flowContainers = new Set([
   'nav',
   'form',
   'blockquote',
-])
+] as const
+const flowContainers = new Set<string>(flowContainerTags)
 
 /** These authored containers accept ordinary components without a special child format. */
 export function acceptsFlowComponents(

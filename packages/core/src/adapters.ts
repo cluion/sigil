@@ -13,6 +13,8 @@ export interface LinkPage {
   title: string
   url: string
   sections?: readonly { anchor: string; title: string }[]
+  /** Optional read-only snapshot for the editor's destination preview. */
+  loadPreview?(signal: AbortSignal): SigilDoc | null | Promise<SigilDoc | null>
 }
 
 export interface PageLinkCatalog {
@@ -40,6 +42,10 @@ export interface AssetItem {
  */
 export interface AssetStore {
   list(): AssetItem[] | Promise<AssetItem[]>
+  /** Browser storage scope for pinned assets with stable IDs. By default pins stay with this store instance. */
+  pinStorageKey?: string
+  /** Browser storage scope for recently chosen assets. Omit to keep recents with this store instance. */
+  recentStorageKey?: string
   upload?(file: File): AssetItem | Promise<AssetItem>
   /** Native file chooser accept value. The upload handler validates the file. */
   uploadAccept?: string

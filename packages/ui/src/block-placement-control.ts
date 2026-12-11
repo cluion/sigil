@@ -2,6 +2,31 @@ import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import type { BlockPlacementPosition } from './block-placement.js'
 import { uiText } from './i18n.js'
 
+export const compactBlockLibraryMedia = '(max-width:480px)'
+
+export const blockPlacementDisclosureStyles = `
+.sigil-blocks-placement-toggle {display:none;}
+@media ${compactBlockLibraryMedia} {
+  .sigil-blocks-placement:has(> .sigil-blocks-placement-toggle:not([hidden])) {
+    display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;
+  }
+  .sigil-blocks-placement:has(> .sigil-blocks-placement-toggle:not([hidden])) > .sigil-blocks-placement-label {
+    position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);
+  }
+  .sigil-blocks-placement > .sigil-blocks-placement-toggle:not([hidden]) {
+    display:flex;align-items:center;justify-content:space-between;gap:8px;grid-area:1 / 1;
+    min-width:0;min-height:44px;padding:6px 8px;text-align:start;overflow-wrap:anywhere;
+  }
+  .sigil-blocks-placement-toggle::after {
+    content:'';flex:none;inline-size:6px;block-size:6px;
+    border-inline-end:1.5px solid;border-block-end:1.5px solid;transform:rotate(45deg);
+  }
+  .sigil-blocks-placement-toggle[aria-expanded=true]::after {transform:rotate(225deg);}
+  .sigil-blocks-placement:has(> .sigil-blocks-placement-toggle:not([hidden])[aria-expanded=false])
+    > :is(.sigil-block-placement-control,.sigil-blocks-placement-repeat,.sigil-blocks-placement-image) {display:none;}
+}
+`
+
 const labels = {
   position: ['插入位置', 'Insertion position'],
   position_before: ['同層之前', 'Before selection'],
@@ -59,6 +84,7 @@ export function createBlockPlacementControl({
   function refresh(
     positions: readonly BlockPlacementPosition[],
     selected: BlockPlacementPosition,
+    forTarget = relativeToTarget,
   ): void {
     const label = t('position')
     if (caption.textContent !== label) caption.textContent = label
@@ -82,7 +108,7 @@ export function createBlockPlacementControl({
           ? 'position_section_end'
           : value === 'before-submit'
             ? 'position_before_submit'
-            : relativeToTarget && (value === 'before' || value === 'after')
+            : forTarget && (value === 'before' || value === 'after')
               ? `target_${value}`
               : `position_${value}`,
       )

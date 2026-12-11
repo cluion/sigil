@@ -128,11 +128,40 @@ shorthand('columns', 'column-count column-width')
 for (const type of ['content', 'items', 'self'])
   shorthand('place-' + type, 'align-' + type + ' justify-' + type)
 
+function cssPropertyName(property: string): string {
+  return property.startsWith('--')
+    ? property
+    : property.toLowerCase().replace(/^grid-(?=(?:row-|column-)?gap$)/, '')
+}
+
 export function declarationSlots(property: string): string[] {
-  if (property.startsWith('--')) return [property]
-  const key = property.toLowerCase().replace(/^grid-(?=(?:row-|column-)?gap$)/, '')
+  const key = cssPropertyName(property)
   const parts = longhands.get(key)
   return parts ? parts.flatMap(declarationSlots) : [key]
+}
+
+export function styleTransferComparisonProperties(
+  source: Style,
+  groups: ReadonlySet<StyleTransferGroup>,
+  allProperties: readonly string[] = [],
+): string[] {
+  function expand(property: string): string[] {
+    const key = cssPropertyName(property)
+    if (key === 'all')
+      return allProperties.filter(
+        (name) => !name.startsWith('--') && name !== 'direction' && name !== 'unicode-bidi',
+      )
+    const parts = longhands.get(key)
+    // Edge-overlap slots track the cascade. Only real CSS names can be measured.
+    return parts && parts.every((part) => !part.includes(':')) ? parts.flatMap(expand) : [key]
+  }
+  return [
+    ...new Set(
+      Object.keys(source)
+        .filter((key) => groups.has(styleTransferGroup(key)))
+        .flatMap(expand),
+    ),
+  ]
 }
 
 /** The caller appends the returned declarations, in order, to the target device layer. */

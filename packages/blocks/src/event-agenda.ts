@@ -1,4 +1,4 @@
-import { createId, type ComponentNode, type Style } from '@cluion/sigil-core'
+import { cloneWithNewIds, createId, type ComponentNode, type Style } from '@cluion/sigil-core'
 import type { BlockDefinition } from './index.js'
 
 export interface EventAgendaItemOptions {
@@ -120,4 +120,5 @@ export const eventAgendaBlockDef: BlockDefinition = {
   keywords: ['agenda', 'event', 'schedule', 'timeline', '工作坊', '場次', '活動行程'],
   preview: blockEventAgenda,
   create: blockEventAgenda,
+  createFromTemplate: cloneWithNewIds,
 }

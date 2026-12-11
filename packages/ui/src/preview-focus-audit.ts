@@ -1,6 +1,8 @@
-import { createId, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
+import { createId, type I18n, type ReactiveI18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import { downloadFile } from './download-file.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { focusLabelContent, focusText, openPreviewFocusFinder } from './preview-focus-finder.js'
+import { findPreviewFocusCover } from './preview-focus-obstruction.js'
 import { deviceLabel } from './style-device.js'
 
 const historyLimit = 50
@@ -48,25 +50,27 @@ const css = `
 .sigil-preview-focus-audit [aria-current='step'] .sigil-preview-focus-audit-row > :first-child {
   background:var(--audit-tint); font-weight:650;
 }
+.sigil-preview-focus-cover:not([hidden]),.sigil-preview-focus-priority:not([hidden]) {
+  display:block; padding-inline-start:8px;
+  border-inline-start:2px solid var(--sigil-color-warning,#b45309);
+  color:var(--sigil-color-text,var(--chrome-text,#172033));
+}
+.sigil-preview-focus-audit li > .sigil-preview-focus-cover { margin-block-end:6px; font-size:12px; }
 `
-
-const focusText = (value: string | null | undefined) => value?.replace(/\s+/g, ' ').trim() || ''
 
 function targetText(target: HTMLElement): string {
   const doc = target.ownerDocument
   const references = target.getAttribute('aria-labelledby')?.trim().split(/\s+/) ?? []
   const referencedText = references
     .map((id) => doc.getElementById(id))
-    .map((element) => (element?.isContentEditable ? '' : focusText(element?.textContent)))
+    .map((element) => (element?.isContentEditable ? '' : focusLabelContent(element)))
     .filter(Boolean)
     .join(' ')
   const labels = (target as HTMLInputElement).labels
-  const labelText = labels
-    ? Array.from(labels, (label) => focusText(label.textContent)).join(' ')
-    : ''
+  const labelText = labels ? Array.from(labels, focusLabelContent).filter(Boolean).join(' ') : ''
   const controlText =
     !target.isContentEditable && target.matches('a,button,summary')
-      ? focusText(target.textContent) || focusText(target.querySelector('img')?.alt)
+      ? focusLabelContent(target) || focusText(target.querySelector('img')?.alt)
       : ''
   return (
     referencedText ||
@@ -82,6 +86,8 @@ interface FocusStep {
   target: HTMLElement | string
   number: number
   text: string
+  cover?: string
+  priority?: number
 }
 
 export interface PreviewFocusAuditHistory {
@@ -90,6 +96,8 @@ export interface PreviewFocusAuditHistory {
   resumeNumber: number
   expanded: boolean
   scrollTop: number
+  finderQuery?: string
+  priorityOnly?: boolean
 }
 
 export function openPreviewFocusAudit(options: {
@@ -104,6 +112,8 @@ export function openPreviewFocusAudit(options: {
   revealTarget: (target: HTMLElement) => boolean
   findComponentTarget: (id: string) => HTMLElement | undefined
   editableTargetId: (target: HTMLElement) => string | undefined
+  canResetPriority: (target: HTMLElement) => boolean
+  resetPriority: (target: HTMLElement) => HTMLElement | undefined
   editTarget: (id: string, target: HTMLElement, history: PreviewFocusAuditHistory) => boolean
   resume?: PreviewFocusAuditHistory
   onClose: () => void
@@ -124,13 +134,25 @@ export function openPreviewFocusAudit(options: {
   frameStyle.textContent = `:where([data-sigil-preview-focus-audit]):focus { outline:3px solid #0069e0 !important; outline-offset:2px !important; }`
   const status = host.createElement('p')
   status.setAttribute('role', 'status')
+  const statusText = host.createTextNode('')
+  const statusCover = host.createElement('span')
+  statusCover.className = 'sigil-preview-focus-cover'
+  statusCover.hidden = true
+  const statusPriority = host.createElement('span')
+  statusPriority.className = 'sigil-preview-focus-priority'
+  statusPriority.hidden = true
+  status.append(statusText, statusCover, statusPriority)
   const actions = host.createElement('div')
   actions.className = 'sigil-preview-focus-audit-actions'
   const markerToggle = host.createElement('button')
   markerToggle.setAttribute('aria-keyshortcuts', 'Shift+F8')
+  const find = host.createElement('button')
+  find.setAttribute('aria-haspopup', 'dialog')
   const restart = host.createElement('button')
   const dismiss = host.createElement('button')
-  for (const button of [markerToggle, restart, dismiss]) {
+  const resetPriority = host.createElement('button')
+  resetPriority.hidden = true
+  for (const button of [markerToggle, find, resetPriority, restart, dismiss]) {
     button.type = 'button'
     button.className = 'sigil-btn'
     actions.append(button)
@@ -154,41 +176,95 @@ export function openPreviewFocusAudit(options: {
   type Visit = {
     step: FocusStep
     item: HTMLLIElement
+    cover: HTMLElement
     edit?: { button: HTMLButtonElement; name: string }
   }
   const visits: Visit[] = []
   let current: Visit | undefined
   type Notice =
-    | { kind: 'resumed'; name: string }
+    | { kind: 'resumed' | 'priorityReset'; name: string }
     | { kind: 'visited' | 'unavailable' | 'restarted' | 'downloadFailed' }
   let notice: Notice = { kind: 'visited' }
   let count = options.resume?.count ?? 0
   let markersEnabled = options.markersEnabled
   let pendingTab: KeyboardEvent | undefined
   let activeTarget: HTMLElement | undefined
+  let priorityTarget: { element: HTMLElement; value: number } | undefined
+  let activeCover: string | undefined
+  let pendingCoverCheck: number | undefined
   let clearHighlight: (() => void) | undefined
   let releaseStart: (() => void) | undefined
   let pendingResume: number | undefined
+  let finder: ReturnType<typeof openPreviewFocusFinder> | undefined
+  let finderQuery = options.resume?.finderQuery ?? ''
+  let priorityOnly = options.resume?.priorityOnly ?? false
   const controller = new AbortController()
   const capture = { capture: true, signal: controller.signal }
-  const t = (key: string, fallback: string) => uiText(i18n, `preview_focus.${key}`, fallback)
+  function t(key: string, fallback: string | readonly [string, string]) {
+    const locale =
+      (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? host.documentElement.lang
+    const text =
+      typeof fallback === 'string' ? fallback : fallback[/^en(?:-|$)/i.test(locale) ? 1 : 0]
+    return uiText(i18n, `preview_focus.${key}`, text)
+  }
+
+  function coverMessage(label: string) {
+    return t('may_be_covered', '焦點可能被 {cover} 遮住').replace('{cover}', () => label)
+  }
+
+  function priorityMessage(value: number) {
+    return t('priority', [
+      '焦點優先值 tabindex="{value}"',
+      'Focus priority tabindex="{value}"',
+    ]).replace('{value}', String(value))
+  }
+
+  function describeCover(element: Element) {
+    return (
+      focusText(element.getAttribute('aria-label')) ||
+      focusText(element.getAttribute('title')) ||
+      focusLabelContent(element.querySelector(':scope > :is(h1,h2,h3,h4,h5,h6)')) ||
+      `<${element.localName}>`
+    ).slice(0, 120)
+  }
+
+  function renderCover(label: string | undefined, element: HTMLElement) {
+    element.hidden = label === undefined
+    element.textContent = label === undefined ? '' : ` ${coverMessage(label)}`
+  }
 
   function refreshStatus() {
+    const priority = priorityTarget
+    statusPriority.hidden = !priority
+    statusPriority.textContent = priority ? ' ' + priorityMessage(priority.value) : ''
+    resetPriority.hidden = !priority || !options.canResetPriority(priority.element)
+    renderCover(
+      notice.kind === 'visited' || notice.kind === 'resumed' ? activeCover : undefined,
+      statusCover,
+    )
     switch (notice.kind) {
       case 'unavailable':
-        status.textContent = t('unavailable', '這個元件目前無法前往。你可以選擇其他紀錄。')
+        statusText.data = t('unavailable', '這個元件目前無法前往。你可以選擇其他紀錄。')
         break
       case 'resumed':
-        status.textContent = `${t('resumed', '從此處繼續')} · ${notice.name}`
+        statusText.data = `${t('resumed', '從此處繼續')} · ${notice.name}`
         break
+      case 'priorityReset': {
+        const { name } = notice
+        statusText.data = t('priority_reset', [
+          '已讓「{name}」依文件順序取得焦點。',
+          '“{name}” now follows document order.',
+        ]).replace('{name}', () => name)
+        break
+      }
       case 'restarted':
-        status.textContent = t('restarted', '原元件目前無法取得焦點。按 Tab 從頁首開始。')
+        statusText.data = t('restarted', '原元件目前無法取得焦點。按 Tab 從頁首開始。')
         break
       case 'downloadFailed':
-        status.textContent = t('download_failed', '無法下載焦點紀錄，請再試一次。')
+        statusText.data = t('download_failed', '無法下載焦點紀錄，請再試一次。')
         break
       case 'visited':
-        status.textContent = current
+        statusText.data = current
           ? `${current.step.number}. ${current.step.text}`
           : t('instructions', '按 Tab 前進，按 Shift+Tab 返回。')
         break
@@ -207,11 +283,16 @@ export function openPreviewFocusAudit(options: {
     markerToggle.textContent = t('markers', '標示焦點')
     markerToggle.title = t('markers_hint', '切換焦點標示（Shift+F8）')
     markerToggle.setAttribute('aria-pressed', String(markersEnabled))
+    find.textContent = t('finder_title', '尋找焦點元件')
+    resetPriority.textContent = t('reset_priority', ['改用文件順序', 'Use document order'])
     restart.textContent = t('restart', '從頁首重來')
     dismiss.textContent = t('close', '關閉檢查')
     summary.textContent = t('history', '最近的焦點紀錄')
     download.textContent = t('download', '下載焦點紀錄')
-    for (const visit of visits) translateEdit(visit)
+    for (const visit of visits) {
+      translateEdit(visit)
+      renderCover(visit.step.cover, visit.cover)
+    }
     refreshStatus()
   }
 
@@ -240,8 +321,29 @@ export function openPreviewFocusAudit(options: {
   }
 
   function highlight(target: HTMLElement | undefined) {
+    if (pendingCoverCheck !== undefined) view.cancelAnimationFrame(pendingCoverCheck)
+    pendingCoverCheck = undefined
     activeTarget = target
     paintHighlight()
+  }
+
+  function showFocusedTarget(target: HTMLElement, recordedVisit?: Visit) {
+    activeCover = undefined
+    priorityTarget = target.tabIndex > 0 ? { element: target, value: target.tabIndex } : undefined
+    highlight(target)
+    refreshStatus()
+    // Native Tab scrolling can finish after focusin. Sample the resulting viewport.
+    pendingCoverCheck = view.requestAnimationFrame(() => {
+      pendingCoverCheck = undefined
+      const cover = findPreviewFocusCover(target)
+      if (!cover) return
+      activeCover = describeCover(cover)
+      if (recordedVisit) {
+        recordedVisit.step.cover = activeCover
+        renderCover(activeCover, recordedVisit.cover)
+      }
+      refreshStatus()
+    })
   }
 
   function toggleMarker() {
@@ -274,11 +376,11 @@ export function openPreviewFocusAudit(options: {
     current = visit
     notice = kind === 'resumed' ? { kind, name: targetText(target) } : { kind }
     visit.item.setAttribute('aria-current', 'step')
-    highlight(target)
-    refreshStatus()
+    showFocusedTarget(target, kind === 'visited' ? visit : undefined)
   }
 
   function unavailable() {
+    priorityTarget = undefined
     notice = { kind: 'unavailable' }
     refreshStatus()
   }
@@ -295,7 +397,19 @@ export function openPreviewFocusAudit(options: {
           .replace('{total}', String(count)),
       )
     }
-    lines.push('', ...visits.map(({ step }) => `${step.number}. ${step.text}`), '')
+    lines.push(
+      '',
+      ...visits.map(({ step }) =>
+        [
+          `${step.number}. ${step.text}`,
+          step.priority && priorityMessage(step.priority),
+          step.cover && coverMessage(step.cover),
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      ),
+      '',
+    )
     if (
       !downloadFile(
         panel,
@@ -358,11 +472,63 @@ export function openPreviewFocusAudit(options: {
     )
   }
 
+  function findFocusTarget() {
+    if (finder) return
+    finder = openPreviewFocusFinder({
+      source: doc,
+      mount: panel,
+      trigger: find,
+      query: finderQuery,
+      priorityOnly,
+      i18n,
+      describe: targetText,
+      onClose(query, filtered) {
+        finderQuery = query
+        priorityOnly = filtered
+        finder = undefined
+      },
+      onPick(target) {
+        focusTarget(
+          target,
+          () => {
+            const previous = [...visits]
+              .reverse()
+              .find(({ step }) => resolveTarget(step) === target)
+            if (previous) markVisit(previous, 'resumed', target)
+            else {
+              current?.item.removeAttribute('aria-current')
+              current = undefined
+              notice = { kind: 'resumed', name: targetText(target) }
+              showFocusedTarget(target)
+            }
+          },
+          unavailable,
+        )
+      },
+    })
+  }
+
   function resolveTarget(step: FocusStep) {
     const target =
       typeof step.target === 'string' ? options.findComponentTarget(step.target) : step.target
     if (target?.isConnected && target.ownerDocument === doc && typeof target.focus === 'function')
       return target
+  }
+
+  function useDocumentOrder() {
+    const selected = priorityTarget
+    if (!selected || selected.element.tabIndex !== selected.value) return unavailable()
+    const target = options.resetPriority(selected.element)
+    if (!target) return unavailable()
+    find.focus({ preventScroll: true })
+    focusTarget(
+      target,
+      () => {
+        notice = { kind: 'priorityReset', name: targetText(target) }
+        showFocusedTarget(target)
+      },
+      unavailable,
+    )
   }
 
   function appendVisit(step: FocusStep) {
@@ -372,7 +538,12 @@ export function openPreviewFocusAudit(options: {
     const resume = host.createElement('button')
     resume.type = 'button'
     resume.textContent = step.text
-    const visit: Visit = { step, item }
+    const cover = host.createElement('small')
+    cover.id = `${panel.id}-cover-${step.number}`
+    cover.className = 'sigil-preview-focus-cover'
+    resume.setAttribute('aria-describedby', cover.id)
+    renderCover(step.cover, cover)
+    const visit: Visit = { step, item, cover }
     function currentTarget() {
       const target = resolveTarget(step)
       if (!target) unavailable()
@@ -398,6 +569,8 @@ export function openPreviewFocusAudit(options: {
             resumeNumber: step.number,
             expanded: history.open,
             scrollTop: panel.scrollTop,
+            finderQuery,
+            priorityOnly,
           })
         )
           unavailable()
@@ -406,7 +579,7 @@ export function openPreviewFocusAudit(options: {
       translateEdit(visit)
       row.append(edit)
     }
-    item.append(row)
+    item.append(row, cover)
     list.append(item)
     visits.push(visit)
     if (visits.length > historyLimit) visits.shift()?.item.remove()
@@ -420,8 +593,13 @@ export function openPreviewFocusAudit(options: {
     const target = event.target as HTMLElement | null
     clearPendingTab()
     highlight(undefined)
-    if (!key || typeof target?.focus !== 'function' || target === root || target === doc.body)
+    if (!key || typeof target?.focus !== 'function' || target === root || target === doc.body) {
+      if (priorityTarget) {
+        priorityTarget = undefined
+        refreshStatus()
+      }
       return
+    }
 
     const name = targetText(target)
     const id = target.getAttribute('data-sigil-id')
@@ -429,6 +607,7 @@ export function openPreviewFocusAudit(options: {
       target: id && options.findComponentTarget(id) === target ? id : target,
       number: ++count,
       text: `${key.shiftKey ? 'Shift+Tab' : 'Tab'} · ${name}`,
+      ...(target.tabIndex > 0 && { priority: target.tabIndex }),
     })
     markVisit(visit, 'visited', target)
   }
@@ -437,6 +616,8 @@ export function openPreviewFocusAudit(options: {
     cancelResume()
     clearPendingTab()
     highlight(undefined)
+    activeCover = undefined
+    priorityTarget = undefined
     current?.item.removeAttribute('aria-current')
     current = undefined
     notice = { kind: restarted ? 'restarted' : 'visited' }
@@ -471,6 +652,7 @@ export function openPreviewFocusAudit(options: {
   function close(restoreFocus = false) {
     if (controller.signal.aborted) return
     controller.abort()
+    finder?.close()
     cancelResume()
     stopLocale()
     releaseStart?.()
@@ -496,6 +678,8 @@ export function openPreviewFocusAudit(options: {
     if (event.button === 0 && doc.hasFocus()) event.preventDefault()
   })
   markerToggle.addEventListener('click', toggleMarker)
+  find.addEventListener('click', findFocusTarget)
+  resetPriority.addEventListener('click', useDocumentOrder)
   download.addEventListener('click', downloadHistory)
   restart.addEventListener('click', () => start())
   dismiss.addEventListener('click', () => close(true))

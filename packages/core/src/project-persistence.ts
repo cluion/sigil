@@ -2,6 +2,7 @@ import type { ProjectStore } from './adapters.js'
 import type { Engine, HistoryEngine } from './engine/types.js'
 import type { EditorHooks } from './hooks.js'
 import { runBeforeSave, runAfterSave, runOnSaveError } from './hooks.js'
+import { sameValue } from './engine/history.js'
 import type { SigilDoc } from './model/types.js'
 
 export interface ProjectPersistence {
@@ -32,9 +33,10 @@ export function createProjectPersistence(options: {
   const { engine, store, hooks } = options
   const history = engine as Partial<HistoryEngine>
   let savedTree = options.initiallyDirty ? undefined : engine.getTree()
-  let savedMetadata = { ...engine.toJSON().meta }
-  let savedDocument =
-    options.initialSavedDocument ?? (options.initiallyDirty ? undefined : engine.toJSON())
+  const initial = engine.toJSON()
+  let savedMetadata = { ...initial.meta }
+  let savedStylesheets = structuredClone(initial.stylesheets)
+  let savedDocument = options.initialSavedDocument ?? (options.initiallyDirty ? undefined : initial)
   if (savedDocument) savedDocument = structuredClone(savedDocument)
   let savedVersion = savedDocument ? 0 : undefined
   let savedHistoryId: number | undefined
@@ -52,7 +54,13 @@ export function createProjectPersistence(options: {
   }
 
   const unsubscribe = engine.subscribe((event) => {
-    if (event.type === 'patch' || event.type === 'tree' || event.type === 'metadata') notify()
+    if (
+      event.type === 'patch' ||
+      event.type === 'tree' ||
+      event.type === 'metadata' ||
+      event.type === 'stylesheets'
+    )
+      notify()
   })
 
   return {
@@ -76,6 +84,7 @@ export function createProjectPersistence(options: {
             // Checkpoint the submitted revision, not whatever is currently being edited.
             savedTree = submittedTree
             savedMetadata = submittedMetadata
+            savedStylesheets = snapshot.stylesheets
             savedHistoryId = submittedHistoryId
             savedDocument = structuredClone(doc)
             savedVersion = (savedVersion ?? 0) + 1
@@ -103,7 +112,7 @@ export function createProjectPersistence(options: {
     },
     isDirty() {
       if (engine.getTree() !== savedTree) return true
-      const current = engine.toJSON().meta
+      const { meta: current, stylesheets } = engine.toJSON()
       return (
         current?.seoTitle !== savedMetadata?.seoTitle ||
         current?.description !== savedMetadata?.description ||
@@ -112,7 +121,8 @@ export function createProjectPersistence(options: {
         current?.shareImageAlt !== savedMetadata?.shareImageAlt ||
         current?.icon !== savedMetadata?.icon ||
         current?.language !== savedMetadata?.language ||
-        current?.direction !== savedMetadata?.direction
+        current?.direction !== savedMetadata?.direction ||
+        !sameValue(stylesheets ?? [], savedStylesheets ?? [])
       )
     },
     getSavedHistoryId: () => savedHistoryId,

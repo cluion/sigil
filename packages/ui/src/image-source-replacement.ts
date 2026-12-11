@@ -2,10 +2,13 @@ import {
   findResponsivePictureSource,
   isEditableResponsiveImageSource,
   type ComponentNode,
+  type I18n,
+  type ReactiveI18n,
 } from '@cluion/sigil-core'
 import { documentTag, hasDocumentChildren } from './component-path.js'
 import { isOpaqueComponent } from './component-name.js'
 import { supportsImageFraming } from './image-framing.js'
+import { uiText } from './i18n.js'
 import { attribute } from './link-destination.js'
 import type { MobileImageOptions } from './mobile-image-source.js'
 import {
@@ -24,6 +27,27 @@ export type ImageSourceReplacementSlot = { variant: PageImageVariant } & (
 export type ImageSourceReplacementRow = PageImageLocation & {
   componentId: string
   sources: readonly ImageSourceReplacementSlot[]
+}
+
+const dropLabels = {
+  default: ['更換「{name}」的圖片', 'Replace image “{name}”'],
+  mobile: ['更換「{name}」的手機圖片', 'Replace mobile image “{name}”'],
+  tablet: ['更換「{name}」的平板圖片', 'Replace tablet image “{name}”'],
+} as const
+
+export function droppedImageReplacementLabel(
+  name: string,
+  source: PageImageVariant,
+  doc: Document,
+  i18n?: I18n,
+) {
+  const locale =
+    (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
+  return uiText(
+    i18n,
+    'media.drop_replace_' + source,
+    dropLabels[source][/^en(?:-|$)/i.test(locale) ? 1 : 0],
+  ).replace('{name}', () => name)
 }
 
 /** Resolve the leading source at the actual iframe width before offering a crop. */

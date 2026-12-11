@@ -23,8 +23,15 @@ export function isolatedTextContrast(
 }
 
 type Color = readonly [number, number, number, number]
+export interface TextContrastPaint {
+  ink: Color
+  foreground?: Color
+  background: Color
+  threshold: 3 | 4.5
+}
 
 const white: Color = [1, 1, 1, 1]
+const black: Color = [0, 0, 0, 1]
 const transparent: Color = [0, 0, 0, 0]
 
 function channel(token: string, divisor: number): number {
@@ -35,7 +42,7 @@ function srgb(input: string): Color | undefined {
   const value = input.toLowerCase().trim()
   if (value === 'transparent') return transparent
   if (value === 'white') return white
-  if (value === 'black') return [0, 0, 0, 1]
+  if (value === 'black') return black
   if (/^#(?:[a-f0-9]{3,4}|[a-f0-9]{6}|[a-f0-9]{8})$/.test(value)) {
     const digits =
       value.length < 6 ? [...value.slice(1)].map((c) => c + c).join('') : value.slice(1)
@@ -68,6 +75,118 @@ function over(front: Color, back: Color): Color {
 function luminance([r, g, b]: Color): number {
   const linear = (v: number) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+function luminanceRatio(a: number, b: number) {
+  return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+}
+
+function solidContrast(text: Color, fill: Color, backdrop: Color) {
+  const background = over(fill, backdrop)
+  const ink = over(text, background)
+  return { ratio: luminanceRatio(luminance(ink), luminance(background)), ink, background }
+}
+
+export function measureSolidTextContrast(
+  textColor: string,
+  backgroundColor: string,
+  backdrop: 'white' | 'black',
+) {
+  const text = srgb(textColor)
+  const fill = srgb(backgroundColor)
+  if (!text || !fill) return
+  return {
+    ...solidContrast(text, fill, backdrop === 'white' ? white : black),
+    usesBackdrop: fill[3] < 1,
+  }
+}
+
+function contrastShades([red, green, blue, alpha]: Color, passes: (shade: Color) => boolean) {
+  return [0, 255]
+    .flatMap((endpoint) => {
+      for (let step = 1; step <= 255; step++) {
+        const mix = (channel: number) =>
+          Math.round(channel * (255 - step) + (endpoint * step) / 255)
+        const r = mix(red)
+        const g = mix(green)
+        const b = mix(blue)
+        const shade: Color = [r / 255, g / 255, b / 255, alpha]
+        if (passes(shade)) {
+          const distance = (r - red * 255) ** 2 + (g - green * 255) ** 2 + (b - blue * 255) ** 2
+          return [{ shade, distance }]
+        }
+      }
+      return []
+    })
+    .sort((a, b) => a.distance - b.distance)
+    .map(({ shade }) => shade)
+}
+
+function shadeCSS([r, g, b, alpha]: Color): string {
+  const rgb = [r, g, b].map((channel) => Math.round(channel * 255))
+  return alpha < 1
+    ? `rgb(${rgb.join(' ')} / ${alpha})`
+    : '#' + rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('')
+}
+
+export function suggestBackgroundContrastColor(
+  textColor: string,
+  backgroundColor: string,
+  backdrop: 'white' | 'black',
+  threshold: TextContrastPaint['threshold'],
+) {
+  const text = srgb(textColor)
+  const fill = srgb(backgroundColor)
+  const base = backdrop === 'white' ? white : black
+  if (!text || !fill || !text[3] || solidContrast(text, fill, base).ratio >= threshold) return
+  const passes = (shade: Color) => solidContrast(text, shade, base).ratio >= threshold
+  const [closest] = contrastShades(fill, passes)
+  if (closest) return { value: shadeCSS(closest), replacesTransparency: false }
+  if (fill[3] < 1) {
+    const [red, green, blue] = fill
+    const [opaque] = contrastShades([red, green, blue, 1], passes)
+    if (opaque) return { value: shadeCSS(opaque), replacesTransparency: true }
+  }
+}
+
+export function suggestCanvasBackgroundContrastColors(
+  paints: readonly TextContrastPaint[],
+  backgroundColor: string,
+): string[] {
+  const fill = srgb(backgroundColor)
+  if (!fill || fill[3] !== 1) return []
+  const targets = paints.flatMap(({ foreground, background, threshold }) =>
+    foreground && background.every((channel, index) => channel === fill[index])
+      ? [{ foreground, threshold }]
+      : [],
+  )
+  if (!targets.length) return []
+  const shades = contrastShades(fill, (shade) =>
+    targets.every(
+      ({ foreground, threshold }) => solidContrast(foreground, shade, white).ratio >= threshold,
+    ),
+  )
+  // The isolated canvas still verifies affected layers whose backdrop differs from this fill.
+  return [...new Set([...shades.map(shadeCSS), '#000000', '#ffffff'])]
+}
+
+export function suggestTextContrastColors(paints: readonly TextContrastPaint[]) {
+  const backgrounds = new Map<number, number>()
+  let weakest: { ink: Color; score: number } | undefined
+  for (const { ink, background, threshold } of paints) {
+    const light = luminance(background)
+    backgrounds.set(light, Math.max(threshold, backgrounds.get(light) ?? 0))
+    const score = luminanceRatio(luminance(ink), light) / threshold
+    if (!weakest || score < weakest.score) weakest = { ink, score }
+  }
+  if (!weakest || weakest.score >= 1) return []
+
+  const [red, green, blue] = weakest.ink
+  const targets = Array.from(backgrounds)
+  return contrastShades([red, green, blue, 1], (shade) => {
+    const light = luminance(shade)
+    return targets.every(([bg, target]) => luminanceRatio(light, bg) >= target)
+  }).map(shadeCSS)
 }
 
 function active(value: string, initial = 'none'): boolean {
@@ -473,7 +592,10 @@ export function createTextContrastReader(doc: Document) {
     return false
   }
 
-  function measure(text: Text): TextContrastMeasurement {
+  function measure(
+    text: Text,
+    onPaint?: (paint: TextContrastPaint) => void,
+  ): TextContrastMeasurement {
     const el = text.parentElement
     if (!win || text.ownerDocument !== doc || !text.isConnected || !text.data.trim() || !el)
       return { kind: 'hidden' }
@@ -582,12 +704,11 @@ export function createTextContrastReader(doc: Document) {
     if (rects.some((rect) => overlapAt(text, rect))) return { kind: 'manual', reason: 'overlap' }
     bg = over(bg, white)
     const ink = over(foreground, bg)
-    const a = luminance(ink)
-    const b = luminance(bg)
-    const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)
+    const ratio = luminanceRatio(luminance(ink), luminance(bg))
     const px = Number.parseFloat(style.fontSize)
     const weight = style.fontWeight === 'bold' ? 700 : Number(style.fontWeight)
     const threshold = px >= 24 || (weight >= 700 && px >= (14 * 96) / 72) ? 3 : 4.5
+    onPaint?.({ ink, foreground, background: bg, threshold })
     return { kind: 'measured', ratio, threshold, paintKey: [...ink, ...bg, threshold].join(',') }
   }
   return { prepare, measure }

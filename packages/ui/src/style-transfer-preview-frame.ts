@@ -13,8 +13,12 @@ interface StylePreviewOptions {
   device: ResponsiveDevice
   viewportWidth?: number
   changes?: ReadonlyMap<string, Style>
-  styleLayers?: ReadonlyMap<string, Pick<ComponentUpdate, 'style' | 'responsiveStyles'>>
+  styleLayers?: ReadonlyMap<
+    string,
+    Pick<ComponentUpdate, 'style' | 'responsiveStyles' | 'appendStyleDeclarations'>
+  >
   draftVisibility?: ReadonlyMap<string, Pick<ComponentNode, 'hidden' | 'hiddenOn'>>
+  draftClasses?: ReadonlyMap<string, string>
   draftImageSources?: ReadonlyMap<string, CompareImageSourceChange>
   initialDraftActive?: boolean
   stylesheets?: SigilDoc['stylesheets']
@@ -39,6 +43,7 @@ export function createStyleChangesPreviewFrame(mount: HTMLElement, opts: StylePr
     draftStyles: changes,
     draftStyleLayers: opts.styleLayers,
     draftVisibility: opts.draftVisibility,
+    draftClasses: opts.draftClasses,
     draftImageSources: opts.draftImageSources,
     initialDraftActive: opts.initialDraftActive,
     stylesheets: opts.stylesheets,
@@ -65,6 +70,8 @@ export function createStyleChangesPreviewFrame(mount: HTMLElement, opts: StylePr
     setScrollLinked: preview.setScrollLinked,
     readScrollAnchor: preview.readScrollAnchor,
     followScrollAnchor: preview.followScrollAnchor,
+    capturePosition: preview.capturePosition,
+    restorePosition: preview.restorePosition,
     destroy: preview.destroy,
   }
 }

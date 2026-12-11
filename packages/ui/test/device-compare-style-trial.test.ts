@@ -94,4 +94,44 @@ describe('compared style declarations trial', () => {
       padding: '12px',
     })
   })
+
+  it('appends transferred spacing after shorthand in both the preview and the saved layer', () => {
+    const node = {
+      ...card,
+      responsiveStyles: {
+        mobile: { 'padding-left': '4px', padding: '12px', margin: '-4px' },
+      },
+    }
+    const engine = createEngine({
+      doc: { version: 1, root: { id: 'root', type: 'section', children: [node] } },
+    })
+    const initial = engine.getTree()
+    let preview: Pick<ComponentNode, 'style' | 'responsiveStyles'> | undefined
+    const trial = createComparedStyleDeclarationsTrial({
+      engine,
+      id: node.id,
+      expectedRoot: initial,
+      appendDeclarations: true,
+      supports: () => true,
+      preview: (styles) => (preview = styles),
+      onApplied() {},
+    })
+    expect(
+      trial.stageDeclarations(
+        'mobile',
+        { 'padding-left': '20px' },
+        () => Object.keys(preview?.responsiveStyles?.mobile ?? {}).at(-1) === 'padding-left',
+      ),
+    ).toBe('ok')
+    expect(engine.getTree()).toBe(initial)
+    expect(trial.apply()).toBe('ok')
+    const saved = engine.getTree().children?.[0]?.responsiveStyles?.mobile
+    expect(Object.entries(saved ?? {})).toEqual([
+      ['padding', '12px'],
+      ['margin', '-4px'],
+      ['padding-left', '20px'],
+    ])
+    engine.undo()
+    expect(engine.getTree()).toBe(initial)
+  })
 })

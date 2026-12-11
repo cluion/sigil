@@ -1,7 +1,16 @@
 import type { ComponentNode } from '@cluion/sigil-core'
 import { describe, expect, it } from 'vitest'
-import { collectPageLinkBatches, groupPageLinkOrigins } from '../src/page-link-batches.js'
-import { readWebAddress, readWebOrigin } from '../src/link-origin.js'
+import {
+  collectPageLinkBatches,
+  groupPageLinkOrigins,
+  groupPageLinkPath,
+} from '../src/page-link-batches.js'
+import {
+  readLinkPathPrefix,
+  readWebAddress,
+  readWebOrigin,
+  replaceLinkPathPrefix,
+} from '../src/link-origin.js'
 
 const address = '/workshops'
 
@@ -96,5 +105,70 @@ describe('website origins', () => {
     ]) {
       expect(readWebOrigin(text)).toBeUndefined()
     }
+  })
+})
+
+describe('URL path prefixes', () => {
+  it('matches complete path segments and keeps absolute and site-relative groups distinct', () => {
+    const root: ComponentNode = {
+      id: 'root',
+      type: 'section',
+      children: [
+        link('exact', { href: '/events/old?ref=%2F#faq' }),
+        link('descendant', { href: '/events/old/day' }),
+        link('similar', { href: '/events/older/day' }),
+        link('other-case', { href: '/events/Old/day' }),
+        link('absolute', { href: 'https://WORKSHOPS.example:443/events/old/day' }),
+        link('other-port', { href: 'https://workshops.example:8443/events/old/day' }),
+      ],
+    }
+    const batches = collectPageLinkBatches(root)
+    const relative = readLinkPathPrefix('/events/old/')!
+    const absolute = readLinkPathPrefix('https://workshops.example/events/old')!
+    expect(groupPageLinkPath(batches, relative)?.locations.map(({ id }) => id)).toEqual([
+      'exact',
+      'descendant',
+    ])
+    expect(groupPageLinkPath(batches, absolute)?.locations.map(({ id }) => id)).toEqual([
+      'absolute',
+    ])
+  })
+
+  it('preserves each raw remainder and handles Unicode equivalents and root targets', () => {
+    const source = readLinkPathPrefix('https://old.example/活動')!
+    const target = readLinkPathPrefix('https://new.example:8443/events/')!
+    const href = 'HTTPS://OLD.example:443/%e6%b4%bb%e5%8b%95/part%2F1/?from=%2f#%E6%97%A9'
+    expect(replaceLinkPathPrefix(href, source, target)).toBe(
+      'https://new.example:8443/events/part%2F1/?from=%2f#%E6%97%A9',
+    )
+    expect(replaceLinkPathPrefix(href, source, readLinkPathPrefix('/')!)).toBe(
+      '/part%2F1/?from=%2f#%E6%97%A9',
+    )
+    expect(replaceLinkPathPrefix(href, source, source)).toBe(href)
+    expect(replaceLinkPathPrefix('https://old.example/活動#schedule', source, target)).toBe(
+      'https://new.example:8443/events#schedule',
+    )
+  })
+
+  it('rejects malformed or ambiguous prefixes and cannot turn a relative path into a new authority', () => {
+    for (const value of [
+      'javascript:alert(1)',
+      '//other.example/workshops',
+      'https://user@other.example/events',
+      '/events?sort=dates',
+      '/events#today',
+      '/events/../tickets',
+      '/events/%2e%2e/tickets',
+      '/events/%',
+    ]) {
+      expect(readLinkPathPrefix(value)).toBeUndefined()
+    }
+    expect(
+      replaceLinkPathPrefix(
+        '/events//other.example/tickets',
+        readLinkPathPrefix('/events')!,
+        readLinkPathPrefix('/')!,
+      ),
+    ).toBeUndefined()
   })
 })

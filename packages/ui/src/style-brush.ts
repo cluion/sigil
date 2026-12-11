@@ -50,6 +50,7 @@ const words = {
   cancel: ['取消', 'Cancel'],
   scope: ['樣式範圍', 'Style scope'],
   all: ['全部樣式', 'All styles'],
+  declarations: ['CSS 宣告', 'CSS declarations'],
   preview: ['預覽效果', 'Preview styles'],
   previewUnavailable: ['{n} 個元件暫時無法預覽', '{n} could not be previewed'],
   locked: ['已鎖定', 'Locked'],
@@ -72,7 +73,7 @@ const css = `
 .sigil-style-brush .sigil-brush-apply {background:var(--sigil-color-accent,#4338ca);border-color:transparent;color:#fff;font-weight:600;}
 .sigil-style-brush button[aria-pressed=true] {background:var(--sigil-color-accent-soft,#eef2ff);color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
 .sigil-style-brush button:is(:disabled,[aria-disabled=true]) {opacity:.55;cursor:default;}
-.sigil-style-brush :is(button:focus-visible,label:has(input:focus-visible)) {outline:2px solid currentColor;outline-offset:-4px;}
+.sigil-style-brush :is(button:focus-visible,summary:focus-visible,label:has(input:focus-visible)) {outline:2px solid currentColor;outline-offset:-4px;}
 .sigil-style-brush button[aria-expanded]::after {content:'';display:inline-block;inline-size:.42em;block-size:.42em;margin-inline-start:.6em;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-.16em) rotate(45deg);}
 .sigil-style-brush button[aria-expanded=true]::after {transform:rotate(225deg);}
 .sigil-style-brush .sigil-brush-scope {display:flex;flex:1 0 100%;flex-wrap:wrap;align-items:center;gap:4px 8px;box-sizing:border-box;min-inline-size:0;margin:0;padding:4px;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
@@ -81,6 +82,11 @@ const css = `
 .sigil-style-brush .sigil-brush-scope label:has(:disabled) {cursor:default;}
 .sigil-style-brush .sigil-brush-scope input {flex:none;margin:0;accent-color:var(--sigil-color-accent,#4338ca);}
 .sigil-style-brush .sigil-brush-scope-count {margin-inline-start:.4em;color:var(--sigil-color-muted,#64748b);font-variant-numeric:tabular-nums;}
+.sigil-style-brush .sigil-brush-declarations {flex:1 0 100%;min-inline-size:0;border-block-start:1px solid var(--sigil-color-border,#cbd5e1);}
+.sigil-style-brush .sigil-brush-declarations summary {box-sizing:border-box;min-block-size:44px;padding:12px 6px;cursor:pointer;}
+.sigil-style-brush .sigil-brush-declarations[open] .sigil-brush-declaration-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));max-block-size:min(18dvh,8.5rem);overflow:auto;overscroll-behavior:contain;}
+.sigil-style-brush .sigil-brush-declaration-list label {display:grid;grid-template-columns:auto minmax(0,2fr) minmax(0,1fr);gap:8px;}
+.sigil-style-brush .sigil-brush-declaration-list label code:last-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--sigil-color-muted,#64748b);}
 .sigil-style-brush .sigil-brush-review {flex:1 0 100%;box-sizing:border-box;max-block-size:min(25dvh,12rem);min-inline-size:0;padding:6px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
 .sigil-style-brush .sigil-brush-review ul {display:grid;gap:4px;list-style:none;margin:0;padding:0;}
 .sigil-style-brush .sigil-brush-review li {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;}
@@ -146,7 +152,7 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   choice.className = 'sigil-brush-choice'
   const scopeToggle = doc.createElement('button')
   scopeToggle.type = 'button'
-  scopeToggle.hidden = model.groups.length < 2
+  scopeToggle.hidden = model.declarations.length < 2
   const scopeText = doc.createTextNode('')
   const scopeCount = doc.createElement('span')
   scopeCount.className = 'sigil-brush-scope-count'
@@ -164,15 +170,42 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     const label = doc.createElement('label')
     const input = doc.createElement('input')
     input.type = 'checkbox'
-    input.checked = snapshot.selected.has(group)
     const text = doc.createElement('span')
     label.append(input, text)
     scope.append(label)
-    return { group, input, text }
+    const keys = model.declarations.filter((entry) => entry.group === group).map(({ key }) => key)
+    return { group, keys, input, text }
   })
   const selectAll = doc.createElement('button')
   selectAll.type = 'button'
   scope.append(selectAll)
+  const declarations = doc.createElement('details')
+  declarations.className = 'sigil-brush-declarations'
+  const declarationsSummary = doc.createElement('summary')
+  const declarationText = doc.createTextNode('')
+  const declarationCount = doc.createElement('span')
+  declarationCount.className = 'sigil-brush-scope-count'
+  declarationsSummary.append(declarationText, declarationCount)
+  const declarationList = doc.createElement('div')
+  declarationList.className = 'sigil-brush-declaration-list'
+  const declarationControls = model.declarations.map(({ key, value }, index) => {
+    const label = doc.createElement('label')
+    const input = doc.createElement('input')
+    input.type = 'checkbox'
+    const name = doc.createElement('code')
+    name.id = scope.id + '-declaration-' + index
+    name.textContent = key
+    const authored = doc.createElement('code')
+    authored.id = name.id + '-value'
+    authored.textContent = authored.title = value
+    input.setAttribute('aria-labelledby', name.id)
+    input.setAttribute('aria-describedby', authored.id)
+    label.append(input, name, authored)
+    declarationList.append(label)
+    return { key, input }
+  })
+  declarations.append(declarationsSummary, declarationList)
+  scope.append(declarations)
   const reviewToggle = doc.createElement('button')
   reviewToggle.type = 'button'
   const review = doc.createElement('div')
@@ -288,26 +321,42 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     scopeToggle.setAttribute('aria-expanded', String(open))
   }
   function refreshScope() {
-    const selected = scopeGroups.filter(({ input }) => input.checked).length
+    const { included } = model
+    let selectedGroups = 0
     scopeText.data = t('scope')
-    scopeCount.textContent = selected + '/' + scopeGroups.length
     scope.setAttribute('aria-label', t('scope'))
     selectAll.textContent = t('all')
-    selectAll.setAttribute('aria-disabled', String(selected === scopeGroups.length))
-    for (const { group, input, text } of scopeGroups) {
+    selectAll.setAttribute('aria-disabled', String(included.size === declarationControls.length))
+    for (const { group, keys, input, text } of scopeGroups) {
+      const count = keys.filter((key) => included.has(key)).length
+      if (count) selectedGroups++
+      input.checked = count === keys.length
+      input.indeterminate = count > 0 && !input.checked
+      input.disabled = input.checked && count === included.size
       text.textContent = uiText(
         i18n,
         'style.transfer_group.' + group,
         styleTransferGroupLabels[group][language()],
       )
-      input.disabled = selected === 1 && input.checked
+    }
+    scopeCount.textContent = selectedGroups + '/' + scopeGroups.length
+    declarationText.data = t('declarations')
+    declarationCount.textContent = included.size + '/' + declarationControls.length
+    for (const { key, input } of declarationControls) {
+      input.checked = included.has(key)
+      input.disabled = input.checked && included.size === 1
     }
   }
-  function updateScope() {
+  function updateScope(keys: readonly string[], checked: boolean) {
     if (writing || !current()) return
+    const next = new Set(model.included)
+    for (const key of keys) {
+      if (checked) next.add(key)
+      else next.delete(key)
+    }
     clearLocation()
     restorePreviews()
-    model.setGroups(scopeGroups.filter(({ input }) => input.checked).map(({ group }) => group))
+    model.setDeclarations(next)
     refresh()
   }
   function refreshReview() {
@@ -559,13 +608,20 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     },
     { signal },
   )
-  scope.addEventListener('change', updateScope, { signal })
+  for (const { keys, input } of scopeGroups) {
+    input.addEventListener('change', () => updateScope(keys, input.checked), { signal })
+  }
+  for (const { key, input } of declarationControls) {
+    input.addEventListener('change', () => updateScope([key], input.checked), { signal })
+  }
   selectAll.addEventListener(
     'click',
     () => {
       if (selectAll.getAttribute('aria-disabled') === 'true') return
-      for (const { input } of scopeGroups) input.checked = true
-      updateScope()
+      updateScope(
+        declarationControls.map(({ key }) => key),
+        true,
+      )
     },
     { signal },
   )

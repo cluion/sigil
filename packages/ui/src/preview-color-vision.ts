@@ -1,6 +1,20 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { openContextMenu } from './context-menu.js'
+import type { ClippingCause } from './device-compare-clipping.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import {
+  openPreviewTextClippingDialog,
+  type PreviewClippingOptions,
+} from './preview-text-clipping-dialog.js'
+
+// WCAG 1.4.12 spacing overrides for the rendered page.
+const textSpacing = `
+@layer sigil-preview-text-spacing {
+  body, body * { line-height:1.5!important; letter-spacing:.12em!important; word-spacing:.16em!important; }
+  body :is(p,[role=paragraph]) { margin-block-end:2em!important; }
+  [data-sigil-preview-clipping] { outline:2px solid #a21caf!important; outline-offset:-2px!important; }
+}
+`
 
 // Machado, Oliveira and Fernandes (2009), severity 1.0 in linear RGB.
 // Each SVG row includes the alpha coefficient and offset. https://doi.org/10.1109/TVCG.2009.113
@@ -24,21 +38,46 @@ const matrices = {
 
 const visionModes = ['original', 'protanopia', 'deuteranopia', 'tritanopia', 'grayscale'] as const
 type ColorVision = (typeof visionModes)[number]
+export type PreviewReadingSimulation = {
+  color: ColorVision
+  spacing: boolean
+  clipping: PreviewClippingOptions
+}
+const defaultClippingOptions: PreviewClippingOptions = { compare: false, changedOnly: false }
 
 const messages = {
-  title: ['色覺模擬', 'Color vision simulation'],
-  short: ['色覺', 'Vision'],
+  title: ['閱讀模擬', 'Reading simulation'],
+  short: ['閱讀', 'Reading'],
   original: ['原始色彩', 'Original colors'],
   protanopia: ['紅色盲', 'Protanopia'],
   deuteranopia: ['綠色盲', 'Deuteranopia'],
   tritanopia: ['藍色盲', 'Tritanopia'],
   grayscale: ['灰階', 'Grayscale'],
+  spacing: ['文字間距測試', 'Text spacing test'],
+  spacing_short: ['間距', 'Spacing'],
+  spacing_on: ['套用文字間距測試', 'Apply text spacing test'],
+  spacing_off: ['還原文字間距', 'Restore text spacing'],
+  clipping: ['檢查文字裁切', 'Review clipped text'],
 } as const
 
 export function createPreviewColorVision(
   iframe: HTMLIFrameElement,
-  { trigger, beforeOpen }: { trigger: HTMLButtonElement; beforeOpen?: () => void },
+  {
+    trigger,
+    beforeOpen,
+    locateClipping,
+    editClipping,
+  }: {
+    trigger: HTMLButtonElement
+    beforeOpen?: () => void
+    locateClipping?(target: Element): boolean
+    editClipping?: {
+      canEdit(target: Element): boolean
+      open(target: Element, cause: ClippingCause): boolean
+    }
+  },
   i18n?: I18n,
+  reflow?: (update: () => void) => void,
 ) {
   const doc = iframe.ownerDocument
   const filterId = `sigil-vision-${createId()}`
@@ -46,6 +85,11 @@ export function createPreviewColorVision(
   let filters: SVGSVGElement | undefined
   let selected: ColorVision = 'original'
   let displayed: ColorVision = 'original'
+  let spacing = false
+  let spacingStyle: HTMLStyleElement | undefined
+  let clippingDialog: ReturnType<typeof openPreviewTextClippingDialog> | undefined
+  let clippingOptions = defaultClippingOptions
+  let clippingTarget: Element | undefined
   let previewing = false
   let closeMenu: ((restoreFocus?: boolean) => void) | undefined
 
@@ -90,11 +134,95 @@ export function createPreviewColorVision(
   }
 
   function renderTrigger(): void {
-    const active = selected !== 'original'
-    trigger.textContent = t(active ? selected : 'short')
-    trigger.title = active ? `${t('title')} · ${t(selected)}` : t('title')
+    const colorActive = selected !== 'original'
+    trigger.textContent = t(spacing ? 'spacing_short' : colorActive ? selected : 'short')
+    trigger.title = [t('title'), colorActive && t(selected), spacing && t('spacing')]
+      .filter(Boolean)
+      .join(' · ')
     trigger.setAttribute('aria-label', trigger.title)
-    trigger.toggleAttribute('data-active', active)
+    trigger.toggleAttribute('data-active', colorActive || spacing)
+  }
+
+  function refreshSpacing(): void {
+    const head = spacing ? iframe.contentDocument?.head : null
+    if (head && spacingStyle?.parentNode === head) return
+    clearClippingReview()
+    if (!spacing) clippingOptions = defaultClippingOptions
+    spacingStyle?.remove()
+    spacingStyle = undefined
+    if (!head) return
+    spacingStyle = head.ownerDocument.createElement('style')
+    spacingStyle.dataset.sigilPreviewTextSpacing = ''
+    spacingStyle.textContent = textSpacing
+    head.prepend(spacingStyle)
+  }
+
+  function clearClippingReview(): void {
+    clippingDialog?.close(false)
+    clippingTarget?.removeAttribute('data-sigil-preview-clipping')
+    clippingTarget = undefined
+  }
+
+  function withOriginalSpacing<T>(read: () => T): T | undefined {
+    const source = iframe.contentDocument
+    const sheet = spacingStyle?.sheet
+    if (!source?.body || spacingStyle?.parentNode !== source.head || !sheet || sheet.disabled)
+      return
+    const root = source.scrollingElement
+    const positions: { element: Element; left: number; top: number }[] = []
+    function save(element: Element) {
+      const left = element.scrollLeft
+      const top = element.scrollTop
+      if (left || top) positions.push({ element, left, top })
+    }
+    if (root) save(root)
+    if (source.body !== root) save(source.body)
+    for (const element of source.body.querySelectorAll('*')) save(element)
+
+    sheet.disabled = true
+    try {
+      return read()
+    } finally {
+      sheet.disabled = false
+      for (const { element, left, top } of positions) {
+        if (element.scrollLeft !== left || element.scrollTop !== top)
+          element.scrollTo({ left, top, behavior: 'instant' })
+      }
+    }
+  }
+
+  function reviewClipping(editedId?: string): void {
+    if (!previewing || !spacing || !locateClipping || clippingDialog) return
+    clippingDialog = openPreviewTextClippingDialog({
+      frame: iframe,
+      trigger,
+      i18n,
+      edit: editClipping,
+      editedId,
+      initial: clippingOptions,
+      withOriginalSpacing,
+      onClose: (settings) => {
+        clippingOptions = settings
+        clippingDialog = undefined
+      },
+      onLocate(target) {
+        if (!locateClipping(target)) return false
+        clearClippingReview()
+        clippingTarget = target
+        target.setAttribute('data-sigil-preview-clipping', '')
+        return true
+      },
+    })
+  }
+
+  function toggleSpacing(): void {
+    function update() {
+      spacing = !spacing
+      refreshSpacing()
+      renderTrigger()
+    }
+    if (reflow) reflow(update)
+    else update()
   }
 
   function open(): void {
@@ -110,16 +238,34 @@ export function createPreviewColorVision(
       theme: trigger.closest('.sigil-theme-dark') ? 'dark' : 'light',
       ariaLabel: t('title'),
       focusCurrentItem: true,
-      items: visionModes.map((mode) => ({
-        id: mode,
-        label: t(mode),
-        current: mode === selected,
-        run() {
-          selected = mode
-          show(mode)
-          renderTrigger()
+      items: [
+        ...visionModes.map((mode) => ({
+          id: mode,
+          label: t(mode),
+          current: mode === selected,
+          run() {
+            selected = mode
+            show(mode)
+            renderTrigger()
+          },
+        })),
+        { separator: true },
+        {
+          id: 'text-spacing',
+          label: t(spacing ? 'spacing_off' : 'spacing_on'),
+          run: toggleSpacing,
         },
-      })),
+        ...(spacing && locateClipping
+          ? [
+              {
+                id: 'text-clipping',
+                label: t('clipping'),
+                opensDialog: true,
+                run: reviewClipping,
+              },
+            ]
+          : []),
+      ],
       onPreviewItem(id) {
         show(visionModes.find((mode) => mode === id) ?? selected)
       },
@@ -147,14 +293,31 @@ export function createPreviewColorVision(
     trigger.hidden = !active
     if (!active) {
       selected = 'original'
+      spacing = false
       closeMenu?.(false)
       show(selected)
+      refreshSpacing()
       renderTrigger()
     }
   }
 
   return {
     setPreviewing,
+    refreshSpacing,
+    clearClippingReview,
+    reviewClipping,
+    read(): PreviewReadingSimulation {
+      return { color: selected, spacing, clipping: { ...clippingOptions } }
+    },
+    restore(state: PreviewReadingSimulation) {
+      if (!previewing) return
+      selected = state.color
+      spacing = state.spacing
+      clippingOptions = state.clipping
+      show(selected)
+      refreshSpacing()
+      renderTrigger()
+    },
     destroy() {
       setPreviewing(false)
       trigger.removeEventListener('click', open)

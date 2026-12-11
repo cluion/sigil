@@ -251,7 +251,7 @@ for (const studio of [true, false]) {
         t('檔案「schedule.pdf」', 'File “schedule.pdf”'),
       ])
       await expect(editButton).toBeHidden()
-      await act(report.locator('summary'))
+      await act(report.locator('summary').filter({ hasText: t('提交明細', 'Submission details') }))
       const delivery = report.getByRole('table', { name: t('提交明細', 'Submission details') })
       await expect(delivery).toContainText('Quick send')
       await expect(delivery).toContainText('/attachment-settings-test/quick')

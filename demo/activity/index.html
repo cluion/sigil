@@ -10,7 +10,16 @@
       <div class="host-trail">
         <a href="../">工程示例</a>
         <span aria-hidden="true">/</span>
-        <strong id="workspace-title">活動頁範例</strong>
+        <button
+          id="draft-switcher-trigger"
+          type="button"
+          aria-label="快速切換草稿"
+          aria-describedby="workspace-title"
+          aria-haspopup="dialog"
+          disabled
+        >
+          <strong id="workspace-title">活動頁範例</strong>
+        </button>
       </div>
       <details class="host-options">
         <summary>本機草稿</summary>
@@ -42,6 +51,9 @@
                 <button type="button" data-draft-view="recent" aria-pressed="false">
                   最近開啟
                 </button>
+                <button type="button" data-draft-view="archived" aria-pressed="false" hidden>
+                  已封存
+                </button>
               </div>
               <label id="local-draft-group-row" for="local-draft-group-filter" hidden>
                 草稿群組
@@ -68,6 +80,12 @@
               顯示更多草稿
             </button>
             <div class="local-draft-actions">
+              <button id="batch-draft-group" type="button" aria-haspopup="dialog" disabled>
+                批次分組
+              </button>
+              <button id="batch-draft-archive" type="button" aria-haspopup="dialog" disabled>
+                批次封存
+              </button>
               <button id="copy-activity" type="button" aria-haspopup="dialog" hidden>
                 另存副本
               </button>
@@ -105,10 +123,13 @@
       <div class="draft-search-review-context">
         <strong id="draft-search-review-query"></strong>
         <span id="draft-search-review-count" role="status"></span>
+        <span id="draft-search-review-device"></span>
+        <span id="draft-search-review-progress" role="status"></span>
       </div>
       <div role="group" aria-label="切換搜尋結果" class="draft-search-review-actions">
         <button type="button" data-review-previous aria-disabled="true">上一處</button>
         <button type="button" data-review-next aria-disabled="true">下一處</button>
+        <button type="button" data-review-complete aria-disabled="true">完成並繼續</button>
         <button type="button" data-review-search>回到搜尋</button>
         <button type="button" data-review-finish>結束核對</button>
       </div>
@@ -120,6 +141,8 @@
       <a id="default-draft-link" href="./" hidden>返回預設草稿</a>
     </div>
     <div class="host-feedback" id="template-status" role="status" hidden></div>
+    <div class="host-feedback" id="layer-clipboard-status" role="status" hidden></div>
+    <p class="host-feedback" id="draft-switch-status" role="status"></p>
     <main id="sigil-root" aria-label="活動頁編輯器"></main>
     <dialog
       id="activity-copy-dialog"
@@ -203,6 +226,59 @@
         <footer>
           <button id="draft-group-cancel" type="button">取消</button>
           <button class="host-copy-primary" type="submit">儲存群組</button>
+        </footer>
+      </form>
+    </dialog>
+    <dialog
+      id="draft-batch-group-dialog"
+      class="host-copy-dialog"
+      aria-labelledby="draft-batch-group-heading"
+    >
+      <form novalidate>
+        <h2 id="draft-batch-group-heading">批次分組草稿</h2>
+        <fieldset class="draft-batch-group-fields">
+          <p id="draft-batch-archive-hint" hidden></p>
+          <label for="draft-batch-group-query">搜尋這份清單</label>
+          <input id="draft-batch-group-query" type="search" autocomplete="off" />
+          <div class="draft-batch-group-tools">
+            <button id="draft-batch-group-select" type="button">選取相符草稿</button>
+            <button id="draft-batch-group-selected" type="button" aria-pressed="false">
+              只看已選
+            </button>
+            <button id="draft-batch-group-clear" type="button">取消全部選取</button>
+          </div>
+          <p id="draft-batch-group-count" role="status" aria-atomic="true"></p>
+          <ul id="draft-batch-group-items" aria-label="可分組的草稿"></ul>
+          <button
+            id="draft-batch-group-more"
+            type="button"
+            aria-controls="draft-batch-group-items"
+            hidden
+          >
+            顯示更多草稿
+          </button>
+          <label for="draft-batch-group-action">群組操作</label>
+          <select id="draft-batch-group-action">
+            <option value="assign">移至群組</option>
+            <option value="remove">移出群組</option>
+          </select>
+          <div class="host-copy-fields" id="draft-batch-group-name-fields">
+            <label for="draft-batch-group-name">群組名稱</label>
+            <input
+              id="draft-batch-group-name"
+              type="text"
+              maxlength="40"
+              autocomplete="off"
+              list="draft-batch-group-options"
+              aria-describedby="draft-batch-group-status"
+            />
+            <datalist id="draft-batch-group-options"></datalist>
+          </div>
+        </fieldset>
+        <p id="draft-batch-group-status" role="status" aria-atomic="true"></p>
+        <footer>
+          <button id="draft-batch-group-cancel" type="button">取消</button>
+          <button class="host-copy-primary" type="submit" disabled>套用分組</button>
         </footer>
       </form>
     </dialog>

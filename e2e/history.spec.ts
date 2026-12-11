@@ -1,8 +1,271 @@
 import { readFile } from 'node:fs/promises'
-import { expect, test, type Locator } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { HistoryEngine } from '@cluion/sigil-core'
 import { prepareDemo } from './demo-fixture'
+
+// The history views use scriptless preview frames that cannot run Playwright's DOM snapshots.
+test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px SDK 觸控' : 'Studio 鍵盤', () => {
+    test.use({
+      viewport: { width: touch ? 320 : 1380, height: touch ? 690 : 850 },
+      hasTouch: touch,
+    })
+
+    test('所選元件的歷程跨改名與批次修改，預覽及比較聚焦同一元件', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/')
+      const snapshot = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        const step = () => engine.getHistory().currentId
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'history-stage',
+              type: 'section',
+              name: 'Registration desk',
+              children: [
+                {
+                  id: 'morning-slot',
+                  type: 'section',
+                  name: 'Morning slot',
+                  children: [
+                    { id: 'match', name: 'Morning signup', type: 'text', content: 'Doors at ten' },
+                    {
+                      id: 'other',
+                      name: 'Morning signup',
+                      type: 'text',
+                      content: 'Doors at eight',
+                    },
+                  ],
+                },
+                { id: 'afternoon-slot', type: 'section', name: 'Afternoon slot', children: [] },
+              ],
+            },
+          ],
+        })
+        const inserted = step()
+        engine.update('other', { content: 'An unrelated signup' })
+        engine.insert(
+          'morning-slot',
+          { id: 'note', type: 'text', content: 'Outside the history scope' },
+          0,
+        )
+        engine.update('match', { name: 'Afternoon signup' })
+        const renamed = step()
+        engine.batch(() => {
+          engine.update('match', { content: 'Adjusted for rain' })
+          engine.update('other', { content: 'A separate change' })
+        })
+        const batch = step()
+        engine.move('match', 'afternoon-slot', 0)
+        const moved = step()
+        engine.update('other', { name: 'Public signup' })
+        engine.remove('afternoon-slot')
+        const removed = step()
+        engine.undo()
+        engine.select('match')
+        return {
+          inserted,
+          renamed,
+          batch,
+          moved,
+          removed,
+          doc: engine.toJSON(),
+          history: engine.getHistory(),
+        }
+      })
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const historyName = label('編輯歷程', 'Edit history')
+      await use(page.getByRole('button', { name: historyName, exact: true }))
+      const history = page.getByRole('dialog', { name: historyName, exact: true })
+      const scope = history.getByRole('checkbox', {
+        name: label(
+          '只看所選元件 · Afternoon signup',
+          'Selected component only · Afternoon signup',
+        ),
+      })
+      const rows = history.getByRole('option')
+      const row = (id: number) => history.locator(`[data-history-id="${id}"]`)
+      const search = history.getByRole('searchbox', { name: label('搜尋歷程', 'Search history') })
+      const historyButton = (name: string) => history.getByRole('button', { name, exact: true })
+      await expect(scope).not.toBeChecked()
+      await use(scope, 'Space')
+      await expect(scope).toBeChecked()
+      await expect(rows).toHaveCount(5)
+      expect(
+        await rows.evaluateAll((entries) =>
+          entries.map((entry) => Number((entry as HTMLElement).dataset.historyId)),
+        ),
+      ).toEqual([
+        snapshot.inserted,
+        snapshot.renamed,
+        snapshot.batch,
+        snapshot.moved,
+        snapshot.removed,
+      ])
+      await expect(row(snapshot.moved)).toHaveAttribute('aria-selected', 'true')
+      await expect(row(snapshot.renamed)).toContainText('Morning signup → Afternoon signup')
+      await expect(
+        historyButton(label('還原整頁至這一步', 'Restore entire page to this step')),
+      ).toBeEnabled()
+      const more = history.getByText(label('其他步驟操作', 'More step actions'), { exact: true })
+      const download = historyButton(label('下載步驟 JSON', 'Download JSON'))
+      await expect(download).toBeHidden()
+      await use(more)
+      await expect(download).toBeVisible()
+      await use(more)
+      await expect(download).toBeHidden()
+
+      await search.fill('A separate change')
+      await expect(rows).toHaveCount(0)
+      await expect(
+        history.getByRole('status').filter({
+          hasText: label('沒有相符的元件變更', 'No matching changes to this component'),
+        }),
+      ).toBeVisible()
+      await search.fill('Adjusted for rain')
+      await expect(row(snapshot.batch)).toContainText('Adjusted for rain')
+      await expect(row(snapshot.removed)).toContainText('Adjusted for rain')
+      await expect(rows).toHaveCount(2)
+      if (touch) await row(snapshot.batch).tap()
+      else await search.press('ArrowDown')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('component-history-320.png'),
+          animations: 'disabled',
+        })
+      const compare = historyButton(label('與上一步比較', 'Compare with previous step'))
+      await use(compare)
+      const comparison = page.getByRole('dialog', {
+        name: label('比較歷程步驟', 'Compare history steps'),
+      })
+      const changes = comparison.getByRole('list').getByRole('button')
+      await expect(changes).toHaveCount(1)
+      await expect(changes).toContainText('Afternoon signup')
+      await use(changes)
+      await expect(comparison.locator('dd')).toHaveText(['Doors at ten', 'Adjusted for rain'])
+      await use(
+        comparison.getByRole('button', { name: label('返回歷程', 'Back to history'), exact: true }),
+      )
+      await expect(compare).toBeFocused()
+      await expect(scope).toBeChecked()
+      const preview = historyButton(label('預覽這一步', 'Preview this step'))
+      await use(preview)
+      const frame = history.locator('iframe')
+      const located = () =>
+        frame.evaluate((iframe: HTMLIFrameElement) =>
+          iframe.contentDocument
+            ?.querySelector('[data-sigil-preview-current]')
+            ?.getAttribute('data-sigil-id'),
+        )
+      await expect.poll(located).toBe('match')
+      await use(historyButton(label('返回歷程', 'Back to history')))
+      await expect(search).toHaveValue('Adjusted for rain')
+      await search.fill('')
+      if (touch) await row(snapshot.removed).tap()
+      else {
+        await search.press('ArrowDown')
+        await history.getByRole('listbox').press('End')
+      }
+      await use(preview)
+      await expect(frame).toHaveAttribute('sandbox', 'allow-same-origin')
+      await expect.poll(located).toBe('history-stage')
+      const restoreFields = label('還原元件欄位', 'Restore component fields')
+      const launch = historyButton(restoreFields)
+      await use(launch)
+      const unavailable = page.getByRole('dialog', { name: restoreFields, exact: true })
+      await expect(unavailable.getByRole('status')).toHaveText(
+        label('來源步驟未包含這個元件。', 'This component is absent from the source step.'),
+      )
+      await expect(unavailable.getByRole('checkbox')).toHaveCount(0)
+      await use(unavailable.getByRole('button', { name: label('返回歷程', 'Back to history') }))
+      await expect(launch).toBeFocused()
+      await use(historyButton(label('返回歷程', 'Back to history')))
+      await use(scope, 'Space')
+      await expect(rows).toHaveCount(snapshot.history.entries.length)
+      await use(historyButton(label('關閉', 'Close')))
+      const current = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        return {
+          doc: engine.toJSON(),
+          history: engine.getHistory(),
+          selection: engine.getSelection(),
+        }
+      })
+      expect(current).toEqual({ doc: snapshot.doc, history: snapshot.history, selection: 'match' })
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('deleting a component and replaying history preserve unrelated layer focus and canvas state', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        {
+          id: 'container',
+          type: 'section',
+          children: [{ id: 'to-delete', type: 'text', content: 'Remove this draft' }],
+        },
+        {
+          id: 'keep-open',
+          type: 'section',
+          tagName: 'details',
+          children: [
+            { id: 'summary', type: 'text', tagName: 'summary', content: 'Saved position' },
+          ],
+        },
+      ],
+    })
+    engine.select('to-delete')
+  })
+  const run = (command: string) =>
+    page.evaluate(
+      (command) => (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand(command),
+      command,
+    )
+  const layer = (id: string) => page.locator(`[role=treeitem][data-layer-id="${id}"]`)
+  const canvas = page.frameLocator('.sigil-canvas-iframe')
+  const disclosure = canvas.locator('details[data-sigil-id="keep-open"]')
+  const deleted = canvas.locator('[data-sigil-id="to-delete"]')
+  const focused = layer('keep-open')
+  await disclosure.evaluate((element: HTMLDetailsElement) => (element.open = true))
+  await focused.focus()
+  await expect(layer('container')).toHaveAttribute('aria-expanded', 'true')
+  const originalLayer = await focused.elementHandle()
+  const originalDisclosure = await disclosure.elementHandle()
+  for (const [command, present] of [
+    ['delete', false],
+    ['undo', true],
+    ['redo', false],
+  ] as const) {
+    expect(await run(command)).toBe(true)
+    await expect(deleted).toHaveCount(present ? 1 : 0)
+    await expect(layer('to-delete')).toHaveCount(present ? 1 : 0)
+    if (present) {
+      await expect(layer('container')).toHaveAttribute('aria-expanded', 'true')
+      await expect(deleted).toHaveAttribute('data-sigil-selected', '1')
+    } else {
+      await expect(layer('container')).not.toHaveAttribute('aria-expanded')
+    }
+    await expect(focused).toBeFocused()
+    await expect(disclosure).toHaveJSProperty('open', true)
+    expect(await originalLayer!.evaluate((element) => element.isConnected)).toBe(true)
+    expect(await originalDisclosure!.evaluate((element) => element.isConnected)).toBe(true)
+  }
+  await originalLayer?.dispose()
+  await originalDisclosure?.dispose()
+  expect(errors).toEqual([])
+})
 
 test('plain text undo and redo keep canvas elements and other disclosures open', async ({
   page,
@@ -63,6 +326,186 @@ test('plain text undo and redo keep canvas elements and other disclosures open',
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 歷程比較' : '桌面鍵盤歷程比較', () => {
     test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
+
+    test('從元件歷程直接還原欄位，可預覽、處理上層鎖定並一次復原', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const source = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.insert(engine.getTree().id, {
+          id: 'restore-room',
+          type: 'section',
+          name: 'Registration details',
+          children: [{ id: 'restore-note', type: 'text', content: 'Older note' }],
+        })
+        engine.update('heading', {
+          name: 'Invitations title',
+          content: 'Original invitation',
+          responsiveStyles: { mobile: { 'font-size': '19px' } },
+        })
+        const id = engine.getHistory().currentId
+        engine.update('heading', {
+          name: 'Current title',
+          content: 'Published schedule',
+          responsiveStyles: { mobile: { 'font-size': '29px', color: '#284f67' } },
+        })
+        engine.move('heading', 'restore-room', 0)
+        engine.update('restore-note', { content: 'Keep the updated note' })
+        engine.select('heading')
+        return id
+      })
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (parent: Locator, name: string) =>
+        parent.getByRole('button', { name, exact: true })
+      await use(button(page.locator('body'), 'Mobile'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const liveHeading = canvas.locator('[data-sigil-id="restore-room"] [data-sigil-id="heading"]')
+      await expect(liveHeading).toHaveCSS('font-size', '29px')
+      await use(button(page.locator('body'), 'Edit history'))
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const scope = history.getByRole('checkbox', {
+        name: 'Selected component only · Current title',
+      })
+      const search = history.getByRole('searchbox', { name: 'Search history', exact: true })
+      await use(scope, 'Space')
+      await search.fill('Original invitation')
+      const row = history.locator(`[data-history-id="${source}"]`)
+      if (touch) await row.tap()
+      else await search.press('ArrowDown')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      if (touch) await use(button(history, 'Preview this step'))
+      const launch = button(history, 'Restore component fields')
+      await use(launch)
+      const review = page.getByRole('dialog', { name: 'Restore component fields', exact: true })
+      const refresh = button(review, 'Refresh')
+      const preview = button(review, 'Preview restore result')
+      const back = button(review, 'Back to field changes')
+      const apply = button(review, 'Restore selected fields (2)')
+      const content = review.getByRole('checkbox', { name: 'Restore “Content”', exact: true })
+      const font = review.getByRole('checkbox', {
+        name: 'Restore “Mobile style · font-size”',
+        exact: true,
+      })
+      const current = review.getByRole('region', { name: 'Current draft', exact: true })
+      const result = review.getByRole('region', {
+        name: 'After restoring selected fields',
+        exact: true,
+      })
+      async function checkFields() {
+        await use(content, 'Space')
+        await use(font, 'Space')
+      }
+      await expect(
+        review.getByRole('heading', { name: 'Current title', exact: true }),
+      ).toBeFocused()
+      await expect(review.getByRole('checkbox')).toHaveCount(4)
+      await expect(review.getByRole('list')).toHaveCount(0)
+      await expect(review.getByText('Keep the updated note', { exact: true })).toHaveCount(0)
+      await checkFields()
+      await use(preview)
+      const mobile = button(review, 'Mobile')
+      const desktop = button(review, 'Desktop')
+      const version = (pane: Locator) =>
+        pane.locator('iframe').evaluate((frame: HTMLIFrameElement) => {
+          const heading = frame.contentDocument?.querySelector(
+            '[data-sigil-id="restore-room"] [data-sigil-id="heading"]',
+          )
+          return (
+            heading && {
+              text: heading.textContent,
+              size: frame.contentWindow?.getComputedStyle(heading).fontSize,
+              color: frame.contentWindow?.getComputedStyle(heading).color,
+            }
+          )
+        })
+      const visiblyLocated = (pane: Locator) =>
+        pane.locator('iframe').evaluate((frame: HTMLIFrameElement) => {
+          const target = frame.contentDocument?.querySelector('[data-sigil-preview-current]')
+          const bounds = target?.getBoundingClientRect()
+          return (
+            target?.getAttribute('data-sigil-id') === 'heading' &&
+            !!bounds &&
+            bounds.top >= -1 &&
+            bounds.bottom <= frame.clientHeight + 1
+          )
+        })
+      await expect(mobile).toHaveAttribute('aria-pressed', 'true')
+      await expect
+        .poll(() => version(current))
+        .toEqual({ text: 'Published schedule', size: '29px', color: 'rgb(40, 79, 103)' })
+      const expected = { text: 'Original invitation', size: '19px', color: 'rgb(40, 79, 103)' }
+      await expect.poll(() => version(result)).toEqual(expected)
+      await expect.poll(() => visiblyLocated(current)).toBe(true)
+      await expect.poll(() => visiblyLocated(result)).toBe(true)
+      await expect(liveHeading).toHaveText('Published schedule')
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('scoped-restore-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(desktop)
+      await use(back)
+      await expect(preview).toBeFocused()
+      await expect(content).toBeChecked()
+      await expect(font).toBeChecked()
+      await use(preview)
+      await expect(desktop).toHaveAttribute('aria-pressed', 'true')
+
+      const updateRoom = (locked: boolean) =>
+        page.evaluate((locked) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          engine.update('restore-room', { locked })
+          return engine.getHistory().currentId
+        }, locked)
+      await updateRoom(true)
+      await expect(refresh).toBeFocused()
+      await expect(review.getByRole('status')).toHaveText(
+        'The current draft changed. Refresh and review the fields before restoring.',
+      )
+      await expect(apply).toBeDisabled()
+      await expect(result).toBeHidden()
+      await use(refresh)
+      await expect(review.getByRole('status')).toHaveText(
+        'The component or its containing layer is locked in the current draft.',
+      )
+      await expect(review.getByRole('checkbox')).toHaveCount(0)
+      const beforeApply = await updateRoom(false)
+      await use(refresh)
+      await expect(content).not.toBeChecked()
+      await expect(font).not.toBeChecked()
+      await checkFields()
+      await use(preview)
+      await use(mobile)
+      await expect.poll(() => version(result)).toEqual(expected)
+      await expect(apply).toBeInViewport({ ratio: 0.99 })
+      await use(apply)
+      await expect(review.getByRole('status')).toContainText('2 fields restored')
+      await expect(liveHeading).toHaveText('Original invitation')
+      await expect(liveHeading).toHaveCSS('font-size', '19px')
+      await expect(liveHeading).toHaveCSS('color', 'rgb(40, 79, 103)')
+      const liveNote = canvas.locator('[data-sigil-id="restore-note"]')
+      await expect(liveNote).toHaveText('Keep the updated note')
+      const previous = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        return engine.getHistory().entries.at(-2)?.id
+      })
+      expect(previous).toBe(beforeApply)
+      await use(button(review, 'Back to history'))
+      await expect(launch).toBeFocused()
+      if (touch) await use(button(history, 'Back to history'))
+      await expect(scope).toBeChecked()
+      await expect(search).toHaveValue('Original invitation')
+      await expect(row).toHaveAttribute('aria-selected', 'true')
+      await use(button(history, 'Close'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(liveHeading).toHaveText('Published schedule')
+      await expect(liveHeading).toHaveCSS('font-size', '29px')
+      await expect(liveNote).toHaveText('Keep the updated note')
+      expect(errors).toEqual([])
+    })
 
     test('從舊步驟還原標題與手機字級，保留後續編輯並一次復原', async ({ page }, info) => {
       const errors = await prepareDemo(page)
@@ -235,6 +678,18 @@ for (const touch of [false, true]) {
         })
       await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
       await expect(review.locator('dd')).toHaveText(['Later reservation', 'Early reservation'])
+      await expect(review.getByRole('checkbox', { name: 'Restore “Content”' })).toHaveCount(0)
+      await use(review.getByRole('button', { name: 'Preview before and after', exact: true }))
+      const mobile = review.getByRole('button', { name: 'Mobile', exact: true })
+      await use(mobile)
+      const navigation = review.getByRole('group', { name: 'Browse matching changes' })
+      await use(navigation.getByRole('button', { name: 'Next change' }))
+      await expect(navigation.getByRole('heading')).toHaveText('Follow-up note')
+      await expect(mobile).toHaveAttribute('aria-pressed', 'true')
+      const reference = review.getByRole('region', { name: 'Reference step', exact: true })
+      await expect(
+        reference.frameLocator('iframe').locator('[data-sigil-preview-focus="outlined"]'),
+      ).toHaveText('Arrive early')
       await use(review.getByRole('button', { name: 'Back to history', exact: true }))
       await expect(compare).toBeFocused()
       await expect(search).toHaveValue('Early reservation')
@@ -250,6 +705,268 @@ for (const touch of [false, true]) {
           return { document: engine.toJSON(), history: engine.getHistory() }
         }),
       ).toEqual(snapshot)
+    })
+
+    test('重新開啟歷程可用同一基準比對目前草稿，分支變更後清除失效基準', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.addInitScript(() => {
+        const started = Date.now()
+        Date.now = () => started
+      })
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const baseline = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { name: 'Agenda title' })
+        engine.update('heading', { content: 'Approved programme' })
+        return engine.getHistory().currentId
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const trigger = page.getByRole('button', { name: 'Edit history', exact: true })
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const historyButton = (name: string) => history.getByRole('button', { name, exact: true })
+      const search = history.getByRole('searchbox', { name: 'Search history' })
+      const compareDraft = historyButton('Compare with current draft')
+      await use(trigger)
+      await use(historyButton('Set as comparison reference'))
+      await expect(compareDraft).toBeDisabled()
+      await use(historyButton('Close'))
+      const edited = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { content: 'Programme with evening session' })
+        return { document: engine.toJSON(), history: engine.getHistory() }
+      })
+      expect(edited.history.currentId).not.toBe(baseline)
+      await use(trigger)
+      await expect(compareDraft).toHaveAccessibleDescription(/Approved programme/)
+      await search.fill('no matching history entries')
+      await expect(history.getByRole('listbox')).toBeHidden()
+      await use(compareDraft)
+      const review = page.getByRole('dialog', { name: 'Compare history steps', exact: true })
+      await expect(review.getByText(/^Reference step · .*Approved programme/)).toBeVisible()
+      await expect(
+        review.getByText(/^Current draft · .*Programme with evening session/),
+      ).toBeVisible()
+      await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
+      await expect(review.locator('dd')).toHaveText([
+        'Approved programme',
+        'Programme with evening session',
+      ])
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'current-draft-comparison-320.png' : 'current-draft-comparison-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+      }
+      await use(review.getByRole('button', { name: 'Back to history', exact: true }))
+      await expect(compareDraft).toBeFocused()
+      await expect(search).toHaveValue('no matching history entries')
+      await use(historyButton('Close'))
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { document: engine.toJSON(), history: engine.getHistory() }
+        }),
+      ).toEqual(edited)
+
+      await use(trigger)
+      await use(compareDraft)
+      await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
+      const content = review.getByRole('checkbox', { name: 'Restore “Content”', exact: true })
+      if (touch) await content.tap()
+      else await content.press('Space')
+      const apply = review.getByRole('button', { name: 'Restore selected fields (1)', exact: true })
+      await expect(apply).toBeEnabled()
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.goToHistory(engine.getHistory().entries[0]!.id)
+        engine.update('heading', { content: 'Outline on a new branch' })
+      })
+      await expect(review.getByRole('status')).toHaveText(/The source step changed or left history/)
+      await expect(apply).toBeDisabled()
+      await use(review.getByRole('button', { name: 'Back to history', exact: true }))
+      await expect(
+        history.getByText('The reference step changed or left history. Choose a new reference.'),
+      ).toBeVisible()
+      await expect(compareDraft).toBeHidden()
+      await expect(historyButton('Compare with previous step')).toBeEnabled()
+      expect(errors).toEqual([])
+    })
+
+    test('比對目前草稿時可預覽並還原指定欄位，保留其他修改', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { name: 'Agenda title', content: 'Approved programme' })
+      })
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (parent: Page | Locator, name: string) =>
+        parent.getByRole('button', { name, exact: true })
+      const trigger = button(page, 'Edit history')
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      await use(trigger)
+      await use(button(history, 'Set as comparison reference'))
+      await use(button(history, 'Close'))
+      const edited = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { content: 'Updated programme', style: { 'font-size': '29px' } })
+        engine.insert('agenda', { id: 'late-note', type: 'text', content: 'Doors open at nine' })
+        return { document: engine.toJSON(), history: engine.getHistory() }
+      })
+      await use(trigger)
+      const historySearch = history.getByRole('searchbox', { name: 'Search history' })
+      await historySearch.fill('no matching history entries')
+      const compare = button(history, 'Compare with current draft')
+      await use(compare)
+      const review = page.getByRole('dialog', { name: 'Compare history steps', exact: true })
+      const filter = review.getByRole('combobox', { name: 'Change type' })
+      await expect(filter).toHaveValue('all')
+      await expect(review.getByRole('button', { name: /Doors open at nine.*Added/ })).toBeVisible()
+      await filter.selectOption('restorable')
+      await expect(review.getByRole('button', { name: /Doors open at nine.*Added/ })).toHaveCount(0)
+      await use(button(review, 'Agenda title · Edited'))
+      const content = review.getByRole('checkbox', { name: 'Restore “Content”', exact: true })
+      await use(content, 'Space')
+      await expect(content).toBeChecked()
+      await use(button(review, 'Preview restore result'))
+      const heading = (name: string) =>
+        review
+          .getByRole('region', { name, exact: true })
+          .frameLocator('iframe')
+          .locator('[data-sigil-id="heading"]')
+      await expect(heading('Current draft')).toHaveText('Updated programme')
+      await expect(heading('After restoring selected fields')).toHaveText('Approved programme')
+      await expect(heading('After restoring selected fields')).toHaveCSS('font-size', '29px')
+      await expect(button(review, 'Edit this layer’s selections')).toBeHidden()
+      await use(button(review, 'Back to field changes'))
+      await expect(content).toBeChecked()
+      const preview = button(review, 'Preview restore result')
+      await expect(preview).toBeFocused()
+      await use(preview)
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('restore-preview.png'),
+          animations: 'disabled',
+        })
+      async function snapshot() {
+        return page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { document: engine.toJSON(), history: engine.getHistory() }
+        })
+      }
+      expect(await snapshot()).toEqual(edited)
+      await use(button(review, 'Restore selected fields (1)'))
+      await expect(review.getByRole('status')).toHaveText('1 field restored. You can undo this.')
+      await expect(content).toHaveCount(0)
+      await use(button(review, 'Back to history'))
+      await expect(compare).toBeFocused()
+      await expect(historySearch).toHaveValue('no matching history entries')
+      await use(button(history, 'Close'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const liveHeading = canvas.locator('[data-sigil-id="heading"]')
+      await expect(liveHeading).toHaveText('Approved programme')
+      await expect(liveHeading).toHaveCSS('font-size', '29px')
+      await expect(canvas.locator('[data-sigil-id="late-note"]')).toHaveText('Doors open at nine')
+      expect((await snapshot()).history.entries).toHaveLength(edited.history.entries.length + 1)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.undo()
+      })
+      expect((await snapshot()).document).toEqual(edited.document)
+      expect(errors).toEqual([])
+    })
+
+    test('保留多個歷程快照，分支捨棄舊步驟後仍可還原欄位', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
+      const writeStep = (content: string) =>
+        page.evaluate((content) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          engine.update('heading', { name: 'Agenda title' })
+          engine.update('heading', { content })
+          return engine.getHistory().currentId
+        }, content)
+      const snapshot = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { document: engine.toJSON(), history: engine.getHistory() }
+        })
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (parent: Page | Locator, name: string) =>
+        parent.getByRole('button', { name, exact: true })
+      const trigger = button(page, 'Edit history')
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const kept = history.locator('.sigil-history-checkpoints')
+      const first = await writeStep('Morning programme')
+      await use(trigger)
+      await use(button(history, 'Keep snapshot'))
+      await expect(kept.getByRole('listitem')).toHaveCount(1)
+      await expect(
+        kept.getByRole('button', { name: /^Compare snapshot.*Morning programme/ }),
+      ).toBeFocused()
+      await use(button(history, 'Close'))
+      const second = await writeStep('Evening programme')
+      await use(trigger)
+      await use(button(history, 'Keep snapshot'))
+      await expect(kept.getByRole('listitem')).toHaveCount(2)
+      await use(button(history, 'Close'))
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.goToHistory(engine.getHistory().entries[0]!.id)
+        engine.update('heading', {
+          name: 'Agenda title',
+          content: 'Programme on the new branch',
+          style: { 'font-size': '29px' },
+        })
+      })
+      const branched = await snapshot()
+      expect(branched.history.entries.some(({ id }) => id === first || id === second)).toBe(false)
+      await use(trigger)
+      await history.getByRole('searchbox', { name: 'Search history' }).fill('nonexistent')
+      await use(history.getByText('Kept snapshots · 2', { exact: true }))
+      await expect(button(history, 'Keep snapshot')).toBeHidden()
+      const morning = kept.getByRole('listitem').filter({ hasText: 'Morning programme' })
+      const compare = morning.getByRole('button', { name: /^Compare snapshot/ })
+      await expect(compare).toBeVisible()
+      await expect(
+        kept.getByRole('button', { name: /^Compare snapshot.*Evening programme/ }),
+      ).toBeInViewport({ ratio: 1 })
+      if (info.project.name === 'chromium') {
+        expect(await history.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        await page.screenshot({ path: info.outputPath('kept-history-snapshots.png') })
+      }
+      await use(compare)
+      const review = page.getByRole('dialog', { name: 'Compare history steps' })
+      await expect(review.getByText(/^Kept snapshot · .*Morning programme/)).toBeVisible()
+      await use(button(review, 'Agenda title · Edited'))
+      await use(review.getByRole('checkbox', { name: 'Restore “Content”' }), 'Space')
+      await use(button(review, 'Preview restore result'))
+      const after = review
+        .getByRole('region', { name: 'After restoring selected fields' })
+        .frameLocator('iframe')
+        .locator('[data-sigil-id="heading"]')
+      await expect(after).toHaveText('Morning programme')
+      await expect(after).toHaveCSS('font-size', '29px')
+      expect(await snapshot()).toEqual(branched)
+      await use(button(review, 'Restore selected fields (1)'))
+      await expect(review.getByRole('status')).toHaveText('1 field restored. You can undo this.')
+      await use(button(review, 'Back to history'))
+      await expect(compare).toBeFocused()
+      await use(morning.getByRole('button', { name: /^Remove snapshot/ }))
+      await expect(kept.getByRole('listitem')).toHaveCount(1)
+      await expect(kept.getByRole('listitem')).toContainText('Evening programme')
+      await use(button(history, 'Close'))
+      const heading = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="heading"]')
+      await expect(heading).toHaveText('Morning programme')
+      await expect(heading).toHaveCSS('font-size', '29px')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect((await snapshot()).document).toEqual(branched.document)
+      expect(errors).toEqual([])
     })
 
     test('比較搜尋結果與完整歷程中的上一步，畫布和歷程位置保持原樣', async ({ page }, info) => {

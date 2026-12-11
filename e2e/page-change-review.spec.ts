@@ -82,10 +82,72 @@ for (const touch of [false, true]) {
       await expect(review.getByRole('status')).toContainText('3 fields selected across 3 items.')
       await use(first)
       await expect(choose('Content')).toBeChecked()
+      const navigation = review.getByRole('group', { name: 'Browse matching changes' })
+      await expect(navigation).toContainText('2 of 3 changes')
+      await use(button(review, 'Preview before and after'))
+      const tablet = button(review, 'Tablet')
+      const sync = button(review, 'Sync scrolling')
+      const widthTrigger = review.getByRole('button', { name: /^Preview width \(/ })
+      const widthDialog = page.getByRole('dialog', { name: 'Preview width', exact: true })
+      async function setWidth(value: string) {
+        await use(widthTrigger)
+        await widthDialog.getByRole('spinbutton', { name: 'Width (px)', exact: true }).fill(value)
+        await use(button(widthDialog, 'Apply'))
+        await expect(widthDialog).toBeHidden()
+      }
+      const expectWidths = async (width: number) => {
+        await expect(review.locator('iframe')).toHaveCount(2)
+        for (const frame of await review.locator('iframe').all())
+          await expect
+            .poll(() => frame.evaluate((el: HTMLIFrameElement) => el.contentWindow?.innerWidth))
+            .toBe(width)
+      }
+      await setWidth('612')
+      await expect(tablet).toHaveAttribute('aria-pressed', 'true')
+      await expectWidths(612)
+      await use(button(review, 'Mobile'))
+      await expectWidths(375)
+      await use(tablet)
+      await expectWidths(612)
+      await use(sync)
+      await use(button(navigation, 'Next change'))
+      await expect(button(navigation, 'Next change')).toBeFocused()
+      await expect(button(navigation, 'Next change')).toBeDisabled()
+      await expect(navigation).toContainText('3 of 3 changes')
+      await expect(navigation).toContainText('Evening draft')
+      await expect(tablet).toHaveAttribute('aria-pressed', 'true')
+      await expectWidths(612)
+      await expect(sync).toHaveAttribute('aria-pressed', 'true')
+      await expect(
+        review.getByText('The other preview has no matching reading position.'),
+      ).toBeHidden()
+      for (const frame of [
+        review.frameLocator('iframe').first(),
+        review.frameLocator('iframe').last(),
+      ])
+        await expect(
+          frame.locator('[data-sigil-preview-focus="outlined"][data-sigil-id="session-1"]'),
+        ).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('review-next-change-320.png'),
+          animations: 'disabled',
+        })
+      await use(sync)
+      await use(widthTrigger)
+      await use(button(widthDialog, 'Use device preset'))
+      await expectWidths(768)
+      await use(button(review, 'Back to field changes'))
+      await expect(choose('Mobile style · font-size')).toBeChecked()
+      await use(button(navigation, 'Previous change'))
+      await expect(choose('Content')).toBeChecked()
       await use(back)
+      await expect(first).toBeFocused()
       await expect(morning).toHaveText('Morning draft')
       const preview = button(review, 'Preview restore result')
       await use(preview)
+      await setWidth('420')
+      await expectWidths(420)
       const original = review
         .getByRole('region', { name: 'Current draft', exact: true })
         .frameLocator('iframe')
@@ -117,6 +179,7 @@ for (const touch of [false, true]) {
       await toggle(choose('Mobile style · color'))
       await use(resume)
       await expect(edit).toBeFocused()
+      await expectWidths(420)
       await expect(resultEvening).not.toHaveCSS('color', 'rgb(40, 79, 103)')
       await use(edit)
       await toggle(choose('Mobile style · color'))
@@ -209,6 +272,19 @@ test('the SDK can filter changes, refresh a stale comparison and restore selecte
   await review.getByRole('button', { name: 'Show more changes', exact: true }).press('Enter')
   await expect(rows).toHaveCount(33)
   await expect(review.getByRole('button', { name: 'Additional note 31 · Added' })).toBeFocused()
+  await search.fill('Additional note')
+  await expect(rows).toHaveCount(30)
+  await review.getByRole('button', { name: 'Additional note 30 · Added' }).press('Enter')
+  const navigation = review.getByRole('group', { name: 'Browse matching changes' })
+  await expect(navigation).toContainText('30 of 33 changes')
+  await navigation.getByRole('button', { name: 'Next change' }).press('Enter')
+  await expect(navigation).toContainText('31 of 33 changes')
+  await expect(navigation.getByRole('heading')).toHaveText('Additional note 31')
+  await review.getByRole('button', { name: 'Back to changes', exact: true }).press('Enter')
+  await expect(review.getByRole('button', { name: 'Additional note 31 · Added' })).toBeFocused()
+  await expect(filter).toHaveValue('added')
+  await expect(search).toHaveValue('Additional note')
+  await search.fill('')
 
   await filter.selectOption('removed')
   await expect(rows).toHaveCount(1)

@@ -1,6 +1,10 @@
 import type { ResponsiveDevice } from '@cluion/sigil-core'
 import {
-  CANVAS_ZOOM_CHOICES,
+  readAlignmentGuidePreferences,
+  type AlignmentGuidePreferences,
+} from './canvas-alignment-guides.js'
+import {
+  isCanvasZoom,
   deviceForViewportWidth,
   isViewportWidth,
   type CanvasZoom,
@@ -17,6 +21,7 @@ export interface CanvasWorkspaceState {
   width: number | null
   editingZoom: CanvasZoom
   previewZoom: CanvasZoom
+  alignmentGuides?: AlignmentGuidePreferences
   canvas: ScrollOffset
   frame: ScrollOffset
   regions: { id: string; left: number; top: number }[]
@@ -31,7 +36,11 @@ function scrollOffset(value: unknown): value is ScrollOffset {
   return record(value) && Number.isFinite(value.left) && Number.isFinite(value.top)
 }
 
-function validState(value: unknown, rootId: string): value is CanvasWorkspaceState {
+type StoredWorkspaceState = Omit<CanvasWorkspaceState, 'alignmentGuides'> & {
+  alignmentGuides?: unknown
+}
+
+function validState(value: unknown, rootId: string): value is StoredWorkspaceState {
   if (!record(value) || value.version !== 1 || value.rootId !== rootId) return false
   const {
     selectionId,
@@ -53,8 +62,8 @@ function validState(value: unknown, rootId: string): value is CanvasWorkspaceSta
       (typeof width === 'number' &&
         isViewportWidth(width) &&
         deviceForViewportWidth(width) === device)) &&
-    CANVAS_ZOOM_CHOICES.some((zoom) => zoom === editingZoom) &&
-    CANVAS_ZOOM_CHOICES.some((zoom) => zoom === previewZoom) &&
+    isCanvasZoom(editingZoom) &&
+    isCanvasZoom(previewZoom) &&
     scrollOffset(canvas) &&
     scrollOffset(frame) &&
     Array.isArray(regions) &&
@@ -80,7 +89,12 @@ export function createWorkspaceSession(win: Window, scope: string) {
         const raw = win.sessionStorage.getItem(key)
         if (raw === null) return
         const parsed: unknown = JSON.parse(raw)
-        if (validState(parsed, rootId)) return parsed
+        if (validState(parsed, rootId)) {
+          return {
+            ...parsed,
+            alignmentGuides: readAlignmentGuidePreferences(parsed.alignmentGuides),
+          }
+        }
       } catch {
         // Blocked storage or an incompatible snapshot must not block the editor.
       }

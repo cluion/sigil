@@ -62,7 +62,8 @@ const styles = `
 }
 `
 
-export function activatePreviewButtonOnTap(button: HTMLButtonElement): void {
+/** Preserve button activation when a touch transfers focus out of the preview frame. */
+export function activatePreviewButtonOnTap(button: HTMLElement): void {
   let start: Touch | undefined
   button.addEventListener(
     'touchstart',
@@ -97,6 +98,8 @@ export function activatePreviewButtonOnTap(button: HTMLButtonElement): void {
   )
 }
 
+type PreviewEditReturn = 'search' | 'preview' | 'form-test' | 'clipping'
+
 export function createPreviewSearchNavigation(
   before: HTMLElement,
   i18n: I18n | undefined,
@@ -107,7 +110,7 @@ export function createPreviewSearchNavigation(
     editMatch(): void
     editSelectedText(): void
     selectionMount: HTMLElement
-    returnAfterEdit(destination: 'search' | 'preview' | 'form-test'): void
+    returnAfterEdit(destination: PreviewEditReturn): void
     retestForm(): void
     onKeyDown(event: KeyboardEvent): void
   },
@@ -156,7 +159,7 @@ export function createPreviewSearchNavigation(
   const returnBar = doc.createElement('div')
   returnBar.className = 'sigil-preview-search-navigation sigil-preview-search-return'
   returnBar.hidden = true
-  let editReturn: 'search' | 'preview' | 'form-test' | undefined
+  let editReturn: PreviewEditReturn | undefined
   const returnButton = button('', () => {
     if (editReturn) options.returnAfterEdit(editReturn)
   })
@@ -212,7 +215,14 @@ export function createPreviewSearchNavigation(
     returnBar.hidden = !editReturn
     retest.hidden = editReturn !== 'form-test' || !canRetest
     retest.textContent = text('retest_form', '重測這次提交', 'Retest this submission')
-    if (editReturn === 'search') {
+    if (editReturn === 'clipping') {
+      returnButton.setAttribute('aria-haspopup', 'dialog')
+      returnButton.textContent = text(
+        'return_clipping',
+        '返回文字裁切檢查',
+        'Return to text clipping check',
+      )
+    } else if (editReturn === 'search') {
       returnButton.setAttribute('aria-haspopup', 'dialog')
       returnButton.textContent = text('return', '返回預覽搜尋', 'Return to preview search')
     } else if (editReturn) {

@@ -37,13 +37,25 @@ const menuStyles = `
 .sigil-context-menu[data-searchable] { display:flex; flex-direction:column; overflow:hidden; width:min(320px,calc(100vw - 8px)); }
 .sigil-context-menu[data-searchable] [hidden] { display:none; }
 .sigil-context-menu-results { overflow:auto; min-block-size:0; overscroll-behavior:contain; }
+.sigil-context-menu-search-field { position:relative; flex:none; margin-block-end:4px; }
 .sigil-context-menu-search {
-  flex:none; box-sizing:border-box; width:100%; min-block-size:44px; margin-block-end:4px;
+  box-sizing:border-box; width:100%; min-block-size:44px;
   padding:6px 10px; border:1px solid var(--sigil-color-border,var(--menu-border,#e2e8f0));
   border-radius:var(--sigil-radius-sm,6px); color:inherit;
   background:var(--sigil-color-surface,var(--menu-surface,#fff)); font:inherit; font-size:16px;
 }
-.sigil-context-menu-search:focus-visible {
+.sigil-context-menu-search-field:has(.sigil-context-menu-search-clear:not([hidden])) input {
+  padding-inline-end:44px;
+}
+.sigil-context-menu-search-field:has(.sigil-context-menu-search-clear) input::-webkit-search-cancel-button {
+  appearance:none;
+}
+.sigil-context-menu-search-clear {
+  position:absolute; inset-block:0; inset-inline-end:0; inline-size:44px; padding:0; border:0;
+  border-radius:var(--sigil-radius-sm,6px); background:transparent; color:inherit; font-size:1.25rem; cursor:pointer;
+}
+.sigil-context-menu-search-clear:hover {background:var(--sigil-color-accent-soft,var(--menu-hover,#eef2ff));}
+:is(.sigil-context-menu-search,.sigil-context-menu-search-clear):focus-visible {
   outline:2px solid var(--sigil-color-focus,var(--menu-focus,#6366f1)); outline-offset:-2px;
 }
 .sigil-context-menu-empty { margin:0; padding:8px 10px; color:var(--sigil-color-muted,var(--menu-muted,#64748b)); }
@@ -75,7 +87,7 @@ export interface ContextMenuOptions {
   theme?: 'light' | 'dark'
   ariaLabel?: string
   focusCurrentItem?: boolean
-  search?: { label: string; empty: string }
+  search?: { label: string; empty: string; clear?: string }
   onClose?: () => void
   onBack?: () => void
   onPreviewItem?: (id: string | null) => void
@@ -95,6 +107,7 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
   const anchor = 'anchor' in opts ? opts.anchor : undefined
   const doc = anchor?.ownerDocument ?? document
   const win = doc.defaultView ?? window
+  const viewport = anchor && opts.search ? win.visualViewport : undefined
   const previousFocus = anchor ?? doc.activeElement
   const menu = doc.createElement('div')
   menu.className = 'sigil-context-menu'
@@ -105,23 +118,39 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
   list.setAttribute('aria-label', opts.ariaLabel ?? 'Context menu')
   menu.tabIndex = -1
   let search: HTMLInputElement | undefined
+  let clear: HTMLButtonElement | undefined
   let empty: HTMLParagraphElement | undefined
+  let composing = false
   if (opts.search) {
     menu.dataset.searchable = ''
     list.className = 'sigil-context-menu-results'
     list.id = 'sigil-context-menu-results-' + createId()
     search = doc.createElement('input')
     search.type = 'search'
+    search.autocomplete = 'off'
+    search.spellcheck = false
     search.className = 'sigil-context-menu-search'
     search.placeholder = opts.search.label
     search.setAttribute('aria-label', opts.search.label)
     search.setAttribute('aria-controls', list.id)
+    const field = doc.createElement('div')
+    field.className = 'sigil-context-menu-search-field'
+    field.append(search)
+    if (opts.search.clear) {
+      clear = doc.createElement('button')
+      clear.type = 'button'
+      clear.className = 'sigil-context-menu-search-clear'
+      clear.textContent = '×'
+      clear.setAttribute('aria-label', opts.search.clear)
+      clear.hidden = true
+      field.append(clear)
+    }
     empty = doc.createElement('p')
     empty.className = 'sigil-context-menu-empty'
     empty.setAttribute('role', 'status')
     empty.textContent = opts.search.empty
     empty.hidden = true
-    menu.append(search, list, empty)
+    menu.append(field, list, empty)
   }
   const buttons: HTMLButtonElement[] = []
   const searchable = new Map<HTMLButtonElement, string>()
@@ -167,23 +196,38 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
   placeMenu()
 
   function placeMenu(): void {
+    const vw = viewport?.width ?? win.innerWidth
+    const vh = viewport?.height ?? win.innerHeight
+    const leftEdge = viewport?.offsetLeft ?? 0
+    const topEdge = viewport?.offsetTop ?? 0
+    if (viewport) {
+      const maxWidth = Math.max(0, vw - 8)
+      menu.style.minWidth = Math.min(160, maxWidth) + 'px'
+      menu.style.maxWidth = maxWidth + 'px'
+      menu.style.maxHeight = Math.max(0, vh - 8) + 'px'
+    }
     const w = menu.offsetWidth || 160
     const h = menu.offsetHeight || 100
-    const vw = win.innerWidth
-    const vh = win.innerHeight
     let preferredLeft: number
     let preferredTop: number
     if ('anchor' in opts) {
       const rect = opts.anchor.getBoundingClientRect()
       preferredLeft = rect.left
       preferredTop = rect.bottom + 4
-      if (preferredTop + h > vh - 4 && rect.top - h >= 8) preferredTop = rect.top - h - 4
+      if (preferredTop + h > topEdge + vh - 4 && rect.top - h >= topEdge + 8)
+        preferredTop = rect.top - h - 4
     } else {
       preferredLeft = opts.x + w > vw - 4 ? opts.x - w : opts.x
       preferredTop = opts.y + h > vh - 4 ? opts.y - h : opts.y
     }
-    const left = Math.min(Math.max(4, vw - w - 4), Math.max(4, preferredLeft))
-    const top = Math.min(Math.max(4, vh - h - 4), Math.max(4, preferredTop))
+    const left = Math.min(
+      Math.max(leftEdge + 4, leftEdge + vw - w - 4),
+      Math.max(leftEdge + 4, preferredLeft),
+    )
+    const top = Math.min(
+      Math.max(topEdge + 4, topEdge + vh - h - 4),
+      Math.max(topEdge + 4, preferredTop),
+    )
     menu.style.left = `${left}px`
     menu.style.top = `${top}px`
   }
@@ -207,11 +251,28 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
       }
     }
     if (empty) empty.hidden = hasResults
+    if (clear) clear.hidden = !query
     enabledButtons = buttons.filter((button) => !button.hidden && !button.disabled)
     list.scrollTop = 0
     preview(null)
   }
-  search?.addEventListener('input', () => filterItems(search?.value ?? ''))
+  function clearSearch() {
+    if (!search || composing) return
+    search.value = ''
+    search.focus({ preventScroll: true })
+    filterItems('')
+  }
+  clear?.addEventListener('click', clearSearch)
+  search?.addEventListener('compositionstart', () => {
+    composing = true
+  })
+  search?.addEventListener('compositionend', () => {
+    composing = false
+    filterItems(search?.value ?? '')
+  })
+  search?.addEventListener('input', (event) => {
+    if (!composing && !(event as InputEvent).isComposing) filterItems(search?.value ?? '')
+  })
   let previewed: string | null = null
   function preview(target: EventTarget | null): void {
     const button = (target as Element | null)?.closest<HTMLButtonElement>('button')
@@ -270,15 +331,27 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
   function onKey(e: KeyboardEvent): void {
     pressingAnchor = false
     if (anchor && !owns(e.target)) return
-    if (search && (e.isComposing || e.keyCode === 229)) return
+    if (search && (composing || e.isComposing || e.keyCode === 229)) return
     if (search && owns(e.target)) {
       if (e.key === 'Escape' && search.value) {
         e.preventDefault()
         e.stopPropagation()
-        search.value = ''
-        filterItems('')
-        search.focus({ preventScroll: true })
+        clearSearch()
         return
+      }
+      if (clear && !clear.hidden && e.key === 'Tab') {
+        const next =
+          e.target === search && !e.shiftKey
+            ? clear
+            : e.target === clear && e.shiftKey
+              ? search
+              : undefined
+        if (next) {
+          e.preventDefault()
+          e.stopPropagation()
+          next.focus({ preventScroll: true })
+          return
+        }
       }
       if (e.target === search) {
         if (e.key === 'Enter') {
@@ -301,7 +374,7 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
         e.preventDefault()
         e.stopPropagation()
         search.focus({ preventScroll: true })
-        if (e.key.length === 1) {
+        if (e.key.length === 1 && e.key !== '/') {
           search.value += e.key
           filterItems(search.value)
         }
@@ -355,6 +428,8 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
     doc.addEventListener('scroll', onScroll, true)
     win.addEventListener('resize', placeMenu)
   }
+  viewport?.addEventListener('resize', placeMenu)
+  viewport?.addEventListener('scroll', placeMenu)
 
   function close(restoreFocus = true): void {
     if (closed) return
@@ -368,6 +443,8 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
       doc.removeEventListener('scroll', onScroll, true)
       win.removeEventListener('resize', placeMenu)
     }
+    viewport?.removeEventListener('resize', placeMenu)
+    viewport?.removeEventListener('scroll', placeMenu)
     menu.remove()
     style.remove()
     if (opts.onPreviewItem) preview(null)

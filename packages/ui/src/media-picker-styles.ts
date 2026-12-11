@@ -111,7 +111,29 @@ export const mediaPickerStyles = `
   transform:translateY(-2px) rotate(45deg);pointer-events:none;
 }
 :where(.sigil-media-filter select:focus-visible) {outline:2px solid var(--media-accent);outline-offset:1px;}
+.sigil-media-size-toggle {align-self:end;max-inline-size:100%;overflow-wrap:anywhere;}
+.sigil-media-size-toggle[data-active] {color:var(--media-accent);border-color:var(--media-accent);}
+.sigil-media-size-filter {
+  display:grid;gap:8px;min-inline-size:0;padding:10px;border:1px solid var(--media-edge);
+  border-radius:8px;background:var(--media-fill);
+}
+.sigil-media-size-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
+.sigil-media-size-fields label {display:grid;align-content:start;gap:4px;overflow-wrap:anywhere;}
+.sigil-media-size-fields input {inline-size:100%;}
+.sigil-media-coverage-filter {justify-self:start;max-inline-size:100%;}
+.sigil-media-panel .sigil-media-coverage-filter select {min-block-size:44px;}
+.sigil-media-size-unknown {display:flex;align-items:center;gap:8px;min-block-size:44px;}
+.sigil-media-size-unknown input {inline-size:18px;block-size:18px;min-block-size:0;margin:0;accent-color:var(--media-accent);}
+.sigil-media-size-filter [role=alert] {color:var(--media-ink);}
+.sigil-media-size-actions {display:flex;flex-wrap:wrap;gap:6px;}
+.sigil-media-size-actions button[type=submit] {
+  margin-inline-start:auto;color:var(--media-accent);border-color:var(--media-accent);
+}
 :where(.sigil-media-usage-reset) {justify-self:start;}
+.sigil-media-panel :is(.sigil-media-pinned-filter,.sigil-media-recent-filter)[aria-pressed=true] {
+  color:var(--media-accent);border-color:var(--media-accent);
+  background:var(--sigil-color-accent-soft,var(--media-fill));
+}
 :where(.sigil-media-panel .sigil-image-url-photo img) {display:block;width:100%;height:clamp(80px,22dvh,180px);object-fit:contain;}
 :where(.sigil-media-grid) {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(130px,100%),1fr));align-content:start;gap:8px;max-height:52dvh;overflow:auto;}
 :where(.sigil-media-grid:empty,.sigil-media-panel [role=status]:empty) {display:none;}
@@ -125,11 +147,15 @@ export const mediaPickerStyles = `
   }
 }
 :where(.sigil-media-tile) {min-width:0;display:grid;grid-template-rows:1fr auto;}
+:where(.sigil-media-tile-actions) {display:grid;gap:2px;}
 :where(.sigil-media-card) {display:flex;position:relative;flex-direction:column;overflow:hidden;padding:0;background:var(--media-fill);text-align:start;}
 :where(.sigil-media-card img) {display:block;width:100%;aspect-ratio:3/2;object-fit:cover;}
 :where(.sigil-media-name,.sigil-media-filename,.sigil-media-dimensions,.sigil-media-uses) {max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 8px;}
 :where(.sigil-media-name) {font-weight:600;}
 :where(.sigil-media-filename,.sigil-media-dimensions,.sigil-media-uses) {font-size:.875em;color:var(--media-muted);}
+:where(.sigil-media-metadata) {display:flex;flex-wrap:wrap;gap:2px 6px;max-width:100%;padding:2px 8px;color:var(--media-muted);font-size:.875em;}
+:where(.sigil-media-metadata .sigil-media-dimensions) {padding:0;font-size:inherit;}
+:where(.sigil-media-frame-coverage) {padding:2px 8px;font-size:.875em;color:var(--media-muted);overflow-wrap:anywhere;}
 :where(.sigil-media-current) {position:absolute;top:4px;inset-inline-end:4px;padding:2px 6px;border-radius:5px;background:var(--media-paper);}
 :where(.sigil-media-card--active,.sigil-media-card:hover,.sigil-media-open-preview:hover) {border-color:var(--media-accent);}
 :where(.sigil-media-backdrop .sigil-media-open-preview) {min-height:36px;color:var(--media-accent);}
@@ -161,6 +187,13 @@ export const mediaPickerStyles = `
 @media (max-width:480px) {
   :where(.sigil-media-filters) {flex:1 1 100%;}
   :where(.sigil-media-filter) {flex:1 1 8rem;}
+  :where(.sigil-media-filters:has(> .sigil-media-recent-filter:not([hidden])) > .sigil-media-order) {
+    flex-basis:100%;
+  }
+  .sigil-media-size-actions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));}
+  .sigil-media-size-actions button {min-inline-size:0;padding-inline:6px;overflow-wrap:anywhere;}
+  .sigil-media-size-actions button[type=submit] {margin-inline-start:0;}
+  .sigil-media-size-actions [data-media-use-frame-size] {grid-column:1/-1;justify-self:start;}
   :where(.sigil-media-filters:has(.sigil-media-filter:not([hidden]) ~ .sigil-media-filter:not([hidden]))) {
     --media-filter-columns:minmax(0,1fr);--media-filter-select-area:2/1;--media-filter-gap:2px;
   }

@@ -563,6 +563,63 @@ describe('createLayersPanel', () => {
     }
   })
 
+  it('can reset expansion left behind by a normally collapsed branch without changing selection', () => {
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            {
+              id: 'card',
+              type: 'section',
+              children: [
+                { id: 'group', type: 'section', children: [{ id: 'label', type: 'text' }] },
+              ],
+            },
+            { id: 'sibling', type: 'section', children: [{ id: 'other', type: 'text' }] },
+          ],
+        },
+      },
+    })
+    const mount = document.body.appendChild(document.createElement('div'))
+    const panel = createLayersPanel(engine, mount)
+    const row = (id: string) =>
+      mount.querySelector<HTMLElement>(`[role=treeitem][data-layer-id=${id}]`)
+    const toggle = (id: string) =>
+      row(id)!.querySelector<HTMLButtonElement>('[data-layer-action=toggle]')!.click()
+    try {
+      engine.select('other')
+      const root = engine.getTree()
+      const unaffected = row('other')
+      expect(row('label')).not.toBeNull()
+      toggle('card')
+      expect(row('group')).toBeNull()
+      toggle('card')
+      expect(row('label')).not.toBeNull()
+
+      toggle('card')
+      expect(panel.canChangeBranchExpansion('card', false)).toBe(true)
+      expect(panel.changeBranchExpansion('card', false)).toBe(true)
+      expect(panel.canChangeBranchExpansion('card', false)).toBe(false)
+      toggle('card')
+      expect(row('group')?.getAttribute('aria-expanded')).toBe('false')
+      expect(panel.changeBranchExpansion('card', true)).toBe(true)
+      expect(row('label')).not.toBeNull()
+      expect(panel.canChangeBranchExpansion('card', true)).toBe(false)
+      expect(panel.canChangeBranchExpansion('label', true)).toBe(false)
+      expect(row('other')).toBe(unaffected)
+      expect(engine.getSelection()).toBe('other')
+      expect(engine.getTree()).toBe(root)
+      expect(engine.canUndo()).toBe(false)
+    } finally {
+      panel.destroy()
+      engine.destroy()
+      mount.remove()
+    }
+  })
+
   it('再收合到新選取分支時，還原會回到第一次收合前的展開狀態', () => {
     const engine = createEngine({
       doc: {

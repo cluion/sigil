@@ -1,7 +1,10 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import { copyPlainText } from './clipboard-text.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import {
+  compareSizePairKey,
   createCompareSizePair,
+  parseCompareSizePairText,
   RECENT_COMPARE_PAIR_LIMIT,
   type CompareSizePair,
   type CompareSizePairStore,
@@ -33,6 +36,10 @@ const labels = {
   breakpoints: ['斷點兩側', 'Breakpoint edges'],
   mobile_edge: ['手機與平板', 'Mobile and tablet'],
   tablet_edge: ['平板與桌面', 'Tablet and desktop'],
+  orientations: ['比較直向與橫向', 'Compare portrait and landscape'],
+  orientation_canvas: ['畫布尺寸', 'Canvas size'],
+  orientation_first: ['第一欄尺寸', 'First preview size'],
+  orientation_second: ['第二欄尺寸', 'Second preview size'],
   fill_pair: ['填入 {pair}', 'Fill in {pair}'],
   edit_widths: ['改尺寸', 'Edit sizes'],
   edit_pair_widths: ['修改 {pair} 的尺寸', 'Edit sizes for {pair}'],
@@ -51,6 +58,21 @@ const labels = {
     'Enter a whole number from {min} to {max}.',
   ],
   current: ['目前尺寸', 'Current sizes'],
+  share_text: ['尺寸文字', 'Size text'],
+  sizes_text: ['尺寸文字', 'Sizes as text'],
+  text_hint: [
+    '以斜線分隔兩欄，例如 {pair}。',
+    'Separate the two panes with a slash, such as {pair}.',
+  ],
+  copy_text: ['複製文字', 'Copy text'],
+  fill_text: ['填入欄位', 'Fill size fields'],
+  text_copied: ['已複製兩欄尺寸。', 'Copied both preview sizes.'],
+  text_manual: ['請手動複製已選取的尺寸文字。', 'Copy the selected sizes manually.'],
+  text_invalid: ['請輸入兩組有效尺寸，例如 {pair}。', 'Enter two valid sizes, such as {pair}.'],
+  text_filled: [
+    '已填入兩欄尺寸。按「套用尺寸」更新比較。',
+    'Both sizes are filled in. Apply sizes to update the comparison.',
+  ],
   save: ['儲存目前尺寸', 'Save current pair'],
   saved: ['已儲存目前尺寸', 'Current pair saved'],
   saved_pairs: ['已儲存的尺寸組合', 'Saved size pairs'],
@@ -111,6 +133,9 @@ const css = `
 .sigil-compare-width-pairs [hidden] {display:none;}
 .sigil-compare-width-pairs ul {list-style:none;padding:2px;margin:12px 0 0;display:grid;gap:8px;}
 .sigil-compare-width-pairs ul:empty {display:none;}
+.sigil-pair-orientations {margin-block-start:12px;}
+.sigil-pair-orientations h3 {margin:0;font-size:.875rem;}
+.sigil-pair-orientations ul {margin-block-start:6px;}
 .sigil-pair-recent {margin-block-start:12px;}
 .sigil-pair-recent h3 {margin:0;font-size:.875rem;}
 .sigil-pair-recent ul {grid-template-columns:repeat(2,minmax(0,1fr));margin-block-start:6px;}
@@ -132,6 +157,13 @@ const css = `
 .sigil-pair-width-fields label {display:flex;flex-direction:column;justify-content:space-between;}
 .sigil-pair-width-actions {display:flex;gap:8px;flex-wrap:wrap;margin-block-start:8px;}
 .sigil-pair-width-actions button {min-inline-size:44px;}
+.sigil-pair-current-actions {display:flex;align-items:flex-start;flex-wrap:wrap;gap:6px 8px;}
+.sigil-pair-transfer {min-inline-size:0;}
+.sigil-pair-transfer[open] {flex-basis:100%;}
+.sigil-pair-transfer summary {box-sizing:border-box;min-block-size:44px;padding:10px 8px;cursor:pointer;
+  border:1px solid var(--sigil-color-border-strong,#64748b);border-radius:6px;}
+.sigil-pair-transfer form {padding-block-start:8px;}
+.sigil-pair-transfer summary:focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:1px;}
 .sigil-pair-breakpoints {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-block-start:8px;}
 .sigil-pair-breakpoints button {display:grid;align-content:center;text-align:start;text-wrap:balance;}
 .sigil-pair-breakpoints small {color:var(--pairs-muted);}
@@ -146,7 +178,8 @@ const css = `
 .sigil-compare-width-pairs button:disabled {opacity:.6;cursor:default;}
 .sigil-compare-width-pairs :is(button,input,select):focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:1px;}
 @container compare-pairs (max-width:270px) {
-  .sigil-pair-width-actions button {flex:1 1 25%;min-width:0;}
+  .sigil-pair-width-actions button {flex:1 1 25%;min-width:0;padding-inline:6px;}
+  .sigil-pair-width-actions .sigil-pair-breakpoint-toggle {min-inline-size:min-content;overflow-wrap:break-word;}
   .sigil-compare-width-pairs li:has(:is([data-pair-action=rename],[data-pair-action=widths])) {flex-wrap:wrap;justify-content:flex-end;gap:4px 8px;}
   .sigil-compare-width-pairs li:has(:is([data-pair-action=rename],[data-pair-action=widths])) [data-pair-action=apply] {flex-basis:100%;}
 }
@@ -160,6 +193,7 @@ export function openCompareWidthPairsDialog(options: {
   trigger: HTMLElement
   i18n?: I18n
   current: CompareSizePair
+  canvasSize?: { width: number; height: number }
   store: CompareSizePairStore
   focusWidth?: boolean
   onClose(pair?: CompareSizePair): void
@@ -239,6 +273,7 @@ export function openCompareWidthPairsDialog(options: {
   heightToggle.addEventListener('click', () => showHeights(heightFields.hidden))
   const breakpointToggle = doc.createElement('button')
   breakpointToggle.type = 'button'
+  breakpointToggle.className = 'sigil-pair-breakpoint-toggle'
   breakpointToggle.id = title.id + '-breakpoint-toggle'
   const breakpointChoices = doc.createElement('div')
   breakpointChoices.id = title.id + '-breakpoints'
@@ -286,6 +321,58 @@ export function openCompareWidthPairsDialog(options: {
     widthActions,
     breakpointChoices,
   )
+  const orientationSection = doc.createElement('section')
+  orientationSection.className = 'sigil-pair-orientations'
+  const orientationHeading = doc.createElement('h3')
+  orientationHeading.id = title.id + '-orientations'
+  orientationSection.setAttribute('aria-labelledby', orientationHeading.id)
+  const orientationList = doc.createElement('ul')
+  orientationList.setAttribute('role', 'list')
+  orientationSection.append(orientationHeading, orientationList)
+  const { canvasSize } = options
+  const orientationSources = [
+    ['orientation_canvas', canvasSize?.width, canvasSize?.height],
+    ['orientation_first', current[0], current[2]?.[0]],
+    ['orientation_second', current[1], current[2]?.[1]],
+  ] as const
+  const orientationActions: {
+    source: (typeof orientationSources)[number][0]
+    caption: HTMLElement
+    button: HTMLButtonElement
+    dimensions: string
+  }[] = []
+  const orientationKeys = new Set<string>()
+  for (const [source, width, height] of orientationSources) {
+    if (
+      width == null ||
+      height == null ||
+      width === height ||
+      !isViewportDimension(width) ||
+      !isViewportDimension(height)
+    )
+      continue
+    const shorter = Math.min(width, height)
+    const longer = Math.max(width, height)
+    const pair = createCompareSizePair(shorter, longer, [longer, shorter])
+    const key = compareSizePairKey(pair)
+    if (orientationKeys.has(key)) continue
+    orientationKeys.add(key)
+    const row = doc.createElement('li')
+    const button = doc.createElement('button')
+    button.type = 'button'
+    button.dataset.pairAction = 'apply'
+    if (key === compareSizePairKey(current)) button.setAttribute('aria-current', 'true')
+    const caption = doc.createElement('strong')
+    const previewSizes = doc.createElement('small')
+    const dimensions = pairName(pair)
+    previewSizes.textContent = dimensions
+    button.append(caption, previewSizes)
+    button.addEventListener('click', () => finish(pair))
+    row.append(button)
+    orientationList.append(row)
+    orientationActions.push({ source, caption, button, dimensions })
+  }
+  orientationSection.hidden = !orientationActions.length
   const sizes = doc.createElement('p')
   sizes.id = title.id + '-current'
   const save = doc.createElement('button')
@@ -293,6 +380,34 @@ export function openCompareWidthPairsDialog(options: {
   save.setAttribute('aria-describedby', sizes.id)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
+  const transfer = doc.createElement('details')
+  transfer.className = 'sigil-pair-transfer'
+  const transferSummary = doc.createElement('summary')
+  const transferForm = doc.createElement('form')
+  const transferLabel = doc.createElement('label')
+  const transferCaption = doc.createElement('span')
+  const transferInput = doc.createElement('input')
+  transferInput.type = 'text'
+  transferInput.autocomplete = 'off'
+  transferInput.spellcheck = false
+  transferInput.value = pairName(current)
+  const transferHint = doc.createElement('p')
+  transferHint.className = 'sigil-pair-hint'
+  transferHint.id = title.id + '-transfer-hint'
+  const transferStatus = doc.createElement('p')
+  transferStatus.id = title.id + '-transfer-status'
+  transferStatus.setAttribute('role', 'status')
+  transferInput.setAttribute('aria-describedby', `${transferHint.id} ${transferStatus.id}`)
+  const copyTransfer = doc.createElement('button')
+  copyTransfer.type = 'button'
+  const fillTransfer = doc.createElement('button')
+  fillTransfer.type = 'submit'
+  const transferActions = doc.createElement('div')
+  transferActions.className = 'sigil-pair-width-actions'
+  transferActions.append(fillTransfer, copyTransfer)
+  transferLabel.append(transferCaption, transferInput)
+  transferForm.append(transferLabel, transferHint, transferActions, transferStatus)
+  transfer.append(transferSummary, transferForm)
   const defaultLabel = doc.createElement('label')
   defaultLabel.className = 'sigil-pair-opening'
   const defaultCaption = doc.createElement('span')
@@ -315,8 +430,20 @@ export function openCompareWidthPairsDialog(options: {
   const recentList = doc.createElement('ul')
   recentList.setAttribute('role', 'list')
   recentSection.append(recentHeading, recentList)
+  const currentActions = doc.createElement('div')
+  currentActions.className = 'sigil-pair-current-actions'
+  currentActions.append(save, transfer)
   const overview = doc.createElement('div')
-  overview.append(sizes, save, status, defaultLabel, searchLabel, list, recentSection)
+  overview.append(
+    orientationSection,
+    sizes,
+    currentActions,
+    status,
+    defaultLabel,
+    searchLabel,
+    list,
+    recentSection,
+  )
   const renameForm = doc.createElement('form')
   renameForm.hidden = true
   const renameSizes = doc.createElement('p')
@@ -358,6 +485,8 @@ export function openCompareWidthPairsDialog(options: {
   let editingPair: CompareSizePair | undefined
   let editingWidths: { pair: CompareSizePair; draft: string[]; showHeights: boolean } | undefined
   let widthProblem: 'widths_duplicate' | 'name_unavailable' | 'widths_unavailable' | undefined
+  let transferMessage: 'text_copied' | 'text_manual' | 'text_invalid' | undefined
+  let copyingTransfer = false
   let composingName = false
   function savedName(pair: CompareSizePair) {
     const name = store.readName?.(pair)
@@ -385,6 +514,20 @@ export function openCompareWidthPairsDialog(options: {
       input.removeAttribute('aria-invalid')
     }
     renderWidthError()
+  }
+
+  const example = pairName(createCompareSizePair(1024, 390, [null, 844]))
+  function renderTransferStatus() {
+    transferInput.setAttribute('aria-invalid', String(transferMessage === 'text_invalid'))
+    transferStatus.textContent = transferMessage ? t(transferMessage, example) : ''
+  }
+
+  function readTransfer() {
+    const pair = parseCompareSizePairText(transferInput.value)
+    transferMessage = pair ? undefined : 'text_invalid'
+    renderTransferStatus()
+    if (!pair) transferInput.focus()
+    return pair
   }
 
   function applyButton(pair: CompareSizePair, dimensions: string, label?: string) {
@@ -444,6 +587,11 @@ export function openCompareWidthPairsDialog(options: {
       error.textContent = nameInput.getAttribute('aria-invalid') === 'true' ? t('invalid_name') : ''
       return
     }
+    orientationHeading.textContent = t('orientations')
+    for (const { source, caption, button, dimensions } of orientationActions) {
+      caption.textContent = t(source)
+      button.setAttribute('aria-label', t('apply', `${caption.textContent} · ${dimensions}`))
+    }
     const pairs = store.list()
     const name = pairName(current)
     const saved = new Set(pairs.map(pairName))
@@ -459,6 +607,12 @@ export function openCompareWidthPairsDialog(options: {
     sizes.textContent = t('current') + ' · ' + name
     save.disabled = stored
     save.textContent = t(stored ? 'saved' : 'save')
+    transferSummary.textContent = t('share_text')
+    transferCaption.textContent = t('sizes_text')
+    transferHint.textContent = t('text_hint', example)
+    copyTransfer.textContent = t('copy_text')
+    fillTransfer.textContent = t('fill_text')
+    renderTransferStatus()
     defaultLabel.hidden = !store.readDefault || !store.setDefault || !pairs.length
     if (!defaultLabel.hidden) {
       defaultCaption.textContent = t('opening_pair')
@@ -690,6 +844,40 @@ export function openCompareWidthPairsDialog(options: {
   cancelName.addEventListener('click', endRename)
   cancelWidths.addEventListener('click', () => endWidthEdit())
 
+  transferInput.addEventListener('input', () => {
+    transferMessage = undefined
+    renderTransferStatus()
+  })
+  copyTransfer.addEventListener('click', async () => {
+    if (copyingTransfer || !transfer.open || !dialog.open) return
+    const pair = readTransfer()
+    if (!pair) return
+    const text = pairName(pair)
+    transferInput.value = text
+    copyingTransfer = true
+    const copied = await copyPlainText(doc, text)
+    copyingTransfer = false
+    if (!transfer.open || !dialog.open || transferInput.value !== text) return
+    transferMessage = copied ? 'text_copied' : 'text_manual'
+    renderTransferStatus()
+    if (!copied) {
+      transferInput.focus()
+      transferInput.select()
+    }
+  })
+  transferForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    if (!transfer.open || !dialog.open) return
+    const pair = readTransfer()
+    if (!pair) return
+    writeDraft(sizeInputs, [pair[0], pair[1], pair[2]?.[0], pair[2]?.[1]])
+    showHeights(!!pair[2])
+    transfer.open = false
+    statusKey = 'text_filled'
+    render()
+    applyWidths.focus()
+  })
+
   widthForm.addEventListener('submit', (event) => {
     event.preventDefault()
     if (editingPair || !dialog.open) return
@@ -746,6 +934,9 @@ export function openCompareWidthPairsDialog(options: {
     if (!breakpointChoices.hidden) {
       showBreakpoints(false)
       breakpointToggle.focus({ preventScroll: true })
+    } else if (transfer.open && transfer.contains(doc.activeElement)) {
+      transfer.open = false
+      transferSummary.focus({ preventScroll: true })
     } else if (editingPair) endRename()
     else if (editingWidths) endWidthEdit()
     else finish()

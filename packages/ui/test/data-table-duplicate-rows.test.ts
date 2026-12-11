@@ -1,5 +1,34 @@
 import { expect, it } from 'vitest'
-import { previewDuplicateDataTableRows } from '../src/data-table-duplicate-rows.js'
+import {
+  previewBlankDataTableRows,
+  previewDuplicateDataTableRows,
+} from '../src/data-table-duplicate-rows.js'
+
+it('finds whole blank rows and leaves one row when every row is blank', () => {
+  const draft = {
+    caption: '',
+    headers: [{ text: 'Room' }, { text: 'Capacity' }],
+    rows: [
+      ['', '0'],
+      [' \n ', ''],
+      ['Studio A', ''],
+      ['', ''],
+    ].map((cells) => ({ cells })),
+  }
+  expect(previewBlankDataTableRows(draft)).toEqual({
+    candidates: [{ row: 1 }, { row: 3 }],
+    keepsFirst: false,
+  })
+  const rows = [draft.rows[1]!, draft.rows[3]!]
+  expect(previewBlankDataTableRows({ ...draft, rows })).toEqual({
+    candidates: [{ row: 1 }],
+    keepsFirst: true,
+  })
+  expect(previewBlankDataTableRows({ ...draft, rows: rows.slice(0, 1) })).toEqual({
+    candidates: [],
+    keepsFirst: true,
+  })
+})
 
 it('compares all cells or a complete set of selected columns in original row order', () => {
   const draft = {

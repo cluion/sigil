@@ -7,6 +7,7 @@ import {
 import { createStyleChangesPreviewFrame } from './style-transfer-preview-frame.js'
 import {
   createStylePreviewDifferences,
+  revealStylePreviewViewport,
   styleDifferenceCaptions,
   styleDifferenceStyles,
 } from './style-preview-differences.js'
@@ -20,6 +21,12 @@ export const previewCaptions = {
   before: ['套用前', 'Before'],
   after: ['套用後', 'After'],
   compare: ['同時對照', 'Compare both'],
+  compare_compact: ['雙畫面', 'Both'],
+  overlay: ['疊圖對照', 'Overlay comparison'],
+  overlay_compact: ['疊圖', 'Overlay'],
+  overlay_position: ['疊圖分隔位置', 'Overlay divider position'],
+  overlay_value: ['套用前 {before}%，套用後 {after}%', '{before}% before, {after}% after'],
+  overlay_scroll_edge: ['其中一側已到捲動邊界。', 'One preview has reached its scroll limit.'],
   sync_scroll: ['同步捲動', 'Sync scrolling'],
   size_unavailable: ['無可量測尺寸', 'Size unavailable'],
   width_change: ['寬 {value} px', 'Width {value} px'],
@@ -40,7 +47,8 @@ export const styleChangesPreviewStyles = `
 .sigil-style-preview-toolbar {display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:8px 16px 4px;}
 .sigil-style-preview-switch,.sigil-style-preview-nav {display:flex;gap:4px;}
 .sigil-style-preview-nav {margin-inline-start:auto;}
-.sigil-style-preview-switch {padding:2px;background:var(--st-soft);border-radius:7px;}
+.sigil-style-preview-switch {flex-wrap:wrap;min-inline-size:0;max-inline-size:100%;padding:2px;background:var(--st-soft);border-radius:7px;}
+.sigil-style-preview-switch-compact {display:none;}
 .sigil-style-preview-switch button {background:transparent;border-color:transparent;}
 .sigil-style-preview-switch button[aria-pressed=true] {background:var(--st-bg);border-color:var(--st-accent);color:var(--st-accent);font-weight:600;}
 :is(.sigil-style-preview-size,.sigil-style-preview-sync)[aria-pressed=true] {background:var(--st-soft);border-color:var(--st-accent);color:var(--st-accent);}
@@ -58,6 +66,24 @@ export const styleChangesPreviewStyles = `
 .sigil-style-preview-viewport {flex:1;min-height:0;position:relative;overflow:hidden;background:var(--sigil-color-bg,#f1f5f9);}
 .sigil-style-preview-panes {display:grid;grid-template-columns:minmax(0,1fr);block-size:100%;}
 .sigil-style-preview-panes[data-comparing] {grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;}
+.sigil-style-preview-panes[data-overlay] {position:relative;grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(0,1fr);gap:0;}
+.sigil-style-preview-panes[data-overlay] > .sigil-style-preview-pane {grid-area:1/1;}
+.sigil-style-preview-panes[data-overlay] > .sigil-style-preview-pane:first-child {
+  z-index:1;clip-path:inset(0 calc(100% - var(--st-overlay-reveal,50%)) 0 0);pointer-events:none;
+}
+.sigil-style-preview-panes[data-overlay] .sigil-device-compare-viewport {scrollbar-width:none;}
+.sigil-style-preview-panes[data-overlay] .sigil-device-compare-viewport::-webkit-scrollbar {display:none;}
+.sigil-style-preview-panes[data-overlay]:not([data-overlay-end])::after {
+  position:absolute;inset:0 auto 0 var(--st-overlay-reveal,50%);inline-size:2px;z-index:2;pointer-events:none;
+  background:var(--st-accent);box-shadow:0 0 0 1px var(--st-bg);content:'';transform:translateX(-50%);
+}
+.sigil-style-preview-overlay-controls:not([hidden]) {display:grid;flex:none;align-items:center;
+  grid-template-columns:auto minmax(36px,1fr) auto;gap:8px;padding:0 12px;direction:ltr;color:var(--st-text);}
+.sigil-style-preview-overlay-controls span {font-weight:600;}
+.sigil-style-preview-overlay-controls input {min-inline-size:0;inline-size:100%;min-block-size:44px;margin:0;accent-color:var(--st-accent);}
+.sigil-style-preview-overlay-status {position:absolute;z-index:3;inset:auto 4px 4px auto;
+  max-inline-size:calc(100% - 8px);margin:0;padding:4px 8px;border-radius:4px;
+  background:var(--st-bg);color:var(--st-text);border:1px solid var(--st-line);pointer-events:none;}
 .sigil-style-preview-pane {display:flex;flex-direction:column;min-inline-size:0;min-block-size:0;overflow:hidden;}
 .sigil-style-preview-pane > p {display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px;margin:0;padding:4px 8px;background:var(--st-soft);color:var(--st-text);}
 .sigil-style-preview-pane > p[hidden] {display:none;}
@@ -77,10 +103,12 @@ export const styleChangesPreviewStyles = `
   .sigil-style-preview-device {flex:1 0 100%;}
   .sigil-style-preview-device > label {display:grid;grid-template-columns:minmax(0,1fr);}
   .sigil-style-preview-device select {font-size:16px;}
+  .sigil-style-preview-switch-full {display:none;}
+  .sigil-style-preview-switch-compact {display:inline;}
 }
 @media (max-width:620px) {
-  .sigil-style-preview-panes[data-comparing] {grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr));}
-  dialog[data-preview] > form:has(> .sigil-style-target-preview .sigil-style-preview-panes[data-comparing]) {min-block-size:44rem;}
+  .sigil-style-preview-panes[data-comparing]:not([data-overlay]) {grid-template-columns:minmax(0,1fr);grid-template-rows:repeat(2,minmax(0,1fr));}
+  dialog[data-preview] > form:has(> .sigil-style-target-preview .sigil-style-preview-panes[data-comparing]:not([data-overlay])) {min-block-size:44rem;}
 }
 @media (orientation:landscape) and (max-height:440px) {
   .sigil-style-target-preview {display:grid;grid-template-columns:auto minmax(5rem,1fr);grid-template-rows:auto auto minmax(0,1fr);}
@@ -88,6 +116,10 @@ export const styleChangesPreviewStyles = `
   .sigil-style-preview-location {align-self:center;padding:2px 6px;max-block-size:2.8em;}
   .sigil-style-preview-notice,.sigil-style-preview-viewport {grid-column:1/-1;}
   .sigil-style-preview-viewport {grid-row:3;}
+  .sigil-style-target-preview[data-overlay-preview] {grid-template-rows:auto auto auto minmax(0,1fr);}
+  .sigil-style-preview-overlay-controls {grid-column:1/-1;grid-row:2;}
+  .sigil-style-target-preview[data-overlay-preview] .sigil-style-preview-notice {grid-row:3;}
+  .sigil-style-target-preview[data-overlay-preview] .sigil-style-preview-viewport {grid-row:4;}
 }
 ${styleDifferenceStyles}
 `
@@ -102,6 +134,7 @@ export interface StylePreviewView {
   after: boolean
   actualSize: boolean
   comparing?: boolean
+  overlayPercent?: number
   scrollLinked?: boolean
   widths?: ReadonlyMap<ResponsiveDevice, number>
 }
@@ -121,6 +154,7 @@ interface PanelOptions extends Omit<FrameOptions, 'title' | 'unavailableLabel' |
     initialWidths?: ReadonlyMap<ResponsiveDevice, number>
     getReferenceWidth?(): number | null
   }
+  onViewportChange?(frame: HTMLIFrameElement): void
   text(key: keyof typeof previewCaptions): string
 }
 
@@ -143,9 +177,28 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   const after = button(compare)
   const comparisonProperties = opts.comparisonProperties
   const compareBoth =
-    comparisonProperties || opts.draftVisibility || opts.draftImageSources?.size
+    comparisonProperties ||
+    opts.draftVisibility ||
+    opts.draftClasses?.size ||
+    opts.draftImageSources?.size
       ? button(compare)
       : undefined
+  const overlaySwitch = compareBoth && button(compare)
+  function viewChoice(control: HTMLButtonElement | undefined) {
+    if (!control) return
+    const full = doc.createElement('span')
+    full.className = 'sigil-style-preview-switch-full'
+    const compact = doc.createElement('span')
+    compact.className = 'sigil-style-preview-switch-compact'
+    control.append(full, compact)
+    return (label: string, shortLabel: string) => {
+      control.setAttribute('aria-label', label)
+      full.textContent = label
+      compact.textContent = shortLabel
+    }
+  }
+  const labelCompare = viewChoice(compareBoth)
+  const labelOverlay = viewChoice(overlaySwitch)
   const size = button(toolbar)
   size.className = 'sigil-style-preview-size'
   const syncScroll = compareBoth && button(toolbar)
@@ -207,7 +260,23 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   notice.hidden = true
   const viewport = doc.createElement('div')
   viewport.className = 'sigil-style-preview-viewport'
-  mount.replaceChildren(toolbar, location, notice, viewport)
+  const overlayControls = doc.createElement('div')
+  overlayControls.className = 'sigil-style-preview-overlay-controls'
+  overlayControls.hidden = true
+  const overlayBefore = doc.createElement('span')
+  const overlayAfter = doc.createElement('span')
+  const divider = doc.createElement('input')
+  divider.type = 'range'
+  divider.min = '0'
+  divider.max = '100'
+  divider.value = String(opts.initialView?.overlayPercent ?? 50)
+  overlayControls.append(overlayBefore, divider, overlayAfter)
+  const overlayStatus = doc.createElement('p')
+  overlayStatus.className = 'sigil-style-preview-overlay-status'
+  overlayStatus.setAttribute('role', 'status')
+  overlayStatus.hidden = true
+  viewport.append(overlayStatus)
+  mount.replaceChildren(toolbar, location, overlayControls, notice, viewport)
   const differences =
     differenceTrigger && comparisonProperties
       ? createStylePreviewDifferences(viewport, differenceTrigger, comparisonProperties, opts.text)
@@ -239,6 +308,8 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   let showingAfter = opts.initialView?.after ?? true
   let actualSize = opts.initialView?.actualSize ?? false
   let scrollLinked = opts.initialView?.scrollLinked ?? false
+  let overlay = false
+  let overlayRequest: number | undefined
   let readingSide: PreviewSide = 'after'
   let ready = false
   let comparison:
@@ -285,6 +356,8 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
         )
       }
     }
+    if (side === 'after' && overlaySwitch)
+      host.addEventListener('scroll', requestOverlaySync, { capture: true, passive: true })
     return frame
   }
   const preview = makePreview(currentPane ? currentPane.view : viewport, 'after', () => {
@@ -292,6 +365,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     stopMeasuring()
     refreshComparisonControls()
     locate()
+    opts.onViewportChange?.(preview.frame)
   })
 
   const jump = createStylePreviewJump(viewport, jumpTrigger, opts.text, (nextIndex) => {
@@ -362,7 +436,9 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
       ready &&
       preview.locate(target.id, { keepScroll, text: reading?.text, fitTarget: !!comparison })
     const beforeVisible =
-      comparison?.ready && comparison.frame.locate(target.id, { keepScroll, fitTarget: true })
+      comparison?.ready &&
+      comparison.frame.locate(target.id, { keepScroll: overlay || keepScroll, fitTarget: true })
+    syncOverlay()
     const caption = opts.text('hidden')
     if (notice.textContent !== caption) notice.textContent = caption
     notice.hidden = !ready || (!!comparison && !comparison.ready) || visible || !!beforeVisible
@@ -427,31 +503,96 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   }
   function refreshComparisonControls() {
     const enabled = ready && !!comparison?.ready
+    const overlayAvailable = !!comparison && overlay
+    overlayControls.hidden = !overlayAvailable
+    divider.disabled = !enabled
+    if (overlaySwitch) {
+      overlaySwitch.disabled = !ready || (!!comparison && !comparison.ready)
+      overlaySwitch.setAttribute('aria-pressed', String(overlayAvailable))
+    }
     if (differenceTrigger) {
       differenceTrigger.hidden = !comparison
       differenceTrigger.disabled = !enabled
     }
     if (!syncScroll) return
-    syncScroll.hidden = !comparison
+    syncScroll.hidden = !comparison || overlay
     syncScroll.disabled = !enabled
     syncScroll.setAttribute('aria-pressed', String(scrollLinked && enabled))
-    preview.setScrollLinked(scrollLinked && enabled)
-    comparison?.frame.setScrollLinked(scrollLinked && enabled)
+    preview.setScrollLinked((overlay || scrollLinked) && enabled)
+    comparison?.frame.setScrollLinked(!overlay && scrollLinked && enabled)
   }
   function scrollFrames(side: PreviewSide) {
-    if (!scrollLinked || !ready || !comparison?.ready) return
+    if (overlay || !scrollLinked || !ready || !comparison?.ready) return
     return side === 'before'
       ? ([comparison.frame, preview] as const)
       : ([preview, comparison.frame] as const)
   }
   function syncFrom(side: PreviewSide) {
+    if (overlay) {
+      if (side === 'after') requestOverlaySync()
+      return
+    }
     const pair = scrollFrames(side)
     if (!pair || side !== readingSide) return
     const [source, target] = pair
     const anchor = source.readScrollAnchor()
     if (anchor) target.followScrollAnchor(anchor)
   }
+  function syncOverlay() {
+    if (!overlay || !ready || !comparison?.ready) return
+    const baseline = comparison.frame
+    const position = preview.capturePosition()
+    const portKey = ({ ownerId, path }: (typeof position.scrollers)[number]) =>
+      JSON.stringify([ownerId, path])
+    const activePorts = new Set(position.scrollers.map(portKey))
+    const otherPorts = baseline
+      .capturePosition()
+      .scrollers.filter((port) => !activePorts.has(portKey(port)))
+      .map((port) => ({ ...port, left: 0, top: 0 }))
+    if (
+      !baseline.restorePosition({ ...position, scrollers: [...position.scrollers, ...otherPorts] })
+    )
+      return
+    const aligned = baseline.capturePosition()
+    const beforePorts = new Map(aligned.scrollers.map((port) => [portKey(port), port]))
+    const different = (after = 0, before = 0) => Math.abs(after - before) > 1
+    const clipped =
+      different(position.top, aligned.top) ||
+      different(position.left, aligned.left) ||
+      different(position.pageLeft, aligned.pageLeft) ||
+      different(position.viewportTop, aligned.viewportTop) ||
+      position.scrollers.some((port) => {
+        const other = beforePorts.get(portKey(port))
+        return different(port.top, other?.top) || different(port.left, other?.left)
+      })
+    overlayStatus.hidden = !clipped
+  }
+  function requestOverlaySync() {
+    if (!overlay || overlayRequest !== undefined) return
+    overlayRequest = doc.defaultView?.requestAnimationFrame(() => {
+      overlayRequest = undefined
+      syncOverlay()
+    })
+  }
+  function updateDivider() {
+    const percent = divider.valueAsNumber
+    panes?.style.setProperty('--st-overlay-reveal', percent + '%')
+    panes?.toggleAttribute('data-overlay-end', percent === 0 || percent === 100)
+    divider.setAttribute(
+      'aria-valuetext',
+      opts
+        .text('overlay_value')
+        .replace('{before}', String(percent))
+        .replace('{after}', String(100 - percent)),
+    )
+  }
   function keepLinkedReading(update: () => void) {
+    if (overlay) {
+      const saved = preview.capturePosition(targets[index]?.id)
+      update()
+      locate(preview.restorePosition(saved))
+      return
+    }
     const pair = scrollFrames(readingSide)
     const anchor = pair?.[0].readScrollAnchor()
     update()
@@ -461,8 +602,12 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   function refreshMode() {
     before.setAttribute('aria-pressed', String(!comparison && !showingAfter))
     after.setAttribute('aria-pressed', String(!comparison && showingAfter))
-    compareBoth?.setAttribute('aria-pressed', String(!!comparison))
+    compareBoth?.setAttribute('aria-pressed', String(!!comparison && !overlay))
+    mount.toggleAttribute('data-overlay-preview', overlay)
+    panes?.toggleAttribute('data-overlay', overlay)
     if (comparison && currentPane) {
+      currentPane.heading.hidden = comparison.original.heading.hidden = overlay
+      comparison.original.el.inert = overlay
       currentPane.label.textContent = opts.text('after')
       comparison.original.label.textContent = opts.text('before')
       identifyFrame(preview, opts.text('after'))
@@ -477,16 +622,21 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     comparison.frame.destroy()
     comparison.original.el.remove()
     comparison = undefined
+    overlay = false
+    overlayStatus.hidden = true
     readingSide = 'after'
     panes.removeAttribute('data-comparing')
+    panes.removeAttribute('data-overlay')
+    mount.removeAttribute('data-overlay-preview')
     currentPane.heading.hidden = true
   }
-  function startComparison() {
+  function startComparison(withOverlay = false) {
     if (comparison || !panes || !currentPane) return
     const original = pane()
     original.heading.hidden = currentPane.heading.hidden = false
     panes.prepend(original.el)
     panes.setAttribute('data-comparing', '')
+    panes.toggleAttribute('data-overlay', withOverlay)
     let frame: StylePreviewFrame
     try {
       frame = makePreview(original.view, 'before', () => {
@@ -499,12 +649,14 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     } catch {
       original.el.remove()
       panes.removeAttribute('data-comparing')
+      panes.removeAttribute('data-overlay')
       currentPane.heading.hidden = true
       notice.textContent = opts.text('unavailable')
       notice.hidden = false
       return
     }
     comparison = { original, frame, ready: false }
+    overlay = withOverlay
     frame.setAfter(false)
     if (actualSize) frame.setFit(false)
     preview.setAfter(true)
@@ -517,7 +669,8 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     const comparing = !!comparison
     if (!comparing && showingAfter === nextAfter) return
     const target = targets[index]
-    const targetVisibilityChanges = target && opts.draftVisibility?.has(target.id)
+    const targetVisibilityChanges =
+      target && (opts.draftVisibility?.has(target.id) || opts.draftClasses?.has(target.id))
     const wasVisible = targetVisibilityChanges && !!preview.readComponentBox(target.id)
     stopComparison()
     showingAfter = nextAfter
@@ -529,10 +682,33 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   }
   before.addEventListener('click', () => switchView(false))
   after.addEventListener('click', () => switchView(true))
-  compareBoth?.addEventListener('click', () => {
-    if (comparison) switchView(showingAfter)
-    else startComparison()
+  compareBoth?.addEventListener('click', (event) => {
+    if (overlay) setOverlay(false)
+    else if (comparison) switchView(showingAfter)
+    else {
+      startComparison()
+      if (panes?.hasAttribute('data-comparing') && event.detail > 0)
+        revealStylePreviewViewport(viewport)
+    }
   })
+  function setOverlay(next: boolean) {
+    if (!ready) return
+    if (!comparison) {
+      if (next) startComparison(true)
+      return
+    }
+    if (!comparison.ready || overlay === next) return
+    const saved = preview.capturePosition(targets[index]?.id)
+    overlay = next
+    readingSide = 'after'
+    overlayStatus.hidden = true
+    refreshMode()
+    preview.resizeForLayout()
+    comparison.frame.resizeForLayout()
+    locate(preview.restorePosition(saved))
+  }
+  overlaySwitch?.addEventListener('click', () => setOverlay(!overlay))
+  divider.addEventListener('input', updateDivider)
   syncScroll?.addEventListener('click', () => {
     if (syncScroll.disabled) return
     scrollLinked = !scrollLinked
@@ -593,6 +769,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     })
     refreshMode()
     refreshDevicePicker()
+    if (ready) opts.onViewportChange?.(preview.frame)
   }
   deviceSelect.addEventListener('change', () => {
     const next = devices.find(({ device }) => device === deviceSelect.value)?.device
@@ -606,7 +783,13 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     jump.update(updated)
     before.textContent = opts.text('before')
     after.textContent = opts.text('after')
-    if (compareBoth) compareBoth.textContent = opts.text('compare')
+    labelCompare?.(opts.text('compare'), opts.text('compare_compact'))
+    labelOverlay?.(opts.text('overlay'), opts.text('overlay_compact'))
+    overlayBefore.textContent = opts.text('before')
+    overlayAfter.textContent = opts.text('after')
+    overlayStatus.textContent = opts.text('overlay_scroll_edge')
+    divider.setAttribute('aria-label', opts.text('overlay_position'))
+    updateDivider()
     if (syncScroll) syncScroll.textContent = opts.text('sync_scroll')
     size.textContent = opts.text('actual')
     size.setAttribute('aria-pressed', String(actualSize))
@@ -621,7 +804,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   if (!showingAfter) preview.setAfter(false)
   if (actualSize) preview.setFit(false)
   translate(targets)
-  if (opts.initialView?.comparing) startComparison()
+  if (opts.initialView?.comparing) startComparison(opts.initialView.overlayPercent !== undefined)
   return {
     translate,
     frame: preview.frame,
@@ -636,6 +819,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
         after: showingAfter,
         actualSize,
         comparing: !!comparison,
+        overlayPercent: overlay ? divider.valueAsNumber : undefined,
         scrollLinked,
         widths: widthControl ? new Map(customWidths) : undefined,
       }
@@ -650,11 +834,16 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
       locate()
     },
     focus: () =>
-      ((comparison && compareBoth) || (showingAfter ? after : before)).focus({
+      (
+        (overlay && overlaySwitch) ||
+        (comparison && compareBoth) ||
+        (showingAfter ? after : before)
+      ).focus({
         preventScroll: true,
       }),
     firstControl: before,
     destroy() {
+      if (overlayRequest !== undefined) doc.defaultView?.cancelAnimationFrame(overlayRequest)
       widthControl?.destroy()
       mount.removeEventListener('keydown', dismissDifferences)
       jump.destroy()

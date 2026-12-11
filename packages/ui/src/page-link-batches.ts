@@ -3,7 +3,7 @@ import { documentTag, hasDocumentChildren } from './component-path.js'
 import { isOpaqueComponent } from './component-name.js'
 import { editableLink, type SelectedLink } from './layer-link-dialog.js'
 import { attribute } from './link-destination.js'
-import { readWebAddress } from './link-origin.js'
+import { matchesLinkPathPrefix, readWebAddress, type LinkPathPrefix } from './link-origin.js'
 import { indexPageLinks } from './page-links.js'
 
 type PageLink = ReturnType<typeof indexPageLinks>['all'][number]
@@ -33,6 +33,16 @@ export function groupPageLinkOrigins(batches: readonly PageLinkBatch[]): PageLin
     for (const location of locations) group.locations.push(location)
   }
   return [...origins.values()].sort((a, b) => b.locations.length - a.locations.length)
+}
+
+export function groupPageLinkPath(
+  batches: readonly PageLinkBatch[],
+  prefix: LinkPathPrefix,
+): PageLinkBatch | undefined {
+  const locations = batches.flatMap(({ href, locations }) =>
+    matchesLinkPathPrefix(href, prefix) ? locations : [],
+  )
+  if (locations.length) return { href: prefix.address, locations }
 }
 
 export function collectPageLinkBatches(

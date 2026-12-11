@@ -49,7 +49,14 @@ export interface PageIdReferenceIssue {
   locked: boolean
 }
 
-type Target = { id: string; node: ComponentNode; label: string; path: string }
+type Target = {
+  id: string
+  node: ComponentNode
+  label: string
+  path: string
+  visibleOn: readonly ResponsiveDevice[]
+  locked: boolean
+}
 
 function labelable(node: ComponentNode): boolean {
   const tag = documentTag(node) || (node.type === 'button' ? 'button' : '')
@@ -84,12 +91,6 @@ export function inspectPageIdReferences(
     }
     const label = componentDisplayName(node, { ...options, root: node === root })
     const id = attribute(node, 'id')
-    if (id) {
-      const entry = { id, node, label, path }
-      const existing = targets.get(id)
-      if (existing) existing.push(entry)
-      else targets.set(id, [entry])
-    }
     const visibility = { ...ancestors }
     for (const device of pageDevices) {
       if (!visibility[device].blocked)
@@ -100,11 +101,19 @@ export function inspectPageIdReferences(
         )
     }
     const locked = parentLocked || !!node.locked
-    if ((!options.sourceIds || options.sourceIds.has(node.id)) && hasPageIdReference(node)) {
+    const checkReferences =
+      (!options.sourceIds || options.sourceIds.has(node.id)) && hasPageIdReference(node)
+    if (id || checkReferences) {
       const devices = pageDevices.filter(
         (device) => !visibility[device].blocked && !visibility[device].hidden,
       )
-      sources.push({ source: node, label, path, devices, locked })
+      if (id) {
+        const entry = { id, node, label, path, visibleOn: devices, locked }
+        const existing = targets.get(id)
+        if (existing) existing.push(entry)
+        else targets.set(id, [entry])
+      }
+      if (checkReferences) sources.push({ source: node, label, path, devices, locked })
     }
     if (!hasDocumentChildren(documentTag(node))) return
     const context = path ? `${path} › ${label}` : label
@@ -136,11 +145,14 @@ export function inspectPageIdReferences(
       }
     }
   }
-  const uniqueTargets = Array.from(targets.values()).flatMap((entries) =>
-    entries.length === 1 && !idSpaces.test(entries[0]!.id) ? entries : [],
-  )
+  const uniqueTargets: Target[] = []
+  const duplicateTargets: Target[][] = []
+  for (const entries of targets.values()) {
+    if (entries.length > 1) duplicateTargets.push(entries)
+    else if (!idSpaces.test(entries[0]!.id)) uniqueTargets.push(entries[0]!)
+  }
 
-  return { root, issues, managed, uniqueTargets }
+  return { root, issues, managed, uniqueTargets, duplicateTargets }
 }
 
 export type PageIdReferenceReport = ReturnType<typeof inspectPageIdReferences>

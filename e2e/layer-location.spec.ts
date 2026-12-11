@@ -85,6 +85,54 @@ async function focusAfternoon(page: Page) {
   await expect(result(page, 'afternoon-signup')).toBeFocused()
 }
 
+test('Studio highlights hovered and keyboard-focused tree layers without moving the canvas', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const errors = await openSchedule(page)
+  const row = (id: string) => page.locator(`[role="treeitem"][data-layer-id="${id}"]`)
+  const title = row('workshop-title')
+  const highlight = canvas(page).locator('[data-sigil-layer-highlight]')
+  const readPosition = () => position(far(page))
+  await title.press('Enter')
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'workshop-title')
+  const initial = await readPosition()
+  expect(initial.fullyVisible).toBe(false)
+
+  await row('morning-signup').hover()
+  await expect(highlight).toHaveAttribute('data-sigil-id', 'morning-signup')
+  await expect(highlight).toHaveCSS('outline-style', 'dashed')
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'workshop-title')
+  expect(await readPosition()).toEqual(initial)
+  if (info.project.name === 'chromium')
+    await info.attach('tree-layer-highlight', {
+      body: await page.screenshot({ animations: 'disabled' }),
+      contentType: 'image/png',
+    })
+
+  await row('afternoon-signup').hover()
+  await expect(highlight).toHaveCount(0)
+  expect(await readPosition()).toEqual(initial)
+  await row('private-details').hover()
+  await expect(highlight).toHaveCount(0)
+  await title.press('ArrowDown')
+  await expect(row('morning')).toBeFocused()
+  await expect(highlight).toHaveAttribute('data-sigil-id', 'morning')
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'workshop-title')
+  expect(await readPosition()).toEqual(initial)
+
+  await search(page).focus()
+  await expect(highlight).toHaveCount(0)
+  await focusAfternoon(page)
+  await expect(marker(page)).toHaveAttribute('data-sigil-id', 'afternoon-signup')
+  await expect(highlight).toHaveCount(0)
+  await result(page, 'afternoon-signup').press('Enter')
+  await expect(selected(page)).toHaveAttribute('data-sigil-id', 'afternoon-signup')
+  await expect(marker(page)).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '復原', exact: true })).toBeDisabled()
+  expect(errors).toEqual([])
+})
+
 test('Studio 從鎖定篩選解鎖圖層，返回後可復原並找回原結果', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openSchedule(page)
@@ -202,6 +250,17 @@ test('英文暗色 SDK 可依章節從同名按鈕選取晚間場次', async ({ 
   const layerPanel = page.locator('.sigil-sdk-layers')
   const height = () => layerPanel.evaluate((el) => el.getBoundingClientRect().height)
   const treeHeight = await height()
+  const firstHeading = layerPanel.locator('[role="treeitem"][data-layer-id="heading"]')
+  const highlight = canvas(page).locator('[data-sigil-layer-highlight]')
+  await firstHeading.hover()
+  await expect(highlight).toHaveAttribute('data-sigil-id', 'heading')
+  await query.hover()
+  await expect(highlight).toHaveCount(0)
+  await firstHeading.press('/')
+  await expect(query).toBeFocused()
+  await query.fill('reserve')
+  await query.press('Escape')
+  await expect(firstHeading).toBeFocused()
   await query.fill('reserve')
   const rows = page.locator('[data-layer-result]')
   await expect(rows).toHaveCount(2)
@@ -218,7 +277,7 @@ test('英文暗色 SDK 可依章節從同名按鈕選取晚間場次', async ({ 
       body: await page.screenshot({ animations: 'disabled' }),
       contentType: 'image/png',
     })
-  await layerPanel.getByRole('button', { name: 'Clear search', exact: true }).click()
+  await layerPanel.getByRole('button', { name: 'Clear search text', exact: true }).click()
   await expect(query).toHaveValue('')
   await expect(query).toBeFocused()
   await expect(rows).toHaveCount(0)
@@ -429,8 +488,9 @@ test.describe('320 px 觸控', () => {
     await search(page).press('ArrowDown')
     await page.keyboard.press('ArrowDown')
     await expect(row).toBeFocused()
-    await expect(row).toHaveAccessibleDescription('')
+    await expect(row).toHaveAccessibleDescription('包含在目前範圍')
     await expect(marker(page)).toHaveCount(0)
+    await expect(canvas(page).locator('[data-sigil-layer-highlight]')).toHaveCount(0)
     expect((await position(far(page))).fullyVisible).toBe(false)
     await row.tap()
     const drawer = page.locator('[data-compact-panel="settings"]')

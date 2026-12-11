@@ -117,6 +117,14 @@ export const APPROVED_FINDINGS = [
     reason: 'Low-level Canvas fallback when the host does not provide HtmlPolicy.',
   },
   {
+    file: 'packages/ui/src/device-compare-frame.ts',
+    kind: 'dynamic setAttribute call',
+    source: 'input.setAttribute(name, original.getAttribute(name)!)',
+    count: 1,
+    reason:
+      'Copies attributes onto a new input after excluding handlers, resource and action attributes, upgrade hooks, and input value.',
+  },
+  {
     file: 'demo/rich-text.ts',
     kind: 'setHTML call',
     source: 'container.setHTML(input)',

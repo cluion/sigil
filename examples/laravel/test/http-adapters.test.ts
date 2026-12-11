@@ -12,12 +12,24 @@ import { createHttpAssetStore } from '../resources/js/http-asset-store'
 import { createActivityDownload } from '../resources/js/activity-download'
 import { createActivityLayerClipboard } from '../resources/js/activity-layer-clipboard'
 import {
+  acceptsDocumentStylesheets,
   acceptsImageAttribute,
   acceptsStyleDeclaration,
   assertDocument,
   validateGalleryDocument,
   validateDataTableDocument,
 } from '../resources/js/document-validation'
+
+it('uses the document stylesheet policy for editor drafts', () => {
+  const valid = [{ id: 'cards', rules: '.workshop-card { border-radius: 12px; }' }]
+  expect(acceptsDocumentStylesheets(valid)).toBe(true)
+  expect(acceptsDocumentStylesheets([...valid, { ...valid[0], id: 'cards' }])).toBe(false)
+  expect(
+    acceptsDocumentStylesheets([
+      { id: 'mobile', rules: '@media (max-width: 480px) { p { color: red } }' },
+    ]),
+  ).toBe(false)
+})
 
 describe('activity layer clipboard', () => {
   it('reads a group across mounts within one login and clears it when the login changes', () => {
@@ -147,7 +159,7 @@ it.each([
   expect(() => assertDocument(draft)).toThrow('node.attributes')
 })
 
-it.each(['mark', 'u'])('accepts <%s> inline text in a document draft', (tagName) => {
+it.each(['mark', 'u', 'sup', 'sub'])('accepts <%s> inline text in a document draft', (tagName) => {
   const draft = structuredClone(doc)
   draft.root.children![0]!.children = [
     { id: 'checkin', type: 'text', tagName, content: '請於 09:30 報到' },

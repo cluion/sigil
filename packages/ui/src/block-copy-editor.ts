@@ -26,6 +26,7 @@ type Control = {
   element: HTMLElement
   caption: HTMLElement
   input: HTMLTextAreaElement
+  locate?: HTMLButtonElement
   source?: {
     caption: HTMLElement
     select: HTMLSelectElement
@@ -54,9 +55,11 @@ const copy = {
   copiedOne: ['已帶入 1 個欄位。', 'Copied to 1 field.'],
   empty: ['找不到符合的文案欄位。', 'No matching text fields.'],
   reset: ['還原範本文字', 'Reset to template text'],
-  resetDuplicate: ['還原原始文案', 'Reset to original text'],
+  resetOriginal: ['還原原始文案', 'Reset to original text'],
   resetShort: ['還原文案', 'Reset text'],
   more: ['顯示更多文案', 'Show more text fields'],
+  locate: ['定位預覽', 'Locate'],
+  locateNamed: ['在預覽定位「{field}」', 'Locate “{field}” in preview'],
 } as const
 
 export const blockCopyEditorStyles = `
@@ -64,6 +67,12 @@ export const blockCopyEditorStyles = `
 .sigil-block-preview-dialog .sigil-block-copy-toggle[aria-expanded=true] {border-color:currentColor;background:var(--bp-soft);color:var(--bp-accent);}
 .sigil-block-preview-content {min-inline-size:0;}
 .sigil-block-preview-content[data-copy-open] {display:grid;gap:12px;align-items:start;margin-block-end:12px;}
+.sigil-block-copy-previews {min-inline-size:0;}
+.sigil-block-copy-location:not([hidden]) {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;
+  position:sticky;inset-block-start:0;z-index:3;gap:4px 8px;padding:4px;margin-block-end:6px;
+  background:var(--bp-bg);border:1px solid var(--bp-line);border-radius:6px;}
+.sigil-block-copy-location p {flex:1 1 8rem;min-inline-size:0;margin:0;overflow-wrap:anywhere;}
+.sigil-block-preview-dialog .sigil-block-copy-location button {border-color:var(--bp-line);padding-inline:8px;}
 .sigil-block-copy-editor {min-inline-size:0;border:1px solid var(--bp-line);border-radius:7px;background:var(--bp-soft);}
 .sigil-block-copy-editor header {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 8px;padding:6px 10px;}
 .sigil-block-copy-editor h3 {font-size:1rem;margin:0;}
@@ -77,7 +86,9 @@ export const blockCopyEditorStyles = `
 .sigil-block-copy-editor textarea {resize:vertical;}
 .sigil-block-copy-editor :is(input,textarea,select):focus-visible {outline:2px solid var(--bp-accent);outline-offset:-2px;}
 .sigil-block-copy-field {display:grid;gap:6px;min-inline-size:0;}
-.sigil-block-copy-field > label + label {font-weight:400;color:var(--bp-muted);}
+.sigil-block-copy-field-head {display:flex;align-items:center;justify-content:space-between;gap:6px;}
+.sigil-block-copy-field-head button {flex:none;}
+.sigil-block-copy-field > .sigil-block-copy-source {font-weight:400;color:var(--bp-muted);}
 .sigil-block-copy-source {position:relative;}
 .sigil-block-copy-source::after {content:'';pointer-events:none;position:absolute;inset-inline-end:13px;inset-block-end:20px;
   width:6px;height:6px;border-right:2px solid var(--bp-muted);border-bottom:2px solid var(--bp-muted);transform:rotate(45deg);}
@@ -151,8 +162,8 @@ export function createBlockCopyEditor(
   doc: Document,
   id: string,
   i18n: I18n | undefined,
-  onChange?: () => void,
-  options?: { duplicate?: boolean },
+  onChange?: (control?: HTMLElement) => void,
+  options?: { duplicate?: boolean; onLocate?(id: string, name: string): void },
 ) {
   const element = doc.createElement('section')
   element.id = id
@@ -194,6 +205,7 @@ export function createBlockCopyEditor(
   let fields: readonly Field[] = []
   let edits = new Map<string, string>()
   let replacementMode = false
+  let fromTemplate = true
   let sourceGroups = new Map<string, Field[]>()
   let matches: { target: Field; source: Field }[] = []
   let copied = 0
@@ -256,7 +268,7 @@ export function createBlockCopyEditor(
     title.textContent = t(
       replacementMode ? 'replacementTitle' : options?.duplicate ? 'duplicateTitle' : 'title',
     )
-    const resetLabel = t(options?.duplicate ? 'resetDuplicate' : 'reset')
+    const resetLabel = t(options?.duplicate || !fromTemplate ? 'resetOriginal' : 'reset')
     reset.textContent = replacementMode ? t('resetShort') : resetLabel
     reset.setAttribute('aria-label', resetLabel)
     copyMatches.textContent = t('copyMatches')
@@ -266,9 +278,16 @@ export function createBlockCopyEditor(
     sourceSearchCaption.textContent = t('sourceSearch')
     more.textContent = t('more')
     message.textContent = t('empty')
-    for (const { field, caption, source } of controls) {
+    for (const { field, caption, locate, source } of controls) {
       const name = names.get(field) ?? ''
       caption.textContent = name
+      if (locate) {
+        locate.textContent = t('locate')
+        locate.setAttribute(
+          'aria-label',
+          t('locateNamed').replace('{field}', () => name),
+        )
+      }
       if (source) {
         source.caption.textContent = t('source')
         source.select.setAttribute('aria-label', [t('source'), name].join(' · '))
@@ -327,7 +346,8 @@ export function createBlockCopyEditor(
         write(target, source.text)
         copied = 1
         refreshActions()
-        onChange?.()
+        select.scrollIntoView({ block: 'nearest' })
+        onChange?.(select)
       }
     })
     sync()
@@ -345,16 +365,32 @@ export function createBlockCopyEditor(
             phrase,
           ),
         )
-    controls = matches.slice(0, count).map((field) => {
+    controls = matches.slice(0, count).map((field, index) => {
       const fieldElement = doc.createElement('div')
       fieldElement.className = 'sigil-block-copy-field'
       const label = doc.createElement('label')
       const caption = doc.createElement('span')
       const input = doc.createElement('textarea')
+      input.id = id + '-field-' + index
+      label.htmlFor = input.id
       input.rows = 2
       input.value = value(field)
-      label.append(caption, input)
-      fieldElement.append(label)
+      label.append(caption)
+      let locate: HTMLButtonElement | undefined
+      if (options?.onLocate) {
+        const head = doc.createElement('div')
+        head.className = 'sigil-block-copy-field-head'
+        locate = doc.createElement('button')
+        locate.type = 'button'
+        locate.addEventListener('click', () =>
+          options.onLocate?.(field.node.id, caption.textContent ?? ''),
+        )
+        head.append(label, locate)
+        fieldElement.append(head, input)
+      } else {
+        label.append(input)
+        fieldElement.append(label)
+      }
       const source = reuseControl(field, input, fieldElement)
       function setDraft() {
         write(field, input.value)
@@ -367,7 +403,7 @@ export function createBlockCopyEditor(
         if (!(event as InputEvent).isComposing) setDraft()
       })
       input.addEventListener('compositionend', setDraft)
-      return { field, element: fieldElement, caption, input, source }
+      return { field, element: fieldElement, caption, input, locate, source }
     })
     list.replaceChildren(...controls.map(({ element }) => element))
     if (!matches.length) list.append(message)
@@ -375,11 +411,12 @@ export function createBlockCopyEditor(
     refresh()
   }
 
-  function focus() {
-    ;(!copyMatches.hidden && !copyMatches.disabled
-      ? copyMatches
-      : (controls[0]?.input ?? search)
-    ).focus()
+  function focus(fieldId?: string) {
+    const field =
+      fieldId === undefined ? undefined : controls.find(({ field }) => field.node.id === fieldId)
+    const first =
+      !copyMatches.hidden && !copyMatches.disabled ? copyMatches : (controls[0]?.input ?? search)
+    ;(field?.input ?? first).focus()
   }
 
   search.addEventListener('input', () => {
@@ -422,9 +459,15 @@ export function createBlockCopyEditor(
   })
   return {
     element,
-    load(next: readonly Field[], draft: Map<string, string>, source?: readonly Field[]) {
+    load(
+      next: readonly Field[],
+      draft: Map<string, string>,
+      context?: { source?: readonly Field[]; fromTemplate?: boolean },
+    ) {
       fields = next
       edits = draft
+      fromTemplate = context?.fromTemplate ?? true
+      const source = context?.source
       replacementMode = source !== undefined
       element.toggleAttribute('data-replacement-copy', replacementMode)
       sourceGroups = fieldsByRole(source ?? [])

@@ -1,9 +1,16 @@
-import { createI18n } from '@cluion/sigil-core'
+import {
+  createCommandRegistry,
+  createEngine,
+  createI18n,
+  type CommandContext,
+} from '@cluion/sigil-core'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createCommandPins,
   createCommandRecents,
+  createCommandSearchHistory,
   openCommandPalette,
+  workspaceCommandPaletteState,
   type CommandPaletteItem,
   type CommandPaletteOptions,
 } from '../src/index.js'
@@ -68,6 +75,164 @@ function fixture(options: Partial<CommandPaletteOptions> = {}) {
 }
 
 describe('command palette', () => {
+  it('explains a blocked literal match before selecting any related command', () => {
+    const hint = 'Copy a component in the editor first.'
+    const entry = { id: 'paste', label: 'Paste', disabled: true, unavailableReason: hint }
+    const related = { id: 'paste-image', label: 'Paste image' }
+    const h = fixture({ approximateSearch: true, getCommands: () => [entry, related] })
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['paste-image'])
+    h.query('pste')
+    expect(h.rows().some((row) => row.dataset.commandId === 'paste')).toBe(false)
+    h.query('paste')
+    const [row] = h.rows()
+    expect(row?.getAttribute('aria-disabled')).toBe('true')
+    expect(row?.getAttribute('aria-description')).toBe(hint)
+    expect(h.status.textContent).toContain(hint)
+    expect(h.input.hasAttribute('aria-activedescendant')).toBe(false)
+    row?.click()
+    h.press('Enter')
+    expect(h.run).not.toHaveBeenCalled()
+    h.press('ArrowDown')
+    expect(h.selected()).toBe('paste-image')
+
+    entry.disabled = false
+    h.query('paste')
+    expect(h.selected()).toBe('paste')
+    expect(h.rows()[0]?.getAttribute('aria-description')).toBeNull()
+    h.press('Enter')
+    expect(h.run).toHaveBeenCalledExactlyOnceWith('paste')
+  })
+
+  it('resolves live host guidance without inheriting guidance for an overridden builtin', () => {
+    const engine = createEngine({ doc: { version: 1, root: { id: 'page', type: 'section' } } })
+    const context = { engine, getDoc: engine.toJSON, clipboard: { get: () => null, set() {} } }
+    const command = { id: 'paste', when: () => false, run() {} }
+    expect(workspaceCommandPaletteState(command, context, { hostCommand: true })).toBeUndefined()
+    const explain = vi.fn(({ clipboard }: CommandContext) =>
+      clipboard.get() ? undefined : 'Select a catalog item.',
+    )
+    const custom = { ...command, paletteUnavailableReason: explain }
+    expect(workspaceCommandPaletteState(custom, context, { hostCommand: true })).toEqual({
+      disabled: true,
+      unavailableReason: 'Select a catalog item.',
+    })
+    expect(explain).toHaveBeenCalledOnce()
+    expect(workspaceCommandPaletteState({ ...custom, when: () => true }, context)).toEqual({})
+    expect(explain).toHaveBeenCalledOnce()
+  })
+
+  it('browses a purpose without typing, combines it with search, and returns to the same category', () => {
+    const entries: CommandPaletteItem[] = [
+      { id: 'colors', label: 'Review colors', category: 'style' },
+      { id: 'block', label: 'Review block', category: 'insert', searchOnly: true },
+      { id: 'intro', label: 'Introduce gallery', category: 'insert' },
+      { id: 'host', label: 'Review host data' },
+    ]
+    const searchHistory = createCommandSearchHistory()
+    const h = fixture({ searchHistory, getCommands: () => entries })
+    const purpose = (dialog: HTMLDialogElement) =>
+      dialog.querySelector<HTMLButtonElement>('.sigil-command-purpose-trigger')!
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['colors', 'intro', 'host'])
+    purpose(h.dialog).click()
+    h.button('區塊與素材（2）').click()
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['block', 'intro'])
+    h.query('review')
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['block'])
+    h.handle.close()
+    expect(searchHistory.list()[0]).toEqual({
+      query: 'review',
+      category: 'insert',
+      scope: 'all',
+      resultId: 'block',
+    })
+    const next = fixture({ searchHistory, getCommands: () => entries })
+    next.button('最近搜尋').click()
+    next.dialog.querySelector<HTMLButtonElement>('.sigil-command-search-history li button')!.click()
+    expect(purpose(next.dialog).textContent).toBe('區塊與素材')
+    expect(next.input.value).toBe('review')
+    expect(next.rows().map((row) => row.dataset.commandId)).toEqual(['block'])
+    expect(next.run).not.toHaveBeenCalled()
+  })
+
+  it('keeps eight distinct recent searches and treats the same query in a different scope separately', () => {
+    const searchHistory = createCommandSearchHistory()
+    searchHistory.record({ query: '  Ｒｅｐｌａｃｅ ', scope: 'all', resultId: 'old' })
+    searchHistory.record({ query: 'replace', scope: 'layers' })
+    searchHistory.record({ query: 'Replace', scope: 'all', resultId: 'new' })
+    searchHistory.record({ query: ' ', scope: 'pinned' })
+    expect(searchHistory.list()).toEqual([
+      { query: 'Replace', scope: 'all', resultId: 'new' },
+      { query: 'replace', scope: 'layers' },
+    ])
+    for (let index = 0; index < 8; index++)
+      searchHistory.record({ query: `query ${index}`, scope: 'all' })
+    expect(searchHistory.list().map(({ query }) => query)).toEqual(
+      Array.from({ length: 8 }, (_, index) => `query ${7 - index}`),
+    )
+    searchHistory.clear()
+    expect(searchHistory.list()).toEqual([])
+  })
+
+  it('replays a search using currently available results when the stored selection is absent', () => {
+    const searchHistory = createCommandSearchHistory()
+    const entries = [
+      { id: 'first', label: 'Shared command' },
+      { id: 'second', label: 'Shared command' },
+    ]
+    const original = fixture({ searchHistory, getCommands: () => entries })
+    original.query('Shared')
+    original.press('ArrowDown')
+    expect(original.selected()).toBe('second')
+    original.handle.close()
+
+    const next = fixture({ searchHistory, getCommands: () => [entries[0]!] })
+    next.button('最近搜尋').click()
+    next.dialog.querySelector<HTMLButtonElement>('.sigil-command-search-history li button')!.click()
+    expect(next.input.value).toBe('Shared')
+    expect(next.selected()).toBe('first')
+    expect(next.run).not.toHaveBeenCalled()
+  })
+
+  it('records successful registry executions after completion and skips failed commands and palette launchers', async () => {
+    const engine = createEngine({ doc: { version: 1, root: { id: 'page', type: 'section' } } })
+    const context = { engine, getDoc: engine.toJSON, clipboard: { get: () => null, set() {} } }
+    const recent = createCommandRecents(null, false, () => {})
+    cleanups.push(recent.destroy)
+    let finish!: (ran: boolean) => void
+    const registry = createCommandRegistry([
+      {
+        id: 'edit',
+        run: () =>
+          new Promise<boolean>((resolve) => {
+            finish = resolve
+          }),
+      },
+      { id: 'declined', run: () => false },
+      { id: 'disabled', when: () => false, run: () => true },
+      {
+        id: 'error',
+        run: () => {
+          throw new Error('Command failed')
+        },
+      },
+      { id: 'command-palette', run: () => true },
+      { id: 'open-pinned-commands', run: () => true },
+    ])
+    const commands = recent.track(Object.create(registry))
+    expect(commands.get('edit')).toBe(registry.get('edit'))
+    const pending = commands.run('edit', context)
+    expect(recent.ids()).toEqual([])
+    finish(true)
+    expect(await pending).toBe(true)
+    expect(recent.ids()).toEqual(['edit'])
+    for (const id of ['declined', 'disabled', 'missing'])
+      expect(await commands.run(id, context)).toBe(false)
+    await expect(commands.run('error', context)).rejects.toThrow('Command failed')
+    for (const id of ['command-palette', 'open-pinned-commands'])
+      expect(await commands.run(id, context)).toBe(true)
+    expect(recent.ids()).toEqual(['edit'])
+  })
+
   it('filters pinned block commands in their saved order and rejects an unpinned result', () => {
     const first = { id: 'preview-note', label: '預覽筆記', searchOnly: true, pinnable: false }
     const second = { ...first, id: 'preview-list', label: '預覽清單' }
@@ -95,6 +260,118 @@ describe('command palette', () => {
     query('')
     press('Enter')
     expect(run).toHaveBeenCalledExactlyOnceWith(second.id)
+  })
+
+  it('finds bookmarks globally and only activates available bookmarks in their own scope', () => {
+    const select = vi.fn()
+    const history = createCommandSearchHistory()
+    const bookmark: CommandPaletteItem = {
+      id: 'selection-bookmark:cta',
+      label: '上午報名入口',
+      description: '書籤 · 手機 · 420 px',
+      searchableContent: ['報名核對', '確認東側動線'],
+    }
+    let entries = [bookmark]
+    const bookmarkSearch = { items: () => entries, select }
+    const first = fixture({ bookmarkSearch, searchHistory: history })
+    expect(first.rows().map((row) => row.dataset.commandId)).not.toContain(bookmark.id)
+    first.query('報名核對')
+    expect(first.selected()).toBe(bookmark.id)
+    first.press('Enter')
+    expect(select).toHaveBeenCalledExactlyOnceWith(bookmark.id)
+    expect(first.run).not.toHaveBeenCalled()
+
+    const next = fixture({ bookmarkSearch, searchHistory: history })
+    next.button('元件書籤').click()
+    expect(next.input.getAttribute('aria-label')).toBe('搜尋元件書籤')
+    expect(next.rows().map((row) => row.dataset.commandId)).toEqual([bookmark.id])
+    next.query('確認東側')
+    entries = []
+    next.press('Enter')
+    expect(select).toHaveBeenCalledTimes(1)
+    expect(next.rows()).toHaveLength(0)
+    expect(next.status.textContent).toContain('已無法定位')
+    next.press('Escape')
+    expect(history.list()[0]).toMatchObject({ query: '確認東側', scope: 'bookmarks' })
+  })
+
+  it('previews bookmark locations and keeps size choices available for hidden targets', () => {
+    const select = vi.fn()
+    const preview = vi.fn((id: string | null) => id === 'cta')
+    const first = { id: 'selection-bookmark:cta', label: '報名入口' }
+    const second = { id: 'selection-bookmark:map', label: '報名地圖' }
+    const h = fixture({
+      initialScope: 'bookmarks',
+      bookmarkSearch: {
+        items: () => [first, second],
+        location: (id) =>
+          id === first.id
+            ? { layerId: 'cta', hasSavedViewport: false }
+            : { layerId: 'map', hasSavedViewport: true },
+        select,
+      },
+      layerSearch: { items: () => [], select: vi.fn(), preview },
+    })
+    h.query('報名')
+    h.press('Enter', { altKey: true })
+    expect(preview).toHaveBeenLastCalledWith('cta')
+    expect(h.button('前往書籤').hidden).toBe(false)
+    expect(h.button('沿用目前尺寸').hidden).toBe(true)
+    expect(select).not.toHaveBeenCalled()
+    h.press('ArrowDown')
+    expect(preview).toHaveBeenCalledWith('map')
+    expect(h.dialog.querySelector('.sigil-command-palette-layer-preview')?.textContent).toContain(
+      '目前尺寸無法預覽此書籤。',
+    )
+    expect(h.button('使用書籤尺寸').hidden).toBe(false)
+    expect(h.button('沿用目前尺寸').hidden).toBe(false)
+    h.press('Escape')
+    expect(preview).toHaveBeenLastCalledWith(null, { keepScroll: false })
+    expect(document.activeElement).toBe(h.input)
+    expect(h.input.value).toBe('報名')
+    expect(h.selected()).toBe(second.id)
+    h.press('Enter', { shiftKey: true })
+    expect(select).toHaveBeenCalledExactlyOnceWith(second.id, true)
+    expect(h.run).not.toHaveBeenCalled()
+  })
+
+  it('starts a canvas review from the matching pending bookmarks and remembers its filter', () => {
+    const history = createCommandSearchHistory()
+    const startReview = vi.fn()
+    const pending = { note: '核對報名入口與路線。', completed: false }
+    const entries = [
+      { id: 'morning', label: '上午報名', review: pending },
+      { id: 'evening', label: '晚上報名', review: pending },
+      { id: 'completed', label: '下午報名', review: { ...pending, completed: true } },
+      { id: 'schedule', label: '場次時間', review: pending },
+      { id: 'plain', label: '最後報名' },
+    ]
+    const options: Partial<CommandPaletteOptions> = {
+      initialScope: 'bookmarks',
+      bookmarkSearch: { items: () => entries, select: vi.fn(), startReview },
+      searchHistory: history,
+    }
+    const h = fixture(options)
+    const review = h.dialog.querySelector('select')!
+    review.value = 'pending'
+    review.dispatchEvent(new Event('change', { bubbles: true }))
+    h.query('報名')
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual(['morning', 'evening'])
+    expect(h.rows()[0]?.getAttribute('aria-description')).toBe('待校稿')
+    h.press('ArrowDown')
+    expect(h.selected()).toBe('evening')
+    h.button('開始畫布校稿').click()
+    expect(startReview).toHaveBeenCalledExactlyOnceWith(['morning', 'evening'], 'evening', '報名')
+    expect(history.list()[0]).toMatchObject({
+      bookmarkReviewFilter: 'pending',
+      resultId: 'evening',
+    })
+    const next = fixture(options)
+    next.button('最近搜尋').click()
+    next.dialog.querySelector<HTMLButtonElement>('.sigil-command-search-history li button')!.click()
+    expect(next.dialog.querySelector('select')?.value).toBe('pending')
+    expect(next.input.value).toBe('報名')
+    expect(next.selected()).toBe('evening')
   })
 
   it('opens layer search with @ and drops a result removed before activation', () => {
@@ -562,6 +839,40 @@ describe('command palette', () => {
     expect(h.rows()[0]?.hasAttribute('aria-description')).toBe(false)
     expect(h.rows()[1]?.getAttribute('aria-description')).toContain('相近拼字')
     h.query('renmae layre')
+    expect(h.rows()).toHaveLength(0)
+  })
+
+  it('matches authored excerpts alongside labels and keeps exact commands first', () => {
+    const h = fixture({
+      getCommands: () => [
+        {
+          id: 'preview-exhibition',
+          label: 'Preview Exhibition',
+          description: 'Printmaking',
+          searchableContent: ['Cut and ink the maple block.', 'Ink rollers beside blue proofs'],
+          searchOnly: true,
+        },
+        { id: 'blue-proofs', label: 'Blue proofs' },
+      ],
+    })
+    h.query('blue proofs')
+    expect(h.rows().map((row) => row.dataset.commandId)).toEqual([
+      'blue-proofs',
+      'preview-exhibition',
+    ])
+    h.query('printmaking blue proofs')
+    const [result] = h.rows()
+    expect(result?.dataset.commandId).toBe('preview-exhibition')
+    expect(result?.getAttribute('aria-description')).toBe(
+      'Printmaking · Ink rollers beside blue proofs',
+    )
+    expect([...result!.querySelectorAll('mark')].map((mark) => mark.textContent)).toEqual([
+      'blue',
+      'proofs',
+    ])
+    h.query('maple blue proofs')
+    expect(h.selected()).toBe('preview-exhibition')
+    h.query('blue missing')
     expect(h.rows()).toHaveLength(0)
   })
 

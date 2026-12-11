@@ -61,7 +61,11 @@ for (const touch of [false, true]) {
       await use(button(picker, '選擇插入目標'))
       await picker.getByRole('searchbox', { name: '搜尋圖層' }).fill('活動資訊')
       const infoId = (await infoSection.getAttribute('data-sigil-id'))!
-      await expect(picker.getByRole('listbox', { name: '符合的插入目標' })).toHaveValue(infoId)
+      await expect(
+        picker
+          .getByRole('listbox', { name: '符合的插入目標' })
+          .getByRole('option', { selected: true }),
+      ).toHaveAttribute('data-target-id', infoId)
       await position.selectOption('first')
       await use(button(picker, '使用此目標'))
       await expect(position).toHaveValue('first')

@@ -41,6 +41,7 @@ import {
 } from '@cluion/sigil-core'
 import {
   createCanvas,
+  activatePreviewButtonOnTap,
   cycleWorkspaceFocus,
   isWorkspaceFocusKey,
   createImageInsertion,
@@ -59,10 +60,14 @@ import {
   applyTheme,
   openContextMenu,
   createCommandRecents,
+  createCommandSearchHistory,
+  workspaceCommandCategory,
+  workspaceCommandPaletteState,
   createCommandPins,
   createColorPins,
   openCommandPalette,
   openShortcutReference,
+  createCommandShortcuts,
   createDeviceCompareControl,
   openHistoryDialog,
   openPageChangeReview,
@@ -71,16 +76,21 @@ import {
   openPageTextDialog,
   createPageTextNavigation,
   type PageTextResumePoint,
+  type PreviewTextMatching,
   createPageColorAction,
+  openWorkspaceSwatchDialog,
   openPageImageAltDialog,
   openPageQualityDialog,
   type PageQualityDialogOptions,
   openPageMetadataDialog,
+  openPageStylesheetsDialog,
+  openClassRenameDialog,
   openHeadingLevelDialog,
   createHeadingReviewVisit,
   createImageReviewVisit,
   createContrastReviewVisit,
   createIdReferenceReviewVisit,
+  createQualityFindingsVisit,
   createLinkNameReviewVisit,
   formFieldSettingsButton,
   createPageTextReviewVisit,
@@ -102,6 +112,7 @@ import {
   canShareSectionLink,
   openLinkRepairDialog,
   type BlocksInput,
+  type BlockInsertionAnchor,
   type BlockPlacementPosition,
   type ThemeChoice,
   type PropsPanelOptions,
@@ -110,6 +121,7 @@ import {
   type CanvasOverlapMenu,
   type CommandPaletteItem,
   type CommandPaletteSearch,
+  type CommandPaletteSelection,
   type RichTextAdapter,
 } from '@cluion/sigil-ui'
 import { JsonProjectStore } from '@cluion/sigil-store-json'
@@ -150,11 +162,15 @@ const i18nMessages = {
     'page_id_references.return': '返回參照檢查',
     'link_name.return': '返回連結名稱檢查',
     'page_metadata.title': '頁面標題與摘要',
+    'page_stylesheets.title': '文件樣式表',
+    'page_stylesheets.applied': '已套用文件樣式表。',
+    'class_rename.applied': '已重新命名 CSS 類別。',
     'page_metadata.applied': '已套用頁面設定',
     'page_metadata.readingTitle': '頁面語言與閱讀方向',
     'page_metadata.reading_applied': '已套用頁面語言與閱讀方向',
     'link_repair.title': '修復頁內連結',
     'page_quality.title': '檢查頁面',
+    'page_quality.return_findings': '返回問題明細',
     'heading_review.title': '檢查標題層級',
     'heading_review.return': '回到標題檢查',
     'toc.title': '插入頁面目錄',
@@ -166,8 +182,10 @@ const i18nMessages = {
     'anchor.return_references': '返回錨點參照',
     'anchor.inspect_references': '查看錨點參照',
     'section_link.title': '複製區段連結',
-    'component_export.title': '匯出元件 HTML',
+    'component_export.title': '匯出元件',
     'page_color.title': '全頁換色',
+    'workspace_swatch.manage': '管理工作區色票',
+    'workspace_swatch.applied': '已套用配色。按一次復原可還原。',
     'page_color.applied': '已更新所選位置的顏色。',
     'page_image_alt.no_source': '未提供圖片來源',
     'page_image_alt.srcset': '響應式圖片來源',
@@ -179,6 +197,9 @@ const i18nMessages = {
     'canvas.compare_devices': '比較裝置',
     'canvas.fit_workspace': '符合工作區',
     'canvas.fit_workspace_short': '符合',
+    'canvas.preview_rotate': '旋轉',
+    'canvas.preview_landscape': '旋轉為橫向預覽',
+    'canvas.preview_portrait': '旋轉為直向預覽',
     'canvas.reset_preview_zoom': '還原預覽倍率',
     'viewport_width.editing_zoom': '編輯倍率',
     'canvas.preview_sections': '跳至章節',
@@ -199,10 +220,12 @@ const i18nMessages = {
     'preview_focus.restart': '從頁首重來',
     'preview_focus.close': '關閉檢查',
     'preview_focus.history': '最近的焦點紀錄',
+    'preview_focus.finder_title': '尋找焦點元件',
     'preview_focus.download': '下載焦點紀錄',
     'preview_focus.download_limit': '以下為最近 {shown} 筆，共 {total} 次焦點移動。',
     'preview_focus.download_failed': '無法下載焦點紀錄，請再試一次。',
     'preview_focus.resumed': '從此處繼續',
+    'preview_focus.may_be_covered': '焦點可能被 {cover} 遮住',
     'preview_focus.unavailable': '這個元件目前無法前往。你可以選擇其他紀錄。',
     'preview_focus.edit': '編輯元件',
     'preview_focus.edit_short': '編輯',
@@ -213,10 +236,20 @@ const i18nMessages = {
     'page_map.short': '地圖',
     'page_map.scroll': '捲動頁面',
     'page_map.chapters': '搜尋地圖章節',
+    'page_map.text_short': '找文字',
+    'page_map.find_chapter_text': '搜尋「{section}」的文字',
     'page_map.sections': '章節',
+    'page_map.previous_chapter': '上一個地圖章節',
+    'page_map.next_chapter': '下一個地圖章節',
     'page_map.start': '頁首',
+    'page_map.position': '頁面位置',
+    'page_map.scrub_preview': '預看 · {section}',
+    'page_map.locate_section': '定位章節 · {section}',
     'page_map.fits': '全頁',
     'page_map.return_to_position': '返回跳轉前的位置',
+    'page_map.next_position': '前往下一個跳轉位置',
+    'page_map.history': '跳轉紀錄',
+    'page_map.history_short': '紀錄',
     'page_map.close': '關閉頁面地圖',
     'canvas.preview_sections_short': '章節',
     'canvas.preview_back': '返回預覽上一處',
@@ -249,6 +282,7 @@ const i18nMessages = {
     'blocks.position_section_end': '章節結尾',
     'blocks.insert_before_target': '插入於「{name}」之前',
     'blocks.insert_after_selection': '插入於「{name}」之後',
+    'blocks.placement_options': '插入選項',
     'blocks.insert_first_target': '插入「{name}」的開頭',
     'blocks.insert_last_target': '插入「{name}」的結尾',
     'blocks.insert_section_end_target': '插入「{name}」章節的結尾',
@@ -265,6 +299,12 @@ const i18nMessages = {
     'blocks.gallery': '範本圖庫',
     'blocks.gallery_search': '搜尋範本名稱或內容',
     'blocks.gallery_placeholder': '搜尋名稱或內容',
+    'blocks.gallery_sort': '排序',
+    'blocks.gallery_files': '範本檔案',
+    'blocks.gallery_clear_filters': '清除範本篩選',
+    'blocks.gallery_sort_default': '預設順序',
+    'blocks.gallery_sort_name': '依名稱',
+    'blocks.gallery_sort_pinned': '釘選優先',
     'blocks.gallery_more': '顯示更多範本',
     'blocks.gallery_no_match': '找不到符合的範本。請調整搜尋詞或分類。',
     'blocks.gallery_empty': '尚無範本。選取畫布元件後可將它存為範本。',
@@ -342,6 +382,8 @@ const i18nMessages = {
     'layers.kind_filter': '元件類型',
     'layers.reveal': '在圖層中顯示',
     'layers.select_sibling_kind': '選取同類圖層',
+    'layers.select_all_siblings': '選取全部可編輯同層圖層',
+    'layers.invert_selection': '反選同層圖層',
     'layers.select_section_content': '選取目前章節內容',
     'layers.back_to_results': '返回搜尋結果',
     'layers.back_to_outline': '返回標題大綱',
@@ -366,7 +408,7 @@ const i18nMessages = {
     'layers.kind_list': '清單',
     'layers.kind_embed': '嵌入內容',
     'layers.kind_other': '其他',
-    'layers.search_clear': '清除搜尋',
+    'layers.search_clear': '清除關鍵字',
     'layers.search_count': '找到 {count} 個圖層',
     'layers.search_none': '找不到符合的圖層',
     'layers.search_more': '顯示更多結果',
@@ -374,10 +416,12 @@ const i18nMessages = {
     'layers.all': '所有圖層',
     'layers.outline': '標題大綱',
     'layers.outline_search': '搜尋標題或區段',
-    'layers.outline_search_hint': '搜尋標題、區段或 #錨點',
+    'layers.outline_search_hint': '標題或 #錨點',
     'layers.outline_search_link': '也可貼上含錨點的頁面網址。',
     'layers.outline_device': '大綱裝置',
     'layers.outline_levels': '顯示層級',
+    'layers.outline_hide_filters': '收起篩選',
+    'layers.outline_show_filters': '顯示篩選',
     'layers.outline_all_levels': '所有層級',
     'layers.outline_all_devices': '所有裝置',
     'layers.outline_device_empty': '此裝置沒有可見標題',
@@ -388,6 +432,9 @@ const i18nMessages = {
     'layers.outline_no_matches': '找不到符合的標題',
     'layers.outline_untitled': '未命名標題',
     'layers.outline_location': '目前章節與附近標題',
+    'layers.outline_reorder': '排列章節',
+    'layers.outline_reorder_prompt': '選擇標題，核對與它同層的章節順序。',
+    'layers.outline_reorder_unavailable': '「{title}」目前無法排列。請選擇另一個標題。',
     'layers.outline_back': '返回標題清單',
     'layers.outline_visible_count': '顯示 {count}／{total} 個標題',
     'layers.outline_expand': '展開「{title}」的子標題',
@@ -405,6 +452,7 @@ const i18nMessages = {
     'media.album.added_after': '照片已加入相簿。',
     'ungroup.title': '解除容器',
     'canvas.adjust_padding': '調整內距',
+    'canvas.box_model_title': '檢查盒模型',
     'canvas.adjust_radius': '調整圓角',
     'canvas.adjust_shadow': '調整陰影',
     'canvas.adjust_border': '調整邊框',
@@ -416,6 +464,8 @@ const i18nMessages = {
     'canvas.adjust_text_spacing': '調整文字間距',
     'canvas.adjust_text_wrap': '調整文字換行',
     'canvas.adjust_grid_flow': '格線填入順序',
+    'canvas.adjust_overflow': '調整內容溢出',
+    'canvas.adjust_sticky': '調整捲動固定',
     'canvas.adjust_text_alignment': '調整文字對齊',
     'canvas.adjust_text_color': '調整文字顏色',
     'canvas.adjust_min_height': '調整區段最小高度',
@@ -427,9 +477,13 @@ const i18nMessages = {
     'layout_guides.equalize': '同列等寬',
     'layout_guides.columns': '調整格線欄數',
     'layout_guides.title': '版面輔助線',
+    'alignment_guides.title': '設定對齊參考線',
+    'alignment_guides.toggle': '切換對齊參考線',
     'canvas.focus_toggle': '切換專注畫布',
     'canvas.zoom_selection': '縮放至選取元件',
     'canvas.zoom_keys': '在畫布按 +、− 縮放，按 0 回到 100%',
+    'canvas.zoom_wheel': '按住 Alt／Option 捲動，以指標為中心縮放',
+    'canvas.zoom_pinch': '在編輯畫布上雙指縮放',
     'canvas.return_from_selection_zoom': '返回縮放前位置',
     'canvas.focus_enter': '專注畫布',
     'canvas.focus_exit': '顯示編輯面板',
@@ -462,6 +516,9 @@ const i18nMessages = {
     'move.search_keys': '↓ 看結果 · Enter 繼續',
     'move.destination': '目的地',
     'move.last_destination': '上次目的地',
+    'move.last_placement': '上次放置位置',
+    'move.recent_before': '在「{anchor}」之前',
+    'move.recent_after': '在「{anchor}」之後',
     'move.position': '插入位置',
     'move.before_label': '放在這個元件之前',
     'move.after_label': '放在這個元件之後',
@@ -482,11 +539,16 @@ const i18nMessages = {
     'move.unchanged': '已在這個位置',
     'layers.expand': '展開子圖層',
     'layers.collapse': '收合子圖層',
+    'layers.expand_branch': '展開此分支全部圖層',
+    'layers.collapse_branch': '收合此分支全部圖層',
     'layers.collapse_other_branches': '收合其他分支',
     'layers.focus_branch': '只看此容器的圖層',
+    'layers.compare_with': '與其他圖層比較樣式',
+    'layers.previous_scope': '上一個範圍',
     'layers.canvas_scope': '畫布圖層範圍',
     'layers.canvas_scope_name': '容器 · {name}',
     'layers.canvas_scope_exit': '結束聚焦',
+    'layers.dim_outside_scope': '淡化其他區段',
     'layers.restore_expansion': '還原圖層展開',
     'canvas.component_actions': '元件操作',
     'canvas.locate_selection': '在畫布定位',
@@ -510,6 +572,13 @@ const i18nMessages = {
     'canvas.list_item': '清單項目',
     'canvas.cancel_editing': '取消編輯',
     'canvas.editing_text': '正在編輯文字',
+    'canvas.text_counts': '文字統計',
+    'canvas.count_draft': '草稿',
+    'canvas.count_selection': '已選取',
+    'canvas.count_character': '{n} 字元',
+    'canvas.count_characters': '{n} 字元',
+    'canvas.count_word': '{n} 詞',
+    'canvas.count_words': '{n} 詞',
     'canvas.text_commit_failed': '未能完成編輯。草稿已保留，請再試一次。',
     'canvas.select_parent': '選取父層',
     'canvas.insert_after': '在下方新增區塊',
@@ -546,9 +615,11 @@ const i18nMessages = {
     'media.empty_page': '本頁尚無圖片',
     'media.current': '使用中',
     'media.view_full_image': '查看大圖',
+    'media.view_locations': '查看位置',
     'media.asset_changed': '這張素材已更新，請重新選擇圖片。',
     'media.empty_search': '沒有符合的圖片，請試試其他名稱。',
     'media.close': '關閉',
+    'media.return_locations': '返回圖片使用位置',
     'media.upload': '上傳圖片',
     'media.pick_and_stop': '使用圖片並停止待傳檔案',
     'media.drop_files': '可拖放圖片，或按「上傳圖片」選取多張。',
@@ -575,9 +646,20 @@ const i18nMessages = {
     'style.declaration_comparison_title': '裝置宣告對照',
     'style.search_empty': '找不到符合的欄位，試試「內距」或「padding」。',
     'style.search_count': '找到 {count} 個欄位',
+    'style.search_source': '樣式來源',
+    'style.search_retain': '跨元件保留搜尋',
+    'style.search_source_all': '所有來源',
+    'style.search_source_current': '目前裝置',
+    'style.search_source_inherited': '沿用上層',
+    'style.search_source_empty': '此來源沒有符合的欄位。',
     'style.search_recent': '最近定位',
     'style.search_pinned': '已釘選欄位（{count}）',
     'style.search_pinned_list': '已釘選的樣式欄位',
+    'style.search_pin_reorder': '排序欄位',
+    'style.search_pin_earlier': '上移「{name}」',
+    'style.search_pin_later': '下移「{name}」',
+    'style.search_pin_moved': '「{name}」已移至第 {position} 位。',
+    'style.search_pin_temporary': '變更只保留在此次開啟的編輯器。',
     'style.search_pin': '釘選「{name}」',
     'style.search_unpin': '取消釘選「{name}」',
     'style.search_pin_unavailable': '目前無法使用此欄位',
@@ -866,6 +948,10 @@ const i18nMessages = {
     'editor.move_down': '下移',
     'canvas.move_earlier': '同層往前移',
     'canvas.move_later': '同層往後移',
+    'canvas.move_range_start': '移到同層範圍開頭',
+    'canvas.move_range_end': '移到同層範圍結尾',
+    'canvas.moved_range_start': '已移到可編輯的同層範圍開頭。',
+    'canvas.moved_range_end': '已移到可編輯的同層範圍結尾。',
     'editor.delete': '刪除',
     'editor.context_menu': '節點操作',
   },
@@ -891,11 +977,15 @@ const i18nMessages = {
     'page_id_references.return': 'Return to reference review',
     'link_name.return': 'Return to link name review',
     'page_metadata.title': 'Page title and description',
+    'page_stylesheets.title': 'Document stylesheets',
+    'page_stylesheets.applied': 'Document stylesheets applied.',
+    'class_rename.applied': 'CSS class renamed.',
     'page_metadata.applied': 'Page settings updated',
     'page_metadata.readingTitle': 'Page language and reading direction',
     'page_metadata.reading_applied': 'Page language and reading direction updated',
     'link_repair.title': 'Repair page links',
     'page_quality.title': 'Review page',
+    'page_quality.return_findings': 'Return to findings',
     'heading_review.title': 'Review heading levels',
     'heading_review.return': 'Back to heading review',
     'toc.title': 'Insert table of contents',
@@ -907,8 +997,10 @@ const i18nMessages = {
     'anchor.return_references': 'Return to anchor references',
     'anchor.inspect_references': 'Show anchor references',
     'section_link.title': 'Copy section link',
-    'component_export.title': 'Export component HTML',
+    'component_export.title': 'Export component',
     'page_color.title': 'Replace page color',
+    'workspace_swatch.manage': 'Manage workspace swatches',
+    'workspace_swatch.applied': 'Colors applied. Undo restores the previous colors.',
     'page_color.applied': 'Updated colors at the selected locations.',
     'page_image_alt.no_source': 'No image source',
     'page_image_alt.srcset': 'Responsive image source',
@@ -920,6 +1012,9 @@ const i18nMessages = {
     'canvas.compare_devices': 'Compare devices',
     'canvas.fit_workspace': 'Fit to workspace',
     'canvas.fit_workspace_short': 'Fit',
+    'canvas.preview_rotate': 'Rotate',
+    'canvas.preview_landscape': 'Rotate to landscape preview',
+    'canvas.preview_portrait': 'Rotate to portrait preview',
     'canvas.reset_preview_zoom': 'Reset preview zoom',
     'viewport_width.editing_zoom': 'Editing zoom',
     'canvas.preview_sections': 'Jump to section',
@@ -943,7 +1038,9 @@ const i18nMessages = {
     'preview_focus.restart': 'Restart at the top',
     'preview_focus.close': 'Close audit',
     'preview_focus.history': 'Recent focus steps',
+    'preview_focus.finder_title': 'Find focus targets',
     'preview_focus.resumed': 'Continue from here',
+    'preview_focus.may_be_covered': 'Focus may be covered by {cover}',
     'preview_focus.unavailable': 'This control is no longer available. Choose another step.',
     'preview_focus.edit': 'Edit component',
     'preview_focus.edit_short': 'Edit',
@@ -954,10 +1051,20 @@ const i18nMessages = {
     'page_map.short': 'Map',
     'page_map.scroll': 'Scroll through page',
     'page_map.chapters': 'Search map sections',
+    'page_map.text_short': 'Find text',
+    'page_map.find_chapter_text': 'Find text in {section}',
     'page_map.sections': 'Sections',
+    'page_map.previous_chapter': 'Previous map section',
+    'page_map.next_chapter': 'Next map section',
     'page_map.start': 'Top of page',
+    'page_map.position': 'Page position',
+    'page_map.scrub_preview': 'Preview · {section}',
+    'page_map.locate_section': 'Locate section · {section}',
     'page_map.fits': 'Full page',
     'page_map.return_to_position': 'Return to position before jump',
+    'page_map.next_position': 'Go to next map position',
+    'page_map.history': 'Navigation history',
+    'page_map.history_short': 'History',
     'page_map.close': 'Close page map',
     'canvas.preview_sections_short': 'Sections',
     'canvas.preview_back': 'Back to previous position',
@@ -993,6 +1100,7 @@ const i18nMessages = {
     'blocks.position_section_end': 'End of section',
     'blocks.insert_before_target': 'Insert before {name}',
     'blocks.insert_after_selection': 'Insert after {name}',
+    'blocks.placement_options': 'Insertion options',
     'blocks.insert_first_target': 'Insert at the start of {name}',
     'blocks.insert_last_target': 'Insert at the end of {name}',
     'blocks.insert_section_end_target': 'Insert at the end of the {name} section',
@@ -1009,6 +1117,12 @@ const i18nMessages = {
     'blocks.gallery': 'Template gallery',
     'blocks.gallery_search': 'Search template names or content',
     'blocks.gallery_placeholder': 'Search name or content',
+    'blocks.gallery_sort': 'Sort',
+    'blocks.gallery_files': 'Template files',
+    'blocks.gallery_clear_filters': 'Clear template filters',
+    'blocks.gallery_sort_default': 'Default order',
+    'blocks.gallery_sort_name': 'By name',
+    'blocks.gallery_sort_pinned': 'Pinned first',
     'blocks.gallery_more': 'Show more templates',
     'blocks.gallery_no_match': 'No matching templates. Try another search term or category.',
     'blocks.gallery_empty':
@@ -1087,6 +1201,8 @@ const i18nMessages = {
     'layers.kind_filter': 'Component type',
     'layers.reveal': 'Show in Layers',
     'layers.select_sibling_kind': 'Select matching layers',
+    'layers.select_all_siblings': 'Select all editable siblings',
+    'layers.invert_selection': 'Invert sibling selection',
     'layers.select_section_content': 'Select current section content',
     'layers.back_to_results': 'Back to search results',
     'layers.back_to_outline': 'Back to heading outline',
@@ -1113,7 +1229,7 @@ const i18nMessages = {
     'layers.kind_list': 'List',
     'layers.kind_embed': 'Embed',
     'layers.kind_other': 'Other',
-    'layers.search_clear': 'Clear search',
+    'layers.search_clear': 'Clear search text',
     'layers.search_count': 'Matching layers ({count})',
     'layers.search_none': 'No matching layers',
     'layers.search_more': 'Show more results',
@@ -1121,10 +1237,12 @@ const i18nMessages = {
     'layers.all': 'All layers',
     'layers.outline': 'Heading outline',
     'layers.outline_search': 'Search headings or sections',
-    'layers.outline_search_hint': 'Heading, section or #anchor',
+    'layers.outline_search_hint': 'Heading or #anchor',
     'layers.outline_search_link': 'You can also paste a page URL with a fragment.',
     'layers.outline_device': 'Outline device',
     'layers.outline_levels': 'Heading levels',
+    'layers.outline_hide_filters': 'Hide filters',
+    'layers.outline_show_filters': 'Show filters',
     'layers.outline_all_levels': 'All levels',
     'layers.outline_all_devices': 'All devices',
     'layers.outline_device_empty': 'No visible headings on this device',
@@ -1135,6 +1253,10 @@ const i18nMessages = {
     'layers.outline_no_matches': 'No matching headings',
     'layers.outline_untitled': 'Untitled heading',
     'layers.outline_location': 'Current section and nearby headings',
+    'layers.outline_reorder': 'Reorder sections',
+    'layers.outline_reorder_prompt': 'Choose a heading to review its sibling sections.',
+    'layers.outline_reorder_unavailable':
+      '“{title}” cannot be reordered here. Choose another heading.',
     'layers.outline_back': 'Back to headings',
     'layers.outline_visible_count': 'Showing {count} of {total} headings',
     'layers.outline_expand': 'Expand subheadings of {title}',
@@ -1152,6 +1274,7 @@ const i18nMessages = {
     'media.album.added_after': 'Photos added to the album.',
     'ungroup.title': 'Ungroup container',
     'canvas.adjust_padding': 'Adjust padding',
+    'canvas.box_model_title': 'Inspect box model',
     'canvas.adjust_radius': 'Adjust corner radius',
     'canvas.adjust_shadow': 'Adjust shadow',
     'canvas.adjust_border': 'Adjust border',
@@ -1163,6 +1286,8 @@ const i18nMessages = {
     'canvas.adjust_text_spacing': 'Adjust text spacing',
     'canvas.adjust_text_wrap': 'Adjust text wrapping',
     'canvas.adjust_grid_flow': 'Grid fill order',
+    'canvas.adjust_overflow': 'Adjust overflow',
+    'canvas.adjust_sticky': 'Adjust sticky positioning',
     'canvas.adjust_text_alignment': 'Adjust text alignment',
     'canvas.adjust_text_color': 'Adjust text color',
     'canvas.adjust_min_height': 'Adjust section minimum height',
@@ -1174,9 +1299,13 @@ const i18nMessages = {
     'layout_guides.equalize': 'Equal card widths',
     'layout_guides.columns': 'Adjust grid columns',
     'layout_guides.title': 'Layout guides',
+    'alignment_guides.title': 'Configure alignment guides',
+    'alignment_guides.toggle': 'Toggle alignment guides',
     'canvas.focus_toggle': 'Toggle canvas focus',
     'canvas.zoom_selection': 'Zoom to selection',
     'canvas.zoom_keys': 'On the canvas, press + or − to zoom, or 0 for 100%',
+    'canvas.zoom_wheel': 'Hold Alt or Option and scroll to zoom at the pointer',
+    'canvas.zoom_pinch': 'Pinch with two fingers on the editing canvas',
     'canvas.return_from_selection_zoom': 'Return to pre-zoom position',
     'canvas.focus_enter': 'Focus canvas',
     'canvas.focus_exit': 'Show editing panels',
@@ -1209,6 +1338,9 @@ const i18nMessages = {
     'move.search_keys': '↓ Results · Enter to continue',
     'move.destination': 'Destination',
     'move.last_destination': 'Last destination',
+    'move.last_placement': 'Last placement',
+    'move.recent_before': 'Before {anchor}',
+    'move.recent_after': 'After {anchor}',
     'move.position': 'Placement',
     'move.before_label': 'Place before this component',
     'move.after_label': 'Place after this component',
@@ -1229,11 +1361,16 @@ const i18nMessages = {
     'move.unchanged': 'Already at this position',
     'layers.expand': 'Expand children',
     'layers.collapse': 'Collapse children',
+    'layers.expand_branch': 'Expand all layers in this branch',
+    'layers.collapse_branch': 'Collapse all layers in this branch',
     'layers.collapse_other_branches': 'Collapse other branches',
     'layers.focus_branch': 'Focus container layers',
+    'layers.compare_with': 'Compare styles with another layer',
+    'layers.previous_scope': 'Previous scope',
     'layers.canvas_scope': 'Canvas layer scope',
     'layers.canvas_scope_name': 'Container · {name}',
     'layers.canvas_scope_exit': 'Exit layer focus',
+    'layers.dim_outside_scope': 'Dim outside scope',
     'layers.restore_expansion': 'Restore layer expansion',
     'canvas.component_actions': 'Component actions',
     'canvas.locate_selection': 'Locate on canvas',
@@ -1257,6 +1394,13 @@ const i18nMessages = {
     'canvas.list_item': 'List item',
     'canvas.cancel_editing': 'Cancel editing',
     'canvas.editing_text': 'Editing text',
+    'canvas.text_counts': 'Text counts',
+    'canvas.count_draft': 'Draft',
+    'canvas.count_selection': 'Selected',
+    'canvas.count_character': '{n} character',
+    'canvas.count_characters': '{n} characters',
+    'canvas.count_word': '{n} word',
+    'canvas.count_words': '{n} words',
     'canvas.text_commit_failed': 'Could not finish editing. Your draft is still here. Try again.',
     'canvas.select_parent': 'Select parent',
     'canvas.insert_after': 'Add block below',
@@ -1293,9 +1437,11 @@ const i18nMessages = {
     'media.empty_page': 'This page has no images',
     'media.current': 'In use',
     'media.view_full_image': 'View full image',
+    'media.view_locations': 'View locations',
     'media.asset_changed': 'This image has changed. Select it again to review the new file.',
     'media.empty_search': 'No matching images. Try another name.',
     'media.close': 'Close',
+    'media.return_locations': 'Return to image locations',
     'media.upload': 'Upload image',
     'media.pick_and_stop': 'Use image and stop queued uploads',
     'media.drop_files': 'Drop images here or select multiple files with Upload image.',
@@ -1322,9 +1468,20 @@ const i18nMessages = {
     'style.declaration_comparison_title': 'Compare device declarations',
     'style.search_empty': 'No matching fields. Try “padding” or “color”.',
     'style.search_count': 'Matching fields: {count}',
+    'style.search_source': 'Style source',
+    'style.search_retain': 'Keep search across components',
+    'style.search_source_all': 'All sources',
+    'style.search_source_current': 'This device',
+    'style.search_source_inherited': 'Inherited',
+    'style.search_source_empty': 'No matching fields from this source.',
     'style.search_recent': 'Recently located',
     'style.search_pinned': 'Pinned fields ({count})',
     'style.search_pinned_list': 'Pinned style fields',
+    'style.search_pin_reorder': 'Reorder fields',
+    'style.search_pin_earlier': 'Move {name} earlier',
+    'style.search_pin_later': 'Move {name} later',
+    'style.search_pin_moved': 'Moved {name} to position {position}.',
+    'style.search_pin_temporary': 'These changes apply during this editing session.',
     'style.search_pin': 'Pin {name}',
     'style.search_unpin': 'Unpin {name}',
     'style.search_pin_unavailable': 'Unavailable for the current layout',
@@ -1617,6 +1774,10 @@ const i18nMessages = {
     'editor.move_down': 'Move Down',
     'canvas.move_earlier': 'Move earlier among siblings',
     'canvas.move_later': 'Move later among siblings',
+    'canvas.move_range_start': 'Move to start of sibling range',
+    'canvas.move_range_end': 'Move to end of sibling range',
+    'canvas.moved_range_start': 'Moved to the start of the editable sibling range.',
+    'canvas.moved_range_end': 'Moved to the end of the editable sibling range.',
     'editor.delete': 'Delete',
     'editor.context_menu': 'Node actions',
   },
@@ -1634,6 +1795,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['review-page-quality', 'page_quality.title'],
   ['page-image-alt', 'page_image_alt.title'],
   ['page-metadata', 'page_metadata.title'],
+  ['page-stylesheets', 'page_stylesheets.title'],
   ['page-reading-settings', 'page_metadata.readingTitle'],
   ['repair-page-links', 'link_repair.title'],
   ['review-heading-levels', 'heading_review.title'],
@@ -1645,6 +1807,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['export-component-html', 'component_export.title'],
   ['show-anchor-references', 'anchor.inspect_references'],
   ['page-color-replace', 'page_color.title'],
+  ['manage-workspace-swatches', 'workspace_swatch.manage'],
   ['select-parent', 'canvas.select_parent'],
   ['duplicate', 'canvas.duplicate'],
   ['copy-layer-to-clipboard', 'layers.copy_to_clipboard'],
@@ -1666,6 +1829,7 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['insert-image-here', 'media.insert_here'],
   ['ungroup-components', 'ungroup.title'],
   ['adjust-padding', 'canvas.adjust_padding'],
+  ['inspect-box-model', 'canvas.box_model_title'],
   ['adjust-radius', 'canvas.adjust_radius'],
   ['adjust-shadow', 'canvas.adjust_shadow'],
   ['adjust-border', 'canvas.adjust_border'],
@@ -1687,7 +1851,11 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['equalize-flex-widths', 'layout_guides.equalize'],
   ['adjust-grid-columns', 'layout_guides.columns'],
   ['adjust-grid-flow', 'canvas.adjust_grid_flow'],
+  ['adjust-overflow', 'canvas.adjust_overflow'],
+  ['adjust-sticky', 'canvas.adjust_sticky'],
   ['layout-guides', 'layout_guides.title'],
+  ['configure-alignment-guides', 'alignment_guides.title'],
+  ['toggle-alignment-guides', 'alignment_guides.toggle'],
   ['canvas-focus', 'canvas.focus_toggle'],
   ['zoom-to-selection', 'canvas.zoom_selection'],
   ['return-from-selection-zoom', 'canvas.return_from_selection_zoom'],
@@ -1704,15 +1872,22 @@ const commandLabelKeys = new Map<string, keyof typeof i18nMessages.en>([
   ['open-component-properties', 'editor.open_properties'],
   ['reveal-layer', 'layers.reveal'],
   ['reveal-outline-section', 'layers.outline_reveal'],
+  ['expand-layer-branch', 'layers.expand_branch'],
+  ['collapse-layer-branch', 'layers.collapse_branch'],
   ['collapse-other-layer-branches', 'layers.collapse_other_branches'],
   ['focus-layer-branch', 'layers.focus_branch'],
+  ['compare-with-layer', 'layers.compare_with'],
   ['restore-layer-expansion', 'layers.restore_expansion'],
   ['select-sibling-kind', 'layers.select_sibling_kind'],
+  ['select-sibling-layers', 'layers.select_all_siblings'],
+  ['invert-layer-selection', 'layers.invert_selection'],
   ['select-section-content', 'layers.select_section_content'],
   ['rename-layer', 'layers.rename'],
   ['search-within-container', 'layers.search_within'],
   ['move-up', 'editor.move_up'],
   ['move-down', 'editor.move_down'],
+  ['move-to-range-start', 'canvas.move_range_start'],
+  ['move-to-range-end', 'canvas.move_range_end'],
   ['delete', 'editor.delete'],
   ['save', 'editor.save'],
   ['save-as-template', 'editor.save_as_template'],
@@ -1741,7 +1916,7 @@ export interface EditorOptions {
   layerClipboard?: LayerClipboard | false
   /** 最近插入紀錄的本機命名空間。預設跟隨釘選設定，false 只保留至面板卸載。 */
   blockRecentStorageKey?: string | false
-  /** 最近使用與固定指令的本機儲存範圍。未設定範圍或使用 false 時僅保留在目前編輯器。 */
+  /** 最近使用、固定指令與自訂快捷鍵的本機儲存範圍。使用 false 時僅保留在目前編輯器。 */
   commandPaletteStorageKey?: string | false
   /** 固定元件、閱讀書籤與常用圖層搜尋的本機儲存範圍。 */
   selectionPinStorageKey?: string | false
@@ -1761,6 +1936,10 @@ export interface EditorOptions {
   acceptsColorValue?: (value: string) => boolean
   /** 檢查全頁換色後，該 CSS 屬性的完整值能否儲存。 */
   acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  /** Validate the complete ordered draft before stylesheet preview or application. */
+  acceptsDocumentStylesheets?: (
+    stylesheets: Readonly<NonNullable<SigilDoc['stylesheets']>>,
+  ) => boolean
   /** 檢查宿主可儲存的內距、外距與項目間距值。 */
   acceptsSpacingValue?: (value: string) => boolean
   /** 檢查宿主能儲存的文字排版屬性值。 */
@@ -1883,6 +2062,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   let palette: ReturnType<typeof openCommandPalette> | undefined
   let shortcutReference: ReturnType<typeof openShortcutReference>
   const commandPaletteScope = opts.commandPaletteStorageKey ?? opts.blockPinStorageKey ?? false
+  const commandSearchHistory = createCommandSearchHistory()
   const commandRecents = createCommandRecents(
     mountEl.ownerDocument.defaultView,
     commandPaletteScope,
@@ -1899,6 +2079,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   let searchQuery = ''
   let matchCase = false
   let wholeWord = false
+  let foldWidth = false
   let previewing = false
   let canvasFocused = false
   let compactLibrary: ReturnType<typeof createCompactBlockLibrary> | undefined
@@ -1932,6 +2113,20 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       run: () => canvas.stepSelection?.(direction) ?? false,
     })
   }
+  for (const [id, direction] of [
+    ['move-to-range-start', -1],
+    ['move-to-range-end', 1],
+  ] as const) {
+    commandMap.set(id, {
+      id,
+      when: () => !!canvas.canMoveSelectionToEdge?.(direction),
+      run() {
+        if (!canvas.moveSelectionToEdge?.(direction)) return false
+        showCommandStatus(direction < 0 ? 'canvas.moved_range_start' : 'canvas.moved_range_end')
+        return true
+      },
+    })
+  }
   function canOpenPalette(): boolean {
     if (palette || !canOpenEditorDialog()) return false
     const dialog = layout.ownerDocument.activeElement?.closest(
@@ -1942,7 +2137,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   function openWorkspacePalette(
     trigger: HTMLElement,
     initialScope?: 'pinned',
-    resume?: { query: string; resultId: string; scope?: CommandPaletteSearch['scope'] },
+    resume?: CommandPaletteSelection & { status?: string },
   ) {
     if (!canOpenPalette()) return
     closeMenu?.()
@@ -1951,19 +2146,31 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     let closedSearch: CommandPaletteSearch | undefined
     const blockPreviews = () =>
       engine.getTree().id === documentId
-        ? (blocksPanel?.previewCommands?.() ?? []).filter(({ id }) => !commandMap.has(id))
+        ? (blocksPanel?.previewCommands?.() ?? [])
+            .filter(({ id }) => !commandMap.has(id))
+            .map((item) => ({ ...item, category: 'insert' as const }))
+        : []
+    const savedInsertions = () =>
+      engine.getTree().id === documentId
+        ? (blocksPanel?.savedInsertionCommands?.() ?? []).filter(({ id }) => !commandMap.has(id))
         : []
     palette = openCommandPalette({
       mount: layout,
       i18n,
       trigger,
       initialScope: resume?.scope ?? initialScope,
+      initialCategory: resume?.category,
+      initialBookmarkReviewFilter: resume?.bookmarkReviewFilter,
       initialQuery: resume?.query,
       initialResultId: resume?.resultId,
+      initialStatus: resume?.status,
       getCommands: () => [
         ...paletteItems(),
-        ...(engine.getTree().id === documentId ? savedSearches : []),
+        ...(engine.getTree().id === documentId
+          ? savedSearches.map((item) => ({ ...item, category: 'canvas' as const }))
+          : []),
         ...blockPreviews(),
+        ...savedInsertions(),
       ],
       getPinnedBlockIds: () =>
         engine.getTree().id === documentId
@@ -1989,15 +2196,70 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           canvas.revealSelection?.({ focusToolbar: true, openDisclosures: true, afterLayout: true })
         },
       },
+      bookmarkSearch: {
+        hasItems: () =>
+          engine.getTree().id === documentId && selectionPath.hasPaletteBookmarks?.() === true,
+        items: () =>
+          engine.getTree().id === documentId ? (selectionPath.paletteBookmarks?.() ?? []) : [],
+        location: (id) =>
+          engine.getTree().id === documentId
+            ? selectionPath.paletteBookmarkLocation?.(id)
+            : undefined,
+        select(id, keepCurrentViewport) {
+          if (
+            canOpenEditorDialog() &&
+            engine.getTree().id === documentId &&
+            !selectionPath.selectPaletteBookmark?.(id, keepCurrentViewport)
+          )
+            showCommandStatus()
+        },
+        startReview(ids, first, query) {
+          if (!canOpenEditorDialog() || engine.getTree().id !== documentId) return
+          const started = selectionPath.startPaletteBookmarkReview?.(ids, first, (source, id) => {
+            if (engine.getTree().id !== documentId || !canOpenPalette()) return false
+            openWorkspacePalette(source, undefined, {
+              resultId: id,
+              query,
+              scope: 'bookmarks',
+              bookmarkReviewFilter: 'pending',
+            })
+            return true
+          })
+          if (!started) showCommandStatus()
+        },
+      },
       approximateSearch: true,
       getRecentCommands: commandRecents.ids,
+      searchHistory: commandSearchHistory,
       commandPins,
+      shortcutEditor: {
+        canAssign: commandShortcuts.canAssign,
+        get: commandShortcuts.get,
+        open(selection) {
+          if (!canOpenEditorDialog() || engine.getTree().id !== documentId) return
+          const returnToPalette = (status?: string) => {
+            if (engine.getTree().id === documentId)
+              openWorkspacePalette(trigger, undefined, { ...selection, status })
+          }
+          if (
+            !showKeyboardShortcuts(trigger, { id: selection.resultId, onReturn: returnToPalette })
+          )
+            returnToPalette()
+        },
+      },
       getPinnedCommandLabel(id) {
         const command = commandMap.get(id)
         return command && commandLabel(command)
       },
       run(id) {
         if (!canOpenEditorDialog()) return
+        const insertion = savedInsertions().find((item) => item.id === id)
+        if (insertion) {
+          if (!finishEditingForNavigation() || !canOpenEditorDialog()) return
+          const target = insertion.resolve()
+          if (!target || !openBlockPlacement(target, trigger)) showCommandStatus()
+          return
+        }
         const availableBlocks = new Set(blockPreviews().map((item) => item.id))
         if (availableBlocks.has(id)) {
           const selection = engine.getSelection()
@@ -2022,6 +2284,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
                     query: search.query,
                     resultId,
                     scope: search.scope,
+                    category: search.category,
                   })
                 },
               },
@@ -2044,16 +2307,12 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           if (!saved.apply()) showCommandStatus()
           return
         }
-        const run =
-          !commandMap.has(id) && props.stylePresetCommands?.matches(id)
-            ? runStylePresetCommand(id)
-            : commands.run(id, makeCtx())
-        void run
+        const preset = !commandMap.has(id) && props.stylePresetCommands?.matches(id)
+        void (preset ? runStylePresetCommand(id) : commands.run(id, makeCtx()))
           .then((ran) => {
-            if (ran) {
-              commandRecents.record(id)
-              palette?.refresh()
-            }
+            if (!ran) return
+            if (preset) commandRecents.record(id)
+            palette?.refresh()
           })
           .catch(() => showCommandStatus())
       },
@@ -2217,6 +2476,31 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     when: () => !destroyed && !previewing && !mountEl.closest('[inert]'),
     run: pageColorAction.run,
   })
+  let closeWorkspaceSwatches: ReturnType<typeof openWorkspaceSwatchDialog> | undefined
+  commandMap.set('manage-workspace-swatches', {
+    id: 'manage-workspace-swatches',
+    when: () => canOpenEditorDialog() && !closeWorkspaceSwatches,
+    run() {
+      if (closeWorkspaceSwatches || !finishEditingForNavigation()) return
+      closeWorkspaceSwatches = openWorkspaceSwatchDialog({
+        mount: layout,
+        pins: colorPins,
+        i18n,
+        application: {
+          engine,
+          canvas,
+          richText: opts.richText?.resolver,
+          acceptsColorValue: opts.acceptsColorValue,
+          acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
+          onApplied: () => showCommandStatus('workspace_swatch.applied'),
+        },
+        getTrigger: () => paletteButton,
+        onClose: () => {
+          closeWorkspaceSwatches = undefined
+        },
+      })
+    },
+  })
   function canReviewPage() {
     return canOpenEditorDialog() && !pageReviewDialog && !imageAltDialog
   }
@@ -2240,6 +2524,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           | 'contrastResume'
           | 'linkNameResume'
           | 'idReferenceResume'
+          | 'findingsResume'
           | 'focusLayoutReview'
         > = {},
       ) {
@@ -2247,6 +2532,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           mount: layout,
           engine,
           i18n,
+          linkPages: opts.linkPages,
           canvasFrame: canvas.iframe,
           getDevice: canvas.getDevice,
           richText: opts.richText?.resolver,
@@ -2291,6 +2577,19 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
               () => revealComponent(id, device),
             )
           },
+          onVisitFinding(id, device, point, action, width, navigation) {
+            qualityFindingsVisit.visit(
+              id,
+              point,
+              (findingsResume) => openQuality({ findingsResume }),
+              () => revealComponent(id, device, width, action),
+              navigation && {
+                navigation,
+                reveal: (target, width) =>
+                  revealComponent(target.id, target.device, width, target.action),
+              },
+            )
+          },
           onRevealContrast: visitContrast,
           onEditContrastColor(id, device, width, resume) {
             visitContrast(id, device, width, resume, true)
@@ -2319,7 +2618,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
             id,
             resume,
             (contrastResume) => openQuality({ contrastResume }),
-            () => revealComponent(id, device, width, editColor),
+            () => revealComponent(id, device, width, editColor ? 'color' : undefined),
           )
         }
 
@@ -2327,7 +2626,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           id: string,
           device: ReturnType<typeof canvas.getDevice>,
           width?: number,
-          editColor = false,
+          edit?: 'anchor' | 'color',
         ) {
           if (!canOpenEditorDialog() || !findNode(engine.getTree(), id)) return
           const switching =
@@ -2337,11 +2636,13 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           else if (switching) canvas.setDevice(device)
           engine.select(id)
           canvas.revealSelection?.({
-            focusToolbar: !editColor,
+            focusToolbar: !edit,
             openDisclosures: true,
             afterLayout: switching,
           })
-          if (editColor && engine.getSelection() === id) {
+          if (!edit || engine.getSelection() !== id) return
+          if (edit === 'anchor') focusProperty('[data-anchor-name]:enabled')
+          else {
             if (canvas.adjustTextColor?.()) return
             revealComponentProperties()
             props.revealStyleField?.('color')
@@ -2413,6 +2714,62 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       },
     })
   }
+  function canEditDocumentStylesheets() {
+    return (
+      canOpenEditorDialog() && !pageReviewDialog && !imageAltDialog && !!engine.updateStylesheets
+    )
+  }
+  function editDocumentStylesheets(trigger: HTMLElement = paletteButton, findClass?: string) {
+    if (
+      !canEditDocumentStylesheets() ||
+      !finishEditingForNavigation() ||
+      !canEditDocumentStylesheets()
+    )
+      return false
+    pageReviewDialog = {
+      close: openPageStylesheetsDialog({
+        mount: layout,
+        engine,
+        i18n,
+        device: canvas.getDevice(),
+        trigger,
+        canvasFrame: canvas.iframe,
+        findClass,
+        accepts: opts.acceptsDocumentStylesheets,
+        onClose(applied) {
+          pageReviewDialog = undefined
+          if (applied) showCommandStatus('page_stylesheets.applied')
+        },
+      }),
+    }
+    return true
+  }
+  function renameDocumentClass(trigger: HTMLElement, className: string) {
+    const canRename = () => canOpenEditorDialog() && !pageReviewDialog && !imageAltDialog
+    if (!canRename() || !finishEditingForNavigation() || !canRename()) return false
+    pageReviewDialog = {
+      close: openClassRenameDialog({
+        mount: layout,
+        engine,
+        i18n,
+        device: canvas.getDevice(),
+        canvasFrame: canvas.iframe,
+        trigger,
+        className,
+        accepts: opts.acceptsDocumentStylesheets,
+        onClose(applied) {
+          pageReviewDialog = undefined
+          if (applied) showCommandStatus('class_rename.applied')
+        },
+      }),
+    }
+    return true
+  }
+  commandMap.set('page-stylesheets', {
+    id: 'page-stylesheets',
+    when: canEditDocumentStylesheets,
+    run: () => editDocumentStylesheets(),
+  })
   function selectedContents() {
     const selected = engine.getSelection()
     return selected
@@ -2472,7 +2829,13 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
           pageReviewDialog = openDataTableDialog({
             ...options,
             nodeId: selected,
+            preview: {
+              canvasFrame: canvas.iframe,
+              device: canvas.getDevice(),
+              viewportWidth: canvas.iframe.clientWidth,
+            },
             validateDocument: opts.validateDataTableDocument,
+            acceptsStyleDeclaration: opts.acceptsStyleDeclaration,
             workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
             canEdit: canOpenEditorDialog,
             onApplied(tableId) {
@@ -2515,6 +2878,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
         } else {
           pageReviewDialog = openLinkRepairDialog({
             ...options,
+            linkPages: opts.linkPages,
             canvasFrame: canvas.iframe,
             getDevice: canvas.getDevice,
           })
@@ -2706,6 +3070,8 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   const layerActions = {
     'reveal-layer': () => layers.revealSelection(),
     'reveal-outline-section': (id: string) => layers.revealOutlineSection(id),
+    'expand-layer-branch': (id: string) => layers.changeBranchExpansion(id, true),
+    'collapse-layer-branch': (id: string) => layers.changeBranchExpansion(id, false),
     'collapse-other-layer-branches': () => layers.collapseOtherBranches(),
     'focus-layer-branch': () => layers.focusBranch(),
     'restore-layer-expansion': () => layers.restoreBranchExpansion(),
@@ -2715,6 +3081,8 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   function canUseLayerAction(action: string, id: string) {
     if (action === 'reveal-outline-section') return !!canvas.getCurrentSection()
     if (action === 'search-within-container') return layers.canSearchWithin(id)
+    if (action === 'expand-layer-branch' || action === 'collapse-layer-branch')
+      return layers.canChangeBranchExpansion(id, action === 'expand-layer-branch')
     if (action === 'collapse-other-layer-branches') return layers.canCollapseOtherBranches()
     if (action === 'focus-layer-branch') return layers.canFocusBranch()
     if (action === 'restore-layer-expansion') return layers.canRestoreBranchExpansion()
@@ -2748,10 +3116,32 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       },
     })
   }
+  commandMap.set('compare-with-layer', {
+    id: 'compare-with-layer',
+    when: () => canOpenEditorDialog() && layers.canCompareWithLayer(),
+    run() {
+      if (!canOpenEditorDialog() || !finishEditingForNavigation() || !canOpenEditorDialog())
+        return false
+      const focused = layout.ownerDocument.activeElement
+      return layers.compareWithLayer(
+        focused instanceof HTMLElement && layout.contains(focused) ? focused : paletteButton,
+      )
+    },
+  })
   commandMap.set('select-sibling-kind', {
     id: 'select-sibling-kind',
     when: () => !destroyed && !mountEl.closest('[inert]') && !!canvas.canSelectSiblingKind?.(),
     run: () => canvas.selectSiblingKind?.() ?? false,
+  })
+  commandMap.set('select-sibling-layers', {
+    id: 'select-sibling-layers',
+    when: () => !destroyed && !mountEl.closest('[inert]') && !!canvas.canSelectSiblingLayers?.(),
+    run: () => canvas.selectSiblingLayers?.() ?? false,
+  })
+  commandMap.set('invert-layer-selection', {
+    id: 'invert-layer-selection',
+    when: () => !destroyed && !mountEl.closest('[inert]') && !!canvas.canInvertLayerSelection?.(),
+    run: () => canvas.invertLayerSelection?.() ?? false,
   })
   commandMap.set('select-section-content', {
     id: 'select-section-content',
@@ -2775,6 +3165,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   })
   const imageInsertion = createImageInsertion(engine, {
     assets: opts.assets,
+    colorPins,
     i18n,
     richText: opts.richText?.resolver,
     acceptsImageAttribute: opts.acceptsImageAttribute,
@@ -2826,6 +3217,8 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     ['equalize-flex-widths', 'canEqualizeFlexWidths', 'equalizeFlexWidths'],
     ['adjust-grid-columns', 'canAdjustGridColumns', 'adjustGridColumns'],
     ['adjust-grid-flow', 'canAdjustGridFlow', 'adjustGridFlow'],
+    ['adjust-overflow', 'canAdjustOverflow', 'adjustOverflow'],
+    ['adjust-sticky', 'canAdjustSticky', 'adjustSticky'],
     ['resize-image', 'canResizeImage', 'resizeImage'],
   ] as const) {
     commandMap.set(id, {
@@ -2839,10 +3232,44 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       },
     })
   }
+  commandMap.set('inspect-box-model', {
+    id: 'inspect-box-model',
+    when: () => canOpenEditorDialog() && !!canvas.canInspectBoxModel?.(),
+    run: () => {
+      const focus = mountEl.ownerDocument.activeElement
+      return (
+        canvas.inspectBoxModel?.(
+          focus instanceof HTMLElement &&
+            mountEl.contains(focus) &&
+            !focus.closest('[hidden],[inert]')
+            ? focus
+            : undefined,
+        ) ?? false
+      )
+    },
+  })
   commandMap.set('layout-guides', {
     id: 'layout-guides',
     when: () => !destroyed && !previewing && !mountEl.closest('[inert]'),
     run: () => canvas.toggleLayoutGuides(),
+  })
+  commandMap.set('configure-alignment-guides', {
+    id: 'configure-alignment-guides',
+    when: () => canOpenEditorDialog(),
+    run() {
+      if (!finishEditingForNavigation()) return false
+      compactLibrary?.collapse()
+      return canvas.openAlignmentGuides(paletteButton)
+    },
+  })
+  commandMap.set('toggle-alignment-guides', {
+    id: 'toggle-alignment-guides',
+    when: () => canOpenEditorDialog(),
+    run() {
+      if (!finishEditingForNavigation()) return false
+      compactLibrary?.collapse()
+      return canvas.toggleAlignmentGuides(paletteButton)
+    },
   })
   commandMap.set('canvas-focus', {
     id: 'canvas-focus',
@@ -2960,13 +3387,31 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       run: () => openWorkspacePalette(paletteTrigger(), 'pinned'),
     })
   }
-  const commands = createCommandRegistry([...commandMap.values()])
+  const commandShortcuts = createCommandShortcuts(
+    commandMap,
+    mountEl.ownerDocument.defaultView,
+    commandPaletteScope,
+    () => {
+      palette?.refresh()
+      shortcutReference?.refresh()
+    },
+  )
+  const commands = commandRecents.track(
+    commandShortcuts.track(
+      createCommandRegistry([...commandMap.values()]),
+      (event) =>
+        !previewing &&
+        event.target instanceof Element &&
+        event.target.closest('.sigil-app, .sigil-sdk') === layout,
+    ),
+  )
   const pageTools = [
     'find-replace',
     'edit-history',
     'review-page-changes',
     'review-page-quality',
     'page-metadata',
+    'page-stylesheets',
     'page-reading-settings',
     'page-image-alt',
     'page-color-replace',
@@ -3007,40 +3452,54 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     return hostLabels.get(cmd.id) ?? (key ? i18n.t(key) : (cmd.label ?? cmd.id))
   }
 
-  function showKeyboardShortcuts(): boolean {
+  function showKeyboardShortcuts(
+    trigger?: HTMLElement,
+    edit?: { id: string; onReturn(status?: string): void },
+  ): boolean {
     if (destroyed || shortcutReference || !layout.isConnected || layout.closest('[hidden],[inert]'))
       return false
     const active = layout.ownerDocument.activeElement
     if (active?.closest('dialog[open], [role="dialog"][aria-modal="true"]')) return false
     shortcutReference = openShortcutReference({
       mount: layout,
-      trigger: active instanceof HTMLElement && layout.contains(active) ? active : paletteButton,
+      trigger:
+        trigger ??
+        (active instanceof HTMLElement && layout.contains(active) ? active : paletteButton),
       i18n,
       initialScope: previewing ? 'preview' : 'all',
+      initialCommandId: edit?.id,
+      assignments: previewing ? undefined : commandShortcuts,
       commands: () =>
-        commands
-          .list()
-          .flatMap((command) =>
-            command.shortcut
-              ? [{ id: command.id, label: commandLabel(command), shortcut: command.shortcut }]
-              : [],
-          ),
-      onClose() {
+        commands.list().map((command) => ({
+          id: command.id,
+          label: commandLabel(command),
+          shortcut: command.shortcut,
+        })),
+      onClose(restore, assignmentMessage) {
         shortcutReference = undefined
+        if (restore) edit?.onReturn(assignmentMessage)
       },
     })
     return !!shortcutReference
   }
 
-  function openTextSearch(resume?: PageTextResumePoint, previewQuery?: string): void {
-    if (pageTextDialog || (resume && !canOpenEditorDialog())) return
+  function openTextSearch(
+    resume?: PageTextResumePoint,
+    preview?: { query: string } & PreviewTextMatching,
+    mapSearch?: { chapterId: string; trigger: HTMLButtonElement },
+  ): void {
+    if (pageTextDialog || ((resume || mapSearch) && !canOpenEditorDialog())) return
     canvas.commitEditing({ forSave: true })
     pageTextReviewVisit.take()
     commandError.textContent = ''
+    const mapTrigger = mapSearch?.trigger
     pageTextDialog = openPageTextDialog({
       mount: layout,
       engine,
-      trigger: findButton,
+      trigger:
+        mapTrigger?.isConnected && !mapTrigger.closest('[hidden],[inert]')
+          ? mapTrigger
+          : findButton,
       i18n,
       device: canvas.getDevice(),
       richText: opts.richText?.resolver,
@@ -3049,18 +3508,23 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
         engine,
         reviewVisit: pageTextReviewVisit,
         canResume: canOpenEditorDialog,
-        reopen: openTextSearch,
+        reopen: (point) => openTextSearch(point, undefined, mapSearch),
       }),
       resume,
-      initialQuery: previewQuery ?? searchQuery,
-      initialMatchCase: previewQuery === undefined && matchCase,
-      initialWholeWord: previewQuery === undefined && wholeWord,
+      initialChapterId: mapSearch?.chapterId,
+      initialQuery: preview?.query ?? searchQuery,
+      initialMatchCase: preview ? preview.matchCase : matchCase,
+      initialWholeWord: preview ? preview.wholeWord : wholeWord,
+      initialFoldWidth: !preview && foldWidth,
       onQueryChange(query, caseSensitive) {
         searchQuery = query
         matchCase = caseSensitive
       },
       onWholeWordChange(enabled) {
         wholeWord = enabled
+      },
+      onFoldWidthChange(enabled) {
+        foldWidth = enabled
       },
       onClose: () => {
         pageTextDialog = undefined
@@ -3078,11 +3542,11 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
     const items: CommandPaletteItem[] = []
     const mac = /Mac|iPhone|iPad/.test(navigator.platform)
     for (const cmd of paletteCommands) {
-      try {
-        if (cmd.when && !cmd.when(ctx)) continue
-      } catch {
-        continue
-      }
+      const state = workspaceCommandPaletteState(cmd, ctx, {
+        i18n,
+        hostCommand: hostLabels.has(cmd.id),
+      })
+      if (!state) continue
       const shortcuts = Array.isArray(cmd.shortcut)
         ? cmd.shortcut
         : cmd.shortcut
@@ -3107,12 +3571,14 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
       items.push({
         id: cmd.id,
         label: commandLabel(cmd),
+        category: cmd.paletteCategory ?? workspaceCommandCategory(cmd.id),
         keywords: key ? [catalogs.zh[key], catalogs.en[key], ...shortcuts] : shortcuts,
         shortcut,
+        ...state,
       })
     }
     for (const item of props.stylePresetCommands?.items() ?? [])
-      if (!commandMap.has(item.id)) items.push(item)
+      if (!commandMap.has(item.id)) items.push({ ...item, category: 'style' })
     return items
   }
 
@@ -3181,11 +3647,18 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   --style-search-muted:var(--sigil-color-muted,#cbd5e1);
   --style-search-hover:var(--sigil-color-surface-2,#334155);
 }
-.sigil-sdk .sigil-style-search input {
+.sigil-sdk .sigil-style-search-controls {display:flex;gap:4px;flex-wrap:wrap;}
+.sigil-sdk .sigil-style-search-controls :is(input,select) {
   box-sizing:border-box;width:100%;min-height:36px;padding:6px 8px;
   border:1px solid var(--style-search-line);border-radius:5px;background:var(--style-search-bg);
   color:inherit;font:inherit;
 }
+.sigil-sdk .sigil-style-search-controls select {width:auto;max-inline-size:100%;}
+.sigil-sdk .sigil-style-search-controls input {flex:1 1 9rem;min-inline-size:0;}
+.sigil-sdk .sigil-style-search-retain:not([hidden]) {
+  display:flex;align-items:center;gap:8px;min-block-size:44px;padding-inline:4px;cursor:pointer;
+}
+.sigil-sdk .sigil-style-search-retain input {flex:none;inline-size:16px;block-size:16px;margin:0;}
 .sigil-sdk .sigil-style-search-results {
   max-block-size:min(192px,32vh);overflow:auto;list-style:none;margin:4px 0 0;padding:4px;
   border:1px solid var(--style-search-line);border-radius:5px;background:var(--style-search-bg);
@@ -3196,11 +3669,16 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 }
 .sigil-sdk .sigil-style-search button:enabled:hover {background:var(--style-search-hover);}
 .sigil-sdk .sigil-style-search button:disabled {color:var(--style-search-muted);cursor:default;}
-.sigil-sdk .sigil-style-search :is(input,button,summary):focus-visible {
+.sigil-sdk .sigil-style-search :is(input,select,button,summary):focus-visible {
   outline:2px solid var(--sigil-color-focus,Highlight);outline-offset:-2px;
 }
+.sigil-sdk .sigil-style-search-retain input:focus-visible {outline-offset:2px;}
 .sigil-sdk .sigil-style-field-actions {display:grid;grid-template-columns:minmax(0,1fr) 44px;}
 .sigil-sdk .sigil-style-field-actions > button {min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-sdk .sigil-style-field-reordering {grid-template-columns:minmax(0,1fr) repeat(3,44px);}
+.sigil-sdk .sigil-style-search .sigil-style-pin-step {place-items:center;padding:0;}
+.sigil-sdk .sigil-style-pins-reorder {margin-block:4px;}
+.sigil-sdk .sigil-style-pins-reorder[aria-pressed=true] {background:var(--style-search-hover);}
 .sigil-sdk .sigil-style-search .sigil-style-field-pin {place-items:center;padding:0;font-size:1.125rem;}
 .sigil-sdk :is(.sigil-style-field-pin[aria-pressed=true],.sigil-style-pinned .sigil-style-field-pin) {
   color:var(--sigil-color-focus,Highlight);
@@ -3212,11 +3690,15 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   border:1px solid var(--style-search-line);border-radius:5px;cursor:pointer;
 }
 .sigil-sdk .sigil-style-search small {overflow-wrap:anywhere;}
+.sigil-sdk .sigil-style-search-value:not([hidden]) {
+  display:-webkit-box;overflow:hidden;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+}
 .sigil-sdk .sigil-style-search :is(small,.sigil-style-search-status) {color:var(--style-search-muted);}
 .sigil-sdk .sigil-style-search-status {margin:4px 0 0;}
 .sigil-sdk .sigil-style-search-status:empty {margin:0;}
 .sigil-sdk .sigil-style-search-recent {margin:6px 0 0;color:var(--style-search-muted);}
-.sigil-sdk-panels[data-compact] .sigil-style-search input {min-height:44px;font-size:16px;}
+.sigil-sdk-panels[data-compact] .sigil-style-search-controls :is(input,select) {min-height:44px;font-size:16px;}
+.sigil-sdk-panels[data-compact] .sigil-style-search-controls select {height:44px;}
 .sigil-sdk .sigil-device-declarations {
   border:1px solid var(--style-search-line);border-radius:5px;background:var(--style-search-bg);
 }
@@ -3275,15 +3757,15 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
   > button {min-height:44px;max-width:100%;}
 }
 .sigil-sdk-canvas-column { grid-area:1 / 1 / 2 / -1; }
-.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
+.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-image-locations,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-quality-findings,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
   box-sizing:border-box;min-height:44px;padding:6px 12px;border:1px solid var(--sigil-color-border,#cbd5e1);
   border-radius:5px;background:var(--sigil-color-accent-soft,#eef2ff);color:var(--sigil-color-accent-hover,#4338ca);
   font:600 13px/1.3 var(--sigil-font-sans,system-ui,sans-serif);cursor:pointer;
 }
-.sigil-sdk.sigil-theme-dark :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
+.sigil-sdk.sigil-theme-dark :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-image-locations,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-quality-findings,.sigil-return-page-text,.sigil-return-focus-audit):not([hidden]) {
   background:var(--sigil-color-accent-soft,#343d61);color:var(--sigil-color-accent-hover,#c7d2fe);
 }
-.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-page-text,.sigil-return-focus-audit):focus-visible {
+.sigil-sdk :is(.sigil-return-device-compare,.sigil-return-anchor-references,.sigil-return-declaration-comparison,.sigil-return-link-source,.sigil-return-heading-review,.sigil-return-image-review,.sigil-return-image-locations,.sigil-return-contrast-review,.sigil-return-link-name-review,.sigil-return-id-reference-review,.sigil-return-quality-findings,.sigil-return-page-text,.sigil-return-focus-audit):focus-visible {
   outline:2px solid currentColor;outline-offset:-3px;
 }
 .sigil-sdk .sigil-return-declaration-comparison:not([hidden]) {
@@ -3311,6 +3793,7 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 .sigil-sdk[data-preview] { color:var(--chrome-text); }
 :is(.sigil-sdk[data-preview],.sigil-sdk[data-canvas-focus]) > .sigil-sdk-panels > .sigil-sdk-canvas-column { grid-row:1 / -1; }
 .sigil-sdk-panels[data-compact]:has(.sigil-canvas-overlap-picker),
+.sigil-sdk-panels[data-compact]:has(.sigil-appearance-controls:is([data-appearance-tool=overflow],[data-appearance-tool=sticky])),
 .sigil-sdk:has(.sigil-return-device-compare:not([hidden])) > .sigil-sdk-panels[data-compact]:has(
   .sigil-appearance-controls:is([data-appearance-tool=radius],[data-appearance-tool=opacity])
 ) {
@@ -3394,14 +3877,17 @@ export function createEditor(opts: EditorOptions): SigilEditor<HistoryEngine> {
 @media (pointer:coarse) {
   .sigil-sdk .sigil-canvas-chrome :is(button, select) {min-height:44px;min-width:44px;}
 }
-.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-pick,.sigil-compare-devices,.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks,.sigil-preview-focus,.sigil-preview-color-vision,.sigil-preview-back,.sigil-preview-forward,.sigil-canvas-fit) {
+.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-pick,.sigil-compare-devices,.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks,.sigil-preview-focus,.sigil-preview-color-vision,.sigil-preview-back,.sigil-preview-forward,.sigil-canvas-fit,.sigil-canvas-orientation) {
   border-color:var(--chrome-line);padding-inline:10px;
 }
-.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks) {
+.sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-sections,.sigil-page-map-trigger,.sigil-preview-search-trigger,.sigil-preview-bookmarks,.sigil-canvas-orientation) {
   padding-inline:6px;
 }
 .sigil-sdk[data-preview] .sigil-sdk-footer .sigil-preview-color-vision {
   inline-size:7.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.sigil-sdk[data-preview][data-compact-footer] .sigil-sdk-footer:has(.sigil-canvas-orientation:not([hidden])) .sigil-preview-color-vision:not([data-active]) {
+  inline-size:auto;
 }
 .sigil-sdk[data-preview] .sigil-sdk-footer :is(.sigil-preview-back,.sigil-preview-forward) {
   font-size:1rem;line-height:1;
@@ -3558,12 +4044,10 @@ ${settingsPanelStyles}
 .sigil-sdk-panels[data-compact] .sigil-layer-search :is(input,select,button) {min-height:44px;}
 .sigil-sdk-panels[data-compact] .sigil-layer-search :is(input,select) {font-size:16px;}
 .sigil-sdk-panels[data-compact] .sigil-layer-search select {height:44px;}
-.sigil-sdk-panels[data-compact] .sigil-layer-search-clear {min-width:44px;}
 @media (pointer:coarse) {
   .sigil-sdk .sigil-layer-search :is(input,select,button) {min-height:44px;}
   .sigil-sdk .sigil-layer-search :is(input,select) {font-size:16px;}
   .sigil-sdk .sigil-layer-search select {height:44px;}
-  .sigil-sdk .sigil-layer-search-clear {min-width:44px;}
 }
 .sigil-sdk-panels[data-compact]:where(:has(> .sigil-sdk-settings:not([hidden]) .sigil-layer-tree-view:not([hidden]) .sigil-layer-search)) {
   --sdk-default-canvas-row:minmax(0,1.2fr);
@@ -3648,19 +4132,32 @@ ${settingsPanelStyles}
   [role=treeitem], [data-layer-action] {box-sizing:border-box;min-height:44px;}
   [data-layer-action] {min-width:44px;}
 }
-.sigil-sdk-panels[data-compact] .sigil-heading-outline:not([hidden]) {
+.sigil-sdk-panels .sigil-heading-outline:not([hidden]) {
+  display:flex;flex-direction:column;gap:4px;
   padding:6px;font:14px/1.4 var(--sigil-font-sans,system-ui,sans-serif);
-  :is(input,button) {box-sizing:border-box;width:100%;min-height:44px;border:1px solid var(--layer-line);
+  :is(input,button) {box-sizing:border-box;width:100%;min-height:var(--outline-control-size,32px);border:1px solid var(--layer-line);
     border-radius:4px;background:var(--layer-surface);color:var(--layer-text);font:inherit;}
-  input {padding-inline:8px;font-size:16px;}
+  input {padding-inline:8px;}
+  button {cursor:pointer;}
   :is(input,button):focus-visible {outline:2px solid var(--layer-focus);outline-offset:-2px;}
   .sigil-heading-outline-list {list-style:none;padding:0;margin:0;}
   .sigil-heading-outline-result {display:flex;align-items:center;gap:6px;text-align:start;padding-inline:8px;overflow-wrap:anywhere;}
+  .sigil-heading-outline-result:hover {background:var(--layer-tint);}
+  .sigil-heading-outline-reorder {width:auto;padding-inline:8px;}
+  .sigil-heading-outline-reorder[aria-pressed=true] {
+    color:var(--sigil-color-accent,var(--layer-focus));
+    background:var(--sigil-color-accent-soft,var(--layer-tint));
+    border-color:var(--layer-focus);font-weight:700;
+  }
   .sigil-heading-outline-level,.sigil-heading-outline-status {color:var(--layer-muted);font-size:12px;}
   .sigil-heading-outline-status {padding-block:4px;}
   .sigil-heading-outline-summary:not([hidden]) {display:flex;flex:none;align-items:center;gap:4px 8px;flex-wrap:wrap;}
   .sigil-heading-outline-summary button {flex:1 1 7em;width:auto;min-height:32px;}
   @media (pointer:coarse),(max-width:600px) { .sigil-heading-outline-summary button {min-height:44px;} }
+}
+.sigil-sdk-panels[data-compact] .sigil-heading-outline {
+  --outline-control-size:44px;
+  input {font-size:16px;}
 }
 .sigil-sdk .sigil-heading-outline button.sigil-heading-outline-result[aria-current] {
   border-color:var(--layer-focus);background:var(--layer-tint);font-weight:600;
@@ -3697,6 +4194,11 @@ ${settingsPanelStyles}
 }
 .sigil-sdk-panels[data-compact] .sigil-block-placement-control {grid-column:1/-1;grid-row:2;}
 .sigil-sdk-panels[data-compact] .sigil-blocks-placement-cancel {grid-column:2;grid-row:1;}
+@media (max-width:480px) and (max-height:720px) {
+  .sigil-sdk-panels[data-compact]:has(.sigil-blocks-placement):has(.sigil-blocks-list[data-gallery]) {
+    --sdk-default-panels-row:minmax(0,2fr);
+  }
+}
 `
   const panels = document.createElement('div')
   const panelId = createId()
@@ -3915,7 +4417,10 @@ ${settingsPanelStyles}
   const customSpace = document.createElement('option')
   customSpace.value = 'custom'
   customSpace.hidden = customSpace.disabled = true
-  workspaceSpace.append(customSpace)
+  const focusSpace = document.createElement('option')
+  focusSpace.value = 'focus'
+  workspaceSpace.append(customSpace, focusSpace)
+  let restoreSpaceFocus = false
   let savedSpace: string | null | undefined
   try {
     if (spaceKey) savedSpace = layout.ownerDocument.defaultView?.localStorage.getItem(spaceKey)
@@ -3924,7 +4429,17 @@ ${settingsPanelStyles}
   }
   workspaceSpace.value = workspaceSpaces.find((space) => space === savedSpace) ?? 'balanced'
   panels.dataset.workspaceSpace = workspaceSpace.value
+  function displayWorkspaceSpace() {
+    workspaceSpace.value = customSpace.hidden
+      ? (panels.dataset.workspaceSpace ?? 'balanced')
+      : customSpace.value
+  }
   workspaceSpace.addEventListener('change', () => {
+    if (workspaceSpace.value === focusSpace.value) {
+      displayWorkspaceSpace()
+      if (!workspaceSpace.hidden) toggleCanvasFocus(true)
+      return
+    }
     const next = workspaceSpaces.find((space) => space === workspaceSpace.value)
     if (
       !next ||
@@ -3952,7 +4467,7 @@ ${settingsPanelStyles}
   canvasFocusButton.type = 'button'
   canvasFocusButton.className = 'sigil-btn sigil-btn--ghost sigil-canvas-focus'
   canvasFocusButton.style.cssText = 'min-height:44px;min-width:44px;max-width:100%'
-  canvasFocusButton.addEventListener('click', toggleCanvasFocus)
+  canvasFocusButton.addEventListener('click', () => toggleCanvasFocus())
   const editTools = document.createElement('div')
   editTools.className = 'sigil-sdk-edit-tools'
   editTools.setAttribute('role', 'group')
@@ -3967,7 +4482,9 @@ ${settingsPanelStyles}
     workspaceSpace.title = i18n.t('workspace.space')
     workspaceSpace.setAttribute('aria-label', workspaceSpace.title)
     for (const option of workspaceSpace.options)
-      option.textContent = i18n.t('workspace.space_' + option.value)
+      option.textContent = i18n.t(
+        option === focusSpace ? 'canvas.focus_enter' : 'workspace.space_' + option.value,
+      )
     editTools.setAttribute('aria-label', i18n.t('editor.workspace_actions'))
     refreshPinnedShortcut()
     for (const [button, label, shortLabel] of [
@@ -4001,13 +4518,22 @@ ${settingsPanelStyles}
     compactResize.refresh()
   }
 
-  function toggleCanvasFocus(): void {
+  function toggleCanvasFocus(fromSpace = false): void {
     if (!canOpenEditorDialog()) return
     const restorePosition = canvas.captureWorkspacePosition()
     canvasFocused = !canvasFocused
-    if (canvasFocused) dismissBlockPlacement?.()
+    if (canvasFocused) {
+      restoreSpaceFocus = fromSpace
+      dismissBlockPlacement?.()
+    }
     refreshWorkspacePanels()
-    const trigger = canvasFocusButton.hidden ? paletteButton : canvasFocusButton
+    const trigger =
+      !canvasFocused && restoreSpaceFocus && !workspaceSpace.hidden
+        ? workspaceSpace
+        : canvasFocusButton.hidden
+          ? paletteButton
+          : canvasFocusButton
+    if (!canvasFocused) restoreSpaceFocus = false
     trigger.focus({ preventScroll: true })
     restorePosition?.()
   }
@@ -4016,6 +4542,7 @@ ${settingsPanelStyles}
     if (!canvasFocused) return
     const restorePosition = canvas.captureWorkspacePosition()
     canvasFocused = false
+    restoreSpaceFocus = false
     refreshWorkspacePanels()
     restorePosition?.()
   }
@@ -4030,6 +4557,7 @@ ${settingsPanelStyles}
     else pickButton.removeAttribute('aria-keyshortcuts')
   }
   updatePickButton(false)
+  activatePreviewButtonOnTap(pickButton)
   pickButton.addEventListener('click', () => canvas.setPreviewPicking(!canvas.getPreviewPicking()))
   const compareButton = document.createElement('button')
   compareButton.type = 'button'
@@ -4086,12 +4614,14 @@ ${settingsPanelStyles}
   previewBackButton.className = 'sigil-btn sigil-preview-back'
   previewBackButton.textContent = '←'
   previewBackButton.hidden = true
+  activatePreviewButtonOnTap(previewBackButton)
   previewBackButton.addEventListener('click', () => canvas.goBackInPreview())
   const previewForwardButton = document.createElement('button')
   previewForwardButton.type = 'button'
   previewForwardButton.className = 'sigil-btn sigil-preview-forward'
   previewForwardButton.textContent = '→'
   previewForwardButton.hidden = true
+  activatePreviewButtonOnTap(previewForwardButton)
   previewForwardButton.addEventListener('click', () => canvas.goForwardInPreview())
   function translatePreviewNavigation(): void {
     previewSectionsButton.textContent = i18n.t('canvas.preview_sections_short')
@@ -4140,7 +4670,8 @@ ${settingsPanelStyles}
     workspaceSpace,
     commandError,
   )
-  layout.append(panels, footer, shellStyles)
+  const bookmarkReviewContainer = document.createElement('div')
+  layout.append(panels, bookmarkReviewContainer, footer, shellStyles)
   mountEl.appendChild(layout)
   const hasBlockLibrary = !!opts.templates || Object.keys(opts.blocks ?? {}).length > 0
   const focusResizeFallback = () =>
@@ -4188,9 +4719,7 @@ ${settingsPanelStyles}
     captureCanvasPosition: () => canvas.captureWorkspacePosition(),
     onCustomChange(active) {
       customSpace.hidden = !active
-      workspaceSpace.value = active
-        ? customSpace.value
-        : (panels.dataset.workspaceSpace ?? 'balanced')
+      displayWorkspaceSpace()
     },
   })
   refreshWorkspacePanels()
@@ -4220,11 +4749,20 @@ ${settingsPanelStyles}
   } satisfies NonNullable<SelectionPathOptions['pinViewport']>
   const selectionPath = createSelectionPath(engine, pathBox, {
     i18n,
+    bookmarkReviewContainer,
     selectionPinStorageKey: opts.selectionPinStorageKey,
+    onBookmarkCatalogChange: () => palette?.refresh(),
     pinViewport,
     richText: opts.richText?.resolver,
     beforeNavigate: finishEditingForNavigation,
     getAdjacentHeading: (direction) => canvas.getAdjacentHeading(direction),
+    childLayerBatch: {
+      available: () => !!canvas.canSelectPlacedLayers?.(),
+      select(ids) {
+        compactLibrary?.collapse()
+        return canvas.selectPlacedLayers?.(ids) ?? false
+      },
+    },
     onNavigate(id, heading) {
       if (commandError.dataset.messageKey === 'path.finish_editing') commandError.textContent = ''
       compactLibrary?.collapse()
@@ -4304,14 +4842,20 @@ ${settingsPanelStyles}
         'toggle-component-pin',
         'select-previous-sibling',
         'select-next-sibling',
+        'expand-layer-branch',
+        'collapse-layer-branch',
         'collapse-other-layer-branches',
         'focus-layer-branch',
         'search-within-container',
+        'compare-with-layer',
+        'select-sibling-layers',
         'select-sibling-kind',
+        'invert-layer-selection',
         'select-section-content',
         'show-anchor-references',
         'edit-data-table',
         'rename-layer',
+        'inspect-box-model',
         'adjust-padding',
         'adjust-radius',
         'adjust-shadow',
@@ -4334,6 +4878,8 @@ ${settingsPanelStyles}
         'equalize-flex-widths',
         'adjust-grid-columns',
         'adjust-grid-flow',
+        'adjust-overflow',
+        'adjust-sticky',
         'layout-guides',
         'resize-image',
         'group-components',
@@ -4348,6 +4894,8 @@ ${settingsPanelStyles}
         'move-to',
         'move-up',
         'move-down',
+        'move-to-range-start',
+        'move-to-range-end',
       ],
       ['delete'],
     ]
@@ -4410,15 +4958,21 @@ ${settingsPanelStyles}
 
   let dismissBlockPlacement: (() => void) | undefined
   function openBlockPlacement(
-    id: string,
+    target: string | BlockInsertionAnchor,
     trigger: HTMLElement,
     position?: BlockPlacementPosition,
     fromEmptyCanvas = false,
   ): (() => void) | undefined {
     if (!blocksPanel?.beginInsertAt || !canOpenEditorDialog()) return
+    const savedTarget = typeof target !== 'string'
+    const id = typeof target === 'string' ? target : target.id
+    if (savedTarget) position = target.position
+    const tree = engine.getTree()
     restoreEditingPanels()
     dismissBlockPlacement?.()
-    if (fromEmptyCanvas) compactLibrary?.expand()
+    if (savedTarget && engine.getTree() !== tree) return
+    const expandedLibrary = panels.hasAttribute('data-block-library-expanded')
+    if (fromEmptyCanvas || savedTarget) compactLibrary?.expand()
     function dismiss(): void {
       if (dismissBlockPlacement !== dismiss) return
       dismissBlockPlacement = undefined
@@ -4426,17 +4980,21 @@ ${settingsPanelStyles}
     }
     dismissBlockPlacement = dismiss
     blocksPanel.beginInsertAt(
-      id,
+      target,
       (inserted) => {
         if (dismissBlockPlacement !== dismiss || destroyed) return
         dismissBlockPlacement = undefined
-        if (fromEmptyCanvas) compactLibrary?.collapse()
+        if (
+          fromEmptyCanvas ||
+          (savedTarget ? !expandedLibrary : compactLibrary?.isGalleryExpanded())
+        )
+          compactLibrary?.collapse()
         if (inserted && position) {
           canvas.revealSelection?.({ focusToolbar: true })
           return
         }
         if (inserted) canvas.revealSelection?.()
-        if (inserted || fromEmptyCanvas || engine.getSelection() === id) {
+        if (inserted || fromEmptyCanvas || savedTarget || engine.getSelection() === id) {
           if (
             trigger.isConnected &&
             !trigger.closest('[hidden], [inert]') &&
@@ -4448,6 +5006,7 @@ ${settingsPanelStyles}
       },
       position,
     )
+    if (savedTarget && dismissBlockPlacement !== dismiss) return
     return dismiss
   }
   const openCanvasBlocks = hasBlockLibrary ? openBlockPlacement : undefined
@@ -4535,8 +5094,17 @@ ${settingsPanelStyles}
       layers.focus()
     }
   }
+
+  function openSelectedStyles(property?: string, intent?: 'visibility'): void {
+    revealComponentProperties(
+      propsBox.querySelector<HTMLElement>('.sigil-props-style-heading') ?? propsTitle,
+    )
+    if (intent === 'visibility') props.revealDeviceVisibility?.()
+    else if (property) props.revealStyleField?.(property)
+  }
   const canvas = createCanvas(engine, canvasBox, {
     linkPages: opts.linkPages,
+    publicPageUrl: opts.publicPageUrl,
     colorPins,
     workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
     toolbarActionPinStorageKey: workspacePanelKey,
@@ -4544,9 +5112,13 @@ ${settingsPanelStyles}
     previewSearchBefore: footer,
     previewColorVision: { trigger: previewVisionButton },
     previewTextShortcut: { workspace: layout, trigger: previewSearchButton },
-    onFindAndReplaceFromPreview: (query) => openTextSearch(undefined, query),
+    onFindAndReplaceFromPreview: (query, matching) =>
+      openTextSearch(undefined, { query, ...matching }),
+    onFindAndReplaceFromMap: (chapterId, trigger) =>
+      openTextSearch(undefined, undefined, { chapterId, trigger }),
     beforeReturnToPreviewSearch: finishEditingForNavigation,
     beforeResumePreview: finishEditingForNavigation,
+    beforeReturnToPageImage: finishEditingForNavigation,
     beforeRevealPageImage: () => compactLibrary?.collapse(),
     viewportWidthPinStorageKey: opts.viewportWidthPinStorageKey ?? opts.blockPinStorageKey,
     readingBookmarkStorageKey: opts.selectionPinStorageKey,
@@ -4584,6 +5156,7 @@ ${settingsPanelStyles}
       contrastReviewVisit.setEditing(!previewing)
       linkNameReviewVisit.setEditing(!previewing)
       idReferenceReviewVisit.setEditing(!previewing)
+      qualityFindingsVisit.setEditing(!previewing)
       pageTextReviewVisit.setEditing(!previewing)
       compareButton.hidden = !previewing
       compareControl.setMode(mode)
@@ -4594,6 +5167,7 @@ ${settingsPanelStyles}
       paletteButton.disabled = previewing
       paletteButton.hidden = previewing
       if (previewing) {
+        layers.closeLayerComparison()
         anchorReferences.clear()
         linkTargetVisit.clear()
         headingReviewVisit.clear()
@@ -4603,6 +5177,7 @@ ${settingsPanelStyles}
         palette?.close()
         pageTextDialog?.close()
         pageColorAction.close()
+        closeWorkspaceSwatches?.(false)
         imageAltDialog?.close()
         pageReviewDialog?.close()
       }
@@ -4618,12 +5193,17 @@ ${settingsPanelStyles}
     onPreviewPick() {
       revealComponentProperties()
     },
+    onEditPreviewClipping(_id, property) {
+      openSelectedStyles(property)
+    },
     onEditPreviewFormField: (id) => openPreviewFormSettings(id, 'field'),
     onEditPreviewFormSubmission: (id) => openPreviewFormSettings(id, 'submission'),
     onEditPreviewSubmitButton: (id) => openPreviewFormSettings(id, 'submit-button'),
     previewFocusAuditReturn: { before: propsBox, prepare: finishEditingForNavigation },
     selectionCommands: { registry: commands, context: makeCtx },
     acceptsImageAttribute: opts.acceptsImageAttribute,
+    acceptsGalleryCaption: opts.acceptsGalleryCaption,
+    validateGalleryDocument: opts.validateGalleryDocument,
     onReplaceImage: (id, trigger) => props.replaceImage?.(id, trigger),
     onReplaceMobileImage: (id, trigger) => props.replaceImage?.(id, trigger, 'mobile'),
     onReplaceTabletImage: (id, trigger) => props.replaceImage?.(id, trigger, 'tablet'),
@@ -4644,6 +5224,7 @@ ${settingsPanelStyles}
       ? {
           available: imageInsertion.canDrop,
           open: imageInsertion.openDropped,
+          replace: (id, trigger, source, file) => props.replaceImage?.(id, trigger, source, file),
           onPasteFailure: () => showCommandStatus('media.paste_position_unavailable'),
           onFailure: (reason) =>
             showCommandStatus(
@@ -4760,6 +5341,15 @@ ${settingsPanelStyles}
     prepareReturn: finishEditingForNavigation,
     beforeVisit: () => compactLibrary?.collapse(),
   })
+  const qualityFindingsVisit = createQualityFindingsVisit({
+    mount: canvasActions,
+    engine,
+    canvas,
+    i18n,
+    canReturn: canReviewPage,
+    prepareReturn: finishEditingForNavigation,
+    beforeVisit: () => compactLibrary?.collapse(),
+  })
   const linkNameReviewVisit = createLinkNameReviewVisit({
     mount: canvasActions,
     engine,
@@ -4773,6 +5363,7 @@ ${settingsPanelStyles}
     mount: canvasActions,
     engine,
     i18n,
+    clearMatch: canvas.clearTextMatch,
     canReturn: () => canReviewPage() && !pageTextDialog,
     prepareReturn: finishEditingForNavigation,
   })
@@ -4803,6 +5394,7 @@ ${settingsPanelStyles}
     preparePageImageLocation: canvas.preparePageImageLocation,
     onStyleDeviceRequest: canvas.setDevice,
     stylePresetStorageKey: opts.stylePresetStorageKey ?? opts.blockPinStorageKey,
+    styleFieldPinStorageKey: workspacePanelKey,
     onStylePresetsChange: () => palette?.refresh(),
     onAlbumPhotosAdded: () => showCommandStatus('media.album.added_after'),
     canvasFrame: canvas.iframe,
@@ -4816,6 +5408,17 @@ ${settingsPanelStyles}
     onInspectAnchorReferences: () => {
       void commands.run('show-anchor-references', makeCtx()).catch(() => showCommandStatus())
     },
+    onFindClassUsage(name) {
+      if (!canOpenEditorDialog() || !finishEditingForNavigation() || !canOpenEditorDialog())
+        return false
+      restoreEditingPanels()
+      compactLibrary?.collapse()
+      setPropertiesView(false)
+      return layers.searchClass(name)
+    },
+    onEditDocumentStylesheets: engine.updateStylesheets ? editDocumentStylesheets : undefined,
+    onRenameClass:
+      engine.restorePageFields && engine.previewPageFields ? renameDocumentClass : undefined,
     onRevealLinkTarget: linkTargetVisit.visit,
     linkTargetViewport: canvas,
     mayReloadListFrames: (id) => !!canvas.mayReloadListFrames?.(id),
@@ -4847,11 +5450,7 @@ ${settingsPanelStyles}
       focusProperty('.sigil-image-framing')
     },
     onEdit(_id, styleProperty, intent) {
-      revealComponentProperties(
-        propsBox.querySelector<HTMLElement>('.sigil-props-style-heading') ?? propsTitle,
-      )
-      if (intent === 'visibility') props.revealDeviceVisibility?.()
-      else if (styleProperty) props.revealStyleField?.(styleProperty)
+      openSelectedStyles(styleProperty, intent)
     },
     onError: (reason) =>
       showCommandStatus(
@@ -4865,7 +5464,9 @@ ${settingsPanelStyles}
   })
   const layers = createLayersPanel(engine, layersBox, {
     layerClipboard,
+    linkPages: opts.linkPages,
     colorPins,
+    readCopiedStyles: props.readCopiedStyles,
     saveSelectionAsTemplate: opts.templates
       ? () => void commands.run('save-as-template', makeCtx()).catch(() => showCommandStatus())
       : undefined,
@@ -4914,6 +5515,17 @@ ${settingsPanelStyles}
       if (engine.getSelection() !== id) return
       canvas.revealSelection?.({ afterLayout: true, openDisclosures: true, revealEntire: true })
     },
+    onReorderHeading(request) {
+      const rootId = engine.getTree().id
+      if (
+        !canOpenEditorDialog() ||
+        !finishEditingForNavigation() ||
+        !canOpenEditorDialog() ||
+        engine.getTree().id !== rootId
+      )
+        return false
+      return canvas.reorderSectionsFromOutline?.(request) ?? false
+    },
     onReviewHeadingLevels: () => {
       void commands.run('review-heading-levels', makeCtx()).catch(() => showCommandStatus())
     },
@@ -4924,6 +5536,7 @@ ${settingsPanelStyles}
     i18n,
     onFocusedBranch: canvas.setFocusedLayerBranch,
     onPreviewLayer: canvas.previewLayer,
+    onHighlightLayer: canvas.highlightLayer,
     onActivate: () => canvas.revealSelection?.(),
     onContextMenu: (_id, x, y) => {
       openSelectionMenu(x, y)
@@ -4949,14 +5562,19 @@ ${settingsPanelStyles}
     ? createBlocksPanel(engine, blocksBox, canvas.iframe, mergedBlocks, {
         i18n,
         imageInsertion,
+        acceptsImageAttribute: opts.acceptsImageAttribute,
         layerDropTarget: layers.dropTarget,
         showLayersDuringDrag: layers.showTreeDuringDrop,
+        onInsertDragStart() {
+          if (compactLibrary?.isGalleryExpanded()) compactLibrary.collapse()
+        },
         previewMount: layout,
         blockPinStorageKey: opts.blockPinStorageKey,
         onPreviewCatalogChange: () => palette?.refresh(),
         blockRecentStorageKey: opts.blockRecentStorageKey,
         workspaceSessionStorageKey: opts.workspaceSessionStorageKey,
         richText: opts.richText?.resolver,
+        previewSavedInsertion: canvas.previewInsertionLocation,
         onInsertedBatch(ids) {
           if (!canOpenEditorDialog() || !canvas.selectPlacedLayers) return false
           compactLibrary?.collapse()
@@ -4968,15 +5586,17 @@ ${settingsPanelStyles}
           if (
             !panels.hasAttribute('data-block-library-expanded') ||
             blocksBox.querySelector('.sigil-blocks-placement') ||
-            !canOpenEditorDialog() ||
-            !isDataTableBlock(node)
+            !canOpenEditorDialog()
           )
             return
+          const editTable = isDataTableBlock(node)
+          if (!editTable && !compactLibrary?.isGalleryExpanded()) return
           compactLibrary?.collapse()
           canvas.revealSelection?.({ focusToolbar: true })
-          canvasActions
-            .querySelector<HTMLButtonElement>('[data-edit-data-table]:not([hidden]):enabled')
-            ?.focus({ preventScroll: true })
+          if (editTable)
+            canvasActions
+              .querySelector<HTMLButtonElement>('[data-edit-data-table]:not([hidden]):enabled')
+              ?.focus({ preventScroll: true })
         },
         itemActions: (block) => templateLibrary?.itemActions(block),
         importTemplate: templateStore
@@ -4992,7 +5612,6 @@ ${settingsPanelStyles}
     : null
 
   if (templateStore && blocksPanel) {
-    if (saveTemplateButton) blocksBox.prepend(saveTemplateButton)
     templateLibrary = createTemplateLibraryController({
       store: templateStore,
       blocks: opts.blocks,
@@ -5028,6 +5647,7 @@ ${settingsPanelStyles}
       panels,
       blocksBox,
       i18n,
+      saveTemplate: saveTemplateButton,
       beforeExpand: compactSettings.collapse,
     })
     measureLayout()
@@ -5185,6 +5805,7 @@ ${settingsPanelStyles}
     }
     if (
       cmd.id === 'paste' &&
+      !commandShortcuts.matchesAssignment(cmd.id, e) &&
       !opts.commands?.some((command) => command.id === 'paste') &&
       canvas.deferComponentPaste(e, run)
     )
@@ -5254,6 +5875,7 @@ ${settingsPanelStyles}
       contrastReviewVisit.destroy()
       linkNameReviewVisit.destroy()
       idReferenceReviewVisit.destroy()
+      qualityFindingsVisit.destroy()
       pageTextReviewVisit.destroy()
       compareControl.destroy()
       templateDialog?.close()
@@ -5263,11 +5885,13 @@ ${settingsPanelStyles}
       shortcutReference?.close(false)
       commandRecents.destroy()
       commandPins.destroy()
+      commandShortcuts.destroy()
       persistence.destroy()
       runBeforeDestroy(hooks, engine)
       historyDialog?.close()
       pageTextDialog?.close()
       pageColorAction.close()
+      closeWorkspaceSwatches?.(false)
       imageAltDialog?.close()
       pageReviewDialog?.close()
       closeMenu?.()
@@ -5294,6 +5918,7 @@ ${settingsPanelStyles}
       stopPreviewBack()
       stopPreviewForward()
       canvas.destroy()
+      colorPins.destroy()
       engine.destroy()
     },
   }

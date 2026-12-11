@@ -1,4 +1,4 @@
-import { isViewportDimension, isViewportWidth } from './viewport-width.js'
+import { isViewportDimension, isViewportWidth, parseViewportSizeText } from './viewport-width.js'
 import { createViewportPresetNames, normalizeViewportPresetName } from './viewport-preset-names.js'
 
 export type CompareSizePair = readonly [
@@ -60,6 +60,15 @@ export function compareSizePairKey([first, second, heights]: CompareSizePair): s
   const widths = `${first}x${second}`
   if (!heights || heights.every((height) => height === null)) return widths
   return `${widths}@${heights[0] ?? '-'}x${heights[1] ?? '-'}`
+}
+
+export function parseCompareSizePairText(text: string): CompareSizePair | undefined {
+  const sides = text.normalize('NFKC').split('/')
+  if (sides.length !== 2) return
+  const [first, second] = sides.map(parseViewportSizeText)
+  if (!first || !second) return
+  const pair = createCompareSizePair(first.width, second.width, [first.height, second.height])
+  if (isCompareSizePair(pair)) return pair
 }
 
 function readPairKey(key: string): CompareSizePair | undefined {

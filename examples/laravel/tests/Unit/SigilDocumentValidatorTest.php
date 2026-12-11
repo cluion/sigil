@@ -52,6 +52,8 @@ final class SigilDocumentValidatorTest extends TestCase
             (object) ['id' => 'outdated-price', 'type' => 'text', 'tagName' => 's', 'content' => 'NT$900'],
             (object) ['id' => 'current-price', 'type' => 'text', 'tagName' => 'mark', 'content' => 'NT$800'],
             (object) ['id' => 'deadline', 'type' => 'text', 'tagName' => 'u', 'content' => '10:30'],
+            (object) ['id' => 'area-exponent', 'type' => 'text', 'tagName' => 'sup', 'content' => '2'],
+            (object) ['id' => 'formula-index', 'type' => 'text', 'tagName' => 'sub', 'content' => '2'],
         ];
         $before = serialize($doc);
 

@@ -86,10 +86,10 @@ describe('畫布行內編輯操作', () => {
     const element = (id: string) => frame.querySelector<HTMLElement>(`[data-sigil-id="${id}"]`)!
     const edit = dock.querySelector<HTMLButtonElement>('[aria-label="編輯文字"]')!
     const actions = dock.querySelector('.sigil-inline-edit-controls')!
-    const [done, cancel] = Array.from(actions.querySelectorAll('button')) as [
-      HTMLButtonElement,
-      HTMLButtonElement,
-    ]
+    const done = actions.querySelector<HTMLButtonElement>('[data-finish-editing]')!
+    const cancel = Array.from(actions.querySelectorAll('button')).find(
+      (button) => button.textContent === '取消編輯',
+    )!
     return {
       engine,
       canvas,
@@ -2076,11 +2076,11 @@ describe('createCanvas — section navigation focus', () => {
 })
 
 describe('createCanvas — preview fragment navigation', () => {
-  async function harness() {
+  async function harness(publicPageUrl?: string) {
     const engine = createEngine({ doc })
     const container = document.createElement('div')
     document.body.appendChild(container)
-    const canvas = createCanvas(engine, container)
+    const canvas = createCanvas(engine, container, { publicPageUrl })
     await waitIframeLoad(canvas.iframe)
     canvas.setMode('preview')
     const frame = canvas.iframe.contentDocument!
@@ -2125,6 +2125,7 @@ describe('createCanvas — preview fragment navigation', () => {
       frame,
       link,
       destination,
+      notice: container.querySelector<HTMLElement>('.sigil-preview-link-notice')!,
       scroll,
       scrollTop,
       place,
@@ -2230,15 +2231,11 @@ describe('createCanvas — preview fragment navigation', () => {
   const untouched: {
     name: string
     mode?: 'edit'
-    href?: string
     target?: string
     download?: boolean
     event?: MouseEventInit
   }[] = [
     { name: 'edit mode', mode: 'edit' },
-    { name: 'absolute URL', href: 'https://example.test/#event-info' },
-    { name: 'relative URL', href: '/another-page#event-info' },
-    { name: 'external URL in a new tab', href: 'https://example.test/', target: '_blank' },
     { name: 'named frame', target: 'another-frame' },
     { name: 'download', download: true },
     { name: 'middle button', event: { button: 1 } },
@@ -2250,7 +2247,6 @@ describe('createCanvas — preview fragment navigation', () => {
   it.each(untouched)('leaves $name activation untouched', async (scenario) => {
     const h = await harness()
     if (scenario.mode) h.canvas.setMode(scenario.mode)
-    if (scenario.href) h.link.setAttribute('href', scenario.href)
     if (scenario.target) h.link.setAttribute('target', scenario.target)
     if (scenario.download) h.link.setAttribute('download', '')
     expect(h.click(scenario.event).defaultPrevented).toBe(false)
@@ -2258,6 +2254,40 @@ describe('createCanvas — preview fragment navigation', () => {
     expect(h.scrollTop).not.toHaveBeenCalled()
     h.destroy()
   })
+
+  it.each([
+    { href: 'https://example.test/#event-info', published: 'https://example.test/#event-info' },
+    {
+      href: '/another-page#event-info',
+      base: 'https://example.test/workshop',
+      published: 'https://example.test/another-page#event-info',
+    },
+    { href: '/another-page#event-info' },
+    { href: 'https://example.test/', target: '_blank', published: 'https://example.test/' },
+  ])(
+    'reviews the cross-page destination $href before opening it',
+    async ({ href, base, target, published }) => {
+      const h = await harness(base)
+      try {
+        h.link.setAttribute('href', href)
+        if (target) h.link.setAttribute('target', target)
+        expect(h.click().defaultPrevented).toBe(true)
+        expect(h.notice.hidden).toBe(false)
+        expect(h.notice.hasAttribute('data-address')).toBe(true)
+        expect(
+          h.notice.querySelector('.sigil-preview-link-details bdi:last-of-type')?.textContent,
+        ).toBe(published ?? href)
+        const open = h.notice.querySelector('a')!
+        expect(open.hidden).toBe(!published)
+        expect(open.getAttribute('href')).toBe(published ?? null)
+        expect(open.target).toBe('_blank')
+        expect(h.scroll).not.toHaveBeenCalled()
+        expect(h.scrollTop).not.toHaveBeenCalled()
+      } finally {
+        h.destroy()
+      }
+    },
+  )
 
   it('respects an already handled event', async () => {
     const h = await harness()
@@ -2553,10 +2583,10 @@ describe('createCanvas — device', () => {
       const after = viewport.scrollLeft
       expect(key(input, 'ArrowLeft')).toBe(false)
       expect(key(viewport, 'ArrowLeft', { ctrlKey: true })).toBe(false)
-      expect(key(viewport, 'ArrowLeft', { shiftKey: true })).toBe(false)
+      expect(key(input, 'ArrowLeft', { shiftKey: true })).toBe(false)
       expect(key(viewport, 'ArrowDown')).toBe(false)
       expect(viewport.scrollLeft).toBe(after)
-      expect(key(viewport, 'ArrowLeft')).toBe(true)
+      expect(key(viewport, 'ArrowLeft', { shiftKey: true })).toBe(true)
       expect(viewport.scrollLeft).toBe(0)
       canvas.setDevice('desktop')
       expect(key(viewport, 'ArrowRight')).toBe(false)

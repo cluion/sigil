@@ -18,7 +18,12 @@ import { collectPageImages } from './page-images.js'
 
 interface ImageInsertionOptions extends Pick<
   MediaPickerOptions,
-  'assets' | 'i18n' | 'acceptsImageAttribute' | 'acceptsGalleryCaption' | 'preparePageImageLocation'
+  | 'assets'
+  | 'i18n'
+  | 'colorPins'
+  | 'acceptsImageAttribute'
+  | 'acceptsGalleryCaption'
+  | 'preparePageImageLocation'
 > {
   richText?: Pick<RichTextResolver, 'supports'>
   validateGalleryDocument?: FigureCaptionOptions['validateGalleryDocument']
@@ -97,6 +102,7 @@ export function createImageInsertion(engine: Engine, options: ImageInsertionOpti
     }
     dismiss = openMediaPicker({
       assets,
+      colorPins: options.colorPins,
       droppedFiles,
       i18n: i18n && {
         ...i18n,

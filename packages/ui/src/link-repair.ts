@@ -16,6 +16,7 @@ import { blockedBySettings } from './device-visibility.js'
 import { indexLayerSections, layerSectionTitles } from './layer-section.js'
 import { attribute, attributeKey, sectionHref } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
+import { isPageLinkUrl } from './page-link-catalog.js'
 import { indexPageLinks } from './page-links.js'
 import { sectionAnchorBase } from './section-link.js'
 import { summaryVisibility, type SummaryVisibility } from './template-card-summary.js'
@@ -46,6 +47,11 @@ function selectedSources(group: LinkRepairGroup, ids?: ReadonlySet<string>) {
   return sources.length === ids.size ? sources : []
 }
 
+export function canRetargetRepair(group: LinkRepairGroup, ids?: ReadonlySet<string>) {
+  const sources = selectedSources(group, ids)
+  return sources.length > 0 && sources.every((source) => !source.locked)
+}
+
 type OriginalVisibility = {
   mode: 'show-original'
   parentId: string
@@ -56,6 +62,8 @@ export type LinkRepairTarget = Location & {
   anchor: string
   href: string
 } & ({ mode: 'assign' | 'retarget' | 'create-and-retarget' } | OriginalVisibility)
+
+export type LinkRepairChoice = LinkRepairTarget | { mode: 'page'; href: string }
 
 const nonPageTags = new Set(
   'head script style template noscript meta link base title source track svg math datalist'.split(
@@ -367,12 +375,16 @@ function sameLocation(a: Location, b: Location) {
 export function applyLinkRepair(
   engine: Engine,
   expected: LinkRepairGroup,
-  choice: LinkRepairTarget,
+  choice: LinkRepairChoice,
   opts: { richText?: RichText; canApply?(): boolean; sourceIds?: ReadonlySet<string> } = {},
 ): 'applied' | 'stale' | 'unavailable' {
   if (opts.canApply?.() === false) return 'unavailable'
   if (
-    choice.mode === 'show-original' ? !engine.updateDeviceVisibility : !engine.updateLinkAttributes
+    choice.mode === 'page'
+      ? !engine.updateLinkDestinations
+      : choice.mode === 'show-original'
+        ? !engine.updateDeviceVisibility
+        : !engine.updateLinkAttributes
   )
     return 'unavailable'
   const root = engine.getTree()
@@ -394,18 +406,25 @@ export function applyLinkRepair(
   )
     return 'stale'
   const sourcesToRepair = selectedSources(group, opts.sourceIds)
-  const target =
-    choice.mode === 'show-original'
-      ? index.originalFor(group, opts.sourceIds)
-      : index.targetsFor(group, opts.sourceIds).find((t) => t.id === choice.id)
-  if (
-    !target ||
-    !sameLocation(target, choice) ||
-    target.anchor !== choice.anchor ||
-    target.mode !== choice.mode ||
-    target.href !== choice.href
-  )
-    return 'stale'
+  let target: LinkRepairChoice = choice
+  if (choice.mode === 'page') {
+    if (!isPageLinkUrl(choice.href) || !canRetargetRepair(group, opts.sourceIds))
+      return 'unavailable'
+  } else {
+    const current =
+      choice.mode === 'show-original'
+        ? index.originalFor(group, opts.sourceIds)
+        : index.targetsFor(group, opts.sourceIds).find((t) => t.id === choice.id)
+    if (
+      !current ||
+      !sameLocation(current, choice) ||
+      current.anchor !== choice.anchor ||
+      current.mode !== choice.mode ||
+      current.href !== choice.href
+    )
+      return 'stale'
+    target = current
+  }
   if (target.mode === 'show-original' && choice.mode === 'show-original') {
     if (
       target.parentId !== choice.parentId ||
@@ -426,15 +445,15 @@ export function applyLinkRepair(
       : 'stale'
   }
   const updates = new Map<string, { name: string; value: string }>()
-  const { id: targetId, mode } = target
-  const sources = new Set(mode === 'assign' ? [] : sourcesToRepair.map((s) => s.id))
+  const anchorUpdate =
+    target.mode === 'assign' || target.mode === 'create-and-retarget' ? target : undefined
+  const sources = new Set(target.mode === 'assign' ? [] : sourcesToRepair.map((s) => s.id))
   function visit(node: ComponentNode): ComponentNode {
     let next = node
-    const key =
-      node.id === targetId && mode !== 'retarget' ? 'id' : sources.has(node.id) ? 'href' : undefined
+    const key = node.id === anchorUpdate?.id ? 'id' : sources.has(node.id) ? 'href' : undefined
     if (key) {
       const name = attributeKey(node, key)
-      const value = key === 'href' ? choice.href : choice.anchor
+      const value = key === 'href' ? target.href : anchorUpdate!.anchor
       updates.set(node.id, { name, value })
       next = { ...node, attributes: { ...node.attributes, [name]: value } }
     }
@@ -456,5 +475,9 @@ export function applyLinkRepair(
   visit(root)
   if (managed || opts.canApply?.() === false) return 'unavailable'
   if (engine.getTree() !== root) return 'stale'
-  return engine.updateLinkAttributes?.(root, updates) ? 'applied' : 'stale'
+  const applied =
+    target.mode === 'page'
+      ? engine.updateLinkDestinations?.(root, updates)
+      : engine.updateLinkAttributes?.(root, updates)
+  return applied ? 'applied' : 'stale'
 }

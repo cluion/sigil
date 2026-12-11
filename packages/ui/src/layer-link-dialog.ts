@@ -7,8 +7,9 @@ import {
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
-import { findComponentPath } from './component-path.js'
+import { findComponentPath, pageDevices } from './component-path.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { createLayerLinkSectionPicker, type LayerLinkSection } from './layer-link-section-picker.js'
 import {
   attribute,
   destination,
@@ -17,7 +18,13 @@ import {
   type LinkKind,
 } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
-import { readWebAddress, readWebOrigin } from './link-origin.js'
+import {
+  readLinkPathPrefix,
+  readWebAddress,
+  readWebOrigin,
+  replaceLinkPathPrefix,
+  type LinkPathPrefix,
+} from './link-origin.js'
 import { indexPageLinks } from './page-links.js'
 import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
 
@@ -47,6 +54,14 @@ export const layerLinkDialogStyles = `
 .sigil-layer-link-dialog [data-search-links] li { padding:6px 0; border-block-start:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-layer-link-dialog [data-search-links] :is(bdi,small) { display:block; overflow-wrap:anywhere; }
 .sigil-layer-link-dialog [data-search-links] button { margin-block:4px; }
+.sigil-layer-link-section-search p { margin-block-start:4px; color:var(--sigil-color-muted,inherit); }
+.sigil-layer-link-section-search p[data-conflict] {
+  padding-inline-start:8px; border-inline-start:2px solid var(--sigil-color-warning,#b45309); color:inherit;
+}
+.sigil-layer-link-section-picker ul { max-block-size:none; padding:0; list-style:none; }
+.sigil-layer-link-section-picker li { padding:6px 0; border-block-start:1px solid var(--sigil-color-border,#cbd5e1); }
+.sigil-layer-link-section-picker small { display:block; color:var(--sigil-color-muted,inherit); }
+.sigil-layer-link-section-picker button { margin-block:4px; }
 .sigil-layer-link-dialog :is(input,select,button) {
   box-sizing:border-box; min-width:0; min-height:36px; padding:5px 9px; font:inherit; color:inherit;
   background:transparent; border:1px solid var(--sigil-color-border-strong,#64748b); border-radius:6px;
@@ -93,7 +108,9 @@ export const layerLinkDialogStyles = `
 @media (pointer:coarse),(max-width:480px) {
   .sigil-layer-link-dialog :is(input,select,button) { min-height:44px; }
   .sigil-layer-link-dialog.sigil-layer-link-scrollable :is(input,select) { font-size:16px; }
-  .sigil-layer-link-dialog [data-search-links] summary { box-sizing:border-box; min-block-size:44px; align-content:center; }
+  .sigil-layer-link-dialog :is([data-search-links],.sigil-layer-link-section-picker) summary {
+    box-sizing:border-box; min-block-size:44px; align-content:center;
+  }
 }
 @media (max-width:480px) {
   .sigil-layer-link-dialog.sigil-layer-link-scrollable .sigil-layer-link-actions {
@@ -106,6 +123,7 @@ export const layerLinkDialogStyles = `
 const copy = {
   title: ['批次修改連結', 'Change link destinations'],
   originTitle: ['批次更換網站來源', 'Change website origin'],
+  pathTitle: ['批次更換路徑前綴', 'Change URL path prefix'],
   summary: [
     '為 {count} 個所選連結設定相同目的地。',
     'Set a common destination for {count} selected links.',
@@ -113,6 +131,10 @@ const copy = {
   originSummary: [
     '為使用 {origin} 的 {count} 個所選連結更換網站來源，保留原路徑、查詢參數與錨點。',
     'Change the origin for {count} selected links using {origin}. Paths, query strings, and fragments are preserved.',
+  ],
+  pathSummary: [
+    '更換 {count} 個所選連結的 {prefix} 前綴。各連結的後續路徑、查詢參數與錨點會保留。',
+    'Replace the {prefix} prefix for {count} selected links. The remaining paths, query strings, and fragments are preserved.',
   ],
   previous: ['查看目前的目的地', 'Current destinations'],
   searchPrevious: ['核對所選連結（{count}）', 'Review selected links ({count})'],
@@ -124,6 +146,7 @@ const copy = {
   mode: ['目的地類型', 'Destination type'],
   url: ['網站網址', 'Web address'],
   origin: ['新網站來源', 'New website origin'],
+  pathPrefix: ['新網址路徑前綴', 'New URL path prefix'],
   section: ['頁內區段', 'Page section'],
   email: ['電子郵件', 'Email'],
   tel: ['電話', 'Phone'],
@@ -136,6 +159,10 @@ const copy = {
   invalidOrigin: [
     '請輸入只有通訊協定、主機與選填連接埠的 HTTP 或 HTTPS 網址，例如 https://example.com。',
     'Enter an HTTP or HTTPS origin, such as https://example.com, with only a host and optional port after the scheme.',
+  ],
+  invalidPath: [
+    '請輸入可套用至所選連結的站內路徑或 HTTP／HTTPS 網址前綴，例如 /events/new。',
+    'Enter a site-relative path or HTTP(S) prefix that works for the selected links, such as /events/new.',
   ],
   originPreview: ['預覽新舊網址', 'Preview old and new addresses'],
   previousAddress: ['原網址', 'Old address'],
@@ -168,6 +195,7 @@ const copy = {
   cancel: ['取消', 'Cancel'],
   apply: ['套用目的地', 'Apply destination'],
   applyOrigin: ['套用新來源', 'Apply new origin'],
+  applyPath: ['套用新前綴', 'Apply new prefix'],
 } as const
 
 export interface SelectedLink {
@@ -201,6 +229,7 @@ export function openLayerLinkDialog(options: {
   anchor?: string
   links: readonly SelectedLink[]
   sourceOrigin?: string
+  sourcePathPrefix?: LinkPathPrefix
   initialAddress?: string
   trigger: HTMLElement
   i18n?: I18n
@@ -208,45 +237,42 @@ export function openLayerLinkDialog(options: {
   search?: { paths: ReadonlyMap<string, string>; isCurrent(): boolean }
   onClose(count: number): void
 }): () => void {
-  const { engine, anchor, links, sourceOrigin, trigger, i18n, richText, search } = options
+  const { engine, anchor, links, sourceOrigin, sourcePathPrefix, trigger, i18n, richText, search } =
+    options
+  const replacingPrefix = !!(sourceOrigin || sourcePathPrefix)
   const expected = engine.getTree()
   let pageIndex: ReturnType<typeof indexPageLinks> | undefined
   function pageLinks() {
     return (pageIndex ??= indexPageLinks(expected, richText))
   }
-  const available = sourceOrigin ? undefined : pageTargets(expected, anchor ?? links[0]?.id ?? '')
-  const sections = new Map<string, { node: ComponentNode; href: string }>()
+  const available = replacingPrefix ? undefined : pageTargets(expected, '')
+  const sections = new Map<string, LayerLinkSection>()
   if (available) {
     const page = pageLinks()
     if (!page.hasDocumentBase) {
       const selected = new Set(links.map((link) => link.id))
-      const devices = [
-        ...new Set(
-          page.all.filter((source) => selected.has(source.id)).flatMap((source) => source.devices),
-        ),
-      ]
+      const sources = page.all.filter((source) => selected.has(source.id))
+      const scope = pageDevices.flatMap((device) => {
+        const count = sources.filter((source) => source.devices.includes(device)).length
+        return count ? [{ device, count }] : []
+      })
       for (const node of available.targets) {
         const id = attribute(node, 'id')
         if (!id || selected.has(node.id) || isOpaqueComponent(node, { richText })) continue
         const target = page.findTarget(id)
-        if (
-          target?.componentId !== node.id ||
-          target.count !== 1 ||
-          !target.devices.length ||
-          devices.some((device) => !target.devices.includes(device))
-        )
-          continue
+        if (target?.componentId !== node.id || target.count !== 1) continue
         const href = sectionHref(id, available.hasTarget)
-        if (href) sections.set(id, { node, href })
+        const affected = scope.filter(({ device }) => !target.devices.includes(device))
+        if (href && (target.devices.length || affected.length)) {
+          sections.set(id, { node, href, affected })
+        }
       }
     }
   }
 
   const doc = trigger.ownerDocument
   const dialog = doc.createElement('dialog')
-  dialog.className = 'sigil-layer-link-dialog'
-  const scrollable = !!sourceOrigin || !!search
-  dialog.classList.toggle('sigil-layer-link-scrollable', scrollable)
+  dialog.className = 'sigil-layer-link-dialog sigil-layer-link-scrollable'
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   const style = doc.createElement('style')
   style.textContent = layerLinkDialogStyles
@@ -259,7 +285,7 @@ export function openLayerLinkDialog(options: {
   summary.hidden = !!search
   dialog.setAttribute('aria-describedby', summary.id)
   const previous = doc.createElement('details')
-  previous.hidden = !!sourceOrigin
+  previous.hidden = replacingPrefix
   previous.open = anchor === undefined && !search
   previous.toggleAttribute('data-search-links', !!search)
   const summaryPrevious = doc.createElement('summary')
@@ -292,7 +318,16 @@ export function openLayerLinkDialog(options: {
   const modeField = field(mode)
   const sectionField = field(section)
   const addressField = field(address)
-  modeField.label.hidden = !!sourceOrigin
+  const sectionPicker = createLayerLinkSectionPicker({
+    select: section,
+    id: title.id,
+    sections,
+    i18n,
+    label: ({ node }) =>
+      componentDisplayName(node, { i18n, richText }) + ' · #' + attribute(node, 'id'),
+    placeholder: () => t('choose'),
+  })
+  modeField.label.hidden = replacingPrefix
   const status = doc.createElement('div')
   status.id = title.id + '-status'
   status.setAttribute('role', 'status')
@@ -324,21 +359,20 @@ export function openLayerLinkDialog(options: {
   const apply = doc.createElement('button')
   apply.type = 'submit'
   actions.append(download, cancel, apply)
-  const fields = [
+  const body = doc.createElement('div')
+  body.className = 'sigil-layer-link-body'
+  body.append(
     summary,
     previous,
     modeField.label,
     addressField.label,
+    sectionPicker.filter,
     sectionField.label,
     status,
-  ]
-  if (scrollable) {
-    const body = doc.createElement('div')
-    body.className = 'sigil-layer-link-body'
-    body.append(...fields)
-    if (sourceOrigin) body.append(originPreview)
-    form.append(title, body, actions)
-  } else form.append(title, ...fields, actions)
+    sectionPicker.element,
+  )
+  if (replacingPrefix) body.append(originPreview)
+  form.append(title, body, actions)
   dialog.append(style, form)
 
   let closed = false
@@ -354,17 +388,34 @@ export function openLayerLinkDialog(options: {
     const value = uiText(i18n, 'layers.batch_link_' + key, /^en(?:-|$)/i.test(locale) ? en : zh)
     return count === undefined ? value : value.replace('{count}', String(count))
   }
+  function sectionFor(href: string) {
+    if (!available || href.includes(':~:')) return
+    return sections.get(resolveLinkFragment(href, available.hasTarget))
+  }
   function next() {
-    if (currentMode === 'section') return sections.get(section.value)?.href
+    if (currentMode === 'section') {
+      const candidate = sections.get(section.value)
+      return candidate?.affected.length === 0 ? candidate.href : undefined
+    }
     const href = destination(currentMode, address.value)
     if (!href?.startsWith('#')) return href
-    if (!available || href.includes(':~:')) return
-    return sections.get(resolveLinkFragment(href, available.hasTarget))?.href
+    const candidate = sectionFor(href)
+    return candidate?.affected.length === 0 ? candidate.href : undefined
   }
   function nextAddresses(): ReadonlyMap<string, string> | undefined {
+    const addresses = new Map<string, string>()
+    if (sourcePathPrefix) {
+      const target = readLinkPathPrefix(address.value)
+      if (!target) return
+      for (const href of currentCounts.keys()) {
+        const next = replaceLinkPathPrefix(href, sourcePathPrefix, target)
+        if (!next) return
+        if (next !== href) addresses.set(href, next)
+      }
+      return addresses
+    }
     const origin = readWebOrigin(address.value)
     if (!sourceOrigin || !origin) return
-    const addresses = new Map<string, string>()
     for (const href of currentCounts.keys()) {
       const url = readWebAddress(href)
       if (url?.origin !== sourceOrigin) return
@@ -373,8 +424,8 @@ export function openLayerLinkDialog(options: {
     return addresses
   }
   function plannedUpdates() {
-    const commonAddress = sourceOrigin ? undefined : next()
-    const addresses = sourceOrigin ? nextAddresses() : undefined
+    const commonAddress = replacingPrefix ? undefined : next()
+    const addresses = replacingPrefix ? nextAddresses() : undefined
     const updates = new Map<string, { name: string; value: string }>()
     for (const { id, name, href } of links) {
       const value = addresses?.get(href) ?? commonAddress
@@ -439,20 +490,22 @@ export function openLayerLinkDialog(options: {
     const isSection = currentMode === 'section'
     sectionField.label.hidden = !isSection
     addressField.label.hidden = isSection
-    addressField.caption.textContent = t(sourceOrigin ? 'origin' : isSection ? 'url' : currentMode)
+    addressField.caption.textContent = t(
+      sourcePathPrefix ? 'pathPrefix' : sourceOrigin ? 'origin' : isSection ? 'url' : currentMode,
+    )
     address.inputMode = isSection ? 'url' : currentMode
     address.placeholder =
       currentMode === 'email'
         ? 'hello@example.com'
         : currentMode === 'tel'
           ? '+886 2 2345 6789'
-          : 'https://example.com'
-    const href = sourceOrigin ? undefined : next()
-    const addresses = sourceOrigin ? nextAddresses() : undefined
+          : sourcePathPrefix
+            ? '/events/new'
+            : 'https://example.com'
+    const href = replacingPrefix ? undefined : next()
+    const addresses = replacingPrefix ? nextAddresses() : undefined
     const count = addresses
-      ? addresses.size
-        ? links.length
-        : 0
+      ? [...addresses.keys()].reduce((sum, href) => sum + (currentCounts.get(href) ?? 0), 0)
       : href
         ? links.length - (currentCounts.get(href) ?? 0)
         : 0
@@ -460,22 +513,29 @@ export function openLayerLinkDialog(options: {
     if (blocking) message = t(blocking)
     else if (count) message = count === 1 ? t('changesOne') : t('changes', count)
     else if (href || addresses) message = t('same')
-    else if (isSection && !sections.size) message = t('sectionsUnavailable')
-    else if (!isSection && address.value.trim())
-      message = t(
-        sourceOrigin
-          ? 'invalidOrigin'
-          : address.value.trim().startsWith('#')
-            ? 'invalidSection'
-            : 'invalid',
-      )
+    else if (isSection && !sectionPicker.canApply) message = t('sectionsUnavailable')
+    else if (!isSection && address.value.trim()) {
+      const input = address.value.trim()
+      const candidate = !replacingPrefix && input.startsWith('#') ? sectionFor(input) : undefined
+      message = candidate?.affected.length
+        ? sectionPicker.describe(candidate)
+        : t(
+            sourcePathPrefix
+              ? 'invalidPath'
+              : sourceOrigin
+                ? 'invalidOrigin'
+                : input.startsWith('#')
+                  ? 'invalidSection'
+                  : 'invalid',
+          )
+    }
     statusMessage.textContent = message
     downloadNotice.textContent = ''
     preview.textContent = blocking ? '' : (href ?? '')
     preview.hidden = !preview.textContent
     status.hidden = !message
     mode.disabled = address.disabled = !!blocking
-    section.disabled = !!blocking || !sections.size
+    sectionPicker.setState(isSection, !!blocking)
     download.disabled = apply.disabled = !!blocking || !count
     paintOriginPreview(addresses)
   }
@@ -519,10 +579,12 @@ export function openLayerLinkDialog(options: {
     }
   }
   function translate() {
-    title.textContent = t(sourceOrigin ? 'originTitle' : 'title')
-    summary.textContent = sourceOrigin
-      ? t('originSummary', links.length).replace('{origin}', () => sourceOrigin)
-      : t('summary', links.length)
+    title.textContent = t(sourcePathPrefix ? 'pathTitle' : sourceOrigin ? 'originTitle' : 'title')
+    summary.textContent = sourcePathPrefix
+      ? t('pathSummary', links.length).replace('{prefix}', () => sourcePathPrefix.address)
+      : sourceOrigin
+        ? t('originSummary', links.length).replace('{origin}', () => sourceOrigin)
+        : t('summary', links.length)
     previewTitle.textContent = t('originPreview')
     moreAddresses.textContent = t('moreAddresses')
     if (search) paintSelectedLinks(search.paths)
@@ -532,17 +594,10 @@ export function openLayerLinkDialog(options: {
     mode.replaceChildren(...modes)
     mode.value = currentMode
     sectionField.caption.textContent = t('section')
-    const sectionValue = section.value
-    const choices = doc.createDocumentFragment()
-    choices.append(option('', t('choose')))
-    for (const [id, { node }] of sections) {
-      choices.append(option(id, componentDisplayName(node, { i18n, richText }) + ' · #' + id))
-    }
-    section.replaceChildren(choices)
-    section.value = sectionValue
+    sectionPicker.translate()
     download.textContent = t('download')
     cancel.textContent = t('cancel')
-    apply.textContent = t(sourceOrigin ? 'applyOrigin' : 'apply')
+    apply.textContent = t(sourcePathPrefix ? 'applyPath' : sourceOrigin ? 'applyOrigin' : 'apply')
     paint()
   }
   function current() {

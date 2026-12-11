@@ -22,6 +22,7 @@ import {
   styleSnapshot,
   writeStyleTransferChanges,
   type StyleSnapshot,
+  type StyleTransferSnapshot,
 } from './style-transfer-targets.js'
 import {
   styleTransferChanges,
@@ -720,6 +721,9 @@ export function createStyleTransfer(
   return {
     mount,
     presetCommands,
+    readCopiedStyles(): StyleTransferSnapshot | undefined {
+      return selectedStyle()
+    },
     detach,
     destroy() {
       destroyed = true

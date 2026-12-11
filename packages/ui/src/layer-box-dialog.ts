@@ -16,6 +16,7 @@ import {
   boxSides,
   isBoxSideValue,
   readBoxSpacing,
+  readBoxSpacingReference,
   type BoxProperty,
   type BoxSide,
 } from './box-spacing.js'
@@ -23,8 +24,9 @@ import { createPaletteColorField } from './canvas-color-edit.js'
 import { canvasColorPaletteStyles } from './canvas-color-palette.js'
 import { keepsInlinePriority } from './canvas-padding-draft.js'
 import type { ColorPins } from './color-pins.js'
-import { componentDisplayName } from './component-name.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { firstContrastTextMatch } from './contrast-result-search.js'
+import { acceptsFlowComponents } from './flow-container.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import {
   batchLayerAppearanceChanges,
@@ -33,8 +35,17 @@ import {
   normalizeLayerAppearance,
   type LayerAppearanceValues,
 } from './layer-appearance.js'
-import { batchLayerSizeChanges, type LayerSizeValues } from './layer-size.js'
-import { layoutSizeProperties, normalizeLayoutSize } from './layout-size-value.js'
+import { createLayerStyleReference, layerStyleReferenceStyles } from './layer-style-reference.js'
+import {
+  batchLayerSizeChanges,
+  readLayerSizeReference,
+  type LayerSizeValues,
+} from './layer-size.js'
+import {
+  layoutSizeProperties,
+  normalizeLayoutSize,
+  type LayoutSizeProperty,
+} from './layout-size-value.js'
 import {
   createPageColorContrastPanel,
   type ContrastRow,
@@ -55,6 +66,7 @@ const copy = {
   property: ['間距類型', 'Spacing type'],
   padding: ['內距', 'Padding'],
   margin: ['外距', 'Margin'],
+  both: ['內距與外距', 'Padding and margin'],
   top: ['上', 'Top'],
   right: ['右', 'Right'],
   bottom: ['下', 'Bottom'],
@@ -68,12 +80,14 @@ const copy = {
     'Applying removes this spacing override from the current device.',
   ],
   count: ['{device} · {n} 個所選圖層', '{device} · {n} selected layers'],
+  skipped_locked: ['略過 {n} 個鎖定的圖層。', 'Locked layers skipped: {n}.'],
+  skipped_unsupported: ['略過 {n} 個不支援此操作的圖層。', 'Unsupported layers skipped: {n}.'],
   review: ['查看所選圖層', 'Review selected layers'],
   changed: ['將更新 {n} 個圖層', '{n} layers will change'],
   changed_one: ['將更新 1 個圖層', '1 layer will change'],
   guarded_one: [
-    '有 1 個圖層的尺寸受到其他 CSS 宣告控制。',
-    'Other CSS declarations control size on 1 layer.',
+    '有 1 個圖層的間距受到其他 CSS 宣告控制。',
+    'Other CSS declarations control spacing on 1 layer.',
   ],
   guarded: [
     '有 {n} 個圖層的間距受到其他 CSS 宣告控制。',
@@ -103,6 +117,16 @@ const copy = {
     '留空保留目前值。數字預設為 px，也可以輸入 100% 或 18rem。',
     'Leave a field blank to keep its value. Numbers default to px. You can also enter 100% or 18rem.',
   ],
+  size_source: ['尺寸來源', 'Size source'],
+  size_manually: ['自行輸入', 'Enter manually'],
+  size_reference: ['參照所選圖層', 'Use a selected layer'],
+  size_reference_hint: [
+    '勾選的尺寸會套用到其他所選圖層。',
+    'Apply the checked sizes to the other selected layers.',
+  ],
+  size_reference_fields: ['選擇要沿用的尺寸', 'Sizes to use'],
+  size_reference_unavailable: ['無可沿用的值', 'Unavailable'],
+  reference_kept: ['保留參照圖層', 'Reference layer kept'],
   will_change: ['將更新尺寸', 'Will change size'],
   unchanged: ['保留目前尺寸', 'Current size kept'],
   protected: ['尺寸受其他 CSS 宣告控制', 'Other CSS declarations control size'],
@@ -119,6 +143,10 @@ const sizeCopy: Partial<Record<keyof typeof copy, readonly [string, string]>> = 
     '請輸入有效的非負尺寸。寬度也可用 auto，最大寬度可用 none。',
     'Enter a valid non-negative size. Width also accepts auto, and maximum width accepts none.',
   ],
+  guarded_one: [
+    '有 1 個圖層的尺寸受到其他 CSS 宣告控制。',
+    'Other CSS declarations control size on 1 layer.',
+  ],
   guarded: [
     '有 {n} 個圖層的尺寸受到其他 CSS 宣告控制。',
     'Other CSS declarations control size on {n} layers.',
@@ -127,6 +155,18 @@ const sizeCopy: Partial<Record<keyof typeof copy, readonly [string, string]>> = 
   preview: ['預覽尺寸', 'Preview size'],
   back: ['返回尺寸設定', 'Back to size settings'],
   apply: ['套用尺寸', 'Apply size'],
+}
+
+const spacingCopy: typeof sizeCopy = {
+  size_source: ['間距來源', 'Spacing source'],
+  size_reference_fields: ['選擇要沿用的邊', 'Sides to use'],
+  size_reference_hint: [
+    '勾選的邊會套用到其他所選圖層。',
+    'Apply the checked sides to the other selected layers.',
+  ],
+  will_change: ['將更新間距', 'Will change spacing'],
+  unchanged: ['保留目前間距', 'Current spacing kept'],
+  protected: ['間距受其他 CSS 宣告控制', 'Other CSS declarations control spacing'],
 }
 
 const appearanceCopy: typeof sizeCopy = {
@@ -160,6 +200,33 @@ const appearanceCopy: typeof sizeCopy = {
 
 export type LayerBoxMode = 'spacing' | 'size' | 'appearance'
 
+export function acceptsLayerBoxMode(
+  node: ComponentNode,
+  mode: LayerBoxMode,
+  richText?: Pick<RichTextResolver, 'supports'>,
+): boolean {
+  return (
+    !node.locked &&
+    (acceptsFlowComponents(node, richText) ||
+      (!isOpaqueComponent(node, { richText }) &&
+        ((mode !== 'spacing' && node.type === 'button') ||
+          (mode === 'appearance' && node.type === 'image'))))
+  )
+}
+
+const spacingProperties = ['padding', 'margin'] as const
+const combinedSpacing = spacingProperties.map((property) => ({
+  property,
+  fields: boxSides.map((side) => ({ side, key: `${property}-${side}` as const })),
+}))
+type SpacingReferenceField = BoxSide | `${BoxProperty}-${BoxSide}`
+type SpacingValues = Partial<Record<BoxSide, string>>
+const combinedSpacingFields = new Map(
+  combinedSpacing.flatMap(({ property, fields }) =>
+    fields.map(({ key, side }) => [key, { property, side }] as const),
+  ),
+)
+
 const styles = `
 .sigil-layer-spacing {box-sizing:border-box;inline-size:min(32rem,calc(100% - 24px));max-block-size:calc(100dvh - 24px);
  --spacing-dialog-padding:12px; margin:auto;padding:var(--spacing-dialog-padding);overflow:auto;
@@ -175,6 +242,7 @@ const styles = `
 .sigil-layer-spacing :is(h2,p,fieldset,ul) {margin:0;overflow-wrap:anywhere;}
 .sigil-layer-spacing h2 {font-size:1.12rem;}
 .sigil-layer-spacing fieldset {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;border:0;padding:0;min-inline-size:0;}
+${layerStyleReferenceStyles}
 .sigil-layer-spacing :is(input,select,button) {box-sizing:border-box;min-inline-size:0;min-block-size:44px;padding:4px 8px;
  border:1px solid var(--st-line);border-radius:6px;background:var(--st-bg);color:inherit;font:inherit;}
 .sigil-layer-spacing input[type=text] {inline-size:100%;font-size:16px;}
@@ -192,15 +260,32 @@ const styles = `
 .sigil-layer-spacing [data-spacing-note] {color:var(--st-muted);}
 .sigil-layer-spacing .sigil-appearance-color-field {grid-column:1/-1;overflow-wrap:anywhere;}
 .sigil-layer-spacing .sigil-appearance-color-heading label {color:inherit;}
-.sigil-layer-spacing[data-appearance]:not([data-preview]) {overflow:hidden;}
-.sigil-layer-spacing[data-appearance]:not([data-preview]) > form {
+.sigil-layer-spacing:not([data-preview]) {overflow:hidden;}
+.sigil-layer-spacing:not([data-preview]) > form:not([hidden]) {
  display:flex;flex-direction:column;max-block-size:calc(100dvh - 26px - 2 * var(--spacing-dialog-padding));}
-.sigil-layer-spacing[data-appearance]:not([data-preview]) .sigil-layer-spacing-fields {
+.sigil-layer-spacing:not([data-preview]) .sigil-layer-spacing-fields {
  min-block-size:0;overflow:auto;overscroll-behavior:contain;padding:2px;margin:-2px;}
-.sigil-layer-spacing[data-appearance]:not([data-preview]) :is(header,[data-spacing-status],footer) {flex:none;}
+.sigil-layer-spacing:not([data-preview]) :is(header,[data-spacing-status],footer) {flex:none;}
+@media(max-width:480px) {
+ .sigil-layer-spacing[data-box-reference] footer:not([hidden]) {
+  display:grid;grid-template-columns:auto repeat(2,minmax(0,1fr));}
+ .sigil-layer-spacing[data-box-reference] footer button {overflow-wrap:anywhere;}
+ .sigil-layer-spacing[data-box-reference] footer button[type=submit] {grid-column:-2;}
+}
 .sigil-layer-spacing[data-preview] {inline-size:min(68rem,calc(100% - 16px));block-size:min(46rem,calc(100dvh - 24px));}
 .sigil-layer-spacing[data-preview] > form:not([hidden]) {display:flex;flex-direction:column;block-size:100%;}
 .sigil-layer-spacing .sigil-style-target-preview:not([hidden]) {flex:1 1 0;min-block-size:6rem;}
+.sigil-layer-spacing[data-search-batch] .sigil-style-preview-location {flex:none;}
+@media(max-width:620px) {
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] {overflow:hidden;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] > form:has(.sigil-style-preview-panes[data-comparing]) {min-block-size:0;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] .sigil-style-target-preview:not([hidden]) {
+  overflow:auto;overscroll-behavior:contain;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] .sigil-style-preview-viewport {min-block-size:8rem;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] .sigil-style-preview-viewport:has([data-comparing]) {
+  min-block-size:12rem;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] :is(header,[data-spacing-status],footer) {flex:none;}
+}
 .sigil-layer-spacing[data-contrast] {overflow:hidden;}
 .sigil-layer-contrast {
  position:absolute;inset:0;z-index:6;overflow:hidden;
@@ -217,6 +302,7 @@ export function openLayerBoxDialog(options: {
   engine: Engine
   trigger: HTMLElement
   members: readonly ComponentNode[]
+  search?: { paths: ReadonlyMap<string, string>; lockedCount: number; unsupportedCount: number }
   device: ResponsiveDevice
   canvasFrame?: HTMLIFrameElement
   i18n?: I18n
@@ -227,11 +313,11 @@ export function openLayerBoxDialog(options: {
   isCurrent(): boolean
   onClose(count: number): void
 }) {
-  const { engine, trigger, members, device, canvasFrame, i18n } = options
+  const { engine, trigger, members, device, canvasFrame, i18n, search } = options
   const sizing = options.mode === 'size'
   const appearance = options.mode === 'appearance'
   const spacing = options.mode === 'spacing'
-  const modeCopy = appearance ? appearanceCopy : sizing ? sizeCopy : undefined
+  const modeCopy = appearance ? appearanceCopy : sizing ? sizeCopy : spacingCopy
   const expected = engine.getTree()
   const doc = trigger.ownerDocument
   const scratch = doc.createElement('span').style
@@ -239,6 +325,8 @@ export function openLayerBoxDialog(options: {
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-layer-spacing'
   dialog.toggleAttribute('data-appearance', appearance)
+  dialog.toggleAttribute('data-box-reference', sizing || spacing)
+  dialog.toggleAttribute('data-search-batch', !!search)
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   const style = doc.createElement('style')
   style.textContent = appearance ? styles + canvasColorPaletteStyles : styles
@@ -247,20 +335,29 @@ export function openLayerBoxDialog(options: {
   dialog.setAttribute('aria-labelledby', title.id)
   const header = doc.createElement('header')
   const context = doc.createElement('p')
+  const skipped = doc.createElement('p')
+  skipped.dataset.spacingNote = ''
+  skipped.hidden = !search || !(search.lockedCount || search.unsupportedCount)
   header.append(title, context)
   const form = doc.createElement('form')
   form.noValidate = true
   const settings = doc.createElement('div')
   settings.className = 'sigil-layer-spacing-fields'
+  if (search) settings.append(skipped)
   const propertyLabel = doc.createElement('label')
   const propertyText = doc.createElement('span')
   const propertyInput = doc.createElement('select')
-  const properties = (['padding', 'margin'] as const).map((property) => {
+  const properties = spacingProperties.map((property) => {
     const option = doc.createElement('option')
     option.value = property
     propertyInput.append(option)
     return { property, option }
   })
+  const combinedOption = doc.createElement('option')
+  combinedOption.value = 'both'
+  combinedOption.hidden = combinedOption.disabled = true
+  propertyInput.append(combinedOption)
+  let lastSpacingProperty: BoxProperty = 'padding'
   propertyLabel.append(propertyText, propertyInput)
   propertyLabel.hidden = !spacing
   const inheritLabel = doc.createElement('label')
@@ -279,6 +376,51 @@ export function openLayerBoxDialog(options: {
   const sizeHint = doc.createElement('p')
   sizeHint.id = title.id + '-size-hint'
   sizeHint.dataset.spacingNote = ''
+  const referenceOptions = {
+    doc,
+    id: title.id,
+    members,
+    name,
+    fieldName: t,
+    labels: () => ({
+      source: t('size_source'),
+      manual: t('size_manually'),
+      layers: t('size_reference'),
+      fields: t('size_reference_fields'),
+      hint: t('size_reference_hint'),
+      unavailable: t('size_reference_unavailable'),
+    }),
+  }
+  const sizeReference = sizing
+    ? createLayerStyleReference<LayoutSizeProperty>({
+        ...referenceOptions,
+        sections: [{ properties: layoutSizeProperties }],
+        defaults: ['width'],
+        read: (node) => readLayerSizeReference(node, device),
+        accepts: acceptsDeclaration,
+      })
+    : undefined
+  const spacingReference = spacing
+    ? createLayerStyleReference<SpacingReferenceField>({
+        ...referenceOptions,
+        sections: [
+          { properties: boxSides, visible: () => propertyInput.value !== 'both' },
+          ...combinedSpacing.map(({ property, fields }) => ({
+            properties: fields.map(({ key }) => key),
+            visible: () => propertyInput.value === 'both',
+            title: () => t(property),
+          })),
+        ],
+        defaults: [...boxSides, ...combinedSpacingFields.keys()],
+        read: readSpacingReference,
+        fieldName: (key) => t(spacingReferenceField(key).side),
+        accepts(key, value) {
+          const { property, side } = spacingReferenceField(key)
+          return accepts(property, side, value)
+        },
+      })
+    : undefined
+  const referenceControl = sizeReference ?? spacingReference
   const values = (
     sizing
       ? layoutSizeProperties.map((key) => ({ kind: 'size', key }) as const)
@@ -350,16 +492,9 @@ export function openLayerBoxDialog(options: {
   status.setAttribute('role', 'status')
   status.dataset.spacingNote = ''
   status.dataset.spacingStatus = ''
-  settings.append(
-    propertyLabel,
-    inheritLabel,
-    inheritHint,
-    sizeHint,
-    fields,
-    presets,
-    changeSummary,
-    details,
-  )
+  settings.append(propertyLabel)
+  if (referenceControl) settings.append(referenceControl.element)
+  settings.append(inheritLabel, inheritHint, sizeHint, fields, presets, changeSummary, details)
   const previewMount = doc.createElement('div')
   previewMount.className = 'sigil-style-target-preview'
   previewMount.hidden = true
@@ -383,6 +518,7 @@ export function openLayerBoxDialog(options: {
   let applying = false
   let failure = false
   let plan = new Map<string, Style>()
+  let referenceId: string | undefined
   const guardedMembers = new Set<string>()
   let preview:
     | {
@@ -396,7 +532,6 @@ export function openLayerBoxDialog(options: {
       }
     | undefined
   let settingsScroll = 0
-  const settingsScroller = appearance ? settings : dialog
   let savedPreview: StylePreviewView | undefined
   let contrast:
     | {
@@ -426,7 +561,9 @@ export function openLayerBoxDialog(options: {
     return element
   }
   function name(node: ComponentNode) {
-    return componentDisplayName(node, { richText: options.richText, i18n })
+    const label = componentDisplayName(node, { richText: options.richText, i18n })
+    const path = search?.paths.get(node.id)
+    return path ? path + ' › ' + label : label
   }
   function previewTargets(nodes: readonly ComponentNode[]) {
     return nodes.map((node) => ({ id: node.id, path: name(node) }))
@@ -436,14 +573,16 @@ export function openLayerBoxDialog(options: {
       ...members.map((node) => {
         const item = doc.createElement('li')
         item.textContent = name(node)
-        if (!spacing) {
+        if (!spacing || referenceId || search) {
           const note = doc.createElement('small')
           note.textContent = t(
-            guardedMembers.has(node.id)
-              ? 'protected'
-              : plan.has(node.id)
-                ? 'will_change'
-                : 'unchanged',
+            node.id === referenceId
+              ? 'reference_kept'
+              : guardedMembers.has(node.id)
+                ? 'protected'
+                : plan.has(node.id)
+                  ? 'will_change'
+                  : 'unchanged',
           )
           item.append(note)
         }
@@ -485,18 +624,65 @@ export function openLayerBoxDialog(options: {
     return device === 'desktop' ? { style } : { responsiveStyles: { [device]: style } }
   }
 
+  function spacingReferenceField(key: SpacingReferenceField) {
+    return (
+      combinedSpacingFields.get(key as `${BoxProperty}-${BoxSide}`) ?? {
+        property: lastSpacingProperty,
+        side: key as BoxSide,
+      }
+    )
+  }
+  function readSpacingReference(
+    node: ComponentNode,
+  ): Partial<Record<SpacingReferenceField, string>> {
+    if (propertyInput.value !== 'both')
+      return readBoxSpacingReference(node, device, lastSpacingProperty)
+    const result: Partial<Record<SpacingReferenceField, string>> = {}
+    for (const { property, fields } of combinedSpacing) {
+      const available = readBoxSpacingReference(node, device, property)
+      for (const { side, key } of fields) result[key] = available[side]
+    }
+    return result
+  }
+  function selectedSpacingValues(values: Partial<Record<SpacingReferenceField, string>>) {
+    if (propertyInput.value !== 'both') return [{ property: lastSpacingProperty, values }]
+    return combinedSpacing.map(({ property, fields }) => {
+      const selected: SpacingValues = {}
+      for (const { side, key } of fields) if (values[key]) selected[side] = values[key]
+      return { property, values: selected }
+    })
+  }
+  function spacingReadings(property: BoxProperty) {
+    let current = readings.get(property)
+    if (!current) {
+      current = new Map(members.map((node) => [node.id, readBoxSpacing(node, device, property)]))
+      readings.set(property, current)
+    }
+    return current
+  }
+
   function refresh() {
-    const property = propertyInput.value as BoxProperty
-    const inheriting = inherit.checked
-    fields.hidden = spacing && inheriting
-    presets.hidden = !spacing || inheriting
+    if (propertyInput.value === 'padding' || propertyInput.value === 'margin')
+      lastSpacingProperty = propertyInput.value
+    const sourceSize = sizeReference?.refresh()
+    const sourceSpacing = spacingReference?.refresh()
+    if (!sourceSpacing && propertyInput.value === 'both') propertyInput.value = lastSpacingProperty
+    combinedOption.hidden = combinedOption.disabled = !sourceSpacing
+    const showedReference = referenceId !== undefined
+    referenceId = sourceSize?.id ?? sourceSpacing?.id
+    const usingReference = referenceId !== undefined
+    const showOutcomes = !spacing || usingReference || !!search
+    const inheriting = !usingReference && inherit.checked
+    inheritLabel.hidden = device === 'desktop' || usingReference
+    fields.hidden = usingReference || (spacing && inheriting)
+    presets.hidden = !spacing || inheriting || usingReference
     inheritHint.hidden = !inheriting
-    sizeHint.hidden = spacing || inheriting
-    const changes: Partial<Record<BoxSide, string>> = {}
-    const sizes: LayerSizeValues = {}
+    sizeHint.hidden = spacing || inheriting || usingReference
+    const changes: Partial<Record<SpacingReferenceField, string>> = sourceSpacing?.values ?? {}
+    const sizes: LayerSizeValues = sourceSize?.values ?? {}
     const appearanceValues: LayerAppearanceValues = {}
     let invalid = false
-    for (const field of values) {
+    for (const field of usingReference ? [] : values) {
       const { input } = field
       const raw = input.value.trim()
       if (field.kind !== 'spacing') {
@@ -526,7 +712,7 @@ export function openLayerBoxDialog(options: {
         continue
       }
       const value = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw) ? `${raw}px` : raw
-      const bad = !inheriting && !!value && !accepts(property, field.key, value)
+      const bad = !inheriting && !!value && !accepts(lastSpacingProperty, field.key, value)
       input.setAttribute('aria-invalid', String(bad))
       if (bad) invalid = true
       else if (value) changes[field.key] = value
@@ -546,11 +732,16 @@ export function openLayerBoxDialog(options: {
       ? inheriting || Object.keys(changes).length
       : Object.keys(appearance ? appearanceValues : sizes).length
     if (!invalid && !stale && requested) {
-      let reads = readings.get(property)
-      if (spacing && !inheriting && !reads) {
-        reads = new Map(members.map((node) => [node.id, readBoxSpacing(node, device, property)]))
-        readings.set(property, reads)
-      }
+      const spacingEdits =
+        spacing && !inheriting
+          ? selectedSpacingValues(changes)
+              .filter(({ values }) => Object.keys(values).length)
+              .map(({ property, values }) => ({
+                property,
+                values,
+                current: spacingReadings(property),
+              }))
+          : []
       const priorities = new Map<string, HTMLElement>()
       for (const target of canvasFrame?.contentDocument?.querySelectorAll<HTMLElement>(
         '[data-sigil-id][style*="important" i]',
@@ -558,16 +749,22 @@ export function openLayerBoxDialog(options: {
         priorities.set(target.dataset.sigilId!, target)
       }
       for (const node of members) {
+        if (node.id === referenceId) continue
         const patch = appearance
           ? batchLayerAppearanceChanges(node, device, appearanceValues)
           : sizing
             ? batchLayerSizeChanges(node, device, sizes)
             : inheriting
-              ? batchBoxSpacingInheritance(node, device, property)
-              : batchBoxSpacingChanges(node, device, property, changes, reads?.get(node.id))
+              ? batchBoxSpacingInheritance(node, device, lastSpacingProperty)
+              : Object.assign(
+                  {},
+                  ...spacingEdits.map(({ property, values, current }) =>
+                    batchBoxSpacingChanges(node, device, property, values, current.get(node.id)),
+                  ),
+                )
         if (!patch) {
           guarded++
-          if (!spacing) guardedMembers.add(node.id)
+          if (showOutcomes) guardedMembers.add(node.id)
           continue
         }
         if (!Object.keys(patch).length) continue
@@ -581,7 +778,7 @@ export function openLayerBoxDialog(options: {
           )
         ) {
           guarded++
-          if (!spacing) guardedMembers.add(node.id)
+          if (showOutcomes) guardedMembers.add(node.id)
           continue
         }
         plan.set(node.id, patch)
@@ -593,11 +790,10 @@ export function openLayerBoxDialog(options: {
     if (checkContrast.disabled && contrast) closeContrast({ restoreFocus: true, discard: true })
     showPreview.hidden = !!preview || !canvasFrame
     showPreview.disabled = apply.disabled
-    changeSummary.textContent = t(!spacing && plan.size === 1 ? 'changed_one' : 'changed').replace(
-      '{n}',
-      String(plan.size),
-    )
-    if (!spacing && details.open) fillNames()
+    changeSummary.textContent = t(
+      showOutcomes && plan.size === 1 ? 'changed_one' : 'changed',
+    ).replace('{n}', String(plan.size))
+    if (details.open && (showOutcomes || showedReference)) fillNames()
     const message =
       stale || stalePreview
         ? t('stale')
@@ -606,7 +802,7 @@ export function openLayerBoxDialog(options: {
           : failure
             ? t('failed')
             : guarded
-              ? t(!spacing && guarded === 1 ? 'guarded_one' : 'guarded').replace(
+              ? t(showOutcomes && guarded === 1 ? 'guarded_one' : 'guarded').replace(
                   '{n}',
                   String(guarded),
                 )
@@ -619,7 +815,7 @@ export function openLayerBoxDialog(options: {
     refresh()
     const frame = canvasFrame?.contentDocument
     if (!canvasFrame?.isConnected || !frame || preview || apply.disabled) return
-    settingsScroll = settingsScroller.scrollTop
+    settingsScroll = settings.scrollTop
     dialog.scrollTop = 0
     dialog.setAttribute('data-preview', '')
     settings.hidden = showPreview.hidden = true
@@ -643,7 +839,9 @@ export function openLayerBoxDialog(options: {
         initialView: savedPreview,
         extraAction: canCheckContrast ? checkContrast : undefined,
         comparisonProperties: spacing
-          ? boxSides.map((side) => `${propertyInput.value}-${side}`)
+          ? propertyInput.value === 'both'
+            ? [...combinedSpacingFields.keys()]
+            : boxSides.map((side) => `${lastSpacingProperty}-${side}`)
           : appearance
             ? [...layerAppearanceProperties]
             : [...layoutSizeProperties],
@@ -787,7 +985,7 @@ export function openLayerBoxDialog(options: {
     dialog.removeAttribute('data-preview')
     settings.hidden = false
     back.hidden = previewMount.hidden = true
-    settingsScroller.scrollTop = settingsScroll
+    settings.scrollTop = settingsScroll
     refresh()
     ;(showPreview.disabled ? cancel : showPreview).focus()
   }
@@ -853,11 +1051,22 @@ export function openLayerBoxDialog(options: {
     context.textContent = t('count')
       .replace('{device}', deviceLabel(device, i18n))
       .replace('{n}', String(members.length))
+    if (search) {
+      skipped.textContent = [
+        search.lockedCount && t('skipped_locked').replace('{n}', String(search.lockedCount)),
+        search.unsupportedCount &&
+          t('skipped_unsupported').replace('{n}', String(search.unsupportedCount)),
+      ]
+        .filter(Boolean)
+        .join(' ')
+    }
     propertyText.textContent = t('property')
     for (const { property, option } of properties) option.textContent = t(property)
+    combinedOption.textContent = t('both')
     inheritText.textContent = t('inherit')
     inheritHint.textContent = t('inherit_hint')
     sizeHint.textContent = spacing ? '' : t('size_hint')
+    referenceControl?.translate()
     fieldTitle.textContent = t('sides')
     for (const field of values) {
       const { key, caption, input } = field
