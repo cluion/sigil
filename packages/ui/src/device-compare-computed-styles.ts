@@ -1,4 +1,11 @@
-import type { I18n, ReactiveI18n } from '@cluion/sigil-core'
+import {
+  getEffectiveStyle,
+  getStyleSource,
+  type ComponentNode,
+  type I18n,
+  type ReactiveI18n,
+  type ResponsiveDevice,
+} from '@cluion/sigil-core'
 import {
   computedStyleGroup,
   computedStyleGroups,
@@ -7,31 +14,51 @@ import {
 import { uiText } from './i18n.js'
 import { normalizeSearchText } from './search-excerpt.js'
 import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
+import { deviceLabel } from './style-device.js'
 
 type Side = 'first' | 'second'
 type Category = 'all' | ComputedStyleGroup
 type Unavailable = 'hidden' | 'collapsed' | 'no_box' | 'unavailable'
+const declarationViews = ['hideDeclarations', 'showDeclarations', 'declarationDifferences'] as const
+type DeclarationView = (typeof declarationViews)[number]
 
 interface ComparisonAction {
   accessibleName: string
+  opensDialog?: boolean
   activate(trigger: HTMLButtonElement): void
 }
+
+export interface ComparedStyleDeclaration {
+  device: ResponsiveDevice
+  value: string
+}
+
+export type EditComparedDeclaration = (
+  property: string,
+  declaration: ComparedStyleDeclaration,
+  trigger: HTMLButtonElement,
+  fallbackFocus: () => HTMLElement,
+) => boolean
 
 interface Column {
   side: Side
   pane: string
+  device: ResponsiveDevice
   viewport?: string
   values?: readonly string[]
+  declarations?: readonly (ComparedStyleDeclaration | undefined)[]
   unavailable?: Unavailable
   editable?: boolean
   action?: ComparisonAction & { label: string }
   propertyAction?(property: string): ComparisonAction | undefined
+  editDeclaration?: EditComparedDeclaration
 }
 
 export interface ComparedComputedStyleView {
   readonly query: string
   readonly category: Category
   readonly differencesOnly: boolean
+  readonly declarations?: DeclarationView
 }
 
 const labels = {
@@ -45,7 +72,21 @@ const labels = {
   text: ['文字', 'Typography'],
   appearance: ['外觀', 'Appearance'],
   other: ['其他元件設定', 'Other component settings'],
+  otherProperties: ['其他 CSS 屬性', 'Other CSS properties'],
   onlyDifferences: ['只看不同值', 'Differences only'],
+  declarations: ['元件宣告', 'Component declarations'],
+  hideDeclarations: ['隱藏宣告', 'Hide declarations'],
+  showDeclarations: ['顯示宣告', 'Show declarations'],
+  declarationDifferences: ['只看宣告差異', 'Declaration differences'],
+  componentLayer: ['{device}元件宣告', '{device} declaration'],
+  inheritedLayer: ['沿用{device}宣告', 'Declaration from {device}'],
+  declaredValue: ['宣告值', 'Declared value'],
+  declarationLayer: ['宣告裝置', 'Declaration device'],
+  sameDeclaration: ['相同元件宣告', 'Same component declaration'],
+  emptyDeclarationDifferences: [
+    '找不到相符的宣告差異。可調整搜尋或篩選。',
+    'No declaration differences match. Change the search or filters.',
+  ],
   property: ['CSS 屬性', 'CSS property'],
   difference: ['差異', 'Difference'],
   changed: ['不同', 'Different'],
@@ -70,6 +111,14 @@ const labels = {
   edit: ['編輯樣式', 'Edit styles'],
   editSide: ['編輯{pane}的樣式', 'Edit styles in {pane}'],
   editFailed: ['目前無法開啟該欄的樣式設定。', 'This preview’s styles could not be opened.'],
+  editDeclaration: [
+    '編輯{device}宣告 {property} · {pane}',
+    'Edit {device} declaration for {property} · {pane}',
+  ],
+  declarationEditFailed: [
+    '目前無法編輯這筆宣告。請重新開啟比較。',
+    'This declaration could not be edited. Reopen the comparison.',
+  ],
   propertyActions: [
     '選取有底線的值即可預覽沿用。',
     'Select an underlined value to preview its styles.',
@@ -90,15 +139,18 @@ export const comparedComputedStylesCss = `
 .sigil-compare-computed p {margin:0;overflow-wrap:anywhere;}
 .sigil-compare-computed-filters {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:end;}
 .sigil-compare-computed-filters label {display:grid;gap:4px;min-inline-size:0;}
-.sigil-compare-computed-filters :is(input,select) {
+.sigil-compare-computed-filters :is(input,select),.sigil-compare-computed-summary select {
   box-sizing:border-box;width:100%;min-inline-size:0;min-block-size:44px;padding:4px 8px;
   border:1px solid var(--dc-line);border-radius:6px;background:var(--dc-bg);color:var(--dc-text);
   font:inherit;
 }
 .sigil-compare-computed input[type=search] {font-size:16px;}
-.sigil-compare-computed-options {display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;}
+.sigil-compare-computed-options {display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center;justify-content:space-between;}
 .sigil-compare-computed-options label {display:flex;min-block-size:44px;align-items:center;gap:6px;}
 .sigil-compare-computed-options button {min-block-size:44px;}
+.sigil-compare-computed-summary {display:flex;align-items:center;justify-content:space-between;gap:8px;}
+.sigil-compare-computed-summary select {width:auto;max-inline-size:100%;}
+.sigil-compare-computed-summary p {font-size:.875rem;text-align:end;}
 .sigil-compare-computed-results {
   min-inline-size:0;max-block-size:min(47dvh,24rem);overflow:auto;overscroll-behavior:contain;
 }
@@ -114,13 +166,21 @@ export const comparedComputedStylesCss = `
 .sigil-compare-computed-results th button {
   display:block;min-block-size:44px;margin-block-start:4px;max-inline-size:100%;white-space:normal;
 }
+.sigil-compare-computed-declaration {display:grid;gap:2px;margin-block-start:5px;color:var(--dc-muted);}
+.sigil-compare-computed-results td button[data-edit-declaration-side] {
+  display:block;min-block-size:44px;min-inline-size:0;max-inline-size:100%;margin-block-start:4px;
+  padding:4px 6px;text-align:start;white-space:normal;overflow-wrap:anywhere;background:var(--dc-well);
+}
+.sigil-compare-computed-results td button[data-edit-declaration-side]:hover {border-color:var(--dc-accent);}
+.sigil-compare-computed-results td button[data-edit-declaration-side] small {margin:0;}
+.sigil-compare-computed-results th .sigil-compare-same-declaration {color:var(--dc-muted);}
 .sigil-compare-computed-results [data-different] th {box-shadow:inset 2px 0 var(--dc-accent);}
 .sigil-compare-computed-feedback:not([data-error]) {
   position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap;
 }
 @media(max-width:420px) {
   .sigil-compare-computed-filters {grid-template-columns:repeat(2,minmax(0,1fr));}
-  .sigil-compare-computed-filters select {font-size:16px;}
+  .sigil-compare-computed select {font-size:16px;}
   .sigil-compare-computed-results thead {position:static;}
 }
 `
@@ -134,6 +194,23 @@ function pixelDifference(left: string, right: string): string | undefined {
   if (Number.isFinite(delta) && delta !== 0) return delta > 0 ? '+' + delta : String(delta)
 }
 
+function sameDeclaration(left?: ComparedStyleDeclaration, right?: ComparedStyleDeclaration) {
+  return left?.device === right?.device && left?.value === right?.value
+}
+
+export function readComparedStyleDeclarations(
+  node: ComponentNode,
+  device: ResponsiveDevice,
+  properties: readonly string[],
+): readonly (ComparedStyleDeclaration | undefined)[] {
+  const authored = getEffectiveStyle(node, device)
+  return properties.map((property) => {
+    const source = getStyleSource(node, device, property)
+    const value = authored[property]
+    return source && value !== undefined ? { device: source, value } : undefined
+  })
+}
+
 export function createComparedComputedStyles(
   dialog: HTMLDialogElement,
   i18n: I18n | undefined,
@@ -144,6 +221,13 @@ export function createComparedComputedStyles(
     property: string | undefined,
     trigger: HTMLButtonElement,
   ) => boolean,
+  {
+    declarationControls = true,
+    propertyActionsHint,
+  }: {
+    declarationControls?: boolean
+    propertyActionsHint?: () => string
+  } = {},
 ) {
   const doc = dialog.ownerDocument
   function t(key: keyof typeof labels) {
@@ -184,11 +268,24 @@ export function createComparedComputedStyles(
   let differencesOnly = initial?.differencesOnly !== false
   const differentName = doc.createElement('span')
   differentLabel.append(differences, differentName)
+  const declarations = doc.createElement('select')
+  const declarationOptions = declarationViews.map((name) => {
+    const option = doc.createElement('option')
+    option.value = name
+    declarations.append(option)
+    return { name, option }
+  })
+  declarations.value =
+    declarationViews.find((name) => name === initial?.declarations) ?? 'hideDeclarations'
+  const summary = doc.createElement('div')
+  summary.className = 'sigil-compare-computed-summary'
+  declarations.hidden = !declarationControls
   const download = doc.createElement('button')
   download.type = 'button'
-  controls.append(differentLabel, download)
   const count = doc.createElement('p')
   count.setAttribute('role', 'status')
+  controls.append(differentLabel, download)
+  summary.append(declarations, count)
   const propertyActions = doc.createElement('small')
   propertyActions.hidden = true
   const feedback = doc.createElement('p')
@@ -201,7 +298,7 @@ export function createComparedComputedStyles(
   const headings = table.createTHead().insertRow()
   const body = table.createTBody()
   results.append(table)
-  element.append(filters, controls, count, propertyActions, feedback, results)
+  element.append(filters, controls, summary, propertyActions, feedback, results)
   let properties: readonly string[] = []
   let columns: readonly Column[] = []
   let exportTsv: string[][] = []
@@ -212,6 +309,7 @@ export function createComparedComputedStyles(
       query: search.value,
       category: categories.find((name) => name === category.value) ?? 'all',
       differencesOnly,
+      declarations: declarationViews.find((name) => name === declarations.value),
     }
   }
   function heading(text: string) {
@@ -222,43 +320,72 @@ export function createComparedComputedStyles(
     return cell
   }
   const columnLabel = ({ pane, viewport }: Column) => (viewport ? `${pane} · ${viewport}` : pane)
-  function announce(key: 'editFailed' | 'downloaded' | 'downloadFailed') {
+  function announce(key: 'editFailed' | 'declarationEditFailed' | 'downloaded' | 'downloadFailed') {
     feedback.toggleAttribute('data-error', key !== 'downloaded')
     feedback.textContent = t(key)
   }
   function render() {
     const { query, category: group } = snapshot()
+    const showDeclarations = declarationControls && declarations.value !== 'hideDeclarations'
     const terms = normalizeSearchText(query).split(' ').filter(Boolean)
     const measurable = columns.filter(({ values }) => values !== undefined).length
     const comparable = measurable === 2
+    const filterDeclarations = comparable && declarations.value === 'declarationDifferences'
     const filtered = properties.flatMap((property, index) => {
       if (group !== 'all' && group !== computedStyleGroup(property)) return []
       const values = columns.map(({ values }) => values?.[index] ?? '')
       if (!values.some(Boolean)) return []
       const changed = comparable && values[0] !== values[1]
       if (comparable && differencesOnly && !changed) return []
+      const declared = showDeclarations ? columns.map((column) => column.declarations?.[index]) : []
+      const declarationsMatch = sameDeclaration(declared[0], declared[1])
+      if (filterDeclarations && declarationsMatch) return []
+      const authoredTerms = declared.flatMap((item) =>
+        item ? [item.value, item.device, deviceLabel(item.device, i18n)] : [],
+      )
       const text = normalizeSearchText(
-        [property, property.replaceAll('-', ' '), ...values].join(' '),
+        [property, property.replaceAll('-', ' '), ...values, ...authoredTerms].join(' '),
       )
       if (!terms.every((term) => text.includes(term))) return []
       const delta = changed ? pixelDifference(values[0] ?? '', values[1] ?? '') : undefined
-      return [{ property, values, changed, delta }]
+      return [
+        {
+          property,
+          values,
+          declared,
+          changed,
+          delta,
+          declaresSame: !!declared[0] && declarationsMatch,
+        },
+      ]
     })
     singleProperty = filtered.length === 1 ? filtered[0]?.property : undefined
     searchName.textContent = t('searchLabel')
     search.placeholder = t('search')
     categoryName.textContent = t('category')
-    for (const { name, option } of options) option.textContent = t(name)
+    for (const { name, option } of options)
+      option.textContent = t(!declarationControls && name === 'other' ? 'otherProperties' : name)
     differentName.textContent = t('onlyDifferences')
     differences.checked = comparable && differencesOnly
     differences.disabled = !comparable
+    declarations.setAttribute('aria-label', t('declarations'))
+    for (const { name, option } of declarationOptions) {
+      option.textContent = t(name)
+      option.disabled = !comparable && name === 'declarationDifferences'
+    }
     download.textContent = t('download')
     download.disabled = !filtered.length
     table.setAttribute('aria-label', t('title'))
     const message = !measurable
       ? t('noValues')
       : filtered.length === 0
-        ? t(comparable && differencesOnly ? 'emptyDifferences' : 'empty')
+        ? t(
+            filterDeclarations
+              ? 'emptyDeclarationDifferences'
+              : comparable && differencesOnly
+                ? 'emptyDifferences'
+                : 'empty',
+          )
         : filtered.length === 1
           ? t('one')
           : t('count').replace('{count}', String(filtered.length))
@@ -267,6 +394,7 @@ export function createComparedComputedStyles(
     const editSide = active?.dataset.editComputedSide
     const actionSide = active?.dataset.compareColumnAction
     const valueSide = active?.dataset.compareValueSide
+    const declarationSide = active?.dataset.editDeclarationSide
     const activeProperty = active?.dataset.compareProperty
     headings.replaceChildren()
     heading(t('property'))
@@ -321,7 +449,14 @@ export function createComparedComputedStyles(
     const rows = doc.createDocumentFragment()
     let hasPropertyActions = false
     exportTsv = [[t('property'), ...columns.map(columnLabel), t('difference')]]
-    for (const { property, values, changed, delta } of filtered) {
+    if (showDeclarations) {
+      for (const column of columns)
+        exportTsv[0]!.push(
+          `${columnLabel(column)} · ${t('declaredValue')}`,
+          `${columnLabel(column)} · ${t('declarationLayer')}`,
+        )
+    }
+    for (const { property, values, declared, changed, delta, declaresSame } of filtered) {
       const row = doc.createElement('tr')
       row.toggleAttribute('data-different', changed)
       const propertyCell = doc.createElement('th')
@@ -336,6 +471,12 @@ export function createComparedComputedStyles(
         const badge = doc.createElement('small')
         badge.textContent = difference
         propertyCell.append(badge)
+        if (declaresSame) {
+          const note = doc.createElement('small')
+          note.className = 'sigil-compare-same-declaration'
+          note.textContent = t('sameDeclaration')
+          propertyCell.append(note)
+        }
       }
       row.append(propertyCell)
       for (const [index, value] of values.entries()) {
@@ -350,7 +491,7 @@ export function createComparedComputedStyles(
           button.dataset.compareValueSide = column.side
           button.dataset.compareProperty = property
           button.setAttribute('aria-label', `${value} · ${action.accessibleName}`)
-          button.setAttribute('aria-haspopup', 'dialog')
+          if (action.opensDialog !== false) button.setAttribute('aria-haspopup', 'dialog')
           button.title = action.accessibleName
           button.append(code)
           button.addEventListener('click', () => action.activate(button))
@@ -358,15 +499,67 @@ export function createComparedComputedStyles(
           hasPropertyActions = true
           if (column.side === valueSide && property === activeProperty) restoreFocus = button
         } else cell.append(code)
+        const authored = declared[index]
+        if (authored) {
+          const detail = doc.createElement('small')
+          detail.className = 'sigil-compare-computed-declaration'
+          const layer = doc.createElement('span')
+          layer.textContent = t(
+            authored.device === column.device ? 'componentLayer' : 'inheritedLayer',
+          ).replace('{device}', () => deviceLabel(authored.device, i18n))
+          const raw = doc.createElement('code')
+          raw.textContent = authored.value
+          detail.append(layer, raw)
+          const editDeclaration = column.editDeclaration
+          if (editDeclaration) {
+            const button = doc.createElement('button')
+            button.type = 'button'
+            button.dataset.editDeclarationSide = column.side
+            button.dataset.compareProperty = property
+            button.setAttribute('aria-haspopup', 'dialog')
+            button.setAttribute(
+              'aria-label',
+              t('editDeclaration')
+                .replace('{device}', () => deviceLabel(authored.device, i18n))
+                .replace('{property}', () => property)
+                .replace('{pane}', () => columnLabel(column)),
+            )
+            button.append(detail)
+            button.addEventListener('click', () => {
+              const fallbackFocus = () =>
+                [
+                  ...body.querySelectorAll<HTMLButtonElement>('button[data-edit-declaration-side]'),
+                ].find(
+                  (item) =>
+                    item.dataset.editDeclarationSide === column.side &&
+                    item.dataset.compareProperty === property,
+                ) ?? search
+              if (!editDeclaration(property, authored, button, fallbackFocus))
+                announce('declarationEditFailed')
+            })
+            cell.append(button)
+            if (column.side === declarationSide && property === activeProperty)
+              restoreFocus = button
+          } else cell.append(detail)
+        }
       }
       rows.append(row)
-      exportTsv.push([property, ...values, difference])
+      exportTsv.push([
+        property,
+        ...values,
+        difference,
+        ...declared.flatMap((item) =>
+          item ? [item.value, deviceLabel(item.device, i18n)] : ['', ''],
+        ),
+      ])
     }
     body.replaceChildren(rows)
     propertyActions.hidden = !hasPropertyActions
-    if (hasPropertyActions) propertyActions.textContent = t('propertyActions')
+    if (hasPropertyActions)
+      propertyActions.textContent = propertyActionsHint?.() ?? t('propertyActions')
     results.hidden = columns.length === 0
-    if (editSide || actionSide || valueSide) (restoreFocus ?? search).focus({ preventScroll: true })
+    if (editSide || actionSide || valueSide || declarationSide)
+      (restoreFocus ?? search).focus({ preventScroll: true })
   }
 
   function changeFilter() {
@@ -384,6 +577,7 @@ export function createComparedComputedStyles(
     differencesOnly = differences.checked
     changeFilter()
   })
+  declarations.addEventListener('change', changeFilter)
   download.addEventListener('click', () => {
     const saved = downloadSpreadsheetText(
       dialog,

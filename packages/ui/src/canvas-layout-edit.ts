@@ -8,7 +8,20 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import type { CanvasAppearanceTool } from './canvas-appearance-controls.js'
+import {
+  isCanvasStyleAction,
+  quickWrapScope,
+  type CanvasStyleAction,
+  type CanvasStyleTools,
+} from './quick-style-panel.js'
 import type { CanvasColorContrastOptions } from './canvas-color-contrast.js'
+import type { CanvasColorSource } from './canvas-color-sampler.js'
+import { componentDisplayName } from './component-name.js'
+import {
+  createCanvasAnchorSpacingControls,
+  createCanvasAnchorSpacingDraft,
+  hasCanvasAnchor,
+} from './canvas-anchor-spacing-edit.js'
 import {
   createCanvasBackgroundColorControls,
   createCanvasBackgroundColorDraft,
@@ -17,13 +30,14 @@ import {
 } from './canvas-color-edit.js'
 import { createCanvasBorderControls, createCanvasBorderDraft } from './canvas-border-edit.js'
 import { createCanvasFontSizeControls, createCanvasFontSizeDraft } from './canvas-font-size-edit.js'
+import { createCanvasTypefaceControls, createCanvasTypefaceDraft } from './canvas-typeface-edit.js'
 import { createCanvasGradientControls, createCanvasGradientDraft } from './canvas-gradient-edit.js'
 import { createCanvasGridFlowControls, createCanvasGridFlowDraft } from './canvas-grid-flow-edit.js'
 import { isGrid } from './grid-columns.js'
 import { createCanvasImageWidthControls } from './canvas-image-width-controls.js'
 import { canEditCanvasImageWidth, createCanvasImageWidthDraft } from './canvas-image-width-draft.js'
 import { keepLayoutPreviewInFrame } from './canvas-layout-preview.js'
-import { revealCanvasTarget } from './canvas-visibility.js'
+import { revealCanvasTarget, visibleCanvasTargetBounds } from './canvas-visibility.js'
 import { createCanvasMaxWidthControls, createCanvasMaxWidthDraft } from './canvas-max-width-edit.js'
 import {
   createCanvasMinHeightControls,
@@ -31,6 +45,9 @@ import {
 } from './canvas-min-height-edit.js'
 import { createCanvasOpacityControls, createCanvasOpacityDraft } from './canvas-opacity-edit.js'
 import { createCanvasOverflowControls, createCanvasOverflowDraft } from './canvas-overflow-edit.js'
+import { createCanvasPositionControls, createCanvasPositionDraft } from './canvas-position-edit.js'
+import { createCanvasStackingControls, createCanvasStackingDraft } from './canvas-stacking-edit.js'
+import { findCanvasStackingReferences, hasStackingOrder } from './canvas-stacking-references.js'
 import {
   createCanvasStickyControls,
   createCanvasStickyDraft,
@@ -56,6 +73,7 @@ import {
   createCanvasTextSpacingControls,
   createCanvasTextSpacingDraft,
 } from './canvas-text-spacing-edit.js'
+import type { TextSpacingScope } from './canvas-text-spacing-grips.js'
 import {
   createCanvasTextWrapControls,
   createCanvasTextWrapDraft,
@@ -79,10 +97,14 @@ const formDrafts = {
   'adjust-opacity': createCanvasOpacityDraft,
   'adjust-overflow': createCanvasOverflowDraft,
   'adjust-sticky': createCanvasStickyDraft,
+  'adjust-stacking': createCanvasStackingDraft,
+  'adjust-position': createCanvasPositionDraft,
+  'adjust-anchor-spacing': createCanvasAnchorSpacingDraft,
   'adjust-orientation': createCanvasOrientationDraft,
   'adjust-min-height': createCanvasMinHeightDraft,
   'adjust-max-width': createCanvasMaxWidthDraft,
   'adjust-font-size': createCanvasFontSizeDraft,
+  'adjust-typeface': createCanvasTypefaceDraft,
   'adjust-text-spacing': createCanvasTextSpacingDraft,
   'adjust-text-wrap': createCanvasTextWrapDraft,
   'adjust-text-alignment': createCanvasTextAlignmentDraft,
@@ -94,6 +116,7 @@ type AppearanceAction = Exclude<
   | 'adjust-min-height'
   | 'adjust-max-width'
   | 'adjust-font-size'
+  | 'adjust-typeface'
   | 'adjust-text-spacing'
   | 'adjust-text-wrap'
   | 'adjust-text-alignment'
@@ -101,6 +124,9 @@ type AppearanceAction = Exclude<
   | 'adjust-grid-flow'
   | 'adjust-overflow'
   | 'adjust-sticky'
+  | 'adjust-stacking'
+  | 'adjust-position'
+  | 'adjust-anchor-spacing'
 >
 export type LayoutAction = 'adjust-padding' | 'adjust-margin' | 'resize-image' | FormAction
 
@@ -128,6 +154,7 @@ export function isLayoutAction(id: string): id is LayoutAction {
 interface Options {
   container: HTMLElement
   iframe: HTMLIFrameElement
+  pan: CanvasColorSource['pan']
   mount: HTMLElement
   i18n?: I18n
   registry: TypeRegistry
@@ -140,7 +167,13 @@ interface Options {
   device(): ResponsiveDevice
   editable(): boolean
   target(id: string): HTMLElement | null
+  overlapPoint?(
+    id: string,
+    target: Element,
+    bounds: Pick<DOMRect, 'left' | 'top' | 'right' | 'bottom'>,
+  ): { x: number; y: number } | undefined
   prepare(): void
+  fitPreview?(): (() => void) | undefined
   repaint(): void
   focusAction(action: LayoutAction): void
   unavailable(action: LayoutAction): void
@@ -156,6 +189,10 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     onFinish?: (restoreFocus: boolean) => boolean
   }
   let session: Session | undefined
+  const toolListeners = new Set<() => void>()
+  function notifyTools() {
+    for (const listener of toolListeners) listener()
+  }
   let applying = false
   const interactive = () =>
     iframe.isConnected &&
@@ -163,75 +200,96 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     !container.closest('[hidden],[inert]') &&
     !mount.closest('[hidden],[inert]')
 
-  function available(action: LayoutAction, node: ComponentNode, target: Element) {
+  function inspectTarget(node: ComponentNode, target: Element) {
     const device = options.device()
-    if (action === 'adjust-grid-flow') {
+    const root = engine.getTree()
+    // Each inspector refresh checks several tools against the same path and box.
+    const editable: Partial<Record<BoxProperty, boolean>> = {}
+    const visible: Partial<Record<BoxProperty, boolean>> = {}
+    function canEdit(property: BoxProperty = 'margin', box: BoxProperty = 'padding') {
       return (
-        !!node.children?.length &&
-        isGrid(target.ownerDocument.defaultView?.getComputedStyle(target).display) &&
-        acceptsFlowComponents(node, richText, registry) &&
-        canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
-        hasCanvasSpacingBox(target as HTMLElement)
+        (editable[property] ??= canEditCanvasSpacing(
+          root,
+          node.id,
+          richText,
+          registry,
+          device,
+          property,
+        )) && (visible[box] ??= hasCanvasSpacingBox(target as HTMLElement, box))
       )
     }
-    if (
-      action === 'adjust-font-size' ||
-      action === 'adjust-text-spacing' ||
-      action === 'adjust-text-wrap' ||
-      action === 'adjust-text-alignment' ||
-      action === 'adjust-text-color'
-    ) {
-      const text =
-        node.type === 'text' ||
-        node.type === 'button' ||
-        target.matches('h1,h2,h3,h4,h5,h6,p,a,button,label,li,summary,figcaption,legend,dt,dd') ||
-        ((action === 'adjust-text-alignment' || action === 'adjust-text-color') &&
-          acceptsFlowComponents(node, richText, registry))
-      return (
-        text &&
-        !!target.textContent?.trim() &&
-        canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
-        hasCanvasSpacingBox(target as HTMLElement)
-      )
+    return (action: LayoutAction) => {
+      if (action === 'adjust-grid-flow') {
+        return (
+          !!node.children?.length &&
+          isGrid(target.ownerDocument.defaultView?.getComputedStyle(target).display) &&
+          acceptsFlowComponents(node, richText, registry) &&
+          canEdit()
+        )
+      }
+      if (action === 'adjust-stacking' || action === 'adjust-position') {
+        return (
+          node.id !== root.id &&
+          canEdit() &&
+          (action !== 'adjust-stacking' || hasStackingOrder(target))
+        )
+      }
+      if (action === 'adjust-anchor-spacing') {
+        return node.id !== root.id && hasCanvasAnchor(target) && canEdit()
+      }
+      if (
+        action === 'adjust-font-size' ||
+        action === 'adjust-typeface' ||
+        action === 'adjust-text-spacing' ||
+        action === 'adjust-text-wrap' ||
+        action === 'adjust-text-alignment' ||
+        action === 'adjust-text-color'
+      ) {
+        const text =
+          node.type === 'text' ||
+          node.type === 'button' ||
+          target.matches('h1,h2,h3,h4,h5,h6,p,a,button,label,li,summary,figcaption,legend,dt,dd') ||
+          ((action === 'adjust-text-alignment' || action === 'adjust-text-color') &&
+            acceptsFlowComponents(node, richText, registry))
+        return text && !!target.textContent?.trim() && canEdit()
+      }
+      if (
+        action === 'adjust-min-height' ||
+        action === 'adjust-max-width' ||
+        action === 'adjust-overflow' ||
+        action === 'adjust-sticky'
+      ) {
+        return (
+          node.id !== root.id &&
+          (action !== 'adjust-sticky' || hasStickyLayout(target)) &&
+          acceptsFlowComponents(node, richText, registry) &&
+          canEdit('margin', 'margin')
+        )
+      }
+      if (isFormAction(action))
+        return (
+          (node.type === 'button' ||
+            ((action === 'adjust-opacity' || action === 'adjust-background-color') &&
+              node.type === 'text') ||
+            (action !== 'adjust-gradient' && target.localName === 'img') ||
+            target.localName === 'button' ||
+            target.localName === 'hr' ||
+            acceptsFlowComponents(node, richText, registry)) &&
+          canEdit()
+        )
+      if (action === 'resize-image')
+        return (
+          supportsImageFraming(node) &&
+          target.localName === 'img' &&
+          canEditCanvasImageWidth(engine.getTree(), node.id, { richText, registry, device })
+        )
+      const property = action === 'adjust-margin' ? 'margin' : 'padding'
+      return canEdit(property, property)
     }
-    if (
-      action === 'adjust-min-height' ||
-      action === 'adjust-max-width' ||
-      action === 'adjust-overflow' ||
-      action === 'adjust-sticky'
-    ) {
-      const root = engine.getTree()
-      return (
-        node.id !== root.id &&
-        (action !== 'adjust-sticky' || hasStickyLayout(target)) &&
-        acceptsFlowComponents(node, richText, registry) &&
-        canEditCanvasSpacing(root, node.id, richText, registry, device, 'margin') &&
-        hasCanvasSpacingBox(target as HTMLElement, 'margin')
-      )
-    }
-    if (isFormAction(action))
-      return (
-        (node.type === 'button' ||
-          ((action === 'adjust-opacity' || action === 'adjust-background-color') &&
-            node.type === 'text') ||
-          (action !== 'adjust-gradient' && target.localName === 'img') ||
-          target.localName === 'button' ||
-          target.localName === 'hr' ||
-          acceptsFlowComponents(node, richText, registry)) &&
-        canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, 'margin') &&
-        hasCanvasSpacingBox(target as HTMLElement)
-      )
-    if (action === 'resize-image')
-      return (
-        supportsImageFraming(node) &&
-        target.localName === 'img' &&
-        canEditCanvasImageWidth(engine.getTree(), node.id, { richText, registry, device })
-      )
-    const property = action === 'adjust-margin' ? 'margin' : 'padding'
-    return (
-      canEditCanvasSpacing(engine.getTree(), node.id, richText, registry, device, property) &&
-      hasCanvasSpacingBox(target as HTMLElement, property)
-    )
+  }
+
+  function available(action: LayoutAction, node: ComponentNode, target: Element) {
+    return inspectTarget(node, target)(action)
   }
 
   function canOpen(action: LayoutAction) {
@@ -248,6 +306,7 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     current?.controls?.destroy()
     current?.draft.destroy()
     current?.onStop?.()
+    if (current) notifyTools()
     return current?.onFinish
   }
 
@@ -261,8 +320,12 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     context?: {
       returnTo?: LayoutAction
       wrapScope?: CanvasTextWrapScope
+      spacingScope?: TextSpacingScope
       maxWidthTrial?: true
+      fitToWidth?: boolean
+      retest?: true
       side?: BoxSide
+      onSpacingPreview?: () => void
       onStop?: () => void
       onFinish?: Session['onFinish']
     },
@@ -285,7 +348,10 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       options.acceptsStyleDeclaration?.(name, value) !== false &&
       ((action !== 'adjust-background-color' && action !== 'adjust-text-color') ||
         options.acceptsColorValue?.(value) !== false) &&
-      ((name !== 'font-size' && name !== 'line-height' && name !== 'letter-spacing') ||
+      ((name !== 'font-size' &&
+        name !== 'line-height' &&
+        name !== 'letter-spacing' &&
+        name !== 'font-weight') ||
         options.acceptsTypographyValue?.(name, value) !== false)
     const draft = isFormAction(action)
       ? formDrafts[action](
@@ -294,9 +360,14 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
           device,
           canContinue,
           acceptsDeclaration,
-          (beforeScroll) => {
-            revealCanvasTarget(container, iframe, target, 'reveal-entire', beforeScroll)
-          },
+          (beforeScroll) =>
+            revealCanvasTarget(
+              container,
+              iframe,
+              target,
+              action === 'adjust-anchor-spacing' ? 'reveal-fragment' : 'reveal-entire',
+              beforeScroll,
+            ) !== 'unreachable',
         )
       : action === 'resize-image'
         ? createCanvasImageWidthDraft(engine, id, device, target as HTMLImageElement, {
@@ -359,16 +430,32 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     }
     const shared = { container, iframe, mount, device, i18n, onClose }
     const pageColors = () => collectPageColors(engine.getTree(), device)
+    const supports = inspectTarget(node, target)
     const appearance = {
       ...shared,
+      applyAndRetest: context?.retest,
       colorPins: options.colorPins,
       acceptsColorValue: options.acceptsColorValue,
       pageColorSearch: { root: engine.getTree, device },
+      colorSource: {
+        container,
+        iframe,
+        target,
+        pan: options.pan,
+        valid: () => usable() && draft.valid(),
+        name(id: string) {
+          const root = engine.getTree()
+          const source = findNode(root, id)
+          return source
+            ? componentDisplayName(source, { root: source === root, i18n, richText })
+            : ''
+        },
+      },
       onSwitch,
       revealPreview: () => keepLayoutPreviewInFrame(target),
-      availableTools: appearanceTools.filter((tool) =>
-        available(appearanceActions[tool], node, target),
-      ),
+      availableTools: context?.retest
+        ? []
+        : appearanceTools.filter((tool) => supports(appearanceActions[tool])),
     }
     const colorContrast = (projectedColor: CanvasColorContrastOptions['projectedColor']) => ({
       mount,
@@ -381,6 +468,17 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
       projectedColor,
     })
     try {
+      if (
+        (action === 'adjust-radius' || action === 'adjust-padding' || action === 'adjust-margin') &&
+        context?.fitToWidth !== false
+      ) {
+        const restore = options.fitPreview?.()
+        if (restore)
+          current.onStop = () => {
+            restore()
+            context?.onStop?.()
+          }
+      }
       options.prepare()
       if (usable() && draft.valid()) {
         let controls: NonNullable<Session['controls']>
@@ -405,7 +503,14 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
               })
               break
             case 'font-size':
-              controls = createCanvasFontSizeControls({ ...appearance, draft: { ...draft, apply } })
+              controls = createCanvasFontSizeControls({
+                ...appearance,
+                target,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'typeface':
+              controls = createCanvasTypefaceControls({ ...appearance, draft: { ...draft, apply } })
               break
             case 'grid-flow':
               controls = createCanvasGridFlowControls({ ...appearance, draft: { ...draft, apply } })
@@ -413,6 +518,8 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
             case 'text-spacing':
               controls = createCanvasTextSpacingControls({
                 ...appearance,
+                target,
+                initialScope: context?.spacingScope,
                 draft: { ...draft, apply },
               })
               break
@@ -462,6 +569,38 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
             case 'sticky':
               controls = createCanvasStickyControls({ ...appearance, draft: { ...draft, apply } })
               break
+            case 'stacking': {
+              const bounds = visibleCanvasTargetBounds(container, iframe, target)
+              const references = bounds
+                ? findCanvasStackingReferences(
+                    engine.getTree(),
+                    target,
+                    bounds,
+                    options.overlapPoint?.(id, target, bounds),
+                  )
+                : []
+              controls = createCanvasStackingControls({
+                ...appearance,
+                draft: { ...draft, apply },
+                target,
+                references,
+              })
+              break
+            }
+            case 'position':
+              controls = createCanvasPositionControls({
+                ...appearance,
+                target,
+                draft: { ...draft, apply },
+              })
+              break
+            case 'anchor-spacing':
+              controls = createCanvasAnchorSpacingControls({
+                ...appearance,
+                target,
+                draft: { ...draft, apply },
+              })
+              break
             case 'orientation':
               controls = createCanvasOrientationControls({
                 ...appearance,
@@ -485,10 +624,21 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
               })
               break
             case 'radius':
-              controls = createCanvasRadiusControls({ ...appearance, draft: { ...draft, apply } })
+              controls = createCanvasRadiusControls({
+                ...appearance,
+                target,
+                draft: { ...draft, apply },
+              })
               break
           }
         } else if ('values' in draft) {
+          const previewSpacing = (accepted: boolean) => {
+            if (accepted) {
+              context?.onSpacingPreview?.()
+              notifyTools()
+            }
+            return accepted
+          }
           controls = createCanvasSpacingControls({
             ...shared,
             target,
@@ -497,8 +647,13 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
             draft: {
               ...draft,
               apply,
-              set: (scope, px) => usable() && draft.set(scope, px),
-              inherit: (enabled) => usable() && draft.inherit(enabled),
+              set: (scope, px) => usable() && previewSpacing(draft.set(scope, px)),
+              compare: (enabled) => usable() && previewSpacing(draft.compare(enabled)),
+              checkpoint() {
+                const restore = draft.checkpoint()
+                return () => usable() && previewSpacing(restore())
+              },
+              inherit: (enabled) => usable() && previewSpacing(draft.inherit(enabled)),
             },
           })
         } else {
@@ -527,9 +682,52 @@ export function createCanvasLayoutEdit(engine: Engine, options: Options) {
     }
     if (session !== current) return false
     current.onFinish = context?.onFinish
+    notifyTools()
     return true
   }
+  const quickAction = (action: CanvasStyleAction) =>
+    action === 'adjust-letter-spacing' ? 'adjust-text-spacing' : action
+  const styleTools: CanvasStyleTools = {
+    inspect(id, device) {
+      if (!iframe.isConnected || engine.getSelection() !== id || options.device() !== device) return
+      const target = options.target(id)
+      if (!target) return
+      const node = findNode(engine.getTree(), id)
+      if (!node || node.locked) return
+      const supports = inspectTarget(node, target)
+      return {
+        target,
+        busy: !!session,
+        available: (action) => isCanvasStyleAction(action) && supports(quickAction(action)),
+      }
+    },
+    open(id, device, action, onFinish) {
+      if (
+        !isCanvasStyleAction(action) ||
+        engine.getSelection() !== id ||
+        options.device() !== device
+      )
+        return false
+      const target = action === 'adjust-text-wrap' && options.target(id)
+      return open(quickAction(action), undefined, {
+        onFinish,
+        spacingScope: action === 'adjust-letter-spacing' ? 'letter-spacing' : undefined,
+        wrapScope: target
+          ? quickWrapScope(target.ownerDocument.defaultView!.getComputedStyle(target))
+          : undefined,
+      })
+    },
+    subscribe(listener) {
+      toolListeners.add(listener)
+      iframe.addEventListener('load', listener)
+      return () => {
+        toolListeners.delete(listener)
+        iframe.removeEventListener('load', listener)
+      }
+    },
+  }
   return {
+    styleTools,
     active: () => session?.action,
     available,
     canOpen,

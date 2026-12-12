@@ -8,7 +8,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
-function mount(children: ComponentNode[]) {
+function mount(children: ComponentNode[], collapsibleFilters = false) {
   const engine = createEngine({
     doc: { version: 1, root: { id: 'root', name: '活動頁', type: 'section', children } },
   })
@@ -37,6 +37,7 @@ function mount(children: ComponentNode[]) {
   const onPreviewLayer = vi.fn()
   const handle = createLayerSearch(engine, {
     tree,
+    collapsibleFilters,
     i18n,
     labelForNode: (node) => node.name ?? node.type,
     onActivate,
@@ -136,6 +137,214 @@ describe('圖層搜尋', () => {
     expect(input.value).toBe('class:card')
     expect(document.activeElement).toBe(input)
     expect(ids()).toEqual(['footer-main', 'header'])
+  })
+
+  it('依圖層本身的 CSS 宣告篩選，涵蓋各裝置並保留自訂屬性的大小寫', () => {
+    const { engine, handle, input, query, results } = mount([
+      {
+        id: 'footer',
+        type: 'section',
+        name: '頁尾',
+        style: { 'padding-inline': '24px' },
+        children: [
+          {
+            id: 'styled',
+            type: 'text',
+            className: 'card',
+            style: { 'Padding-Inline': '16px' },
+            responsiveStyles: {
+              tablet: { 'max-width': '720px' },
+              mobile: { 'padding-inline': '8px', '--CardGap': '12px' },
+            },
+          },
+          { id: 'plain', type: 'text', className: 'card', style: { padding: '16px' } },
+        ],
+      },
+      {
+        id: 'elsewhere',
+        type: 'text',
+        className: 'card',
+        style: { 'padding-inline': '12px', 'max-width': '960px', '--cardgap': '8px' },
+      },
+      { id: 'empty', type: 'text', style: { 'padding-inline': '' } },
+    ])
+    const ids = () => results().map((row) => row.dataset.layerResult)
+    query('STYLE:Padding-Inline')
+    expect(ids()).toEqual(['footer', 'styled', 'elsewhere'])
+    expect(results()[1]?.getAttribute('aria-label')).toContain('桌面 · padding-inline: 16px')
+    expect(results()[1]?.getAttribute('aria-label')).toContain('手機 · padding-inline: 8px')
+    query('頁尾 class:card style:padding-inline style:max-width')
+    expect(ids()).toEqual(['styled'])
+    expect(results()[0]?.getAttribute('aria-label')).toContain('平板 · max-width: 720px')
+
+    handle.el.querySelector<HTMLButtonElement>('[data-style-filter="max-width"]')!.click()
+    expect(input.value).toBe('頁尾 class:card style:padding-inline')
+    expect(document.activeElement).toBe(input)
+    expect(ids()).toEqual(['styled'])
+    expect(handle.searchWithin('footer')).toBe(true)
+    query('style:--CardGap')
+    expect(ids()).toEqual(['styled'])
+    query('style:--cardgap')
+    expect(ids()).toEqual([])
+
+    query('style:padding-inline')
+    engine.update('styled', {
+      style: { 'Padding-Inline': '' },
+      responsiveStyles: { mobile: { 'padding-inline': '' } },
+    })
+    handle.refreshTree()
+    expect(ids()).toEqual([])
+  })
+
+  it('比對完整 CSS 宣告值，移除一個條件時保留其他引號內的值', () => {
+    const areas = '"a b"\n"c d"'
+    const { handle, input, query, results } = mount([
+      {
+        id: 'two-sizes',
+        type: 'text',
+        className: 'card',
+        style: {
+          padding: ' 12px 24px ',
+          'font-family': '"Open Sans", serif',
+          'grid-template-areas': areas,
+        },
+        responsiveStyles: { mobile: { padding: '8px' } },
+      },
+      {
+        id: 'other-size',
+        type: 'text',
+        className: 'card',
+        style: { padding: '12px  24px', 'font-family': '"Open Sans", serif' },
+      },
+      { id: 'text', type: 'text', name: '24px', content: 'style:padding=12px' },
+    ])
+    const ids = () => results().map((row) => row.dataset.layerResult)
+    query('style:padding=12px')
+    expect(ids()).toEqual([])
+    query('STYLE:Padding="12px 24px" style:padding=8px')
+    expect(ids()).toEqual(['two-sizes'])
+    query('style:padding=8px')
+    expect(results()[0]?.getAttribute('aria-label')).toContain('手機 · padding: 8px')
+    expect(results()[0]?.getAttribute('aria-label')).not.toContain('桌面 · padding: 12px')
+    const font = String.raw`style:font-family="\"Open Sans\", serif"`
+    query('class:card style:padding="12px 24px" ' + font)
+    expect(ids()).toEqual(['two-sizes'])
+    handle.el.querySelector<HTMLButtonElement>('[data-style-filter^="padding="]')!.click()
+    expect(input.value).toBe('class:card ' + font)
+    expect(document.activeElement).toBe(input)
+    expect(ids()).toEqual(['two-sizes', 'other-size'])
+    query(font.replace('Open Sans', 'open sans'))
+    expect(ids()).toEqual([])
+    query('style:grid-template-areas=' + JSON.stringify(areas))
+    expect(ids()).toEqual(['two-sizes'])
+  })
+
+  it('原元件已移除時，仍能還原容器搜尋範圍與篩選', () => {
+    const { engine, handle, input, filter, choose, query, results } = mount([
+      {
+        id: 'container',
+        type: 'section',
+        children: [
+          { id: 'origin', type: 'text', name: '原元件', className: 'card' },
+          {
+            id: 'inside',
+            type: 'text',
+            tagName: 'a',
+            name: '報名連結',
+            attributes: { href: '#book' },
+          },
+          { id: 'copy', type: 'text', name: '報名說明' },
+        ],
+      },
+      {
+        id: 'outside',
+        type: 'text',
+        tagName: 'a',
+        name: '報名連結',
+        attributes: { href: '#book' },
+      },
+    ])
+    query('報名')
+    expect(handle.searchWithin('container')).toBe(true)
+    choose('link')
+    const onlyInside = () => results().map((button) => button.dataset.layerResult)
+    expect(onlyInside()).toEqual(['inside'])
+    const open = vi.fn(() => false)
+    expect(handle.searchClass('card', { componentId: 'origin', open })).toBe(true)
+    expect(onlyInside()).toEqual(['origin'])
+    const back = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-class-return')!
+    back.click()
+    expect(open).toHaveBeenCalledOnce()
+    expect(back.hidden).toBe(false)
+    expect(input.value).toBe('class:card')
+    expect(handle.el.textContent).toContain('目前無法回到原元件。')
+    engine.remove('origin')
+    back.click()
+    expect(open).toHaveBeenCalledOnce()
+    expect(back.hidden).toBe(true)
+    expect(input.value).toBe('報名')
+    expect(filter.value).toBe('link')
+    expect(onlyInside()).toEqual(['inside'])
+    expect(document.activeElement).toBe(input)
+    expect(handle.el.textContent).toContain('原元件已移除，已還原搜尋。')
+  })
+
+  it('快速切換類型沿用容器、關鍵字與鎖定狀態，窄版保留焦點和各自的展開設定', () => {
+    const link: ComponentNode = {
+      id: 'link',
+      type: 'text',
+      tagName: 'a',
+      attributes: { href: '#booking' },
+      content: '報名',
+      locked: true,
+    }
+    const { handle, filter, input, i18n, query, results } = mount(
+      [
+        {
+          id: 'card',
+          type: 'section',
+          children: [
+            link,
+            { ...link, id: 'editable', locked: false },
+            { ...link, id: 'other', content: '交通' },
+            { id: 'note', type: 'text', tagName: 'p', content: '報名', locked: true },
+          ],
+        },
+        { ...link, id: 'outside' },
+      ],
+      true,
+    )
+    const toggle = handle.el.querySelector<HTMLButtonElement>('.sigil-layer-search-disclosure')!
+    const group = handle.el.querySelector<HTMLElement>('.sigil-layer-quick-kinds')!
+    const shortcut = group.querySelector<HTMLButtonElement>('[aria-label="篩選「連結」圖層"]')!
+    const state = handle.el.querySelector<HTMLSelectElement>('.sigil-layer-search-state-filter')!
+    const ids = () => results().map((item) => item.dataset.layerResult)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(handle.searchWithin('card')).toBe(true)
+    query('報名')
+    toggle.click()
+    state.value = 'locked'
+    state.dispatchEvent(new Event('change', { bubbles: true }))
+    expect(ids()).toEqual(['link', 'note'])
+    shortcut.click()
+    expect(ids()).toEqual(['link'])
+    i18n.setLocale('en')
+    handle.refreshLocale()
+    expect(shortcut.title).toBe('Filter by type “Link” (1)')
+    shortcut.focus()
+    handle.setCompact(true)
+    expect(document.activeElement).toBe(toggle)
+    expect(toggle.getAttribute('aria-expanded')).toBe('false')
+    expect(group.hidden).toBe(true)
+    handle.setCompact(false)
+    expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    expect(group.hidden).toBe(false)
+    expect(shortcut.getAttribute('aria-pressed')).toBe('true')
+    shortcut.click()
+    expect(filter.value).toBe('all')
+    expect(state.value).toBe('locked')
+    expect(input.value).toBe('報名')
+    expect(ids()).toEqual(['link', 'note'])
   })
 
   it('窄版收合搜尋選項時保留篩選和結果，切回寬版後把焦點交還搜尋欄', () => {
@@ -284,6 +493,76 @@ describe('圖層搜尋', () => {
     expect(state.value).toBe('all')
     expect(input.value).toBe('')
     expect(tree.hidden).toBe(false)
+  })
+
+  it('批次勾選依圖層身分保留，略過上層鎖定和新結果，失去連選起點時只切換當前列', () => {
+    const item = (id: string): ComponentNode => ({ id, type: 'text', content: '場次' })
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: {
+          id: 'root',
+          type: 'section',
+          children: [
+            item('first'),
+            { id: 'parent', type: 'section', children: [item('second')] },
+            item('third'),
+            item('last'),
+          ],
+        },
+      },
+    })
+    const box = document.createElement('div')
+    document.body.append(box)
+    const layers = createLayersPanel(engine, box, {
+      searchable: true,
+      headingOutline: true,
+      collapsibleFilters: true,
+    })
+    cleanups.push(() => {
+      layers.destroy()
+      box.remove()
+      engine.destroy()
+    })
+    const input = box.querySelector<HTMLInputElement>('.sigil-layer-search-input')!
+    input.value = '場次'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    const toggle = box.querySelector<HTMLButtonElement>('[data-result-tool=choose]')!
+    const batch = box.querySelector<HTMLButtonElement>('[data-result-tool=batch]')!
+    const row = (id: string) => box.querySelector<HTMLButtonElement>(`[data-layer-result="${id}"]`)!
+    const checked = () =>
+      [...box.querySelectorAll<HTMLElement>('[data-layer-result][aria-checked=true]')].map(
+        (el) => el.dataset.layerResult,
+      )
+    const extend = (id: string) =>
+      row(id).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }))
+    toggle.click()
+    const stable = row('third')
+    row('second').click()
+    expect(row('third')).toBe(stable)
+    expect(checked()).toEqual(['first', 'third', 'last'])
+    engine.insert('root', item('new'), 0)
+    engine.update('parent', { locked: true })
+    expect(row('second').getAttribute('aria-disabled')).toBe('true')
+    row('second').click()
+    expect(checked()).toEqual(['first', 'third', 'last'])
+    extend('last')
+    expect(checked()).toEqual(['first', 'third'])
+    row('third').click()
+    extend('first')
+    expect(checked()).toEqual([])
+    expect(batch.disabled).toBe(true)
+    expect(engine.getSelection()).toBeNull()
+    layers.setCompactSearch(true)
+    expect(toggle.closest('[hidden]')).toBeNull()
+    expect(checked()).toEqual([])
+    layers.setCompactSearch(false)
+    row('new').click()
+    expect(checked()).toEqual(['new'])
+    expect(batch.disabled).toBe(false)
+    toggle.click()
+    expect(row('third').hasAttribute('data-layer-match-excluded')).toBe(true)
+    expect(row('new').hasAttribute('data-layer-match-excluded')).toBe(false)
   })
 
   it('可選取尚未展開的同層相符結果，並依現在的鎖定界線重新計算', () => {

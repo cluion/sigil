@@ -9,6 +9,7 @@ import {
 import { boxSides, type BoxSide } from './box-spacing.js'
 import { canvasComputedStylesCss, createCanvasComputedStyles } from './canvas-computed-styles.js'
 import type { LayoutAction } from './canvas-layout-edit.js'
+import type { TextSpacingScope } from './canvas-text-spacing-grips.js'
 import { subscribeLocale, uiText } from './i18n.js'
 
 const rows = ['margin', 'border', 'padding'] as const
@@ -117,6 +118,7 @@ export function openCanvasBoxModel(options: {
     action: LayoutAction,
     side: BoxSide | undefined,
     finish: (restoreFocus: boolean) => boolean,
+    spacingScope?: TextSpacingScope,
   ): boolean
   onClose(): void
 }) {
@@ -170,7 +172,12 @@ export function openCanvasBoxModel(options: {
         return true
       }
 
-      if (!options.canEditComputed(action) || !options.editComputed(action, side, resume))
+      const spacingScope =
+        property === 'line-height' || property === 'letter-spacing' ? property : undefined
+      if (
+        !options.canEditComputed(action) ||
+        !options.editComputed(action, side, resume, spacingScope)
+      )
         resume(true, true)
     },
   })

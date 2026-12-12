@@ -63,7 +63,7 @@ const styles = `
 .sigil-preview-focus-finder [hidden] { display:none; }
 `
 
-function isCandidate(target: HTMLElement, source: Document) {
+export function isPreviewFocusCandidate(target: HTMLElement, source: Document) {
   if (
     !target.isConnected ||
     target.ownerDocument !== source ||
@@ -189,7 +189,7 @@ export function openPreviewFocusFinder(options: {
   function readTargets() {
     const names = new Map<Element, string>()
     return Array.from(source.querySelectorAll<HTMLElement>(candidates))
-      .filter((target) => isCandidate(target, source))
+      .filter((target) => isPreviewFocusCandidate(target, source))
       .map((target) => {
         const name = options.describe(target)
         const summary = [
@@ -249,7 +249,10 @@ export function openPreviewFocusFinder(options: {
       ...matches.slice(offset, end).map(({ target, name, summary }) => {
         const item = doc.createElement('li')
         const action = button(() => {
-          if (!isCandidate(target, source) || (filter.checked && target.tabIndex <= 0)) {
+          if (
+            !isPreviewFocusCandidate(target, source) ||
+            (filter.checked && target.tabIndex <= 0)
+          ) {
             entries = readTargets()
             offset = 0
             render(true)

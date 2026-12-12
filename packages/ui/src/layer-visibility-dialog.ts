@@ -113,7 +113,7 @@ ${styleChangesPreviewStyles}
   inline-size:min(68rem,calc(100% - 16px));block-size:min(46rem,calc(100dvh - 24px));
 }
 .sigil-layer-visibility-dialog[data-preview] > form:not([hidden]) {display:flex;flex-direction:column;height:100%;}
-.sigil-layer-visibility-dialog[data-preview] > form:has(> .sigil-layer-visibility-preview .sigil-style-preview-panes[data-comparing]) {
+.sigil-layer-visibility-dialog[data-preview] > form:not([hidden]):has(> .sigil-layer-visibility-preview .sigil-style-preview-panes[data-comparing]) {
   min-block-size:0;
 }
 .sigil-layer-visibility-preview {

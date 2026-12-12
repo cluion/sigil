@@ -59,6 +59,7 @@ type Notice = { name: string } & (
       alternate?: ResponsiveDevice
     }
   | { kind: 'destination'; href: string; device: ResponsiveDevice }
+  | { kind: 'covered'; href: string; cover: string; editable: boolean }
   | { kind: 'address'; editable: boolean; address: string; openUrl?: string }
 )
 
@@ -178,7 +179,12 @@ export function createPreviewLinkNotice(options: {
     options.onAddressLayoutChanged()
   })
   group.addEventListener('keydown', (event) => {
-    if (current?.kind !== 'address' || event.isComposing || event.defaultPrevented) return
+    if (
+      (current?.kind !== 'address' && current?.kind !== 'covered') ||
+      event.isComposing ||
+      event.defaultPrevented
+    )
+      return
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -257,17 +263,26 @@ export function createPreviewLinkNotice(options: {
           )
         : notice.kind === 'missing'
           ? t('missing', '找不到頁內目標', 'Destination not found')
-          : t(
-              'unreachable',
-              '目前的預覽無法顯示目的地',
-              'Destination is unavailable in this preview',
-            )
+          : notice.kind === 'covered'
+            ? t(
+                'covered',
+                '目的地可能被 {cover} 遮住',
+                'Destination may be covered by {cover}',
+              ).replace('{cover}', () => notice.cover)
+            : t(
+                'unreachable',
+                '目前的預覽無法顯示目的地',
+                'Destination is unavailable in this preview',
+              )
     name.textContent = notice.name ? notice.name + ' → ' : ''
     const summary = notice.kind === 'address' ? destination : notice.href
     href.textContent = longAddress ? summary.slice(0, addressPreviewLength - 1) + '…' : summary
     href.title = destination
     edit.hidden = !canEdit()
-    edit.textContent = t('edit', '編輯連結', 'Edit link')
+    edit.textContent =
+      notice.kind === 'covered'
+        ? t('adjust_anchor_spacing', '調整跳轉留白', 'Adjust anchor spacing')
+        : t('edit', '編輯連結', 'Edit link')
     copy.textContent = t('copy', '複製網址', 'Copy address')
     open.textContent = t('open', '在新分頁開啟', 'Open in new tab')
     previewPage.textContent = t('catalog_preview', '預覽連結頁面', 'Preview linked page')

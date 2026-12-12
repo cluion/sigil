@@ -6,6 +6,21 @@ export const compactBlockLibraryMedia = '(max-width:480px)'
 
 export const blockPlacementDisclosureStyles = `
 .sigil-blocks-placement-toggle {display:none;}
+.sigil-blocks-placement-actions {display:none;}
+.sigil-blocks-placement-actions:has(>button:not([hidden])) {
+  display:flex; flex-wrap:wrap; gap:6px; grid-column:1/-1; min-width:0;
+}
+.sigil-blocks-placement-actions > button {
+  min-block-size:44px; min-inline-size:44px; max-inline-size:100%; white-space:normal;
+}
+.sigil-blocks-list > .sigil-block-insert-again {
+  box-sizing:border-box;display:block;inline-size:100%;min-block-size:44px;
+  margin-block-end:6px;padding:6px 8px;border:1px solid var(--sigil-color-border,var(--library-line,#94a3b8));
+  border-radius:6px;text-align:start;overflow-wrap:anywhere;font-weight:600;
+}
+.sigil-blocks-list > .sigil-block-insert-again:focus-visible {
+  outline:2px solid var(--sigil-color-focus,var(--library-accent,Highlight));outline-offset:-2px;
+}
 @media ${compactBlockLibraryMedia} {
   .sigil-blocks-placement:has(> .sigil-blocks-placement-toggle:not([hidden])) {
     display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;
@@ -23,7 +38,8 @@ export const blockPlacementDisclosureStyles = `
   }
   .sigil-blocks-placement-toggle[aria-expanded=true]::after {transform:rotate(225deg);}
   .sigil-blocks-placement:has(> .sigil-blocks-placement-toggle:not([hidden])[aria-expanded=false])
-    > :is(.sigil-block-placement-control,.sigil-blocks-placement-repeat,.sigil-blocks-placement-image) {display:none;}
+    > :is(.sigil-block-placement-control,.sigil-blocks-placement-repeat,.sigil-blocks-placement-actions) {display:none;}
+  .sigil-blocks-placement-actions > button { flex:1 1 auto; }
 }
 `
 

@@ -1,4 +1,5 @@
 import { canvasFrameViewport, canvasViewportScale } from './canvas-visibility.js'
+import { layoutFlows, type InsertionGap } from './canvas-insertion-gap.js'
 
 type Axis = 'x' | 'y'
 type Flow = { axis: Axis; reverse: boolean }
@@ -6,30 +7,22 @@ export type InsertPosition = 'before' | 'after' | 'last'
 export type FramePoint = { x: number; y: number }
 type Box = { left: number; right: number; top: number; bottom: number }
 
-function flowOf(el: Element, win: Window, box: DOMRect, owner: Element): Flow | undefined {
+export function siblingFlow(
+  el: Element,
+  win: Window,
+  box: DOMRect,
+  owner: Element,
+): Flow | undefined {
   const parent = owner.parentElement
   if (!parent) return
   const style = win.getComputedStyle(parent)
   const item = win.getComputedStyle(el)
   if (/^(fixed|absolute)$/.test(item.position) || (item.float && item.float !== 'none')) return
 
-  const vertical = /^(vertical|sideways)-/.test(style.writingMode)
-  const inline: Flow = {
-    axis: vertical ? 'y' : 'x',
-    reverse: (style.direction === 'rtl') !== (style.writingMode === 'sideways-lr'),
-  }
-  const block: Flow = {
-    axis: vertical ? 'x' : 'y',
-    reverse: vertical && style.writingMode.endsWith('rl'),
-  }
-  const flex = style.display.includes('flex')
-  const grid = style.display.includes('grid')
+  const { inline, block, flex, grid, main } = layoutFlows(style)
   if (flex || grid) {
     if (Number(item.order) || style.gridAutoFlow.includes('dense')) return
-    if (flex) {
-      const flow = style.flexDirection.startsWith('column') ? block : inline
-      return { axis: flow.axis, reverse: flow.reverse !== style.flexDirection.endsWith('-reverse') }
-    }
+    if (flex) return main
     if (
       [item.gridColumnStart, item.gridColumnEnd, item.gridRowStart, item.gridRowEnd].some(
         (value) => value && value !== 'auto',
@@ -59,7 +52,12 @@ function flowOf(el: Element, win: Window, box: DOMRect, owner: Element): Flow | 
   return block
 }
 
-function visiblePort(container: HTMLElement, frame: HTMLIFrameElement, el: Element, win: Window) {
+export function visiblePort(
+  container: HTMLElement,
+  frame: HTMLIFrameElement,
+  el: Element,
+  win: Window,
+) {
   const doc = el.ownerDocument
   const { left, top, right, bottom } = canvasFrameViewport(container, frame, doc)
   const clip: Box = {
@@ -87,6 +85,27 @@ function visiblePort(container: HTMLElement, frame: HTMLIFrameElement, el: Eleme
 }
 
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max))
+
+export function measureGapInsert(
+  container: HTMLElement,
+  frame: HTMLIFrameElement,
+  gap: InsertionGap,
+  buttonSize: number,
+  entry?: FramePoint,
+) {
+  if (!frame.contentWindow) return
+  const { axis, center, start, end } = gap.line
+  const box = visiblePort(container, frame, gap.item.element, frame.contentWindow)
+  return projectInsert(container, frame, box, {
+    position: 'before',
+    vertical: axis === 'x',
+    edge: center,
+    from: start,
+    to: end,
+    entry,
+    buttonSize,
+  })
+}
 
 /** Measure in iframe CSS pixels. Only the final overlay coordinates include the iframe's offset. */
 export function measureInsert(
@@ -125,7 +144,7 @@ export function measureInsert(
   )
     return
 
-  const flow = siblings ? flowOf(el, win, rect, owner) : undefined
+  const flow = siblings ? siblingFlow(el, win, rect, owner) : undefined
   const x = flow?.axis === 'x'
   const start = x ? rect.left : rect.top
   const end = x ? rect.right : rect.bottom
@@ -144,22 +163,52 @@ export function measureInsert(
   } else return
 
   const vertical = position !== 'last' && x
-  const crossStart = vertical ? top : left
-  const crossEnd = vertical ? bottom : right
-  const min = vertical ? box.left : box.top,
-    max = vertical ? box.right : box.bottom
-  const scale = canvasViewportScale(container)
-  const size = buttonSize / scale
-  const radius = size / 2
-  if (crossEnd - crossStart < size || max - min < size) return
   let edge: number
   if (position === 'last') {
+    const size = buttonSize / canvasViewportScale(container)
+    const radius = size / 2
     if (bottom - top < size) return
     edge = Math.max(top + radius, bottom - radius - 5)
   } else {
     edge = (position === 'before') !== flow!.reverse ? start : end
-    if (edge < min || edge > max) return
   }
+  return projectInsert(container, frame, box, {
+    position,
+    vertical,
+    edge,
+    from: vertical ? top : left,
+    to: vertical ? bottom : right,
+    buttonSize,
+    entry,
+    rect,
+  })
+}
+
+function projectInsert(
+  container: HTMLElement,
+  frame: HTMLIFrameElement,
+  box: Box,
+  options: {
+    position: InsertPosition
+    vertical: boolean
+    edge: number
+    from: number
+    to: number
+    buttonSize: number
+    entry?: FramePoint
+    rect?: DOMRect
+  },
+) {
+  const { position, vertical, buttonSize, entry, rect } = options
+  const min = vertical ? box.left : box.top
+  const max = vertical ? box.right : box.bottom
+  if (options.edge < min || options.edge > max) return
+  const crossStart = Math.max(options.from, vertical ? box.top : box.left)
+  const crossEnd = Math.min(options.to, vertical ? box.bottom : box.right)
+  const scale = canvasViewportScale(container)
+  const size = buttonSize / scale
+  const radius = size / 2
+  if (crossEnd - crossStart < size || max - min < size) return
   // Keep the pointer over the authored element when the affordance first appears.
   const entryCross = entry && (vertical ? entry.y : entry.x)
   const preferred =
@@ -169,17 +218,23 @@ export function measureInsert(
         : entryCross - radius - 6
       : crossEnd - radius - 4
   const cross = clamp(preferred, crossStart + radius, crossEnd - radius)
-  let buttonEdge = clamp(edge, min + radius, max - radius)
-  if (position !== 'last') {
+  let buttonEdge = clamp(options.edge, min + radius, max - radius)
+  if (rect && position !== 'last') {
+    const start = vertical ? rect.left : rect.top
+    const end = vertical ? rect.right : rect.bottom
     const center = (start + end) / 2
     const crossCenter = vertical ? (rect.top + rect.bottom) / 2 : (rect.left + rect.right) / 2
     if (Math.abs(buttonEdge - center) <= radius && Math.abs(cross - crossCenter) <= radius) {
       // Leave the center of short labels and compact controls free for selection or double-click.
-      buttonEdge = clamp(edge + (edge === start ? -radius : radius), min + radius, max - radius)
+      buttonEdge = clamp(
+        options.edge + (options.edge === start ? -radius : radius),
+        min + radius,
+        max - radius,
+      )
       if (Math.abs(buttonEdge - center) <= radius) return
     }
   }
-  edge = Math.min(edge, max - 2)
+  const edge = Math.min(options.edge, max - 2)
   const dx = frame.offsetLeft + frame.clientLeft * scale
   const dy = frame.offsetTop + frame.clientTop * scale
   return {

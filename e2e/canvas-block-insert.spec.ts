@@ -117,6 +117,53 @@ test('從活動資訊前方開啟區塊庫，取消後還原焦點，可在加�
   expect(errors).toEqual([])
 })
 
+test('Studio 從畫布加號貼上 Markdown，預覽後整批加入原位置', async ({ page }) => {
+  const { errors, frame, root, initial, handle, library, position } = await openStudioBoundary(page)
+  await handle.click()
+  const search = library.getByRole('searchbox', { name: '搜尋區塊' })
+  await search.fill('折疊式 FAQ')
+  const paste = library.getByRole('button', { name: '在此貼上文字', exact: true })
+  const dialog = page.locator('dialog.sigil-block-batch-dialog')
+  const field = dialog.getByRole('textbox', { name: '要加入的文字' })
+  await paste.press('Enter')
+  await expect(dialog).toHaveAccessibleName('貼上文字')
+  await expect(field).toBeFocused()
+  await field.fill('這份文案將取消。')
+  await field.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(paste).toBeFocused()
+  await expect(search).toHaveValue('折疊式 FAQ')
+  await expect(position).toHaveValue('before')
+  expect(await children(root)).toEqual(initial)
+
+  await paste.press('Enter')
+  await expect(field).toHaveValue('')
+  await field.fill('## 報到備忘\n\n請出示 **電子票券**。')
+  await dialog.getByRole('checkbox', { name: '辨識 Markdown 格式' }).press('Space')
+  const add = dialog.getByRole('button', { name: '加入這批', exact: true })
+  await expect(add).toBeEnabled()
+  await add.press('Enter')
+  await expect(dialog).toHaveAccessibleName('核對區塊順序')
+  await expect(dialog.getByRole('combobox', { name: '插入位置' })).toHaveValue('before')
+  await dialog.getByRole('button', { name: '預覽版面', exact: true }).press('Enter')
+  await expect(
+    dialog.frameLocator('iframe').getByRole('heading', { name: '報到備忘' }),
+  ).toBeVisible()
+  expect(await children(root)).toEqual(initial)
+  await dialog.getByRole('button', { name: '一次加入', exact: true }).press('Enter')
+  await expect(dialog).toBeHidden()
+  const heading = frame.getByRole('heading', { name: '報到備忘', level: 2 })
+  await expect(heading).toHaveAttribute('data-sigil-selected', '1')
+  await expect(heading.locator('+ p > strong')).toHaveText('電子票券')
+  await expect(heading.locator('+ p + [data-sigil-id]')).toHaveAttribute(
+    'data-sigil-id',
+    initial[1]!,
+  )
+  await button(page, '復原').press('Enter')
+  expect(await children(root)).toEqual(initial)
+  expect(errors).toEqual([])
+})
+
 test('活動頁從兩段間的畫布加號插入，復原重做、重開草稿及離線匯出皆保留順序', async ({
   page,
   browser,
@@ -213,14 +260,126 @@ test('英文 SDK 由鍵盤開啟空容器的加號，並在容器內連續插入
   await expect(note).toHaveAttribute('data-sigil-selected', '1')
   const first = await note.getAttribute('data-sigil-id')
   await expect(position).toHaveValue('after')
-  await button(page, 'Insert Note').press('Enter')
+  await blockSearch.fill('')
+  await blockSearch.press('ArrowDown')
+  const again = button(page, 'Insert Note again')
+  await expect(again).toBeFocused()
+  await page.keyboard.press('Enter')
   await expect(note).toHaveCount(2)
   await expect(note.last()).toHaveAttribute('data-sigil-selected', '1')
+  await expect(again).toBeFocused()
   expect(await children(empty)).toEqual([first, await note.last().getAttribute('data-sigil-id')])
   await button(page, 'Done').press('Enter')
   await expect(position).toBeHidden()
   expect(errors).toEqual([])
 })
+
+test('Studio 可在畫布指定位置再次插入最近區塊', async ({ page }) => {
+  const { errors, root, section, handle, library, position } = await openStudioBoundary(page)
+  await handle.click()
+  await expect(position).toHaveValue('before')
+  await library.getByRole('button', { name: '插入 折疊式 FAQ', exact: true }).click()
+  const duplicates = root.locator(':scope > [data-faq-accordion]')
+  await expect(duplicates).toHaveCount(1)
+  const id = await duplicates.first().getAttribute('data-sigil-id')
+  await hoverBefore(page, section)
+  await handleBounds(handle)
+  await handle.click()
+  const again = library.getByRole('button', { name: '再次插入「折疊式 FAQ」', exact: true })
+  await expect(again).toBeInViewport()
+  await again.click()
+  await expect(duplicates).toHaveCount(2)
+  await expect(duplicates.first()).toHaveAttribute('data-sigil-id', id!)
+  await expect(duplicates.last()).toHaveAttribute('data-sigil-selected', '1')
+  await expect(duplicates.last().locator('+ #event-info')).toHaveCount(1)
+  expect(errors).toEqual([])
+})
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px recent insertion' : 'Keyboard recent insertion', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 760 } : { width: 1280, height: 800 },
+      hasTouch: touch,
+    })
+
+    test('inserts the most recent block at a new canvas position and undoes only that insertion', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks')
+      const frame = canvas(page)
+      const root = frame.locator('[data-sigil-id="agenda"]')
+      const blockSearch = page.getByRole('searchbox', { name: 'Search blocks', exact: true })
+      const position = page.locator('.sigil-block-placement-select')
+      const again = button(page, 'Insert Note again')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+
+      async function openAfter(name: string) {
+        const anchor = frame.getByRole('heading', { name, exact: true })
+        if (touch) {
+          await anchor.scrollIntoViewIfNeeded()
+          const { x, y, width, height } = (await anchor.boundingBox())!
+          await page.touchscreen.tap(x + width / 2, y + height / 2)
+        } else {
+          const layers = page.getByRole('searchbox', { name: 'Search layers', exact: true })
+          await layers.fill(name)
+          await layers.press('Enter')
+        }
+        await expect(anchor).toHaveAttribute('data-sigil-selected', '1')
+        await use(button(page, 'Add block after ' + name))
+        await expect(position).toHaveValue('after')
+        return anchor
+      }
+
+      const morning = await openAfter('Morning session')
+      await expect(again).toBeHidden()
+      await use(button(page, 'Insert Note'))
+      const first = morning.locator('+ [data-sigil-id]')
+      await expect(first).toHaveText('Bring a notebook')
+      const firstId = await first.getAttribute('data-sigil-id')
+      const firstOrder = await children(root)
+
+      const evening = await openAfter('Evening session')
+      await expect(again).toBeInViewport()
+      await expect(again).toHaveCSS('min-block-size', '44px')
+      if (touch) {
+        const options = button(page, 'Insertion options · Insert after Evening session')
+        await expect(options).toHaveAttribute('aria-expanded', 'false')
+        await use(options)
+        await expect(position).toBeVisible()
+        await use(options)
+        await expect(again).toBeInViewport()
+      }
+      await blockSearch.fill('Note')
+      await expect(again).toBeHidden()
+      await blockSearch.fill('')
+      await expect(again).toBeInViewport()
+      if (!touch) {
+        await blockSearch.press('ArrowDown')
+        await expect(again).toBeFocused()
+      } else if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('insert-again-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(again)
+      const second = evening.locator('+ [data-sigil-id]')
+      await expect(second).toHaveText('Bring a notebook')
+      await expect(second).toHaveAttribute('data-sigil-selected', '1')
+      expect(await second.getAttribute('data-sigil-id')).not.toBe(firstId)
+      await expect(first).toHaveAttribute('data-sigil-id', firstId!)
+      await expect(again).toBeHidden()
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      await expect.poll(() => children(root)).toEqual(firstOrder)
+      await expect(first).toHaveText('Bring a notebook')
+      await expect(second).toHaveAttribute('data-sigil-id', 'reserve-1')
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 for (const width of [1280, 320]) {
   test(`區塊搜尋可直接預覽、取消後回原焦點，再依原位置插入 (${width} px)`, async ({
@@ -229,13 +388,13 @@ for (const width of [1280, 320]) {
     await page.setViewportSize({ width, height: 760 })
     const errors = await prepareDemo(page)
     await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&batch-blocks')
-    await page.evaluate(() => {
-      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
-      engine.select('break')
-    })
+    const layers = page.getByRole('searchbox', { name: 'Search layers', exact: true })
+    await layers.fill('Break')
+    await layers.press('Enter')
     const empty = canvas(page).locator('[data-sigil-id="break"]')
     await expect(empty).toHaveAttribute('data-sigil-selected', '1')
-    const add = button(page, 'Add block here')
+    await empty.evaluate((element) => element.scrollIntoView({ block: 'center' }))
+    const add = button(page, 'Add block inside Break')
     await expect(add).toBeVisible()
     await add.press('Enter')
     const search = page.getByRole('searchbox', { name: 'Search blocks', exact: true })
@@ -286,6 +445,53 @@ for (const width of [1280, 320]) {
     expect(errors).toEqual([])
   })
 }
+
+test.describe('320 px text insertion', () => {
+  test.use({ viewport: { width: 320, height: 680 }, hasTouch: true })
+
+  test('SDK 從元件工具列貼上試算表，保留相鄰元件', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks')
+    const frame = canvas(page)
+    const anchor = frame.getByRole('heading', { name: 'Morning session' })
+    await expect(anchor).toBeInViewport()
+    const target = (await anchor.boundingBox())!
+    await page.touchscreen.tap(target.x + target.width / 2, target.y + target.height / 2)
+    await expect(anchor).toHaveAttribute('data-sigil-selected', '1')
+    await button(page, 'Add block here').tap()
+    const library = page.locator('.sigil-sdk-blocks')
+    const paste = library.getByRole('button', { name: 'Paste text here', exact: true })
+    await expect(paste).toBeInViewport()
+    const bounds = (await paste.boundingBox())!
+    expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(44)
+    if (info.project.name === 'chromium') {
+      await page.screenshot({ path: info.outputPath('canvas-paste-entry-320.png') })
+    }
+    await paste.tap()
+    const dialog = page.getByRole('dialog', { name: 'Paste text', exact: true })
+    await expect(dialog.getByRole('textbox', { name: 'Text to add' })).toBeFocused()
+    await dialog.getByRole('combobox', { name: 'Paste format' }).selectOption('tsv')
+    const field = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
+    await field.fill('Session\tRoom\nMorning\tHall A')
+    if (info.project.name === 'chromium') {
+      await page.screenshot({ path: info.outputPath('canvas-paste-text-320.png') })
+    }
+    await dialog.getByRole('button', { name: 'Add to batch', exact: true }).tap()
+    const review = page.getByRole('dialog', { name: 'Review block order', exact: true })
+    await expect(review.getByRole('combobox', { name: 'Insertion position' })).toHaveValue('after')
+    await review.getByRole('button', { name: 'Insert together', exact: true }).tap()
+    await expect(review).toBeHidden()
+    const inserted = anchor.locator('+ [data-sigil-id]')
+    await expect(inserted).toHaveAttribute('data-sigil-selected', '1')
+    await expect(inserted.getByRole('columnheader')).toHaveText(['Session', 'Room'])
+    await expect(inserted.getByRole('cell')).toHaveText(['Morning', 'Hall A'])
+    await expect(inserted.locator('+ [data-sigil-id]')).toHaveAttribute(
+      'data-sigil-id',
+      'reserve-0',
+    )
+    expect(errors).toEqual([])
+  })
+})
 
 test.describe('375px 觸控 SDK', () => {
   test.use({ viewport: { width: 375, height: 812 }, hasTouch: true })

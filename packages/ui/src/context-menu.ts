@@ -95,6 +95,8 @@ export interface ContextMenuOptions {
 
 interface AnchoredMenuOptions extends Omit<ContextMenuOptions, 'x' | 'y'> {
   anchor: HTMLElement
+  anchorArea?: HTMLElement
+  align?: 'left' | 'right'
 }
 
 /**
@@ -204,18 +206,31 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
       const maxWidth = Math.max(0, vw - 8)
       menu.style.minWidth = Math.min(160, maxWidth) + 'px'
       menu.style.maxWidth = maxWidth + 'px'
-      menu.style.maxHeight = Math.max(0, vh - 8) + 'px'
     }
+    if (anchor && search) menu.style.maxHeight = Math.max(0, vh - 8) + 'px'
     const w = menu.offsetWidth || 160
-    const h = menu.offsetHeight || 100
+    let h = menu.offsetHeight || 100
     let preferredLeft: number
     let preferredTop: number
     if ('anchor' in opts) {
       const rect = opts.anchor.getBoundingClientRect()
-      preferredLeft = rect.left
-      preferredTop = rect.bottom + 4
-      if (preferredTop + h > topEdge + vh - 4 && rect.top - h >= topEdge + 8)
-        preferredTop = rect.top - h - 4
+      preferredLeft = opts.align === 'right' ? rect.right - w : rect.left
+      const item = buttons.find((button) => !button.hidden)
+      const minHeight = search ? search.offsetHeight + (item?.offsetHeight ?? 44) + 16 : h
+      const area = opts.anchorArea?.getBoundingClientRect()
+      const edge =
+        area && Math.max(area.top - topEdge, topEdge + vh - area.bottom) >= minHeight + 8
+          ? area
+          : rect
+      const above = edge.top - topEdge - 8
+      const below = topEdge + vh - edge.bottom - 8
+      const openAbove = h > below && (h <= above || (!!search && above > below))
+      const available = openAbove ? above : below
+      if (search && h > available && available >= minHeight) {
+        menu.style.maxHeight = available + 'px'
+        h = menu.offsetHeight
+      }
+      preferredTop = openAbove && h <= above ? edge.top - h - 4 : edge.bottom + 4
     } else {
       preferredLeft = opts.x + w > vw - 4 ? opts.x - w : opts.x
       preferredTop = opts.y + h > vh - 4 ? opts.y - h : opts.y
@@ -254,6 +269,7 @@ export function openContextMenu(opts: ContextMenuOptions | AnchoredMenuOptions):
     if (clear) clear.hidden = !query
     enabledButtons = buttons.filter((button) => !button.hidden && !button.disabled)
     list.scrollTop = 0
+    if (anchor) placeMenu()
     preview(null)
   }
   function clearSearch() {

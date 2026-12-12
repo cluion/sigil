@@ -1,6 +1,8 @@
 import { createId, matchShortcut, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { uiText } from './i18n.js'
 import { createInlineTextCounts } from './inline-text-counts.js'
+import { createInlineQuickFormat } from './inline-quick-format.js'
+import type { TextSelection } from './plain-text-selection.js'
 import type { InlineTextFormatAction, InlineTextMark } from './inline-text-mark.js'
 import type { ReturnToPageTextResults } from './page-text-dialog.js'
 import type { PlainEditingMode } from './plain-text-editing.js'
@@ -63,6 +65,7 @@ export function createInlineEditControls(
   iframe: HTMLIFrameElement,
   i18n: I18n | undefined,
   handlers: InlineEditControlHandlers,
+  canvas?: HTMLElement,
 ) {
   const doc = dock.ownerDocument
   const group = doc.createElement('div')
@@ -202,6 +205,27 @@ export function createInlineEditControls(
   actions.append(cancel)
   group.append(identity, finish, format, marks, actions, counts.element, status)
   dock.append(group)
+  const quick =
+    canvas &&
+    createInlineQuickFormat({
+      container: canvas,
+      iframe,
+      i18n,
+      finish,
+      controls: {
+        strong: bold,
+        em: italic,
+        u: underline,
+        s: strike,
+        mark: highlight,
+        sup: superscript,
+        sub: subscript,
+        clear,
+        link,
+      },
+      resume: handlers.resume,
+      leave: scheduleLeave,
+    })
 
   let pendingLeave: number | undefined
   let editingMode: PlainEditingMode = 'single'
@@ -263,17 +287,24 @@ export function createInlineEditControls(
       handlers.end('cancel')
     }
   })
-  group.addEventListener('focusout', (event) => {
+  function scheduleLeave(event: FocusEvent) {
     const destination = event.relatedTarget as Node | null
     if (destination === iframe || (destination && group.contains(destination))) return
     // A cross-document transfer may report a null target until focusin has finished.
     cancelPendingLeave()
     pendingLeave = doc.defaultView?.setTimeout(() => {
       pendingLeave = undefined
-      if (!group.isConnected || group.hidden || group.contains(doc.activeElement)) return
+      if (
+        !group.isConnected ||
+        group.hidden ||
+        group.contains(doc.activeElement) ||
+        quick?.hasFocus()
+      )
+        return
       if (doc.activeElement !== iframe) handlers.leave()
     }, 0)
-  })
+  }
+  group.addEventListener('focusout', scheduleLeave)
 
   function showError(kind: InlineEditError = 'commit') {
     errorKind = kind
@@ -450,6 +481,7 @@ export function createInlineEditControls(
       paragraphJoin.title = joinParagraphLabel
       reflectParagraphSplit()
       link.textContent = uiText(i18n, 'link.add', '加入連結')
+      quick?.translate(english)
       cancel.textContent = uiText(i18n, 'canvas.cancel_editing', '取消編輯')
       if (status.textContent) showError(errorKind)
     },
@@ -485,10 +517,12 @@ export function createInlineEditControls(
       else finish.removeAttribute('aria-keyshortcuts')
       group.hidden = false
       counts.show(source, editingMode === 'multiline')
+      quick?.show(source)
     },
     hide() {
       cancelPendingLeave()
       group.hidden = true
+      quick?.stop()
       counts.hide()
       back.remove()
       nextResult.remove()
@@ -551,6 +585,7 @@ export function createInlineEditControls(
     },
     setComposing(active: boolean) {
       composing = active
+      if (active) quick?.update()
       syncNeighborButtons()
       finish.disabled = composing
       format.disabled = composing
@@ -580,7 +615,7 @@ export function createInlineEditControls(
         link.remove()
       }
     },
-    setTextMarks(states: InlineTextMarkStates) {
+    setTextMarks(states: InlineTextMarkStates, selection?: TextSelection) {
       let next: HTMLButtonElement | null = null
       for (const [mark, button] of [
         ['sub', subscript],
@@ -606,17 +641,23 @@ export function createInlineEditControls(
       }
       if (!marks.childElementCount && doc.activeElement === format)
         finish.focus({ preventScroll: true })
+      quick?.update(
+        !composing && (marks.childElementCount || link.parentNode) ? selection : undefined,
+      )
     },
     focus() {
       if (group.hidden || finish.disabled) return false
       finish.focus({ preventScroll: true })
       return doc.activeElement === finish
     },
-    hasFocus: () => !group.hidden && group.contains(doc.activeElement),
+    hasFocus: () => !group.hidden && (group.contains(doc.activeElement) || !!quick?.hasFocus()),
+    focusQuickFormat: () => quick?.focus() ?? false,
+    quickSelection: () => quick?.focusedSelection(),
     isFormatExpanded,
     setFormatExpanded,
     showError,
     destroy() {
+      quick?.stop()
       cancelPendingLeave()
       counts.hide()
       group.remove()

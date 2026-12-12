@@ -88,7 +88,7 @@ Studio 和嵌入版可呼叫 `runCommand('command-palette')`。自組介面可�
 
 面板執行前會重新讀取清單。使用者確認後，焦點先回到開啟位置，再呼叫 `run(id)`，下一個工具可以直接接手焦點。宿主可在選取或權限改變時呼叫回傳 handle 的 `refresh()`，卸載時呼叫 `close()`。
 
-`createApp()` 與 `createEditor()` 接受 `commandPaletteStorageKey?: string | false`。傳入帳號或工作區的本機儲存範圍，可在同一瀏覽器重開時保留最近使用、固定指令與自訂快捷鍵。省略時沿用宿主提供的 `blockPinStorageKey`。兩個選項皆省略，或解析後的值為 `false` 時，這些設定會保留在目前編輯器。
+`createApp()` 與 `createEditor()` 接受 `commandPaletteStorageKey?: string | false`。傳入帳號或工作區的本機儲存範圍，可在同一瀏覽器重開時保留最近使用、固定指令、自訂快捷鍵與手動儲存的搜尋。省略時沿用宿主提供的 `blockPinStorageKey`。兩個選項皆省略，或解析後的值為 `false` 時，這些設定會保留在目前編輯器。
 
 Studio 與 SDK 的「最近搜尋」會在同一編輯器工作階段保留查詢、範圍與選取結果。自組介面可建立一個 `createCommandSearchHistory()`，每次開啟 `openCommandPalette()` 時透過 `searchHistory` 傳入同一個實例。
 
@@ -130,6 +130,8 @@ Studio 與嵌入版的批次樣式面板內建「預覽變更」。如果自行�
 
 `getHistoryDocument?.(id)` 可唯讀取得仍保留的歷程文件，包括當時的元件樹和頁面中繼資料。元件樹與樣式表可能共享內部參考。已被後續修改取代的 ID 會回傳 `undefined`。
 
+從 `@cluion/sigil-core` 匯入 `comparePageDocuments(before, after, { stylesOnly: true })` 可比對兩份文件的 CSS 類別、基礎與裝置樣式、宣告順序和文件樣式表。元件樣式以兩份文件皆存在的元件為範圍。回傳值與完整文件比較使用相同的 `PageChange` 結構。
+
 宿主若保留 `engine` 參考，卸載編輯器介面後仍可在該引擎逐步復原、重做或登記新的訂閱。重新建立編輯器會開啟獨立的歷程。
 
 使用內建保存流程時，`createProjectPersistence().getSavedHistoryId()` 可讀取最後一次成功寫入所對應的編輯步驟。送出後繼續打字仍會保留該步驟。若宿主自行處理保存，可在擷取文件時呼叫 `engine.checkpointHistory()` 取得 ID 並結束本組連續輸入；在進行中的 `batch` 內會回傳 `undefined`。標記對應送出時的編輯狀態，宿主的 `beforeSave` 仍可轉換實際寫入的文件。
@@ -157,6 +159,10 @@ Studio 與嵌入版的 `runCommand('copy-section-link')` 開啟目前選取元�
 宿主可在瀏覽器中使用 `@cluion/sigil-ui` 的 `collectLinkPageSections(savedDoc.root)` 從已儲存的文件取得 `sections`。它會讀取可連結的標題和區段、略過重複的 ID，並以原始錨點回傳結果。
 
 `LinkPage` 可選擇實作 `loadPreview(signal)`，同步或非同步回傳該頁的 `SigilDoc` 快照。作者按「預覽」時才會呼叫，離開預覽時會中止 `signal`。回傳 `null` 代表目前沒有可用快照。編輯器會在唯讀畫布中使用快照，保留內嵌圖片，並以佔位顯示需另行載入的圖片。
+
+有提供頁面編輯入口的宿主可在 `LinkPage` 實作 `openEditor({ snapshot, componentId, device, signal })`。作者從畫布連結的預覽按「開啟草稿編輯」才會呼叫，章節可唯一辨認時會提供 `componentId`。宿主可核對快照是否仍有效及儲存目前的修改，並在切換前檢查 `signal`。回傳 `true` 會關閉預覽，回傳 `false` 或錯誤訊息會留在預覽。
+
+宿主可用 `createIncomingPageLinkFinder(targetDoc)` 從其他文件找出指向目標正式網址的原生連結。目標缺少正式網址時回傳 `undefined`。將每份來源的 `SigilDoc` 傳給回傳的函式，即可取得 `IncomingPageLink[]`，包含來源元件、錨點、裝置及判定狀態。根相對網址會依來源的正式網址解析，來源有自訂 `base` 時只比對完整 HTTP(S) 網址。
 
 `@cluion/sigil-blocks` 的 `navigationBlockDef` 可加入區塊庫。也可用 `blockNavigation({ label, layout, items })` 建立原生導覽，其中 `label` 是導覽區的無障礙名稱，`layout` 可為 `horizontal` 或 `vertical`，每個 `items` 項目提供 `{ label, href, newTab? }`。匯出以原生 `nav`、清單與連結呈現，支援瀏覽器原生導航。
 
@@ -210,6 +216,8 @@ Studio 與嵌入版的 `runCommand('copy-section-link')` 開啟目前選取元�
 
 樣式欄位的釘選和排序也沿用 `workspacePanelStorageKey`。自行組裝 Inspector 或屬性面板時，可為 `createInspector()` 或 `createPropsPanel()` 傳入 `styleFieldPinStorageKey`。省略此選項或傳入 `false` 時，釘選保留至該面板卸載。
 
+若要在自訂面板顯示「畫布快調」，請將同一引擎的 `canvas.styleTools` 傳給 `createInspector()` 或 `createPropsPanel()` 的 `canvasStyleTools` 選項，並讓面板與畫布使用相同的裝置。內建 Studio 與嵌入版已接上這組工具。省略選項時會保留原本的樣式欄位。
+
 宿主可為 `createApp()`、`createEditor()` 或 `createCanvas()` 設定 `workspaceSessionStorageKey`。請使用能區分各文件的穩定值，例如 `'draft:' + draftId`。在同一瀏覽器分頁中重新開啟文件時，編輯器會從 `sessionStorage` 還原選取、模式、裝置、畫布寬度、倍率和捲動位置。這些工作位置與 `ProjectStore`、文件內容及修改歷程各自獨立。
 
 `createApp()` 與 `createEditor()` 也使用此設定保存「稍後繼續」的區塊批次，以及從單份預覽加入批次的區塊。重開時會依文件根節點識別碼和工作區鍵還原順序、文案與預覽設定。成功插入或取消這批後會清除暫存。
@@ -217,6 +225,8 @@ Studio 與嵌入版的 `runCommand('copy-section-link')` 開啟目前選取元�
 再次開啟範本圖庫時，也會依同一工作區鍵及文件根節點，從分頁暫存還原最近操作過的搜尋、分類、範本來源與排序。若原分類已不可用，會顯示所有分類。
 
 表格編輯器的「稍後繼續」會依根節點及表格識別碼保存草稿、定位與搜尋條件。未指定 `workspaceSessionStorageKey` 時，表格草稿只保留於目前的編輯器。原表格更新後可先匯出暫存資料，再載入目前版本。
+
+「比較裝置」的版面檢視標記也會依 `workspaceSessionStorageKey` 與文件根節點保存於同一分頁。省略此設定時，標記可在目前編輯器中跨次比較使用。
 
 宿主可呼叫 `app.revealComponent(id, deviceHint?)`，在編輯畫布選取並捲動到指定元件。元件若在目前裝置隱藏，畫布可切換至提示的裝置。畫布初始化期間會保留定位要求，待畫布就緒後再執行。回傳 `true` 代表編輯器已接受定位。
 
@@ -300,6 +310,8 @@ const canvas = createCanvas(engine, canvasHost, {
 嵌入區域變窄時可呼叫 `path.setCompact(true)`，讓使用者從按鈕開啟整條路徑。卸載時呼叫 `path.destroy()` 與 `canvas.destroy()`。
 
 Studio 與嵌入版可用 `runCommand('selection-back')` 和 `runCommand('selection-forward')` 切換最近選取過的元件。自訂宿主可用 `path.canNavigate(direction)` 查詢是否有目標，再用 `path.navigate(direction)` 導覽。方向參數可傳 `'back'` 或 `'forward'`。成功時會選取目標並回傳 `true`。若宿主必須先結束文字編輯，可在 `beforeNavigate` 回傳 `false` 以保留當下的選取與輸入。工作區最多保留最近 50 次選取。卸載後紀錄會清除，文件的復原、重做仍只記錄內容變更。
+
+自訂宿主可在 `captureVisit(id)` 回傳 `canvas.captureSelectionVisit?.(id)`，讓前後選取一併還原畫布尺寸、縮放與捲動。若有自訂 `onNavigate(id, heading, restoreVisit)`，可在收起遮蔽畫布的面板後呼叫 `restoreVisit?.()`。回傳 `true` 時已安排還原，可結束原本的定位操作。
 
 Studio 與嵌入版可用 `runCommand('recent-selections')` 開啟最近選取清單。自訂宿主可用 `path.canOpenRecent()` 查詢是否有目的地，再呼叫 `path.openRecent(trigger)`。可選的 `trigger` 是關閉後要還原焦點的元素。清單最多列出 20 個其他元件，可依名稱、上層路徑或所屬章節標題搜尋。選取清單項目後，可用「上一個選取」回到跳轉前的位置。
 
@@ -423,9 +435,13 @@ Studio 與 SDK 的 `runCommand('review-page-contents')` 可檢查整頁目錄，
 
 單一預覽最多顯示 200 個元件，超過時會在畫面說明，插入時仍使用完整內容。自組 `createBlocksPanel()` 可傳入 `previewMount` 指定預覽視窗的編輯器範圍，並在切離編輯模式時呼叫 `panel.closePreview?.()`。
 
+Studio 與 SDK 會在有可插入區塊和有效目標時提供 `quick-insert-block` 指令。畫布與元件工具列可按 `/` 開啟。自組面板可用 `panel.canQuickInsert?.()` 檢查目前位置，再呼叫 `panel.openQuickInsert?.(trigger, onInserted)`。回傳 `true` 表示選單已開啟，成功插入後才呼叫 `onInserted`。搜尋與瀏覽清單不會執行區塊工廠。文件樹、選取元件或區塊目錄發生變化時會關閉快速選單，切離編輯模式時可用 `panel.closePreview?.()` 關閉。
+
 `templateToBlockDef()` 產生的範本支援插入前修改文案。若宿主自行定義範本，可提供 `BlockDefinition.createFromTemplate(sample)`。回呼取得包含這次文案的預覽子樹，應回傳使用新元件 ID 的副本。一般插入與未修改文案的預覽插入沿用 `create()`。
 
 ### 儲存與定位元件範本
+
+`TemplateDef.usageNote` 可儲存範本作者的使用備註。`templateToBlockDef()` 會帶入這個欄位供區塊庫搜尋和預覽。自訂 `TemplateStore` 可沿用選填欄位，讓備註隨範本儲存與更新。
 
 `createApp()` 與 `createEditor()` 在提供 `templates: TemplateStore` 時會註冊 `save-as-template`。選取元件後可用 `runCommand('save-as-template')` 開啟表單。等候這個命令可等到成功寫入並完成首次清單查詢，或等到使用者關閉視窗。
 
@@ -523,11 +539,15 @@ App／Editor 沒有 `load()` API，也不會自動呼叫 `ProjectStore.load()`�
 
 Studio 與嵌入版的圖片設定可批次替換同一個網址。`engine.replaceImageSources(expectedRoot, source, replacement, targets)` 接受已核對的元件 ID 與 `src`／`srcset` 屬性名稱。引擎會驗證目前的版本、原網址與鎖定邊界，才一起套用到原生圖片和可編輯的平板與手機圖源。每批替換只產生一步復原。
 
+`engine.swapImageSourcesWithFocus(expectedRoot, first, second, focus)` 在同一步復原內交換兩個已核對的圖源，並套用指定裝置的裁切焦點。`first` 與 `second` 各是 `[id, attribute, source]`，`focus.positions` 使用實際圖片元件的 ID。當圖源在 `<source>` 時，焦點應指定同一個 `<picture>` 的 `<img>` 元件。
+
 單張換圖可用 `engine.replaceImageSourceWithAlt(expectedRoot, source, replacement, [sourceId, attribute], { imageId, value }, focus)`，將圖源、變更後的替代文字與選用的裝置焦點寫入同一筆歷程。引擎會核對替代文字所屬的圖片，介面則會先檢查裝飾設定是否會讓連結或按鈕失去名稱。
 
 素材卡可用 `AssetItem.thumbUrl` 顯示縮圖，「查看大圖」會讀取 `AssetItem.url`。若 `openMediaPicker` 提供 `currentUrl`，作者可將其他候選圖與目前圖源並列比較。
 
 素材提供者可在 `AssetItem` 同時附上 `width`、`height`，以正整數像素記錄 `url` 指向的原圖尺寸。素材卡會顯示尺寸，並支援尺寸搜尋與方向篩選。省略尺寸的素材仍可預覽及選用。
+
+宿主也可提供 `AssetItem.size`，以正整數位元組記錄 `url` 指向的原圖檔案大小。這項資料會用於素材排序和圖像比較。`MemoryAssetStore` 上傳時會帶入 `File.size`。
 
 「最近選用」在同一個 `AssetStore` 實例內保留最多八個素材 ID。宿主可設定 `AssetStore.recentStorageKey`，以穩定的素材 ID 在同一瀏覽器的儲存範圍內保留紀錄。清單使用目前素材庫提供的項目。
 
@@ -576,6 +596,8 @@ Studio 和嵌入式編輯器可執行 `runCommand('page-metadata')`，修改讀�
 `engine.restorePageFields?.(expected, { components, metadata })` 可把多個元件與頁面資料的欄位放入同一筆歷程。`expected` 使用審查時的 `engine.toJSON()`，`components` 以元件 ID 對應 `RestoreComponentChanges`，`metadata` 為可選的 `PageMetadataPatch`。審查版本過期或任一目標已鎖定時，整批取消。採用自訂 `Engine` 的宿主可藉此提供跨元件還原。
 
 `engine.previewPageFields?.(expected, edits)` 接受同一組 `PageFieldEdits`，回傳套用後的文件供預覽。預覽期間文件、選取與歷程維持原狀。若無法套用整批欄位，回傳 `undefined`。
+
+`engine.previewPageEdits?.(expected, edits)` 與 `engine.applyPageEdits?.(expected, edits)` 接受同時含欄位修改、搬移、移除及插入的 `PageEdits`。欄位修改先套用，再依序處理 `moves`、`removals` 和 `insertions`。同容器搬移的 `index` 以移出該元件後的容器為準，插入的 `index` 則以已完成搬移、移除及先前插入後的容器為準。任一來源或目的地不合法、元件 ID 衝突或快照已變更時，整批都會拒絕。成功套用會產生一步復原。
 
 Studio 與 SDK 可執行 `runCommand('page-reading-settings')`，搭配預覽設定頁面內容語言與閱讀方向。自訂介面可將 `section: 'reading'` 傳給 `openPageMetadataDialog`。`meta.language` 接受最多 255 個字元的 BCP 47 語言標籤，`meta.direction` 接受 `'ltr'` 或 `'rtl'`。畫布、裝置比較與 Studio 下載的完整 HTML 會採用這些資料。留空語言或選取預設方向會移除對應設定。宿主可用 `isPageLanguageTag` 與 `isPageDirection` 驗證輸入。
 

@@ -1623,6 +1623,8 @@ export function createLayerBatch(options: {
       device,
       i18n,
       accepts: (url) => options.acceptsImageAttribute?.('src', url) !== false,
+      acceptsFocus: (value) =>
+        options.acceptsStyleDeclaration?.('object-position', value) !== false,
       isCurrent() {
         const batch = batchFor(selection.batch.anchorId)
         return (

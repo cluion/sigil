@@ -3,10 +3,11 @@ import { subscribeLocale, uiText } from './i18n.js'
 import { mediaPickerStyles } from './media-picker-styles.js'
 import { mediaPreviewStyles } from './media-preview.js'
 import { createMediaUsageList } from './media-usage-list.js'
-import type {
-  PageImageLocation,
-  PageImageLocationResume,
-  PreparePageImageLocation,
+import {
+  wrapPageImageLocation,
+  type PageImageLocation,
+  type PageImageLocationResume,
+  type PreparePageImageLocation,
 } from './page-images.js'
 
 interface MediaLocationDialogOptions {
@@ -47,16 +48,13 @@ export function openMediaLocationDialog(options: MediaLocationDialogOptions) {
   const asset = doc.createElement('h4')
   asset.textContent = resume.name ?? ''
   asset.hidden = !asset.textContent
-  const usage = createMediaUsageList(doc, i18n, signal, (location) => {
-    const target = options.prepareLocation(location, url)
+  const usage = createMediaUsageList(doc, i18n, signal, (location, device) => {
+    const target = options.prepareLocation(location, url, device)
     if (target)
-      return {
-        ...target,
-        reveal(point) {
-          close(false)
-          target.reveal(point && { ...point, name: resume.name })
-        },
-      }
+      return wrapPageImageLocation(target, (open, point) => {
+        close(false)
+        open(point && { ...point, name: resume.name })
+      })
   })
   body.append(asset, usage.el)
   panel.append(header, body)

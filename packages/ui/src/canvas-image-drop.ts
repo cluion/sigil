@@ -10,7 +10,12 @@ import {
   type TypeRegistry,
 } from '@cluion/sigil-core'
 import { blockPlacementContext } from './block-placement.js'
-import { measureInsert, type InsertPosition } from './canvas-block-insert-geometry.js'
+import {
+  measureGapInsert,
+  measureInsert,
+  type InsertPosition,
+} from './canvas-block-insert-geometry.js'
+import { findInsertionGap } from './canvas-insertion-gap.js'
 import {
   canvasAncestors,
   iframeClientPoint,
@@ -209,6 +214,13 @@ export function createCanvasImageDrop(
         owner.parentElement?.getAttribute('data-sigil-id') !== context.location.parent.id)
     )
       return
+    if (context.positions.includes('last')) {
+      const gap = findInsertionGap(el, context.anchor, point)
+      if (gap) {
+        const geometry = measureGapInsert(container, iframe, gap, 2)
+        if (geometry) return { tree, id: gap.item.anchor.id, anchor: gap.item.anchor, geometry }
+      }
+    }
     const end =
       context.positions.includes('last') &&
       (!context.location || (!context.anchor.children?.length && !context.anchor.content?.trim()))

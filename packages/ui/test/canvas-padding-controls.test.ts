@@ -24,11 +24,27 @@ function fixture() {
   }
   const i18n = createI18n({ zh: {}, en: { 'canvas.padding.apply': 'Save spacing' } }, 'zh')
   const values = { top: 10.5, right: 20, bottom: 16, left: 12 }
+  const original = { ...values }
+  let comparing = false
   const draft = {
     canInherit: false,
     inheriting: () => false,
     inherit: vi.fn(() => false),
-    values: () => ({ ...values }),
+    values: () => ({ ...(comparing ? original : values) }),
+    changed: () =>
+      Object.keys(values).some((side) => values[side as BoxSide] !== original[side as BoxSide]),
+    comparing: () => comparing,
+    compare(enabled: boolean) {
+      comparing = enabled
+      return true
+    },
+    checkpoint() {
+      const before = { ...values }
+      return () => {
+        Object.assign(values, before)
+        return true
+      }
+    },
     valid: vi.fn(() => true),
     isProtected: vi.fn<(side: BoxSide) => boolean>(() => false),
     set: vi.fn((scope: CanvasSpacingScope, value: number) => {
@@ -57,7 +73,9 @@ function fixture() {
   const select = form.querySelector('select')!
   const input = form.querySelector('input')!
   const apply = form.querySelector<HTMLButtonElement>('[type=submit]')!
-  const cancel = form.querySelector<HTMLButtonElement>('[type=button]:not([hidden])')!
+  const cancel = form.querySelector<HTMLButtonElement>('.sigil-padding-cancel')!
+  const compare = form.querySelector<HTMLButtonElement>('.sigil-spacing-compare')!
+  const snap = form.querySelector<HTMLSelectElement>('[data-spacing-snap]')!
   const viewport = container.querySelector<HTMLElement>('.sigil-padding-viewport')!
   const handle = (side: BoxSide) =>
     viewport.querySelector<HTMLElement>('[data-padding-handle="' + side + '"]')!
@@ -96,6 +114,8 @@ function fixture() {
     input,
     apply,
     cancel,
+    compare,
+    snap,
     draft,
     i18n,
     target,
@@ -115,6 +135,90 @@ afterEach(() => {
 })
 
 describe('canvas padding controls', () => {
+  it('keeps mixed edges intact on a tap, return to origin, cancellation and window blur', () => {
+    const h = fixture()
+    h.change('21')
+    h.choose('horizontal')
+    h.snap.value = '8'
+    const expected = { ...h.values }
+    for (const end of ['pointercancel', 'blur', 'Escape', 'return']) {
+      h.pointer(h.handle('left'), 'pointerdown', 100, 80)
+      h.pointer(document, 'pointermove', 101, 80)
+      expect(h.values).toEqual(expected)
+      h.pointer(document, 'pointermove', 111, 80)
+      expect(h.values).toEqual({ ...expected, left: 24, right: 24 })
+      expect(h.input.value).toBe('24')
+      expect(h.apply.disabled).toBe(true)
+      if (end === 'Escape') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      else if (end === 'blur') window.dispatchEvent(new Event('blur'))
+      else if (end === 'return') h.pointer(document, 'pointerup', 100, 80)
+      else h.pointer(document, end, 111, 80)
+      expect(h.select.value).toBe('horizontal')
+      expect(h.values).toEqual(expected)
+      expect(h.input.placeholder).toBe('不同數值')
+      expect(h.apply.disabled).toBe(false)
+    }
+    h.pointer(h.handle('right'), 'pointerdown', 100, 80)
+    h.pointer(document, 'pointerup', 100, 80)
+    expect(h.values).toEqual(expected)
+    expect(h.onClose).not.toHaveBeenCalled()
+  })
+
+  it('honors temporary linked drags and prevents partial edits of protected groups', () => {
+    const h = fixture()
+    const down = (shiftKey: boolean) =>
+      h.handle('left').dispatchEvent(
+        new PointerEvent('pointerdown', {
+          pointerId: 11,
+          clientX: 100,
+          altKey: !shiftKey,
+          shiftKey,
+          bubbles: true,
+        }),
+      )
+    down(false)
+    h.pointer(document, 'pointerup', 105, 0)
+    expect(h.values).toEqual({ top: 10.5, right: 17, bottom: 16, left: 17 })
+    expect(h.select.value).toBe('left')
+    down(true)
+    h.pointer(document, 'pointerup', 110, 0)
+    expect(h.values).toEqual({ top: 27, right: 27, bottom: 27, left: 27 })
+    h.draft.isProtected.mockImplementation((side) => side === 'right')
+    h.choose('horizontal')
+    h.pointer(h.handle('left'), 'pointerdown', 100, 80)
+    h.pointer(document, 'pointerup', 140, 80)
+    expect(h.input.readOnly).toBe(true)
+    expect(h.values.left).toBe(27)
+    expect(h.draft.set).toHaveBeenCalledTimes(2)
+  })
+
+  it('allows keyboard precision with drag snap enabled and locks edits while comparing', () => {
+    const h = fixture()
+    h.choose('horizontal')
+    h.snap.value = '8'
+    const right = h.handle('right')
+    const key = (key: string, shiftKey = false) =>
+      right.dispatchEvent(new KeyboardEvent('keydown', { key, shiftKey, bubbles: true }))
+    expect(h.compare.disabled).toBe(true)
+    key('ArrowLeft')
+    expect(h.input.value).toBe('21')
+    key('ArrowRight', true)
+    expect(h.values.left).toBe(11)
+    h.compare.click()
+    expect(h.input.disabled).toBe(true)
+    expect(h.viewport.hidden).toBe(true)
+    expect(h.input.placeholder).toBe('不同數值')
+    key('Home')
+    h.form.requestSubmit()
+    expect(h.draft.apply).not.toHaveBeenCalled()
+    h.compare.click()
+    expect(h.viewport.hidden).toBe(false)
+    expect(h.input.value).toBe('11')
+    key('Home')
+    expect(h.values.left).toBe(0)
+    expect(h.values.right).toBe(0)
+  })
+
   it('shows mixed padding until entered and applies only the edited sides when submitted', () => {
     const h = fixture()
     h.choose('vertical')
@@ -143,6 +247,18 @@ describe('canvas padding controls', () => {
     expect(h.input.value).toBe('')
     h.choose('vertical')
     expect(h.input.readOnly).toBe(false)
+  })
+
+  it('reverts the gesture and reports a rejected final value', () => {
+    const h = fixture()
+    h.choose('horizontal')
+    h.pointer(h.handle('left'), 'pointerdown', 100, 80)
+    h.pointer(document, 'pointermove', 112, 80)
+    expect(h.values.right).toBe(24)
+    h.pointer(document, 'pointerup', 2000, 80)
+    expect(h.values).toEqual({ top: 10.5, right: 20, bottom: 16, left: 12 })
+    expect(h.form.querySelector('[role=status]')?.textContent).toContain('未能套用')
+    expect(h.draft.apply).not.toHaveBeenCalled()
   })
 
   it('previews separate sides in the iframe, preserves decimal and zero and commits once with a keyboard-accessible form', () => {

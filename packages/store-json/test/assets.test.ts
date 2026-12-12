@@ -13,6 +13,7 @@ describe('MemoryAssetStore', () => {
     const file = new File(['x'], 'x.png', { type: 'image/png' })
     const item = s.upload(file)
     expect(item.name).toBe('x.png')
+    expect(item.size).toBe(file.size)
     expect(s.list()).toHaveLength(1)
     expect(item.url.startsWith('blob:') || item.url.length > 0).toBe(true)
   })

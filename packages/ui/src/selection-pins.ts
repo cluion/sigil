@@ -9,6 +9,11 @@ export interface SelectionPinViewport {
   width: number | null
 }
 
+export interface SelectionBookmarkActions {
+  pinnedViewport(id: string): SelectionPinViewport | undefined
+  savePinAtViewport(id: string, viewport: SelectionPinViewport): boolean
+}
+
 export interface SelectionPinDetails {
   readonly savedAt: number
   readonly name?: string

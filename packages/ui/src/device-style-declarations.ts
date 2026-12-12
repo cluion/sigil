@@ -11,6 +11,7 @@ import {
 import { openComponentCssDialog } from './component-css-dialog.js'
 import {
   openDeviceDeclarationComparison,
+  type DeclarationComparisonLaunch,
   type DeclarationComparisonReturn,
   type DeclarationComparisonSession,
 } from './device-declaration-comparison.js'
@@ -25,6 +26,13 @@ import { openPastedStyleDialog } from './pasted-style-dialog.js'
 import { deviceLabel, updateDeviceStyle } from './style-device.js'
 import type { StyleFieldLocation } from './style-search.js'
 
+export interface StyleDeclarationSearchOrigin {
+  componentId: string
+  device: ResponsiveDevice
+  property: string
+  value: string
+}
+
 export function mountDeviceStyleDeclarations(
   context: HTMLElement,
   engine: Engine,
@@ -37,11 +45,12 @@ export function mountDeviceStyleDeclarations(
     i18n?: I18n
     canvasFrame?: HTMLIFrameElement
     onReveal?: (device: ResponsiveDevice, property: string) => void
+    onFindUsage?: (origin: StyleDeclarationSearchOrigin) => boolean
     comparison: DeclarationComparisonSession
     acceptsStyleDeclaration?(property: string, value: string): boolean
   },
 ) {
-  const { signal, i18n, onReveal, comparison } = options
+  const { signal, i18n, onReveal, onFindUsage, comparison } = options
   const doc = context.ownerDocument
   const details = doc.createElement('details')
   details.className = 'sigil-device-declarations'
@@ -133,9 +142,13 @@ export function mountDeviceStyleDeclarations(
     if (saved?.nodeId === node.id && saved.rootId === engine.getTree().id) return saved
   }
 
-  function openComparison(trigger: HTMLButtonElement, returnState?: DeclarationComparisonReturn) {
-    if (compare.hidden) return
-    openDeviceDeclarationComparison({
+  function openComparison(
+    trigger: HTMLButtonElement,
+    returnState?: DeclarationComparisonReturn,
+    launch?: DeclarationComparisonLaunch,
+  ) {
+    if (compare.hidden) return false
+    return openDeviceDeclarationComparison({
       engine,
       nodeId: node.id,
       device,
@@ -145,6 +158,7 @@ export function mountDeviceStyleDeclarations(
       findField,
       canvasFrame: options.canvasFrame,
       returnState,
+      launch,
       acceptsStyleDeclaration: options.acceptsStyleDeclaration,
       reveal:
         onReveal &&
@@ -347,7 +361,44 @@ export function mountDeviceStyleDeclarations(
         summary.focus({ preventScroll: true })
       })
       buttons.push(remove)
-      item.append(name, storedValue, remove)
+      const rowActions = doc.createElement('div')
+      rowActions.className = 'sigil-device-declaration-actions'
+      if (onFindUsage) {
+        const find = doc.createElement('button')
+        find.type = 'button'
+        find.dataset.declaration = property
+        find.dataset.action = 'find'
+        find.textContent = uiText(
+          i18n,
+          'style.declarations_find_layers',
+          english ? 'Find layers' : '查找圖層',
+        )
+        find.setAttribute(
+          'aria-label',
+          uiText(
+            i18n,
+            'style.declarations_find_property',
+            english ? 'Find layers declaring {property}' : '查找宣告 {property} 的圖層',
+          ).replace('{property}', () => property),
+        )
+        find.addEventListener('click', () => {
+          if (signal.aborted || engine.getSelection() !== node.id) return
+          const latest = findNode(engine.getTree(), node.id)
+          const value = latest && ownDeviceStyle(latest, device)?.[property]?.trim()
+          if (!value) return
+          if (!onFindUsage({ componentId: node.id, device, property, value })) {
+            feedback.textContent = uiText(
+              i18n,
+              'style.declarations_find_failed',
+              english ? 'The layer search could not be opened.' : '目前無法開啟圖層搜尋。',
+            )
+          }
+        })
+        buttons.push(find)
+        rowActions.append(find)
+      }
+      rowActions.append(remove)
+      item.append(name, storedValue, rowActions)
       return item
     })
     empty.hidden = !!rows.length
@@ -414,10 +465,32 @@ export function mountDeviceStyleDeclarations(
     ;(row ?? summary).focus({ preventScroll })
   }
 
+  function focusUsage(origin: StyleDeclarationSearchOrigin): boolean {
+    if (
+      signal.aborted ||
+      origin.componentId !== node.id ||
+      origin.device !== device ||
+      engine.getSelection() !== node.id ||
+      !details.isConnected ||
+      details.closest('[hidden],[inert]')
+    )
+      return false
+    details.open = true
+    render()
+    const find = [...list.querySelectorAll<HTMLButtonElement>('button[data-action="find"]')].find(
+      (button) => button.dataset.declaration === origin.property,
+    )
+    const target = find ?? summary
+    target.focus()
+    return doc.activeElement === target
+  }
+
   return {
     refresh,
     reveal,
+    focusUsage,
     clearStyles,
-    openComparison: (trigger: HTMLButtonElement) => openComparison(trigger, savedComparison()),
+    openComparison: (trigger: HTMLButtonElement, launch?: DeclarationComparisonLaunch) =>
+      openComparison(trigger, savedComparison(), launch),
   }
 }

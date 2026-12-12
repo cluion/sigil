@@ -117,6 +117,27 @@ describe('choosing style targets on the canvas', () => {
     expect(preset.apply()).toBe(1)
   })
 
+  it('uses exact authored class tokens and refreshes candidates when a target changes', () => {
+    const engine = setup()
+    engine.update('cta', { className: 'ticket featured' })
+    engine.update('title', { attributes: { class: 'ticket featured ticket' } })
+    engine.update('other', { className: 'ticket-extra featured' })
+    const brush = createStyleBrushModel(engine, copy, 'desktop')
+    brush.add('cta')
+    expect(brush.matchingClasses()).toEqual([
+      { name: 'ticket', candidates: ['title'] },
+      { name: 'featured', candidates: ['title', 'other'] },
+    ])
+    engine.update('other', { className: 'ticket' })
+    engine.update('title', { hiddenOn: ['desktop'] })
+    expect(brush.matchingClasses()).toEqual([
+      { name: 'ticket', candidates: ['other'] },
+      { name: 'featured', candidates: [] },
+    ])
+    engine.update('other', { style: { color: 'navy' } })
+    expect(brush.matchingClasses()[0]?.candidates).toEqual([])
+  })
+
   it('keeps picked targets when narrowing scope and projects the active device before applying', () => {
     const engine = setup()
     const brush = createStyleBrushModel(

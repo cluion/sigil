@@ -107,6 +107,7 @@ class SigilAssetController extends Controller
             'name' => $asset->name,
             'mimeType' => $asset->mime_type,
             'thumbUrl' => $url,
+            'size' => $asset->size,
         ];
     }
 }

@@ -2,8 +2,10 @@ import {
   createId,
   type ComponentNode,
   type I18n,
+  type ReactiveI18n,
   type ResponsiveDevice,
   type RichTextResolver,
+  type SigilDoc,
 } from '@cluion/sigil-core'
 import {
   documentTag,
@@ -16,6 +18,7 @@ import { deviceLabel } from './style-device.js'
 import { visibleSectionDevices } from './layer-section.js'
 import { attribute, targetDevices } from './link-destination.js'
 import { resolveLinkFragment } from './link-fragment.js'
+import { openPageLinkAuditPreview, type PageLinkAuditTarget } from './page-link-audit-preview.js'
 import { highlightSearchText, normalizeSearchText } from './search-excerpt.js'
 import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
 
@@ -23,7 +26,13 @@ import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
 export interface PageLinksPanelOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
-  onEdit?: (id: string) => void
+  onEdit?: (id: string, previewDevice?: ResponsiveDevice) => void
+  preview?: {
+    snapshot(): SigilDoc
+    device(): ResponsiveDevice
+    viewportWidth?(): number | null
+    canvasFrame?: HTMLIFrameElement
+  }
   view?: {
     open: boolean
     onlyIssues: boolean
@@ -223,6 +232,22 @@ export function indexPageLinks(root: ComponentNode, richText: PageLinksPanelOpti
 
 type PageLink = ReturnType<typeof indexPageLinks>['all'][number]
 
+function resolveAuditTarget(
+  link: PageLink,
+  href: string,
+  index: ReturnType<typeof indexPageLinks>,
+): PageLinkAuditTarget {
+  if (index.hasDocumentBase || href.includes(':~:')) return { kind: 'unconfirmed' }
+  const anchor = resolveLinkFragment(href, (id) => !!index.findTarget(id))
+  const destination = index.findTarget(anchor)
+  if (destination) {
+    if (destination.count > 1) return { kind: 'duplicate' }
+    return { kind: 'section', id: destination.componentId }
+  }
+  if (!anchor || anchor.toLowerCase() === 'top') return { kind: 'top' }
+  return { kind: link.status === 'unconfirmed' ? 'unconfirmed' : 'missing' }
+}
+
 function affectedDevices(link: PageLink): readonly ResponsiveDevice[] {
   if (link.unavailableOn) return link.unavailableOn
   if (link.status === 'unset' || link.status === 'missing' || link.status === 'duplicate')
@@ -336,6 +361,33 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
   const initialLimit = opts.view?.limit ?? PAGE_SIZE
   let limit = Number.isSafeInteger(initialLimit) ? Math.max(PAGE_SIZE, initialLimit) : PAGE_SIZE
   let onlyIssues = opts.view?.onlyIssues ?? false
+  let preview: ReturnType<typeof openPageLinkAuditPreview> | undefined
+
+  function openPreview(link: PageLink, trigger: HTMLButtonElement) {
+    if (!el.open || preview || !opts.preview) return
+    const current = opts.preview.snapshot()
+    if (current.root !== root) return
+    const available = results().index
+    const href = link.href.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '')
+    const canvasDevice = opts.preview.device()
+    const preferred = affectedDevice ?? canvasDevice
+    const device = link.devices.includes(preferred) ? preferred : (link.devices[0] ?? canvasDevice)
+    preview = openPageLinkAuditPreview({
+      trigger,
+      document: current,
+      source: { id: link.id, name: link.name, href },
+      target: resolveAuditTarget(link, href, available),
+      device,
+      viewportWidth:
+        device === canvasDevice ? (opts.preview.viewportWidth?.() ?? undefined) : undefined,
+      i18n: opts.i18n,
+      canvasFrame: opts.preview.canvasFrame,
+      onEdit: opts.onEdit && ((next) => opts.onEdit?.(link.id, next)),
+      onClose() {
+        preview = undefined
+      },
+    })
+  }
 
   function row(link: PageLink, position: number, terms: string[]) {
     const item = document.createElement('li')
@@ -388,6 +440,27 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
       entry.setAttribute('aria-describedby', description.join(' '))
     }
     item.append(entry)
+    if (opts.preview && /^[\t\n\f\r ]*#/.test(link.href)) {
+      const control = document.createElement('button')
+      const locale =
+        (opts.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
+        document.documentElement.lang
+      const english = /^en(?:-|$)/i.test(locale)
+      control.type = 'button'
+      control.className = 'sigil-btn sigil-page-link-preview'
+      control.dataset.pageLinkPreview = link.id
+      control.setAttribute('aria-haspopup', 'dialog')
+      control.textContent = t('preview_action', english ? 'Preview' : '預覽')
+      control.setAttribute(
+        'aria-label',
+        t('preview_link', english ? 'Preview link {name}' : '預覽連結 {name}').replace(
+          '{name}',
+          () => name,
+        ),
+      )
+      control.addEventListener('click', () => openPreview(link, control))
+      item.append(control)
+    }
     return item
   }
 
@@ -441,12 +514,21 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     )
     const active = document.activeElement as HTMLElement | null
     const focusedId = active && list.contains(active) ? active.dataset.pageLinkId : undefined
+    const focusedPreview =
+      active && list.contains(active) ? active.dataset.pageLinkPreview : undefined
     const start = append ? list.children.length : 0
     const rows = matches.slice(start, limit).map((link, i) => row(link, start + i, terms))
     if (append) list.append(...rows)
     else {
       list.replaceChildren(...rows)
       if (focusedId !== undefined) focusSource(focusedId, true)
+      if (focusedPreview !== undefined) {
+        const control = Array.from(
+          list.querySelectorAll<HTMLButtonElement>('[data-page-link-preview]'),
+        ).find((button) => button.dataset.pageLinkPreview === focusedPreview)
+        if (control) control.focus({ preventScroll: true })
+        else focusSource(focusedPreview, true)
+      }
     }
     empty.hidden = matches.length > 0
     empty.textContent = affectedDevice
@@ -508,6 +590,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     notice.textContent = ''
     keywords.clear()
     render()
+    preview?.refreshLocale()
   }
   function applyFilters() {
     limit = PAGE_SIZE
@@ -515,7 +598,14 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     notice.textContent = ''
     render()
   }
-  el.addEventListener('toggle', () => render(), { signal })
+  el.addEventListener(
+    'toggle',
+    () => {
+      if (!el.open) preview?.close(false)
+      render()
+    },
+    { signal },
+  )
   deviceFilter.addEventListener(
     'change',
     () => {
@@ -604,7 +694,9 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     }),
     refreshLocale,
     refresh(next: ComponentNode) {
-      if (root === next || signal.aborted) return
+      if (signal.aborted) return
+      preview?.close()
+      if (root === next) return
       root = next
       index = undefined
       keywords.clear()
@@ -627,6 +719,7 @@ export function createPageLinksPanel(root: ComponentNode, opts: PageLinksPanelOp
     },
     focusSource,
     destroy() {
+      preview?.close(false)
       events.abort()
       index = undefined
       keywords.clear()

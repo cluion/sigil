@@ -1006,9 +1006,10 @@ describe('Laravel HTTP AssetStore', () => {
   })
 
   it('validates the list and requests uncached same-origin JSON', async () => {
-    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json([asset]))
+    const weighted = { ...asset, id: 'asset-2', size: 1536 }
+    const request = vi.fn<typeof fetch>().mockResolvedValueOnce(json([asset, weighted]))
     const store = createHttpAssetStore({ csrfToken: 'csrf', fetch: request })
-    await expect(store.list()).resolves.toEqual([asset])
+    await expect(store.list()).resolves.toEqual([asset, weighted])
     expect(request).toHaveBeenCalledExactlyOnceWith('/sigil/assets', {
       credentials: 'same-origin',
       cache: 'no-store',
@@ -1050,6 +1051,8 @@ describe('Laravel HTTP AssetStore', () => {
     {},
     [{ ...asset, id: 1 }],
     [{ ...asset, name: 1 }],
+    [{ ...asset, size: '223' }],
+    [{ ...asset, size: -16 }],
     [{ ...asset, url: 'blob:https://example.com/temporary' }],
     [{ ...asset, url: 'data:image/png;base64,AAAA' }],
     [{ ...asset, url: 'javascript:alert(1)' }],

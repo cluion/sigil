@@ -43,6 +43,16 @@ describe('desktop component toolbar layout', () => {
     expect(store.get()).toBe('all')
   })
 
+  it('persists the adaptive layout and synchronizes it when another editor changes the preference', () => {
+    const first = open('workspace')
+    const second = open('workspace')
+    first.set('adaptive')
+    expect(second.get()).toBe('adaptive')
+    expect(open('workspace').get()).toBe('adaptive')
+    second.set('all')
+    expect(first.get()).toBe('all')
+  })
+
   it('keeps a usable session preference when storage is unavailable or disabled', () => {
     vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
       throw new Error('Storage blocked')

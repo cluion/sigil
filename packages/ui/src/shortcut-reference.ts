@@ -5,7 +5,7 @@ import {
   type I18n,
   type ReactiveI18n,
 } from '@cluion/sigil-core'
-import { shortcutWords } from './command-palette.js'
+import { shortcutWords, type CommandPaletteItem } from './command-palette.js'
 import { readCustomCommandShortcut, type createCommandShortcuts } from './command-shortcuts.js'
 import { downloadFile } from './download-file.js'
 import { subscribeLocale, uiText } from './i18n.js'
@@ -28,6 +28,8 @@ const labels = {
   count: ['{count} 項快捷鍵', '{count} shortcuts'],
   one: ['1 項快捷鍵', '1 shortcut'],
   none: ['找不到符合的快捷鍵。', 'No matching shortcuts.'],
+  run: ['執行', 'Run'],
+  run_command: ['執行「{command}」', 'Run {command}'],
   download: ['下載快捷鍵清單', 'Download shortcut list'],
   download_failed: [
     '無法下載快捷鍵清單，請再試一次。',
@@ -70,9 +72,11 @@ const labels = {
   focus_next_pane: ['焦點移至下一個面板', 'Focus the next editor pane'],
   focus_previous_pane: ['焦點移至上一個面板', 'Focus the previous editor pane'],
   zoom_in_canvas: ['放大編輯畫布', 'Zoom in on the editing canvas'],
+  quick_insert: ['在畫布快速插入區塊', 'Quick insert block on canvas'],
   zoom_out_canvas: ['縮小編輯畫布', 'Zoom out on the editing canvas'],
   zoom_reset_canvas: ['編輯畫布回到 100%', 'Reset editing canvas zoom to 100%'],
   strong: ['切換粗體', 'Toggle bold'],
+  quick_format: ['聚焦反白快捷格式', 'Focus quick formatting'],
   emphasis: ['切換斜體', 'Toggle italic'],
   link: ['編輯選取文字的連結', 'Edit link for selected text'],
   cancel_text: ['取消目前的行內文字編輯', 'Cancel inline text editing'],
@@ -97,10 +101,12 @@ const contextual = {
     ['layers_menu', 'shift+f10'],
     ['layers_select_siblings', 'mod+a'],
     ['zoom_in_canvas', '='],
+    ['quick_insert', '/'],
     ['zoom_out_canvas', '-'],
     ['zoom_reset_canvas', '0'],
   ],
   text: [
+    ['quick_format', 'alt+f10'],
     ['strong', 'mod+b'],
     ['emphasis', 'mod+i'],
     ['link', 'mod+k'],
@@ -125,6 +131,7 @@ type Area = keyof typeof contextual
 type Scope = 'all' | Area
 type KeyStyle = 'mac' | 'pc'
 type Entry = { id: string; label: string; keys: readonly string[] }
+type RunnableCommand = Pick<CommandPaletteItem, 'id' | 'disabled' | 'unavailableReason'>
 
 const areas: readonly Area[] = ['workspace', 'text', 'preview']
 const keyNames: Record<string, string> = {
@@ -221,7 +228,10 @@ const css = `
   border-block-end:1px solid var(--key-line);padding:7px 0;min-inline-size:0;}
 .sigil-shortcut-row dt {flex:1 1 13rem;min-inline-size:0;overflow-wrap:anywhere;}
 .sigil-shortcut-row dd {display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:0;}
+.sigil-shortcut-row .sigil-shortcut-prerequisite {display:block;color:var(--key-muted);}
+.sigil-shortcut-bindings {display:inline-flex;align-items:center;gap:3px;flex-wrap:wrap;}
 .sigil-shortcut-chord {display:inline-flex;align-items:center;gap:3px;white-space:nowrap;}
+.sigil-shortcut-dialog .sigil-shortcut-run {font-weight:600;}
 .sigil-shortcut-dialog kbd {display:inline-grid;place-items:center;box-sizing:border-box;
   min-inline-size:1.55em;block-size:1.7em;padding:0 .35em;border:1px solid var(--key-line);
   border-block-end-width:2px;border-radius:5px;background:var(--key-soft);color:var(--key-text);
@@ -238,6 +248,7 @@ const css = `
 .sigil-shortcut-actions {display:flex;gap:8px;flex-wrap:wrap;}
 @media (max-width:430px) {
   .sigil-shortcut-row dt {flex-basis:100%;}
+  .sigil-shortcut-row dd:has(.sigil-shortcut-run) {inline-size:100%;justify-content:space-between;}
   .sigil-shortcut-scopes {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%;}
 }
 `
@@ -247,6 +258,10 @@ export function openShortcutReference(opts: {
   trigger: HTMLElement
   i18n?: I18n
   commands(): readonly Pick<CommandDefinition, 'id' | 'label' | 'shortcut'>[]
+  workspaceActions?: {
+    items(): readonly RunnableCommand[]
+    run(id: string): void
+  }
   initialScope?: Scope
   initialCommandId?: string
   assignments?: Pick<
@@ -255,7 +270,7 @@ export function openShortcutReference(opts: {
   >
   onClose?(restoreFocus: boolean, assignmentMessage?: string): void
 }) {
-  const { mount, trigger, i18n, assignments } = opts
+  const { mount, trigger, i18n, assignments, workspaceActions } = opts
   const doc = mount.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-shortcut-dialog'
@@ -366,7 +381,7 @@ export function openShortcutReference(opts: {
     | undefined
   let listScroll = 0
   let notice: 'saved' | 'saved_session' | 'removed' | 'removed_session' | undefined
-  const editButtons = new Map<string, HTMLButtonElement>()
+  const rowActions = new Map<string, HTMLButtonElement>()
 
   function t(key: keyof typeof labels) {
     const locale =
@@ -416,15 +431,17 @@ export function openShortcutReference(opts: {
     }
   }
 
-  function renderRow(entry: Entry) {
+  function renderRow(entry: Entry, command?: RunnableCommand) {
     const row = doc.createElement('div')
     row.className = 'sigil-shortcut-row'
     const term = doc.createElement('dt')
     term.textContent = entry.label
     const values = doc.createElement('dd')
+    const bindings = doc.createElement('span')
+    bindings.className = 'sigil-shortcut-bindings'
     const style = platform.value as KeyStyle
     for (const shortcut of entry.keys) {
-      if (values.childNodes.length) values.append(' / ')
+      if (bindings.childNodes.length) bindings.append(' / ')
       const chord = doc.createElement('span')
       chord.className = 'sigil-shortcut-chord'
       keycaps(shortcut, style).forEach((text, index) => {
@@ -433,8 +450,9 @@ export function openShortcutReference(opts: {
         key.textContent = text
         chord.append(key)
       })
-      values.append(chord)
+      bindings.append(chord)
     }
+    if (bindings.childNodes.length) values.append(bindings)
     if (customizing) {
       if (!entry.keys.length) {
         const unassigned = doc.createElement('span')
@@ -455,8 +473,31 @@ export function openShortcutReference(opts: {
         renderEditor()
         recordInput.focus({ preventScroll: true })
       }
-      editButtons.set(entry.id, edit)
+      rowActions.set(entry.id, edit)
       values.append(edit)
+    } else if (command?.disabled && command.unavailableReason) {
+      const reason = doc.createElement('small')
+      reason.className = 'sigil-shortcut-prerequisite'
+      reason.textContent = command.unavailableReason
+      term.append(reason)
+    } else if (command && !command.disabled && workspaceActions) {
+      const run = doc.createElement('button')
+      run.type = 'button'
+      run.className = 'sigil-shortcut-run'
+      run.textContent = t('run')
+      run.setAttribute(
+        'aria-label',
+        t('run_command').replace('{command}', () => entry.label),
+      )
+      run.onclick = () => {
+        if (closed) return
+        const current = workspaceActions.items().find(({ id }) => id === entry.id)
+        if (!current || current.disabled) return render()
+        close()
+        workspaceActions.run(entry.id)
+      }
+      rowActions.set(entry.id, run)
+      values.append(run)
     }
     row.append(term, values)
     return row
@@ -517,8 +558,12 @@ export function openShortcutReference(opts: {
     }
     const sections: HTMLElement[] = []
     const matches = matcher()
-    const focused = [...editButtons].find(([, button]) => button === doc.activeElement)?.[0]
-    editButtons.clear()
+    const focused = [...rowActions].find(([, button]) => button === doc.activeElement)?.[0]
+    rowActions.clear()
+    const commands = new Map<string, RunnableCommand>()
+    if (!customizing && (scope === 'all' || scope === 'workspace')) {
+      for (const command of workspaceActions?.items() ?? []) commands.set(command.id, command)
+    }
     let count = 0
     displayed = []
     for (const area of areas) {
@@ -543,7 +588,11 @@ export function openShortcutReference(opts: {
       const heading = doc.createElement('h3')
       heading.textContent = t(area)
       const rows = doc.createElement('dl')
-      rows.append(...matched.map(renderRow))
+      rows.append(
+        ...matched.map((entry) =>
+          renderRow(entry, area === 'workspace' ? commands.get(entry.id) : undefined),
+        ),
+      )
       section.append(heading, rows)
       sections.push(section)
     }
@@ -554,7 +603,7 @@ export function openShortcutReference(opts: {
       sections.push(empty)
     }
     list.replaceChildren(...sections)
-    if (focused) (editButtons.get(focused) ?? input).focus({ preventScroll: true })
+    if (focused) (rowActions.get(focused) ?? input).focus({ preventScroll: true })
     found = count
     setCapture(capturing)
     if (draft) {
@@ -587,7 +636,7 @@ export function openShortcutReference(opts: {
     editor.hidden = true
     render()
     list.scrollTop = listScroll
-    ;(editButtons.get(id) ?? input).focus()
+    ;(rowActions.get(id) ?? input).focus()
   }
 
   function updateAssignment(key: string | undefined) {
@@ -752,12 +801,34 @@ export function openShortcutReference(opts: {
           ? remove.hidden
             ? cancel
             : remove
-          : ([...editButtons.values()].at(-1) ?? list)
+          : ([...rowActions.values()].at(-1) ?? list)
         if (event.target === (event.shiftKey ? first : last)) {
           event.preventDefault()
           ;(event.shiftKey ? last : first).focus({ preventScroll: true })
         }
         return
+      }
+      if (
+        !draft &&
+        !capturing &&
+        !event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === 'ArrowDown' || event.key === 'ArrowUp')
+      ) {
+        const actions = [...rowActions.values()]
+        const index = actions.indexOf(event.target as HTMLButtonElement)
+        const down = event.key === 'ArrowDown'
+        if (index >= 0 || (down && (event.target === input || event.target === list))) {
+          const next = index === 0 && !down ? input : actions[index + (down ? 1 : -1)]
+          if (next) {
+            event.preventDefault()
+            event.stopPropagation()
+            next.focus()
+            return
+          }
+        }
       }
       if (draft && assignments && event.target === recordInput) {
         event.preventDefault()

@@ -11,7 +11,13 @@ import {
   type RichTextResolver,
   type TypeRegistry,
 } from '@cluion/sigil-core'
-import { eventAgendaItemLabel, isEventAgendaList } from './event-agenda-fields.js'
+import {
+  agendaStartTime,
+  eventAgendaItemLabel,
+  findEventAgendaList,
+  isEventAgendaList,
+  readEventAgendaItem,
+} from './event-agenda-fields.js'
 import { findComponentPath } from './component-path.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { listItemContent } from './native-list.js'
@@ -51,6 +57,7 @@ interface ReorderDialogOptions {
   batch?: SiblingBatch
   albumPhoto?: { imageId: string; figureId: string }
   section?: { headingId: string; selectionId: string; keepSelection?: boolean }
+  agendaSelectionId?: string
   formFields?: {
     formId: string
     read(root: ComponentNode): ReadonlyMap<string, string> | undefined
@@ -69,6 +76,10 @@ const captions = {
   title: ['排列子元件', 'Reorder children'],
   form_title: ['排列欄位', 'Reorder form fields'],
   form_order: ['欄位順序', 'Field order'],
+  agenda_title: ['排列活動場次', 'Reorder sessions'],
+  agenda_order: ['場次順序', 'Session order'],
+  agenda_search: ['尋找時間或場次名稱', 'Find by time or session title'],
+  agenda_context: ['{name} · {count} 個場次', '{name} · {count} sessions'],
   form_search: ['搜尋欄位', 'Search fields'],
   form_fixed: ['固定位置', 'Fixed position'],
   form_lock_hint: [
@@ -145,10 +156,13 @@ const captions = {
   sort_by: ['排序依據', 'Sort by'],
   sort_key_name: ['圖層名稱', 'Layer name'],
   sort_key_content: ['內容摘要', 'Content summary'],
+  sort_key_time: ['場次開始時間', 'Session start time'],
   sort_ascending: ['名稱遞增', 'Name ascending'],
   sort_descending: ['名稱遞減', 'Name descending'],
   sort_content_ascending: ['內容遞增', 'Content ascending'],
   sort_content_descending: ['內容遞減', 'Content descending'],
+  sort_time_ascending: ['時間由早到晚', 'Earliest first'],
+  sort_time_descending: ['時間由晚到早', 'Latest first'],
   sort_selection: ['只排序已勾選的 {n} 項。', 'Sort the {n} selected items.'],
   sort_region: [
     '排序目前未鎖定區段的 {n} 項。',
@@ -156,6 +170,15 @@ const captions = {
   ],
   sorted: ['已依名稱排序 {n} 項。', 'Sorted {n} items by name.'],
   sorted_content: ['已依內容摘要預排 {n} 項。', 'Sorted {n} items by content summary.'],
+  sorted_time: ['已依開始時間預排 {n} 個場次。', 'Sorted {n} sessions by start time.'],
+  sort_time_skipped_one: [
+    '1 個場次的時間無法辨識，會留在原位。請使用 09:00 或 09:00–10:00 等格式。',
+    'One session has an unrecognized time and will stay in place. Use a format like 09:00 or 09:00–10:00.',
+  ],
+  sort_time_skipped: [
+    '{n} 個場次的時間無法辨識，會留在原位。請使用 09:00 或 09:00–10:00 等格式。',
+    '{n} sessions have unrecognized times and will stay in place. Use a format like 09:00 or 09:00–10:00.',
+  ],
   sorted_already: ['目前順序已符合。', 'The items are already in this order.'],
   first: ['移到開頭', 'Move to start'],
   to_position: ['移至第幾項', 'Move to position'],
@@ -217,6 +240,7 @@ ${reorderDragStyles}
 .sigil-reorder-dialog::backdrop { background:#0f172a70; }
 .sigil-reorder-dialog [hidden] { display:none; }
 .sigil-reorder-body { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; padding:16px; min-block-size:0; overflow:auto; }
+.sigil-reorder-agenda .sigil-reorder-body { grid-auto-rows:max-content; align-content:start; }
 .sigil-reorder-search input::placeholder { color:transparent; }
 .sigil-reorder-dialog :is(h2,p) { margin:0; overflow-wrap:anywhere; }
 .sigil-reorder-dialog h2 { font-size:1.125rem; line-height:1.3; }
@@ -313,7 +337,18 @@ ${reorderDragStyles}
 `
 
 export function openReorderDialog(opts: ReorderDialogOptions): () => void {
-  const { engine, id, i18n, richText, registry, albumPhoto, section, batch, formFields } = opts
+  const {
+    engine,
+    id,
+    i18n,
+    richText,
+    registry,
+    albumPhoto,
+    section,
+    batch,
+    formFields,
+    agendaSelectionId,
+  } = opts
   const doc = opts.trigger?.ownerDocument ?? document
   const trigger = opts.trigger ?? (doc.activeElement as HTMLElement | null)
   const origin = trigger?.closest<HTMLElement>('[role=tree],[role=toolbar]') ?? trigger
@@ -321,10 +356,15 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     (origin && !origin.isConnected) ||
     origin?.closest('[inert]') ||
     trigger?.closest('[inert]') ||
-    ((albumPhoto || batch || formFields || section?.keepSelection) &&
+    ((albumPhoto || batch || formFields || agendaSelectionId || section?.keepSelection) &&
       trigger?.closest('[hidden],.sigil-app[data-mode=preview],.sigil-sdk[data-preview]'))
   const anchorId =
-    batch?.anchorId ?? section?.selectionId ?? albumPhoto?.imageId ?? formFields?.formId ?? id
+    batch?.anchorId ??
+    section?.selectionId ??
+    albumPhoto?.imageId ??
+    formFields?.formId ??
+    agendaSelectionId ??
+    id
   const selectionId = section?.keepSelection ? engine.getSelection() : anchorId
   const blockedChild = (child: ComponentNode, parent: ComponentNode) =>
     batch ? !isTransferableSibling(parent, child) : !!child.locked
@@ -334,6 +374,16 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       ? readSectionReorderScope(root, section.headingId, section.selectionId, richText, registry)
       : readReorderScope(root, id, richText, registry)
     if (scope?.container.id !== id) return null
+    if (agendaSelectionId && !isEventAgendaList(scope.container)) return null
+    if (agendaSelectionId && agendaSelectionId !== id) {
+      const parent = findNode(root, agendaSelectionId)
+      if (
+        !parent ||
+        scope.parentId !== parent.id ||
+        findEventAgendaList(parent) !== scope.container
+      )
+        return null
+    }
     if (!formFields) {
       let contentVisibility: SummaryVisibility | undefined
       if (!section && !albumPhoto) {
@@ -428,6 +478,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   const { signal } = events
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-reorder-dialog'
+  dialog.classList.toggle('sigil-reorder-agenda', !!agendaSelectionId)
   dialog.classList.toggle('sigil-reorder-long', order.length > pageSize)
   dialog.classList.toggle('sigil-theme-dark', !!trigger?.closest('.sigil-theme-dark'))
   dialog.setAttribute('aria-modal', 'true')
@@ -546,6 +597,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   moves.append(...moveButtons, reverse)
   const sorting = doc.createElement('details')
   sorting.className = 'sigil-reorder-sort'
+  sorting.open = !!agendaSelectionId
   const sortSummary = doc.createElement('summary')
   const sortScope = doc.createElement('p')
   const sortField = doc.createElement('label')
@@ -553,17 +605,24 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   const sortBy = doc.createElement('select')
   const byName = doc.createElement('option')
   const byContent = doc.createElement('option')
+  const byTime = doc.createElement('option')
   byName.value = 'name'
   byContent.value = 'content'
-  sortBy.append(byName, byContent)
+  byTime.value = 'time'
+  sortBy.append(byName, byContent, byTime)
+  if (agendaSelectionId) sortBy.value = 'time'
+  const timeHint = doc.createElement('p')
+  timeHint.hidden = true
+  timeHint.id = prefix + '-time-hint'
+  sortBy.setAttribute('aria-describedby', timeHint.id)
   sortField.append(sortFieldCaption, sortBy)
   const sortActions = doc.createElement('div')
   sortActions.className = 'sigil-reorder-sort-actions'
   const ascending = button('sort_ascending', () => sortItems(1))
   const descending = button('sort_descending', () => sortItems(-1))
-  sortBy.addEventListener('change', labelSortButtons, { signal })
+  sortBy.addEventListener('change', refreshSortControls, { signal })
   sortActions.append(ascending, descending)
-  sorting.append(sortSummary, sortScope, sortField, sortActions)
+  sorting.append(sortSummary, sortScope, sortField, timeHint, sortActions)
   const exact = doc.createElement('div')
   exact.className = 'sigil-reorder-position'
   const exactLabel = doc.createElement('label')
@@ -626,6 +685,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
   const labels = new Map<string, string>()
   const rowDetails = new Map<string, string>()
   const contentTitles = new Map<string, string>()
+  const agendaTimes = new Map<string, number>()
   const searchKeys = new Map<string, string>()
   const photos = new Map<string, ReorderPhotoRow>()
   const thumbnails = new Map<string, HTMLElement>()
@@ -644,10 +704,16 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     labels.clear()
     rowDetails.clear()
     contentTitles.clear()
+    agendaTimes.clear()
     photos.clear()
     searchKeys.clear()
     const agenda = isEventAgendaList(scope.container)
     for (const child of scope.children) {
+      const item = agenda && !richText?.supports(child) ? readEventAgendaItem(child) : undefined
+      if (item && !richText?.supports(item.time)) {
+        const time = agendaStartTime(item.time.content ?? '')
+        if (time !== undefined) agendaTimes.set(child.id, time)
+      }
       const name =
         scope.formLabels?.get(child.id) ||
         (agenda && !richText?.supports(child) && eventAgendaItemLabel(child)) ||
@@ -679,9 +745,11 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
         if (content?.title) {
           contentTitles.set(child.id, content.title)
           detail =
-            normalizeSearchText(content.title) !== normalizeSearchText(name)
-              ? content.title
-              : content.detail
+            normalizeSearchText(content.title) === normalizeSearchText(item?.title.content || name)
+              ? content.detail
+              : content.title
+          if (item && normalizeSearchText(detail) === normalizeSearchText(item.time.content ?? ''))
+            detail = ''
           if (detail) rowDetails.set(child.id, detail)
         }
         searchKeys.set(child.id, normalizeSearchText([name, child.id, detail].join(' ')))
@@ -987,15 +1055,7 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     reverse.hidden = !multiple || marked.size < 2
     reverse.disabled = !selection || awaitingEnd || failure === 'stale'
     reverse.textContent = t(marked.size === 2 ? 'swap_selected' : 'reverse_selected')
-    const sortCount = selection ? (multiple ? marked.size : selection.max - selection.min + 1) : 0
-    sorting.hidden = sortCount < 2
-    sortBy.disabled = awaitingEnd || failure === 'stale'
-    ascending.disabled = descending.disabled = awaitingEnd || failure === 'stale'
-    if (!sorting.hidden)
-      sortScope.textContent = t(multiple ? 'sort_selection' : 'sort_region').replace(
-        '{n}',
-        String(sortCount),
-      )
+    refreshSortControls()
     exact.hidden = !multiple && order.length <= pageSize
     if (!exact.hidden) {
       position.disabled = failure === 'stale' || !selection || selection.min === selection.max
@@ -1114,7 +1174,9 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
             ? 'album_title'
             : formFields
               ? 'form_title'
-              : 'title',
+              : agendaSelectionId
+                ? 'agenda_title'
+                : 'title',
     )
     const containerName = selectionPathLabel(
       scope.container,
@@ -1124,13 +1186,29 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
     )
     context.textContent = formFields
       ? containerName
-      : t(section ? 'section_context' : photoList ? 'album_context' : 'context')
+      : t(
+          section
+            ? 'section_context'
+            : photoList
+              ? 'album_context'
+              : agendaSelectionId
+                ? 'agenda_context'
+                : 'context',
+        )
           .replace('{count}', String(order.length))
           .replace('{name}', () => containerName)
     list.setAttribute(
       'aria-label',
       t(
-        section ? 'section_order' : photoList ? 'album_order' : formFields ? 'form_order' : 'order',
+        section
+          ? 'section_order'
+          : photoList
+            ? 'album_order'
+            : formFields
+              ? 'form_order'
+              : agendaSelectionId
+                ? 'agenda_order'
+                : 'order',
       ),
     )
     searchCaption.textContent = t(
@@ -1140,19 +1218,28 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
           ? 'photo_search'
           : formFields
             ? 'form_search'
-            : 'search',
+            : agendaSelectionId
+              ? 'agenda_search'
+              : 'search',
     )
     search.placeholder = searchCaption.textContent
     showFrameRisk()
     for (const el of dialog.querySelectorAll<HTMLButtonElement>('button[data-caption]'))
       el.textContent = t(el.dataset.caption as Key)
-    sortField.hidden = !contentTitles.size
-    if (sortField.hidden) sortBy.value = 'name'
+    byTime.hidden = !isEventAgendaList(scope.container)
+    byContent.disabled = !contentTitles.size
+    sortField.hidden = !contentTitles.size && byTime.hidden
+    if (
+      sortField.hidden ||
+      (byTime.hidden && sortBy.value === 'time') ||
+      (byContent.disabled && sortBy.value === 'content')
+    )
+      sortBy.value = 'name'
     sortSummary.textContent = t(sortField.hidden ? 'sort_name' : 'sort_items')
     sortFieldCaption.textContent = t('sort_by')
     byName.textContent = t('sort_key_name')
     byContent.textContent = t('sort_key_content')
-    labelSortButtons()
+    byTime.textContent = t('sort_key_time')
     undoOrder.title = t('undo_order')
     redoOrder.title = t('redo_order')
     undoOrder.setAttribute('aria-label', undoOrder.title)
@@ -1188,14 +1275,48 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
       .replace('{n}', String(marked.size))
       .replace('{name}', () => labels.get(selected)!)
   }
-  function labelSortButtons() {
+  function sortableItems() {
+    if (!selection) return []
+    return multiple ? [...marked] : order.slice(selection.min, selection.max + 1)
+  }
+  function refreshSortControls() {
+    const items = sortableItems()
+    const time = sortBy.value === 'time'
     const content = sortBy.value === 'content'
-    ascending.textContent = t(content ? 'sort_content_ascending' : 'sort_ascending')
-    descending.textContent = t(content ? 'sort_content_descending' : 'sort_descending')
+    const skipped = time ? items.filter((id) => !agendaTimes.has(id)).length : 0
+    sorting.hidden = items.length < 2
+    sortBy.disabled = awaitingEnd || failure === 'stale'
+    ascending.disabled = descending.disabled = sortBy.disabled || items.length - skipped < 2
+    ascending.textContent = t(
+      time ? 'sort_time_ascending' : content ? 'sort_content_ascending' : 'sort_ascending',
+    )
+    descending.textContent = t(
+      time ? 'sort_time_descending' : content ? 'sort_content_descending' : 'sort_descending',
+    )
+    sortScope.textContent = t(multiple ? 'sort_selection' : 'sort_region').replace(
+      '{n}',
+      String(items.length),
+    )
+    timeHint.hidden = skipped === 0
+    timeHint.textContent = skipped
+      ? t(skipped === 1 ? 'sort_time_skipped_one' : 'sort_time_skipped').replace(
+          '{n}',
+          String(skipped),
+        )
+      : ''
   }
   function sortItems(direction: 1 | -1) {
     if (sorting.hidden || awaitingEnd || composing || !refresh() || !selection) return
-    const chosen = multiple ? marked : new Set(order.slice(selection.min, selection.max + 1))
+    const items = sortableItems()
+    if (sortBy.value === 'time') {
+      const chosen = new Set(items.filter((id) => agendaTimes.has(id)))
+      const next = moveReorderSelection(order, chosen, locked, {
+        compare: (a, b) => direction * (agendaTimes.get(a)! - agendaTimes.get(b)!),
+      })
+      announceSorted(next, 'sorted_time', chosen.size)
+      return
+    }
+    const chosen = new Set(items)
     let collator: Intl.Collator
     try {
       collator = new Intl.Collator(locale() || undefined, { numeric: true, sensitivity: 'base' })
@@ -1214,13 +1335,18 @@ export function openReorderDialog(opts: ReorderDialogOptions): () => void {
         return direction * collator.compare(first, second)
       },
     })
+    announceSorted(next, sortContent ? 'sorted_content' : 'sorted', chosen.size)
+  }
+  function announceSorted(
+    next: string[] | undefined,
+    result: 'sorted' | 'sorted_content' | 'sorted_time',
+    count: number,
+  ) {
     if (next) {
       stageOrder(next)
       list.focus({ preventScroll: true })
-      live.textContent = t(sortContent ? 'sorted_content' : 'sorted').replace(
-        '{n}',
-        String(chosen.size),
-      )
+      if (agendaSelectionId) list.scrollIntoView({ block: 'nearest' })
+      live.textContent = t(result).replace('{n}', String(count))
     } else live.textContent = t('sorted_already')
   }
   function stageOrder(next: string[]) {

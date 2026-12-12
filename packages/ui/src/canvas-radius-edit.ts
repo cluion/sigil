@@ -1,5 +1,6 @@
 import type { Engine, ResponsiveDevice } from '@cluion/sigil-core'
 import { createLayoutStylePreview } from './canvas-layout-preview.js'
+import { createRadiusGrips } from './canvas-radius-grips.js'
 import {
   createCanvasAppearanceControls,
   type AppearanceControlsOptions,
@@ -13,7 +14,7 @@ const radiusScopes = {
   'border-bottom-right-radius': ['右下角', 'Bottom right'],
   'border-bottom-left-radius': ['左下角', 'Bottom left'],
 } as const
-type RadiusScope = keyof typeof radiusScopes
+export type RadiusScope = keyof typeof radiusScopes
 const radiusProperties = Object.keys(radiusScopes) as RadiusScope[]
 const probes = Object.fromEntries(
   radiusProperties.map((property) => [property, ['1px', '2px']]),
@@ -94,12 +95,23 @@ export function createCanvasRadiusDraft(
     kind: 'radius' as const,
     value(property: RadiusScope) {
       return (
-        pending[property] ||
+        ((property !== borderRadius || !cornerProperties.some((corner) => pending[corner])) &&
+          pending[property]) ||
         element.ownerDocument.defaultView!.getComputedStyle(element).getPropertyValue(property) ||
         '0px'
       )
     },
     changed: () => Object.keys(pending).length > 0,
+    accepts: allowed,
+    checkpoint() {
+      // An all-corners drag can replace both the shorthand and several corner overrides.
+      const saved = { ...pending }
+      return () => {
+        if (!preview.valid() || preview.comparison.showingOriginal || usingInherited) return
+        pending = { ...saved }
+        preview.show(pending)
+      }
+    },
     protected: (property: RadiusScope) => preview.protectedProperties.has(property),
     canInherit: () => preview.canInheritScope(),
     comparison: preview.comparison,
@@ -166,13 +178,26 @@ const labels = {
   inheritFailed: ['目前無法預覽沿用上層。', 'The inherited radius could not be previewed.'],
 } as const
 
-export function createCanvasRadiusControls(options: AppearanceControlsOptions<RadiusScope>) {
+export function createCanvasRadiusControls(
+  options: AppearanceControlsOptions<RadiusScope> & {
+    iframe: HTMLIFrameElement
+    target: HTMLElement
+    draft: NonNullable<ReturnType<typeof createCanvasRadiusDraft>>
+  },
+) {
   return createCanvasAppearanceControls({
     ...options,
     name: 'radius',
     primary: borderRadius,
     scopes: radiusScopes,
     labels,
+    feedback: (choose, selectScope) =>
+      createRadiusGrips({
+        ...options,
+        labels: radiusScopes,
+        choose: (value) => choose(value, { keepFocus: true }),
+        selectScope,
+      }),
     presets: ['0px', '8px', '16px', '24px', '50%'].map((value) => ({ value })),
   })
 }

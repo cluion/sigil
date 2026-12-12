@@ -510,6 +510,101 @@ for (const studio of [true, false]) {
     await expect(spacing).toBeVisible()
     expect(errors).toEqual([])
   })
+
+  test(`${studio ? 'Studio' : 'SDK'} 精簡元件工具列會依寬度保留快捷操作`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const errors = studio ? await openSchedule(page) : await prepareDemo(page)
+    if (!studio)
+      await page.goto('/fixtures/viewport-sdk.html?sections&panel-width-scope=adaptive-tools')
+    const t = (zh: string, en: string) => (studio ? zh : en)
+    const bar = page.getByRole('toolbar', { name: t('元件操作', 'Component actions'), exact: true })
+    const button = (zh: string, en: string) =>
+      bar.getByRole('button', { name: t(zh, en), exact: true })
+    async function selectComponent() {
+      if (studio) await page.getByRole('treeitem', { name: '報名時間', exact: true }).press('Enter')
+      else
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('reserve-0'),
+        )
+      await expect(bar).toBeVisible()
+    }
+    await selectComponent()
+    const toggle = button('精簡元件工具列', 'Simplify component toolbar')
+    const manage = button('固定元件操作', 'Pin component actions')
+    const more = button('更多元件操作', 'More component actions')
+    const opacity = button('調整不透明度', 'Adjust opacity')
+    const spacing = button('調整文字間距', 'Adjust text spacing')
+    const commands = bar.locator('.sigil-selection-commands')
+    const visibleActions = commands.locator('button:visible')
+    const rowCount = () =>
+      visibleActions.evaluateAll(
+        (actions) =>
+          new Set(actions.map((item) => Math.round(item.getBoundingClientRect().top))).size,
+      )
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    const fullCount = await visibleActions.count()
+    await toggle.press('Enter')
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect(bar).toHaveAttribute('data-adaptive-actions', '')
+    await expect.poll(rowCount).toBe(1)
+    const wideCount = await visibleActions.count()
+    expect(wideCount).toBeLessThan(fullCount)
+
+    await manage.press('Enter')
+    const settings = page.getByRole('dialog', { name: t('固定元件操作', 'Pin component actions') })
+    await expect(
+      settings.getByRole('combobox', { name: t('桌面工具列版面', 'Desktop toolbar layout') }),
+    ).toHaveValue('adaptive')
+    await settings.getByRole('searchbox').fill(t('不透明度', 'opacity'))
+    await settings
+      .getByRole('button', { name: t('調整不透明度', 'Adjust opacity'), exact: true })
+      .press('Enter')
+    await settings.getByRole('button', { name: t('完成', 'Done'), exact: true }).press('Enter')
+    await expect(opacity).toBeVisible()
+    await expect(opacity).toHaveAttribute('data-toolbar-pinned', '')
+
+    await more.press('Enter')
+    const search = bar.getByRole('searchbox', {
+      name: t('搜尋元件操作', 'Search component actions'),
+    })
+    await search.fill('letter-spacing')
+    await expect(spacing).toBeVisible()
+    await page.setViewportSize({ width: 1180, height: 900 })
+    await expect(bar).toHaveAttribute('data-adaptive-actions', '')
+    await expect(search).toHaveValue('letter-spacing')
+    await expect(search).toBeFocused()
+    await expect(spacing).toBeVisible()
+    await search.press('Escape')
+    await expect(more).toBeFocused()
+    await expect.poll(rowCount).toBe(1)
+    await expect.poll(() => visibleActions.count()).toBeLessThan(wideCount)
+    await expect(opacity).toBeVisible()
+    if (studio && info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('adaptive-component-toolbar.png'),
+        animations: 'disabled',
+      })
+    await page.setViewportSize({ width: 320, height: 760 })
+    await expect(toggle).toBeHidden()
+    await expect(more).toBeVisible()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await expect(bar).toHaveAttribute('data-adaptive-actions', '')
+    await expect(visibleActions).toHaveCount(wideCount)
+
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await selectComponent()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true')
+    await expect(opacity).toBeVisible()
+    await toggle.press('Enter')
+    await expect(toggle).toBeFocused()
+    await expect(toggle).toHaveAttribute('aria-pressed', 'false')
+    await expect(bar).not.toHaveAttribute('data-adaptive-actions')
+    await expect(spacing).toBeVisible()
+    expect(errors).toEqual([])
+  })
 }
 
 async function atFrameTop(item: Locator, pixels: number) {
@@ -1017,6 +1112,8 @@ test.describe('320px 圖片工具列', () => {
     await expect(back).toHaveAttribute('aria-expanded', 'true')
     await expect(bar.getByRole('button', { name: '編輯圖片描述', exact: true })).toBeFocused()
     await page.keyboard.press('ArrowRight')
+    await expect(bar.getByRole('button', { name: '編輯 CSS 類別', exact: true })).toBeFocused()
+    await page.keyboard.press('ArrowRight')
     await expect(move).toBeFocused()
     await expect(bar.getByRole('button', { name: '複製元件', exact: true })).toBeVisible()
     await expect(bar.getByRole('button', { name: '刪除元件', exact: true })).toBeVisible()
@@ -1258,8 +1355,9 @@ for (const viewport of [
       const history = top('編輯歷程')
       await activate(history)
       const log = page.getByRole('dialog', { name: '編輯歷程', exact: true })
-      await expect(log.getByRole('option')).toHaveCount(2)
-      const historyLabels = await log.getByRole('option').allTextContents()
+      const steps = log.getByRole('listbox', { name: '歷程步驟' }).getByRole('option')
+      await expect(steps).toHaveCount(2)
+      const historyLabels = await steps.allTextContents()
       await page.keyboard.press('Escape')
       if (touch) await more.tap()
       await activate(top('復原'))

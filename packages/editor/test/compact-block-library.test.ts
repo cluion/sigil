@@ -21,7 +21,7 @@ function setup() {
     },
   })
   const handle = createCompactBlockLibrary({ panels, blocksBox, i18n })
-  const toggle = blocksBox.firstElementChild as HTMLButtonElement
+  const toggle = handle.button
   return { panels, blocksBox, search, item, i18n, handle, toggle }
 }
 
@@ -59,6 +59,27 @@ it('expands only in compact mode, keeps the current controls and restores the sp
   handle.destroy()
   expect(toggle.isConnected).toBe(false)
   expect(blocksBox.hasAttribute('id')).toBe(false)
+})
+
+it('only covers the canvas for an expanded, visible visual library', () => {
+  const { blocksBox, handle, toggle } = setup()
+  const list = document.createElement('div')
+  list.className = 'sigil-blocks-list'
+  blocksBox.append(list)
+  handle.setCompact(true)
+  toggle.click()
+  expect(handle.coversCanvas()).toBe(false)
+  list.toggleAttribute('data-illustrated', true)
+  expect(handle.coversCanvas()).toBe(true)
+  blocksBox.hidden = true
+  expect(handle.coversCanvas()).toBe(false)
+  blocksBox.hidden = false
+  list.toggleAttribute('data-illustrated', false)
+  list.toggleAttribute('data-gallery', true)
+  expect(handle.coversCanvas()).toBe(true)
+  toggle.click()
+  expect(handle.coversCanvas()).toBe(false)
+  handle.destroy()
 })
 
 it('lets search text, IME, placement and menus consume Escape before collapsing from a block', () => {

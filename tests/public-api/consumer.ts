@@ -57,6 +57,7 @@ import {
 } from '@cluion/sigil-core'
 import {
   collectPageImages,
+  collectPageOverview,
   getTemplateSource,
   type PageImage,
   createBlocksPanel,
@@ -67,12 +68,15 @@ import {
   createInspector,
   insertPhotoAlbum,
   createLayersPanel,
+  createIncomingPageLinkFinder,
+  type IncomingPageLink,
   createPageLinksPanel,
   createContentsHealthPanel,
   openContentsHealthDialog,
   scanTableOfContents,
   createPropsPanel,
   createSelectionPath,
+  createSettingsCanvasPeek,
   createTemplateLibraryController,
   openMediaPicker,
   openHeadingLevelDialog,
@@ -124,7 +128,10 @@ import {
   type CanvasHandle,
   componentDisplayName,
   type ComponentDisplayNameOptions,
+  type CanvasLayerMatches,
   type CanvasSelectionCommands,
+  type CanvasStyleAction,
+  type CanvasStyleTools,
   type CanvasViewportMethods,
   type LayerClipboard,
   type LayerClipboardSnapshot,
@@ -583,6 +590,9 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
     },
   }
   openPageColorDialog(colorOptions).close()
+  const overview = collectPageOverview(engine.getTree(), 'desktop', richTextResolver)
+  const usage: number | undefined = overview.colors[0]?.declarations
+  void [usage, overview.headings.length]
   const closeMedia = openMediaPicker({
     onInsertGallery(photos: readonly MediaAlbumPhoto[]) {
       return photos.every(
@@ -681,6 +691,9 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
   mount.append(links.el)
   links.refreshLocale()
   links.destroy()
+  const incomingLinks: IncomingPageLink[] =
+    createIncomingPageLinkFinder(doc)?.(engine.toJSON()) ?? []
+  void incomingLinks
   const tableReaderCss: string = DATA_TABLE_READER_CSS
   void tableReaderCss
   const schedule = blockDataTable({
@@ -772,9 +785,14 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
     registry: createCommandRegistry(),
     context: () => context,
   }
+  let captureVisit: SelectionPathOptions['captureVisit'] = undefined
   const pathOptions: SelectionPathOptions = {
     compact: false,
     onActivate: () => canvas.revealSelection?.(),
+    captureVisit: (id) => captureVisit?.(id),
+    onNavigate(_id, _heading, restore) {
+      if (!restore?.()) canvas.revealSelection?.()
+    },
   }
   const selectionPath: SelectionPathHandle = createSelectionPath(engine, mount, pathOptions)
   const displayOptions: ComponentDisplayNameOptions = { root: true, richText: richText.resolver }
@@ -827,10 +845,28 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
       void dirty
     },
   })
+  captureVisit = canvas.captureSelectionVisit
   canvas.setLayerSelection(layers.canvasSelection)
+  const layerMatches: CanvasLayerMatches = {
+    eligible: new Set(['card']),
+    excluded: new Set(),
+    toggle() {},
+    selectOnly() {},
+    hover() {},
+    finish() {},
+  }
+  canvas.setLayerMatches?.(layerMatches)
+  canvas.setLayerMatches?.(null)
   canvas.openPreviewSections(document.createElement('button'))
   const frame: HTMLIFrameElement = canvas.iframe
+  const canvasStyleTools: CanvasStyleTools | undefined = canvas.styleTools
+  const styleAction: CanvasStyleAction = 'adjust-radius'
+  canvasStyleTools?.inspect('card', 'desktop')?.available(styleAction)
+  const peek = createSettingsCanvasPeek({ engine, fields: mount, scroller: () => mount })
+  if (peek.start()) peek.take()?.(mount, true)
+  peek.destroy()
   const inspector = createInspector(engine, mount, {
+    canvasStyleTools,
     stylePresetStorageKey: 'studio-styles',
     acceptsGalleryCaption: options.acceptsGalleryCaption,
     validateGalleryDocument: options.validateGalleryDocument,
@@ -848,6 +884,7 @@ export function composePublicAPIs(mount: HTMLElement, sanitize: SanitizeFn): voi
   })
   if (inspector.canAddAlbumPhotos?.()) inspector.addAlbumPhotos?.(mount)
   createPropsPanel(engine, mount, {
+    canvasStyleTools,
     stylePresetStorageKey: false,
     acceptsGalleryCaption: options.acceptsGalleryCaption,
     validateGalleryDocument: options.validateGalleryDocument,

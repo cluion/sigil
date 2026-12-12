@@ -399,15 +399,27 @@ export function replaceReviewedPageText(
   replacements: ReadonlyMap<PageTextMatch, string>,
   options: PageTextSearchOptions = {},
 ): number {
-  if (!query || !replacements.size) return 0
+  const root = engine.getTree()
+  const updates = planReviewedPageText(root, query, replacements, options)
+  if (!updates || engine.getTree() !== root) return 0
+  commitTexts(engine, updates)
+  return replacements.size
+}
+
+export function planReviewedPageText(
+  root: ComponentNode,
+  query: string,
+  replacements: ReadonlyMap<PageTextMatch, string>,
+  options: PageTextSearchOptions,
+): ReadonlyMap<string, string> | undefined {
+  if (!query || !replacements.size) return
   const picked = new Map<string, Map<number, { match: PageTextMatch; text: string }>>()
   for (const [match, text] of replacements) {
     let positions = picked.get(match.nodeId)
     if (!positions) picked.set(match.nodeId, (positions = new Map()))
-    if (positions.has(match.start) || match.locked) return 0
+    if (positions.has(match.start) || match.locked) return
     positions.set(match.start, { match, text })
   }
-  const root = engine.getTree()
   const matchesIn = createLiteralMatcher(query, options)
   const updates = new Map<string, string>()
   let count = 0
@@ -431,9 +443,7 @@ export function replaceReviewedPageText(
     count += found
     return count === replacements.size
   })
-  if (count !== replacements.size || engine.getTree() !== root) return 0
-  commitTexts(engine, updates)
-  return count
+  if (count === replacements.size) return updates
 }
 
 function commitTexts(engine: Engine, updates: ReadonlyMap<string, string>): void {

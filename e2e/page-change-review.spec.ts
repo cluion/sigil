@@ -87,6 +87,7 @@ for (const touch of [false, true]) {
       await use(button(review, 'Preview before and after'))
       const tablet = button(review, 'Tablet')
       const sync = button(review, 'Sync scrolling')
+      const versions = review.getByRole('group', { name: 'Preview version', exact: true })
       const widthTrigger = review.getByRole('button', { name: /^Preview width \(/ })
       const widthDialog = page.getByRole('dialog', { name: 'Preview width', exact: true })
       async function setWidth(value: string) {
@@ -121,13 +122,15 @@ for (const touch of [false, true]) {
       await expect(
         review.getByText('The other preview has no matching reading position.'),
       ).toBeHidden()
-      for (const frame of [
-        review.frameLocator('iframe').first(),
-        review.frameLocator('iframe').last(),
-      ])
+      for (const [index, name] of ['Source step', 'Current draft'].entries()) {
+        if (touch) await use(button(versions, name))
         await expect(
-          frame.locator('[data-sigil-preview-focus="outlined"][data-sigil-id="session-1"]'),
+          review
+            .frameLocator('iframe')
+            .nth(index)
+            .locator('[data-sigil-preview-focus="outlined"][data-sigil-id="session-1"]'),
         ).toBeVisible()
+      }
       if (touch && info.project.name === 'chromium')
         await page.screenshot({
           path: info.outputPath('review-next-change-320.png'),
@@ -157,8 +160,10 @@ for (const touch of [false, true]) {
       })
       const result = resultPane.frameLocator('iframe')
       const resultEvening = result.locator('[data-sigil-id="session-1"]')
+      if (touch) await use(button(versions, 'Current draft'))
       await expect(original.getByText('Morning draft', { exact: true })).toBeVisible()
       await expect(original.locator('[data-sigil-id="session-1"]')).toHaveCSS('font-size', '37px')
+      if (touch) await use(button(versions, 'After restoring selected fields'))
       await expect(result.getByText('Morning session', { exact: true })).toBeVisible()
       await expect(resultEvening).toHaveText('Evening draft')
       await expect(resultEvening).toHaveCSS('font-size', originalSize)
@@ -266,6 +271,9 @@ test('the SDK can filter changes, refresh a stale comparison and restore selecte
   const back = review.getByRole('button', { name: 'Back to field changes', exact: true })
   const saved = review.getByRole('region', { name: 'Reference version', exact: true })
   const current = review.getByRole('region', { name: 'Current draft', exact: true })
+  const versions = review.getByRole('group', { name: 'Preview version', exact: true })
+  const originalVersion = versions.getByRole('button', { name: 'Reference version', exact: true })
+  const currentVersion = versions.getByRole('button', { name: 'Current draft', exact: true })
   await expect(search).toBeFocused()
   await filter.selectOption('added')
   await expect(rows).toHaveCount(30)
@@ -291,9 +299,12 @@ test('the SDK can filter changes, refresh a stale comparison and restore selecte
   await expect(rows.first()).toContainText('Removed')
   await rows.first().getByRole('button').press('Enter')
   await preview.press('Enter')
+  await originalVersion.press('Enter')
+  await expect(current).toBeHidden()
   await expect(
     saved.frameLocator('iframe').locator('[data-sigil-preview-focus="outlined"]'),
   ).toHaveText('Reserve a place')
+  await currentVersion.press('Enter')
   await expect(
     current.getByText('This version omits the component. The preview shows its container.'),
   ).toBeVisible()
@@ -326,14 +337,27 @@ test('the SDK can filter changes, refresh a stale comparison and restore selecte
   const currentHeading = current
     .frameLocator('iframe')
     .locator('[data-sigil-preview-focus="outlined"]')
+  await originalVersion.press('Enter')
   await expect(savedHeading).toHaveText('Evening session')
-  await expect(currentHeading).toHaveText('Evening session update')
   await review.getByRole('button', { name: 'Mobile', exact: true }).press('Enter')
   await expect(saved.locator('iframe')).toHaveCSS('width', '375px')
-  await expect(current.locator('iframe')).toHaveCSS('width', '375px')
   await expect(savedHeading).toBeInViewport()
+  await currentVersion.press('Enter')
+  await expect(currentHeading).toHaveText('Evening session update')
+  await expect(current.locator('iframe')).toHaveCSS('width', '375px')
   await expect(currentHeading).toBeInViewport()
   await expect(currentHeading).toHaveCSS('color', 'rgb(29, 78, 216)')
+  await page.setViewportSize({ width: 1200, height: 760 })
+  await expect(versions).toBeHidden()
+  await expect(savedHeading).toBeVisible()
+  await expect(currentHeading).toBeVisible()
+  await expect(current.getByRole('region')).toBeFocused()
+  await saved.getByRole('region').focus()
+  await page.setViewportSize({ width: 360, height: 760 })
+  await expect(originalVersion).toHaveAttribute('aria-pressed', 'true')
+  await expect(saved.getByRole('region')).toBeFocused()
+  await expect(current).toBeHidden()
+  await currentVersion.press('Enter')
   if (info.project.name === 'chromium')
     await info.attach('before-after-draft-360', {
       body: await page.screenshot({ animations: 'disabled' }),

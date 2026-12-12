@@ -53,6 +53,7 @@ export class MemoryAssetStore implements AssetStore {
       name: file.name,
       mimeType: file.type || undefined,
       thumbUrl: url,
+      size: file.size,
     }
     this.items = [item, ...this.items]
     return item

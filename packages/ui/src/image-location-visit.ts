@@ -57,6 +57,7 @@ export function createImageLocationVisit(
       location: PageImageLocation,
       url: string,
       preferredDevice: ResponsiveDevice,
+      exactDevice?: boolean,
     ):
       | { device: ResponsiveDevice; locate(focusToolbar: boolean, width?: number | null): boolean }
       | undefined
@@ -129,8 +130,15 @@ export function createImageLocationVisit(
     for (let index = session.index + delta; index >= 0 && index < sequence.length; index += delta) {
       const entry = sequence[index]!
       const location = locations.get(entry.componentId)
+      if (session.point.device && !location?.displayOn?.includes(session.point.device)) continue
       const destination =
-        location && options.prepareLocation(location, session.url, session.preferredDevice)
+        location &&
+        options.prepareLocation(
+          location,
+          session.url,
+          session.point.device ?? session.preferredDevice,
+          session.point.device !== undefined,
+        )
       if (destination) return { index, entry, destination }
     }
   }
@@ -148,10 +156,12 @@ export function createImageLocationVisit(
     previous.setAttribute('aria-disabled', String(!candidate(session, -1)))
     next.setAttribute('aria-disabled', String(!candidate(session, 1)))
     const current = liveLocations(session).get(session.id)
+    const device = session.point.device
+    const available = current && (!device || current.displayOn?.includes(device))
     const position = t('position')
       .replace('{position}', String(session.index + 1))
       .replace('{total}', String(count))
-    const message = [position, current?.label || current?.alt, current ? '' : t('unavailable')]
+    const message = [position, current?.label || current?.alt, available ? '' : t('unavailable')]
       .filter(Boolean)
       .join(' · ')
     if (status.textContent !== message) status.textContent = message

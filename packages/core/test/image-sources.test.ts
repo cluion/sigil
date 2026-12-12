@@ -77,7 +77,7 @@ it('applies reviewed sources atomically and restores their attributes in one his
   expect(engine.getTree()).toBe(updated)
 })
 
-it('swaps a default and mobile source together without changing descriptions or styles', () => {
+it('swaps a default and mobile source with optional focus on the two images in one history step', () => {
   const engine = createEngine({
     doc: {
       version: 1,
@@ -147,6 +147,48 @@ it('swaps a default and mobile source together without changing descriptions or 
   expect(engine.canUndo()).toBe(false)
   engine.redo()
   expect(engine.getTree()).toBe(after)
+
+  engine.undo()
+  const swap = engine.swapImageSourcesWithFocus!
+  for (const [id, x] of [
+    ['phone', 70],
+    ['fixed', 70],
+    ['detail', 101],
+  ] as const) {
+    expect(
+      swap(before, hero, phone, {
+        device: 'mobile',
+        positions: new Map([
+          ['hero', { x: 80, y: 50 }],
+          [id, { x, y: 35 }],
+        ]),
+      }),
+    ).toBe(false)
+    expect(engine.getTree()).toBe(before)
+    expect(engine.canUndo()).toBe(false)
+  }
+  const positions = new Map([
+    ['hero', { x: 80, y: 50 }],
+    ['detail', { x: 15, y: 35 }],
+  ])
+  expect(swap(before, hero, phone, { device: 'mobile', positions })).toBe(true)
+  const withFocus = engine.getTree()
+  expect(findNode(withFocus, 'hero')).toMatchObject({
+    attributes: { SRC: '/detail.webp', alt: 'Press on display' },
+    style: { 'object-position': '25% 50%' },
+    responsiveStyles: { mobile: { 'object-position': '80% 50%' } },
+  })
+  expect(findNode(withFocus, 'detail')).toMatchObject({
+    attributes: { src: '/wide.webp', alt: 'Ink detail' },
+    responsiveStyles: { mobile: { 'object-position': '15% 35%' } },
+  })
+  expect(findNode(withFocus, 'phone')?.attributes?.srcset).toBe('/hero.webp')
+  expect(findNode(withFocus, 'phone')?.responsiveStyles).toBeUndefined()
+  engine.undo()
+  expect(engine.getTree()).toBe(before)
+  expect(engine.canUndo()).toBe(false)
+  engine.redo()
+  expect(engine.getTree()).toBe(withFocus)
 })
 
 it('saves alternative text and focus on the edited image with its mobile source in one undo step', () => {

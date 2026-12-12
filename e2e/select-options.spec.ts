@@ -74,6 +74,80 @@ for (const studio of [true, false]) {
   test.describe(studio ? 'Studio 桌面鍵盤' : 'SDK 320 px 觸控', () => {
     test.use({ hasTouch: !studio, viewport: { width: studio ? 1360 : 320, height: 800 } })
 
+    if (!studio) {
+      test('SDK 可用內容搜尋指令與自訂快捷鍵定位下拉選項設定', async ({ page }, info) => {
+        const errors = await prepareDemo(page)
+        await showExistingDropdown(page, false)
+        const properties = page.locator('.sigil-sdk-props')
+        const finder = properties.locator('.sigil-content-field-finder')
+        const query = finder.getByRole('searchbox', { name: 'Find content settings' })
+        const paletteButton = page.getByRole('button', { name: 'Search commands', exact: true })
+        const palette = page.getByRole('dialog', { name: 'Command palette' })
+        const commandQuery = palette.getByRole('combobox', { name: 'Search commands', exact: true })
+        const option = palette.getByRole('option', { name: 'Find content settings', exact: true })
+        const back = page.getByRole('button', { name: 'Back to layers', exact: true })
+        await back.tap()
+        await paletteButton.tap()
+        await commandQuery.fill('Find content settings')
+        await palette.getByRole('button', { name: 'Pin selected command', exact: true }).tap()
+        await expect(palette.getByRole('button', { name: 'Unpin selected command' })).toBeVisible()
+        await palette.getByRole('button', { name: 'Set shortcut', exact: true }).tap()
+        const shortcutEditor = page.getByRole('dialog', {
+          name: 'Custom shortcut for Find content settings',
+        })
+        await shortcutEditor
+          .getByRole('textbox', { name: 'Press a new key combination' })
+          .press('ControlOrMeta+Alt+y')
+        await shortcutEditor.getByRole('button', { name: 'Save shortcut', exact: true }).tap()
+        await expect(commandQuery).toHaveValue('Find content settings')
+        await option.tap()
+        await expect(palette).toBeHidden()
+        await expect(query).toBeFocused()
+        await back.tap()
+        await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+        await expect(query).toBeFocused()
+        await query.fill('dropdown option')
+        const result = finder.getByRole('button', {
+          name: 'Go to Edit dropdown options',
+          exact: true,
+        })
+        await expect(result).toBeVisible()
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('content-field-finder-320.png'),
+            animations: 'disabled',
+          })
+        await result.tap()
+        const edit = properties.getByRole('button', { name: 'Edit dropdown options', exact: true })
+        const dialog = page.getByRole('dialog', { name: 'Edit dropdown options', exact: true })
+        await expect(edit).toBeFocused()
+        await expect(dialog).toBeHidden()
+        await edit.tap()
+        await expect(dialog).toBeVisible()
+        await dialog.getByRole('button', { name: 'Cancel', exact: true }).tap()
+        await expect(dialog).toBeHidden()
+        await expect(edit).toBeFocused()
+
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.insert(engine.getTree().id, {
+            id: 'no-content',
+            type: 'section',
+            name: 'Empty section',
+          })
+          engine.select('no-content')
+        })
+        await page.locator('.sigil-canvas-overlay').press('ControlOrMeta+Alt+y')
+        await expect(query).toBeFocused()
+        await expect(query).toHaveValue('')
+        await expect(finder.getByRole('status')).toHaveText(
+          'This component has no content settings to locate.',
+        )
+        expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+        expect(errors).toEqual([])
+      })
+    }
+
     test('從區塊庫預覽並插入帶標籤的下拉欄位', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&dropdown-block')

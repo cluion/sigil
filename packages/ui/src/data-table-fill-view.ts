@@ -11,6 +11,7 @@ const words = {
   above: ['沿用上方的值', 'Copy value above'],
   number: ['數字序列', 'Number sequence'],
   time: ['時間序列', 'Time sequence'],
+  trim: ['移除前後空白', 'Trim surrounding whitespace'],
   clear: ['清空儲存格', 'Clear cells'],
   scope: ['套用至', 'Apply to'],
   blanks: ['僅空白儲存格', 'Blank cells only'],
@@ -21,6 +22,10 @@ const words = {
   ],
   numberHint: ['序列從起始列開始，依列號遞進。', 'Starts at the first row and advances by row.'],
   timeHint: ['序列依列號遞進，跨過午夜會從 00:00 繼續。', 'Advances by row and wraps at midnight.'],
+  trimHint: [
+    '移除每格開頭與結尾的空白字元。',
+    'Removes whitespace at the start and end of each cell.',
+  ],
   firstNumber: ['起始數字', 'Starting number'],
   numberStep: ['每列增減值', 'Step per row'],
   firstTime: ['起始時間', 'Starting time'],
@@ -51,6 +56,7 @@ const words = {
   updateCount: ['將更新 {count} 格。', 'Cells to update: {count}.'],
   replaceCount: ['其中 {count} 格已有內容。', 'Existing values to replace: {count}.'],
   clearCount: ['將清空 {count} 格。', 'Cells to clear: {count}.'],
+  trimCount: ['將清理 {count} 格的前後空白。', 'Cells to trim: {count}.'],
   missingAbove: ['有 {count} 格找不到上方的值。', 'Blank cells with no value above: {count}.'],
   rows: ['查看要填入的列', 'View matching rows'],
   oneRow: ['第 {row} 列', 'Row {row}'],
@@ -62,6 +68,7 @@ const words = {
   after: ['新值', 'After'],
   empty: ['空白', 'Blank'],
   whitespace: ['只有空白字元', 'Whitespace only'],
+  trimmed: ['移除 {count} 個空白字元', 'Whitespace characters removed: {count}'],
   previousValues: ['上一批值', 'Previous values'],
   nextValues: ['下一批值', 'Next values'],
   valuesRange: ['第 {first}–{last} 格，共 {total} 格', 'Cells {first}–{last} of {total}'],
@@ -82,7 +89,7 @@ export function createDataTableFillView({
   id: string
   getDraft(): DataTableDraft
   canStage(): boolean
-  onReady(ready: boolean, clearing: boolean): void
+  onReady(ready: boolean, method: FillMethod['kind']): void
 }) {
   function t(key: keyof typeof words, values: Record<string, string | number> = {}) {
     const locale =
@@ -132,7 +139,7 @@ export function createDataTableFillView({
     return { label, caption, input }
   }
   const method = field(doc.createElement('select'), el)
-  const choices = (['text', 'above', 'number', 'time', 'clear'] as const).map((kind) => {
+  const choices = (['text', 'above', 'number', 'time', 'trim', 'clear'] as const).map((kind) => {
     const option = doc.createElement('option')
     option.value = kind
     method.input.append(option)
@@ -191,7 +198,8 @@ export function createDataTableFillView({
   let column = 0
 
   function fillMethod(): FillMethod {
-    if (method.input.value === 'clear') return { kind: 'clear' }
+    const kind = method.input.value
+    if (kind === 'clear' || kind === 'trim') return { kind }
     if (method.input.value === 'number')
       return {
         kind: 'number',
@@ -212,6 +220,7 @@ export function createDataTableFillView({
   function reviewChanges() {
     return (
       method.input.value === 'clear' ||
+      method.input.value === 'trim' ||
       (method.input.value !== 'above' && scope.input.value === 'range')
     )
   }
@@ -286,6 +295,11 @@ export function createDataTableFillView({
       heading.textContent = t(key)
       content.textContent = value.trim() ? value : t(value ? 'whitespace' : 'empty')
       detail.append(content)
+      if (key === 'before' && method.input.value === 'trim') {
+        const count = doc.createElement('small')
+        count.textContent = t('trimmed', { count: before.length - after.length })
+        detail.append(count)
+      }
       side.append(heading, detail)
       comparison.append(side)
     }
@@ -334,16 +348,25 @@ export function createDataTableFillView({
     const fill = fillMethod()
     const copyAbove = fill.kind === 'above'
     const sequence = fill.kind === 'number' || fill.kind === 'time'
+    const trim = fill.kind === 'trim'
     const review = reviewChanges()
     const typedBlanks = fill.kind === 'text' && !review
     method.caption.textContent = t('method')
     for (const { kind, option } of choices) option.textContent = t(kind === 'text' ? 'typed' : kind)
     scope.caption.textContent = t('scope')
-    scope.label.hidden = copyAbove || fill.kind === 'clear'
+    scope.label.hidden = copyAbove || trim || fill.kind === 'clear'
     for (const { value, option } of scopeChoices)
       option.textContent = t(value === 'blank' ? 'blanks' : 'range')
-    hint.hidden = !copyAbove && !sequence
-    hint.textContent = t(copyAbove ? 'aboveHint' : fill.kind === 'time' ? 'timeHint' : 'numberHint')
+    hint.hidden = !copyAbove && !sequence && !trim
+    hint.textContent = t(
+      copyAbove
+        ? 'aboveHint'
+        : trim
+          ? 'trimHint'
+          : fill.kind === 'time'
+            ? 'timeHint'
+            : 'numberHint',
+    )
     if (!hint.hidden) method.input.setAttribute('aria-describedby', hint.id)
     else method.input.removeAttribute('aria-describedby')
     numberFields.hidden = fill.kind !== 'number'
@@ -373,6 +396,7 @@ export function createDataTableFillView({
       else if (!hasValue) message = t(review ? 'rangeHint' : 'hint')
       else if (!cells.length && !missing) message = t(review ? 'unchanged' : 'none')
       else if (fill.kind === 'clear') message = t('clearCount', { count: selected.length })
+      else if (trim) message = t('trimCount', { count: selected.length })
       else if (review) {
         const existing = selected.filter(({ row }) => draft.rows[row]!.cells[column]?.trim()).length
         message =
@@ -399,7 +423,7 @@ export function createDataTableFillView({
         else targets.textContent = cells.map(({ row }) => String(row + 1)).join(', ')
       }
     }
-    onReady(!details.hidden && selected.length > 0 && canStage(), fill.kind === 'clear')
+    onReady(!details.hidden && selected.length > 0 && canStage(), fill.kind)
   }
 
   return {

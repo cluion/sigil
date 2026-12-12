@@ -133,6 +133,59 @@ describe('reviewing differences between document snapshots', () => {
     expect(changes[0]).toMatchObject({ id: 'row-4096', kinds: ['edited'], revealId: 'row-4096' })
   })
 
+  it('compares authored style values and cascade order without unrelated fields', () => {
+    const previous = text('heading', 'Old text', {
+      className: 'compact',
+      style: { padding: '2px', 'padding-inline-start': '4px' },
+      responsiveStyles: { mobile: { 'font-size': '16px' } },
+    })
+    const updated = {
+      ...previous,
+      content: 'New text',
+      className: 'spacious',
+      style: { 'padding-inline-start': '4px', padding: '2px' },
+      responsiveStyles: { tablet: { 'font-size': '20px' } },
+    }
+    const retained = group('unchanged', [text('retained', 'Same')])
+    const before = { ...doc(previous, retained), stylesheets: [{ id: 'layout', rules: '' }] }
+    const after = { ...doc(updated, retained), stylesheets: [{ id: 'layout', rules: '.card {}' }] }
+    const changes = comparePageDocuments(before, after, { stylesOnly: true })
+    expect(changes).toMatchObject([
+      { fields: [{ field: 'stylesheets', key: 'layout', before: '', after: '.card {}' }] },
+      {
+        id: 'heading',
+        fields: [
+          { field: 'className', before: 'compact', after: 'spacious' },
+          {
+            field: 'style-order',
+            before: 'padding · padding-inline-start',
+            after: 'padding-inline-start · padding',
+          },
+          { field: 'tablet', key: 'font-size', before: undefined, after: '20px' },
+          { field: 'mobile', key: 'font-size', before: '16px', after: undefined },
+        ],
+      },
+    ])
+    expect(changes[1]?.before?.node).toBe(previous)
+    expect(changes[1]?.after?.node).toBe(updated)
+  })
+
+  it('compares the styles of a component edited while moving between containers', () => {
+    const previous = text('heading', 'Old text', { style: { color: 'navy' } })
+    const updated = { ...previous, content: 'New text', style: { color: 'tomato' } }
+    const before = doc(group('left', [previous]), group('right', []))
+    const after = doc(group('left', []), group('right', [updated]))
+    expect(comparePageDocuments(before, after, { stylesOnly: true })).toMatchObject([
+      {
+        id: 'heading',
+        kinds: ['edited'],
+        before: { parent: { node: { id: 'left' } } },
+        after: { parent: { node: { id: 'right' } } },
+        fields: [{ field: 'style', key: 'color', before: 'navy', after: 'tomato' }],
+      },
+    ])
+  })
+
   it('restores selected fields exactly while preserving styles and creating a single undo step', () => {
     const reference = doc({ id: 'notice', type: 'text' })
     const engine = createEngine({ doc: reference })
@@ -398,5 +451,65 @@ describe('reviewing differences between document snapshots', () => {
     expect(engine.toJSON().meta).toBe(draft.meta)
     expect(engine.getHistory()).toEqual(history)
     expect(event).not.toHaveBeenCalled()
+  })
+
+  it('projects and commits moves, removals, insertions and fields as one change', () => {
+    const engine = createEngine({
+      doc: doc(
+        group('entry', [text('title', 'Draft'), text('contact'), text('retired')]),
+        group('footer', [text('support')]),
+        {
+          ...group('locked', []),
+          locked: true,
+        },
+      ),
+    })
+    engine.select('title')
+    const before = engine.toJSON()
+    const edits = {
+      components: new Map([['title', { content: 'Published title' }]]),
+      moves: [
+        { sourceId: 'entry', id: 'title', parentId: 'footer', index: 0 },
+        { sourceId: 'footer', id: 'support', parentId: 'entry', index: 2 },
+      ],
+      removals: [{ parentId: 'entry', id: 'retired' }],
+      insertions: [
+        { parentId: 'entry', index: 1, node: text('instructions') },
+        { parentId: 'footer', index: 1, node: text('help') },
+      ],
+    }
+    const blocked = {
+      ...edits,
+      insertions: [edits.insertions[0]!, { ...edits.insertions[1]!, parentId: 'locked' }],
+    }
+    const listener = vi.fn()
+    engine.subscribe(listener)
+    for (const invalid of [
+      blocked,
+      { ...edits, moves: [edits.moves[0]!, { ...edits.moves[1]!, parentId: 'locked' }] },
+      { ...edits, removals: [...edits.removals, { parentId: 'page', id: 'locked' }] },
+    ]) {
+      expect(engine.previewPageEdits!(before, invalid)).toBeUndefined()
+      expect(engine.applyPageEdits!(before, invalid)).toBe(false)
+    }
+    expect(engine.getTree()).toBe(before.root)
+    expect(listener).not.toHaveBeenCalled()
+
+    const preview = engine.previewPageEdits!(before, edits)
+    expect(preview?.root.children?.slice(0, 2)).toEqual([
+      group('entry', [text('contact'), text('instructions'), text('support')]),
+      group('footer', [text('title', 'Published title'), text('help')]),
+    ])
+    expect(engine.getTree()).toBe(before.root)
+    expect(engine.canUndo()).toBe(false)
+    expect(engine.applyPageEdits!(before, edits)).toBe(true)
+    expect(engine.toJSON()).toEqual(preview)
+    expect(engine.getSelection()).toBe('title')
+    expect(engine.getHistory().entries).toHaveLength(2)
+    expect(engine.applyPageEdits!(before, edits)).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(before.root)
+    engine.redo()
+    expect(engine.toJSON()).toEqual(preview)
   })
 })

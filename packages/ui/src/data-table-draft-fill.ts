@@ -4,6 +4,7 @@ export type FillMethod =
   | { kind: 'text'; text: string }
   | { kind: 'above' }
   | { kind: 'clear' }
+  | { kind: 'trim' }
   | { kind: 'number' | 'time'; start: number; step: number }
 export type FillScope = 'blank' | 'range'
 
@@ -56,7 +57,7 @@ export function planTableColumnFill(
   const cells: FillCell[] = []
   if (method.kind === 'text' && !method.text.trim()) return { cells, missingAbove: 0 }
   if (method.kind !== 'above') {
-    const overwrite = scope === 'range' || method.kind === 'clear'
+    const overwrite = scope === 'range' || method.kind === 'clear' || method.kind === 'trim'
     const constant = method.kind === 'text' ? method.text : ''
     const value =
       method.kind === 'time' || method.kind === 'number'
@@ -65,7 +66,7 @@ export function planTableColumnFill(
     if (!value) return { cells, missingAbove: 0, invalidSequence: true }
     for (let row = first - 1; row < last; row++) {
       const current = textAt(row)
-      const text = value(row - first + 1)
+      const text = method.kind === 'trim' ? current.trim() : value(row - first + 1)
       if (current !== text && (overwrite || !current.trim())) cells.push({ row, text })
     }
     return { cells, missingAbove: 0 }

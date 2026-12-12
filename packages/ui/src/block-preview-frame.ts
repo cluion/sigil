@@ -1,4 +1,5 @@
 import {
+  createId,
   createRenderer,
   createTypeRegistry,
   DATA_TABLE_READER_CSS,
@@ -14,7 +15,7 @@ import {
   type SigilDoc,
 } from '@cluion/sigil-core'
 import { compareImageSrcset, compareImageUrl } from './compare-image-sources.js'
-import { openCanvasDisclosures } from './canvas-visibility.js'
+import { closedCanvasDisclosures, openCanvasDisclosures } from './canvas-visibility.js'
 import { createCompareReading, type DeviceCompareReading } from './device-compare-reading.js'
 import { createDeviceCompareScroll } from './device-compare-scroll.js'
 import { attribute } from './link-destination.js'
@@ -70,6 +71,10 @@ const labels = {
   ],
   limited: ['預覽只顯示前 {count} 個元件。', 'Showing the first {count} components.'],
   page: ['頁面版面預覽', 'Page layout preview'],
+  locate_insertion: ['定位插入位置', 'Show insertion position'],
+  locate_inserted: ['定位新增區塊', 'Show inserted block'],
+  locate_original: ['定位原本區塊', 'Show original block'],
+  locate_replacement: ['定位替換結果', 'Show replacement'],
   incoming_hidden: ['有新增區塊在此預覽中未顯示。', 'A new block is hidden in this preview.'],
   focus_hidden: [
     '元件在此裝置的預覽中未顯示。',
@@ -491,9 +496,11 @@ export function createBlockPreviewFrame(
   opts: {
     device: Device
     viewportWidth?: number
+    viewportHeight?: number
     i18n?: I18n
     canvasFrame?: HTMLIFrameElement
     page?: BlockPreviewPage
+    contextLocation?: 'insertion' | 'replacement'
     batchBlocks?: readonly ComponentNode[]
     batchLocation?: { openDisclosures?: boolean; onVisibility?(visible: boolean): void }
     preserveComponentIds?: boolean
@@ -502,13 +509,14 @@ export function createBlockPreviewFrame(
     keepLocatedComponentInView?: boolean
     verticalScrollTarget?(): Element | undefined
     onComponentVisibility?(visible: boolean): void
+    onRendered?(document: Document): void
     onReadingInteraction?(): void
   },
 ): {
   viewport: HTMLElement
   getViewportWidth(): number
   fitViewport(): void
-  setDevice(device: Device, viewportWidth?: number): void
+  setDevice(device: Device, viewportWidth?: number, viewportHeight?: number | null): void
   setNode(node: ComponentNode, opts?: { refreshImages?: boolean }): void
   setReadingLink(listener?: (anchor: DeviceCompareReading | undefined) => void): void
   readAnchor(): DeviceCompareReading | undefined
@@ -537,18 +545,37 @@ export function createBlockPreviewFrame(
   frame.referrerPolicy = 'no-referrer'
   frame.style.cssText =
     'position:absolute;top:0;display:block;border:0;max-width:none;max-height:none;transform-origin:top left;background:#fff'
+  const focus = opts.page?.focus
+  const incoming = opts.page?.incoming?.length ? new Set(opts.page.incoming) : undefined
+  const contextCount = incoming?.size ?? (focus ? 1 + (focus.others?.length ?? 0) : 0)
+  const location = opts.contextLocation && contextCount ? doc.createElement('button') : undefined
+  if (location) {
+    view.id = 'sigil-block-context-' + createId()
+    location.type = 'button'
+    location.className = 'sigil-block-preview-locate-context'
+    location.setAttribute('aria-controls', view.id)
+    location.disabled = true
+    root.append(location)
+  }
   const notice = doc.createElement('p')
   notice.setAttribute('role', 'status')
-  notice.style.cssText = 'margin:.35rem 0 0;font:inherit;overflow-wrap:anywhere'
+  notice.style.cssText = 'font:inherit;overflow-wrap:anywhere'
+  notice.style.margin = location ? '0 0 .35rem' : '.35rem 0 0'
+  if (location) {
+    notice.id = view.id + '-status'
+    location.setAttribute('aria-describedby', notice.id)
+  }
   const surface = doc.createElement('div')
   surface.setAttribute('aria-hidden', 'true')
   surface.style.cssText = 'position:absolute;inset:0;z-index:1'
   surface.hidden = true
   stage.append(frame, surface)
   view.append(stage)
-  root.append(view, notice)
+  if (location) root.append(notice, view)
+  else root.append(view, notice)
   let device = opts.device
   let viewportWidth = opts.viewportWidth
+  let viewportHeight = opts.viewportHeight
   let rendered: Document | undefined
   let destroyed = false
   const renderer = createRenderer()
@@ -562,7 +589,7 @@ export function createBlockPreviewFrame(
   let listener: ((anchor: DeviceCompareReading | undefined) => void) | undefined
   let request: number | undefined
   let readingPort: Element | undefined
-  const incoming = opts.page?.incoming?.length ? new Set(opts.page.incoming) : undefined
+  let layoutMessages: string[] = []
   const blockIndexes =
     opts.batchBlocks && new Map(opts.batchBlocks.map((block, index) => [block, index]))
   let selectedBlock: number | undefined
@@ -602,9 +629,10 @@ export function createBlockPreviewFrame(
   }
   function size() {
     const width = getViewportWidth()
-    scale = Math.min(1, (view.clientWidth || width) / width)
+    const heightFit = viewportHeight && view.clientHeight ? view.clientHeight / viewportHeight : 1
+    scale = Math.min(1, (view.clientWidth || width) / width, heightFit)
     frame.style.width = width + 'px'
-    frame.style.height = Math.ceil((view.clientHeight || 200) / scale) + 'px'
+    frame.style.height = (viewportHeight ?? Math.ceil((view.clientHeight || 200) / scale)) + 'px'
     frame.style.left = Math.max(0, (view.clientWidth - width * scale) / 2) + 'px'
     frame.style.transform = 'scale(' + scale + ')'
     scrolling?.fromFrame()
@@ -690,6 +718,64 @@ export function createBlockPreviewFrame(
       element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true }) !== false
     )
   }
+
+  function readContextTargets(revealDisclosures = false) {
+    const visible: HTMLElement[] = []
+    if (!contextCount || !rendered) return visible
+    const candidates = rendered.querySelectorAll<HTMLElement>(
+      incoming ? '[data-sigil-incoming-block]' : '[data-sigil-preview-focus]',
+    )
+    for (const target of candidates) {
+      if (revealDisclosures && !incoming && focus?.openDisclosures) openCanvasDisclosures(target)
+      if (visibleTarget(target)) {
+        visible.push(target)
+        continue
+      }
+      const css = rendered.defaultView?.getComputedStyle(target)
+      if (css?.display === 'contents' || css?.visibility === 'hidden') {
+        const child = Array.from(target.querySelectorAll<HTMLElement>('*')).find(visibleTarget)
+        if (child) visible.push(child)
+      }
+    }
+    return visible
+  }
+
+  function refreshContext(reveal = false) {
+    if (!rendered || destroyed) return
+    const targets = readContextTargets(reveal)
+    const first = targets[0]
+    if (reveal && first && selectedBlock === undefined) revealTarget(first)
+    if (location) {
+      const captions = {
+        insertion: ['locate_insertion', 'locate_inserted'],
+        replacement: ['locate_original', 'locate_replacement'],
+      } as const
+      const caption = label(captions[opts.contextLocation ?? 'insertion'][incoming ? 1 : 0])
+      if (location.textContent !== caption) location.textContent = caption
+      const hadFocus = doc.activeElement === location
+      location.disabled = !first
+      if (!first && hadFocus) view.focus({ preventScroll: true })
+    }
+    const message =
+      targets.length < contextCount
+        ? [...layoutMessages, label(incoming ? 'incoming_hidden' : 'focus_hidden')].join(' ')
+        : layoutMessages.join(' ')
+    if (notice.textContent !== message) notice.textContent = message
+    notice.hidden = !message
+  }
+
+  location?.addEventListener('click', () => {
+    if (destroyed) return
+    const [target] = readContextTargets(true)
+    if (!target) {
+      refreshContext()
+      return
+    }
+    view.focus({ preventScroll: true })
+    view.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    revealTarget(target)
+    scrolling?.fromFrame()
+  })
 
   function revealTarget(target: HTMLElement) {
     const inner = target.ownerDocument
@@ -792,6 +878,8 @@ export function createBlockPreviewFrame(
     ) ?? []) {
       let visible = visibleTarget(target)
       if (!visible) {
+        if (opts.batchLocation?.openDisclosures && !closedCanvasDisclosures(target).next().done)
+          continue
         const style = target.ownerDocument.defaultView?.getComputedStyle(target)
         if (style?.display === 'contents') continue
         if (style?.visibility === 'hidden' && style.display !== 'none')
@@ -855,7 +943,6 @@ export function createBlockPreviewFrame(
         )
       })
     }
-    const focus = opts.page?.focus
     sourceIds?.clear()
     const preview = projection(
       node,
@@ -899,31 +986,17 @@ export function createBlockPreviewFrame(
         else image.src = photo.src
       }
     }
-    const messages = []
-    if (!preview.visible) messages.push(label('empty'))
-    if (preview.pictureUnavailable) messages.push(label('picture_unavailable'))
-    if (opts.page && preview.placeholders) messages.push(label('placeholders'))
-    if (preview.limited) messages.push(label('limited').replace('{count}', String(limit)))
+    layoutMessages = []
+    if (!preview.visible) layoutMessages.push(label('empty'))
+    if (preview.pictureUnavailable) layoutMessages.push(label('picture_unavailable'))
+    if (opts.page && preview.placeholders) layoutMessages.push(label('placeholders'))
+    if (preview.limited) layoutMessages.push(label('limited').replace('{count}', String(limit)))
     size()
-    if (incoming || focus) {
-      const candidates = [
-        ...inner.querySelectorAll<HTMLElement>(
-          incoming ? '[data-sigil-incoming-block]' : '[data-sigil-preview-focus]',
-        ),
-      ]
-      if (!incoming && focus?.openDisclosures)
-        for (const target of candidates) openCanvasDisclosures(target)
-      const targets = candidates.filter(visibleTarget)
-      if (targets.length < (incoming?.size ?? 1 + (focus?.others?.length ?? 0)))
-        messages.push(label(incoming ? 'incoming_hidden' : 'focus_hidden'))
-      const target = targets[0]
-      if (target && selectedBlock === undefined) revealTarget(target)
-    }
+    refreshContext(true)
     if (selectedBlock !== undefined) locateBatchBlock(selectedBlock)
     if (selectedComponent !== undefined) locateComponent(selectedComponent)
-    notice.textContent = messages.join(' ')
-    notice.hidden = !messages.length
     scrolling?.fromFrame()
+    opts.onRendered?.(inner)
   }
   function loaded() {
     if (frame.contentDocument !== rendered) render()
@@ -965,9 +1038,16 @@ export function createBlockPreviewFrame(
   })
   frame.addEventListener('load', loaded)
   mount.append(root)
-  const observer = doc.defaultView?.ResizeObserver && new doc.defaultView.ResizeObserver(size)
+  function resized() {
+    size()
+    if (contextCount) refreshContext()
+  }
+  const observer = doc.defaultView?.ResizeObserver && new doc.defaultView.ResizeObserver(resized)
   observer?.observe(view)
-  doc.defaultView?.addEventListener('resize', size)
+  const contextObserver =
+    contextCount && win?.ResizeObserver ? new win.ResizeObserver(() => refreshContext()) : undefined
+  contextObserver?.observe(frame)
+  doc.defaultView?.addEventListener('resize', resized)
   const unsubscribe = subscribeLocale(opts.i18n, render)
   function destroy() {
     if (destroyed) return
@@ -975,10 +1055,11 @@ export function createBlockPreviewFrame(
     setReadingLink()
     frame.removeEventListener('load', loaded)
     observer?.disconnect()
+    contextObserver?.disconnect()
     locationObserver?.disconnect()
     win?.removeEventListener('blur', frameFocus)
     win?.clearTimeout(focusTimer)
-    win?.removeEventListener('resize', size)
+    win?.removeEventListener('resize', resized)
     unsubscribe()
     mountedImages.clear()
     renderer.destroy()
@@ -1001,9 +1082,13 @@ export function createBlockPreviewFrame(
     restorePosition,
     ...(blockIndexes && { locateBatchBlock, readBatchBlockVisibility }),
     ...((opts.preserveComponentIds || opts.locateSourceComponents) && { locateComponent }),
-    setDevice(next, width) {
+    setDevice(next, width, height = viewportHeight) {
       const deviceChanged = next !== device
-      if (destroyed || (!deviceChanged && width === viewportWidth)) return
+      if (
+        destroyed ||
+        (!deviceChanged && width === viewportWidth && (height ?? undefined) === viewportHeight)
+      )
+        return
       const hasTarget =
         incoming ||
         opts.page?.focus ||
@@ -1013,15 +1098,18 @@ export function createBlockPreviewFrame(
       const anchor = hasTarget ? reading?.capture(readingPort) : undefined
       device = next
       viewportWidth = width
+      viewportHeight = height ?? undefined
       if (deviceChanged) {
         render(opts.refreshImagesOnDeviceChange)
       } else {
         size()
         if (opts.batchLocation && selectedBlock !== undefined) locateBatchBlock(selectedBlock)
         if (selectedComponent !== undefined) locateComponent(selectedComponent)
+        if (contextCount) refreshContext()
       }
       if (position) restorePosition(position)
       else if (anchor) followAnchor(anchor)
+      if (!deviceChanged && rendered) opts.onRendered?.(rendered)
     },
     setNode(next, { refreshImages = false } = {}) {
       if (destroyed || (next === node && !refreshImages)) return

@@ -15,6 +15,11 @@ const textSpacing = `
   [data-sigil-preview-clipping] { outline:2px solid #a21caf!important; outline-offset:-2px!important; }
 }
 `
+const pauseAnimations = `
+@layer sigil-preview-animation-pause {
+  *, *::before, *::after { animation-play-state:paused!important; }
+}
+`
 
 // Machado, Oliveira and Fernandes (2009), severity 1.0 in linear RGB.
 // Each SVG row includes the alpha coefficient and offset. https://doi.org/10.1109/TVCG.2009.113
@@ -41,6 +46,7 @@ type ColorVision = (typeof visionModes)[number]
 export type PreviewReadingSimulation = {
   color: ColorVision
   spacing: boolean
+  animationsPaused: boolean
   clipping: PreviewClippingOptions
 }
 const defaultClippingOptions: PreviewClippingOptions = { compare: false, changedOnly: false }
@@ -58,6 +64,10 @@ const messages = {
   spacing_on: ['套用文字間距測試', 'Apply text spacing test'],
   spacing_off: ['還原文字間距', 'Restore text spacing'],
   clipping: ['檢查文字裁切', 'Review clipped text'],
+  pause_animations: ['暫停 CSS 動畫', 'Pause CSS animations'],
+  resume_animations: ['繼續播放 CSS 動畫', 'Resume CSS animations'],
+  animations_paused: ['CSS 動畫已暫停', 'CSS animations paused'],
+  motion_short: ['已暫停', 'Paused'],
 } as const
 
 export function createPreviewColorVision(
@@ -87,6 +97,8 @@ export function createPreviewColorVision(
   let displayed: ColorVision = 'original'
   let spacing = false
   let spacingStyle: HTMLStyleElement | undefined
+  let animationsPaused = false
+  let animationStyle: HTMLStyleElement | undefined
   let clippingDialog: ReturnType<typeof openPreviewTextClippingDialog> | undefined
   let clippingOptions = defaultClippingOptions
   let clippingTarget: Element | undefined
@@ -135,12 +147,42 @@ export function createPreviewColorVision(
 
   function renderTrigger(): void {
     const colorActive = selected !== 'original'
-    trigger.textContent = t(spacing ? 'spacing_short' : colorActive ? selected : 'short')
-    trigger.title = [t('title'), colorActive && t(selected), spacing && t('spacing')]
+    trigger.textContent = t(
+      animationsPaused
+        ? 'motion_short'
+        : spacing
+          ? 'spacing_short'
+          : colorActive
+            ? selected
+            : 'short',
+    )
+    trigger.title = [
+      t('title'),
+      colorActive && t(selected),
+      spacing && t('spacing'),
+      animationsPaused && t('animations_paused'),
+    ]
       .filter(Boolean)
       .join(' · ')
     trigger.setAttribute('aria-label', trigger.title)
-    trigger.toggleAttribute('data-active', colorActive || spacing)
+    trigger.toggleAttribute('data-active', colorActive || spacing || animationsPaused)
+  }
+
+  function refreshAnimations(): void {
+    const head = animationsPaused ? iframe.contentDocument?.head : null
+    if (head && animationStyle?.parentNode === head) return
+    animationStyle?.remove()
+    animationStyle = undefined
+    if (!head) return
+    animationStyle = head.ownerDocument.createElement('style')
+    animationStyle.dataset.sigilPreviewAnimationPause = ''
+    animationStyle.textContent = pauseAnimations
+    head.prepend(animationStyle)
+  }
+
+  function refreshFrame() {
+    refreshSpacing()
+    refreshAnimations()
   }
 
   function refreshSpacing(): void {
@@ -265,6 +307,15 @@ export function createPreviewColorVision(
               },
             ]
           : []),
+        {
+          id: 'preview-animations',
+          label: t(animationsPaused ? 'resume_animations' : 'pause_animations'),
+          run() {
+            animationsPaused = !animationsPaused
+            refreshAnimations()
+            renderTrigger()
+          },
+        },
       ],
       onPreviewItem(id) {
         show(visionModes.find((mode) => mode === id) ?? selected)
@@ -294,28 +345,30 @@ export function createPreviewColorVision(
     if (!active) {
       selected = 'original'
       spacing = false
+      animationsPaused = false
       closeMenu?.(false)
       show(selected)
-      refreshSpacing()
+      refreshFrame()
       renderTrigger()
     }
   }
 
   return {
     setPreviewing,
-    refreshSpacing,
+    refreshFrame,
     clearClippingReview,
     reviewClipping,
     read(): PreviewReadingSimulation {
-      return { color: selected, spacing, clipping: { ...clippingOptions } }
+      return { color: selected, spacing, animationsPaused, clipping: { ...clippingOptions } }
     },
     restore(state: PreviewReadingSimulation) {
       if (!previewing) return
       selected = state.color
       spacing = state.spacing
+      animationsPaused = state.animationsPaused
       clippingOptions = state.clipping
       show(selected)
-      refreshSpacing()
+      refreshFrame()
       renderTrigger()
     },
     destroy() {

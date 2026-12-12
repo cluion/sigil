@@ -44,9 +44,11 @@ import type {
   HistoryEntry,
   HistoryKind,
   ImageSourceFocusEdits,
+  PageEdits,
   PageFieldEdits,
   Patch,
   RestoreComponentChanges,
+  ReviewedImageSource,
 } from './types.js'
 import { describeChange, sameSnapshot, sameValue, updateKind } from './history.js'
 import { reorderSiblings, siblingMoves } from './reorder.js'
@@ -299,6 +301,40 @@ function imageForSource(node: ComponentNode, key: string, parent?: ComponentNode
     return fallback
 }
 
+function addImageSourceFocusEdits(
+  previous: ComponentNode,
+  edit: NonNullable<ReturnType<typeof planAttributeEdits>>,
+  editableImages: ReadonlySet<string>,
+  focus?: ImageSourceFocusEdits,
+) {
+  if (!focus?.positions.size) return edit
+  const { device, positions } = focus
+  if (!DEVICES.includes(device)) return
+  for (const [id, point] of positions) {
+    if (
+      !editableImages.has(id) ||
+      !point ||
+      ![point.x, point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 100)
+    )
+      return
+  }
+  function withFocus(node: ComponentNode): ComponentNode {
+    const point = positions.get(node.id)
+    const next = point
+      ? updateNode(
+          node,
+          node.id,
+          createStylePatch(device, 'object-position', `${point.x}% ${point.y}%`),
+        )
+      : node
+    return editChildren(next, withFocus)
+  }
+  edit.tree = withFocus(edit.tree)
+  edit.forward.push(...historyStylePatches(previous, edit.tree, device))
+  edit.backward.push(...historyStylePatches(edit.tree, previous, device))
+  return edit
+}
+
 function planImageSourceEdits(
   expectedRoot: ComponentNode,
   source: string,
@@ -331,33 +367,7 @@ function planImageSourceEdits(
     edit.forward.push(...description.forward)
     edit.backward.unshift(...description.backward)
   }
-  if (focus?.positions.size) {
-    const { device, positions } = focus
-    if (!DEVICES.includes(device)) return
-    for (const [id, point] of positions) {
-      if (
-        !editableImages.has(id) ||
-        !point ||
-        ![point.x, point.y].every((value) => Number.isFinite(value) && value >= 0 && value <= 100)
-      )
-        return
-    }
-    function withFocus(node: ComponentNode): ComponentNode {
-      const point = positions.get(node.id)
-      const next = point
-        ? updateNode(
-            node,
-            node.id,
-            createStylePatch(device, 'object-position', `${point.x}% ${point.y}%`),
-          )
-        : node
-      return editChildren(next, withFocus)
-    }
-    edit.tree = withFocus(edit.tree)
-    edit.forward.push(...historyStylePatches(expectedRoot, edit.tree, device))
-    edit.backward.push(...historyStylePatches(edit.tree, expectedRoot, device))
-  }
-  return edit
+  return addImageSourceFocusEdits(expectedRoot, edit, editableImages, focus)
 }
 
 function planLinkOpenings(root: ComponentNode, ids: ReadonlySet<string>, mode: LinkOpeningMode) {
@@ -626,6 +636,50 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       )
     }
     return updated === root
+  }
+
+  function swapImageSources(
+    expectedRoot: ComponentNode,
+    first: ReviewedImageSource,
+    second: ReviewedImageSource,
+    focus?: ImageSourceFocusEdits,
+  ): boolean {
+    if (root !== expectedRoot || !Array.isArray(first) || !Array.isArray(second)) return false
+    const [firstId, firstName, firstSource] = first
+    const [secondId, secondName, secondSource] = second
+    if (
+      firstId === secondId ||
+      firstSource === secondSource ||
+      typeof firstSource !== 'string' ||
+      typeof secondSource !== 'string' ||
+      !isMobileImageUrl(firstSource) ||
+      !isMobileImageUrl(secondSource)
+    )
+      return false
+    const updates = new Map([
+      [firstId, { name: firstName, value: secondSource }],
+      [secondId, { name: secondName, value: firstSource }],
+    ])
+    const editableImages = new Set<string>()
+    const edit = planAttributeEdits(
+      expectedRoot,
+      updates,
+      blocksNavigationUpdate,
+      (node, key, _value, previous, parent) => {
+        if (previous !== (node.id === firstId ? firstSource : secondSource)) return false
+        const image = imageForSource(node, key, parent)
+        if (focus && image && (image.tagName ?? 'img').toLowerCase() === 'img')
+          editableImages.add(image.id)
+        return !!image
+      },
+    )
+    return (
+      !!edit &&
+      commitAttributeEdits(
+        expectedRoot,
+        addImageSourceFocusEdits(expectedRoot, edit, editableImages, focus),
+      )
+    )
   }
 
   function applyLayerNames(
@@ -1191,6 +1245,7 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
   function planPageFieldRestore(
     expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
     changes: PageFieldEdits,
+    structure?: Pick<PageEdits, 'moves' | 'removals' | 'insertions'>,
   ) {
     const { root: previous, meta: previousMeta } = expected
     if (root !== previous || meta !== previousMeta) return
@@ -1212,9 +1267,33 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       if (planned) pending.delete(node.id)
       return editChildren(planned?.updated ?? node, visit)
     }
-    const tree = visit(previous)
+    let tree = visit(previous)
+    if (pending.size) return
+    for (const move of structure?.moves ?? []) {
+      if (
+        !move ||
+        typeof move.sourceId !== 'string' ||
+        typeof move.id !== 'string' ||
+        typeof move.parentId !== 'string'
+      )
+        return
+      const edit = planMoveChildren(tree, move.sourceId, [move.id], move.parentId, move.index)
+      if (!edit) return
+      tree = edit.tree
+    }
+    for (const removal of structure?.removals ?? []) {
+      if (!removal || typeof removal.parentId !== 'string' || typeof removal.id !== 'string') return
+      const edit = planRemoveChildren(tree, removal.parentId, [removal.id])
+      if (!edit) return
+      tree = edit.tree
+    }
+    for (const insertion of structure?.insertions ?? []) {
+      if (!insertion?.node || typeof insertion.parentId !== 'string') return
+      const edit = planInsertChildren(tree, insertion.parentId, [insertion.node], insertion.index)
+      if (!edit) return
+      tree = edit.tree
+    }
     if (
-      pending.size ||
       (!metadata && tree === previous && nextStylesheets === previousStylesheets) ||
       root !== previous ||
       meta !== previousMeta ||
@@ -1222,6 +1301,44 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
     )
       return
     return { tree, nextMeta: metadata ? metadata.updated : previousMeta, nextStylesheets }
+  }
+
+  function projectPageEdits(
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
+    changes: PageFieldEdits,
+    structure?: Pick<PageEdits, 'moves' | 'removals' | 'insertions'>,
+  ) {
+    const planned = planPageFieldRestore(expected, changes, structure)
+    if (!planned) return
+    const { tree, nextMeta, nextStylesheets } = planned
+    return {
+      ...documentFields,
+      ...(nextMeta && { meta: nextMeta }),
+      ...(nextStylesheets && { stylesheets: nextStylesheets }),
+      root: tree,
+    }
+  }
+
+  function commitPageEdits(
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
+    changes: PageFieldEdits,
+    structure?: Pick<PageEdits, 'moves' | 'removals' | 'insertions'>,
+  ): boolean {
+    const planned = planPageFieldRestore(expected, changes, structure)
+    if (!planned) return false
+    const { tree, nextMeta, nextStylesheets } = planned
+    const previous = root
+    const previousMeta = meta
+    const previousStylesheets = stylesheets
+    root = tree
+    meta = nextMeta
+    stylesheets = nextStylesheets
+    navigation++
+    if (!record('group', null) || root !== tree || meta !== nextMeta) return false
+    if (tree !== previous && !emit({ type: 'tree', tree })) return false
+    if (nextMeta !== previousMeta && !emit({ type: 'metadata' })) return false
+    if (nextStylesheets !== previousStylesheets && !emit({ type: 'stylesheets' })) return false
+    return root === tree && meta === nextMeta && stylesheets === nextStylesheets
   }
 
   return {
@@ -1249,33 +1366,27 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       navigation++
       return record('page-metadata', null) && emit({ type: 'metadata' }) && meta === updated
     },
-    previewPageFields(expected, changes) {
-      const planned = planPageFieldRestore(expected, changes)
-      if (!planned) return
-      const { tree, nextMeta, nextStylesheets } = planned
-      return {
-        ...documentFields,
-        ...(nextMeta && { meta: nextMeta }),
-        ...(nextStylesheets && { stylesheets: nextStylesheets }),
-        root: tree,
-      }
+    previewPageFields: projectPageEdits,
+    restorePageFields: commitPageEdits,
+    previewPageEdits(expected, changes) {
+      if (
+        !Array.isArray(changes?.insertions) ||
+        (changes.moves !== undefined && !Array.isArray(changes.moves)) ||
+        (changes.removals !== undefined && !Array.isArray(changes.removals)) ||
+        stylesheets !== expected.stylesheets
+      )
+        return
+      return projectPageEdits(expected, changes, changes)
     },
-    restorePageFields(expected, changes) {
-      const planned = planPageFieldRestore(expected, changes)
-      if (!planned) return false
-      const { tree, nextMeta, nextStylesheets } = planned
-      const previous = root
-      const previousMeta = meta
-      const previousStylesheets = stylesheets
-      root = tree
-      meta = nextMeta
-      stylesheets = nextStylesheets
-      navigation++
-      if (!record('group', null) || root !== tree || meta !== nextMeta) return false
-      if (tree !== previous && !emit({ type: 'tree', tree })) return false
-      if (nextMeta !== previousMeta && !emit({ type: 'metadata' })) return false
-      if (nextStylesheets !== previousStylesheets && !emit({ type: 'stylesheets' })) return false
-      return root === tree && meta === nextMeta && stylesheets === nextStylesheets
+    applyPageEdits(expected, changes) {
+      if (
+        !Array.isArray(changes?.insertions) ||
+        (changes.moves !== undefined && !Array.isArray(changes.moves)) ||
+        (changes.removals !== undefined && !Array.isArray(changes.removals)) ||
+        stylesheets !== expected.stylesheets
+      )
+        return false
+      return commitPageEdits(expected, changes, changes)
     },
     getSelection() {
       return selection
@@ -1493,33 +1604,8 @@ export function createEngine(opts: EngineOptions = {}): HistoryEngine {
       )
     },
 
-    swapImageSources(expectedRoot, first, second) {
-      if (root !== expectedRoot || !Array.isArray(first) || !Array.isArray(second)) return false
-      const [firstId, firstName, firstSource] = first
-      const [secondId, secondName, secondSource] = second
-      if (
-        firstId === secondId ||
-        firstSource === secondSource ||
-        typeof firstSource !== 'string' ||
-        typeof secondSource !== 'string' ||
-        !isMobileImageUrl(firstSource) ||
-        !isMobileImageUrl(secondSource)
-      )
-        return false
-      const updates = new Map([
-        [firstId, { name: firstName, value: secondSource }],
-        [secondId, { name: secondName, value: firstSource }],
-      ])
-      const edit = planAttributeEdits(
-        expectedRoot,
-        updates,
-        blocksNavigationUpdate,
-        (node, key, _value, previous, parent) =>
-          previous === (node.id === firstId ? firstSource : secondSource) &&
-          !!imageForSource(node, key, parent),
-      )
-      return commitAttributeEdits(expectedRoot, edit)
-    },
+    swapImageSources,
+    swapImageSourcesWithFocus: swapImageSources,
 
     replaceImageSourceWithAlt(expectedRoot, source, replacement, target, alt, focus) {
       if (root !== expectedRoot || !alt || typeof alt.value !== 'string') return false

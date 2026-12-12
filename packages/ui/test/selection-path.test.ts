@@ -246,6 +246,30 @@ describe('元件路徑', () => {
     expect(engine.canUndo()).toBe(false)
   })
 
+  it('啟用上層導覽前保留未提交的輸入，並重查上層仍在目前元件路徑中', () => {
+    const beforeNavigate = vi.fn<() => boolean>(() => true)
+    const { engine, trigger, dialog, onActivate } = setup(true, undefined, { beforeNavigate })
+    engine.select('cta')
+    trigger.click()
+    const intro = dialog.querySelector<HTMLButtonElement>('button[data-path-id="intro"]')!
+    beforeNavigate.mockReturnValueOnce(false)
+    intro.click()
+    expect(dialog.open).toBe(true)
+    expect(engine.getSelection()).toBe('cta')
+    beforeNavigate.mockImplementationOnce(() => {
+      engine.move('cta', 'info')
+      return true
+    })
+    intro.click()
+    expect(dialog.open).toBe(true)
+    expect(engine.getSelection()).toBe('cta')
+    expect(onActivate).not.toHaveBeenCalled()
+    dialog.querySelector<HTMLButtonElement>('button[data-path-id="info"]')!.click()
+    expect(engine.getSelection()).toBe('info')
+    expect(dialog.open).toBe(false)
+    expect(onActivate).toHaveBeenCalledExactlyOnceWith('info')
+  })
+
   it('語系切換保留對話框與焦點，改為桌面時焦點跟著目前項', () => {
     const i18n = createI18n({
       zh: {},

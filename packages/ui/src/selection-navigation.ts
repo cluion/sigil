@@ -9,7 +9,8 @@ import {
 } from './selection-pins.js'
 
 type Direction = 'back' | 'forward'
-type Visit = { id: string }
+export type SelectionVisitPosition = SelectionPinViewport & { restore(): boolean }
+type Visit = { id: string; position?: SelectionVisitPosition }
 const limit = 50
 const recentLimit = 20
 const noIds: readonly string[] = Object.freeze([])
@@ -72,6 +73,7 @@ export function createSelectionNavigation(
   engine: Engine,
   onChange: (fromStorage?: true) => void,
   storage?: { view: Parameters<typeof createSelectionPins>[0]; key: string },
+  captureVisit?: (id: string) => SelectionVisitPosition | undefined,
 ) {
   let tree = engine.getTree()
   let visits: Visit[] = []
@@ -196,6 +198,13 @@ export function createSelectionNavigation(
     const nextTree = engine.getTree()
     const id = engine.getSelection()
     const documentChanged = nextTree.id !== tree.id
+    if (!documentChanged && active !== null && active !== id && captureVisit) {
+      const current = visits[cursor]
+      if (current?.id === active) {
+        const position = captureVisit(active)
+        if (position) current.position = position
+      }
+    }
     if (documentChanged) {
       visits = []
       recentIds = pinnedIds = noIds
@@ -274,6 +283,28 @@ export function createSelectionNavigation(
     return pinnedIds.includes(id) || recentIds.includes(id)
   }
 
+  function writePin(id: string, pinned: boolean) {
+    pinnedIds = Object.freeze(
+      pinned ? [id, ...pinnedIds] : pinnedIds.filter((other) => other !== id),
+    )
+    if (pins) {
+      pins.set(id, pinned)
+      restorePins()
+    } else if (pinned) pinDetails.set(id, { savedAt: ++sessionPinVersion })
+    if (!pinned) {
+      pinViewports.delete(id)
+      pinDetails.delete(id)
+    }
+  }
+
+  function writePinViewport(id: string, viewport?: SelectionPinViewport): boolean {
+    if (pins) return pins.setViewport(id, viewport)
+    if (!pinnedIds.includes(id) || samePinViewport(pinViewports.get(id), viewport)) return false
+    if (viewport) pinViewports.set(id, viewport)
+    else pinViewports.delete(id)
+    return true
+  }
+
   connectPins()
   synchronize()
   const unsubscribe = engine.subscribe((event) => {
@@ -282,6 +313,19 @@ export function createSelectionNavigation(
   return {
     target(direction: Direction): string | null {
       return destination(direction)?.id ?? null
+    },
+    targetPosition(direction: Direction): SelectionVisitPosition | undefined {
+      return destination(direction)?.position
+    },
+    restoreCurrentVisit(id: string): boolean {
+      const current = visits[cursor]
+      return (
+        !destroyed &&
+        active === id &&
+        engine.getSelection() === id &&
+        current?.id === id &&
+        (current.position?.restore() ?? false)
+      )
     },
     recent(): readonly string[] {
       return recentIds
@@ -331,16 +375,20 @@ export function createSelectionNavigation(
       if (destroyed) return false
       refresh()
       if (destroyed) return false
-      if (pins) {
-        const applied = pins.setViewport(id, viewport)
-        if (restorePins() || applied) onChange()
-        return applied
-      }
-      if (!pinnedIds.includes(id) || samePinViewport(pinViewports.get(id), viewport)) return false
-      if (viewport) pinViewports.set(id, viewport)
-      else pinViewports.delete(id)
-      onChange()
-      return true
+      const applied = writePinViewport(id, viewport)
+      if (restorePins() || applied) onChange()
+      return applied
+    },
+    savePinAtViewport(id: string, viewport: SelectionPinViewport): boolean {
+      if (destroyed) return false
+      refresh()
+      if (destroyed || !findNode(tree, id)) return false
+      const synchronized = restorePins()
+      const added = !pinnedIds.includes(id)
+      if (added) writePin(id, true)
+      const applied = writePinViewport(id, viewport)
+      if (restorePins() || synchronized || added || applied) onChange()
+      return samePinViewport(pinViewports.get(id), viewport)
     },
     syncPins() {
       if (restorePins()) onChange(true)
@@ -353,18 +401,7 @@ export function createSelectionNavigation(
       if (destroyed) return false
       refresh()
       if (destroyed || (active !== id && !hasDestination(id))) return false
-      const pinned = !pinnedIds.includes(id)
-      pinnedIds = Object.freeze(
-        pinned ? [id, ...pinnedIds] : pinnedIds.filter((other) => other !== id),
-      )
-      if (pins) {
-        pins.set(id, pinned)
-        restorePins()
-      } else if (pinned) pinDetails.set(id, { savedAt: ++sessionPinVersion })
-      if (!pinned) {
-        pinViewports.delete(id)
-        pinDetails.delete(id)
-      }
+      writePin(id, !pinnedIds.includes(id))
       onChange()
       return true
     },

@@ -1,6 +1,7 @@
 import {
   findNode,
   type ComponentNode,
+  type ComponentUpdate,
   type Engine,
   type ResponsiveBreakpoint,
   type ResponsiveDevice,
@@ -14,6 +15,12 @@ export type TypographyProperty = 'font-size' | 'line-height' | 'font-weight' | '
 export type AcceptsTypographyValue = (property: TypographyProperty, value: string) => boolean
 export type TypographyFieldProperty =
   TypographyProperty | 'font-family' | 'text-wrap-style' | 'text-align'
+
+export const fontFamilyChoices = [
+  ['system', 'system-ui, sans-serif', '系統無襯線', 'System sans serif'],
+  ['serif', 'Georgia, "Times New Roman", serif', '襯線', 'Serif'],
+  ['monospace', 'ui-monospace, monospace', '等寬', 'Monospace'],
+] as const
 
 export const textAlignmentChoices = [
   ['left', '靠左', 'Left'],
@@ -170,16 +177,12 @@ export function typographyInheritanceChanges<Property extends TypographyFieldPro
   return { patch, shorthand }
 }
 
-export function writeTypography(
-  engine: Engine,
-  id: string,
+function planTypography(
+  node: ComponentNode,
   device: ResponsiveDevice,
   values: Partial<Record<TypographyFieldProperty, string>>,
   skipMatching: boolean,
-): void {
-  if (engine.getSelection() !== id) return
-  const node = findNode(engine.getTree(), id)
-  if (!node || node.locked) return
+) {
   const current = typographyValues(node, device)
   const layer = device === 'desktop' ? node.style : node.responsiveStyles?.[device]
   const keys = Object.keys(layer ?? {})
@@ -209,9 +212,33 @@ export function writeTypography(
       removeFirst[key] = ''
     patch[key] = value
   }
-  function update(style: Style): void {
-    engine.update(id, device === 'desktop' ? { style } : { responsiveStyles: { [device]: style } })
+  return { patch, removeFirst }
+}
+
+function typographyLayer(device: ResponsiveDevice, style: Style): ComponentUpdate {
+  return device === 'desktop' ? { style } : { responsiveStyles: { [device]: style } }
+}
+
+export function fontSizePreviewPatch(node: ComponentNode, device: ResponsiveDevice, value: string) {
+  const { patch, removeFirst } = planTypography(node, device, { 'font-size': value }, false)
+  return {
+    ...typographyLayer(device, patch),
+    appendStyleDeclarations: Object.keys(removeFirst).length > 0,
   }
+}
+
+export function writeTypography(
+  engine: Engine,
+  id: string,
+  device: ResponsiveDevice,
+  values: Partial<Record<TypographyFieldProperty, string>>,
+  skipMatching: boolean,
+): void {
+  if (engine.getSelection() !== id) return
+  const node = findNode(engine.getTree(), id)
+  if (!node || node.locked) return
+  const { patch, removeFirst } = planTypography(node, device, values, skipMatching)
+  const update = (style: Style) => engine.update(id, typographyLayer(device, style))
   if (!Object.keys(patch).length) return
   if (!Object.keys(removeFirst).length) return update(patch)
   engine.batch(() => {

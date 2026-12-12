@@ -19,6 +19,7 @@ import {
   type PageImageAltOptions,
 } from './page-image-alt.js'
 import { createPageImageDraftReview } from './page-image-draft-review.js'
+import { collectPageImages } from './page-images.js'
 import { createPageImageWorksheetView } from './page-image-worksheet-view.js'
 import type { ImageWorksheetDraft } from './page-image-worksheet.js'
 import {
@@ -35,6 +36,7 @@ export interface PageImageAltPanelOptions extends PageImageAltOptions {
   initialFilter?: 'all' | 'missing'
   initialDevice?: ResponsiveDevice
   imageId?: string
+  sourceUrl?: string
   resume?: PageImageAltReviewResume
 }
 
@@ -75,6 +77,7 @@ const captions = {
     'Missing {missing} · Described {described} · Decorative {decorative}',
   ],
   empty: ['這個頁面沒有可檢查的圖片。', 'This page has no images to review.'],
+  empty_asset: ['這張素材目前沒有可檢查的使用位置。', 'This asset has no locations to review.'],
   unavailable_image: ['這張圖片目前無法編輯。', 'This image is no longer available to edit.'],
   no_results: ['沒有符合的圖片。', 'No matching images.'],
   previous: ['上一批圖片', 'Previous images'],
@@ -132,6 +135,10 @@ const captions = {
     '這張圖片已不在頁面上。草稿仍可複製。',
     'This image is no longer on the page. You can still copy your draft.',
   ],
+  removed_asset: [
+    '此位置已移除或改用其他素材。草稿仍可複製。',
+    'This location was removed or now uses another asset. You can still copy your draft.',
+  ],
   discard: ['捨棄這筆草稿', 'Discard this draft'],
   reload: ['載入目前描述', 'Load current description'],
   keepDraft: ['保留草稿並重新核對', 'Keep draft for review'],
@@ -174,6 +181,7 @@ const styles = `
 .sigil-alt-browse {display:grid;gap:8px;min-inline-size:0;}
 .sigil-alt-summary {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;}
 .sigil-alt-tools { display:grid; grid-template-columns:minmax(0,1fr) repeat(2,minmax(6rem,auto)); gap:6px; }
+.sigil-alt-tools-scoped { grid-template-columns:minmax(0,1fr) minmax(6rem,auto); }
 .sigil-alt-filter { display:grid; align-items:center; min-inline-size:0; }
 .sigil-alt-filter select,.sigil-alt-filter::after { grid-area:1/1; }
 .sigil-alt-filter::after { content:''; justify-self:end; pointer-events:none; margin-inline-end:12px; width:6px; height:6px; border:solid currentColor; border-width:0 1.5px 1.5px 0; transform:translateY(-2px) rotate(45deg); }
@@ -227,6 +235,8 @@ const styles = `
   .sigil-alt-panel { padding:10px; }
   .sigil-alt-tools {grid-template-columns:repeat(2,minmax(0,1fr));}
   .sigil-alt-tools > input {grid-column:1/-1;}
+  .sigil-alt-tools-scoped {grid-template-columns:minmax(0,1fr) minmax(5.5rem,auto);}
+  .sigil-alt-tools-scoped > input {grid-column:auto;}
   .sigil-alt-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:stretch; }
   .sigil-alt-work { grid-template-columns:minmax(0,1fr); gap:8px; }
   .sigil-alt-list { max-block-size:clamp(66px,17dvh,138px); }
@@ -243,6 +253,7 @@ const styles = `
 export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelOptions = {}) {
   const doc = opts.ownerDocument ?? document
   const imageId = opts.imageId
+  const sourceUrl = imageId ? undefined : opts.sourceUrl
   const review = imageId ? undefined : opts.resume
   const uid = 'sigil-page-alt-' + createId()
   const events = new AbortController()
@@ -311,7 +322,10 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
   const initialDevice = review ? review.device : opts.initialDevice
   deviceSelect.value = pageDevices.find((device) => device === initialDevice) ?? 'all'
   deviceWrap.append(deviceSelect)
-  tools.append(search, filterWrap, deviceWrap)
+  if (sourceUrl) {
+    tools.classList.add('sigil-alt-tools-scoped')
+    tools.append(search, filterWrap)
+  } else tools.append(search, filterWrap, deviceWrap)
   const count = part(doc.createElement('p'), 'count')
   count.setAttribute('aria-live', 'polite')
   const summary = part(doc.createElement('div'), 'summary')
@@ -450,6 +464,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
   const sourceCheckTrigger = button(summary, 'check-sources', () => {
     void checkSources()
   })
+  sourceCheckTrigger.hidden = !!sourceUrl
   const browse = part(doc.createElement('div'), 'browse')
   const worksheet =
     !imageId && engine.updateImageAltTexts
@@ -546,7 +561,8 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
     const descriptions = [hints.length ? note.id : '', changed ? feedback.id : ''].filter(Boolean)
     if (descriptions.length) alt.setAttribute('aria-describedby', descriptions.join(' '))
     else alt.removeAttribute('aria-describedby')
-    const message = failed ? 'failed' : removed ? 'removed' : changed ? 'conflict' : notice
+    const removedMessage = sourceUrl ? 'removed_asset' : 'removed'
+    const message = failed ? 'failed' : removed ? removedMessage : changed ? 'conflict' : notice
     const feedbackParent = changed ? editor : browse
     if (feedback.parentElement !== feedbackParent)
       feedbackParent.insertBefore(feedback, changed ? conflictActions : retry)
@@ -578,7 +594,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       !/(?:^|[,\s])data:(?!image\/)/i.test(value)
     const children: HTMLElement[] = []
     const override = pageImageDeviceSource(row, device)
-    for (const value of row.pictureSources) {
+    for (const value of sourceUrl ? [] : row.pictureSources) {
       if (device && value.device && value !== override) continue
       if (!safeSet(value.srcset)) continue
       const source = doc.createElement('source')
@@ -588,9 +604,9 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       if (value.sizes) source.sizes = value.sizes
       children.push(source)
     }
-    if (safeSet(row.srcset)) img.srcset = row.srcset!
-    if (row.sizes) img.sizes = row.sizes
-    const src = row.src?.trim()
+    if (!sourceUrl && safeSet(row.srcset)) img.srcset = row.srcset!
+    if (!sourceUrl && row.sizes) img.sizes = row.sizes
+    const src = (sourceUrl ?? row.src)?.trim()
     if (src && (!/^[a-z][a-z\d+.-]*:/i.test(src) || /^(?:https?:|blob:|data:image\/)/i.test(src)))
       img.src = src
     function showPreview(available: boolean, error = false) {
@@ -634,6 +650,10 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
     return variant ?? 'desktop'
   }
   function previewLabel(row: PageImageAlt, device: ResponsiveDevice | undefined) {
+    if (sourceUrl)
+      return [row.path, pageImageSourceLabel(sourceUrl, false, opts.i18n)]
+        .filter(Boolean)
+        .join(' · ')
     if (!device || !row.pictureSources.some((value) => value.device)) return row.sourceLabel
     const override = pageImageDeviceSource(row, device)
     if (!override)
@@ -721,7 +741,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
     list.hidden = !matches.length
     empty.hidden = !!matches.length || failed || (!!imageId && !!active())
     if (imageId) results.hidden = empty.hidden
-    const noImages = imageId ? 'unavailable_image' : 'empty'
+    const noImages = imageId ? 'unavailable_image' : sourceUrl ? 'empty_asset' : 'empty'
     empty.textContent = t(
       !items.length
         ? noImages
@@ -909,7 +929,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
     return uiText(opts.i18n, `device.${device}`, t(device))
   }
   function selectedDevice() {
-    return pageDevices.find((device) => device === deviceSelect.value)
+    return sourceUrl ? undefined : pageDevices.find((device) => device === deviceSelect.value)
   }
   function refresh(continueAt = -1) {
     if (signal.aborted || composing) return
@@ -918,7 +938,14 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
       if (imageId) {
         const item = findPageImageAlt(tree, imageId, opts)
         items = item ? [item] : []
-      } else items = collectPageImageAlts(tree, opts)
+      } else {
+        items = collectPageImageAlts(tree, opts)
+        if (sourceUrl) {
+          const asset = collectPageImages(tree, opts.richText).find(({ url }) => url === sourceUrl)
+          const ids = new Set(asset?.locations?.map(({ componentId }) => componentId))
+          items = items.filter(({ id }) => ids.has(id))
+        }
+      }
       byId.clear()
       names.clear()
       const totals = new Map<string, number>()
@@ -992,7 +1019,7 @@ export function createPageImageAltPanel(engine: Engine, opts: PageImageAltPanelO
 
   function draftIssue(id: string, draft: ImageAltDraft): Caption | undefined {
     const current = byId.get(id)
-    if (!current) return 'removed'
+    if (!current) return sourceUrl ? 'removed_asset' : 'removed'
     if (current.locked) return 'locked'
     if (conflict(current)) return 'conflict'
     if (!draft.text.trim()) return 'blank_draft'

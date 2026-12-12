@@ -29,6 +29,14 @@ export async function openCompactTextSearchOptions(dialog: Locator) {
   if (await options.isVisible()) await options.press('Enter')
 }
 
+export async function openLayerResultOptions(
+  panel: Locator,
+  use: (control: Locator) => Promise<void>,
+) {
+  const options = panel.locator('[data-layer-result-options][aria-expanded="false"]')
+  if (await options.isVisible()) await use(options)
+}
+
 export function layerSearchActions(
   page: Page,
   panel: Locator,
@@ -43,6 +51,7 @@ export function layerSearchActions(
     menu,
     item,
     async choose(label: string) {
+      await openLayerResultOptions(panel, use)
       await use(trigger)
       await use(item(label))
     },

@@ -21,6 +21,7 @@ type Mode = 'loading' | 'persistent' | 'session' | 'unavailable'
 type PresetUpdate =
   | { type: 'rename'; id: string; name: string; expectedName?: string }
   | { type: 'pin'; id: string; pinned: boolean }
+  | { type: 'replace'; id: string; expected: StylePreset; device: ResponsiveDevice; values: Style }
 type Mutation =
   | PresetUpdate
   | { type: 'add'; presets: readonly [StylePreset, ...StylePreset[]] }
@@ -84,10 +85,31 @@ export function decodeStylePreset(raw: unknown): StylePreset | undefined {
 
 function updatePreset(current: StylePreset, change: PresetUpdate): StylePreset {
   if (change.type === 'rename') return Object.freeze({ ...current, name: change.name })
+  if (change.type === 'replace')
+    return Object.freeze({ ...current, device: change.device, values: change.values })
   const next = { ...current }
   if (change.pinned) next.pinned = true
   else delete next.pinned
   return Object.freeze(next)
+}
+
+export function sameStylePresetVersion(first: StylePreset, second: StylePreset): boolean {
+  return (
+    first.id === second.id &&
+    first.name === second.name &&
+    first.device === second.device &&
+    (first.values === second.values ||
+      JSON.stringify(first.values) === JSON.stringify(second.values))
+  )
+}
+
+function matchesCurrent(current: StylePreset, change: Exclude<Mutation, { type: 'add' }>) {
+  if (change.type === 'replace') return sameStylePresetVersion(current, change.expected)
+  return (
+    change.type === 'pin' ||
+    change.expectedName === undefined ||
+    current.name === change.expectedName
+  )
 }
 
 function openDatabase(factory: IDBFactory): Promise<IDBDatabase> {
@@ -152,12 +174,7 @@ function commit(db: IDBDatabase, scope: string, change: Mutation): Promise<Style
     request.onsuccess = () => {
       const current = decodeStylePreset(request.result)
       if (!current) result = { ok: false, reason: 'missing' }
-      else if (
-        change.type !== 'pin' &&
-        change.expectedName !== undefined &&
-        current.name !== change.expectedName
-      )
-        result = { ok: false, reason: 'changed' }
+      else if (!matchesCurrent(current, change)) result = { ok: false, reason: 'changed' }
       else {
         try {
           if (change.type === 'remove') store.delete([scope, id])
@@ -296,12 +313,7 @@ function createGroup(view: Window | null, scope: string) {
     const { id } = change
     const current = records.find((item) => item.id === id)
     if (!current) return { ok: false, reason: 'missing' }
-    if (
-      change.type !== 'pin' &&
-      change.expectedName !== undefined &&
-      current.name !== change.expectedName
-    )
-      return { ok: false, reason: 'changed' }
+    if (!matchesCurrent(current, change)) return { ok: false, reason: 'changed' }
     const keep = records.filter((item) => item.id !== id)
     if (change.type !== 'remove') {
       const next = updatePreset(current, change)
@@ -393,6 +405,22 @@ export function createStylePresets(
     async rename(id: string, name: string, expectedName?: string): Promise<StylePresetResult> {
       if (!validName(name)) return { ok: false, reason: 'invalid-name' }
       return write({ type: 'rename', id, name: name.trim(), expectedName })
+    },
+    async replace(
+      expected: StylePreset,
+      device: ResponsiveDevice,
+      values: Style,
+    ): Promise<StylePresetResult> {
+      const original = decodeStylePreset(expected)
+      const next = decodeStylePreset({ ...expected, device, values })
+      if (!original || !next) return { ok: false, reason: 'invalid-style' }
+      return write({
+        type: 'replace',
+        id: original.id,
+        expected: original,
+        device: next.device,
+        values: next.values,
+      })
     },
     setPinned: (id: string, pinned: boolean) => write({ type: 'pin', id, pinned }),
     remove: (id: string, expectedName?: string) => write({ type: 'remove', id, expectedName }),

@@ -4,6 +4,7 @@ import {
   isPageDirection,
   isPageLanguageTag,
   listUnresolvedHtmlReferences,
+  readPageMetadataUrl,
   removeHtmlReferencesOutsideFragment,
   type ComponentNode,
   type I18n,
@@ -14,6 +15,7 @@ import {
 } from '@cluion/sigil-core'
 import { BLOCK_PREVIEW_DEVICE_WIDTHS, createBlockPreviewFrame } from './block-preview-frame.js'
 import { copyPlainText } from './clipboard-text.js'
+import { collectComponentExportLinks, referComponentLinksToPage } from './component-export-links.js'
 import { readComponentMarkdown } from './component-export-markdown.js'
 import { readComponentText } from './component-export-text.js'
 import { componentDisplayName } from './component-name.js'
@@ -52,12 +54,29 @@ const copy = {
     '{count} 個參照缺少片段內的目標',
     '{count} references without a target in this fragment',
   ],
+  oneReference: ['1 個參照缺少片段內的目標', '1 reference without a target in this fragment'],
   cleanedReferences: ['片段外參照已清理', 'References outside the fragment removed'],
+  handledReferences: ['片段外參照已處理', 'References outside the fragment resolved'],
   cleanReferences: ['清理指向原頁的參照', 'Remove references to the original page'],
   cleanReferencesHelp: [
     '只清理能在原頁找到目標的參照。受影響的頁內連結會保留文字並取消跳轉。',
     'This removes references with known targets on the original page. Affected links keep their text and stop navigating.',
   ],
+  cleanReferencesWithLinks: [
+    '保留已轉換的連結，清理其餘指向片段外已知目標的參照。',
+    'Keeps the updated links and removes other references to known targets outside the fragment.',
+  ],
+  referLinks: ['讓片段外的連結連回原頁', 'Link back to the original page'],
+  referLinksHelp: [
+    'HTML 會用原頁網址開啟片段外的區段。',
+    'The exported HTML will open those sections on the original page.',
+  ],
+  originalUrl: ['原頁網址', 'Original page URL'],
+  originalUrlInvalid: [
+    '請輸入完整的 HTTP 或 HTTPS 頁面網址，並移除 # 後的區段。',
+    'Enter a full HTTP or HTTPS page URL without a # fragment.',
+  ],
+  originalUrlRequired: ['請確認原頁網址', 'Check the original page URL'],
   copy: ['複製 HTML', 'Copy HTML'],
   copyText: ['複製純文字', 'Copy plain text'],
   copyMarkdown: ['複製 Markdown', 'Copy Markdown'],
@@ -118,6 +137,13 @@ const styles = `
 .sigil-component-export-reference-help {
   color:var(--sigil-color-muted,var(--chrome-muted,#475569));
 }
+.sigil-component-export-url:not([hidden]) {display:grid;gap:4px;margin-block:6px;}
+.sigil-component-export-url input {
+  box-sizing:border-box;inline-size:100%;min-height:44px;padding:6px 8px;
+  border:1px solid var(--export-line);border-radius:6px;background:var(--export-surface);color:inherit;font:inherit;font-size:16px;
+}
+.sigil-component-export-url input[aria-invalid=true] {border-color:var(--sigil-color-danger,#b91c1c);}
+.sigil-component-export-link-results {display:grid;gap:4px;}
 .sigil-component-export textarea {
   box-sizing:border-box;width:100%;min-height:clamp(92px,33dvh,320px);resize:vertical;padding:8px;
   border:1px solid var(--export-line);border-radius:6px;
@@ -182,6 +208,7 @@ export function openComponentExportDialog(options: {
   document: SigilDoc
   node: ComponentNode
   canvasFrame?: HTMLIFrameElement
+  publicPageUrl?: string
   initialDevice?: ResponsiveDevice
   initialViewportWidth?: number | null
   i18n?: I18n
@@ -240,10 +267,10 @@ export function openComponentExportDialog(options: {
   const dependencies = doc.createElement('details')
   const refsLabel = doc.createElement('summary')
   const refs = listUnresolvedHtmlReferences(node)
+  const pageLinks = collectComponentExportLinks(node, options.document.root, refs, options.richText)
   const cleanedRoot = refs.length
     ? removeHtmlReferencesOutsideFragment(node, options.document.root)
     : node
-  const cleanedRefs = cleanedRoot === node ? refs : listUnresolvedHtmlReferences(cleanedRoot)
   const refsList = doc.createElement('ul')
   const cleanField = doc.createElement('label')
   cleanField.className = 'sigil-component-export-check'
@@ -257,7 +284,45 @@ export function openComponentExportDialog(options: {
   cleanHelp.hidden = cleanField.hidden
   clean.setAttribute('aria-describedby', cleanHelp.id)
   cleanField.append(clean, cleanLabel)
-  dependencies.append(refsLabel, refsList, cleanField, cleanHelp)
+  const linkField = doc.createElement('label')
+  linkField.className = 'sigil-component-export-check'
+  linkField.hidden = !pageLinks.length
+  const refer = doc.createElement('input')
+  refer.type = 'checkbox'
+  const linkLabel = doc.createElement('span')
+  linkField.append(refer, linkLabel)
+  const urlField = doc.createElement('label')
+  urlField.className = 'sigil-component-export-url'
+  const urlLabel = doc.createElement('span')
+  const pageUrl = doc.createElement('input')
+  pageUrl.type = 'url'
+  pageUrl.dir = 'ltr'
+  pageUrl.spellcheck = false
+  pageUrl.value =
+    readPageMetadataUrl(options.publicPageUrl?.trim()) ??
+    readPageMetadataUrl(options.document.meta?.canonicalUrl) ??
+    ''
+  urlField.append(urlLabel, pageUrl)
+  const linkHint = doc.createElement('p')
+  linkHint.className = 'sigil-component-export-reference-help'
+  linkHint.id = title.id + '-page-link-help'
+  const urlError = doc.createElement('p')
+  urlError.id = title.id + '-page-url-error'
+  urlError.setAttribute('role', 'alert')
+  refer.setAttribute('aria-describedby', linkHint.id)
+  const linkResults = doc.createElement('ul')
+  linkResults.className = 'sigil-component-export-link-results'
+  dependencies.append(
+    refsLabel,
+    refsList,
+    linkField,
+    linkHint,
+    urlField,
+    urlError,
+    linkResults,
+    cleanField,
+    cleanHelp,
+  )
   const views = doc.createElement('div')
   views.className = 'sigil-component-export-controls sigil-component-export-views'
   views.setAttribute('role', 'group')
@@ -328,6 +393,10 @@ export function openComponentExportDialog(options: {
 
   let closed = false
   let data: HtmlParts | undefined
+  let exportRoot = node
+  let remainingRefs = refs
+  let changedLinks: ReturnType<typeof referComponentLinksToPage>['changes'] = []
+  let invalidPageUrl = false
   let htmlSource = ''
   let notice: keyof typeof copy | undefined
   let preparing: AbortController | undefined
@@ -351,12 +420,24 @@ export function openComponentExportDialog(options: {
   function snapshot(): SigilDoc {
     return {
       ...options.document,
-      root: clean.checked ? cleanedRoot : node,
+      root: exportRoot,
       stylesheets: include.checked ? options.document.stylesheets : undefined,
     }
   }
   function textFormat() {
     return view === 'text' || view === 'markdown' ? textFormats[view] : undefined
+  }
+  function renderReferenceSummary() {
+    const count = remainingRefs.length
+    if (invalidPageUrl && !dependencies.open) {
+      refsLabel.textContent = t('originalUrlRequired')
+    } else if (count === 1) {
+      refsLabel.textContent = t('oneReference')
+    } else if (count > 1) {
+      refsLabel.textContent = t('references').replace('{count}', String(count))
+    } else {
+      refsLabel.textContent = t(changedLinks.length ? 'handledReferences' : 'cleanedReferences')
+    }
   }
   function render() {
     const format = textFormat()
@@ -368,12 +449,20 @@ export function openComponentExportDialog(options: {
     cssNote.textContent = t('pageStyle')
     cssNote.hidden = showingText || !include.checked
     dependencies.hidden = showingText || !refs.length
-    const remaining = clean.checked ? cleanedRefs : refs
-    refsLabel.textContent = remaining.length
-      ? t('references').replace('{count}', String(remaining.length))
-      : t('cleanedReferences')
+    renderReferenceSummary()
     cleanLabel.textContent = t('cleanReferences')
-    cleanHelp.textContent = t('cleanReferencesHelp')
+    cleanHelp.textContent = t(
+      changedLinks.length ? 'cleanReferencesWithLinks' : 'cleanReferencesHelp',
+    )
+    linkLabel.textContent = t('referLinks')
+    linkHint.textContent = t('referLinksHelp')
+    linkHint.hidden = !pageLinks.length
+    urlLabel.textContent = t('originalUrl')
+    urlField.hidden = !refer.checked
+    urlError.textContent = invalidPageUrl ? t('originalUrlInvalid') : ''
+    pageUrl.setAttribute('aria-invalid', String(invalidPageUrl))
+    if (invalidPageUrl) pageUrl.setAttribute('aria-describedby', urlError.id)
+    else pageUrl.removeAttribute('aria-describedby')
     views.setAttribute('aria-label', t('view'))
     sourceButton.textContent = t('source')
     sourceButton.setAttribute('aria-pressed', String(view === 'source'))
@@ -403,6 +492,7 @@ export function openComponentExportDialog(options: {
     markdownButton.disabled = !!preparing
     include.disabled = !!preparing
     clean.disabled = !!preparing
+    refer.disabled = pageUrl.disabled = !!preparing
     download.disabled = !!preparing || !value
     copyButton.disabled = !value
     status.textContent = notice ? t(notice) : ''
@@ -427,8 +517,8 @@ export function openComponentExportDialog(options: {
     previewFailed = false
   }
   function updatePreview() {
-    previewPanel.hidden = view !== 'preview'
-    if (view === 'preview') {
+    previewPanel.hidden = view !== 'preview' || invalidPageUrl
+    if (!previewPanel.hidden) {
       const { root, meta, stylesheets } = snapshot()
       const device = deviceForViewportWidth(viewportWidth)
       previewFailed = false
@@ -478,27 +568,50 @@ export function openComponentExportDialog(options: {
     render()
   }
   function updateReferences() {
-    const remaining = clean.checked ? cleanedRefs : refs
     const rows = doc.createDocumentFragment()
-    for (const { attribute, value } of remaining) {
+    for (const { attribute, value } of remainingRefs) {
       const row = doc.createElement('li')
       const code = doc.createElement('code')
       code.textContent = `${attribute}="${value}"`
       row.append(code)
       rows.append(row)
     }
-    refsList.hidden = !remaining.length
+    refsList.hidden = !remainingRefs.length
     refsList.replaceChildren(rows)
+    linkResults.hidden = !changedLinks.length
+    linkResults.replaceChildren(
+      ...changedLinks.map(({ before, after }) => {
+        const item = doc.createElement('li')
+        const old = doc.createElement('bdi')
+        old.textContent = before
+        const next = doc.createElement('bdi')
+        next.textContent = after
+        item.append(old, ' → ', next)
+        return item
+      }),
+    )
   }
   function updateSource() {
     revision++
+    const url = refer.checked && readPageMetadataUrl(pageUrl.value.trim())
+    invalidPageUrl = refer.checked && !url
+    const relinked = url ? referComponentLinksToPage(node, pageLinks, url) : undefined
+    changedLinks = relinked?.changes ?? []
+    exportRoot = relinked?.root ?? node
+    if (clean.checked) {
+      exportRoot = relinked
+        ? removeHtmlReferencesOutsideFragment(exportRoot, options.document.root)
+        : cleanedRoot
+    }
+    remainingRefs = exportRoot === node ? refs : listUnresolvedHtmlReferences(exportRoot)
+    updateReferences()
     try {
-      data = options.serialize(snapshot())
+      data = invalidPageUrl ? undefined : options.serialize(snapshot())
     } catch {
       data = undefined
     }
     htmlSource = data?.html ? [data.styles, data.html].filter(Boolean).join('\n') : ''
-    notice = data?.html ? undefined : 'unavailable'
+    notice = invalidPageUrl || data?.html ? undefined : 'unavailable'
     clearPreview()
     updatePreview()
     render()
@@ -599,10 +712,10 @@ export function openComponentExportDialog(options: {
   markdownButton.addEventListener('click', () => setView('markdown'))
   previewButton.addEventListener('click', () => setView('preview'))
   include.addEventListener('change', updateSource)
-  clean.addEventListener('change', () => {
-    updateReferences()
-    updateSource()
-  })
+  dependencies.addEventListener('toggle', renderReferenceSummary)
+  clean.addEventListener('change', updateSource)
+  refer.addEventListener('change', updateSource)
+  pageUrl.addEventListener('input', updateSource)
   copyButton.addEventListener('click', () => void copySource())
   download.addEventListener('click', () => void downloadFileSource())
   dismiss.addEventListener('click', () => close())
@@ -611,7 +724,6 @@ export function openComponentExportDialog(options: {
     close()
   })
   dialog.addEventListener('close', () => close())
-  updateReferences()
   updateSource()
   try {
     dialog.showModal()

@@ -15,6 +15,8 @@ export function createReadOnlyPagePreview(
   snapshot: SigilDoc,
   options: {
     device: ResponsiveDevice
+    viewportWidth?: number
+    viewportHeight?: number
     i18n?: I18n
     embeddedMediaOnly?: boolean
     focusId?: string
@@ -22,6 +24,7 @@ export function createReadOnlyPagePreview(
     canvasFrame?: HTMLIFrameElement
     keepLocatedComponentInView?: boolean
     onComponentVisibility?(visible: boolean): void
+    onRendered?(document: Document): void
   },
 ) {
   const focus = options.focusId ? findNode(snapshot.root, options.focusId) : undefined
@@ -38,6 +41,8 @@ export function createReadOnlyPagePreview(
   if (targetIds.size) collectTargets(snapshot.root)
   const {
     setDevice,
+    fitViewport,
+    getViewportWidth,
     setReadingLink,
     readAnchor,
     followAnchor,
@@ -46,11 +51,14 @@ export function createReadOnlyPagePreview(
     destroy,
   } = createBlockPreviewFrame(mount, snapshot.root, {
     device: options.device,
+    viewportWidth: options.viewportWidth,
+    viewportHeight: options.viewportHeight,
     i18n: options.i18n,
     canvasFrame: options.canvasFrame,
     preserveComponentIds: true,
     keepLocatedComponentInView: options.keepLocatedComponentInView,
     onComponentVisibility: options.onComponentVisibility,
+    onRendered: options.onRendered,
     page: {
       meta: snapshot.meta,
       stylesheets: snapshot.stylesheets,
@@ -64,6 +72,8 @@ export function createReadOnlyPagePreview(
   })
   return {
     setDevice,
+    fitViewport,
+    getViewportWidth,
     setReadingLink,
     readAnchor,
     followAnchor,

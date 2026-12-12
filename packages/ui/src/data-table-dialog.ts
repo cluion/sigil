@@ -122,6 +122,7 @@ const words = {
   fill: ['填入欄位', 'Fill column'],
   stageFill: ['填入至草稿', 'Fill draft'],
   stageClear: ['從草稿清空', 'Clear in draft'],
+  stageTrim: ['清理至草稿', 'Trim in draft'],
   use: ['匯入至草稿', 'Import into draft'],
   apply: ['套用表格', 'Apply table'],
   undo: ['復原草稿', 'Undo change'],
@@ -993,8 +994,8 @@ export function openDataTableDialog(opts: DataTableDialogOptions): { close(): vo
     id: title.id,
     getDraft: () => draft,
     canStage: () => live() && view === 'fill' && !stale && !composing && opts.canEdit?.() !== false,
-    onReady(ready, clearing) {
-      const key = clearing ? 'stageClear' : 'stageFill'
+    onReady(ready, method) {
+      const key = method === 'clear' ? 'stageClear' : method === 'trim' ? 'stageTrim' : 'stageFill'
       captions.set(fillApply, key)
       fillApply.textContent = t(key)
       fillApply.disabled = !ready

@@ -1056,24 +1056,40 @@ test('runtime locale：保留 App 狀態、套用 override 與更新完整介面
   await page.getByRole('button', { name: 'Page structure', exact: true }).click()
   await expect(layerTree.getByRole('button', { name: 'Hide', exact: true }).first()).toBeVisible()
   await expect(layerTree.getByRole('button', { name: 'Lock', exact: true }).first()).toBeVisible()
-  await page.getByRole('button', { name: 'Keys', exact: true }).click()
-  await expect(page.locator('.sigil-help-panel li')).toHaveText([
-    'Delete / Backspace — Delete',
-    'Ctrl/Cmd+Z — Undo',
-    'Ctrl/Cmd+Shift+Z / Y — Redo',
-    'Ctrl/Cmd+Shift+F — Find and replace',
-    'Ctrl/Cmd+C / V — Copy / Paste',
-    'Ctrl/Cmd+S — Save',
-  ])
-  await page.getByRole('button', { name: 'Keys', exact: true }).click()
+  const keys = page.getByRole('button', { name: 'Keys', exact: true })
+  await keys.click()
+  const shortcuts = page.getByRole('dialog', { name: 'Keyboard shortcuts', exact: true })
+  await shortcuts.getByRole('combobox', { name: 'Key labels' }).selectOption('pc')
+  const entries = shortcuts.getByRole('region', { name: 'Shortcut list' })
+  for (const [command, binding] of [
+    ['Delete', 'Delete / Backspace'],
+    ['Undo', 'Ctrl+Z'],
+    ['Redo', 'Ctrl+Shift+Z / Ctrl+Y'],
+    ['Find and replace', 'Ctrl+Shift+F'],
+    ['Copy', 'Ctrl+C'],
+    ['Paste', 'Ctrl+V'],
+    ['Save', 'Ctrl+S'],
+    ['Focus quick formatting', 'Alt+F10'],
+  ] as const) {
+    const row = entries.locator('.sigil-shortcut-row').filter({
+      has: page.locator('dt').filter({ hasText: new RegExp('^' + command) }),
+    })
+    await expect(row.locator('.sigil-shortcut-bindings')).toHaveText(binding)
+  }
+  await shortcuts.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(keys).toBeFocused()
 
   await layerTree.getByRole('treeitem', { name: '主圖', exact: true }).click()
   await expect(page.locator('.sigil-tab')).toHaveText(['Content', 'Style', 'Advanced'])
   await expect(page.locator('.sigil-inspector .sigil-field-label')).toHaveText([
     'Image',
     'Alternative text',
+    'Tablet image',
+    'Mobile image',
     'Image link',
+    'Search sections',
     'Link to section',
+    'Custom link name',
   ])
   await page.getByRole('button', { name: 'Choose image', exact: true }).click()
   const media = page.getByRole('dialog', { name: 'Media library', exact: true })

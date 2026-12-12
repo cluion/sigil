@@ -259,6 +259,32 @@ describe('named style presets', () => {
     expect(store.list()).toEqual([])
   })
 
+  it('updates a stable preset, preserving a concurrent pin and rejecting a stale declaration order', async () => {
+    const store = open()
+    const added = await store.add('Workshop card', 'tablet', {
+      padding: '12px',
+      'padding-left': '8px',
+    })
+    if (!added.ok) throw new Error('Expected preset')
+    const original = (await store.get(added.id))!
+    await store.setPinned(added.id, true)
+    expect(
+      await store.replace(original, 'tablet', { 'padding-left': '8px', padding: '12px' }),
+    ).toEqual(added)
+    const current = (await store.get(added.id))!
+    expect(current).toMatchObject({ id: added.id, name: 'Workshop card', pinned: true })
+    expect(Object.keys(current.values)).toEqual(['padding-left', 'padding'])
+    expect(await store.replace(original, 'mobile', { color: 'navy' })).toEqual({
+      ok: false,
+      reason: 'changed',
+    })
+    expect(await store.replace(current, 'mobile', {})).toEqual({
+      ok: false,
+      reason: 'invalid-style',
+    })
+    expect(await store.get(added.id)).toEqual(current)
+  })
+
   it('pins by stable ID, preserves pins on rename and can unpin without changing the saved declarations', async () => {
     const store = open()
     const saved = await store.add('Cover', 'tablet', { 'border-radius': '8px' })

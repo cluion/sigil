@@ -1,22 +1,24 @@
 import { createId, type AssetStore } from '@cluion/sigil-core'
 import {
+  isMediaFileSizeLimit,
   mediaFormats,
   mediaShapes,
+  mediaUsageFilters,
   type MediaFormat,
-  type MediaMinimumSize,
+  type MediaSizeLimits,
   type MediaOrder,
   type MediaShape,
+  type MediaUsageFilter,
 } from './media-results.js'
 
-export interface MediaFilterState {
+export interface MediaFilterState extends MediaSizeLimits {
   query: string
-  usage: 'all' | 'used' | 'unused'
+  usage: MediaUsageFilter
   shape: MediaShape
   format: MediaFormat | 'all'
   order: MediaOrder
   pinned: boolean
   recent: boolean
-  minimum?: MediaMinimumSize
 }
 
 export interface MediaFilterPreset {
@@ -27,9 +29,16 @@ export interface MediaFilterPreset {
 
 export const MAX_MEDIA_FILTER_PRESETS = 12
 export const MAX_MEDIA_FILTER_NAME_LENGTH = 48
-const orderValues = new Set(['default', 'name', 'resolution', 'usage', 'frame'])
+const orderValues = new Set([
+  'default',
+  'name',
+  'resolution',
+  'usage',
+  'frame',
+  'smallest',
+  'largest',
+])
 const sessionPresets = new WeakMap<AssetStore, Map<string, MediaFilterPreset>>()
-const usageValues = new Set(['all', 'used', 'unused'])
 
 function nameOf(value: string) {
   const name = value.trim().normalize('NFC')
@@ -42,7 +51,7 @@ function decodeFilters(raw: MediaFilterState): MediaFilterState | undefined {
   if (
     typeof raw?.query !== 'string' ||
     raw.query.length > 512 ||
-    !usageValues.has(raw.usage) ||
+    !mediaUsageFilters.includes(raw.usage) ||
     !mediaShapes.includes(raw.shape) ||
     (raw.format !== 'all' && !mediaFormats.includes(raw.format)) ||
     !orderValues.has(raw.order) ||
@@ -63,6 +72,16 @@ function decodeFilters(raw: MediaFilterState): MediaFilterState | undefined {
     (includeUnknown !== undefined && includeUnknown !== true)
   )
     return
+  const maximum = raw.maximumFileSize
+  if (
+    maximum !== undefined &&
+    (!maximum ||
+      typeof maximum !== 'object' ||
+      Array.isArray(maximum) ||
+      !isMediaFileSizeLimit(maximum.kibibytes) ||
+      (maximum.includeUnknown !== undefined && maximum.includeUnknown !== true))
+  )
+    return
   return {
     query: raw.query.trim(),
     usage: raw.usage,
@@ -81,6 +100,12 @@ function decodeFilters(raw: MediaFilterState): MediaFilterState | undefined {
           },
         }
       : {}),
+    ...(maximum && {
+      maximumFileSize: {
+        kibibytes: maximum.kibibytes,
+        ...(maximum.includeUnknown && { includeUnknown: true }),
+      },
+    }),
   }
 }
 
@@ -93,7 +118,8 @@ export function hasMediaFilters(filters: MediaFilterState) {
     filters.order !== 'default' ||
     filters.pinned ||
     filters.recent ||
-    filters.minimum,
+    filters.minimum ||
+    filters.maximumFileSize,
   )
 }
 
@@ -155,7 +181,11 @@ export function createMediaFilterPresets(win: Window, assets: AssetStore, onChan
       .map(({ id, name, filters }) => ({
         id,
         name,
-        filters: { ...filters, ...(filters.minimum && { minimum: { ...filters.minimum } }) },
+        filters: {
+          ...filters,
+          ...(filters.minimum && { minimum: { ...filters.minimum } }),
+          ...(filters.maximumFileSize && { maximumFileSize: { ...filters.maximumFileSize } }),
+        },
       }))
       .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
   }

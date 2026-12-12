@@ -208,7 +208,12 @@ export function openTemplateImportDialog(options: {
   function renderRow(row: (typeof rows)[number]) {
     const saved = row.state === 'saved'
     row.name.textContent = row.label.input.value.trim() || row.template.label
-    row.clue.textContent = [row.category.input.value.trim(), row.summary.title, row.summary.detail]
+    row.clue.textContent = [
+      row.category.input.value.trim(),
+      row.summary.title,
+      row.summary.detail,
+      row.template.usageNote,
+    ]
       .filter(Boolean)
       .join(' · ')
     row.edit.textContent = t('details')

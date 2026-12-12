@@ -26,8 +26,9 @@ class SigilAssetTest extends TestCase
         $file = UploadedFile::fake()->image('poster.png', 160, 90);
         $bytes = $file->getContent();
         $response = $this->actingAs($user)->postJson('/sigil/assets', ['file' => $file]);
-        $response->assertCreated()->assertJsonStructure(['id', 'url', 'name', 'mimeType', 'thumbUrl'])
-            ->assertJsonPath('mimeType', 'image/png')->assertJsonPath('name', 'poster.png');
+        $response->assertCreated()->assertJsonStructure(['id', 'url', 'name', 'mimeType', 'thumbUrl', 'size'])
+            ->assertJsonPath('mimeType', 'image/png')->assertJsonPath('name', 'poster.png')
+            ->assertJsonPath('size', strlen($bytes));
 
         $asset = SigilAsset::query()->sole();
         $this->assertSame('sigil-media/'.$user->id.'/'.$asset->id.'.png', $asset->path);
@@ -56,6 +57,7 @@ class SigilAssetTest extends TestCase
 
         $this->actingAs($first)->getJson('/sigil/assets')->assertOk()->assertJsonCount(1)
             ->assertJsonPath('0.id', $firstUpload->json('id'))
+            ->assertJsonPath('0.size', $firstUpload->json('size'))
             ->assertJsonMissingPath('0.path')->assertJsonMissingPath('0.disk')->assertJsonMissingPath('0.user_id');
     }
 

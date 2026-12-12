@@ -98,6 +98,7 @@ export interface BlockDefinition {
   /** 短圖示，emoji 或單字 */
   icon?: string
   keywords?: string[]
+  usageNote?: string
   /** Expected root tag for drag feedback before the factory runs. */
   rootTag?: string
   /** Static component shown in the template gallery. */
@@ -221,6 +222,7 @@ export function templateToBlockDef(tpl: TemplateDef): BlockDefinition {
     rootTag: tpl.node.tagName,
     templateSource: tpl.node,
     category: tpl.category ?? '範本',
+    usageNote: tpl.usageNote,
     icon: tpl.icon,
     preview: () => structuredClone({ ...tpl.node, hidden: false, locked: false }),
     create: () => createFromTemplate(tpl.node),

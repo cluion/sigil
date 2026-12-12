@@ -44,6 +44,11 @@ interface StyleTransferDialogOptions {
   canvasFrame?: HTMLIFrameElement
   previewViewportWidth?: number
   previewTargetId?: string
+  presetChoices?: {
+    selected: string
+    entries: readonly { id: string; snapshot: StyleTransferSnapshot }[]
+    onApplied(id: string): void
+  }
   chooseDeclarations?: { targetName: string; initialSelection?: readonly string[] }
   targetScope?: ReadonlySet<string>
   getTrigger?: () => HTMLElement | undefined
@@ -63,6 +68,9 @@ const captions = {
   destination: ['套用至「{name}」', 'Apply to “{name}”'],
   origin: ['複製自「{name}」的{device}樣式', 'Copied from {name} on {device}'],
   preset: ['樣式預設「{name}」 · {device}', 'Style preset “{name}” · {device}'],
+  choosePreset: ['切換預設', 'Switch preset'],
+  comparePreset: ['對照預設', 'Compare with'],
+  currentStyle: ['目前樣式', 'Current styles'],
   scope: ['套用至{device} · {groups}', 'Apply on {device} · {groups}'],
   declarations: ['CSS 宣告（{count}/{total}）', 'CSS declarations ({count}/{total})'],
   noDeclarations: ['尚未勾選宣告', 'No declarations selected'],
@@ -107,6 +115,7 @@ const captions = {
   apply: ['套用至 {count} 個元件', 'Apply to {count} components'],
   applyOne: ['套用至 1 個元件', 'Apply to 1 component'],
   applySelected: ['套用樣式', 'Apply styles'],
+  applyPreset: ['套用「{name}」', 'Apply “{name}”'],
 } as const
 
 const deviceNames = {
@@ -148,6 +157,7 @@ const styles = `
 .sigil-style-target-origin,.sigil-style-target-path,.sigil-style-target-results {color:var(--st-muted);}
 .sigil-style-target-tools {display:grid;gap:8px;}
 .sigil-style-target-devices {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:8px;}
+.sigil-style-target-presets {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:6px;margin-block-end:4px;}
 .sigil-style-target-dialog :is(.sigil-style-target-devices,.sigil-style-preview-device > label) {position:relative;}
 .sigil-style-target-dialog :is(.sigil-style-target-devices,.sigil-style-preview-device > label)::after {
   content:'';pointer-events:none;position:absolute;inset-inline-end:12px;inset-block-end:19px;
@@ -205,6 +215,7 @@ const styles = `
 .sigil-style-target-device-impact dd {margin:0;overflow-wrap:anywhere;color:var(--st-muted);}
 .sigil-style-target-actions {justify-content:flex-end;}
 .sigil-style-target-dialog .sigil-style-target-apply {background:var(--st-accent);border-color:var(--st-accent);color:var(--st-on-accent);font-weight:600;}
+.sigil-style-target-dialog:has(.sigil-style-target-presets) .sigil-style-target-apply {max-inline-size:100%;overflow-wrap:anywhere;}
 .sigil-style-target-dialog.sigil-style-preview-open {inline-size:min(71rem,calc(100% - 20px));block-size:min(52rem,calc(100dvh - 20px));}
 ${styleChangesPreviewStyles}
 .sigil-style-target-actions .sigil-style-target-back {margin-inline-end:auto;}
@@ -273,6 +284,33 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
   destination.hidden = !chooseDeclarations
   const scope = doc.createElement('p')
   head.append(title, origin, destination, scope)
+  const presetChoices = opts.presetChoices
+  const presetSelect = presetChoices && doc.createElement('select')
+  const presetCaption = presetSelect && doc.createElement('span')
+  const referenceSelect = presetChoices && doc.createElement('select')
+  const referenceCaption = referenceSelect && doc.createElement('span')
+  const currentOption = referenceSelect?.appendChild(doc.createElement('option'))
+  if (currentOption) currentOption.value = ''
+  let activePreset = presetChoices?.selected
+  let referencePreset = ''
+  const presetOptions = presetChoices?.entries.map(({ id, snapshot }) => {
+    const option = doc.createElement('option')
+    const reference = doc.createElement('option')
+    option.value = reference.value = id
+    presetSelect?.append(option)
+    referenceSelect?.append(reference)
+    return { id, snapshot, option, reference }
+  })
+  if (presetSelect && presetCaption && referenceSelect && referenceCaption) {
+    const selectors = withClass(doc.createElement('div'), 'presets')
+    const field = withClass(doc.createElement('label'), 'devices')
+    field.append(presetCaption, presetSelect)
+    const against = withClass(doc.createElement('label'), 'devices')
+    against.append(referenceCaption, referenceSelect)
+    selectors.append(field, against)
+    head.insertBefore(selectors, origin)
+    origin.hidden = true
+  }
   const tools = withClass(doc.createElement('div'), 'tools')
   const search = doc.createElement('input')
   search.type = 'search'
@@ -528,11 +566,13 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     selectMatches.hidden = !search.value.trim() || !matching.length
     const all = matching.length > 0 && matching.every(includes)
     selectMatches.textContent = t(all ? 'unmatch' : 'match', matching.length)
-    apply.textContent = previewTargetId
-      ? t('applySelected')
-      : chosen.size === 1
-        ? t('applyOne')
-        : t('apply', chosen.size)
+    apply.textContent = referencePreset
+      ? t('applyPreset').replace('{name}', () => snapshot.name)
+      : previewTargetId
+        ? t('applySelected')
+        : chosen.size === 1
+          ? t('applyOne')
+          : t('apply', chosen.size)
     apply.disabled =
       submitting || !hasDeclarations || (previewTargetId ? !preview || !selectedPlan : !chosen.size)
     showPreview.disabled =
@@ -644,7 +684,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     scroll.scrollTop = savedListScroll
     if (focus) focusSelection()
   }
-  function openPreview() {
+  function openPreview(focus = true) {
     if (preview || !opts.canvasFrame) return
     if (engine.getTree().id !== sessionRoot || !hostPath()) return close()
     refresh()
@@ -659,12 +699,31 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     const target = destinations.includes(device) ? device : destinations[0]!
     try {
       const canvas = opts.canvasFrame.contentDocument
+      const reference = presetOptions?.find(({ id }) => id === referencePreset)?.snapshot
+      const referencePlan =
+        reference &&
+        selectedPlan &&
+        previewSelectedStyle(draft.root, selectedPlan.target.id, reference, device, {
+          i18n,
+          richText: opts.richText,
+        })
       const allProperties =
-        Object.keys(snapshot.values).some((key) => key.toLowerCase() === 'all') &&
+        [snapshot, reference].some(
+          (style) => style && Object.keys(style.values).some((key) => key.toLowerCase() === 'all'),
+        ) &&
         canvas?.defaultView &&
         canvas.documentElement
           ? Array.from(canvas.defaultView.getComputedStyle(canvas.documentElement))
           : []
+      const properties = styleTransferComparisonProperties(
+        snapshot.values,
+        snapshot.selected,
+        allProperties,
+      )
+      if (reference)
+        properties.push(
+          ...styleTransferComparisonProperties(reference.values, reference.selected, allProperties),
+        )
       preview = createStyleChangesPreviewPanel(previewMount, {
         canvasFrame: opts.canvasFrame,
         root: draft.root,
@@ -684,19 +743,23 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
         previewDeviceLabel: labelDevice,
         applyingDevices: destinations,
         widthControl: { mount: dialog, i18n },
-        comparisonProperties: styleTransferComparisonProperties(
-          snapshot.values,
-          snapshot.selected,
-          allProperties,
-        ),
+        comparisonProperties: reference ? [...new Set(properties)] : properties,
+        referenceChanges:
+          reference &&
+          new Map(referencePlan ? [[referencePlan.target.id, referencePlan.changes]] : []),
         targets: selectedPlan ? [selectedPlan.target] : selectedTargets(),
         initialView: savedPreview,
-        text: t,
+        text: (key) =>
+          reference && key === 'before'
+            ? reference.name
+            : reference && key === 'after'
+              ? snapshot.name
+              : t(key),
         onEscape: () => (canReturnToSelection ? leavePreview() : close()),
       })
       previewRoot = draft.root
       refreshActions()
-      preview.focus()
+      if (focus) preview.focus()
     } catch {
       previewMount.replaceChildren()
       leavePreview()
@@ -771,6 +834,20 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
       /\{(name|device)\}/g,
       (_, key) => (key === 'name' ? snapshot.name : labelDevice(snapshot.device)),
     )
+    if (presetCaption && presetSelect && presetOptions) {
+      presetCaption.textContent = t('choosePreset')
+      for (const { id, snapshot, option, reference } of presetOptions) {
+        option.textContent =
+          reference.textContent = `${snapshot.name} · ${labelDevice(snapshot.device)}`
+        reference.disabled = id === activePreset
+      }
+      presetSelect.value = activePreset ?? ''
+    }
+    if (referenceCaption && referenceSelect && currentOption) {
+      referenceCaption.textContent = t('comparePreset')
+      currentOption.textContent = t('currentStyle')
+      referenceSelect.value = referencePreset
+    }
     if (targetName !== undefined)
       destination.textContent = t('destination').replace('{name}', () => targetName)
     const groups = styleTransferGroups
@@ -940,7 +1017,41 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
     },
     { signal },
   )
-  showPreview.addEventListener('click', openPreview, { signal })
+  function rebuildPresetPreview() {
+    if (preview) leavePreview(false)
+    failure = undefined
+    translate()
+    openPreview(false)
+  }
+  presetSelect?.addEventListener(
+    'change',
+    () => {
+      const next = presetOptions?.find(({ id }) => id === presetSelect.value)
+      if (closed || submitting || !next || next.id === activePreset) return
+      if (next.id === referencePreset) referencePreset = activePreset ?? ''
+      snapshot = next.snapshot
+      activePreset = next.id
+      hasDeclarations = snapshot.selected.size > 0
+      rebuildPresetPreview()
+    },
+    { signal },
+  )
+  referenceSelect?.addEventListener(
+    'change',
+    () => {
+      if (
+        closed ||
+        submitting ||
+        referenceSelect.value === activePreset ||
+        referenceSelect.value === referencePreset
+      )
+        return
+      referencePreset = referenceSelect.value
+      rebuildPresetPreview()
+    },
+    { signal },
+  )
+  showPreview.addEventListener('click', () => openPreview(), { signal })
   back.addEventListener('click', () => leavePreview(), { signal })
   deviceImpact.addEventListener('toggle', refreshDeviceImpact, { signal })
   apply.addEventListener(
@@ -987,6 +1098,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
         refresh()
         return
       }
+      if (activePreset !== undefined) presetChoices?.onApplied(activePreset)
       close()
       opts.onApplied?.(changed)
     },
@@ -1015,6 +1127,7 @@ export function openStyleTransferDialog(opts: StyleTransferDialogOptions): { clo
         else close()
       } else if (event.key === 'Tab') {
         const first =
+          presetSelect ??
           preview?.firstControl ??
           (chooseDeclarations ? declarationSummary : previewTargetId ? cancel : search)
         const last =

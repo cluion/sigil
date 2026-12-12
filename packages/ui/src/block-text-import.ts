@@ -1,6 +1,6 @@
 import { createId, type ComponentNode } from '@cluion/sigil-core'
 import type { BlockDef } from './blocks-panel.js'
-import { readTablePaste, type TablePaste } from './data-table-dialog-paste.js'
+import { readSpreadsheetRows, type TablePaste } from './data-table-dialog-paste.js'
 import type { SpreadsheetFormat } from './spreadsheet-tsv.js'
 
 type PastedList = { listTag: 'ol' | 'ul'; items: string[]; start?: number }
@@ -12,6 +12,7 @@ export interface PastedTable {
   rows: string[][]
   alignments: PastedTableAlignment[]
   spreadsheetFormat?: SpreadsheetFormat
+  generatedHeaders?: true
 }
 export type PastedTextBlock = { text: string; headingLevel?: number } | PastedList | PastedTable
 export type ReadPastedTables = (source: string) => Map<number, { end: number; block: PastedTable }>
@@ -33,19 +34,40 @@ export function isOrderedListStart(value: number): boolean {
 export function parsePastedSpreadsheet(
   source: string,
   format: SpreadsheetFormat,
+  createHeader?: (column: number) => string,
 ): { ok: true; block: PastedTable } | Extract<TablePaste, { ok: false }> {
-  const table = readTablePaste(source, format)
+  if (createHeader && !source.trim()) return { ok: false, error: { reason: 'empty' } }
+  const table = readSpreadsheetRows(source, format, {
+    includesHeaders: !createHeader,
+    requireRectangular: true,
+  })
   if (!table.ok) return table
+  const rows = table.rows.map(({ cells }) => cells)
+  const headers = createHeader ? rows[0]!.map((_, index) => createHeader(index + 1)) : rows.shift()!
+  if (!rows.length) return { ok: false, error: { reason: 'body' } }
   return {
     ok: true,
     block: {
       table: source,
-      headers: table.headers,
-      rows: table.rows,
-      alignments: table.headers.map(() => 'start'),
+      headers,
+      rows,
+      alignments: headers.map(() => 'start'),
       spreadsheetFormat: format,
+      ...(createHeader && { generatedHeaders: true }),
     },
   }
+}
+
+export function detectPastedSpreadsheetFormat(
+  source: string,
+  types: readonly string[],
+): SpreadsheetFormat | undefined {
+  if (source.length > 256 * 1024 || !source.trim()) return
+  if (types.includes('text/tab-separated-values')) return 'tsv'
+  if (types.includes('text/csv')) return 'csv'
+  if (!source.includes('\t') || !/[\r\n]/.test(source)) return
+  const parsed = readSpreadsheetRows(source, 'tsv', { requireRectangular: true })
+  if (parsed.ok && parsed.rows.length > 1 && parsed.rows[0]!.cells.length > 1) return 'tsv'
 }
 
 export function pastedTextTag(block: PastedTextBlock): string {

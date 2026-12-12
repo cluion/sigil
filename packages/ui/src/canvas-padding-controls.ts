@@ -32,6 +32,18 @@ const labels = {
   horizontal: ['左右兩邊', 'Left and right'],
   all: ['全部四邊', 'All sides'],
   value: ['內距（px）', 'Padding (px)'],
+  snap: ['拖曳吸附', 'Drag snap'],
+  free: ['自由', 'Free'],
+  original: ['查看原始', 'View original'],
+  resume: ['返回預覽', 'Back to preview'],
+  pair_gesture: ['拖曳同步兩邊', 'Drag opposite sides'],
+  all_gesture: ['拖曳同步四邊', 'Drag all sides'],
+  handle_hint: [
+    '用方向鍵微調 1 px，按住 Shift 每次調整 10 px，Home 歸零。按住 Alt 拖曳同步兩邊，Shift 同步四邊。',
+    'Use arrow keys to move by 1 px, Shift for 10 px, Home to reset to zero. Alt-drag for opposite sides or Shift-drag for all sides.',
+  ],
+  handles: ['內距把手', 'Padding handles'],
+  edge: ['內距', 'padding'],
   mixed: ['不同數值', 'Mixed'],
   inherit: ['預覽沿用上層', 'Preview inheritance'],
   edit_values: ['返回調整數值', 'Return to values'],
@@ -65,6 +77,8 @@ const labels = {
 const marginLabels: Partial<Record<keyof typeof labels, readonly [string, string]>> = {
   title: ['調整外距', 'Adjust margin'],
   value: ['外距（px）', 'Margin (px)'],
+  handles: ['外距把手', 'Margin handles'],
+  edge: ['外距', 'margin'],
   apply: ['套用外距', 'Apply margin'],
   inherit_note: [
     '套用後會清除此裝置的外距覆寫，沿用較寬裝置。',
@@ -105,6 +119,15 @@ const css = `
 .sigil-padding-heading small,.sigil-padding-controls label span {color:var(--padding-muted);font-size:12px;}
 .sigil-padding-transform-note,.sigil-padding-protected-note,.sigil-spacing-inherit-note {flex-basis:100%;color:var(--padding-muted);}
 .sigil-padding-heading .sigil-spacing-inherit {margin-inline-start:4px;}
+.sigil-spacing-fields,.sigil-spacing-actions {display:flex;min-inline-size:0;align-items:end;gap:6px;}
+.sigil-spacing-actions {margin-inline-start:auto;}
+.sigil-spacing-fields select {inline-size:100%;}
+.sigil-spacing-fields label:last-child {min-inline-size:5em;}
+.sigil-spacing-hints {container-type:inline-size;flex:1 0 0;min-inline-size:0;align-self:center;color:var(--padding-muted);font-size:12px;}
+.sigil-spacing-hints small {display:none;font:inherit;align-items:center;gap:6px;white-space:nowrap;}
+.sigil-spacing-hints kbd {min-inline-size:32px;padding:1px 3px;text-align:center;font:inherit;font-size:11px;border:1px solid var(--padding-rule);border-radius:4px;}
+@container (min-width:150px) { .sigil-spacing-hints small {display:flex;margin-block:2px;} }
+@media(pointer:coarse),(max-width:760px) {.sigil-spacing-hints {display:none;}}
 .sigil-padding-controls label {display:grid;gap:2px;min-inline-size:0;}
 .sigil-padding-controls :is(input,select,button) {
   min-inline-size:0;box-sizing:border-box;block-size:32px;padding:2px 7px;border:1px solid var(--padding-rule);
@@ -113,6 +136,10 @@ const css = `
 .sigil-padding-controls input {width:6em;}
 .sigil-padding-controls input:read-only {color:var(--padding-muted);background:var(--sigil-color-surface-2,var(--padding-paper));}
 .sigil-padding-controls button {cursor:pointer;}
+.sigil-padding-controls .sigil-spacing-compare {border-color:transparent;}
+.sigil-padding-controls .sigil-spacing-compare::before {content:'';display:inline-block;width:11px;height:11px;margin-inline-end:5px;
+  border:1px solid currentColor;border-radius:50%;background:linear-gradient(90deg,currentColor 50%,transparent 50%);vertical-align:-1px;}
+.sigil-padding-controls .sigil-spacing-compare:is([aria-pressed=true],:enabled:hover) {border-color:var(--padding-accent);color:var(--padding-accent);}
 .sigil-padding-controls .sigil-padding-apply-short {display:none;}
 .sigil-padding-controls button[type=submit] {background:var(--padding-accent);color:var(--padding-on-accent);border-color:transparent;}
 .sigil-padding-controls button:disabled {opacity:.55;cursor:default;}
@@ -120,7 +147,8 @@ const css = `
 .sigil-padding-controls :is(select,input,button):focus-visible {outline:2px solid var(--sigil-color-focus,var(--padding-accent));outline-offset:1px;}
 .sigil-padding-controls [role=status]:not(:empty) {flex-basis:100%;color:var(--sigil-color-danger,#b91c1c);}
 .sigil-theme-dark .sigil-padding-controls [role=status]:not(:empty) {color:#fca5a5;}
-.sigil-padding-viewport {position:absolute;z-index:5;overflow:hidden;pointer-events:none;}
+.sigil-padding-viewport {--edge-ink:#066448;position:absolute;z-index:5;overflow:hidden;pointer-events:none;}
+.sigil-padding-viewport[data-spacing-property=margin] {--edge-ink:#92400e;}
 .sigil-padding-viewport [hidden],.sigil-padding-viewport[hidden] {display:none;}
 .sigil-padding-box {position:absolute;box-sizing:border-box;pointer-events:none;}
 .sigil-padding-band {position:absolute;background:rgba(16,185,129,.19);pointer-events:none;}
@@ -128,7 +156,20 @@ const css = `
 .sigil-padding-band[data-side=bottom] {inset:auto 0 0;}
 .sigil-padding-band[data-side=left] {inset:0 auto 0 0;}
 .sigil-padding-band[data-side=right] {inset:0 0 0 auto;}
-.sigil-padding-handle {position:absolute;pointer-events:auto;touch-action:none;user-select:none;cursor:ns-resize;}
+.sigil-padding-handle {cursor:ns-resize;}
+.sigil-padding-viewport .sigil-padding-handle {position:absolute;pointer-events:auto;touch-action:none;user-select:none;
+  padding:0;border:0;background:transparent;appearance:none;box-shadow:none;min-width:0;min-height:0;}
+.sigil-padding-handle:focus-visible {outline:none;}
+.sigil-padding-handle:focus-visible span {outline:2px solid var(--edge-ink);outline-offset:1px;}
+.sigil-padding-handle span {display:none;position:absolute;top:var(--value-y);left:var(--value-x);transform:translate(-50%,-50%);
+  background:var(--edge-ink);color:#fff;border:1px solid #fff;border-radius:6px;box-shadow:0 1px 4px #0f172a33;
+  white-space:nowrap;padding:2px 4px;font:600 11px/15px var(--sigil-font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums;}
+.sigil-padding-handle[data-compact] span {font-size:10px;padding-inline:3px;}
+.sigil-padding-handle[data-compact] span small {display:none;}
+.sigil-padding-handle span small {font-size:10px;font-weight:500;}
+.sigil-padding-handle:is(:hover,:focus-visible,[data-dragging]) {z-index:1;}
+.sigil-padding-viewport:not([data-small]) .sigil-padding-handle[data-active=true] span,
+.sigil-padding-handle:is(:hover,:focus-visible,[data-dragging]) span {display:block;z-index:1;}
 .sigil-padding-handle[data-padding-handle=left],.sigil-padding-handle[data-padding-handle=right] {cursor:ew-resize;}
 .sigil-padding-handle::after {content:'';position:absolute;left:var(--grip-x);top:var(--grip-y);transform:translate(-50%,-50%);
   box-sizing:border-box;background:#fff;border:2px solid #047857;border-radius:6px;width:23px;height:8px;box-shadow:0 0 0 1px #fff;}
@@ -140,14 +181,23 @@ const css = `
 }
 .sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-handle::after {border-color:#92400e;}
 .sigil-padding-viewport[data-spacing-property=margin] .sigil-padding-handle:is([data-active=true],:hover)::after {background:#92400e;}
+.sigil-padding-viewport:not([data-small]) .sigil-padding-handle[data-active=true]::after,
+.sigil-padding-handle:is(:hover,:focus-visible,[data-dragging])::after {opacity:0;}
 @media(pointer:coarse),(max-width:760px) {
   .sigil-padding-controls :is(input,select,button) {block-size:44px;min-inline-size:44px;}
   .sigil-padding-controls input {font-size:16px;}
 }
-@media(max-width:420px) {
+@media(max-width:580px) {
   .sigil-padding-controls {gap:4px 6px;padding:5px 7px;}
-  .sigil-padding-heading {flex-basis:100%;}
-  .sigil-padding-controls input {width:4.4em;}
+  .sigil-padding-heading,.sigil-spacing-fields,.sigil-spacing-actions {flex-basis:100%;}
+  .sigil-spacing-fields label:first-child {flex:1;}
+  .sigil-spacing-fields label:last-child {min-inline-size:0;inline-size:5.25em;}
+  .sigil-padding-controls label span {white-space:nowrap;font-size:11px;}
+  .sigil-padding-controls select {padding-inline:2px;font-size:13px;}
+  .sigil-padding-controls input {width:4.7em;appearance:textfield;}
+  .sigil-padding-controls input::-webkit-inner-spin-button {appearance:none;}
+  .sigil-spacing-actions {justify-content:end;}
+  .sigil-spacing-actions .sigil-spacing-compare {margin-inline-end:auto;}
   .sigil-padding-controls .sigil-padding-apply-short {display:inline;}
   .sigil-padding-controls .sigil-padding-apply-full {display:none;}
 }
@@ -172,7 +222,20 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   const outerNodes = canvasAncestors(iframe)
   const innerNodes = canvasAncestors(target)
   let screenScale = { x: 1, y: 1 }
-  let drag: { side: BoxSide; id: number; origin: number; value: number; scale: number } | undefined
+  let drag:
+    | {
+        side: BoxSide
+        scope: CanvasSpacingScope
+        previous: CanvasSpacingScope
+        id: number
+        origin: number
+        value: number
+        scale: number
+        restore(): boolean
+        handle: HTMLButtonElement
+        last: number
+      }
+    | undefined
   const style = doc.createElement('style')
   style.textContent = css
   const form = doc.createElement('form')
@@ -204,6 +267,34 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   input.step = 'any'
   input.dataset.paddingValue = ''
   valueField.append(valueLabel, input)
+  const snapField = doc.createElement('label')
+  const snapLabel = doc.createElement('span')
+  const snap = doc.createElement('select')
+  snap.dataset.spacingSnap = ''
+  for (const step of [0, 4, 8]) {
+    const option = doc.createElement('option')
+    option.value = String(step)
+    option.textContent = step + ' px'
+    snap.append(option)
+  }
+  snapField.append(snapLabel, snap)
+  const fields = doc.createElement('div')
+  fields.className = 'sigil-spacing-fields'
+  fields.append(sideField, valueField, snapField)
+  const hints = doc.createElement('div')
+  hints.className = 'sigil-spacing-hints'
+  const shortcuts = (['Alt', 'Shift'] as const).map((key) => {
+    const hint = doc.createElement('small')
+    const shortcut = doc.createElement('kbd')
+    shortcut.textContent = key
+    const caption = doc.createTextNode('')
+    hint.append(shortcut, caption)
+    hints.append(hint)
+    return { key, caption }
+  })
+  const compare = doc.createElement('button')
+  compare.className = 'sigil-spacing-compare'
+  compare.type = 'button'
   const apply = doc.createElement('button')
   apply.type = 'submit'
   const applyFull = doc.createElement('span')
@@ -213,6 +304,10 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   apply.append(applyFull, applyShort)
   const cancel = doc.createElement('button')
   cancel.type = 'button'
+  cancel.className = 'sigil-padding-cancel'
+  const actions = doc.createElement('div')
+  actions.className = 'sigil-spacing-actions'
+  actions.append(compare, cancel, apply)
   const status = doc.createElement('span')
   status.setAttribute('role', 'status')
   status.id = 'sigil-padding-status-' + createId()
@@ -225,23 +320,14 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   const inheritNote = doc.createElement('small')
   inheritNote.className = 'sigil-spacing-inherit-note'
   inheritNote.setAttribute('role', 'note')
-  form.append(
-    heading,
-    sideField,
-    valueField,
-    apply,
-    cancel,
-    protectedNote,
-    note,
-    inheritNote,
-    status,
-  )
+  form.append(heading, fields, hints, actions, protectedNote, note, inheritNote, status)
   const viewport = doc.createElement('div')
   viewport.className = 'sigil-padding-viewport'
   if (margin) viewport.dataset.spacingProperty = 'margin'
-  viewport.setAttribute('aria-hidden', 'true')
+  viewport.setAttribute('role', 'group')
   const box = doc.createElement('div')
   box.className = 'sigil-padding-box'
+  box.setAttribute('aria-hidden', 'true')
   viewport.append(box)
   const choices = (Object.keys(canvasSpacingSides) as CanvasSpacingScope[]).map((scope) => {
     const option = doc.createElement('option')
@@ -254,10 +340,29 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     band.className = 'sigil-padding-band'
     band.dataset.side = side
     box.append(band)
-    const handle = doc.createElement('div')
+    const handle = doc.createElement('button')
+    handle.type = 'button'
     handle.className = 'sigil-padding-handle'
     handle.dataset.paddingHandle = side
+    const reading = doc.createElement('span')
+    reading.setAttribute('aria-hidden', 'true')
+    const number = doc.createTextNode('')
+    const unit = doc.createElement('small')
+    unit.textContent = ' px'
+    reading.append(number, unit)
+    handle.append(reading)
     viewport.append(handle)
+    handle.addEventListener('keydown', (event) => nudge(side, event), { signal })
+    handle.addEventListener(
+      'click',
+      (event) => {
+        if (event.detail || drag || closed || draft.comparing() || draft.inheriting()) return
+        choose(scopeFor(side))
+        input.focus({ preventScroll: true })
+        input.select()
+      },
+      { signal },
+    )
     handle.addEventListener(
       'pointerdown',
       (event) => {
@@ -267,28 +372,40 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
           event.button !== 0 ||
           !draft.valid() ||
           draft.inheriting() ||
+          draft.comparing() ||
           draft.isProtected(side)
         )
           return
         position()
         if (viewport.hidden || handle.hidden) return
         event.preventDefault()
-        choose(side)
-        select.focus({ preventScroll: true })
+        const previous = scopeFor(side)
+        const scope = event.shiftKey ? 'all' : scopeFor(side, event.altKey)
+        choose(scope)
+        handle.focus({ preventScroll: true })
+        if (input.readOnly) return
+        const value = draft.values()[side]
         drag = {
           side,
+          scope,
+          previous,
           id: event.pointerId,
           origin: coordinate(side, event),
-          value: draft.values()[side],
+          value,
+          last: value,
+          handle,
+          restore: draft.checkpoint(),
           scale: side === 'top' || side === 'bottom' ? screenScale.y : screenScale.x,
         }
+        handle.toggleAttribute('data-dragging', true)
+        renderStatus()
         handle.setPointerCapture?.(event.pointerId)
       },
       { signal },
     )
     // A cancelled touch discards just this gesture; the author's earlier inputs stay in the draft.
     handle.addEventListener('lostpointercapture', abortDrag, { signal })
-    return { side, band, handle }
+    return { side, band, handle, number }
   })
   container.append(viewport)
   mount.append(style, form)
@@ -309,7 +426,14 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   function renderStatus() {
     status.textContent = error ? text(error) : ''
     input.setAttribute('aria-invalid', String(error === 'invalid'))
-    apply.disabled = error === 'invalid'
+    const original = draft.comparing()
+    hints.hidden = original || draft.inheriting()
+    const locked = original || !!drag
+    select.disabled = input.disabled = snap.disabled = inherit.disabled = locked
+    apply.disabled = locked || error === 'invalid'
+    compare.disabled = !!drag || error === 'invalid' || !draft.changed()
+    compare.textContent = text(original ? 'resume' : 'original')
+    compare.setAttribute('aria-pressed', String(original))
   }
 
   function renderScope() {
@@ -328,7 +452,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   function renderInheritance() {
     const previewing = draft.inheriting()
     inherit.textContent = text(previewing ? 'edit_values' : 'inherit')
-    sideField.hidden = valueField.hidden = previewing
+    fields.hidden = compare.hidden = previewing
     inheritNote.hidden = !previewing
     inheritNote.textContent = text('inherit_note')
     renderScope()
@@ -346,7 +470,11 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     renderScope()
     error = undefined
     renderStatus()
-    for (const part of parts) part.handle.dataset.active = String(sides.includes(part.side))
+    for (const part of parts) {
+      const selected = String(sides.includes(part.side))
+      part.handle.dataset.active = selected
+      part.handle.setAttribute('aria-pressed', selected)
+    }
   }
 
   function commitInput() {
@@ -370,20 +498,67 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     return side === 'left' || side === 'right' ? event.clientX : event.clientY
   }
 
+  function scopeFor(side: BoxSide, pair = false): CanvasSpacingScope {
+    if (pair) return side === 'top' || side === 'bottom' ? 'vertical' : 'horizontal'
+    const sides: readonly BoxSide[] = canvasSpacingSides[active]
+    return sides.includes(side) ? active : side
+  }
+
+  function direction(side: BoxSide) {
+    const inward = side === 'bottom' || side === 'right' ? -1 : 1
+    return margin ? -inward : inward
+  }
+
+  function nudge(side: BoxSide, event: KeyboardEvent) {
+    if (
+      closed ||
+      drag ||
+      event.isComposing ||
+      event.ctrlKey ||
+      event.metaKey ||
+      draft.inheriting() ||
+      draft.comparing() ||
+      !draft.valid()
+    )
+      return
+    const vertical = side === 'top' || side === 'bottom'
+    const positive = vertical ? 'ArrowDown' : 'ArrowRight'
+    const negative = vertical ? 'ArrowUp' : 'ArrowLeft'
+    if (event.key !== positive && event.key !== negative && event.key !== 'Home') return
+    event.preventDefault()
+    event.stopPropagation()
+    const scope = scopeFor(side, event.altKey)
+    choose(scope)
+    if (input.readOnly) return
+    const step = (event.key === positive ? 1 : -1) * (event.shiftKey ? 10 : 1)
+    const value = event.key === 'Home' ? 0 : draft.values()[side] + step * direction(side)
+    input.value = String(margin ? value : Math.max(0, value))
+    mixed = false
+    renderScope()
+    commitInput()
+  }
+
   function move(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return
-    const { side, value, origin, scale } = drag
-    const inward = side === 'bottom' || side === 'right' ? -1 : 1
-    const sign = margin ? -inward : inward
-    const distance = ((coordinate(side, event) - origin) * sign) / scale
-    const candidate = value + Math.round(distance * 1000) / 1000
-    const next = margin ? candidate : Math.max(0, candidate)
-    if (draft.set(side, next)) {
-      input.value = String(next)
-      error = undefined
+    const { side, scope, value, origin, scale } = drag
+    const delta = coordinate(side, event) - origin
+    const candidate = value + (delta * direction(side)) / scale
+    const step = Number(snap.value)
+    const snapped = step
+      ? Math.sign(candidate) * Math.round(Math.abs(candidate) / step) * step
+      : Math.round(candidate * 1000) / 1000
+    const next = Math.abs(delta) < 2 ? value : margin ? snapped : Math.max(0, snapped)
+    if (next === drag.last && !error) return
+    // Returning to the origin must preserve distinct values on linked edges.
+    if (next === value ? drag.restore() : draft.set(scope, next)) {
+      drag.last = next
+      if (mixed || error || next === value) choose(scope)
+      else input.value = String(next)
       schedule()
-    } else error = 'invalid'
-    renderStatus()
+    } else {
+      error = 'invalid'
+      renderStatus()
+    }
   }
 
   function abortDrag(event: PointerEvent) {
@@ -391,15 +566,24 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     cancelDrag()
   }
 
-  function cancelDrag() {
+  function finishDrag(cancelled: boolean) {
     if (!drag) return
-    const { side, value, id } = drag
+    const { previous, id, handle, restore } = drag
+    const rejected = !cancelled && error === 'invalid'
     drag = undefined
-    const handle = parts.find((part) => part.side === side)?.handle
-    if (handle?.hasPointerCapture(id)) handle.releasePointerCapture(id)
-    draft.set(side, value)
-    choose(side)
+    handle.removeAttribute('data-dragging')
+    if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id)
+    const restored = (!cancelled && !rejected) || restore()
+    choose(previous)
+    if (!restored || rejected) {
+      error = 'failed'
+      renderStatus()
+    }
     schedule()
+  }
+
+  function cancelDrag() {
+    finishDrag(true)
   }
 
   function close(applied: boolean) {
@@ -409,6 +593,10 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
   }
 
   function position() {
+    if (draft.comparing()) {
+      viewport.hidden = note.hidden = true
+      return
+    }
     const geometry = measureCanvasOverlay(container, iframe, target, outerNodes, innerNodes)
     const transformedMargin =
       margin &&
@@ -444,6 +632,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     const height = (bottom - top) * fy
     screenScale = { x: frame.x * content.x, y: frame.y * content.y }
     viewport.hidden = false
+    viewport.toggleAttribute('data-small', width < 116 || height < 60)
     viewport.style.left = frameX + left * fx + 'px'
     viewport.style.top = frameY + top * fy + 'px'
     viewport.style.width = width + 'px'
@@ -458,7 +647,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     box.style.height = (boxBottom - boxTop) * fy + 'px'
     const middleX = (geometry.left + geometry.right) / 2
     const middleY = (geometry.top + geometry.bottom) / 2
-    for (const { side, band, handle } of parts) {
+    for (const { side, band, handle, number } of parts) {
       const vertical = side === 'top' || side === 'bottom'
       const isStart = side === 'top' || side === 'left'
       const scale = vertical ? fy : fx
@@ -491,6 +680,16 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
       handle.style.height = h + 'px'
       handle.style.setProperty('--grip-x', clamp(x - hx, 4, w - 4) + 'px')
       handle.style.setProperty('--grip-y', clamp(y - hy, 4, h - 4) + 'px')
+      const value = String(values[side])
+      const compact = !vertical && !margin && px * scale < 39
+      handle.toggleAttribute('data-compact', compact)
+      const half = Math.min(width / 2, (compact ? 7 : 17) + value.length * 3.25)
+      const offsetX = vertical || margin ? 0 : (isStart ? -1 : 1) * (compact ? 11 : 19)
+      const offsetY = vertical && !margin ? (isStart ? -1 : 1) * 10 : 0
+      handle.style.setProperty('--value-x', clamp(x + offsetX, half, width - half) - hx + 'px')
+      handle.style.setProperty('--value-y', clamp(y + offsetY, 14, height - 14) - hy + 'px')
+      if (number.data !== value) number.data = value
+      handle.setAttribute('aria-description', value + ' px. ' + handle.title)
     }
   }
 
@@ -509,14 +708,22 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     deviceName.textContent = text(device)
     note.textContent = text('transformed')
     renderInheritance()
+    viewport.setAttribute('aria-label', text('handles'))
     sideLabel.textContent = text('side')
     valueLabel.textContent = text('value')
+    snapLabel.textContent = text('snap')
+    snap.options[0]!.textContent = text('free')
+    for (const { key, caption } of shortcuts)
+      caption.data = text(key === 'Alt' ? 'pair_gesture' : 'all_gesture')
     apply.setAttribute('aria-label', text('apply'))
     applyFull.textContent = text('apply')
     applyShort.textContent = text('apply_short')
     cancel.textContent = text('cancel')
     for (const { scope, option } of choices) option.textContent = text(scope)
-    for (const { side, handle } of parts) handle.title = text(side) + ' · ' + text('value')
+    for (const { side, handle } of parts) {
+      handle.setAttribute('aria-label', text(side) + ' ' + text('edge'))
+      handle.title = text('handle_hint')
+    }
     renderStatus()
     position()
   }
@@ -529,13 +736,28 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
       event.defaultPrevented
     )
       return
-    if (!drag && !form.contains(event.target as Node)) return
+    if (!drag && !form.contains(event.target as Node) && !viewport.contains(event.target as Node))
+      return
     event.preventDefault()
     event.stopPropagation()
     if (drag) cancelDrag()
     else close(false)
   }
   doc.addEventListener('keydown', escape, { signal, capture: true })
+  compare.addEventListener(
+    'click',
+    () => {
+      if (closed || drag || draft.inheriting()) return
+      if (!draft.compare(!draft.comparing())) {
+        error = 'failed'
+        renderStatus()
+        return
+      }
+      choose(active)
+      position()
+    },
+    { signal },
+  )
   inherit.addEventListener(
     'click',
     () => {
@@ -567,7 +789,7 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     'submit',
     (event) => {
       event.preventDefault()
-      if (closed || (!draft.inheriting() && !commitInput())) return
+      if (closed || drag || draft.comparing() || (!draft.inheriting() && !commitInput())) return
       if (draft.apply()) close(true)
       else {
         error = 'failed'
@@ -583,13 +805,15 @@ export function createCanvasSpacingControls(options: SpacingControlOptions) {
     (event) => {
       if (!drag || event.pointerId !== drag.id) return
       move(event)
-      drag = undefined
+      finishDrag(false)
     },
     { signal },
   )
   doc.addEventListener('pointercancel', abortDrag, { signal })
+  win.addEventListener('blur', cancelDrag, { signal })
   const scrollOptions = { capture: true, passive: true, signal }
-  target.ownerDocument.addEventListener('scroll', schedule, scrollOptions)
+  // An iframe scroll can run after the outer document's animation callbacks.
+  target.ownerDocument.addEventListener('scroll', position, scrollOptions)
   doc.addEventListener('scroll', schedule, scrollOptions)
   win.addEventListener('resize', schedule, { signal })
   const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule)

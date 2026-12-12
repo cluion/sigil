@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
 import { openCompactTextSearchOptions, prepareDemo } from './demo-fixture'
 import { workshopRegistration } from './mixed-content'
@@ -56,6 +56,302 @@ async function readCanvasSearchHighlight(owner: Locator) {
     const range = highlight?.values().next().value
     if (!range || !el.contains(range.startContainer)) return null
     return { text: range.toString(), start: range.startOffset }
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px replacement layout' : 'Keyboard replacement layout', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 740 }, hasTouch: touch })
+
+    test('tracks proofreading progress for exact matches and advances to unchecked text', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const live = page.frameLocator('.sigil-canvas-iframe')
+      await expect(live.locator('[data-sigil-id]').first()).toBeVisible()
+      const opened = await page.evaluate(() => {
+        const sdk = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        sdk.engine.update(sdk.engine.getTree().id, {
+          children: [
+            {
+              id: 'repeat',
+              name: 'Repeated terms',
+              type: 'text',
+              content: 'Booking starts now. Booking closes at five.',
+            },
+            { id: 'middle', name: 'Desk notice', type: 'text', content: 'Booking at the desk' },
+            {
+              id: 'locked',
+              name: 'Locked notice',
+              type: 'text',
+              locked: true,
+              content: 'Booking with staff',
+            },
+          ],
+        })
+        return sdk.runCommand('find-replace')
+      })
+      expect(opened).toBe(true)
+      const snapshot = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { doc: engine.toJSON(), steps: engine.getHistory().entries.length }
+        })
+      const original = await snapshot()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      const finder = page.getByRole('dialog', { name: 'Find and replace', exact: true })
+      const results = finder.getByRole('listbox').getByRole('option')
+      const query = finder.getByRole('searchbox')
+      const replacement = finder.getByRole('textbox', { name: 'Replace with' })
+      const resume = button(finder, 'Continue proofreading')
+      const bar = page.locator('.sigil-page-text-visit')
+      const place = bar.getByRole('status')
+      const advance = button(bar, 'Mark reviewed and advance')
+      const mark = button(bar, 'Mark reviewed')
+      const unmark = button(bar, 'Unmark reviewed')
+      const back = button(bar, 'Return to text search')
+      await query.fill('Booking')
+      await replacement.fill('Registration')
+      await expect(results).toHaveCount(4)
+      await use(button(finder, 'Show on canvas'))
+      await expect(place).toHaveText('1 / 4')
+      await use(advance)
+      await expect(place).toHaveText('2 / 4 · Reviewed 1 of 4')
+      if (!touch) await expect(advance).toBeFocused()
+      if (touch) {
+        await expect(page.locator('.sigil-sdk-settings')).toBeHidden()
+        expect((await page.locator('.sigil-canvas-iframe').boundingBox())!.height).toBeGreaterThan(
+          260,
+        )
+      }
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('proofreading-on-canvas.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(back)
+      await expect(page.locator('.sigil-sdk-settings')).toBeVisible()
+      await expect(results.nth(0)).toContainText('Reviewed')
+      await expect(results.nth(1)).not.toContainText('Reviewed')
+      await expect(query).toHaveValue('Booking')
+      await expect(replacement).toHaveValue('Registration')
+      await use(resume)
+      await expect(place).toHaveText('2 / 4 · Reviewed 1 of 4')
+      await use(advance)
+      await expect(place).toHaveText('3 / 4 · Reviewed 2 of 4')
+      await use(advance)
+      await expect(live.locator('[data-sigil-id="locked"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await use(mark)
+      await expect(place).toHaveText('4 / 4 · Reviewed 4 of 4')
+      await expect(unmark).toBeVisible()
+      await use(back)
+      await expect(resume).toBeHidden()
+      await use(button(finder, 'Replace all'))
+      await expect(button(finder, 'Confirm 3 replacements')).toBeEnabled()
+      await use(button(finder, 'Back'))
+      expect(await snapshot()).toEqual(original)
+
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('middle', { content: 'Booking at the updated desk' })
+      })
+      await expect(results.nth(2)).not.toContainText('Reviewed')
+      await expect(results.nth(3)).toContainText('Reviewed')
+      await use(resume)
+      await expect(place).toHaveText('3 / 4 · Reviewed 3 of 4')
+      await use(mark)
+      await expect(unmark).toBeVisible()
+      await use(unmark)
+      await expect(place).toHaveText('3 / 4 · Reviewed 3 of 4')
+      expect(errors).toEqual([])
+    })
+
+    test('previews reviewed replacements in the page layout and rechecks a stale draft', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const live = page.frameLocator('.sigil-canvas-iframe')
+      await expect(live.locator('[data-sigil-id]').first()).toBeVisible()
+      const opened = await page.evaluate(() => {
+        const sdk = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const { engine } = sdk
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'title',
+              type: 'text',
+              tagName: 'h2',
+              name: 'Workshop title',
+              content: 'Book',
+              style: { width: '174px', 'font-size': '20px', 'line-height': '24px' },
+            },
+            {
+              id: 'copy',
+              type: 'text',
+              tagName: 'p',
+              name: 'Keep notice',
+              content: 'Book in person',
+            },
+            {
+              id: 'register',
+              type: 'text',
+              tagName: 'a',
+              name: 'Registration link',
+              content: 'Book',
+              attributes: { href: '#details' },
+              style: { display: 'inline-block' },
+            },
+            {
+              id: 'locked',
+              type: 'text',
+              tagName: 'p',
+              content: 'Book at the desk',
+              attributes: { id: 'details' },
+              locked: true,
+              style: { 'margin-top': '420px' },
+            },
+          ],
+        })
+        return sdk.runCommand('find-replace')
+      })
+      expect(opened).toBe(true)
+      const snapshot = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { doc: engine.toJSON(), steps: engine.getHistory().entries.length }
+        })
+      const original = await snapshot()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.getByRole('dialog', { name: 'Find and replace', exact: true })
+      const button = (host: Locator, name: string) =>
+        host.getByRole('button', { name, exact: true })
+      const replacement = 'Reserve a place in the weekend printmaking workshop'
+      await dialog.getByRole('searchbox', { name: 'Find text' }).fill('Book')
+      await dialog.getByRole('textbox', { name: 'Replace with' }).fill(replacement)
+      await use(button(dialog, 'Replace all'))
+      const replacementRows = dialog.getByRole('list', { name: 'Replacement preview' })
+      const keep = replacementRows.getByRole('checkbox', { name: /Keep notice/ })
+      await (touch ? keep.tap() : keep.press('Space'))
+      await expect(keep).not.toBeChecked()
+      await use(button(replacementRows, 'Edit text for change 3 · Registration link'))
+      const custom = page.getByRole('dialog', { name: 'Edit text for change 3', exact: true })
+      await custom
+        .getByRole('textbox', { name: 'Replacement for this match' })
+        .fill('Reserve online')
+      await use(button(custom, 'Apply text'))
+      await use(button(dialog, 'Filter preview'))
+      const filter = dialog.getByRole('combobox', { name: 'Show changes', exact: true })
+      await filter.selectOption({ label: 'Included' })
+      const previewButton = button(dialog, 'Preview replacement layout')
+      const canvasWidth = await page
+        .locator('iframe.sigil-canvas-iframe')
+        .evaluate((el) => el.clientWidth)
+      await use(previewButton)
+      const preview = page.getByRole('dialog', { name: 'Replacement layout', exact: true })
+      const panes = preview.locator('.sigil-page-change-preview-panes iframe')
+      const readFrame = (index: number) =>
+        panes.nth(index).evaluate((frame: HTMLIFrameElement) => {
+          const view = frame.contentDocument
+          const node = (id: string) => view?.querySelector('[data-sigil-id="' + id + '"]')
+          return {
+            width: frame.contentWindow?.innerWidth,
+            title: node('title')?.textContent,
+            titleHeight: node('title')?.getBoundingClientRect().height,
+            copy: node('copy')?.textContent,
+            link: node('register')?.textContent,
+            locked: node('locked')?.textContent,
+            focused: view
+              ?.querySelector('[data-sigil-batch-preview-current]')
+              ?.getAttribute('data-sigil-id'),
+          }
+        })
+      const device = preview.locator('.sigil-page-change-preview-devices')
+      await expect.poll(async () => (await readFrame(0)).width).toBe(canvasWidth)
+      await use(button(device, 'Mobile'))
+      await expect
+        .poll(() => readFrame(0))
+        .toMatchObject({
+          width: 375,
+          title: 'Book',
+          titleHeight: 24,
+          focused: 'title',
+        })
+      await expect
+        .poll(() => readFrame(1))
+        .toMatchObject({
+          width: 375,
+          title: replacement,
+          copy: 'Book in person',
+          link: 'Reserve online',
+          locked: 'Book at the desk',
+        })
+      expect((await readFrame(1)).titleHeight).toBeGreaterThan((await readFrame(0)).titleHeight!)
+      if (touch) {
+        const versions = preview.getByRole('group', { name: 'Preview version', exact: true })
+        await use(button(versions, 'Before'))
+        await expect(button(versions, 'Before')).toHaveAttribute('aria-pressed', 'true')
+        await use(button(versions, 'After'))
+        await expect(button(versions, 'After')).toHaveAttribute('aria-pressed', 'true')
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('replacement-layout-320.png'),
+            animations: 'disabled',
+          })
+      }
+      const next = button(preview, 'Next changed layer')
+      await use(next)
+      await expect.poll(async () => (await readFrame(1)).focused).toBe('register')
+      await use(button(preview, 'Back to replacement list'))
+      await expect(previewButton).toBeFocused()
+      await expect(filter).toHaveValue('included')
+      await expect(replacementRows).toContainText('Reserve online')
+      expect(await snapshot()).toEqual(original)
+
+      await use(previewButton)
+      await expect.poll(async () => (await readFrame(1)).focused).toBe('register')
+      await expect(button(device, 'Mobile')).toHaveAttribute('aria-pressed', 'true')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('copy', { content: 'Check availability in person' })
+      })
+      const apply = button(preview, 'Confirm 2 replacements')
+      await expect(apply).toBeDisabled()
+      await expect(
+        preview.getByRole('status').filter({ hasText: 'The page changed.' }),
+      ).toBeVisible()
+      await use(button(preview, 'Back to replacement list'))
+      await expect(filter).toHaveValue('included')
+      await expect(replacementRows).toContainText('Reserve online')
+      const beforeApply = await snapshot()
+      await use(previewButton)
+      await expect.poll(async () => (await readFrame(1)).copy).toBe('Check availability in person')
+      await use(apply)
+      await expect(preview).toBeHidden()
+      await expect(dialog.getByRole('listbox', { name: 'Search results' })).toBeFocused()
+      await expect(live.locator('[data-sigil-id="title"]')).toHaveText(replacement)
+      await expect(live.getByRole('link', { name: 'Reserve online' })).toHaveAttribute(
+        'href',
+        '#details',
+      )
+      await expect(live.locator('[data-sigil-id="locked"]')).toHaveText('Book at the desk')
+      expect((await snapshot()).steps).toBe(beforeApply.steps + 1)
+      await use(button(dialog, 'Cancel'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect((await snapshot()).doc).toEqual(beforeApply.doc)
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
   })
 }
 

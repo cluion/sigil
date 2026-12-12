@@ -26,6 +26,8 @@ type Placement = 'before' | 'after' | 'inside'
 type Destination = { parentId: string; index: number; placement: Placement }
 type CopyPlacement = NonNullable<ReturnType<typeof prepareDragCopy>>['canPlace']
 
+export const LAYER_EXPAND_DELAY = 600
+
 function destinationAt(
   source: SourceLocation,
   path: readonly ComponentNode[],
@@ -114,12 +116,15 @@ export function createLayerDrag(opts: {
   onStart: () => void
   onMoved: (id: string) => void
   onCopied?: (result: SiblingTransferResult) => void
+  expandForDrag?: (node: ComponentNode) => (() => void) | undefined
 }) {
   const { engine, tree, richText } = opts
   const doc = tree.ownerDocument
   const win = doc.defaultView!
   let cancel: (() => void) | undefined
   let suppressClick = false
+  let session = 0
+  const opened = new Map<string, () => void>()
   const dropTarget: LayerDropTarget = {
     available: () => tree.isConnected && opts.canStart(),
     open: (id, repaint, initialRoot, batch) => open(repaint, id, initialRoot, batch),
@@ -137,6 +142,7 @@ export function createLayerDrag(opts: {
     batch?: SiblingBatch,
     copy?: CopyPlacement,
   ): LayerDropSession {
+    const currentSession = ++session
     const initial = id === undefined ? undefined : transferSourceLocation(initialRoot, id, richText)
     let root = initialRoot
     let source = initial
@@ -147,6 +153,8 @@ export function createLayerDrag(opts: {
     let frame: number | undefined
     let scrollAt = 0
     let scrollDirection = 0
+    let pending: HTMLElement | undefined
+    let timer: number | undefined
 
     function hit(event: PointerEvent): LayerDropHit | undefined {
       if (!dropTarget.available()) return
@@ -181,12 +189,47 @@ export function createLayerDrag(opts: {
       }
     }
 
+    function stopExpanding() {
+      if (timer !== undefined) win.clearTimeout(timer)
+      timer = undefined
+      pending?.removeAttribute('data-layer-expanding')
+      pending = undefined
+    }
+
+    function expand() {
+      const row = pending
+      if (!point || !row || !row.isConnected || !dropTarget.available()) return stopExpanding()
+      // Recheck the pointer and block restrictions after the dwell.
+      repaint(point)
+      if (pending !== row) return
+      stopExpanding()
+      const node = path.at(-1)
+      if (!node || node.id !== row.dataset.layerId || !point) return
+      const restore = opts.expandForDrag?.(node)
+      if (restore) {
+        opened.set(node.id, restore)
+        repaint(point)
+      }
+    }
+
     function mark(hit: LayerDropHit | undefined) {
       const next = hit?.place ? hit.row : undefined
       if (highlighted !== next) highlighted?.removeAttribute('data-layer-drop')
       highlighted = next
       if (next && hit?.place && next.dataset.layerDrop !== hit.place.placement)
         next.dataset.layerDrop = hit.place.placement
+      const branch =
+        opts.expandForDrag &&
+        hit?.place?.placement === 'inside' &&
+        next?.getAttribute('aria-expanded') === 'false'
+          ? next
+          : undefined
+      if (branch === pending) return
+      stopExpanding()
+      if (!branch) return
+      pending = branch
+      branch.dataset.layerExpanding = ''
+      timer = win.setTimeout(expand, LAYER_EXPAND_DELAY)
     }
 
     function scrollStep(box: HTMLElement, event: PointerEvent) {
@@ -216,6 +259,7 @@ export function createLayerDrag(opts: {
     }
 
     function pause() {
+      stopExpanding()
       point = undefined
       scrollDirection = 0
       if (frame !== undefined) win.cancelAnimationFrame(frame)
@@ -240,6 +284,19 @@ export function createLayerDrag(opts: {
       clear() {
         pause()
         mark(undefined)
+        if (!opened.size) return
+        // Alt reopens synchronously. A drop validates the live row before changing the tree.
+        const before = engine.getTree()
+        queueMicrotask(() => {
+          if (currentSession !== session) return
+          const after = engine.getTree()
+          const selected = engine.getSelection()
+          const keep = after !== before && selected ? findComponentPath(after, selected) : []
+          for (const [id, restore] of Array.from(opened).reverse()) {
+            if (!keep.some((node) => node.id === id)) restore()
+          }
+          opened.clear()
+        })
       },
     }
   }
@@ -326,7 +383,9 @@ export function createLayerDrag(opts: {
       const hit = layer?.hit(event)
       layer?.mark(hit)
       const placement = hit?.place?.placement ?? (hit ? 'invalid' : 'outside')
-      feedback.show(event, name, placement, hit?.row.getAttribute('aria-label') ?? '')
+      feedback.show(event, name, placement, hit?.row.getAttribute('aria-label') ?? '', {
+        row: hit?.row,
+      })
       feedback.cursor(hit?.place ? (copying ? 'copy' : 'grabbing') : 'not-allowed')
     }
 

@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilDoc } from '@cluion/sigil-core'
 import type { SigilEditor } from '@cluion/sigil'
-import { prepareDemo } from './demo-fixture'
+import { openCompactTextSearchOptions, prepareDemo } from './demo-fixture'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const content = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
@@ -531,6 +531,111 @@ test('Studio 可從預覽的章節清單直接編輯指定標題，鎖定章節�
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px heading levels' : 'Desktop heading levels', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 760 } : { width: 1360, height: 850 },
+      hasTouch: touch,
+    })
+
+    test('filters preview headings and keeps the level through device changes and editing', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections' + (touch ? '' : '&theme=light'))
+      const baseline = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'title', type: 'text', tagName: 'h1', content: 'Workshop guide' },
+            { id: 'intro', type: 'text', tagName: 'h2', content: 'Overview' },
+            { id: 'detail', type: 'text', tagName: 'h3', content: 'Workshop details' },
+            {
+              id: 'desktop-only',
+              type: 'text',
+              tagName: 'h2',
+              content: 'Desktop notes',
+              hiddenOn: ['mobile'],
+            },
+            {
+              id: 'mobile-only',
+              type: 'text',
+              tagName: 'h2',
+              content: 'Mobile notes',
+              hiddenOn: ['desktop'],
+            },
+            {
+              id: 'signup',
+              type: 'section',
+              name: 'Signup',
+              attributes: { id: 'signup' },
+              children: [{ id: 'signup-copy', type: 'text', content: 'Sign up' }],
+            },
+            { id: 'next', type: 'text', tagName: 'h2', content: 'Next steps' },
+          ],
+        })
+        return engine.toJSON()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, 'Desktop'))
+      await use(button(page, 'Preview'))
+      await use(button(page, 'Jump to section'))
+      const finder = page.getByRole('dialog', { name: 'Jump to section', exact: true })
+      const level = finder.getByRole('combobox', { name: 'Heading level' })
+      const results = finder.locator('ol button[data-section-id]')
+      const heading = (name: string) => content(page).getByRole('heading', { name, exact: true })
+      await expect(level).toHaveValue('all')
+      await expect(results).toHaveCount(5)
+      await level.selectOption('primary')
+      await expect(results).toHaveCount(4)
+      await expect(finder.locator('[data-section-id="detail"]')).toHaveCount(0)
+      await level.selectOption('6')
+      await expect(
+        finder.getByRole('status').filter({ hasText: 'No matching headings.' }),
+      ).toBeVisible()
+      await level.selectOption('2')
+      await expect(results).toHaveCount(3)
+      const query = finder.getByRole('searchbox')
+      await query.fill('#signup')
+      await expect(level).toBeHidden()
+      await expect(finder.locator('[data-section-id="signup"]')).toBeVisible()
+      await query.fill('')
+      await expect(level).toHaveValue('2')
+      if (touch && info.project.name === 'chromium') {
+        await expect(level).toHaveCSS('min-height', '44px')
+        await page.screenshot({
+          path: info.outputPath('preview-heading-level-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(finder.locator('[data-section-id="intro"]'))
+      await expect(heading('Overview')).toBeInViewport()
+      const nav = page.getByRole('group', { name: 'Preview heading navigation' })
+      await expect(nav.getByRole('status')).toHaveText(/Overview.*Heading 1 of 3/)
+      await expect(nav.locator('.sigil-preview-search-count')).toHaveText('H2 · 1 / 3')
+      await use(nav.getByRole('button', { name: 'Next heading', exact: true }))
+      await expect(nav.getByRole('status')).toHaveText(/Desktop notes.*Heading 2 of 3/)
+      await use(button(page, 'Mobile'))
+      await expect(heading('Desktop notes')).toBeHidden()
+      await expect(nav.getByRole('status')).toHaveText(/Mobile notes.*Heading 2 of 3/)
+
+      await use(nav.getByRole('button', { name: /^Open heading list/ }))
+      await expect(level).toHaveValue('2')
+      await expect(results).toHaveCount(3)
+      await use(finder.getByRole('button', { name: /^Edit heading .*Mobile notes/ }))
+      await expect(selected(page)).toHaveAttribute('data-sigil-id', 'mobile-only')
+      await use(button(page, 'Return to preview search'))
+      await expect(level).toHaveValue('2')
+      await expect(results).toHaveCount(3)
+      await expect(finder.locator('[data-section-id="detail"]')).toHaveCount(0)
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(baseline)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('Studio 預覽標題導覽支援鍵盤、裝置切換與回到清單', async ({ page }, info) => {
   await page.setViewportSize({ width: 1360, height: 850 })
   const errors = await prepareDemo(page)
@@ -569,6 +674,10 @@ test('Studio 預覽標題導覽支援鍵盤、裝置切換與回到清單', asyn
   const last = content(page).getByRole('heading', { name: '報到方式', exact: true })
   await expect(nav).toBeHidden()
   await jump.press('Enter')
+  const level = finder.getByRole('combobox', { name: '標題層級' })
+  await level.selectOption('2')
+  await expect(finder.locator('button[data-section-id]')).toHaveCount(2)
+  await level.selectOption('all')
   await finder.getByRole('button', { name: /^H2 桌面補充資料/ }).press('Enter')
   await expect(desktop).toBeFocused()
   await expect(nav.getByRole('status')).toHaveText(/桌面補充資料.*第 2 個標題，共 3 個/)
@@ -774,6 +883,7 @@ for (const studio of [true, false]) {
       await expect(
         find.getByRole('searchbox', { name: word('尋找文字', 'Find text') }),
       ).toHaveValue('Desk pass')
+      await openCompactTextSearchOptions(find)
       await expect(
         find.getByRole('checkbox', { name: word('區分大小寫', 'Match case') }),
       ).toBeChecked()
@@ -813,6 +923,7 @@ for (const studio of [true, false]) {
       await act(transfer)
       await expect(find).toBeVisible()
       await expect(find.getByRole('listbox').getByRole('option')).toHaveCount(0)
+      await openCompactTextSearchOptions(find)
       await find
         .getByRole('combobox', { name: word('搜尋裝置', 'Search device') })
         .selectOption('all')
@@ -2015,6 +2126,14 @@ test.describe('320px 手機', () => {
       const sectionsButton = button(page, sectionName)
       await expect(searchButton).toBeHidden()
       await button(page, studio ? '預覽' : 'Preview').tap()
+      const tools = button(page, studio ? '預覽工具' : 'Preview tools')
+      const map = button(page, studio ? '頁面地圖' : 'Page map')
+      const focusAudit = button(page, studio ? '鍵盤焦點檢查' : 'Keyboard focus audit')
+      const reading = button(page, studio ? '閱讀模擬' : 'Reading simulation')
+      await expect(tools).toHaveAttribute('aria-expanded', 'false')
+      await expect(map).toBeHidden()
+      await expect(focusAudit).toBeHidden()
+      await expect(reading).toBeHidden()
 
       const primaryButtons = [
         button(page, studio ? '返回預覽上一處' : 'Back to previous position'),
@@ -2022,6 +2141,7 @@ test.describe('320px 手機', () => {
         sectionsButton,
         searchButton,
         button(page, studio ? '閱讀書籤' : 'Reading bookmarks'),
+        tools,
       ]
       const centers = []
       for (const control of primaryButtons) {
@@ -2032,11 +2152,31 @@ test.describe('320px 手機', () => {
       }
       expect(Math.max(...centers) - Math.min(...centers)).toBeLessThan(2)
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+      const footer = page.locator(studio ? '.sigil-status' : '.sigil-sdk-footer')
+      const closed = (await footer.boundingBox())!.height
       if (info.project.name === 'chromium')
         await info.attach(studio ? 'studio-preview-find-footer' : 'sdk-preview-find-footer', {
           contentType: 'image/png',
           body: await page.screenshot({ animations: 'disabled' }),
         })
+      await tools.tap()
+      await expect(tools).toHaveAttribute('aria-expanded', 'true')
+      for (const item of [map, focusAudit, reading]) {
+        await expect(item).toBeInViewport({ ratio: 1 })
+        expect((await item.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      }
+      expect((await footer.boundingBox())!.height).toBeGreaterThan(closed)
+      await map.focus()
+      await page.setViewportSize({ width: 640, height: 740 })
+      await expect(tools).toBeHidden()
+      await expect(map).toBeFocused()
+      await page.setViewportSize({ width: 320, height: 740 })
+      await expect(tools).toHaveAttribute('aria-expanded', 'true')
+      await expect(map).toBeFocused()
+      await map.press('Escape')
+      await expect(tools).toBeFocused()
+      await expect(tools).toHaveAttribute('aria-expanded', 'false')
+      expect((await footer.boundingBox())!.height).toBe(closed)
 
       await searchButton.tap()
       const finder = page.getByRole('dialog', {

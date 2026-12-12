@@ -114,6 +114,15 @@ function nodeFields(before: ComponentNode, after: ComponentNode): PageChangeFiel
     devices.filter((device) => node.hidden || node.hiddenOn?.includes(device))
   compareField(changes, 'hiddenOn', hidden(before), hidden(after))
   compareMap(changes, 'attributes', before.attributes, after.attributes)
+  compareNodeStyles(changes, before, after)
+  return changes
+}
+
+function compareNodeStyles(
+  changes: PageChangeField[],
+  before: ComponentNode,
+  after: ComponentNode,
+) {
   compareMap(changes, 'style', before.style, after.style, true)
   compareMap(
     changes,
@@ -129,7 +138,6 @@ function nodeFields(before: ComponentNode, after: ComponentNode): PageChangeFiel
     after.responsiveStyles?.mobile,
     true,
   )
-  return changes
 }
 
 function documentFields(before: SigilDoc, after: SigilDoc): PageChangeField[] {
@@ -148,6 +156,12 @@ function documentFields(before: SigilDoc, after: SigilDoc): PageChangeField[] {
   ] as const) {
     compareField(changes, field, before.meta?.[field], after.meta?.[field])
   }
+  compareStylesheets(changes, before, after)
+  return changes
+}
+
+function compareStylesheets(changes: PageChangeField[], before: SigilDoc, after: SigilDoc) {
+  if (before.stylesheets === after.stylesheets) return
   const sheets = (doc: SigilDoc): Style | undefined =>
     doc.stylesheets && Object.fromEntries(doc.stylesheets.map(({ id, rules }) => [id, rules]))
   const previousStyles = sheets(before)
@@ -161,7 +175,6 @@ function documentFields(before: SigilDoc, after: SigilDoc): PageChangeField[] {
     sharedOrder(before, nextStyles),
     sharedOrder(after, previousStyles),
   )
-  return changes
 }
 
 function locateComponent(root: ComponentNode, id: string): PageChangeLocation | undefined {
@@ -208,13 +221,85 @@ function compareComponent(before: ComponentNode, after: ComponentNode, id: strin
   return kinds.length ? [{ id, before: prior, after: next, kinds, fields, revealId: id }] : []
 }
 
-/** Compare snapshots, optionally tracking one component even inside an added or removed branch. */
+function comparePageStyles(before: SigilDoc, after: SigilDoc): PageChange[] {
+  function compareMovedStyles(): PageChange[] {
+    const styleFields = new Set([
+      'className',
+      'style',
+      'tablet',
+      'mobile',
+      'style-order',
+      'tablet-order',
+      'mobile-order',
+      'stylesheets',
+      'stylesheets-order',
+    ])
+    return comparePageDocuments(before, after).flatMap((change) => {
+      const fields = change.fields.filter(({ field }) => styleFields.has(field))
+      return fields.length ? [{ ...change, kinds: ['edited'], fields }] : []
+    })
+  }
+  const changes: PageChange[] = []
+  const sheets: PageChangeField[] = []
+  compareStylesheets(sheets, before, after)
+  if (sheets.length) changes.push({ kinds: ['edited'], fields: sheets })
+
+  type Pair = { prior: PageChangeLocation; next: PageChangeLocation }
+  const pending: Pair[] = [
+    {
+      prior: { node: before.root, position: 0 },
+      next: { node: after.root, position: 0 },
+    },
+  ]
+  for (let pair = pending.pop(); pair; pair = pending.pop()) {
+    const { prior, next } = pair
+    const left = prior.node
+    const right = next.node
+    if (left === right) continue
+    if (left.id !== right.id) return compareMovedStyles()
+    const fields: PageChangeField[] = []
+    compareField(fields, 'className', left.className, right.className)
+    compareNodeStyles(fields, left, right)
+    if (fields.length) {
+      changes.push({
+        id: right.id,
+        before: prior,
+        after: next,
+        kinds: ['edited'],
+        fields,
+        revealId: right.id,
+      })
+    }
+    const previous = left.children
+    const current = right.children
+    if (previous === current) continue
+    if ((previous?.length ?? 0) !== (current?.length ?? 0)) return compareMovedStyles()
+    if (!previous || !current) continue
+    for (let index = current.length - 1; index >= 0; index--) {
+      const child = current[index]!
+      const original = previous[index]!
+      if (original.id !== child.id) return compareMovedStyles()
+      if (original !== child) {
+        pending.push({
+          prior: { node: original, parent: prior, position: index },
+          next: { node: child, parent: next, position: index },
+        })
+      }
+    }
+  }
+  return changes
+}
+
+/** Compare snapshots, optionally reviewing authored styles or tracking one component. */
 export function comparePageDocuments(
   before: SigilDoc,
   after: SigilDoc,
-  options?: { componentId: string },
+  options?: { componentId: string } | { stylesOnly: true },
 ): readonly PageChange[] {
-  if (options) return compareComponent(before.root, after.root, options.componentId)
+  if (options) {
+    if ('stylesOnly' in options) return comparePageStyles(before, after)
+    return compareComponent(before.root, after.root, options.componentId)
+  }
   const previous = index(before.root)
   const current = index(after.root)
   const reordered = movedWithinParent(previous, current)

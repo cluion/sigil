@@ -36,7 +36,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function isTextBlock(value: unknown): value is PastedTextBlock {
   if (!isRecord(value)) return false
   if ('table' in value) {
-    const { table, headers, rows, alignments, spreadsheetFormat } = value
+    const { table, headers, rows, alignments, spreadsheetFormat, generatedHeaders } = value
     return (
       !('text' in value) &&
       !('listTag' in value) &&
@@ -45,6 +45,8 @@ function isTextBlock(value: unknown): value is PastedTextBlock {
       (spreadsheetFormat === undefined ||
         spreadsheetFormat === 'tsv' ||
         spreadsheetFormat === 'csv') &&
+      (generatedHeaders === undefined ||
+        (generatedHeaders === true && spreadsheetFormat !== undefined)) &&
       Array.isArray(headers) &&
       headers.length > 0 &&
       headers.every((name) => typeof name === 'string' && !!name.trim()) &&

@@ -14,7 +14,14 @@ import { addPhoto, listPhotos, localPhotoSize, PhotoError } from './local-photos
 import { createLocalTemplates } from './local-templates'
 import { decodeDraft, encodeDraft } from './photo-draft'
 import { createDraftLayerClipboard } from './draft-layer-clipboard'
-import { currentDraftName, draftKey, listDraftLinkPages, mountDraftNavigation } from './local-pages'
+import {
+  currentDraftName,
+  draftKey,
+  draftUrl,
+  listDraftLinkPages,
+  mountDraftNavigation,
+} from './local-pages'
+import { createLocalDraftRecovery, trackLocalDraftRecovery } from './local-draft-recovery'
 import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
 import {
   acceptsColorValue,
@@ -37,12 +44,21 @@ const templateStatus = document.getElementById('template-status')!
 const clipboardStatus = document.getElementById('layer-clipboard-status')!
 const status = document.getElementById('page-status')!
 const workspaceTitle = document.getElementById('workspace-title')!
+const checkpointButton = document.querySelector<HTMLButtonElement>('#checkpoint-draft')!
+const checkpointStatus = document.getElementById('draft-checkpoint-status')!
+const recoveryFeedback = document.getElementById('draft-recovery-feedback')!
+const recoveryMessage = document.getElementById('draft-recovery-message')!
+const recoverySaved = document.querySelector<HTMLAnchorElement>('#draft-recovery-saved')!
 let savedJSON: string | null = null
 let storageWarning = ''
 let pageName: string | null
 
 class DraftError extends Error {}
-class DraftConflictError extends DraftError {}
+class DraftConflictError extends DraftError {
+  constructor(readonly hasSavedVersion: boolean) {
+    super('本機草稿已變更。可另存目前修改，或開啟儲存版本核對。')
+  }
+}
 
 const store = {
   async load() {
@@ -76,8 +92,9 @@ const store = {
       )
     }
     function commit(): void {
-      if (localStorage.getItem(key) !== savedJSON) {
-        throw new DraftConflictError('本機草稿已變更。可另存目前修改，或匯出 HTML 後重新載入草稿。')
+      const latest = localStorage.getItem(key)
+      if (latest !== savedJSON) {
+        throw new DraftConflictError(latest !== null || pageName === null)
       }
       localStorage.setItem(key, next)
       savedJSON = next
@@ -94,9 +111,11 @@ function activityTitle(doc: SigilDoc): string {
   )
 }
 
-function reportError(message: string, conflict = false): void {
+function reportError(message: string, conflict = false, canOpenSaved = false): void {
   status.textContent = message
   conflictAction.hidden = !conflict
+  recoverySaved.hidden = !canOpenSaved
+  if (canOpenSaved) recoverySaved.href = draftUrl(pageName)
   feedback.hidden = false
 }
 
@@ -109,13 +128,27 @@ async function openActivity(): Promise<void> {
   }
   pageName = name
   const stored = await store.load()
-  if (pageName !== null && !stored && !storageWarning) {
+  const recovery = createLocalDraftRecovery(draftKey(pageName))
+  let recovered: { base: string | null; doc: SigilDoc } | undefined
+  let recoveryReadable = true
+  try {
+    const record = recovery.read()
+    if (record?.working === savedJSON && !storageWarning) recovery.clear()
+    else if (record) recovered = { base: record.base, doc: await decodeDraft(record.working) }
+  } catch {
+    recoveryReadable = false
+    checkpointStatus.textContent = '無法讀取此分頁的暫存。可用存檔或下載備份保留修改。'
+  }
+  if (pageName !== null && !stored && !storageWarning && !recovered) {
     reportError('此瀏覽器找不到這份草稿。可返回預設草稿，從「本機草稿」開啟或建立活動頁。')
     document.getElementById('default-draft-link')!.hidden = false
     return
   }
-  const doc = stored ?? createActivityDocument(pageName ?? activityTemplateTitle, coverUrl)
-  let savedTitle = pageName ?? activityTitle(doc)
+  const baseline = stored ?? createActivityDocument(pageName ?? activityTemplateTitle, coverUrl)
+  const doc = recovered?.doc ?? baseline
+  const recoveredConflict = !!recovered && recovered.base !== savedJSON
+  if (recovered) savedJSON = recovered.base
+  let savedTitle = pageName ?? activityTitle(baseline)
   let workspaceLabel = ''
   if (storageWarning) {
     reportError(storageWarning)
@@ -131,9 +164,14 @@ async function openActivity(): Promise<void> {
     },
   )
   await layerClipboard.restore()
+  let checkpoint: ReturnType<typeof trackLocalDraftRecovery> | undefined
   const app = createApp({
     mount: '#sigil-root',
     doc,
+    ...(recovered && {
+      initiallyDirty: true,
+      initialSavedDocument: stored ?? (pageName === null && !storageWarning ? baseline : undefined),
+    }),
     selectionPinStorageKey: draftKey(pageName),
     colorPinStorageKey: 'activity-demo',
     workspaceSessionStorageKey: draftKey(pageName),
@@ -147,8 +185,17 @@ async function openActivity(): Promise<void> {
         shortcut: 'mod+alt+o',
         run: () => drafts.openSwitcher(),
       },
+      {
+        id: 'draft-incoming-links',
+        label: '檢查連入連結',
+        paletteCategory: 'workspace',
+        run: () => drafts.openIncomingLinks(),
+      },
     ],
-    linkPages: { list: (signal) => listDraftLinkPages(pageName, signal) },
+    linkPages: {
+      list: (signal) =>
+        listDraftLinkPages(pageName, signal, (...args) => drafts.openLinkedDraft(...args)),
+    },
     templates: createLocalTemplates((missing) => {
       const [first] = missing
       const affected =
@@ -231,6 +278,8 @@ async function openActivity(): Promise<void> {
       afterSave(saved) {
         feedback.hidden = true
         conflictAction.hidden = true
+        recoveryFeedback.hidden = true
+        void checkpoint?.flush()
         savedTitle = pageName ?? activityTitle(saved)
         showTitle()
       },
@@ -242,6 +291,7 @@ async function openActivity(): Promise<void> {
             ? error.message
             : '未能儲存草稿。請確認瀏覽器允許網站儲存資料，並有足夠空間。',
           error instanceof DraftConflictError,
+          error instanceof DraftConflictError && error.hasSavedVersion,
         )
       },
     },
@@ -278,6 +328,43 @@ async function openActivity(): Promise<void> {
     },
     layerClipboard.finishPending,
   )
+  if (recoveryReadable) {
+    checkpoint = trackLocalDraftRecovery(
+      app,
+      recovery,
+      () => savedJSON,
+      (state) => {
+        const message = {
+          empty: '目前沒有可暫存的修改。',
+          pending: '正在暫存修改…',
+          saved: '已暫存於此分頁。',
+          failed: '無法暫存目前修改。請存檔或下載備份。',
+        }[state]
+        if (checkpointStatus.textContent !== message) checkpointStatus.textContent = message
+      },
+    )
+    const tracker = checkpoint
+    checkpointButton.hidden = false
+    checkpointButton.addEventListener('click', async () => {
+      checkpointButton.disabled = true
+      try {
+        await tracker.flush({ commit: true })
+      } finally {
+        checkpointButton.disabled = false
+      }
+    })
+  }
+  if (recovered) {
+    recoveryMessage.textContent = '已接續此分頁的未儲存修改。'
+    recoveryFeedback.hidden = false
+    if (recoveredConflict) {
+      reportError(
+        '已儲存版本已變更。可另存目前修改，再與原稿核對。',
+        true,
+        !storageWarning && (!!stored || pageName === null),
+      )
+    }
+  }
   window.addEventListener('pageshow', (event) => {
     if (event.persisted) void layerClipboard.restore()
   })

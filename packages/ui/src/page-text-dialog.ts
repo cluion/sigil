@@ -18,7 +18,13 @@ import { subscribeLocale, uiText } from './i18n.js'
 import { describeLayerScope } from './layer-scope-name.js'
 import { indexLayerSections } from './layer-section.js'
 import { createPageTextLocations } from './page-text-locations.js'
+import { openPageTextLayoutPreview, type PageTextLayoutVisit } from './page-text-layout-preview.js'
 import { projectPageTextChanges, type PageTextChange } from './page-text-projection.js'
+import {
+  matchPageTextProofreadMarks,
+  pageTextOccurrenceKey as occurrenceKey,
+  type PageTextProofreadMark,
+} from './page-text-proofreading.js'
 import { openPageTextReplacementEditor } from './page-text-replacement-editor.js'
 import {
   pageTextMatchAfterReviewEdits,
@@ -32,6 +38,7 @@ import {
   pageTextMatchDevice,
   pageTextKinds,
   pageTextReplacement,
+  planReviewedPageText,
   replaceOne,
   replaceReviewedPageText,
   searchPageText,
@@ -83,6 +90,9 @@ const captions = {
   highlights_empty: ['這個範圍沒有標示重點。', 'There are no highlights in this scope.'],
   list: ['搜尋結果', 'Search results'],
   count: ['找到 {count} 處', 'Matches ({count})'],
+  proofread_count: ['已核對 {count} / {total} 處', 'Reviewed {count} of {total}'],
+  proofread_badge: ['已核對', 'Reviewed'],
+  continue_proofreading: ['繼續核對', 'Continue proofreading'],
   locked_count: ['已鎖定 {count} 處', 'Locked ({count})'],
   locked: ['已鎖定', 'Locked'],
   empty: ['找不到相符文字', 'No matches'],
@@ -132,6 +142,11 @@ const captions = {
   review_apply: ['套用文案', 'Apply text'],
   review_canvas: ['看畫布', 'Canvas'],
   review_canvas_match: ['看畫布：第 {count} 處 · {name}', 'Canvas: change {count} · {name}'],
+  preview_layout: ['預覽取代版面', 'Preview replacement layout'],
+  layout_unavailable: [
+    '目前無法預覽版面，請重新核對取代內容。',
+    'The layout preview is unavailable. Review the replacements again.',
+  ],
   review_dropped: [
     '已略過 {count} 處變更或失效的原文',
     'Skipped changed or unavailable matches ({count})',
@@ -286,6 +301,7 @@ const styles = `
 .sigil-page-text-match-devices { margin-inline-start: 8px; font-size:.875em; font-weight:400; color:var(--find-muted); }
 .sigil-page-text-review-match-devices { display:block; font-size:.875em; font-weight:400; color:var(--find-muted); }
 .sigil-page-text-locked { margin-inline-start: 8px; font-size: .875em; font-weight: 400; color: var(--find-muted); }
+.sigil-page-text-proofread { margin-inline-start: 8px; font-size: .875em; font-weight: 600; color: var(--find-muted); }
 .sigil-page-text-context { color: var(--find-muted); white-space: pre-wrap; }
 .sigil-page-text-context mark { color: var(--find-mark-text); background: var(--find-mark); border-radius: 2px; font-weight: 700; }
 .sigil-page-text-source-panel { display:grid; gap:6px; min-inline-size:0; }
@@ -354,6 +370,7 @@ const styles = `
   .sigil-page-text-actions:has([data-find-action=confirm]:not([hidden])) { grid-template-columns: minmax(0,1fr) minmax(0,1.45fr); }
   .sigil-page-text-actions:not(.sigil-page-text-actions--edit) [data-find-action=reveal] { grid-column: 1 / -1; }
   .sigil-page-text-actions [data-find-action=replace_picked] { grid-column: 1 / -1; }
+  .sigil-page-text-actions [data-find-action=preview_layout] { grid-column: 1 / -1; }
   .sigil-page-text-status { font-size: .9em; }
   .sigil-page-text-pick-group-actions { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); inline-size:100%; }
   .sigil-page-text-comparison { grid-template-columns: minmax(0,1fr); }
@@ -398,6 +415,7 @@ export interface PageTextResumePoint {
   reachedStart?: boolean
   reachedEnd?: boolean
   review?: PageTextReviewResume
+  proofread?: readonly PageTextProofreadMark[]
 }
 
 const reviewViews = ['all', 'included', 'skipped', 'custom'] as const
@@ -430,10 +448,7 @@ export type PageTextVisitScan = (point: PageTextResumePoint) => {
   current?: PageTextMatch
   previous?: VisitTarget
   next?: VisitTarget
-}
-
-function occurrenceKey({ nodeId, start, end }: PageTextResumePoint['match']) {
-  return JSON.stringify([nodeId, start, end])
+  proofread?: { marks: ReadonlyMap<string, PageTextProofreadMark>; next?: VisitTarget }
 }
 
 type PageTextDeviceScope = 'current' | ReviewDevice
@@ -471,6 +486,7 @@ function resumePointFor(
     | 'lockStatus'
     | 'highlightedOnly'
     | 'compactOptionsOpen'
+    | 'proofread'
   >,
   matches: PageTextMatch[],
   index: number,
@@ -501,6 +517,14 @@ function createVisitScan(
     | {
         matches: Map<string, PageTextMatch>
         content: Map<string, string>
+      }
+    | undefined
+  let originalByKey: Map<string, PageTextMatch> | undefined
+  let checked:
+    | {
+        source: PageTextResumePoint['proofread']
+        live: typeof latest
+        marks: Map<string, PageTextProofreadMark>
       }
     | undefined
   return (point) => {
@@ -540,17 +564,40 @@ function createVisitScan(
     const position = reviewed
       ? reviewed.findIndex(({ reviewIndex }) => reviewIndex === point.review?.focusIndex)
       : point.index
+    function targetAt(at: number, match: PageTextMatch): VisitTarget {
+      const entry = entries[at]!
+      const next = resumePointFor(point, original, entry.index)
+      next.match = match
+      if (point.review && entry.reviewIndex !== undefined)
+        next.review = { ...point.review, focusIndex: entry.reviewIndex }
+      return { match, point: next }
+    }
     function adjacent(direction: -1 | 1): VisitTarget | undefined {
       for (let at = position + direction; at >= 0 && at < entries.length; at += direction) {
         const match = matchAt(at)
-        if (!match) continue
-        const entry = entries[at]!
-        const next = resumePointFor(point, original, entry.index)
-        next.match = match
-        if (point.review && entry.reviewIndex !== undefined)
-          next.review = { ...point.review, focusIndex: entry.reviewIndex }
-        return { match, point: next }
+        if (match) return targetAt(at, match)
       }
+    }
+    function progress() {
+      if (reviewed) return
+      if (!checked || checked.source !== point.proofread || checked.live !== latest) {
+        if (!latest && point.proofread?.length)
+          originalByKey ??= new Map(original.map((match) => [occurrenceKey(match), match]))
+        const matches = latest?.matches ?? originalByKey
+        checked = {
+          source: point.proofread,
+          live: latest,
+          marks: matchPageTextProofreadMarks(point.proofread, (key) => matches?.get(key)),
+        }
+      }
+      const { marks } = checked
+      if (marks.size >= entries.length) return { marks }
+      for (let offset = 1; offset < entries.length; offset++) {
+        const at = (position + offset) % entries.length
+        const match = matchAt(at)
+        if (match && !marks.has(occurrenceKey(match))) return { marks, next: targetAt(at, match) }
+      }
+      return { marks }
     }
 
     return {
@@ -559,6 +606,7 @@ function createVisitScan(
       current: matchAt(position),
       previous: adjacent(-1),
       next: adjacent(1),
+      proofread: progress(),
     }
   }
 }
@@ -640,6 +688,7 @@ function resumeCallback(
           ...(lockStatus && { lockStatus }),
           ...(highlightedOnly && { highlightedOnly }),
           ...(point.compactOptionsOpen && { compactOptionsOpen: true }),
+          proofread: point.proofread,
         },
         matches,
         index,
@@ -689,6 +738,7 @@ export interface PageTextDialogOptions {
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   device?: ResponsiveDevice
+  canvasFrame?: HTMLIFrameElement
   trigger?: HTMLElement
   onClose?: () => void
   onReveal?: (nodeId: string, device?: ResponsiveDevice) => void
@@ -852,6 +902,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   searchOptions.setAttribute('aria-controls', `${fieldOptions.id} ${flags.id}`)
   const contextToggle = button(summary, 'context', () => setContext(!contextOpen))
   summary.append(status)
+  const continueProofread = button(summary, 'continue-proofreading', resumeProofreading)
   const chapterJump = part(doc.createElement('select'), 'chapter-jump')
   chapterJump.hidden = true
   const chapterPrompt = doc.createElement('option')
@@ -965,7 +1016,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   const later = button(pages, 'next', () => pageResults(1))
   pages.insertBefore(range, later)
   const actions = part(doc.createElement('div'), 'actions')
-  const reveal = button(actions, 'reveal', showMatch)
+  const reveal = button(actions, 'reveal', () => showMatch())
   const edit = opts.onEditMatch ? button(actions, 'edit', editMatch) : undefined
   const editCaption = doc.createTextNode('')
   if (edit) {
@@ -981,6 +1032,8 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   const picked = button(actions, 'replace_picked', () => arm('selected'))
   picked.className = 'sigil-page-text-primary'
   one.className = 'sigil-page-text-primary'
+  const previewLayout = button(actions, 'preview_layout', openLayoutReview)
+  previewLayout.setAttribute('aria-haspopup', 'dialog')
   const back = button(actions, 'back', disarm)
   const confirm = button(actions, 'confirm', () => {
     if (armed) apply(armed)
@@ -1004,6 +1057,8 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   mount.append(dialog)
 
   let matches: PageTextMatch[] = []
+  let restoredProofread = opts.resume?.proofread
+  let proofread = new Map<string, PageTextProofreadMark>()
   const occurrences = new Map<
     string,
     { first: number; count: number; eligible: number; picked: number }
@@ -1037,6 +1092,9 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     { comparison: HTMLElement; check: HTMLInputElement }
   >()
   let replacementEditor: ReturnType<typeof openPageTextReplacementEditor> | undefined
+  let layoutPreview: ReturnType<typeof openPageTextLayoutPreview> | undefined
+  let layoutVisit: PageTextLayoutVisit | undefined
+  let layoutUnavailable = false
   let reviewStart = 0
   let reviewOptionsOpen = false
   let reviewEntries: { match: PageTextMatch; at: number }[] = []
@@ -1220,6 +1278,8 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   function arm(mode: 'all' | 'selected') {
     if (armed || pending || composing || !(mode === 'selected' ? selected.size : changeable)) return
     reviewDropped = 0
+    layoutUnavailable = false
+    layoutVisit = undefined
     armed = mode
     planned = matches.filter(mode === 'selected' ? (match) => selected.has(match) : canReplace)
     approved = new Set(planned)
@@ -1233,6 +1293,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   function disarm() {
     const opener = armed === 'selected' ? picked : all
     reviewDropped = 0
+    layoutUnavailable = false
     armed = undefined
     updateControls()
     opener.focus()
@@ -1693,11 +1754,14 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       pieces.push(t('preserve_case'))
     if (reachedBoundary) pieces.unshift(t(reachedBoundary))
     if (locked) pieces.push(t('locked_count', locked))
+    if (!armed && proofread.size)
+      pieces.push(t('proofread_count', proofread.size).replace('{total}', String(matches.length)))
     if (picking && !armed) pieces.push(t('picked_count', selected.size))
     if (dropped) pieces.push(t('dropped_count', dropped))
     if (reviewDropped) pieces.push(t('review_dropped', reviewDropped))
     if (reported) pieces.unshift(t(reportKind, reported))
     if (editUnavailable) pieces.unshift(t('edit_unavailable'))
+    if (layoutUnavailable) pieces.unshift(t('layout_unavailable'))
     const description = pieces.join(' · ')
     if (status.textContent !== description) status.textContent = description
     const confirmLabel =
@@ -1736,8 +1800,14 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       : t('search_options')
     fieldOptions.hidden = flags.hidden = picking && (!pickOptionsOpen || !!armed)
     back.hidden = confirm.hidden = !armed
+    previewLayout.hidden = !armed
+    previewLayout.disabled = !approvedCount
     confirm.disabled = !approvedCount
     reveal.hidden = !!armed || picking
+    continueProofread.textContent = t('continue_proofreading')
+    continueProofread.hidden =
+      reveal.hidden || !opts.onVisitMatch || !proofread.size || proofread.size >= matches.length
+    continueProofread.disabled = pending
     one.hidden = all.hidden = reveal.hidden || browsing
     picked.hidden = !picking || !!armed
     picked.disabled = !selected.size
@@ -1819,6 +1889,11 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
           badge.textContent = t('locked')
           name.append(badge)
         }
+        if (proofread.has(occurrenceKey(match))) {
+          const badge = part(doc.createElement('span'), 'proofread')
+          badge.textContent = t('proofread_badge')
+          name.append(' ', badge)
+        }
         if (
           deviceControl.value === 'all' &&
           match.visibleOn &&
@@ -1885,6 +1960,12 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     const tree = engine.getTree()
     renderScope(tree)
     matches = scopeUnavailable ? [] : searchPageText(tree, query.input.value, options())
+    const marks = restoredProofread ?? [...proofread.values()]
+    restoredProofread = undefined
+    if (marks.length) {
+      const byKey = new Map(matches.map((match) => [occurrenceKey(match), match]))
+      proofread = matchPageTextProofreadMarks(marks, (key) => byKey.get(key))
+    }
     if (tree !== locationRoot) {
       locationRoot = tree
       indexLocations = undefined
@@ -1989,6 +2070,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
         lockStatus: selectedLockStatus(),
         ...(highlightedOnly.input.checked && { highlightedOnly: true }),
         ...(compactOptionsOpen && { compactOptionsOpen: true }),
+        ...(proofread.size && { proofread: [...proofread.values()] }),
         deviceScope: deviceControl.value as PageTextDeviceScope,
         scope: scopeSource
           ? {
@@ -2003,15 +2085,11 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       at,
     )
   }
-  function visitReviewedMatch(match: PageTextMatch, at: number) {
-    if (!armed || pending || composing || replacementEditor || planned[at] !== match) return
-    const visit = opts.onVisitMatch
-    const found = matches.indexOf(match)
-    if (!visit || found < 0) return
-    const point = captureResult(found)
-    const review: PageTextReviewResume = {
+  function captureReview(focusIndex: number): PageTextReviewResume | undefined {
+    if (!armed) return
+    return {
       mode: armed,
-      focusIndex: at,
+      focusIndex,
       preferChapter,
       pickOptionsOpen,
       optionsOpen: reviewOptionsOpen,
@@ -2024,6 +2102,84 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
         replacement: customReplacements.get(match),
       })),
     }
+  }
+  function openLayoutReview() {
+    const mode = armed
+    if (!mode || pending || composing || replacementEditor || layoutPreview) return
+    layoutUnavailable = false
+    const reference = engine.toJSON()
+    const { changes } = changesToApply()
+    const updates = planReviewedPageText(reference.root, query.input.value, changes, options())
+    const focus = reviewEntries.find(({ match }) => changes.has(match))?.at ?? 0
+    const draft = captureReview(focus)!
+    const isCurrent = () => {
+      const live = engine.toJSON()
+      return (
+        live.root === reference.root &&
+        live.meta === reference.meta &&
+        live.stylesheets === reference.stylesheets
+      )
+    }
+    if (!updates || !isCurrent()) {
+      layoutUnavailable = true
+      updateControls()
+      return
+    }
+    const names = new Map<string, string>()
+    for (const match of changes.keys())
+      if (!names.has(match.nodeId))
+        names.set(match.nodeId, [match.name, locationOf(match)].filter(Boolean).join(' · '))
+    const device = targetDevice(reviewDevice.control.value) ?? opts.device ?? 'desktop'
+    const width = device === (opts.device ?? 'desktop') ? opts.canvasFrame?.clientWidth : undefined
+    const initial = layoutVisit ?? {
+      viewport: { device, widths: width ? [[device, width] as const] : [] },
+      target: planned[focus] && { id: planned[focus]!.nodeId, index: 0 },
+      linkedScroll: true,
+    }
+    try {
+      layoutPreview = openPageTextLayoutPreview({
+        mount: dialog,
+        reference,
+        updates,
+        context: { canvasFrame: opts.canvasFrame, device, viewportWidth: width },
+        previous: initial,
+        i18n,
+        describe: (id) => names.get(id),
+        applyLabel: () => confirm.textContent ?? '',
+        isCurrent,
+        onApply() {
+          apply(mode)
+          if (mode === 'all' && reported) focusResults()
+        },
+        onClose(visit, restoreFocus) {
+          layoutPreview = undefined
+          layoutVisit = visit
+          if (closed) return
+          if (!isCurrent()) {
+            search(matches[index], index)
+            if (engine.getTree().id === reference.root.id) restoreReview(draft)
+          }
+          if (restoreFocus) {
+            if (!armed) focusResults()
+            else {
+              const target = previewLayout.disabled ? reviewFallback() : previewLayout
+              target.focus({ preventScroll: true })
+            }
+          }
+        },
+      })
+    } catch {
+      layoutUnavailable = true
+      updateControls()
+    }
+  }
+  function visitReviewedMatch(match: PageTextMatch, at: number) {
+    if (!armed || pending || composing || replacementEditor || planned[at] !== match) return
+    const visit = opts.onVisitMatch
+    const found = matches.indexOf(match)
+    if (!visit || found < 0) return
+    const point = captureResult(found)
+    const review = captureReview(at)
     const device = targetDevice(reviewDevice.control.value)
     const reviewedPoint = { ...point, review }
     const indices = new Map(matches.map((entry, index) => [entry, index]))
@@ -2090,10 +2246,17 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
       reviewFallback()
     )
   }
-  function showMatch() {
-    const hit = matches[index]
+  function resumeProofreading() {
+    if (continueProofread.hidden) return
+    const unreviewed = (match: PageTextMatch) => !proofread.has(occurrenceKey(match))
+    const next = matches.findIndex((match, at) => at >= index && unreviewed(match))
+    const target = next >= 0 ? next : matches.findIndex(unreviewed)
+    if (target >= 0) showMatch(target)
+  }
+  function showMatch(at = index) {
+    const hit = matches[at]
     if (!hit || pending || composing) return
-    const point = opts.onVisitMatch && captureResult()
+    const point = opts.onVisitMatch && captureResult(at)
     const scan = point && createVisitScan(engine, options(), matches, point)
     close()
     if (point && opts.onVisitMatch) opts.onVisitMatch(hit, point, undefined, scan)
@@ -2217,6 +2380,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
     for (const { option, value } of groupScope.choices)
       option.textContent = t(value === 'component' ? 'group_component' : 'group_chapter')
     back.textContent = t('back')
+    previewLayout.textContent = t('preview_layout')
     if (armed) refreshReview(reviewStart)
     renderResults(true)
     if (doc.activeElement === list)
@@ -2403,7 +2567,14 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   dialog.addEventListener(
     'keydown',
     (event) => {
-      if (replacementEditor || composing || event.isComposing || event.keyCode === 229) return
+      if (
+        replacementEditor ||
+        layoutPreview ||
+        composing ||
+        event.isComposing ||
+        event.keyCode === 229
+      )
+        return
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
@@ -2505,6 +2676,10 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   )
   const stopLocale = subscribeLocale(i18n, translate)
   const stopEngine = engine.subscribe((event) => {
+    if (layoutPreview) {
+      layoutPreview.refresh()
+      return
+    }
     if ((event.type !== 'patch' && event.type !== 'tree') || editing || pending) return
     pending = true
     queueMicrotask(() => {
@@ -2527,6 +2702,7 @@ export function openPageTextDialog(opts: PageTextDialogOptions): { close(): void
   function finish(restoreFocus: boolean) {
     if (closed) return
     closed = true
+    layoutPreview?.close(false)
     replacementEditor?.close(false)
     events.abort()
     stopEngine()

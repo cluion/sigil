@@ -462,7 +462,9 @@ test('兩個分頁儲存同一份草稿時，切換會保留未存編輯與目�
   await expect(other.locator('#workspace-title')).toHaveText(savedTitle)
   await toggle.click()
   await menu.getByRole('link', { name: target, exact: true }).click()
-  await expect(menu.getByRole('status')).toContainText('目前草稿未能儲存')
+  await expect(
+    menu.getByRole('navigation', { name: '本機草稿' }).getByRole('status'),
+  ).toContainText('目前草稿未能儲存')
   await expect(page.locator('#page-status')).toContainText('本機草稿已變更')
   expect(new URL(page.url()).searchParams.has('draft')).toBe(false)
   await expect(

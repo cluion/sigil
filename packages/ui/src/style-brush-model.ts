@@ -4,6 +4,7 @@ import {
   type Engine,
   type ResponsiveDevice,
 } from '@cluion/sigil-core'
+import { componentClassNames } from './component-class-names.js'
 import { componentDisplayName, type ComponentDisplayNameOptions } from './component-name.js'
 import { isCanvasPickableBranch } from './device-compare-target.js'
 import { layerKind } from './layer-kind.js'
@@ -49,6 +50,7 @@ export function createStyleBrushModel(
   const ready = new Set<string>()
   const index = new Map<string, IndexedTarget>()
   let indexedTree: ComponentNode | undefined
+  let classIndex: Map<string, IndexedTarget[]> | undefined
   let scopeVersion = 0
 
   function scopedSnapshot(keys: ReadonlySet<string>) {
@@ -83,6 +85,7 @@ export function createStyleBrushModel(
     if (indexedTree === root) return
     indexedTree = root
     index.clear()
+    classIndex = undefined
     // Index IDs once per tree. Compare declarations only for components the user points at.
     function visit(node: ComponentNode, parent?: IndexedTarget) {
       if (!scope.acceptsBranch(node)) return
@@ -107,6 +110,19 @@ export function createStyleBrushModel(
     chosen.add(id)
     ready.add(id)
     return true
+  }
+
+  function readClassIndex() {
+    if (classIndex) return classIndex
+    classIndex = new Map()
+    for (const entry of index.values()) {
+      for (const token of componentClassNames(entry.node)) {
+        const entries = classIndex.get(token)
+        if (entries) entries.push(entry)
+        else classIndex.set(token, [entry])
+      }
+    }
+    return classIndex
   }
 
   return {
@@ -164,6 +180,21 @@ export function createStyleBrushModel(
         if (entry && status(entry) === 'ready') candidates.add(sibling.id)
       }
       return candidates.size ? { anchorId, candidates } : undefined
+    },
+    matchingClasses(): { name: string; candidates: string[] }[] {
+      refresh()
+      if (chosen.size !== 1) return []
+      const anchorId = chosen.values().next().value!
+      const anchor = index.get(anchorId)!
+      const tokens = componentClassNames(anchor.node)
+      if (!tokens.length) return []
+      const byClass = readClassIndex()
+      return tokens.map((name) => {
+        const candidates = (byClass.get(name) ?? [])
+          .filter((entry) => entry !== anchor && status(entry) === 'ready')
+          .map(({ node }) => node.id)
+        return { name, candidates }
+      })
     },
     add,
     toggle(id: string): boolean {

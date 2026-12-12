@@ -1,6 +1,7 @@
 import { createId, type I18n, type ReactiveI18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import { canvasColorPaletteStyles } from './canvas-color-palette.js'
 import { subscribeLocale, uiText } from './i18n.js'
+import { activatePreviewButtonOnTap } from './preview-search-navigation.js'
 import { deviceLabel } from './style-device.js'
 
 type Copy = readonly [zh: string, en: string]
@@ -65,6 +66,7 @@ export interface AppearanceControlsOptions<Scope extends string> {
   mount: HTMLElement
   device: ResponsiveDevice
   i18n?: I18n
+  applyAndRetest?: boolean
   availableTools: readonly CanvasAppearanceTool[]
   draft: {
     value(scope: Scope): string
@@ -98,9 +100,10 @@ export interface AppearanceValueField {
   }): void
 }
 
-export interface AppearancePreviewFeedback {
+export interface AppearancePreviewFeedback<Scope extends string = string> {
   element: HTMLElement
   refresh(state: {
+    scope: Scope
     value: string
     variant: 'original' | 'preview' | 'inherited'
     language: 0 | 1
@@ -125,12 +128,28 @@ const styles = `
  overflow:auto;scroll-padding:4px;min-block-size:0;padding:4px;}
 .sigil-appearance-commit {justify-content:flex-end;padding:6px 4px 0;
  border-block-start:1px solid var(--sigil-color-border,var(--chrome-line,#e2e8f0));}
+.sigil-appearance-controls[data-retest] .sigil-appearance-commit button {touch-action:manipulation;}
 .sigil-appearance-tools {display:flex;flex-wrap:wrap;gap:4px;margin-inline-end:auto;}
 .sigil-appearance-tools button[aria-pressed=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
  background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;font-weight:650;}
 .sigil-appearance-title small,.sigil-appearance-controls label > span:first-child,.sigil-appearance-detail {color:var(--sigil-color-muted,var(--chrome-muted,#475569));}
 .sigil-appearance-detail {flex-basis:100%;}
+.sigil-appearance-anchor-spacing-trial {display:flex;flex:0 1 auto;flex-wrap:wrap;align-items:center;gap:6px 8px;}
+.sigil-appearance-anchor-spacing-trial button {touch-action:manipulation;}
+.sigil-appearance-anchor-spacing-trial [role=status] {flex:1 1 100%;min-width:0;overflow-wrap:anywhere;}
+.sigil-appearance-anchor-spacing-trial [role=status]:not([data-result]) {
+ position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);
+}
+.sigil-appearance-stacking-value {display:flex;flex:1 1 100%;align-items:end;gap:6px;min-inline-size:0;}
+.sigil-appearance-stacking-value button[aria-pressed=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));border-color:currentColor;}
+.sigil-appearance-stacking-references {display:flex;flex:1 1 100%;flex-wrap:wrap;align-items:end;gap:4px 8px;min-inline-size:0;}
+.sigil-appearance-stacking-reference-name {flex:1 1 11em;min-inline-size:0;align-self:center;overflow-wrap:anywhere;}
+.sigil-appearance-stacking-references > label.sigil-appearance-scope {flex:1 1 14em;}
+.sigil-appearance-stacking-references select {text-overflow:ellipsis;}
+.sigil-appearance-position-fields {display:grid;flex:1 1 100%;gap:6px;min-inline-size:0;}
+.sigil-appearance-position-insets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;}
 .sigil-appearance-controls label {display:grid;gap:2px;flex:1 1 9em;min-width:0;}
+.sigil-appearance-controls[data-appearance-tool=anchor-spacing] label {flex-basis:6em;}
 .sigil-appearance-controls .sigil-appearance-scope {flex:0 1 9em;}
 .sigil-appearance-controls:is([data-appearance-tool=text-spacing],[data-appearance-tool=text-wrap]) .sigil-appearance-scope {flex-grow:1;}
 .sigil-appearance-scope-input {position:relative;}
@@ -210,6 +229,9 @@ ${canvasColorPaletteStyles}
 @media(pointer:coarse),(max-width:760px){.sigil-appearance-controls :is(input,select,textarea,button){min-height:44px;}.sigil-appearance-controls :is(input,select,textarea){font-size:16px;}}
 @media(max-width:760px){
  .sigil-appearance-controls{--sigil-appearance-max-block:42dvh;}
+ .sigil-appearance-controls[data-appearance-tool=radius]{--sigil-appearance-max-block:min(50dvh,22rem);}
+ .sigil-appearance-controls[data-appearance-tool=radius] .sigil-appearance-fields .sigil-appearance-actions {flex:1 1 100%;}
+ .sigil-appearance-controls[data-appearance-tool=radius] .sigil-appearance-fields .sigil-appearance-actions button {flex:1 1 0;overflow-wrap:anywhere;}
  .sigil-appearance-controls:is([data-appearance-tool=grid-flow],[data-appearance-tool=text-wrap]){--sigil-appearance-max-block:45dvh;}
  .sigil-appearance-controls[data-appearance-tool=text-wrap] .sigil-appearance-presets{flex-basis:100%;}
  .sigil-appearance-controls[data-appearance-tool=grid-flow] .sigil-appearance-presets:not([hidden]){
@@ -221,12 +243,22 @@ ${canvasColorPaletteStyles}
  .sigil-appearance-tools{order:1;flex:1 1 15em;flex-wrap:nowrap;gap:4px;min-inline-size:0;max-inline-size:100%;
   margin-inline-end:0;padding:3px;overflow-x:auto;scrollbar-width:thin;scroll-padding-inline:3px;}
  .sigil-appearance-tools button{flex:none;white-space:nowrap;padding-inline:6px;}
+ .sigil-appearance-controls[data-appearance-tool=stacking]:has(.sigil-appearance-stacking-references) .sigil-appearance-title{
+  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,max-content);row-gap:0;}
+ .sigil-appearance-controls[data-appearance-tool=stacking]:has(.sigil-appearance-stacking-references) .sigil-appearance-title small{
+  grid-column:1;}
+ .sigil-appearance-controls[data-appearance-tool=stacking]:has(.sigil-appearance-stacking-references) .sigil-appearance-tools{
+  grid-area:1 / 2 / span 2;padding:1px;}
  .sigil-appearance-presets[data-samples]{flex-basis:100%;display:grid;grid-template-columns:repeat(auto-fit,minmax(65px,1fr));gap:4px;}
  .sigil-appearance-presets[data-samples] button{gap:4px;padding-inline:3px;}
  .sigil-appearance-controls[data-appearance-tool=shadow] .sigil-appearance-presets button{white-space:nowrap;}
  .sigil-appearance-controls[data-appearance-tool=shadow] .sigil-appearance-presets .sigil-appearance-swatch{inline-size:10px;}
  .sigil-appearance-gradient-stops{gap:6px;}
  .sigil-appearance-gradient-stops button{padding-inline:4px;}
+}
+@media(max-width:480px) {
+ .sigil-appearance-position-insets {grid-template-columns:repeat(2,minmax(0,1fr));}
+ .sigil-appearance-controls[data-appearance-tool=position] {--sigil-appearance-max-block:min(51dvh,24rem);}
 }
 @media(max-width:360px){
  .sigil-appearance-title:has(.sigil-appearance-tools button:nth-child(4)) strong{position:absolute;inline-size:1px;block-size:1px;clip-path:inset(50%);overflow:hidden;white-space:nowrap;}
@@ -240,6 +272,7 @@ ${canvasColorPaletteStyles}
 }
 @media(max-width:480px) and (min-height:700px){
  .sigil-appearance-controls[data-appearance-tool=text-color]{--sigil-appearance-max-block:46dvh;}
+ .sigil-appearance-controls[data-appearance-tool=stacking]:has(.sigil-appearance-stacking-references){--sigil-appearance-max-block:49dvh;}
 }
 `
 
@@ -250,6 +283,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
       | 'min-height'
       | 'max-width'
       | 'font-size'
+      | 'typeface'
       | 'grid-flow'
       | 'text-spacing'
       | 'text-wrap'
@@ -257,6 +291,9 @@ export function createCanvasAppearanceControls<Scope extends string>(
       | 'text-color'
       | 'overflow'
       | 'sticky'
+      | 'stacking'
+      | 'position'
+      | 'anchor-spacing'
     primary: Scope
     initialScope?: Scope
     scopes?: Readonly<Partial<Record<Scope, Copy>>>
@@ -273,8 +310,12 @@ export function createCanvasAppearanceControls<Scope extends string>(
     detail?: (scope: Scope) => Copy | undefined
     announceDetail?: boolean
     pinDetail?: boolean
+    pinComparison?: boolean
     compactInheritance?: boolean
-    feedback?: (choose: (value: string) => void) => AppearancePreviewFeedback
+    feedback?: (
+      choose: (value: string, options?: { keepFocus: boolean }) => void,
+      selectScope: (scope: Scope) => void,
+    ) => AppearancePreviewFeedback<Scope>
   },
 ) {
   const { container, mount, device, i18n, draft, labels, primary, scopes } = options
@@ -286,12 +327,20 @@ export function createCanvasAppearanceControls<Scope extends string>(
     return /^en(?:-|$)/i.test(locale) ? 1 : 0
   }
   function text(key: keyof typeof labels) {
+    if (key === 'apply' && options.applyAndRetest) {
+      return uiText(
+        i18n,
+        'preview_focus.apply_and_retest',
+        languageIndex() ? 'Apply and retest' : '套用並重測',
+      )
+    }
     return uiText(i18n, 'canvas.' + options.name + '_' + key, labels[key]?.[languageIndex()] ?? '')
   }
   const form = doc.createElement('form')
   form.noValidate = true
   form.className = 'sigil-appearance-controls'
   form.dataset.appearanceTool = options.name
+  form.toggleAttribute('data-retest', !!options.applyAndRetest)
   form.classList.toggle('sigil-appearance-controls--floating', container === mount)
   form.setAttribute('role', 'group')
   const style = doc.createElement('style')
@@ -387,9 +436,14 @@ export function createCanvasAppearanceControls<Scope extends string>(
   const inherit = button()
   previewActions.append(compare, inherit)
   const commitActions = doc.createElement('div')
+  if (options.pinComparison) commitActions.append(compare)
   commitActions.className = 'sigil-appearance-actions sigil-appearance-commit'
   const cancel = button()
   const apply = button('submit')
+  if (options.applyAndRetest) {
+    activatePreviewButtonOnTap(cancel)
+    activatePreviewButtonOnTap(apply)
+  }
   commitActions.append(cancel, apply)
   const status = doc.createElement('p')
   status.id = title.id + '-status'
@@ -416,7 +470,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
   if (options.detail) (options.pinDetail ? heading : fields).append(detail)
   if (scopeFields) fields.append(scopeFields.field)
   if (field) fields.append(field.element)
-  const feedback = options.feedback?.((value) => {
+  const feedback = options.feedback?.((value, chooseOptions) => {
     if (
       !field ||
       editor.hidden ||
@@ -427,8 +481,8 @@ export function createCanvasAppearanceControls<Scope extends string>(
       return
     field.write(value)
     updateInput()
-    ;(apply.disabled ? cancel : apply).focus({ preventScroll: true })
-  })
+    if (!chooseOptions?.keepFocus) (apply.disabled ? cancel : apply).focus({ preventScroll: true })
+  }, selectScope)
   if (feedback) fields.append(feedback.element)
   fields.append(presets, previewActions)
   editor.append(fields, commitActions)
@@ -526,7 +580,7 @@ export function createCanvasAppearanceControls<Scope extends string>(
     compare.hidden = !draft.comparison.available()
     compare.textContent = text(original ? 'resume' : 'original')
     inherit.hidden = !inheriting && !draft.canInherit(scope)
-    previewActions.hidden = compare.hidden && inherit.hidden
+    previewActions.hidden = (compare.hidden || !!options.pinComparison) && inherit.hidden
     inherit.disabled = original
     const scopeKey = scope !== primary && labels.scopedInherit ? 'scopedInherit' : 'inherit'
     inherit.textContent = text(inheriting ? 'edit' : scopeKey)
@@ -549,9 +603,10 @@ export function createCanvasAppearanceControls<Scope extends string>(
     const message = original ? text('originalShown') : note ? text(note) : ''
     if (status.textContent !== message) status.textContent = message
     feedback?.refresh({
+      scope,
       language,
       value: draft.value(scope),
-      editable: !frozen && result !== 'invalid' && result !== 'unsupported',
+      editable: !pendingSwitch && !frozen && result !== 'invalid' && result !== 'unsupported',
       variant: original
         ? 'original'
         : inheriting
@@ -602,21 +657,27 @@ export function createCanvasAppearanceControls<Scope extends string>(
     }
   })
 
-  scopeFields?.select.addEventListener('change', () => {
-    const next = scopeFields.select.value as Scope
-    if (!scopes?.[next]) return
+  function selectScope(next: Scope) {
+    if (!scopeFields || scopeFields.select.disabled || !scopes?.[next] || pendingSwitch) return
+    scopeFields.select.value = next
     scope = next
     result = 'unchanged'
     issue = undefined
     chosenValue = draft.value(scope)
     field?.write(chosenValue)
     refresh()
-  })
+  }
+  if (scopeFields)
+    scopeFields.select.addEventListener('change', () =>
+      selectScope(scopeFields.select.value as Scope),
+    )
   compare.addEventListener('click', () => {
+    compare.focus({ preventScroll: true })
     draft.comparison.toggle()
     refresh()
   })
   inherit.addEventListener('click', () => {
+    inherit.focus({ preventScroll: true })
     if (inheriting) {
       draft.resume()
       inheriting = false

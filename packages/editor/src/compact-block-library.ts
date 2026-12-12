@@ -34,10 +34,10 @@ export function createCompactBlockLibrary({
   })
   return {
     ...expansion,
-    isGalleryExpanded: () =>
+    coversCanvas: () =>
       !blocksBox.hidden &&
       panels.hasAttribute('data-block-library-expanded') &&
-      !!blocksBox.querySelector('.sigil-blocks-list[data-gallery]'),
+      !!blocksBox.querySelector('.sigil-blocks-list:is([data-gallery],[data-illustrated])'),
     destroy() {
       expansion.destroy()
       header.remove()

@@ -2,6 +2,7 @@ import { toHTML } from '@cluion/sigil-core'
 import { describe, expect, it } from 'vitest'
 import { readInlineMarkdown, readMarkdownTables } from '../src/block-markdown-inline.js'
 import {
+  detectPastedSpreadsheetFormat,
   formatPastedText,
   parseBlockText,
   parsePastedSpreadsheet,
@@ -10,6 +11,30 @@ import {
 import { canEditDataTable } from '../src/data-table-model.js'
 
 describe('block text import', () => {
+  it('recognizes rectangular clipboard TSV and explicit CSV without guessing from prose', () => {
+    expect(detectPastedSpreadsheetFormat('Talk\tHall\nDemo\tStudio', ['text/plain'])).toBe('tsv')
+    expect(detectPastedSpreadsheetFormat('Talk,Hall\nDemo,Studio', ['text/plain'])).toBeUndefined()
+    expect(detectPastedSpreadsheetFormat('Talk,Hall\nDemo,Studio', ['text/csv'])).toBe('csv')
+    expect(detectPastedSpreadsheetFormat('Talk\tHall\nDemo', ['text/plain'])).toBeUndefined()
+    expect(detectPastedSpreadsheetFormat('\t\n\t', ['text/plain'])).toBeUndefined()
+  })
+
+  it('keeps the first row as data when generating spreadsheet column headings', () => {
+    const source = 'Tour A\tHall'
+    expect(parsePastedSpreadsheet(source, 'tsv', (column) => `Column ${column}`)).toEqual({
+      ok: true,
+      block: {
+        headers: ['Column 1', 'Column 2'],
+        rows: [['Tour A', 'Hall']],
+        table: source,
+        alignments: ['start', 'start'],
+        spreadsheetFormat: 'tsv',
+        generatedHeaders: true,
+      },
+    })
+    expect(parsePastedSpreadsheet(source, 'tsv')).toEqual({ ok: false, error: { reason: 'body' } })
+  })
+
   it('preserves line breaks and treats pasted markup as text', () => {
     const parsed = parseBlockText(
       ' \r\n# Topic\r\nSecond line\r\n \r\n<strong>Keep</strong> ',

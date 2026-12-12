@@ -147,6 +147,7 @@ export const dataTableDialogStyles = `
 .sigil-dt-fill-comparison div {min-inline-size:0;padding:6px 8px;border-radius:6px;background:var(--dt-paper);}
 .sigil-dt-fill-comparison dt {color:var(--dt-muted);font-size:.86em;}
 .sigil-dt-fill-comparison dd {margin:0;white-space:pre-wrap;}
+.sigil-dt-fill-comparison dd > small {display:block;margin-block-start:4px;}
 .sigil-data-table-dialog [data-data-table-action=arrange] {margin-inline-end:auto;}
 .sigil-dt-arrange {display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);align-items:start;gap:12px 18px;}
 .sigil-dt-arrange-toolbar,.sigil-dt-arrange-status {grid-column:1/-1;}

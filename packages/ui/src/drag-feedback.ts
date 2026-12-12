@@ -14,17 +14,21 @@ const words = {
   outside_both: ['拖到畫布或圖層樹放置', 'Drop on the canvas or in Layers'],
   block: ['區塊', 'Block'],
   copy: ['複製「{name}」', 'Copy {name}'],
+  gap: ['相隔 {name}', '{name} apart'],
 } as const
 
 const styles = `
 .sigil-drag-feedback {position:fixed;z-index:2147483647;inset:0 auto auto 0;box-sizing:border-box;display:grid;
-  align-content:center;gap:2px;padding:6px 9px 7px 11px;border:1px solid var(--sigil-drag-border);
+  grid-template-columns:minmax(0,1fr) auto;align-content:center;gap:2px 6px;padding:6px 9px 7px 11px;border:1px solid var(--sigil-drag-border);
   border-inline-start:3px solid var(--sigil-drag-accent);border-radius:8px;pointer-events:none;user-select:none;
   background:var(--sigil-drag-surface);color:var(--sigil-drag-text);text-align:start;
   box-shadow:0 8px 22px #0f172a40;font:600 13px/1.35 var(--sigil-drag-font);}
 .sigil-drag-feedback[data-placement=invalid] {border-inline-start-color:var(--sigil-drag-danger);}
 .sigil-drag-feedback :is(strong,span) {display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .sigil-drag-feedback span {color:var(--sigil-drag-muted);font-size:12px;font-weight:500;}
+.sigil-drag-feedback small:not([hidden]) {grid-row:1;grid-column:2;justify-self:end;font-size:11px;
+  font-variant-numeric:tabular-nums;color:var(--sigil-drag-accent);white-space:nowrap;}
+.sigil-drag-feedback span {grid-column:1/-1;}
 .sigil-drag-feedback[data-placement=invalid] span {color:var(--sigil-drag-danger);}
 `
 
@@ -50,6 +54,7 @@ export function createDragFeedback(
   let root: HTMLElement | undefined
   let source: HTMLElement | undefined
   let caption: HTMLElement | undefined
+  let gap: HTMLElement | undefined
   let style: HTMLStyleElement | undefined
   let inlineCursor: string | undefined
   let ownedCursor: string | undefined
@@ -94,7 +99,8 @@ export function createDragFeedback(
     style.textContent = styles
     source = doc.createElement('strong')
     caption = doc.createElement('span')
-    root.append(source, caption)
+    gap = doc.createElement('small')
+    root.append(source, gap, caption)
     doc.body.append(style, root)
   }
 
@@ -113,7 +119,15 @@ export function createDragFeedback(
       label: string,
       placement: DragFeedbackPlacement,
       name = '',
-      outsideSurface = surface,
+      {
+        outsideSurface = surface,
+        gapSize,
+        row,
+      }: {
+        outsideSurface?: DragSurface
+        gapSize?: number
+        row?: HTMLElement
+      } = {},
     ) {
       if (!root) create()
       const block = label || t('block', '')
@@ -126,6 +140,9 @@ export function createDragFeedback(
       )
       if (source!.textContent !== title) source!.textContent = title
       if (caption!.textContent !== message) caption!.textContent = message
+      const size = gapSize === undefined ? '' : t('gap', Math.round(gapSize) + ' px')
+      gap!.hidden = !size
+      if (gap!.textContent !== size) gap!.textContent = size
       root!.dataset.placement = placement
       const viewport = win.visualViewport
       const left = viewport?.offsetLeft ?? 0
@@ -134,14 +151,28 @@ export function createDragFeedback(
       const bottom = top + (viewport?.height ?? win.innerHeight)
       const cardWidth = Math.max(0, Math.min(width, right - left - 2 * safeInset))
       const touch = point.pointerType === 'touch'
+      // Keep newly revealed children clear while the pointer moves down the tree.
+      const bounds = row?.getBoundingClientRect()
+      const beside =
+        bounds &&
+        (bounds.left - cardWidth - 12 >= left + safeInset
+          ? bounds.left - cardWidth - 12
+          : bounds.right + cardWidth + 12 <= right - safeInset
+            ? bounds.right + 12
+            : undefined)
       const x =
-        point.clientX + 16 + cardWidth <= right - safeInset
+        beside ??
+        (point.clientX + 16 + cardWidth <= right - safeInset
           ? point.clientX + 16
-          : point.clientX - cardWidth - 12
+          : point.clientX - cardWidth - 12)
       const below = point.clientY + 16
       const above = point.clientY - height - (touch ? 24 : 12)
       const y =
-        (touch && above >= top + safeInset) || below + height > bottom - safeInset ? above : below
+        beside !== undefined
+          ? point.clientY - height / 2
+          : ((touch || row) && above >= top + safeInset) || below + height > bottom - safeInset
+            ? above
+            : below
       const px = Math.max(left + safeInset, Math.min(x, right - cardWidth - safeInset))
       const py = Math.max(top + safeInset, Math.min(y, bottom - height - safeInset))
       root!.style.width = `${cardWidth}px`

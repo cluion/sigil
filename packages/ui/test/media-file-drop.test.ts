@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { bindMediaFileDrop } from '../src/media-file-drop.js'
+import { bindFileDrop } from '../src/file-drop.js'
 
 const unmount: Array<() => void> = []
 afterEach(() => {
@@ -14,7 +14,13 @@ function setup() {
   const enabled = vi.fn(() => true)
   const busy = vi.fn(() => false)
   const onFiles = vi.fn()
-  bindMediaFileDrop(target, { enabled, busy, onFiles, signal: controller.signal })
+  bindFileDrop(target, {
+    enabled,
+    busy,
+    onFiles,
+    signal: controller.signal,
+    dragAttribute: 'data-media-file-drag',
+  })
   unmount.push(() => {
     controller.abort()
     target.remove()

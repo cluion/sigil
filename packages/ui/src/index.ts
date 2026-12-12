@@ -1,10 +1,13 @@
 export { createCanvas } from './canvas.js'
+export type { CanvasLayerMatches } from './canvas-layer-matches.js'
+export type { CanvasStyleAction, CanvasStyleTools } from './quick-style-panel.js'
 export { activatePreviewButtonOnTap } from './preview-search-navigation.js'
 export { readAuthoredPageTexts } from './page-text-search.js'
 export { normalizeSearchText, searchExcerpt, highlightSearchText } from './search-excerpt.js'
 export { downloadFile, downloadFilename } from './download-file.js'
 export { componentDisplayName, type ComponentDisplayNameOptions } from './component-name.js'
 export { createWorkspacePanelResize } from './workspace-panel-resize.js'
+export { createSettingsCanvasPeek } from './settings-canvas-peek.js'
 export type {
   CanvasHandle,
   CanvasOptions,
@@ -29,6 +32,7 @@ export type { CreateEventAgendaItem } from './event-agenda-fields.js'
 export { createInspector } from './inspector.js'
 export type { InspectorHandle, InspectorOptions, InspectorTab } from './inspector.js'
 export { hasDeviceDeclarations } from './device-declarations-dialog.js'
+export { createResponsiveOverrideReview } from './responsive-override-review.js'
 export { openMediaPicker } from './media-picker.js'
 export { createImageInsertion } from './image-insertion.js'
 export { createEmptyCanvasGuide } from './empty-canvas-guide.js'
@@ -84,6 +88,7 @@ export {
   createReadOnlyPagePreview,
 } from './read-only-page-preview.js'
 export { createPageColorAction } from './page-color-action.js'
+export { collectPageOverview } from './page-overview.js'
 export { openWorkspaceSwatchDialog } from './workspace-swatch-dialog.js'
 export {
   openPageImageAltDialog,
@@ -111,6 +116,7 @@ export {
   type LayerClipboardSnapshot,
 } from './layer-clipboard.js'
 export { createPageLinksPanel, type PageLinksPanelOptions } from './page-links.js'
+export { createIncomingPageLinkFinder, type IncomingPageLink } from './incoming-page-links.js'
 export {
   openHeadingLevelDialog,
   type HeadingLevelDialogOptions,

@@ -49,6 +49,50 @@ describe('selection navigation', () => {
     expect(trail.navigate('back')).toBe('a')
   })
 
+  it('restores separate positions when the same component appears in more than one visit', () => {
+    const engine = setup()
+    let width = 920
+    const capture = vi.fn(() => {
+      const saved = width
+      return {
+        device: 'desktop' as const,
+        width: saved,
+        restore() {
+          width = saved
+          return true
+        },
+      }
+    })
+    const trail = createSelectionNavigation(engine, vi.fn(), undefined, capture)
+    engine.select('a')
+    engine.select('b')
+    width = 430
+    engine.select('a')
+    width = 720
+    engine.select('c')
+    width = 820
+    expect(trail.targetPosition('back')?.width).toBe(720)
+    for (const [id, expectedWidth] of [
+      ['a', 720],
+      ['b', 430],
+      ['a', 920],
+    ] as const) {
+      expect(trail.navigate('back')).toBe(id)
+      expect(trail.restoreCurrentVisit(id)).toBe(true)
+      expect(width).toBe(expectedWidth)
+    }
+    for (const [id, expectedWidth] of [
+      ['b', 430],
+      ['a', 720],
+      ['c', 820],
+    ] as const) {
+      expect(trail.navigate('forward')).toBe(id)
+      expect(trail.restoreCurrentVisit(id)).toBe(true)
+      expect(width).toBe(expectedWidth)
+    }
+    expect(engine.canUndo()).toBe(false)
+  })
+
   it('drops visits to a deleted subtree even if undo restores it or new components reuse the IDs', () => {
     const engine = setup()
     const trail = createSelectionNavigation(engine, vi.fn())
@@ -504,6 +548,31 @@ describe('selection navigation', () => {
     restored.destroy()
     window.localStorage.removeItem(oldViewport)
     window.localStorage.removeItem(`sigil:selection-pin-order:${scope}`)
+  })
+
+  it('bookmarks an unvisited component at a preview width and preserves its details on update', () => {
+    const engine = setup()
+    engine.select('a')
+    const storage = { key: 'selected-from-comparison', view: window }
+    const trail = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(trail.savePinAtViewport('missing', { device: 'mobile', width: 375 })).toBe(false)
+    expect(trail.savePinAtViewport('child', { device: 'mobile', width: 375 })).toBe(true)
+    expect(trail.updatePinDetails('child', trail.pinnedDetails('child')!, 'Sign-up', 'QC')).toBe(
+      true,
+    )
+    const details = trail.pinnedDetails('child')
+    expect(trail.savePinAtViewport('child', { device: 'mobile', width: 412 })).toBe(true)
+    expect(trail.pinnedDetails('child')).toEqual(details)
+    expect(engine.getSelection()).toBe('a')
+    expect(engine.canUndo()).toBe(false)
+    expect(trail.recent()).toEqual([])
+    trail.destroy()
+
+    const restored = createSelectionNavigation(engine, vi.fn(), storage)
+    expect(restored.pinned()).toEqual(['child'])
+    expect(restored.pinnedViewport('child')).toEqual({ device: 'mobile', width: 412 })
+    expect(restored.pinnedDetails('child')).toEqual(details)
+    restored.destroy()
   })
 
   it('renames only the current bookmark and preserves its saved viewport', () => {

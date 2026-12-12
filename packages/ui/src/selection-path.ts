@@ -33,8 +33,12 @@ import {
 } from './selection-children-dialog.js'
 import { describeSelectionDestination } from './selection-navigation-label.js'
 import { createSelectionBookmarkReview } from './selection-bookmark-review.js'
-import { createSelectionNavigation } from './selection-navigation.js'
-import type { SelectionPinDetails, SelectionPinViewport } from './selection-pins.js'
+import { createSelectionNavigation, type SelectionVisitPosition } from './selection-navigation.js'
+import type {
+  SelectionBookmarkActions,
+  SelectionPinDetails,
+  SelectionPinViewport,
+} from './selection-pins.js'
 import { deviceLabel } from './style-device.js'
 import { groupMatchingLayers } from './sibling-transfer.js'
 
@@ -58,8 +62,16 @@ export interface SelectionPathOptions {
   }
   /** 選取祖先後，可將畫布捲到該元件。 */
   onActivate?: (id: string) => void
+  /** Indicate an ancestor in the canvas without changing selection or scroll. */
+  onHighlightAncestor?: (id: string | null) => void
   beforeNavigate?: () => boolean
-  onNavigate?: (id: string, heading?: { focusToolbar: boolean }) => void
+  /** Capture the departing selection's editing position for previous/next navigation. */
+  captureVisit?: (id: string) => SelectionVisitPosition | undefined
+  onNavigate?: (
+    id: string,
+    heading?: { focusToolbar: boolean },
+    restoreVisit?: () => boolean,
+  ) => void
   getAdjacentHeading?: (direction: StepDirection) => PreviewSection | undefined
   childLayerBatch?: {
     available(): boolean
@@ -80,6 +92,7 @@ export interface SelectionPathHandle {
     returnToList: (trigger: HTMLElement, id: string) => boolean,
   ): boolean
   pinAction(): MenuActionItem | undefined
+  componentBookmarks?: SelectionBookmarkActions
   canNavigate(direction: Direction): boolean
   navigate(direction: Direction): boolean
   canNavigateSibling(direction: StepDirection): boolean
@@ -536,6 +549,7 @@ export function createSelectionPath(
   let destroyed = false
   let revealPending = false
   let navigationChanged = false
+  let highlightedAncestor: { button: HTMLButtonElement; source: 'pointer' | 'focus' } | undefined
   const navigation = createSelectionNavigation(
     engine,
     (fromStorage) => {
@@ -549,6 +563,7 @@ export function createSelectionPath(
     opts.selectionPinStorageKey
       ? { view: doc.defaultView, key: opts.selectionPinStorageKey }
       : undefined,
+    opts.captureVisit,
   )
   const reviewElement = opts.bookmarkReviewContainer ?? doc.createElement('div')
   if (!opts.bookmarkReviewContainer) container.append(reviewElement)
@@ -583,6 +598,8 @@ export function createSelectionPath(
         id,
         () => navigation.target(direction) === id,
         () => navigation.navigate(direction),
+        undefined,
+        opts.captureVisit ? () => navigation.restoreCurrentVisit(id) : undefined,
       )
     )
   }
@@ -645,6 +662,7 @@ export function createSelectionPath(
     available: () => boolean,
     select: () => string | null,
     heading?: { focusToolbar: boolean },
+    restoreVisit?: () => boolean,
   ) {
     if (!visible || destroyed || navigating || !available()) return false
     const original = engine.getSelection()
@@ -661,8 +679,9 @@ export function createSelectionPath(
       steppingTo = target
       const id = select()
       if (!id || destroyed || !visible || engine.getSelection() !== id) return false
-      if (opts.onNavigate) opts.onNavigate(id, heading)
-      else opts.onActivate?.(id)
+      if (opts.onNavigate && restoreVisit) opts.onNavigate(id, heading, restoreVisit)
+      else if (opts.onNavigate) opts.onNavigate(id, heading)
+      else if (!restoreVisit?.()) opts.onActivate?.(id)
       return true
     } finally {
       steppingTo = null
@@ -1189,7 +1208,14 @@ export function createSelectionPath(
           previous,
         )
         destinations.set(direction, destination)
-        detail = destination.title
+        const position = navigation.targetPosition(direction)
+        const viewport = position
+          ? [
+              deviceLabel(position.device, opts.i18n),
+              position.width === null ? '' : `${position.width} px`,
+            ]
+          : []
+        detail = [destination.title, ...viewport].filter(Boolean).join(' · ')
       } else destinations.delete(direction)
       if (desktop.detail.textContent !== detail)
         desktop.detail.textContent = mobile.detail.textContent = detail
@@ -1276,7 +1302,40 @@ export function createSelectionPath(
     }
   }
 
+  function breadcrumb(target: EventTarget | null) {
+    const item = target instanceof Element ? target.closest<HTMLElement>('[data-path-id]') : null
+    return item && (trail.contains(item) || list.contains(item)) ? item : null
+  }
+
+  function setAncestorHighlight(next?: typeof highlightedAncestor) {
+    if (
+      next?.button === highlightedAncestor?.button &&
+      next?.source === highlightedAncestor?.source
+    )
+      return
+    highlightedAncestor = next
+    opts.onHighlightAncestor?.(next?.button.dataset.pathId ?? null)
+  }
+
+  function highlightAncestor(target: EventTarget | null, source: 'pointer' | 'focus') {
+    if (!opts.onHighlightAncestor) return
+    const item = breadcrumb(target)
+    const button =
+      item instanceof HTMLButtonElement &&
+      trail.contains(item) &&
+      !compact &&
+      visible &&
+      !destroyed &&
+      !item.closest('[hidden],[inert]') &&
+      (source === 'pointer' || item.matches(':focus-visible'))
+        ? item
+        : undefined
+    if (button || highlightedAncestor?.source === source)
+      setAncestorHighlight(button ? { button, source } : undefined)
+  }
+
   function fill(target: HTMLOListElement) {
+    if (target === trail) setAncestorHighlight()
     target.replaceChildren(
       ...path.map(({ id, label }, index) => {
         const li = doc.createElement('li')
@@ -1294,6 +1353,10 @@ export function createSelectionPath(
           item = button
         }
         item.dataset.pathId = id
+        item.setAttribute(
+          'aria-keyshortcuts',
+          target === list ? 'ArrowUp ArrowDown Home End' : 'ArrowLeft ArrowRight Home End',
+        )
         item.title = label + ' · ' + id
         item.textContent = label
         li.append(item)
@@ -1395,6 +1458,56 @@ export function createSelectionPath(
   }
   trigger.addEventListener('click', openPathDialog)
   close.addEventListener('click', () => closeDialog(true))
+  trail.addEventListener('pointerover', (event) => {
+    if ((event.pointerType === 'mouse' || event.pointerType === 'pen') && !event.buttons)
+      highlightAncestor(event.target, 'pointer')
+  })
+  trail.addEventListener('pointerout', (event) => {
+    if (
+      highlightedAncestor?.source === 'pointer' &&
+      breadcrumb(event.relatedTarget) !== highlightedAncestor.button
+    )
+      setAncestorHighlight()
+  })
+  trail.addEventListener('focusin', (event) => highlightAncestor(event.target, 'focus'))
+  trail.addEventListener('focusout', (event) => {
+    if (
+      highlightedAncestor?.source === 'focus' &&
+      breadcrumb(event.relatedTarget) !== highlightedAncestor.button
+    )
+      setAncestorHighlight()
+  })
+  nav.addEventListener('keydown', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.isComposing ||
+      event.keyCode === 229 ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.shiftKey
+    )
+      return
+    const current = breadcrumb(event.target)
+    if (!current) return
+    const row = trail.contains(current) ? trail : list
+    const items = Array.from(row.querySelectorAll<HTMLElement>('[data-path-id]'))
+    const index = items.indexOf(current)
+    let next: HTMLElement | undefined
+    if (event.key === 'Home') next = items[0]
+    else if (event.key === 'End') next = items.at(-1)
+    else if (row === list && event.key === 'ArrowUp') next = items[Math.max(0, index - 1)]
+    else if (row === list && event.key === 'ArrowDown')
+      next = items[Math.min(index + 1, items.length - 1)]
+    else if (row === trail && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+      const rtl = doc.defaultView?.getComputedStyle(row).direction === 'rtl'
+      const step = (event.key === 'ArrowRight' ? 1 : -1) * (rtl ? -1 : 1)
+      next = items[Math.max(0, Math.min(items.length - 1, index + step))]
+    }
+    if (!next) return
+    event.preventDefault()
+    next.focus()
+  })
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
     closeDialog(true)
@@ -1412,6 +1525,16 @@ export function createSelectionPath(
     )
     if (!button || nav.hidden || destroyed) return
     const id = button.dataset.pathId!
+    const previous = engine.getSelection()
+    if (
+      opts.beforeNavigate?.() === false ||
+      destroyed ||
+      !visible ||
+      engine.getSelection() !== previous ||
+      !path.slice(0, -1).some((entry) => entry.id === id)
+    )
+      return
+    setAncestorHighlight()
     closeDialog(true)
     engine.select(id)
     if (destroyed || !visible || selected !== id) return
@@ -1515,6 +1638,10 @@ export function createSelectionPath(
     selectPaletteBookmark,
     startPaletteBookmarkReview,
     pinAction,
+    componentBookmarks: {
+      pinnedViewport: navigation.pinnedViewport,
+      savePinAtViewport: navigation.savePinAtViewport,
+    },
     canNavigate,
     navigate,
     canNavigateSibling,
@@ -1524,6 +1651,7 @@ export function createSelectionPath(
     setCompact(next) {
       if (destroyed || compact === next) return
       const hadFocus = nav.contains(doc.activeElement)
+      setAncestorHighlight()
       compact = next
       if (compact) trail.replaceChildren()
       else fill(trail)
@@ -1541,6 +1669,7 @@ export function createSelectionPath(
       if (destroyed || visible === next) return
       visible = next
       if (!next) {
+        setAncestorHighlight()
         recentDialog?.close()
         childrenDialog?.close()
       }
@@ -1549,6 +1678,7 @@ export function createSelectionPath(
     },
     destroy() {
       destroyed = true
+      setAncestorHighlight()
       recentDialog?.close()
       childrenDialog?.close()
       observer?.disconnect()

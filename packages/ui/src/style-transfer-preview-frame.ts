@@ -12,6 +12,7 @@ interface StylePreviewOptions {
   root: ComponentNode
   device: ResponsiveDevice
   viewportWidth?: number
+  viewportHeight?: number
   changes?: ReadonlyMap<string, Style>
   styleLayers?: ReadonlyMap<
     string,
@@ -40,6 +41,7 @@ export function createStyleChangesPreviewFrame(mount: HTMLElement, opts: StylePr
     root,
     device,
     viewportWidth: width > 0 ? width : undefined,
+    viewportHeight: opts.viewportHeight,
     draftStyles: changes,
     draftStyleLayers: opts.styleLayers,
     draftVisibility: opts.draftVisibility,

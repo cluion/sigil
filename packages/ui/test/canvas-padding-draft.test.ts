@@ -38,6 +38,38 @@ afterEach(() => {
 })
 
 describe('canvas padding draft', () => {
+  it('整組拖曳可回到先前的個別數值，查看原始間距期間不寫入文件', () => {
+    const { engine, element, doc } = fixture({ style: { padding: '4px 8px 12px 16px' } })
+    element.style.padding = '4px 8px 12px 16px'
+    const original = engine.getTree()
+    const draft = createCanvasSpacingDraft(engine, 'card', 'desktop', element)!
+    const sheet = doc.querySelector('style')!.sheet!
+    const rule = sheet.cssRules[0] as CSSStyleRule
+    expect(draft.compare(true)).toBe(false)
+    expect(draft.set('right', 9.5)).toBe(true)
+    const restore = draft.checkpoint()
+    expect(draft.set('all', 32)).toBe(true)
+    expect(draft.compare(true)).toBe(true)
+    expect(sheet.disabled).toBe(true)
+    expect(draft.values()).toEqual({ top: 4, right: 8, bottom: 12, left: 16 })
+    expect(restore()).toBe(false)
+    expect(draft.set('top', 87)).toBe(false)
+    expect(draft.apply()).toBe(false)
+    expect(draft.compare(false)).toBe(true)
+    expect(sheet.disabled).toBe(false)
+    expect(draft.values().top).toBe(32)
+    expect(restore()).toBe(true)
+    expect(draft.values()).toEqual({ top: 4, right: 9.5, bottom: 12, left: 16 })
+    expect(rule.style.getPropertyValue('padding-top')).toBe('')
+    expect(rule.style.getPropertyValue('padding-right')).toBe('9.5px')
+    expect(engine.getTree()).toBe(original)
+    expect(draft.apply()).toBe(true)
+    expect(restore()).toBe(false)
+    engine.undo()
+    expect(engine.getTree()).toBe(original)
+    expect(engine.canUndo()).toBe(false)
+  })
+
   it('預覽清除裝置外距並保留草稿和其他宣告，套用後一次復原', () => {
     const { engine, card, element } = fixture({
       style: { margin: '16px', color: 'navy' },

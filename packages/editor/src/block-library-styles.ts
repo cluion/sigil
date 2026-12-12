@@ -36,7 +36,7 @@ export const blockLibraryStyles = `
 .sigil-sdk-block-library-toggle:not([hidden]) {
   color:var(--library-accent);
 }
-.sigil-sdk-blocks:has(.sigil-blocks-placement):not(:has(.sigil-blocks-list[data-gallery]))
+.sigil-sdk-blocks:has(.sigil-blocks-placement):not(:has(.sigil-blocks-list:is([data-gallery],[data-illustrated])))
   .sigil-sdk-block-library-toggle:not([hidden]) {display:none;}
 .sigil-sdk-blocks .sigil-blocks-placement-repeat:not([hidden]) {
   display:flex;grid-column:1/-1;grid-row:3;align-items:center;gap:8px;min-height:44px;cursor:pointer;
@@ -51,7 +51,7 @@ export const blockLibraryStyles = `
   position:sticky;inset-block-start:0;z-index:1;background:var(--library-paper);
 }
 .sigil-sdk-panels[data-compact][data-block-library-expanded]:has(
-  > .sigil-sdk-blocks:not([hidden]) .sigil-blocks-list[data-gallery]
+  > .sigil-sdk-blocks:not([hidden]) .sigil-blocks-list:is([data-gallery],[data-illustrated])
 ) {
   > .sigil-sdk-blocks {position:absolute;inset:0;grid-area:auto;z-index:7;}
   > :is(.sigil-sdk-canvas-column,.sigil-sdk-compact-divider) {visibility:hidden;}

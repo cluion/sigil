@@ -1,6 +1,5 @@
 import {
   createId,
-  matchShortcut,
   type ComponentNode,
   type Engine,
   type I18n,
@@ -9,6 +8,7 @@ import {
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { componentDisplayName } from './component-name.js'
+import { handlePickShortcut, selectionHistoryIcon } from './layer-pick-history.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { highlightSearchText, normalizeSearchText, searchExcerpt } from './search-excerpt.js'
 import { createTransferSourceContext } from './transfer-source-context.js'
@@ -31,6 +31,27 @@ type PreviewViewport = { device: ResponsiveDevice; width: number }
 type GetReviewPreview = () => { device: ResponsiveDevice; canvasFrame?: HTMLIFrameElement }
 type SelectionScope = { resetScope: boolean; beforeNarrowing?: ReadonlySet<string> }
 type SelectionStep = { ids: readonly string[]; before: SelectionScope; after: SelectionScope }
+
+function containerNames(paths: ReadonlyMap<string, string>, parents: ReadonlyMap<string, string>) {
+  const names = new Map<string, string>()
+  const totals = new Map<string, number>()
+  for (const [id, parent] of parents) {
+    if (names.has(parent)) continue
+    const name = paths.get(id) || parent
+    names.set(parent, name)
+    totals.set(name, (totals.get(name) ?? 0) + 1)
+  }
+  // Keep duplicate paths distinct, even when a search hides earlier containers.
+  const seen = new Map<string, number>()
+  for (const [parent, name] of names) {
+    if (totals.get(name) === 1) continue
+    const index = (seen.get(name) ?? 0) + 1
+    seen.set(name, index)
+    names.set(parent, name + ' · ' + index)
+  }
+  return names
+}
+
 const styles = `
 .sigil-layer-review[open] {
   box-sizing:border-box; width:min(30rem,calc(100% - 24px)); max-height:calc(100dvh - 24px);
@@ -47,7 +68,16 @@ const styles = `
 .sigil-layer-review :is(h2,p,ul) { margin:0; overflow-wrap:anywhere; }
 .sigil-layer-review h2 { font-size:1.125rem; }
 .sigil-layer-review-pane:not([hidden]) { display:flex; flex-direction:column; gap:10px; min-block-size:0; }
-.sigil-layer-review-pane > label { display:grid; gap:4px; }
+.sigil-layer-review-content {display:contents;}
+.sigil-layer-review-search {display:flex;gap:8px;align-items:end;}
+.sigil-layer-review-search label {display:grid;gap:4px;min-width:0;flex:1;}
+.sigil-layer-review-search button {max-width:45%;overflow-wrap:anywhere;}
+.sigil-layer-review button[data-review-parent]:not([hidden]) {
+  text-align:start;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  color:var(--sigil-color-accent,#4338ca);font-weight:600;
+}
+.sigil-layer-review.sigil-theme-dark button[data-review-parent] {color:var(--sigil-color-accent,#c7d2fe);}
+.sigil-layer-review button[data-review-parent]::before {content:'‹';margin-inline-end:8px;}
 .sigil-layer-review :is(input[type=search],button,select) {
   box-sizing:border-box; min-width:0; min-height:36px; padding:5px 8px; color:inherit; font:inherit;
   border:1px solid var(--sigil-color-border-strong,#94a3b8); border-radius:6px; background:transparent;
@@ -59,12 +89,12 @@ const styles = `
 .sigil-layer-review-scope-actions button {max-inline-size:100%;overflow-wrap:anywhere;}
 .sigil-layer-review-selection-filters {display:flex;flex-wrap:wrap;gap:8px;}
 .sigil-layer-review-selection-filters button {flex:1 1 auto;max-inline-size:100%;overflow-wrap:anywhere;}
-.sigil-layer-review-selection-filters button[aria-pressed=true] {
+.sigil-layer-review :is(.sigil-layer-review-selection-filters,.sigil-layer-review-search) button[aria-pressed=true] {
   background:var(--sigil-color-accent-soft,#eef2ff); border-color:var(--sigil-color-accent,#4338ca); font-weight:600;
 }
-.sigil-layer-review.sigil-theme-dark .sigil-layer-review-selection-filters button[aria-pressed=true] {background:var(--sigil-color-accent-soft,#334155);}
-.sigil-layer-review-pane > .sigil-layer-review-filter-selection {
-  grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; padding-inline:4px;
+.sigil-layer-review.sigil-theme-dark :is(.sigil-layer-review-selection-filters,.sigil-layer-review-search) button[aria-pressed=true] {background:var(--sigil-color-accent-soft,#334155);border-color:var(--sigil-color-accent,#a5b4fc);}
+.sigil-layer-review-content > .sigil-layer-review-filter-selection:not([hidden]) {
+  display:grid;grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; padding-inline:4px;
   min-block-size:36px; border-block:1px solid var(--sigil-color-border,#cbd5e1);
   font-weight:600; overflow-wrap:anywhere; cursor:pointer;
 }
@@ -73,6 +103,16 @@ const styles = `
 .sigil-layer-review li + li { border-block-start:1px solid var(--sigil-color-border,#cbd5e1); }
 .sigil-layer-review li.sigil-layer-review-location { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:4px; }
 .sigil-layer-review li.sigil-layer-review-location button { margin:4px; min-inline-size:44px; }
+.sigil-layer-review [data-review-container] small {font-variant-numeric:tabular-nums;}
+.sigil-layer-review [data-review-container] :is(strong,small) {display:block;overflow-wrap:anywhere;}
+.sigil-layer-review [data-review-container] small:last-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.sigil-layer-review [data-review-container] small:first-of-type {font-weight:600;color:var(--sigil-color-accent,#4338ca);}
+.sigil-layer-review.sigil-theme-dark [data-review-container] small:first-of-type {color:var(--sigil-color-accent,#c7d2fe);}
+.sigil-layer-review [data-review-container] label:hover {background:var(--sigil-color-accent-soft,#6366f11a);}
+.sigil-layer-review input[type=checkbox] {inline-size:16px;block-size:16px;accent-color:var(--sigil-color-accent,#4338ca);}
+.sigil-layer-review.sigil-theme-dark input[type=checkbox] {accent-color:var(--sigil-color-accent,#a5b4fc);}
+.sigil-layer-review button:enabled {cursor:pointer;}
+.sigil-layer-review button:enabled:hover {border-color:currentColor;}
 .sigil-layer-review li label { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px; min-height:40px; padding:4px; cursor:pointer; }
 .sigil-layer-review li label:focus-within { background:var(--sigil-color-accent-soft,#eef2ff); }
 .sigil-layer-review.sigil-theme-dark li label:focus-within { background:var(--sigil-color-accent-soft,#334155); }
@@ -84,7 +124,8 @@ const styles = `
 .sigil-layer-review-selection-history:not([hidden]) {
   display:flex;flex-wrap:wrap;gap:6px;margin-inline-end:auto;
 }
-.sigil-layer-review-selection-history button {min-inline-size:44px;overflow-wrap:anywhere;}
+.sigil-layer-review .sigil-layer-review-selection-history button {min-inline-size:44px;overflow-wrap:anywhere;}
+.sigil-layer-review-selection-history svg {display:none;}
 .sigil-layer-review button:disabled { opacity:.55; }
 .sigil-layer-review-preview-info {display:flex;align-items:start;justify-content:space-between;gap:8px;overflow-wrap:anywhere;}
 .sigil-layer-review-preview-info button {flex:none;}
@@ -117,6 +158,20 @@ const styles = `
 .sigil-layer-review.sigil-theme-dark .sigil-style-preview-jump-results button[aria-current=true] {
   border-color:var(--sigil-color-focus,#818cf8);background:var(--sigil-color-accent-soft,#334155);
 }
+.sigil-layer-review-preview-visibility {
+  display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;
+}
+.sigil-layer-review-preview-visibility:not(:has(> :not([hidden]))) {display:none;}
+.sigil-layer-review-preview-visibility p {flex:1 1 7rem;min-inline-size:0;}
+.sigil-layer-review-preview-visibility:has(button[aria-pressed=true]) .sigil-layer-review-preview-unavailable {display:none;}
+.sigil-layer-review-preview-visibility button[aria-pressed=true] {
+  background:var(--sigil-color-accent-soft,#eef2ff);
+  border-color:var(--sigil-color-accent,#4338ca);
+  font-weight:600;
+}
+.sigil-layer-review.sigil-theme-dark .sigil-layer-review-preview-visibility button[aria-pressed=true] {
+  background:var(--sigil-color-accent-soft,#334155);
+}
 .sigil-layer-review-preview-navigation {display:flex;align-items:center;justify-content:space-between;gap:6px;}
 .sigil-layer-review-preview-position {
   display:grid;justify-items:center;gap:2px;min-inline-size:0;text-align:center;overflow-wrap:anywhere;
@@ -136,11 +191,41 @@ const styles = `
   .sigil-layer-review :is(input[type=search],select) { font-size:16px; }
 }
 @media (max-width:480px) {
+  .sigil-layer-review[open]:has(.sigil-layer-review-list:not([hidden])) {
+    width:calc(100% - 12px);max-width:calc(100% - 12px);max-height:calc(100dvh - 12px);padding:10px;gap:6px;
+  }
+  .sigil-layer-review-list:not([hidden]) {gap:6px;}
+  .sigil-layer-review-search label > span {
+    position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);
+  }
+  .sigil-layer-review-list :is(.sigil-layer-review-actions,.sigil-layer-review-selection-history) {gap:4px;}
+  .sigil-layer-review-list .sigil-layer-review-actions button {font-size:13px;padding-inline:5px;}
+  .sigil-layer-review-list .sigil-layer-review-selection-history span {display:none;}
+  .sigil-layer-review-list .sigil-layer-review-selection-history svg {display:block;margin:auto;}
   .sigil-layer-review-selection-filters {
     display:grid; grid-template-columns:minmax(0,.85fr) minmax(0,1fr) minmax(0,1.2fr); gap:6px;
   }
-  .sigil-layer-review-selection-filters button {padding-inline:5px;}
+  .sigil-layer-review-selection-filters button {font-size:13px;padding-inline:3px;}
   .sigil-layer-review-preview-device {grid-template-columns:minmax(0,1fr);gap:4px;}
+}
+@media (max-height:510px) {
+  .sigil-layer-review-content {
+    display:flex;flex-direction:column;min-block-size:0;gap:6px;overflow:auto;overscroll-behavior:contain;
+  }
+  .sigil-layer-review-content > * {flex:none;}
+  .sigil-layer-review-content .sigil-layer-review-body {overflow:visible;}
+}
+@media (max-width:480px), (max-height:600px) {
+  .sigil-layer-review-pane:has(.sigil-style-preview-jump:not([hidden])) > :is(
+    .sigil-layer-review-preview-visibility,
+    .sigil-layer-review-preview-navigation,
+    .sigil-layer-review-preview-actions
+  ) {display:none;}
+  .sigil-layer-review-preview-viewport:has(.sigil-style-preview-jump:not([hidden]))
+    > .sigil-layer-review-preview-stage {position:absolute;inset:0;visibility:hidden;}
+  .sigil-layer-review-preview-viewport > .sigil-style-preview-jump:not([hidden]) {
+    position:static;min-block-size:0;block-size:clamp(100px,calc(100dvh - 220px),320px);
+  }
 }
 `
 
@@ -160,6 +245,8 @@ export function openLayerSelectionReview(
         matches: {
           paths: ReadonlyMap<string, string>
           retained?: ReadonlySet<string>
+          parentIds: ReadonlyMap<string, string>
+          initialFilter: (typeof selectionFilters)[number]
           getPreview: GetReviewPreview
           isCurrent(): boolean
         }
@@ -185,6 +272,17 @@ export function openLayerSelectionReview(
   search.type = 'search'
   search.autocomplete = 'off'
   label.append(caption, search)
+  const names = searchMatches && containerNames(searchMatches.paths, searchMatches.parentIds)
+  const searchRow = doc.createElement('div')
+  searchRow.className = 'sigil-layer-review-search'
+  const byContainer = doc.createElement('button')
+  byContainer.type = 'button'
+  byContainer.hidden = !names || names.size < 2
+  searchRow.append(label, byContainer)
+  const parentScope = doc.createElement('button')
+  parentScope.type = 'button'
+  parentScope.dataset.reviewParent = ''
+  parentScope.hidden = true
   const status = doc.createElement('p')
   status.id = prefix + '-status'
   status.setAttribute('role', 'status')
@@ -205,12 +303,14 @@ export function openLayerSelectionReview(
   list.id = prefix + '-list'
   list.setAttribute('role', 'list')
   search.setAttribute('aria-controls', list.id)
+  byContainer.setAttribute('aria-controls', list.id)
+  parentScope.setAttribute('aria-controls', list.id)
   selectOnly.setAttribute('aria-controls', list.id)
   restoreScope.setAttribute('aria-controls', list.id)
   const selectionFilterGroup = doc.createElement('div')
   selectionFilterGroup.className = 'sigil-layer-review-selection-filters'
   selectionFilterGroup.setAttribute('role', 'group')
-  let selectionFilter: (typeof selectionFilters)[number] = 'all'
+  let selectionFilter: (typeof selectionFilters)[number] = searchMatches?.initialFilter ?? 'all'
   const selectionFilterButtons = new Map(
     selectionFilters.map((state) => {
       const button = doc.createElement('button')
@@ -249,6 +349,13 @@ export function openLayerSelectionReview(
   const redoSelection = doc.createElement('button')
   redoSelection.type = 'button'
   redoSelection.setAttribute('aria-keyshortcuts', 'Control+Shift+Z Meta+Shift+Z Control+Y Meta+Y')
+  function historyLabel(button: HTMLButtonElement, redo: boolean) {
+    const label = doc.createElement('span')
+    button.append(selectionHistoryIcon(doc, redo), label)
+    return label
+  }
+  const undoLabel = historyLabel(undoSelection, false)
+  const redoLabel = historyLabel(redoSelection, true)
   selectionHistory.append(undoSelection, redoSelection)
   const cancel = doc.createElement('button')
   cancel.type = 'button'
@@ -257,8 +364,12 @@ export function openLayerSelectionReview(
   apply.setAttribute('aria-describedby', status.id)
   actions.append(selectionHistory, cancel, apply)
   const reviewPane = doc.createElement('div')
-  reviewPane.className = 'sigil-layer-review-pane'
-  reviewPane.append(label, selectionFilterGroup, statusRow, filterSelection, body, actions)
+  reviewPane.className = 'sigil-layer-review-pane sigil-layer-review-list'
+  const contentArea = doc.createElement('div')
+  contentArea.className = 'sigil-layer-review-content'
+  contentArea.append(parentScope, selectionFilterGroup, statusRow, filterSelection, body)
+  reviewPane.append(searchRow, contentArea, actions)
+  const listViewport = () => (contentArea.clientHeight ? contentArea : body)
   const previewPane = doc.createElement('div')
   previewPane.className = 'sigil-layer-review-pane'
   previewPane.hidden = true
@@ -298,8 +409,19 @@ export function openLayerSelectionReview(
   previewStage.className = 'sigil-layer-review-preview-stage'
   previewViewport.append(previewStage)
   const unavailable = doc.createElement('p')
+  unavailable.className = 'sigil-layer-review-preview-unavailable'
   unavailable.setAttribute('role', 'status')
   unavailable.hidden = true
+  const onlyHidden = doc.createElement('button')
+  onlyHidden.type = 'button'
+  onlyHidden.hidden = true
+  onlyHidden.setAttribute('aria-pressed', 'false')
+  const visibilityMessage = doc.createElement('p')
+  visibilityMessage.setAttribute('role', 'status')
+  visibilityMessage.hidden = true
+  const visibility = doc.createElement('div')
+  visibility.className = 'sigil-layer-review-preview-visibility'
+  visibility.append(unavailable, onlyHidden, visibilityMessage)
   const navigation = doc.createElement('div')
   navigation.className = 'sigil-layer-review-preview-navigation'
   const previousPreview = doc.createElement('button')
@@ -329,11 +451,12 @@ export function openLayerSelectionReview(
     previewInfo,
     previewTools,
     previewViewport,
-    unavailable,
+    visibility,
     navigation,
     previewActions,
   )
   dialog.append(sheet, title, reviewPane, previewPane)
+  let jumpIndexes: readonly number[] = []
   const jump = createStylePreviewJump(
     previewViewport,
     jumpTrigger,
@@ -341,17 +464,17 @@ export function openLayerSelectionReview(
       const [zh, en] = previewJumpCaptions[key]
       return text('preview_jump_' + key, zh, en)
     },
-    goToPreview,
+    (index) => goToPreview(jumpIndexes[index]!),
     {
       includeIds: true,
       compactClose: true,
       triggerText: () => text('preview_jump_button', '跳至圖層', 'Jump'),
       placeholder: () => text('preview_jump_hint', '名稱、路徑或內文', 'Name, path, or text'),
       review: {
-        currentIndex: () => previewed?.index,
+        currentIndex: () => (previewed ? jumpIndexes.indexOf(previewed.index) : undefined),
         currentText: () => text('preview_jump_current', '目前預覽', 'Current preview'),
         status: (index) =>
-          previewed && excluded.has(previewed.ids[index]!)
+          previewed && excluded.has(previewed.ids[jumpIndexes[index]!]!)
             ? text('filter_excluded', '已排除', 'Excluded')
             : text('filter_kept', '保留', 'Kept'),
         matchText: (count) =>
@@ -360,7 +483,7 @@ export function openLayerSelectionReview(
             '預覽 {count} 個相符圖層',
             'Preview {count} matches',
           ).replace('{count}', String(count)),
-        chooseMatches: previewMatches,
+        chooseMatches: (matches) => previewMatches(matches.map((index) => jumpIndexes[index]!)),
       },
     },
   )
@@ -385,13 +508,20 @@ export function openLayerSelectionReview(
   let textMatches: typeof entries = []
   let matchingEntries: typeof entries = []
   let limit = PAGE_SIZE
+  let view:
+    'layers' | 'containers' | { parent: string; limit: number; scroll: number; query: string } =
+    'layers'
+  const groups = new Map<string, { ids: string[]; check: HTMLInputElement; detail: HTMLElement }>()
   let closed = false
   let stale = false
   let previewed:
     | {
         ids: string[]
+        indexes: readonly number[]
         index: number
         matches?: readonly number[]
+        hidden: ReadonlySet<number>
+        hiddenOnly: boolean
         openedId: string
         scrollTop: number
         canvasViewport: PreviewViewport
@@ -428,7 +558,7 @@ export function openLayerSelectionReview(
       button.setAttribute('aria-pressed', String(state === selectionFilter))
       button.disabled = stale
     }
-    filterSelection.hidden = matches < 2 || matches === members.length
+    filterSelection.hidden = view === 'containers' || matches < 2 || matches === members.length
     filterCheckbox.disabled = stale || filterSelection.hidden
     if (!filterSelection.hidden) {
       const selected = matchingEntries.filter(({ id }) => !excluded.has(id)).length
@@ -441,12 +571,15 @@ export function openLayerSelectionReview(
       ).replace('{count}', String(matches))
     }
     apply.disabled = stale || !changed()
+    byContainer.disabled = parentScope.disabled = stale
+    includeAll.hidden = !searchMatches || view !== 'layers'
     includeAll.disabled = stale || (!excluded.size && (!originalSelection || scope.resetScope))
     undoSelection.disabled = stale || !pastSelections.length
     redoSelection.disabled = stale || !futureSelections.length
     selectionHistory.hidden = undoSelection.disabled && redoSelection.disabled
     selectOnly.hidden =
       stale ||
+      view === 'containers' ||
       selectionFilter !== 'all' ||
       !matches ||
       matches === members.length ||
@@ -463,11 +596,13 @@ export function openLayerSelectionReview(
         ? text('apply', '套用選取', 'Apply selection')
         : text('clear', '清除選取', 'Clear selection')
     const empty =
-      selectionFilter === 'kept'
-        ? text('empty_kept', '沒有保留的相符圖層。', 'No kept layers match.')
-        : selectionFilter === 'excluded'
-          ? text('empty_excluded', '沒有排除的相符圖層。', 'No excluded layers match.')
-          : text('empty', '找不到符合的圖層。', 'No matching layers.')
+      view === 'containers'
+        ? text('empty_containers', '沒有符合的容器。', 'No matching containers.')
+        : selectionFilter === 'kept'
+          ? text('empty_kept', '沒有保留的相符圖層。', 'No kept layers match.')
+          : selectionFilter === 'excluded'
+            ? text('empty_excluded', '沒有排除的相符圖層。', 'No excluded layers match.')
+            : text('empty', '找不到符合的圖層。', 'No matching layers.')
     const message = stale
       ? text(
           'stale',
@@ -485,14 +620,116 @@ export function openLayerSelectionReview(
     if (status.textContent !== message) status.textContent = message
   }
 
+  function paintGroups() {
+    for (const { ids, check, detail } of groups.values()) {
+      const kept = ids.reduce((sum, id) => sum + Number(!excluded.has(id)), 0)
+      check.checked = kept === ids.length
+      check.indeterminate = kept > 0 && !check.checked
+      check.disabled = stale
+      detail.textContent = text('container_kept', '保留 {kept} / {total}', 'Kept {kept} of {total}')
+        .replace('{kept}', String(kept))
+        .replace('{total}', String(ids.length))
+    }
+  }
+
+  function renderContainers(terms: string[]) {
+    if (!searchMatches || !names) return
+    const membersByParent = new Map<string, typeof matchingEntries>()
+    for (const entry of matchingEntries) {
+      const parent = searchMatches.parentIds.get(entry.id)!
+      const group = membersByParent.get(parent)
+      if (group) group.push(entry)
+      else membersByParent.set(parent, [entry])
+    }
+    const rows: HTMLElement[] = []
+    for (const [parent, matches] of membersByParent) {
+      if (rows.length === limit) break
+      const ids = matches.map(({ id }) => id)
+      const item = doc.createElement('li')
+      item.className = 'sigil-layer-review-location'
+      item.dataset.reviewContainer = parent
+      const row = doc.createElement('label')
+      const check = doc.createElement('input')
+      check.type = 'checkbox'
+      const content = doc.createElement('span')
+      const name = doc.createElement('strong')
+      name.id = prefix + '-parent-' + rows.length
+      const path = names.get(parent)!
+      highlightSearchText(name, path, terms)
+      const detail = doc.createElement('small')
+      detail.id = name.id + '-detail'
+      const sample = doc.createElement('small')
+      const first = matches[0]!
+      const example =
+        first.excerpts.find((line) =>
+          terms.some((term) => normalizeSearchText(line).includes(term)),
+        ) ??
+        first.excerpts[0] ??
+        first.name
+      highlightSearchText(sample, searchExcerpt(example, terms), terms)
+      content.append(name, detail, sample)
+      check.setAttribute('aria-labelledby', name.id)
+      check.setAttribute('aria-describedby', detail.id)
+      groups.set(parent, { ids, check, detail })
+      check.addEventListener('change', () => {
+        if (!current()) return invalidate()
+        changeSelection(ids, () => !check.checked, { resetScope: scope.resetScope })
+        refreshSelection(ids)
+      })
+      row.append(check, content)
+      const inspect = doc.createElement('button')
+      inspect.type = 'button'
+      inspect.disabled = stale
+      inspect.textContent = text('inspect_parent', '查看', 'View')
+      inspect.setAttribute(
+        'aria-label',
+        text('inspect_named_parent', '查看容器', 'View container') + ' · ' + path,
+      )
+      inspect.addEventListener('click', () => {
+        if (!current()) return invalidate()
+        view = { parent, limit, scroll: listViewport().scrollTop, query: search.value }
+        selectionFilter = 'all'
+        updateSearch()
+        parentScope.focus({ preventScroll: true })
+      })
+      item.append(row, inspect)
+      rows.push(item)
+    }
+    list.replaceChildren(...rows)
+    more.hidden = stale || membersByParent.size <= limit
+    paintGroups()
+    updateStatus()
+  }
+
   function renderRows(): void {
+    const grouped = view === 'containers'
+    const parent = typeof view === 'object' ? view.parent : undefined
+    byContainer.setAttribute('aria-pressed', String(view !== 'layers'))
+    parentScope.hidden = !parent
+    if (parent) {
+      parentScope.textContent = names?.get(parent) ?? ''
+      parentScope.title = text('return_containers', '返回容器清單', 'Back to containers')
+      parentScope.setAttribute('aria-label', parentScope.title + ' · ' + parentScope.textContent)
+    }
+    selectionFilterGroup.hidden = grouped
+    more.textContent = grouped
+      ? text('more_containers', '顯示更多容器', 'Show more containers')
+      : searchMatches
+        ? text('more_matches', '顯示更多相符圖層', 'Show more matching layers')
+        : text('more', '顯示更多所選圖層', 'Show more selected layers')
     const terms = normalizeSearchText(search.value).split(' ').filter(Boolean)
-    textMatches = entries.filter((entry) => terms.every((term) => entry.searchable.includes(term)))
+    textMatches = entries.filter(
+      (entry) =>
+        (!parent || searchMatches?.parentIds.get(entry.id) === parent) &&
+        terms.every((term) => entry.searchable.includes(term)),
+    )
     matchingEntries =
-      selectionFilter === 'all'
+      grouped || selectionFilter === 'all'
         ? textMatches
         : textMatches.filter(({ id }) => excluded.has(id) === (selectionFilter === 'excluded'))
     rowChecks.clear()
+    groups.clear()
+    if (grouped) return renderContainers(terms)
     list.replaceChildren(
       ...matchingEntries.slice(0, limit).map((entry, index) => {
         const item = doc.createElement('li')
@@ -579,6 +816,11 @@ export function openLayerSelectionReview(
   }
 
   function refreshSelection(ids: readonly string[]): void {
+    if (view === 'containers') {
+      paintGroups()
+      updateStatus()
+      return
+    }
     if (selectionFilter === 'all') {
       for (const id of ids) {
         const row = rowChecks.get(id)
@@ -644,9 +886,17 @@ export function openLayerSelectionReview(
         : text('title', '核對所選圖層', 'Review selected layers')
   }
 
+  // Text search and visibility narrow the preview without changing its checkboxes.
+  function previewOrder() {
+    if (!previewed) return []
+    const { matches, indexes, hidden, hiddenOnly } = previewed
+    const scope = matches ?? indexes
+    return hiddenOnly ? scope.filter((index) => hidden.has(index)) : scope
+  }
+
   function updatePreviewText(): void {
     if (!previewed) return
-    const { ids, index, matches } = previewed
+    const { ids, index, matches, hidden, hiddenOnly } = previewed
     const id = ids[index]!
     const entry = entries.find((candidate) => candidate.id === id)
     previewName.textContent = entry?.name ?? ''
@@ -655,19 +905,38 @@ export function openLayerSelectionReview(
     back.textContent = text('return', '返回核對', 'Back to review')
     previousPreview.textContent = text('previous_preview', '上一個', 'Previous')
     nextPreview.textContent = text('next_preview', '下一個', 'Next')
-    const position = matches ? matches.indexOf(index) : index
-    const count = matches?.length ?? ids.length
-    const sequence = matches
-      ? text('preview_match_position', '相符結果 {index} / {count}', '{index} of {count} matches')
-      : text('preview_position', '第 {index} 個，共 {count} 個', '{index} of {count} layers')
+    const order = previewOrder()
+    const position = order.indexOf(index)
+    const count = order.length
+    const sequence = hiddenOnly
+      ? text(
+          'preview_hidden_position',
+          '未顯示圖層 {index} / {count}',
+          '{index} of {count} hidden layers',
+        )
+      : matches
+        ? text('preview_match_position', '相符結果 {index} / {count}', '{index} of {count} matches')
+        : text('preview_position', '第 {index} 個，共 {count} 個', '{index} of {count} layers')
     previewPosition.textContent = sequence
       .replace('{index}', String(position + 1))
       .replace('{count}', String(count))
     showAllPreview.hidden = !matches
-    showAllPreview.textContent = text('preview_all_layers', '全部圖層', 'All layers')
-    navigation.hidden = count < 2
-    previousPreview.disabled = position === 0
-    nextPreview.disabled = position === count - 1
+    showAllPreview.textContent = hiddenOnly
+      ? text('preview_clear_search', '清除搜尋範圍', 'Clear search scope')
+      : text('preview_all_layers', '全部圖層', 'All layers')
+    navigation.hidden = count < 2 && !matches && !hiddenOnly
+    previousPreview.disabled = position <= 0
+    nextPreview.disabled = position < 0 || position >= count - 1
+    const hiddenCount = matches
+      ? matches.filter((candidate) => hidden.has(candidate)).length
+      : hidden.size
+    onlyHidden.hidden = hiddenCount === 0
+    onlyHidden.setAttribute('aria-pressed', String(hiddenOnly))
+    onlyHidden.textContent = text(
+      'preview_only_hidden',
+      '只看未顯示 ({count})',
+      'Hidden only ({count})',
+    ).replace('{count}', String(hiddenCount))
     previewCheck.checked = !excluded.has(id)
     previewCaption.textContent = text('keep_previewed', '保留此圖層', 'Keep this layer')
     unavailable.textContent = text(
@@ -696,9 +965,12 @@ export function openLayerSelectionReview(
 
   function updatePreviewJump(): void {
     if (!previewed) return
+    const { ids, indexes, hidden, hiddenOnly } = previewed
+    jumpIndexes = hiddenOnly ? indexes.filter((index) => hidden.has(index)) : indexes
     const byId = new Map(entries.map((entry) => [entry.id, entry]))
     jump.update(
-      previewed.ids.map((id) => {
+      jumpIndexes.map((index) => {
+        const id = ids[index]!
         const entry = byId.get(id)!
         return {
           id,
@@ -709,9 +981,38 @@ export function openLayerSelectionReview(
     )
   }
 
+  function refreshPreviewVisibility(): void {
+    if (!previewed || !frame) return
+    const measured = frame.readBatchBlockVisibility?.()
+    previewed.hidden = new Set(
+      [...(measured ?? [])].filter(([, visible]) => !visible).map(([index]) => index),
+    )
+    const order = previewOrder()
+    const cleared = previewed.hiddenOnly && !order.length
+    if (cleared) previewed.hiddenOnly = false
+    visibilityMessage.hidden = !cleared
+    if (cleared) {
+      visibilityMessage.textContent = text(
+        'preview_no_hidden',
+        '此尺寸下，此範圍沒有偵測到隱藏圖層。',
+        'No hidden layers were found in this scope at this size.',
+      )
+    }
+    if (previewed.hiddenOnly && !order.includes(previewed.index)) goToPreview(order[0]!)
+    else updatePreviewText()
+    updatePreviewJump()
+  }
+
   function showPreviewFailure(): void {
     frame?.destroy()
     frame = undefined
+    if (previewed) {
+      previewed.hidden = new Set()
+      previewed.hiddenOnly = false
+      updatePreviewText()
+      updatePreviewJump()
+    }
+    visibilityMessage.hidden = true
     unavailable.hidden = false
     deviceSelect.disabled = true
   }
@@ -729,7 +1030,16 @@ export function openLayerSelectionReview(
       device,
       width: canvasFrame?.clientWidth || BLOCK_PREVIEW_DEVICE_WIDTHS[device],
     }
-    previewed = { ids, index, openedId: id, scrollTop: body.scrollTop, canvasViewport }
+    previewed = {
+      ids,
+      indexes: ids.map((_, i) => i),
+      index,
+      hidden: new Set(),
+      hiddenOnly: false,
+      openedId: id,
+      scrollTop: listViewport().scrollTop,
+      canvasViewport,
+    }
     previewActions.append(status, selectionHistory, apply)
     updateStatus()
     reviewPane.hidden = true
@@ -740,6 +1050,7 @@ export function openLayerSelectionReview(
     updatePreviewJump()
     const viewport = selectedViewport(canvasViewport)
     unavailable.hidden = true
+    visibilityMessage.hidden = true
     deviceSelect.disabled = false
     try {
       frame = createBlockPreviewFrame(previewStage, expected, {
@@ -755,8 +1066,10 @@ export function openLayerSelectionReview(
             unavailable.hidden = visible
           },
         },
+        onRendered: refreshPreviewVisibility,
       })
       frame.locateBatchBlock?.(index)
+      refreshPreviewVisibility()
     } catch {
       showPreviewFailure()
     }
@@ -765,13 +1078,20 @@ export function openLayerSelectionReview(
 
   function movePreview(offset: -1 | 1): void {
     if (!previewed) return
-    const { matches, index } = previewed
-    const next = matches ? matches[matches.indexOf(index) + offset] : index + offset
+    const order = previewOrder()
+    const next = order[order.indexOf(previewed.index) + offset]
     if (next !== undefined) goToPreview(next)
   }
 
   function focusPreviewNavigation(): void {
-    ;(nextPreview.disabled ? previousPreview : nextPreview).focus({ preventScroll: true })
+    const next = !nextPreview.disabled
+      ? nextPreview
+      : !previousPreview.disabled
+        ? previousPreview
+        : onlyHidden.hidden
+          ? back
+          : onlyHidden
+    next.focus({ preventScroll: true })
   }
 
   function previewMatches(matches: readonly number[]): void {
@@ -813,7 +1133,7 @@ export function openLayerSelectionReview(
     reviewPane.hidden = false
     updateTitle()
     updateStatus()
-    body.scrollTop = scrollTop
+    listViewport().scrollTop = scrollTop
     if (!restoreFocus) return
     const inspect = [...list.querySelectorAll<HTMLButtonElement>('[data-review-preview]')].find(
       (button) => button.dataset.reviewPreview === openedId,
@@ -836,17 +1156,16 @@ export function openLayerSelectionReview(
       'aria-label',
       text('selection_history', '選取紀錄', 'Selection history'),
     )
-    undoSelection.textContent = text('undo_short', '復原', 'Undo')
-    redoSelection.textContent = text('redo_short', '重做', 'Redo')
+    undoLabel.textContent = text('undo_short', '復原', 'Undo')
+    redoLabel.textContent = text('redo_short', '重做', 'Redo')
     undoSelection.title = text('undo_selection', '復原選取', 'Undo selection')
     redoSelection.title = text('redo_selection', '重做選取', 'Redo selection')
     undoSelection.setAttribute('aria-label', undoSelection.title)
     redoSelection.setAttribute('aria-label', redoSelection.title)
     includeAll.textContent = text('include_all', '全部納入', 'Include all')
     restoreScope.textContent = text('restore_scope', '還原縮小前的範圍', 'Restore selection')
-    more.textContent = searchMatches
-      ? text('more_matches', '顯示更多相符圖層', 'Show more matching layers')
-      : text('more', '顯示更多所選圖層', 'Show more selected layers')
+    byContainer.textContent = text('by_container', '依容器', 'By container')
+    search.placeholder = text('placeholder', '搜尋圖層', 'Search layers')
     entries = members.map((node) => {
       const name = componentDisplayName(node, { i18n, richText })
       const htmlId = searchMatches && attribute(node, 'id')
@@ -906,9 +1225,24 @@ export function openLayerSelectionReview(
 
   function updateSearch(): void {
     limit = PAGE_SIZE
-    body.scrollTop = 0
+    listViewport().scrollTop = 0
     renderRows()
   }
+  byContainer.addEventListener('click', () => {
+    if (byContainer.hidden || stale) return
+    view = view === 'layers' ? 'containers' : 'layers'
+    updateSearch()
+  })
+  parentScope.addEventListener('click', () => {
+    if (typeof view !== 'object' || stale) return
+    const { parent, query, limit: previousLimit, scroll } = view
+    view = 'containers'
+    limit = query === search.value ? previousLimit : PAGE_SIZE
+    renderRows()
+    listViewport().scrollTop = query === search.value ? scroll : 0
+    const inspect = groups.get(parent)?.check.closest('li')?.querySelector('button')
+    ;(inspect ?? byContainer).focus({ preventScroll: true })
+  })
   search.addEventListener('input', (event) => {
     if (!(event as InputEvent).isComposing) updateSearch()
   })
@@ -966,6 +1300,16 @@ export function openLayerSelectionReview(
   back.addEventListener('click', () => returnToReview())
   previousPreview.addEventListener('click', () => movePreview(-1))
   nextPreview.addEventListener('click', () => movePreview(1))
+  onlyHidden.addEventListener('click', () => {
+    if (!previewed || onlyHidden.hidden) return
+    if (!current()) return invalidate()
+    previewed.hiddenOnly = !previewed.hiddenOnly
+    visibilityMessage.hidden = true
+    const order = previewOrder()
+    if (!order.includes(previewed.index)) goToPreview(order[0]!)
+    else updatePreviewText()
+    updatePreviewJump()
+  })
   showAllPreview.addEventListener('click', () => {
     if (!previewed?.matches) return
     if (!current()) return invalidate()
@@ -999,13 +1343,7 @@ export function openLayerSelectionReview(
         'input:not([type=checkbox]),textarea,select,[contenteditable]:not([contenteditable=false])',
       )
     ) {
-      const undo = matchShortcut('mod+z', event)
-      if (undo || matchShortcut('mod+shift+z', event) || matchShortcut('mod+y', event)) {
-        event.preventDefault()
-        event.stopPropagation()
-        if (!event.repeat) stepSelection(undo ? 'undo' : 'redo')
-        return
-      }
+      if (handlePickShortcut(event, stepSelection)) return
     }
     if (!previewed || event.key !== 'Escape') return
     event.preventDefault()
@@ -1023,8 +1361,11 @@ export function openLayerSelectionReview(
     finish(memberIds.filter((id) => !excluded.has(id)))
   })
   translate()
+  const initialFocus =
+    selectionFilter === 'all' ? search : selectionFilterButtons.get(selectionFilter)!
+  initialFocus.autofocus = true
   doc.body.append(dialog)
   dialog.showModal()
-  search.focus()
+  initialFocus.focus({ preventScroll: true })
   return () => finish()
 }

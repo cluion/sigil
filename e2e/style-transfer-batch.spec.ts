@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type TestInfo } from '@playwrigh
 import type { SigilApp } from '@cluion/sigil-app'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
-import { layerSearchActions, prepareDemo } from './demo-fixture'
+import { layerSearchActions, openLayerResultOptions, prepareDemo } from './demo-fixture'
 
 // Trace snapshots would inject JavaScript into the scriptless preview.
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
@@ -1042,6 +1042,7 @@ test.describe('320px 手機', () => {
     const panel = drawer.locator('.sigil-layer-search')
     const query = panel.getByRole('searchbox', { name: '搜尋圖層', exact: true })
     await query.fill('報名卡')
+    await openLayerResultOptions(panel, (control) => control.tap())
     await button(panel, '核對相符圖層').tap()
     const review = page.getByRole('dialog', { name: '核對相符圖層', exact: true })
     await review.getByRole('checkbox', { name: '報名卡 · 草稿', exact: true }).tap()

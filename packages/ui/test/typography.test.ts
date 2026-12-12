@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createEngine, type ComponentNode } from '@cluion/sigil-core'
+import { createEngine, updateNode, type ComponentNode } from '@cluion/sigil-core'
 import { createInspector } from '../src/inspector.js'
 import { createPropsPanel } from '../src/props.js'
 import { openLayerTypographyDialog } from '../src/layer-typography-dialog.js'
 import {
+  fontSizePreviewPatch,
   typographyValues,
   writeTypography,
   type AcceptsTypographyValue,
@@ -519,4 +520,23 @@ it('編輯相同裝置的舊長寫時移到 font 簡寫後；保留字型家族�
   engine.undo()
   expect(engine.getTree()).toBe(original)
   expect(engine.canUndo()).toBe(false)
+})
+
+it('流體字級的預覽保留和儲存相同的簡寫宣告順序', () => {
+  const original: ComponentNode = {
+    id: 'n',
+    type: 'text',
+    responsiveStyles: {
+      mobile: { 'font-size': '20px', font: 'italic 18px serif', 'letter-spacing': '1px' },
+    },
+  }
+  const engine = createEngine({ doc: { version: 1, root: original } })
+  engine.select('n')
+  const value = 'clamp(18px, 4vw, 28px)'
+  const projected = updateNode(original, 'n', fontSizePreviewPatch(original, 'mobile', value))
+  writeTypography(engine, 'n', 'mobile', { 'font-size': value }, false)
+  expect(Object.entries(projected.responsiveStyles?.mobile ?? {})).toEqual(
+    Object.entries(engine.getTree().responsiveStyles?.mobile ?? {}),
+  )
+  expect(typographyValues(projected, 'mobile')['font-size'].effective).toBe(value)
 })

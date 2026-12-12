@@ -43,7 +43,7 @@ function fixture(options: Partial<CommandPaletteOptions> = {}) {
   const dialog = mount.querySelector('dialog')!
   const input = dialog.querySelector<HTMLInputElement>('[role=combobox]')!
   const list = dialog.querySelector<HTMLElement>('[role=listbox]')!
-  const status = dialog.querySelector<HTMLElement>('[role=status]')!
+  const status = dialog.querySelector<HTMLElement>(':scope > footer [role=status]')!
   const rows = () => [...list.querySelectorAll<HTMLElement>('[role=option]')]
   const selected = () => list.querySelector<HTMLElement>('[aria-selected=true]')?.dataset.commandId
   const button = (caption: string) =>
@@ -171,6 +171,93 @@ describe('command palette', () => {
     )
     searchHistory.clear()
     expect(searchHistory.list()).toEqual([])
+  })
+
+  it('keeps saved searches separate from recent history and shares them only within a workspace', () => {
+    const onPeerChange = vi.fn()
+    const storageKey = 'saved-command-search-test'
+    const workspace = createCommandSearchHistory({ view: window, storageKey, onChange: () => {} })
+    const peer = createCommandSearchHistory({ view: window, storageKey, onChange: onPeerChange })
+    const other = createCommandSearchHistory({
+      view: window,
+      storageKey: `${storageKey}-other`,
+      onChange: () => {},
+    })
+    const session = createCommandSearchHistory({
+      view: window,
+      storageKey: false,
+      onChange: () => {},
+    })
+    const scoped = {
+      query: ' Layout ',
+      scope: 'all',
+      category: 'style',
+      resultId: 'some-component',
+    } as const
+    const bookmarks = { query: '', scope: 'bookmarks', bookmarkReviewFilter: 'pending' } as const
+    const saved = workspace.saved!
+    cleanups.push(...[workspace, peer, other, session].map((item) => item.saved!.destroy))
+    expect(saved.save({ query: '', scope: 'all' })).toBeUndefined()
+    expect(saved.save(scoped)).toEqual({
+      entry: { query: 'Layout', scope: 'all', category: 'style' },
+      persisted: true,
+    })
+    expect(saved.save({ ...scoped, query: 'layout' })).toBeUndefined()
+    expect(saved.save(bookmarks)?.persisted).toBe(true)
+    expect(onPeerChange).toHaveBeenCalledTimes(2)
+    workspace.record(scoped)
+    workspace.clear()
+    expect(workspace.list()).toEqual([])
+    expect(peer.saved!.list()).toEqual([
+      { query: 'Layout', scope: 'all', category: 'style' },
+      bookmarks,
+    ])
+    expect(other.saved!.list()).toEqual([])
+    expect(session.saved!.save(scoped)?.persisted).toBe(false)
+    expect(session.saved!.list()).toHaveLength(1)
+    peer.saved!.remove(scoped)
+    expect(saved.list()).toEqual([bookmarks])
+    saved.remove(bookmarks)
+  })
+
+  it('opens a saved search result in place and returns focus to it without running a command', () => {
+    const searchHistory = createCommandSearchHistory({
+      view: window,
+      storageKey: false,
+      onChange: () => {},
+    })
+    cleanups.push(searchHistory.saved!.destroy)
+    searchHistory.saved!.save({ query: 'Agenda', scope: 'layers' })
+    const chooseLayer = vi.fn()
+    const h = fixture({
+      searchHistory,
+      getCommands: () => [{ id: 'agenda-command', label: 'Agenda' }],
+      layerSearch: {
+        items: () => [{ id: 'agenda-heading', label: 'Agenda heading' }],
+        select: chooseLayer,
+      },
+    })
+    h.query('agenda')
+    expect(h.rows().map((row) => row.getAttribute('aria-label'))).toEqual([
+      'Agenda',
+      '已儲存搜尋「Agenda」',
+    ])
+    expect(h.handle.readSearch().resultIds).toEqual(['agenda-command'])
+    h.press('ArrowDown')
+    const savedId = h.selected()
+    h.press('Enter')
+    expect(h.input.value).toBe('Agenda')
+    expect(h.selected()).toBe('agenda-heading')
+    expect(h.run).not.toHaveBeenCalled()
+    h.press('Enter', { repeat: true })
+    expect(chooseLayer).not.toHaveBeenCalled()
+    h.press('Escape')
+    expect(h.input.value).toBe('agenda')
+    expect(h.selected()).toBe(savedId)
+    expect(document.activeElement).toBe(h.input)
+    h.press('ArrowUp')
+    h.press('Enter')
+    expect(h.run).toHaveBeenCalledWith('agenda-command')
   })
 
   it('replays a search using currently available results when the stored selection is absent', () => {

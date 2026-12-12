@@ -1,7 +1,7 @@
 import { expect, test, type Locator } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode, HistoryEngine } from '@cluion/sigil-core'
-import { layerSearchActions, prepareDemo } from './demo-fixture'
+import { layerSearchActions, openLayerResultOptions, prepareDemo } from './demo-fixture'
 
 type FixtureWindow = typeof window & { __sigil: SigilEditor<HistoryEngine> }
 
@@ -77,8 +77,10 @@ for (const touch of [false, true]) {
       await expect(node('reserve-1')).toHaveAttribute('data-sigil-locked', '1')
 
       await search.fill('reservation')
-      if (touch) await use(settings.getByRole('button', { name: 'Filters', exact: true }))
+      await use(settings.getByRole('button', { name: 'Filters', exact: true }))
       await settings.getByRole('combobox', { name: 'Layer state' }).selectOption('locked')
+      await openLayerResultOptions(settings, use)
+      if (!touch) await use(settings.getByRole('button', { name: 'Sibling groups', exact: true }))
       const result = settings.locator('[data-layer-result]')
       await expect(result).toHaveCount(4)
       const picker = settings.getByRole('combobox', { name: 'Selection group' })
@@ -213,6 +215,7 @@ for (const touch of [false, true]) {
       const requested = ['east-1', 'east-2', 'east-3', 'west-1', 'west-2', 'west-3', 'west-4']
       const undo = () => page.evaluate(() => (window as FixtureWindow).__sigil.engine.undo())
       await search.fill('Workshop note')
+      await openLayerResultOptions(settings, use)
       await exclude('skip-anchor')
       await actions.choose('Lock matches (7)')
       const lock = page.getByRole('dialog', { name: 'Lock 7 layers?', exact: true })
@@ -234,8 +237,9 @@ for (const touch of [false, true]) {
       for (const id of requested) await expect(layer(id)).toHaveAttribute('data-sigil-locked', '1')
       await expect(layer('skip')).not.toHaveAttribute('data-sigil-locked', '1')
 
-      if (touch) await use(settings.getByRole('button', { name: 'Filters', exact: true }))
+      await use(settings.getByRole('button', { name: 'Filters', exact: true }))
       await settings.getByRole('combobox', { name: 'Layer state' }).selectOption('locked')
+      await openLayerResultOptions(settings, use)
       await use(actions.trigger)
       await expect(actions.item('Unlock matches (8)')).toBeVisible()
       await exclude('archive-1-anchor')

@@ -2,12 +2,263 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import { responsiveImageSourceMedia, type ComponentNode } from '@cluion/sigil-core'
 import { createActivityDocument } from '../examples/laravel/resources/js/activity-template'
-import { layerSearchActions, prepareDemo } from './demo-fixture'
+import { layerSearchActions, openLayerResultOptions, prepareDemo } from './demo-fixture'
 
 // Playwright's DOM snapshots inject scripts into the sandboxed preview frames.
 test.use({ trace: { mode: 'retain-on-failure', snapshots: false } })
 
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px CSS property search' : 'Desktop CSS property search', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 760 } : { width: 1440, height: 900 },
+      hasTouch: touch,
+    })
+
+    test('chooses CSS filters from the scoped property and value list', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections' + (touch ? '' : '&theme=light'))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        const values = Object.fromEntries(
+          Array.from({ length: 27 }, (_, index) => [
+            '--audit-' + String(index + 1).padStart(2, '0'),
+            '1rem',
+          ]),
+        )
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'booking',
+              type: 'section',
+              name: 'Registration',
+              children: [
+                {
+                  id: 'main-booking',
+                  type: 'text',
+                  name: 'Main booking',
+                  className: 'booking',
+                  style: { ...values, padding: '12px 24px' },
+                  responsiveStyles: { mobile: { padding: '12px 24px' } },
+                },
+                {
+                  id: 'other-booking',
+                  type: 'text',
+                  name: 'Other booking',
+                  className: 'booking',
+                  responsiveStyles: { tablet: { padding: '4px' } },
+                },
+              ],
+            },
+            {
+              id: 'gallery',
+              type: 'text',
+              name: 'Gallery booking',
+              className: 'booking',
+              style: { padding: '12px 24px', 'max-width': '36rem' },
+            },
+          ],
+        })
+        engine.select('booking')
+      })
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers', exact: true })
+      const filters = panel.getByRole('button', { name: 'Filters', exact: true })
+      const trigger = panel.getByRole('button', { name: 'Add CSS filter', exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await query.fill('class:booking')
+      await use(panel.getByRole('button', { name: 'Search within container', exact: true }))
+      await expect(panel.locator('[data-layer-result]')).toHaveCount(2)
+      const dialog = page.getByRole('dialog', { name: 'Filter layers by CSS' })
+      const searchProperties = dialog.getByRole('searchbox', { name: 'Search CSS properties' })
+      const searchValues = dialog.getByRole('searchbox', { name: 'Search CSS values' })
+      const padding = dialog.getByRole('button', { name: /^padding\s+2 layers$/ })
+      const exact = dialog.getByRole('button', { name: /^12px 24px\s+1 layer$/ })
+      async function openPicker() {
+        if (await filters.isVisible()) await use(filters)
+        await use(trigger)
+        await expect(searchProperties).toBeFocused()
+      }
+      await openPicker()
+      await searchProperties.fill('--audit-')
+      await expect(dialog.getByRole('status')).toHaveText('27 properties')
+      await expect(dialog.getByRole('listitem')).toHaveCount(24)
+      await use(dialog.getByRole('button', { name: 'Show more', exact: true }))
+      await expect(dialog.getByRole('button', { name: /^--audit-25\s+/ })).toBeFocused()
+      await searchProperties.fill('max-width')
+      await expect(dialog.getByRole('status')).toHaveText('No matches.')
+      await searchProperties.fill('padding')
+      if (touch) await use(padding)
+      else {
+        await searchProperties.press('ArrowDown')
+        await expect(padding).toBeFocused()
+        await padding.press('Enter')
+      }
+      await expect(searchValues).toBeFocused()
+      await expect(dialog.getByRole('status')).toHaveText('2 values')
+      await expect(exact).toBeInViewport()
+      await expect(exact).toHaveCSS('min-block-size', '44px')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('css-filter-picker-320.png'),
+          animations: 'disabled',
+        })
+      if (touch) await use(dialog.getByRole('button', { name: 'Back to properties', exact: true }))
+      else await exact.press('Escape')
+      await expect(searchProperties).toHaveValue('padding')
+      await expect(padding).toBeFocused()
+      await use(padding)
+      await searchValues.fill('24px')
+      await expect(dialog.getByRole('status')).toHaveText('1 value')
+      await use(exact)
+      await expect(dialog).toBeHidden()
+      await expect(query).toHaveValue('class:booking style:padding="12px 24px"')
+      await expect(query).toBeFocused()
+      await expect(panel.locator('[data-layer-result]')).toHaveCount(1)
+      await expect(panel.locator('[data-layer-result="main-booking"]')).toBeVisible()
+
+      await openPicker()
+      await use(padding)
+      await use(dialog.getByRole('button', { name: /^Any value\s+2 layers$/ }))
+      await expect(query).toHaveValue('class:booking style:padding')
+      await expect(panel.locator('[data-layer-result]')).toHaveCount(2)
+      await openPicker()
+      await use(dialog.getByRole('button', { name: 'Cancel', exact: true }))
+      await expect(trigger).toBeFocused()
+      await expect(query).toHaveValue('class:booking style:padding')
+      expect(errors).toEqual([])
+    })
+
+    test('locates authored CSS declarations and keeps the query when selecting a result', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections' + (touch ? '' : '&theme=light'))
+      const baseline = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'workshop-footer',
+              type: 'section',
+              name: 'Workshop footer',
+              children: [
+                {
+                  id: 'workshop-card',
+                  type: 'text',
+                  name: 'Registration card',
+                  content: 'Reserve a place',
+                  className: 'event-card',
+                  style: { 'padding-inline': '24px' },
+                  responsiveStyles: {
+                    tablet: { 'padding-inline': '16px' },
+                    mobile: { 'padding-inline': '8px', 'max-width': '18rem' },
+                  },
+                },
+                {
+                  id: 'mobile-card',
+                  type: 'text',
+                  name: 'Mobile note',
+                  content: 'Bring a notebook',
+                  className: 'event-card',
+                  responsiveStyles: { mobile: { 'padding-inline': '6px' } },
+                },
+              ],
+            },
+            {
+              id: 'other-card',
+              type: 'text',
+              name: 'Other section',
+              content: 'Visit the gallery',
+              className: 'event-card',
+              style: { 'padding-inline': '12px' },
+            },
+          ],
+        })
+        engine.select('workshop-footer')
+        return engine.toJSON()
+      })
+      const panel = page.locator('.sigil-layer-search')
+      const query = panel.getByRole('searchbox', { name: 'Search layers', exact: true })
+      const filters = panel.getByRole('button', { name: 'Filters', exact: true })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const hint = panel.getByText('Use style:padding to find CSS declarations on any device.')
+      if (await filters.isVisible()) await use(filters)
+      await expect(hint).toBeVisible()
+      if (await filters.isVisible()) await use(filters)
+
+      await use(page.getByRole('button', { name: 'Desktop', exact: true }))
+      await query.fill('Workshop footer class:event-card style:padding-inline style:max-width')
+      const list = panel.locator('[data-layer-result]')
+      const card = panel.locator('[data-layer-result="workshop-card"]')
+      await expect(list).toHaveCount(1)
+      const declarations = card.locator('.sigil-layer-search-declaration')
+      await expect(declarations).toHaveText([
+        'Desktop · padding-inline: 24px',
+        'Tablet · padding-inline: 16px',
+        'Mobile · padding-inline: 8px',
+        'Mobile · max-width: 18rem',
+      ])
+      await expect(declarations.first().locator('code')).toHaveCSS(
+        'color',
+        await declarations.first().evaluate((element) => getComputedStyle(element).color),
+      )
+      const remove = panel.getByRole('button', { name: 'Remove CSS property filter max-width' })
+      await expect(remove).toBeVisible()
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('css-property-search-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(remove)
+      const scopedQuery = 'Workshop footer class:event-card style:padding-inline'
+      await expect(query).toHaveValue(scopedQuery)
+      await expect(query).toBeFocused()
+      await expect(list).toHaveCount(2)
+      const mobile = panel.locator('[data-layer-result="mobile-card"]')
+      await expect(mobile).toContainText('Mobile · padding-inline: 6px')
+      const resultActions = panel.getByRole('button', { name: 'Result actions', exact: true })
+      const step = panel.getByRole('button', { name: 'Step through matches', exact: true })
+      if (touch) {
+        await expect(resultActions).toHaveAttribute('aria-expanded', 'false')
+        await expect(step).toBeHidden()
+        await expect(card).toBeInViewport({ ratio: 0.5 })
+        const collapsed = (await card.boundingBox())!.y
+        expect((await resultActions.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        await use(resultActions)
+        await expect(resultActions).toHaveAttribute('aria-expanded', 'true')
+        await expect(step).toBeVisible()
+        expect((await card.boundingBox())!.y - collapsed).toBeGreaterThanOrEqual(44)
+        await step.press('Escape')
+        await expect(resultActions).toBeFocused()
+        await expect(step).toBeHidden()
+        await expect(query).toHaveValue(scopedQuery)
+        if (info.project.name === 'chromium')
+          await page.screenshot({
+            path: info.outputPath('compact-layer-results-320.png'),
+            animations: 'disabled',
+          })
+      } else {
+        await expect(resultActions).toBeHidden()
+        await expect(step).toBeVisible()
+      }
+      await use(page.getByRole('button', { name: 'Mobile', exact: true }))
+      await expect(list).toHaveCount(2)
+      await use(mobile)
+      await expect(query).toHaveValue(scopedQuery)
+      await expect(canvas(page).locator('[data-sigil-id="mobile-card"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      expect(
+        await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON()),
+      ).toEqual(baseline)
+      expect(errors).toEqual([])
+    })
+  })
+}
 
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px image search results' : 'Desktop image search results', () => {
@@ -237,6 +488,8 @@ for (const touch of [false, true]) {
       )
       await query.fill('Draft registration')
       await expect(rows).toHaveCount(30)
+      await openLayerResultOptions(panel, use)
+      if (!touch) await use(panel.getByRole('button', { name: 'Sibling groups', exact: true }))
       const scopeToggle = panel.getByRole('button', { name: 'Only this group', exact: true })
       await use(scopeToggle)
       await rename(17)
@@ -359,6 +612,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Promo')
+      await openLayerResultOptions(panel, use)
       if (touch) await batch.trigger.tap()
       else await batch.trigger.press('ArrowDown')
       const search = page.getByRole('searchbox', { name: 'Search batch actions', exact: true })
@@ -488,6 +742,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Promo tile')
+      await openLayerResultOptions(panel, use)
       await expect(panel.locator('[data-layer-result]')).toHaveCount(30)
       await expect(panel.locator('[data-layer-result="evening-tile"]')).toHaveCount(0)
       await use(button(panel, 'Review matches'))
@@ -661,6 +916,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Agenda heading')
+      await openLayerResultOptions(panel, use)
       await expect(panel.locator('[data-layer-result="evening-heading"]')).toHaveCount(0)
       await use(button(panel, 'Review matches'))
       const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
@@ -798,6 +1054,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Workshop title')
+      await openLayerResultOptions(panel, use)
       await expect(panel.locator('[data-layer-result="evening-heading"]')).toHaveCount(0)
       await use(button(panel, 'Review matches'))
       const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
@@ -941,6 +1198,7 @@ for (const touch of [false, true]) {
       })
       const check = (control: Locator) => (touch ? control.tap() : control.press('Space'))
       await query.fill('Promo booking')
+      await openLayerResultOptions(panel, use)
       await use(action('Review matches'))
       await expect(withinReview).toBeFocused()
       await expect(checkbox()).toHaveCount(40)
@@ -1313,6 +1571,7 @@ for (const touch of [false, true]) {
       })
       const panel = page.locator('.sigil-layer-search')
       await panel.getByRole('searchbox', { name: 'Search layers' }).fill('Workshop option')
+      await openLayerResultOptions(panel, use)
       await use(panel.getByRole('button', { name: 'Review matches', exact: true }))
       const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
       const open = review.getByRole('button', {
@@ -1378,6 +1637,131 @@ for (const touch of [false, true]) {
           return { doc: engine.toJSON(), selected: engine.getSelection() }
         }),
       ).toEqual({ doc: baseline, selected: 'wide-offer' })
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
+    test('在圖層核對預覽只巡覽目前尺寸未顯示的圖層', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&compare-heading-visibility')
+      const read = () =>
+        page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          return { document: engine.toJSON(), selection: engine.getSelection() }
+        })
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            ...Array.from({ length: 10 }, (_, index): ComponentNode => {
+              const byRule = index === 1 || index === 4
+              return {
+                id: 'audit-' + index,
+                type: 'text',
+                name: 'Audit layer ' + (byRule ? 'CSS ' : '') + index,
+                content: 'Workshop schedule ' + index,
+                className: byRule ? 'long-trip' : undefined,
+                hiddenOn:
+                  index === 2
+                    ? ['tablet']
+                    : [3, 5, 6, 7, 8].includes(index)
+                      ? ['mobile']
+                      : undefined,
+              }
+            }),
+            {
+              id: 'schedule-details',
+              type: 'section',
+              tagName: 'details',
+              children: [
+                { id: 'schedule-summary', type: 'text', tagName: 'summary', content: 'More dates' },
+                {
+                  id: 'extra-schedule',
+                  type: 'text',
+                  name: 'Audit layer extra dates',
+                  content: 'June 5',
+                },
+              ],
+            },
+          ],
+        })
+        engine.select('audit-0')
+      })
+      const before = await read()
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const panel = page.locator('.sigil-layer-search')
+      const layerQuery = panel.getByRole('searchbox', { name: 'Search layers' })
+      await layerQuery.fill('Audit layer')
+      await openLayerResultOptions(panel, use)
+      await use(panel.getByRole('button', { name: 'Review matches', exact: true }))
+      const review = page.getByRole('dialog', { name: 'Review matching layers', exact: true })
+      const open = review.getByRole('button', { name: 'View canvas: Audit layer 0', exact: true })
+      await use(open)
+      const preview = page.getByRole('dialog', { name: 'Layer canvas preview', exact: true })
+      const device = preview.getByRole('combobox', { name: 'Preview device', exact: true })
+      const hidden = preview.getByRole('button', { name: 'Hidden only (7)', exact: true })
+      const keep = preview.getByRole('checkbox', { name: 'Keep this layer', exact: true })
+      const next = preview.getByRole('button', { name: 'Next', exact: true })
+      await device.selectOption('mobile')
+      await expect(preview.getByText('1 of 11 layers', { exact: true })).toBeVisible()
+      await use(hidden)
+      await expect(hidden).toHaveAttribute('aria-pressed', 'true')
+      await expect(keep).toHaveAccessibleDescription(/Audit layer CSS 1/)
+      await expect(preview.getByText('1 of 7 hidden layers', { exact: true })).toBeVisible()
+      await use(next)
+      await expect(keep).toHaveAccessibleDescription(/Audit layer 3/)
+      await expect(preview.getByText('2 of 7 hidden layers', { exact: true })).toBeVisible()
+      await (touch ? keep.tap() : keep.press('Space'))
+      await expect(keep).not.toBeChecked()
+      await expect(preview.getByText('Keep 10 · Deselect 1', { exact: true })).toBeVisible()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('hidden-layers-review-320.png') })
+
+      await device.selectOption('tablet')
+      await expect(
+        preview.getByRole('button', { name: 'Hidden only (1)', exact: true }),
+      ).toHaveAttribute('aria-pressed', 'true')
+      await expect(keep).toHaveAccessibleDescription(/Audit layer 2/)
+      await expect(next).toBeDisabled()
+      await device.selectOption('mobile')
+      await expect(hidden).toHaveAttribute('aria-pressed', 'true')
+      await expect(keep).toHaveAccessibleDescription(/Audit layer CSS 1/)
+      await use(preview.getByRole('button', { name: 'Jump to layer', exact: true }))
+      const jump = preview.getByRole('search', { name: 'Jump to layer', exact: true })
+      const query = jump.getByRole('searchbox', { name: 'Search preview layers' })
+      await query.fill('Audit layer 2')
+      await expect(jump.getByText('No matching layers.', { exact: true })).toBeVisible()
+      await query.fill('CSS')
+      const restrict = jump.getByRole('button', { name: 'Preview 2 matches', exact: true })
+      if (touch && info.project.name === 'chromium') {
+        await expect(restrict).toBeInViewport({ ratio: 1 })
+        await page.screenshot({ path: info.outputPath('hidden-layer-jump-320.png') })
+      }
+      await use(restrict)
+      await expect(preview.getByText('1 of 2 hidden layers', { exact: true })).toBeVisible()
+      await use(next)
+      await expect(keep).toHaveAccessibleDescription(/Audit layer CSS 4/)
+      await device.selectOption('desktop')
+      await expect(hidden).toBeHidden()
+      await expect(
+        preview.getByText('No hidden layers were found in this scope at this size.'),
+      ).toBeVisible()
+      await expect(preview.getByText('2 of 2 matches', { exact: true })).toBeVisible()
+      await expect(keep).toHaveAccessibleDescription(/Audit layer CSS 4/)
+      await expect(
+        preview.frameLocator('iframe').locator('[data-sigil-batch-preview-current]'),
+      ).toHaveText('Workshop schedule 4')
+
+      await use(preview.getByRole('button', { name: 'Back to review', exact: true }))
+      await expect(open).toBeFocused()
+      await expect(
+        review.getByRole('checkbox', { name: 'Audit layer 3', exact: true }),
+      ).not.toBeChecked()
+      await use(review.getByRole('button', { name: 'Use selection', exact: true }))
+      await expect(panel.getByRole('status')).toContainText('Batch selection: 10 of 11')
+      await expect(layerQuery).toHaveValue('Audit layer')
+      expect(await read()).toEqual(before)
       const sandboxDenial =
         "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
       expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
@@ -1455,6 +1839,7 @@ for (const touch of [false, true]) {
       const action = (label: string) => panel.getByRole('button', { name: label, exact: true })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Workshop link')
+      await openLayerResultOptions(panel, use)
       await expect(panel.locator('[data-layer-result]')).toHaveCount(30)
       await use(batch.trigger)
       await expect(batch.item('Change link destination (32)')).toBeVisible()
@@ -1631,6 +2016,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Workshop link')
+      await openLayerResultOptions(panel, use)
       await use(batch.trigger)
       await expect(batch.item('Change link opening (16)')).toBeVisible()
       await use(panel.getByRole('button', { name: 'Review matches', exact: true }))
@@ -1780,6 +2166,7 @@ for (const touch of [false, true]) {
       const query = panel.getByRole('searchbox', { name: 'Search layers' })
       const batch = layerSearchActions(page, panel, use)
       await query.fill('Workshop photo')
+      await openLayerResultOptions(panel, use)
       await use(batch.trigger)
       await expect(batch.item('Edit image descriptions (4)')).toBeVisible()
       await use(panel.getByRole('button', { name: 'Review matches', exact: true }))
@@ -1893,6 +2280,227 @@ async function openWorkshop(page: Page, { lockHeading = false } = {}) {
   return errors
 }
 
+test('SDK 逐筆檢查可跨越搜尋分頁並略過已移除圖層', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/fixtures/viewport-sdk.html?sections')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, {
+      children: [
+        ...['Morning', 'Evening'].map((slot, group) => ({
+          id: 'review-' + slot,
+          type: 'section',
+          name: slot,
+          children: Array.from({ length: 17 }, (_, index) => ({
+            id: `notice-${group * 17 + index + 1}`,
+            type: 'text',
+            tagName: 'p',
+            name: 'Registration notice',
+            content: 'Bring your ticket',
+            style: { 'min-height': '70px' },
+          })),
+        })),
+        {
+          id: 'review-elsewhere',
+          type: 'text',
+          tagName: 'p',
+          content: 'Other notes',
+          style: { 'min-height': '70px' },
+        },
+      ],
+    })
+    engine.select('notice-30')
+  })
+  const search = page.getByRole('searchbox', { name: 'Search layers', exact: true })
+  await search.fill('Registration notice')
+  const row = (id: string) => page.locator(`[data-layer-result="${id}"]`)
+  await expect(row('notice-32')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Step through matches', exact: true }).press('Enter')
+  const review = page.getByRole('region', { name: 'Step through layers', exact: true })
+  const next = review.getByRole('button', { name: 'Next matching layer', exact: true })
+  const previous = review.getByRole('button', { name: 'Previous matching layer', exact: true })
+  async function selectOnCanvas(target: Locator) {
+    await target.scrollIntoViewIfNeeded()
+    const hit = (await target.boundingBox())!
+    await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2)
+  }
+  await expect(next).toBeFocused()
+  await expect(review.getByRole('status')).toHaveText(
+    '30 of 34 · Evening › Registration notice · Text Bring your ticket',
+  )
+
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.remove('notice-31')
+    engine.update('notice-32', { content: 'Bring a printed ticket' })
+  })
+  await next.press('Enter')
+  await expect(review.getByRole('status')).toHaveText(
+    '32 of 34 · Evening › Registration notice · Text Bring a printed ticket',
+  )
+  const target = canvas(page).locator('[data-sigil-id="notice-32"]')
+  await expect(target).toHaveAttribute('data-sigil-selected', '1')
+  await expect(target).toHaveText('Bring a printed ticket')
+  await expect(target).toBeInViewport()
+  await previous.press('Enter')
+  await expect(review.getByRole('status')).toContainText('30 of 34')
+  await next.press('Enter')
+  const last = canvas(page).locator('[data-sigil-id="notice-34"]')
+  await selectOnCanvas(last)
+  await expect(review.getByRole('status')).toContainText('34 of 34')
+  await expect(next).toBeDisabled()
+  const outside = canvas(page).locator('[data-sigil-id="review-elsewhere"]')
+  await selectOnCanvas(outside)
+  await expect(outside).toHaveAttribute('data-sigil-selected', '1')
+  await expect(review.getByRole('status')).toHaveText(
+    'Paused at 34 of 34 · Evening › Registration notice · Text',
+  )
+  const resume = review.getByRole('button', { name: 'Resume this match', exact: true })
+  await resume.press('Enter')
+  await expect(last).toHaveAttribute('data-sigil-selected', '1')
+  await expect(resume).toBeHidden()
+  await expect(previous).toBeFocused()
+  await previous.press('Enter')
+  await expect(canvas(page).locator('[data-sigil-id="notice-33"]')).toHaveAttribute(
+    'data-sigil-selected',
+    '1',
+  )
+  await previous.press('Enter')
+  await expect(review.getByRole('status')).toContainText('Bring a printed ticket')
+  await page.getByRole('button', { name: 'Heading outline', exact: true }).press('Enter')
+  await expect(search).toBeHidden()
+  await review.getByRole('button', { name: 'Back to layer search', exact: true }).press('Enter')
+  await expect(review).toBeHidden()
+  await expect(search).toHaveValue('Registration notice')
+  await expect(row('notice-32')).toBeFocused()
+  await expect(row('notice-32')).toBeInViewport()
+  await expect(target).toHaveAttribute('data-sigil-selected', '1')
+  expect(errors).toEqual([])
+})
+
+test.describe('320 px 逐筆檢查圖層', () => {
+  test.use({ viewport: { width: 320, height: 720 }, hasTouch: true })
+
+  test('同名卡片的檢查列會顯示各自的標題', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    await page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+      engine.update(engine.getTree().id, {
+        children: ['Pottery', 'Printmaking'].map((title, index) => ({
+          id: `review-card-${index}`,
+          type: 'section',
+          name: 'Class card',
+          children: [
+            {
+              id: `review-card-title-${index}`,
+              type: 'text',
+              tagName: 'h2',
+              content: title,
+            },
+          ],
+        })),
+      })
+    })
+    await page.getByRole('searchbox', { name: 'Search layers', exact: true }).fill('Class card')
+    const componentType = page.getByRole('combobox', { name: 'Component type', exact: true })
+    if (!(await componentType.isVisible()))
+      await page.getByRole('button', { name: 'Filters', exact: true }).tap()
+    await componentType.selectOption('layout')
+    await expect(page.locator('[data-layer-result]')).toHaveCount(2)
+    await openLayerResultOptions(page.locator('.sigil-layer-search'), (control) => control.tap())
+    await page.getByRole('button', { name: 'Step through matches', exact: true }).tap()
+    const review = page.getByRole('region', { name: 'Step through layers', exact: true })
+    await expect(review.getByRole('status')).toHaveText('1 of 2 · Class card · Layout Pottery')
+    const next = review.getByRole('button', { name: 'Next matching layer', exact: true })
+    await next.tap()
+    await expect(review.getByRole('status')).toHaveText('2 of 2 · Class card · Layout Printmaking')
+    await expect(review).toBeInViewport({ ratio: 1 })
+    await expect(next).toHaveCSS(
+      'background-color',
+      await review.evaluate((element) => getComputedStyle(element).backgroundColor),
+    )
+    await expect(canvas(page).locator('[data-sigil-id="review-card-1"]')).toHaveAttribute(
+      'data-sigil-selected',
+      '1',
+    )
+    if (info.project.name === 'chromium') {
+      await page.screenshot({
+        path: info.outputPath('layer-review-card-summary-320.png'),
+        animations: 'disabled',
+      })
+    }
+    expect(errors).toEqual([])
+  })
+
+  test('Studio 可從畫布往返相符圖層並接回原搜尋', async ({ page }, info) => {
+    const errors = await openWorkshop(page)
+    const drawer = page.locator('[data-compact-panel="settings"]')
+    const search = drawer.getByRole('searchbox', { name: '搜尋圖層', exact: true })
+    await page.getByRole('button', { name: '圖層／設定', exact: true }).tap()
+    await search.fill('報名')
+    await openLayerResultOptions(drawer, (control) => control.tap())
+    await drawer.getByRole('button', { name: '逐筆檢查', exact: true }).tap()
+    const review = page.getByRole('region', { name: '逐筆檢查圖層', exact: true })
+    const next = review.getByRole('button', { name: '下個相符圖層', exact: true })
+    const previous = review.getByRole('button', { name: '上個相符圖層', exact: true })
+    await expect(drawer).toHaveAttribute('aria-hidden', 'true')
+    await expect(previous).toBeDisabled()
+    await expect(review.getByRole('status')).toContainText('第 1／3 個')
+    await next.tap()
+    await expect(review.getByRole('status')).toHaveText(
+      '第 2／3 個 · 活動資訊 › 報名 · 連結 連結目的地 #event-info',
+    )
+    await expect(canvas(page).locator('[data-sigil-id="sign-link"]')).toHaveAttribute(
+      'data-sigil-selected',
+      '1',
+    )
+    await expect(next).toBeInViewport({ ratio: 1 })
+    const bounds = (await next.boundingBox())!
+    expect(Math.min(bounds.width, bounds.height)).toBeGreaterThanOrEqual(44)
+    if (info.project.name === 'chromium') {
+      await page.screenshot({
+        path: info.outputPath('layer-search-review-320.png'),
+        animations: 'disabled',
+      })
+    }
+    await page.getByRole('button', { name: '編輯 報名', exact: true }).tap()
+    await expect(drawer.getByRole('region', { name: '逐筆檢查圖層', exact: true })).toBeVisible()
+    const address = drawer.getByRole('textbox', { name: '連結網址', exact: true })
+    await expect(address).toHaveValue('#event-info')
+    await address.fill('/workshops/registration')
+    await address.press('Enter')
+    await expect(canvas(page).locator('[data-sigil-id="sign-link"]')).toHaveAttribute(
+      'href',
+      '/workshops/registration',
+    )
+    await expect(review.getByRole('status')).toContainText('連結目的地 /workshops/registration')
+    await next.tap()
+    await expect(review.getByRole('status')).toHaveText('第 3／3 個 · 活動資訊 › 報名 · 按鈕')
+    await expect(drawer).toHaveAttribute('aria-hidden', 'false')
+    await expect(next).toBeDisabled()
+    await previous.tap()
+    await expect(drawer).toHaveAttribute('aria-hidden', 'false')
+    await expect(address).toHaveValue('/workshops/registration')
+    if (info.project.name === 'chromium') {
+      await page.screenshot({
+        path: info.outputPath('layer-search-review-settings-320.png'),
+        animations: 'disabled',
+      })
+    }
+    await review.getByRole('button', { name: '返回圖層搜尋', exact: true }).tap()
+    await expect(review).toBeHidden()
+    await expect(search).toHaveValue('報名')
+    const link = drawer.locator('[data-layer-result="sign-link"]')
+    await expect(link).toBeFocused()
+    await link.tap()
+    await expect(address).toHaveValue('/workshops/registration')
+    await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeEnabled()
+    expect(errors).toEqual([])
+  })
+})
+
 test('Studio 從搜尋更名圖層後，畫布上的報名文字與連結維持原樣', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openWorkshop(page)
@@ -1937,6 +2545,7 @@ test('在同名的報名標題、連結與按鈕之間用鍵盤找到正確圖�
   const kind = panel.getByRole('combobox', { name: '元件類型' })
   const rows = panel.locator('[data-layer-result]')
   await query.fill('報名')
+  await panel.getByRole('button', { name: '篩選', exact: true }).press('Enter')
   await expect(rows).toHaveCount(3)
   await expect(kind.locator('option[value="all"]')).toHaveText('全部類型 (3)')
   await expect(rows.locator('.sigil-layer-search-name')).toHaveText(['報名', '報名', '報名'])
@@ -2163,6 +2772,7 @@ test('英文暗色 SDK 可只找標題、重設空結果並選取畫布元件', 
   const kind = panel.getByRole('combobox', { name: 'Component type' })
   const result = panel.locator('[data-layer-result]')
   await expect(page.locator('.sigil-sdk')).toHaveClass(/sigil-theme-dark/)
+  await panel.getByRole('button', { name: 'Filters', exact: true }).press('Enter')
   await kind.selectOption('link')
   await expect(panel.getByRole('status')).toHaveText('No matching layers')
   await expect(result).toHaveCount(0)
@@ -2231,6 +2841,7 @@ test('inspects and batch-renames a sibling group beyond the first page of search
   await query.fill('Reservation')
   await expect(rows).toHaveCount(30)
   await expect(more).toBeVisible()
+  await panel.getByRole('button', { name: 'Sibling groups', exact: true }).press('Enter')
   await expect(picker.locator('option')).toHaveText([
     'Choose a sibling group',
     '(1/2) Main hall · 34',

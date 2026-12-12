@@ -187,6 +187,12 @@ export function createComparedStyleDeclarationsTrial(
 
   return {
     editable,
+    refreshBaseline(tree: ComponentNode, styles: StyleLayers) {
+      if (pending.size) return
+      node = findNode(tree, id)
+      expectedRoot = tree
+      existingPreview = styles
+    },
     valueFor,
     stage,
     stageDeclarations,

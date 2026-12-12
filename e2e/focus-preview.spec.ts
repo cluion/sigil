@@ -375,6 +375,149 @@ test('Studio 閱讀書籤可搜尋備註、跨分頁校稿並定位原尺寸', a
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320px 閱讀書籤校稿' : '桌面閱讀書籤校稿', () => {
+    test.use({ viewport: { width: touch ? 320 : 1360, height: 740 }, hasTouch: touch })
+
+    test('巡覽篩選書籤、編輯後接續校稿並保留完成進度', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&selection-pin-scope=reading-review')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            { id: 'intro', type: 'text', tagName: 'h1', content: 'Workshop' },
+            { id: 'gap-1', type: 'section', style: { 'min-height': '900px' } },
+            { id: 'first-review', type: 'text', tagName: 'h2', content: 'Check-in' },
+            { id: 'gap-2', type: 'section', style: { 'min-height': '1050px' } },
+            {
+              id: 'second-review',
+              type: 'text',
+              tagName: 'h2',
+              content: 'Materials',
+              hiddenOn: ['tablet'],
+            },
+            { id: 'gap-3', type: 'section', style: { 'min-height': '850px' } },
+            { id: 'later-review', type: 'text', tagName: 'h2', content: 'Lunch' },
+            { id: 'footer-spacer', type: 'section', style: { 'min-height': '850px' } },
+          ],
+        })
+      })
+      const use = (locator: Locator) => (touch ? locator.tap() : locator.press('Enter'))
+      const opening = button(page, 'Reading bookmarks')
+      const dialog = page.getByRole('dialog', { name: 'Reading bookmarks', exact: true })
+      const review = page.getByRole('region', { name: 'Reading bookmark review' })
+      const reviewButton = (name: string) => review.getByRole('button', { name, exact: true })
+      const spot = (id: string) => content(page).locator(`[data-sigil-id="${id}"]`)
+      await use(button(page, 'Preview'))
+      const originalWidth = await canvasWidth(page)
+      const bookmarks = [
+        ['first-review', 'Check-in', 'Launch · entry', 'Confirm the arrival instructions.'],
+        ['second-review', 'Materials', 'Launch · materials', 'Check which supplies are included.'],
+        ['later-review', 'Lunch', 'Later · lunch', 'Confirm the menu.'],
+      ] as const
+      for (const [id, original, name, note] of bookmarks) {
+        await spot(id).evaluate((element) => {
+          const view = element.ownerDocument.defaultView!
+          const box = element.getBoundingClientRect()
+          view.scrollBy({
+            top: box.top + box.height / 2 - view.innerHeight * 0.35,
+            behavior: 'instant',
+          })
+        })
+        await use(opening)
+        await use(dialog.getByRole('button', { name: 'Bookmark current position' }))
+        await use(dialog.getByRole('button', { name: `Bookmark settings for “${original}”` }))
+        await dialog.getByRole('textbox', { name: 'Bookmark name' }).fill(name)
+        await dialog.getByRole('textbox', { name: 'Review note' }).fill(note)
+        await use(dialog.getByRole('button', { name: 'Save bookmark' }))
+        await use(dialog.getByRole('button', { name: 'Close', exact: true }))
+      }
+      const startList = touch
+        ? dialog
+        : page.getByRole('dialog', { name: 'Jump to section', exact: true })
+      if (touch) await use(opening)
+      else {
+        await use(button(page, 'Jump to section'))
+        await startList.getByText(/^Reading bookmarks · /).press('Enter')
+      }
+      const search = dialog.getByRole('searchbox', { name: 'Search reading bookmarks' })
+      const filter = dialog.getByRole('combobox', { name: 'Review status' })
+      await startList.getByRole('searchbox', { name: 'Search reading bookmarks' }).fill('Launch')
+      await startList.getByRole('combobox', { name: 'Review status' }).selectOption('pending')
+      await use(startList.getByRole('button', { name: 'Page progress', exact: true }))
+      await use(startList.getByRole('button', { name: 'Start preview review' }))
+      await expect(startList).toBeHidden()
+      const doneAndNext = reviewButton('Mark reviewed and go to next')
+      await expect(doneAndNext).toBeFocused()
+      await expect(review).toContainText('0 of 2 reviewed')
+      await expect(review).toContainText('Confirm the arrival instructions.')
+      await expect(spot('first-review')).toBeInViewport()
+      await expect(reviewButton('Previous bookmark to review')).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      )
+      if (touch && info.project.name === 'chromium')
+        await review.screenshot({ path: info.outputPath('reading-review-320.png') })
+
+      await use(reviewButton('Next bookmark to review'))
+      await expect(review).toContainText('Check which supplies are included.')
+      await expect(spot('second-review')).toBeInViewport()
+      if (!touch) {
+        await use(button(page, 'Tablet'))
+        await expect(spot('second-review')).toBeHidden()
+        await expect(review).toContainText('The original spot is unavailable at this size.')
+        await expect(reviewButton('Edit this bookmark’s component')).toBeHidden()
+        await use(reviewButton('Locate again'))
+        await use(button(page, 'Desktop'))
+        await expect(reviewButton('Edit this bookmark’s component')).toBeVisible()
+      }
+      await use(reviewButton('Previous bookmark to review'))
+      await expect(review).toContainText('Launch · entry')
+      await use(reviewButton('Edit this bookmark’s component'))
+      await expect(review).toBeHidden()
+      await expect(spot('first-review')).toHaveAttribute('data-sigil-selected', '1')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('first-review', { content: 'Workshop check-in desk' })
+      })
+      await use(button(page, 'Return to bookmark review'))
+      await expect(review).toContainText('Launch · entry')
+      await expect(spot('first-review')).toHaveText('Workshop check-in desk')
+      await expect(doneAndNext).toBeFocused()
+      await expect.poll(() => canvasWidth(page)).toBe(originalWidth)
+      await use(doneAndNext)
+      await expect(review).toContainText('1 of 2 reviewed')
+      await expect(review).toContainText('Launch · materials')
+      await use(reviewButton('Mark reviewed'))
+      await expect(review).toContainText('2 of 2 reviewed')
+      const back = reviewButton('Back to reading bookmarks')
+      await expect(back).toBeFocused()
+      await use(back)
+      await expect(review).toBeHidden()
+      await expect(search).toHaveValue('Launch')
+      await expect(filter).toHaveValue('pending')
+      await expect(
+        dialog.getByRole('button', { name: 'Page progress', exact: true }),
+      ).toHaveAttribute('aria-pressed', 'true')
+      await expect(dialog.getByText('No matching bookmarks.')).toBeVisible()
+      await expect(dialog.getByRole('button', { name: 'Start preview review' })).toBeHidden()
+      await filter.selectOption('completed')
+      await expect(dialog.locator('[data-bookmark-action=jump]')).toHaveCount(2)
+      await search.fill('Later')
+      await filter.selectOption('pending')
+      await expect(dialog.locator('[data-bookmark-action=jump]')).toHaveCount(1)
+      await use(dialog.getByRole('button', { name: 'Start preview review' }))
+      await expect(review).toContainText('Later · lunch')
+      if (touch) await use(reviewButton('End reading bookmark review'))
+      else await reviewButton('Mark reviewed').press('Escape')
+      await expect(review).toBeHidden()
+      await expect(touch ? opening : button(page, 'Jump to section')).toBeFocused()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test.describe('320px 閱讀書籤', () => {
   test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
   test('embedded preview can name and find page progress without visible headings', async ({
@@ -948,6 +1091,7 @@ for (const touch of [false, true]) {
       const report = page.getByRole('dialog', { name: review, exact: true })
       const clippingBox = content(page).locator('[data-sigil-id="spacing-box"]')
 
+      if (touch) await use(button(page, 'Preview tools'))
       await use(trigger())
       await expect(option(review)).toHaveCount(0)
       if (touch) {
@@ -1043,6 +1187,7 @@ for (const touch of [false, true]) {
       await use(button(page, label('編輯', 'Back to editing')))
       await expect.poll(measure).toEqual(baseline)
       await use(button(page, preview))
+      if (touch) await use(button(page, 'Preview tools'))
       await expect(trigger()).toBeVisible()
       await expect.poll(measure).toEqual(baseline)
       expect(
@@ -1129,6 +1274,7 @@ for (const touch of [false, true]) {
       const grayscale = label('灰階', 'Grayscale')
       const spacing = label('文字間距測試', 'Text spacing test')
       const review = label('檢查文字裁切', 'Review clipped text')
+      if (touch) await use(button(page, 'Preview tools'))
       await use(button(page, title))
       await use(option(grayscale))
       await use(button(page, `${title} · ${grayscale}`))

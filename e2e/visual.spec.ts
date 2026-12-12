@@ -66,7 +66,7 @@ async function expectNoOverflow(page: Page): Promise<void> {
 async function expectSingleToolbarRow(page: Page): Promise<void> {
   const topbar = page.locator('.sigil-topbar')
   expect((await topbar.boundingBox())!.height).toBeLessThanOrEqual(64)
-  const centers = await topbar.locator(':scope > div').evaluateAll((groups) =>
+  const centers = await topbar.locator(':scope > div:visible').evaluateAll((groups) =>
     groups.map((group) => {
       const bounds = group.getBoundingClientRect()
       return bounds.top + bounds.height / 2
@@ -117,11 +117,11 @@ test('桌面英文暗色', async ({ page }) => {
   await expectNoOverflow(page)
   await page.setViewportSize({ width: 940, height: 900 })
   await expect(app).toHaveAttribute('data-layout', 'desktop')
+  await expect(app).toHaveAttribute('data-condensed-toolbar', '')
+  await expectSingleToolbarRow(page)
   await expectNoOverflow(page)
   const topbar = app.locator('.sigil-topbar')
-  const deviceTools = (await topbar.locator('.sigil-desktop-canvas-tools').boundingBox())!
-  const outputTools = (await topbar.locator('.sigil-desktop-end').boundingBox())!
-  expect(outputTools.y).toBeGreaterThanOrEqual(deviceTools.y + deviceTools.height)
+  await expect(topbar.getByRole('button', { name: 'More tools', exact: true })).toBeVisible()
   await topbar.getByRole('button', { name: 'Search commands', exact: true }).press('Enter')
   await expect(page.getByRole('dialog', { name: 'Command palette' })).toBeVisible()
   await page.keyboard.press('Escape')

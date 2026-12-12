@@ -174,6 +174,133 @@ for (const compact of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('可暫覽地圖章節與錨點，再確認跳轉或返回原位置', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const t = (zh: string, en: string) => (compact ? en : zh)
+      const use = (control: Locator) => (compact ? control.tap() : control.press('Enter'))
+      await page.goto(compact ? '/fixtures/viewport-sdk.html?sections&theme=dark' : '/')
+      await seed(page, [
+        { ...heading('overview', 'Workshop overview'), tagName: 'h1' },
+        spacer('before-materials'),
+        { ...heading('materials', 'Materials desk'), attributes: { id: 'materials-desk' } },
+        spacer('before-disclosure'),
+        {
+          id: 'details',
+          type: 'section',
+          tagName: 'details',
+          name: 'Arrival',
+          children: [
+            { id: 'doors', type: 'text', tagName: 'summary', content: 'Check in' },
+            {
+              id: 'arrival',
+              type: 'text',
+              tagName: 'p',
+              content: 'Arrival desk',
+              attributes: { id: 'arrival-desk' },
+            },
+          ],
+        },
+        spacer('end'),
+      ])
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.select('overview')
+      })
+      await canvas(page).evaluate((element: HTMLIFrameElement) =>
+        element.contentWindow!.scrollTo(0, 110),
+      )
+      await expect.poll(() => position(page)).toBe(110)
+      const baseline = await editorState(page)
+      const trigger = compact
+        ? button(page.locator('.sigil-sdk-layer-head'), 'Page map')
+        : button(page.getByRole('navigation', { name: '面板', exact: true }), '頁面地圖')
+      await use(trigger)
+      const map = page.getByRole('region', { name: t('頁面地圖', 'Page map'), exact: true })
+      const before = button(map, t('返回跳轉前的位置', 'Return to position before jump'))
+      const finder = page.getByRole('dialog', { name: t('尋找章節', 'Find section'), exact: true })
+      const query = finder.getByRole('searchbox')
+      const frame = canvas(page).contentFrame()
+      const details = frame.locator('details')
+      const arrival = frame.locator('#arrival-desk')
+      const materials = frame.locator('#materials-desk')
+      const anchor = (name: string) => finder.getByRole('button', { name: new RegExp(name) })
+      const peekToggle = button(finder, t('暫覽結果', 'Preview results'))
+      const peek = (name: string) =>
+        page.getByRole('dialog', { name: t(`暫覽「${name}」`, `Preview “${name}”`), exact: true })
+      async function peekArrival() {
+        if (compact) await anchor('Arrival desk').tap()
+        else {
+          if (
+            !(await anchor('Arrival desk').evaluate(
+              (element) => element === document.activeElement,
+            ))
+          ) {
+            await query.press('ArrowDown')
+            await page.keyboard.press('ArrowDown')
+          }
+          await anchor('Arrival desk').press('Enter')
+        }
+        await expect(peek('Arrival desk')).toBeVisible()
+        await expect(arrival).toHaveAttribute('data-sigil-layer-preview', '')
+        await expect(details).toHaveJSProperty('open', true)
+      }
+
+      await use(button(map, t('搜尋地圖章節', 'Search map sections')))
+      await query.fill('#desk')
+      await use(peekToggle)
+      await expect(peekToggle).toHaveAttribute('aria-pressed', 'true')
+      await peekArrival()
+      await expect(arrival).toBeInViewport()
+      expect((await editorState(page)).selected).toBe('overview')
+      await use(button(peek('Arrival desk'), t('上一筆', 'Previous result')))
+      await expect(materials).toHaveAttribute('data-sigil-layer-preview', '')
+      await expect(materials).toBeInViewport()
+      await expect(details).toHaveJSProperty('open', false)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('page-map-section-peek.png'),
+          animations: 'disabled',
+        })
+      }
+      if (compact) await use(button(peek('Materials desk'), t('返回清單', 'Back to results')))
+      else await page.keyboard.press('Escape')
+      await expect(finder).toBeVisible()
+      await expect(query).toHaveValue('#desk')
+      await expect(anchor('Materials desk')).toBeFocused()
+      await expect(frame.locator('[data-sigil-layer-preview]')).toHaveCount(0)
+      await expect.poll(() => position(page)).toBe(110)
+      expect(await editorState(page)).toEqual(baseline)
+
+      await peekArrival()
+      await use(button(peek('Arrival desk'), t('前往此處', 'Go to this section')))
+      await expect(finder).toBeHidden()
+      await expect(arrival).toHaveAttribute('data-sigil-selected', '1')
+      await expect(arrival).toBeInViewport()
+      await expect(details).toHaveJSProperty('open', true)
+      await use(before)
+      await expect.poll(() => position(page)).toBe(110)
+      await expect(details).toHaveJSProperty('open', false)
+      expect(await editorState(page)).toEqual(baseline)
+      await expect(before).toBeHidden()
+      await use(button(map, t('關閉頁面地圖', 'Close page map')))
+
+      await use(button(page, t('搜尋指令', 'Search commands')))
+      const palette = page.getByRole('dialog', { name: t('指令面板', 'Command palette') })
+      const command = t('尋找章節', 'Find section')
+      await palette.getByRole('combobox').fill(command)
+      await use(palette.getByRole('option', { name: command, exact: true }))
+      await query.fill('Materials desk')
+      await use(peekToggle)
+      if (compact) await use(anchor('Materials desk'))
+      else await query.press('Enter')
+      await expect(materials).toHaveAttribute('data-sigil-layer-preview', '')
+      await use(button(peek('Materials desk'), t('返回清單', 'Back to results')))
+      await use(button(finder, t('關閉', 'Close')))
+      await expect.poll(() => position(page)).toBe(110)
+      expect(await editorState(page)).toEqual(baseline)
+      expect(errors).toEqual([])
+    })
+
     test('從地圖搜尋該章文字，畫布校稿後保留章節範圍', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       const t = (zh: string, en: string) => (compact ? en : zh)
@@ -925,6 +1052,7 @@ test.describe('Studio 375 px 觸控', () => {
     await expect(more).toBeFocused()
 
     await button(page, '預覽').tap()
+    await button(page, '預覽工具').tap()
     const previewTrigger = button(page.locator('.sigil-preview-navigation'), '頁面地圖')
     await expect(button(page, '頁面地圖')).toHaveCount(1)
     await previewTrigger.tap()
@@ -1051,6 +1179,7 @@ test.describe('SDK 320 px 觸控', () => {
     await seed(page, chapters)
     const before = await editorState(page)
     await button(page, 'Preview').tap()
+    await button(page, 'Preview tools').tap()
     const trigger = button(page, 'Page map')
     await expect(trigger).toHaveCount(1)
     await expect(button(page.locator('.sigil-sdk-layer-head'), 'Page map')).toBeHidden()

@@ -2,6 +2,7 @@ import {
   createId,
   findComponentPath,
   getEffectiveStyle,
+  getStyleSource,
   type ComponentNode,
   type Engine,
   type I18n,
@@ -16,12 +17,15 @@ import { computedStyleProperties } from './computed-style-properties.js'
 import {
   comparedComputedStylesCss,
   createComparedComputedStyles,
+  readComparedStyleDeclarations,
   type ComparedComputedStyleView,
+  type EditComparedDeclaration,
 } from './device-compare-computed-styles.js'
 import { createDeviceCompareFrame } from './device-compare-frame.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { openLayerWidthReview, readLayerComputedStyles } from './layer-width-review.js'
 import { attribute } from './link-destination.js'
+import { openPastedStyleDialog } from './pasted-style-dialog.js'
 import { openResponsiveDeclarationEditor } from './responsive-declaration-editor.js'
 import { deviceLabel } from './style-device.js'
 import { openStyleTransferDialog } from './style-transfer-dialog.js'
@@ -263,6 +267,7 @@ export function openLayerCompareDialog(options: {
   let transfer: { close(): void; canApply(): boolean } | undefined
   let propertyPicker: ReturnType<typeof openCommandPalette> | undefined
   let declarationEditor: ReturnType<typeof openResponsiveDeclarationEditor>
+  const declarationEvents = new AbortController()
   let reviewSession:
     | {
         isCurrent(): boolean
@@ -419,6 +424,52 @@ export function openLayerCompareDialog(options: {
   function editableLayer(id: string) {
     const path = findComponentPath(engine.getTree(), id)
     return path.length > 0 && !path.some(({ locked }) => locked)
+  }
+
+  function editComparedDeclaration(
+    id: string,
+    index: number,
+    device: ResponsiveDevice,
+    width: number,
+    expectedRoot: ComponentNode,
+  ): EditComparedDeclaration {
+    return (property, declaration, button, fallbackFocus) => {
+      function isTargetActive() {
+        const next = options.context()
+        if (!next || closed || !dialog.open || !editableLayer(id)) return false
+        if (
+          (preset ?? next.device) !== device ||
+          (preset ? presetWidth(preset) : canvasWidth()) !== width
+        )
+          return false
+        const node = comparisonColumns(next.nodes, next.locations)[index]?.node
+        return node?.id === id && getStyleSource(node, device, property) === declaration.device
+      }
+      if (transfer || declarationEditor || propertyPicker || reviewSession || !isTargetActive())
+        return false
+      declarationEditor = openPastedStyleDialog({
+        engine,
+        nodeId: id,
+        device: declaration.device,
+        trigger: button,
+        signal: declarationEvents.signal,
+        canvasFrame: frame,
+        canvasDevice: device,
+        initialPreviewDevice: device,
+        previewSize: { width },
+        property,
+        expectedRoot,
+        isTargetActive,
+        accepts: options.acceptsStyleDeclaration,
+        i18n,
+        fallbackFocus,
+        onClose() {
+          declarationEditor = undefined
+          schedule()
+        },
+      })
+      return !!declarationEditor
+    }
   }
 
   function editLayerStyles(
@@ -579,12 +630,19 @@ export function openLayerCompareDialog(options: {
         const plan = previewSelectedStyle(root, target.id, source, device, { i18n, richText })
         const snapshot = plan && styleSnapshot(source.name, device, plan.changes, node.id)
         const choices = snapshot && declarationChoices(snapshot)
+        const reading = readLayerComputedStyles(canvas, node.id, properties)
         return {
           side: index === 0 ? 'first' : 'second',
           pane,
+          device,
           viewport: location,
           editable: editableLayer(node.id),
-          ...readLayerComputedStyles(canvas, node.id, properties),
+          ...reading,
+          declarations: reading.values && readComparedStyleDeclarations(node, device, properties),
+          editDeclaration:
+            reading.values && editableLayer(node.id)
+              ? editComparedDeclaration(node.id, index, device, width, root)
+              : undefined,
           action: snapshot && {
             label: t('use'),
             accessibleName: t('useNamed').replace('{name}', () => source.name),
@@ -693,6 +751,7 @@ export function openLayerCompareDialog(options: {
     transfer?.close()
     propertyPicker?.close()
     declarationEditor?.close(false)
+    declarationEvents.abort()
     reviewSession?.handle.close(false)
     widthControl.destroy()
     destroyPreview()

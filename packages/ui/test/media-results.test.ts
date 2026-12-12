@@ -4,6 +4,7 @@ import {
   createMediaResults,
   indexAsset,
   mediaFrameCoverage,
+  meetsMediaMaximumFileSize,
   meetsMediaMinimumSize,
 } from '../src/media-results.js'
 
@@ -140,6 +141,31 @@ it('切換排序時保留原始順序，並只掛載新順序的第一批照片'
   r.render(items, '')
   expect(r.previewAt(0)?.item.id).toBe('0')
   expect(r.grid.childElementCount).toBe(36)
+})
+
+it('兩種檔案大小排序都將未知大小放在最後，並保持同大小圖片的原始順序', () => {
+  const r = mount()
+  const items = [undefined, 1536, -1, 1536, 8192, 0].map((size, index) =>
+    indexAsset({ id: String(index), url: `/asset-${index}.png`, size }),
+  )
+  const order = () => items.map((_, index) => r.previewAt(index)?.item.id)
+  r.render(items, '', undefined, 'smallest')
+  expect(order()).toEqual(['1', '3', '4', '0', '2', '5'])
+  const first = r.grid.querySelector<HTMLButtonElement>('[data-media-index="0"]')!
+  const descriptions = first.getAttribute('aria-describedby')!.split(' ')
+  expect(descriptions.map((id) => document.getElementById(id)?.textContent)).toContain('1.5 KiB')
+  r.render(items, '', undefined, 'largest')
+  expect(order()).toEqual(['4', '1', '3', '0', '2', '5'])
+  r.render(items, '')
+  expect(order()).toEqual(['0', '1', '2', '3', '4', '5'])
+})
+
+it('檔案上限包含恰好等於上限的圖片，未知大小須另外勾選', () => {
+  const maximum = { kibibytes: 40 }
+  expect(meetsMediaMaximumFileSize(40 * 1024, maximum)).toBe(true)
+  expect(meetsMediaMaximumFileSize(40 * 1024 + 1, maximum)).toBe(false)
+  expect(meetsMediaMaximumFileSize(undefined, maximum)).toBe(false)
+  expect(meetsMediaMaximumFileSize(undefined, { ...maximum, includeUnknown: true })).toBe(true)
 })
 
 it('以填滿畫框時保留的原圖比例排序，並與尺寸下限一起篩選', () => {

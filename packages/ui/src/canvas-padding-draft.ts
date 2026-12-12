@@ -48,6 +48,10 @@ export interface CanvasSpacingDraft {
   canInherit: boolean
   inheriting(): boolean
   inherit(enabled: boolean): boolean
+  changed(): boolean
+  comparing(): boolean
+  compare(enabled: boolean): boolean
+  checkpoint(): () => boolean
   values(): SpacingValues
   isProtected(side: BoxSide): boolean
   set(scope: CanvasSpacingScope, px: number): boolean
@@ -317,6 +321,8 @@ export function createCanvasSpacingDraft(
     return
   }
   const values = { ...initial }
+  const changed = () => boxSides.some((side) => initial[side] !== values[side])
+  let comparing = false
   type Projection = NonNullable<ReturnType<typeof inheritedStylePreview>>
   let inherited: Projection | undefined
   const layer = (node: ComponentNode) =>
@@ -388,7 +394,7 @@ export function createCanvasSpacingDraft(
   }
 
   function inherit(enabled: boolean): boolean {
-    if (!valid() || !inheritUpdate) return false
+    if (!valid() || comparing || !inheritUpdate) return false
     if (!enabled) {
       restoreInheritance()
       return true
@@ -437,7 +443,26 @@ export function createCanvasSpacingDraft(
     canInherit: !!inheritUpdate,
     inheriting: () => !!inherited,
     inherit,
-    values: () => (inherited && readSpacing(element, property)) || { ...values },
+    changed,
+    comparing: () => comparing,
+    compare(enabled) {
+      if (!valid() || inherited || (enabled && !changed())) return false
+      comparing = enabled
+      sheet.disabled = enabled
+      return true
+    },
+    checkpoint() {
+      const saved = { ...values }
+      const declarations = rule.style.cssText
+      return () => {
+        if (!valid() || inherited || comparing) return false
+        rule.style.cssText = declarations
+        Object.assign(values, saved)
+        return true
+      }
+    },
+    values: () =>
+      (inherited && readSpacing(element, property)) || { ...(comparing ? initial : values) },
     isProtected: (side) => protectedAtStart.has(side),
     valid,
     destroy,
@@ -445,6 +470,7 @@ export function createCanvasSpacingDraft(
       if (
         !valid() ||
         inherited ||
+        comparing ||
         !Object.hasOwn(canvasSpacingSides, scope) ||
         !Number.isFinite(px) ||
         (property === 'padding' && px < 0)
@@ -464,7 +490,7 @@ export function createCanvasSpacingDraft(
       return true
     },
     apply() {
-      if (!valid()) return false
+      if (!valid() || comparing) return false
       if (inherited) return applyInheritance()
       const changed = boxSides.filter((side) => initial[side] !== values[side])
       const patch: Style = {}

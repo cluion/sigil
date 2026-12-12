@@ -1,5 +1,6 @@
 import { createId, type ComponentNode, type I18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import type { ColorPins } from './color-pins.js'
+import { createCanvasColorSampler, type CanvasColorSource } from './canvas-color-sampler.js'
 import { uiText } from './i18n.js'
 import { createPageColorSearchTrigger } from './page-color-search.js'
 import { reusableColorKey } from './page-colors.js'
@@ -8,6 +9,7 @@ import { createPinnedColorPalette } from './pinned-color-palette.js'
 export interface CanvasColorPaletteOptions {
   i18n?: I18n
   colorPins?: ColorPins
+  colorSource?: CanvasColorSource
   acceptsColorValue?: (value: string) => boolean
   pageColors(): readonly string[]
   pageColorSearch?: { root(): ComponentNode; device: ResponsiveDevice }
@@ -19,6 +21,16 @@ export const canvasColorPaletteStyles = `
 .sigil-appearance-color-heading {display:flex;align-items:center;flex-wrap:wrap;justify-content:space-between;gap:2px 6px;}
 .sigil-appearance-color-heading label {flex:0 1 auto;}
 .sigil-appearance-color-row {display:grid;grid-template-columns:44px minmax(0,1fr);gap:6px;}
+.sigil-appearance-color-row:has(.sigil-appearance-sample) {grid-template-columns:44px minmax(0,1fr) 44px;}
+.sigil-appearance-color-field:has(.sigil-appearance-sample) {container:sigil-color-field / inline-size;}
+.sigil-appearance-color-row .sigil-appearance-sample {display:grid;place-items:center;}
+.sigil-appearance-sample span {display:none;}
+@container sigil-color-field (min-width:380px) {
+  .sigil-appearance-color-row:has(.sigil-appearance-sample) {grid-template-columns:44px minmax(0,1fr) auto;}
+  .sigil-appearance-color-row .sigil-appearance-sample {display:flex;align-items:center;gap:6px;}
+  .sigil-appearance-sample span {display:block;}
+}
+.sigil-appearance-sample:enabled:hover {color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
 .sigil-appearance-color-row input[type=color] {padding:3px;}
 .sigil-appearance-palette-toggle[aria-expanded=true] {color:var(--sigil-color-accent,var(--chrome-accent,#4338ca));
  background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff));border-color:currentColor;}
@@ -49,6 +61,8 @@ export function createCanvasColorPalette(
   field.className = 'sigil-appearance-color-field'
   const heading = doc.createElement('div')
   heading.className = 'sigil-appearance-color-heading'
+  const sampler = options.colorSource && createCanvasColorSampler(options.colorSource, options)
+  if (sampler) row.append(sampler.button)
   const trigger = doc.createElement('button')
   trigger.type = 'button'
   trigger.className = 'sigil-appearance-palette-toggle'
@@ -140,10 +154,12 @@ export function createCanvasColorPalette(
   return {
     element: field,
     destroy() {
+      sampler?.destroy()
       search?.close()
       pinned?.destroy()
     },
     refresh(value: string, disabled: boolean, language: 0 | 1, fieldLabel?: string) {
+      sampler?.refresh(disabled, language)
       const label = uiText(options.i18n, 'color.palette', language ? 'Page colors' : '頁面色票')
       trigger.textContent = label
       search?.refresh()

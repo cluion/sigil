@@ -4,14 +4,17 @@ import type {
   ReactiveI18n,
   ResponsiveDevice,
   RichTextResolver,
+  StyleSheet,
 } from '@cluion/sigil-core'
 import type { CanvasMode, createCanvas } from './canvas.js'
 import type {
   openDeviceCompareDialog,
+  DeviceCompareDialogOptions,
   DeviceComparePausedView,
   DeviceCompareReturnState,
 } from './device-compare-dialog.js'
 import { createCompareWidthPairs } from './device-compare-width-pairs.js'
+import { createWorkspaceLayoutIssueMarks } from './device-compare-issue-marks.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import type { ViewportSizeShortcutStore } from './viewport-size-shortcuts.js'
 
@@ -67,7 +70,9 @@ export interface DeviceCompareControlOptions {
   getPinnedWidths?: () => readonly number[]
   getPinnedWidthName?: (width: number) => string | undefined
   viewportSizeShortcuts?: ViewportSizeShortcutStore
+  componentBookmarks?: DeviceCompareDialogOptions['componentBookmarks']
   widthPairStorageKey?: string | false
+  workspaceSessionStorageKey?: string | false
   i18n?: I18n
   richText?: Pick<RichTextResolver, 'supports'>
   /** Release any editing drawer that currently makes the canvas inert. */
@@ -76,6 +81,7 @@ export interface DeviceCompareControlOptions {
   onEditImageSource?: (id: string, device: ResponsiveDevice) => void
   onEditImageFraming?: (id: string, device: ResponsiveDevice) => void
   acceptsStyleDeclaration?: (property: string, value: string) => boolean
+  acceptsDocumentStylesheets?: (sheets: readonly StyleSheet[]) => boolean
   onError: (reason: 'editing' | 'comparison') => void
 }
 
@@ -85,6 +91,10 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
   const widthPairs = createCompareWidthPairs(
     mount.ownerDocument.defaultView,
     options.widthPairStorageKey ?? 'default',
+  )
+  const marksForRoot = createWorkspaceLayoutIssueMarks(
+    mount.ownerDocument.defaultView,
+    options.workspaceSessionStorageKey,
   )
   const button = mount.ownerDocument.createElement('button')
   button.type = 'button'
@@ -150,14 +160,16 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
     trigger: HTMLElement,
     previous?: DeviceCompareReturnState,
     origin?: LayoutReviewOrigin,
+    stylesheetRefresh?: DeviceCompareReturnState,
   ) {
-    if (previous && previous.rootId !== engine.getTree().id) {
+    const view = stylesheetRefresh ?? previous
+    if (view && view.rootId !== engine.getTree().id) {
       state = undefined
       reviewOrigin = undefined
       refresh()
       return false
     }
-    if (previous) {
+    if (previous && !stylesheetRefresh) {
       try {
         canvas.commitEditing({ forSave: true })
         if (canvas.cancelLayoutPreview) canvas.cancelLayoutPreview()
@@ -196,10 +208,12 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
           (options.getPinnedWidths ? undefined : canvas.getPinnedWidthName),
         viewportSizeShortcuts: options.viewportSizeShortcuts ?? canvas.viewportSizeShortcuts,
         widthPairs,
+        componentBookmarks: options.componentBookmarks,
+        layoutIssueMarks: marksForRoot(engine.getTree().id),
         trigger,
         i18n,
         richText: options.richText,
-        returnState: previous,
+        returnState: view,
         ...(canPause && {
           pausedView,
           onPause(view) {
@@ -223,6 +237,16 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
         boundsEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
         appearanceEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
         spacingEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
+        declarationEditing: { acceptsStyleDeclaration: options.acceptsStyleDeclaration },
+        ...(engine.updateStylesheets && {
+          stylesheetEditing: {
+            accepts: options.acceptsDocumentStylesheets,
+            onApplied(view) {
+              if (!destroyed && !mount.closest('[hidden],[inert]'))
+                showDialog(open, trigger, previous, origin, view)
+            },
+          },
+        }),
         onEditComponent(id, device, destination, styleProperty, intent) {
           if (!enterEditing(id, device, destination, intent)) return
           if (destination.overflowReview?.check === 'overlap' && canvas.adjustGridSpan?.()) return
@@ -274,7 +298,7 @@ export function createDeviceCompareControl(options: DeviceCompareControlOptions)
         onClose(destination) {
           dialog = undefined
           if (destroyed) return
-          if (destination) state = destination
+          if (destination && (previous || !stylesheetRefresh)) state = destination
           refresh()
         },
       })

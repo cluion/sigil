@@ -1,4 +1,5 @@
 import type { DataTableDraft } from './data-table-model.js'
+import { clockTimeInSeconds } from './clock-time.js'
 
 export type DataTableAxis = 'row' | 'column'
 export type DataTableSortType = 'text' | 'number' | 'time'
@@ -138,12 +139,6 @@ function compareDecimal(a: DecimalKey, b: DecimalKey): number {
   )
 }
 
-function sortTime(value: string): number | undefined {
-  const match = /^(\d{1,2}):([0-5]\d)(?::([0-5]\d))?$/.exec(value)
-  if (match && Number(match[1]) < 24)
-    return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3] ?? 0)
-}
-
 function readSortColumn(
   draft: DataTableDraft,
   { column, type, direction }: DataTableSortRule,
@@ -180,7 +175,7 @@ function readSortColumn(
     }
   }
   if (type === 'number') return read(sortNumber, compareDecimal)
-  if (type === 'time') return read(sortTime, (a, b) => a - b)
+  if (type === 'time') return read(clockTimeInSeconds, (a, b) => a - b)
   return read((value) => value, collator.compare)
 }
 

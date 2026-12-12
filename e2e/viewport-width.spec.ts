@@ -45,7 +45,8 @@ const studioDocument: SigilDoc = {
 const canvas = (page: Page) => page.frameLocator('.sigil-canvas-iframe')
 const trigger = (page: Page) => page.locator('.sigil-viewport-width-trigger')
 const dialog = (page: Page) => page.getByRole('dialog', { name: /^(畫布寬度|Canvas width)$/ })
-const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const button = (scope: Page | Locator, name: string) =>
+  scope.getByRole('button', { name, exact: true })
 
 async function openStudio(page: Page, document = studioDocument) {
   const errors = await prepareDemo(page)
@@ -954,7 +955,7 @@ test('SDK preview at 200% keeps the mobile CSS width and reveals a linked contro
   expect(errors).toEqual([])
 })
 
-test('窄版 Studio 可取消倍率草稿，再獨立放大並還原預覽', async ({ page }) => {
+test('窄版 Studio 可設定、取消及還原編輯與預覽的自訂倍率', async ({ page }, info) => {
   await page.setViewportSize({ width: 320, height: 740 })
   const errors = await openStudio(page)
   await applyWidth(page, 390)
@@ -967,28 +968,52 @@ test('窄版 Studio 可取消倍率草稿，再獨立放大並還原預覽', asy
   await expect(editZoom).toBeHidden()
   await openWidth(page)
   const zoom = dialog(page).getByRole('combobox', { name: '預覽倍率' })
+  const percentage = dialog(page).getByRole('spinbutton', { name: '倍率（%）' })
   const workspace = page.locator('.sigil-canvas-viewport')
-  await zoom.selectOption({ label: '150%' })
+  await zoom.selectOption({ label: '自訂倍率' })
+  await expect(percentage).toBeFocused()
+  await percentage.fill('137')
   await page.keyboard.press('Escape')
   await expect(workspace).not.toHaveAttribute('data-viewport-scale')
   await openWidth(page)
   await expect(zoom).toHaveValue('1')
-  await zoom.selectOption({ label: '150%' })
-  await button(page, '套用').press('Enter')
-  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.5')
+  await zoom.selectOption({ label: '自訂倍率' })
+  await percentage.fill('201')
+  await percentage.press('Enter')
+  await expect(percentage).toBeFocused()
+  await expect(percentage).toHaveAccessibleDescription('請輸入 100% 到 200% 之間的整數。')
+  await expect(workspace).not.toHaveAttribute('data-viewport-scale')
+  await percentage.fill('137')
+  await expect(percentage).toHaveAttribute('aria-invalid', 'false')
+  const applyZoom = button(dialog(page), '套用')
+  await expect(applyZoom).toBeInViewport({ ratio: 1 })
+  if (info.project.name === 'chromium') {
+    await percentage.scrollIntoViewIfNeeded()
+    await page.screenshot({
+      path: info.outputPath('custom-canvas-zoom-320.png'),
+      animations: 'disabled',
+    })
+  }
+  await applyZoom.click()
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.37')
   await expectViewport(page, 390)
   const reset = button(page, '還原預覽倍率')
   await expect(reset).toBeInViewport({ ratio: 1 })
-  await expect(reset).toHaveText('150%')
+  await expect(reset).toHaveText('137%')
   await reset.press('Enter')
   await expect(workspace).not.toHaveAttribute('data-viewport-scale')
   await expectViewport(page, 390)
   await button(page, '編輯').press('Enter')
   await openWidth(page)
-  await dialog(page).getByRole('combobox', { name: '編輯倍率' }).selectOption({ label: '125%' })
-  await button(page, '套用').press('Enter')
-  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.25')
-  await expect(editZoom).toHaveValue('1.25')
+  const editDraft = dialog(page).getByRole('combobox', { name: '編輯倍率' })
+  await editDraft.selectOption({ label: '自訂倍率' })
+  await percentage.fill('163')
+  await percentage.press('Enter')
+  await expect(workspace).toHaveAttribute('data-viewport-scale', '1.63')
+  await expect(editZoom).toHaveValue('1.63')
+  await openWidth(page)
+  await expect(editDraft.locator('option:checked')).toHaveText('163%')
+  await page.keyboard.press('Escape')
   await editZoom.selectOption('fit')
   await expect(workspace).toHaveAttribute('data-viewport-fitted', '')
   await openWidth(page)
@@ -1002,6 +1027,64 @@ test('窄版 Studio 可取消倍率草稿，再獨立放大並還原預覽', asy
   await editZoom.selectOption({ label: '100%' })
   await expect(workspace).not.toHaveAttribute('data-viewport-scale')
   await expectViewport(page, 390)
+  expect(errors).toEqual([])
+})
+
+test('SDK applies an exact zoom with viewport dimensions and preserves independent editing zoom', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1360, height: 860 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&workspace-session=exact-zoom')
+  const viewport = page.locator('.sigil-canvas-viewport')
+  const settings = dialog(page)
+  const percent = settings.getByRole('spinbutton', { name: 'Zoom (%)' })
+  const setZoom = async (mode: 'Editing zoom' | 'Preview zoom', value: string) => {
+    await settings.getByRole('combobox', { name: mode }).selectOption('custom')
+    await expect(percent).toBeFocused()
+    await percent.fill(value)
+  }
+  const width = await openWidth(page)
+  await width.fill('460')
+  await setZoom('Editing zoom', '139')
+  await percent.press('Enter')
+  await expect(settings).toBeHidden()
+  await expectViewport(page, 460)
+  await expect(viewport).toHaveAttribute('data-viewport-scale', '1.39')
+  await expect(trigger(page)).toBeFocused()
+  const canvasZoom = page.getByRole('combobox', { name: 'Editing zoom', exact: true })
+  await expect(canvasZoom.locator('option:checked')).toHaveText('139%')
+
+  await button(page, 'Preview').press('Enter')
+  await expect(viewport).not.toHaveAttribute('data-viewport-scale')
+  await openWidth(page)
+  const height = settings.getByRole('spinbutton', { name: 'Height (px)' })
+  await setZoom('Preview zoom', '127.5')
+  await height.fill('480')
+  await width.fill('420')
+  await button(settings, '480 px · Mobile').press('Enter')
+  await expect(percent).toBeFocused()
+  await expect(percent).toHaveAccessibleDescription('Enter a whole percentage from 100% to 200%.')
+  await expectViewport(page, 460)
+  await expect(viewport).not.toHaveAttribute('data-viewport-scale')
+  await percent.fill('171')
+  await percent.press('Enter')
+  await expect(settings).toBeHidden()
+  await expectViewport(page, 420)
+  await expect(viewport).toHaveAttribute('data-viewport-scale', '1.71')
+  const frame = page.locator('.sigil-canvas-iframe')
+  await expect
+    .poll(() => frame.evaluate((el: HTMLIFrameElement) => el.contentWindow!.innerHeight))
+    .toBe(480)
+  await openWidth(page)
+  await expect(
+    settings.getByRole('combobox', { name: 'Preview zoom' }).locator('option:checked'),
+  ).toHaveText('171%')
+  await page.keyboard.press('Escape')
+
+  await button(page, 'Back to editing').press('Enter')
+  await expect(canvasZoom).toHaveValue('1.39')
+  await expect(viewport).toHaveAttribute('data-viewport-scale', '1.39')
   expect(errors).toEqual([])
 })
 
@@ -2126,7 +2209,14 @@ test('流體字級可試看中間值，套用後隨手機畫布及離線頁面�
   browser,
 }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  const errors = await openStudio(page)
+  const [heading, ...sections] = studioDocument.root.children!
+  const errors = await openStudio(page, {
+    ...studioDocument,
+    root: {
+      ...studioDocument.root,
+      children: [{ ...heading!, content: '工作坊場次與本週末所有入場報到提醒' }, ...sections],
+    },
+  })
   await applyWidth(page, 375)
   const title = canvas(page).getByRole('heading', { name: '工作坊場次' })
   const pos = await center(title)
@@ -2142,6 +2232,9 @@ test('流體字級可試看中間值，套用後隨手機畫布及離線頁面�
   const preview = form.getByRole('slider', { name: '預覽寬度', exact: true })
   const size = form.getByLabel('預覽字級', { exact: true })
   const apply = form.getByRole('button', { name: '套用字級', exact: true })
+  const openLayout = button(form, '預覽頁面版面')
+  const layout = page.getByRole('dialog', { name: '流體字級版面', exact: true })
+  const reading = layout.frameLocator('iframe').getByRole('heading', { name: '工作坊場次' })
   async function configure() {
     await narrow.fill('320')
     await wide.fill('480')
@@ -2157,8 +2250,50 @@ test('流體字級可試看中間值，套用後隨手機畫布及離線頁面�
   await configure()
   await preview.fill('400')
   await expect(size).toHaveText('28 px')
+  await openLayout.press('Enter')
+  await expect(reading).toHaveCSS('font-size', '28px')
+  await expect(layout.locator('iframe')).toHaveCSS('width', '400px')
+  await expect(layout.frameLocator('iframe').getByText('查看場次')).toBeVisible()
+  await button(layout, '套用前').press('Enter')
+  await expect(reading).toHaveCSS('font-size', '16px')
+  await button(layout, '套用後').press('Enter')
+  await expect(reading).toHaveCSS('font-size', '28px')
+  await button(layout, '同時對照').press('Enter')
+  const previewHeading = (phase: string) =>
+    layout.frameLocator(`iframe[title="${phase}"]`).getByRole('heading', { name: '工作坊場次' })
+  for (const [phase, fontSize] of [
+    ['套用前', '16px'],
+    ['套用後', '28px'],
+  ] as const)
+    await expect(previewHeading(phase)).toHaveCSS('font-size', fontSize)
+  const lines = (phase: string) =>
+    previewHeading(phase).evaluate((element) => {
+      const range = element.ownerDocument.createRange()
+      range.selectNodeContents(element)
+      return new Set(Array.from(range.getClientRects(), (rect) => Math.round(rect.top))).size
+    })
+  expect(await lines('套用前')).toBe(1)
+  expect(await lines('套用後')).toBeGreaterThan(1)
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('fluid-font-layout-comparison.png') })
+  await button(layout, '套用後').press('Enter')
+  await layout.locator('.sigil-viewport-width-trigger').press('Enter')
+  const widthDialog = page.getByRole('dialog', { name: '預覽寬度', exact: true })
+  await widthDialog.getByRole('spinbutton', { name: '寬度（px）' }).fill('481')
+  await button(widthDialog, '套用').press('Enter')
+  await expect(layout.locator('iframe')).toHaveCSS('width', '481px')
+  await expect(reading).toHaveCSS('font-size', '24px')
+  await expect(layout.getByText('此寬度不在手機樣式的範圍。')).toBeVisible()
   await expect(title).toHaveCSS('font-size', '16px')
   await expect(button(page, '存檔')).toBeDisabled()
+  await button(layout, '返回流體字級').press('Enter')
+  await expect(openLayout).toBeFocused()
+  await expect(preview).toHaveValue('400')
+  await openLayout.press('Enter')
+  await expect(layout.locator('iframe')).toHaveCSS('width', '481px')
+  await button(layout, '返回流體字級').press('Escape')
+  await expect(layout).toBeHidden()
+  await expect(openLayout).toBeFocused()
   await preview.press('Escape')
   await expect(form).toBeHidden()
   await expect(fluid).toBeFocused()
@@ -2172,7 +2307,9 @@ test('流體字級可試看中間值，套用後隨手機畫布及離線頁面�
       contentType: 'image/png',
       body: await page.screenshot(),
     })
-  await apply.press('Enter')
+  await openLayout.press('Enter')
+  await expect(reading).toHaveCSS('font-size', '28px')
+  await button(layout, '套用字級').press('Enter')
   await expect(form).toBeHidden()
   await expect(title).toHaveCSS('font-size', '25.5px')
   await expect(fluid).toBeFocused()

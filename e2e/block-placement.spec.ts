@@ -873,6 +873,98 @@ async function children(node: Locator) {
 }
 
 for (const touch of [false, true]) {
+  test.describe(touch ? '320 px text preview' : 'Desktop text preview', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 680 } : { width: 1440, height: 900 },
+      hasTouch: touch,
+    })
+
+    test('previews pasted Markdown before staging and preserves the source', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.locator('dialog.sigil-block-batch-dialog')
+      const field = dialog.getByRole('textbox', { name: 'Text to add' })
+      const markdown = dialog.getByRole('checkbox', { name: 'Recognize Markdown formatting' })
+      const preview = dialog.frameLocator('iframe')
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      const source =
+        '## Arrival checklist\n\n7. Check in\n8. Pick up the kit\n\nRead the [guide](/guide) and bring **your ticket**.\n\n<i>Raw stays text</i>'
+
+      await use(button(page, 'Add in batch'))
+      await use(button(dialog, 'Paste text'))
+      await field.fill(source)
+      const show = button(dialog, 'Preview text')
+      if (touch) {
+        await markdown.locator('..').tap()
+        await field.evaluate((el: HTMLTextAreaElement) => el.setSelectionRange(3, 10))
+        await expect(show).toBeEnabled()
+        await use(show)
+        await expect(field).toBeHidden()
+      } else {
+        await use(show)
+        await expect(preview.getByText('## Arrival checklist', { exact: true })).toBeVisible()
+        await expect(field).toBeVisible()
+        await markdown.press('Space')
+      }
+      await expect(
+        preview.getByRole('heading', { name: 'Arrival checklist', level: 2 }),
+      ).toBeVisible()
+      await expect(preview.locator('ol')).toHaveAttribute('start', '7')
+      await expect(preview.getByRole('listitem')).toHaveText(['Check in', 'Pick up the kit'])
+      await expect(preview.getByRole('link', { name: 'guide' })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      )
+      await expect(preview.getByRole('link', { name: 'guide' })).not.toHaveAttribute('href', /.+/)
+      await expect(preview.getByText('<i>Raw stays text</i>', { exact: true })).toBeVisible()
+      await expect(preview.locator('i')).toHaveCount(0)
+      await expect(canvas.getByRole('heading', { name: 'Arrival checklist' })).toHaveCount(0)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(touch ? 'paste-preview-320.png' : 'paste-preview-desktop.png'),
+          animations: 'disabled',
+        })
+      }
+
+      await use(button(dialog, 'Tablet'))
+      await expect(button(dialog, 'Tablet')).toHaveAttribute('aria-pressed', 'true')
+      if (touch) {
+        await use(button(dialog, 'Back to text'))
+        await expect(field).toBeFocused()
+        await expect(field).toHaveValue(source)
+        expect(
+          await field.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd]),
+        ).toEqual([3, 10])
+      }
+      await field.fill(source.replace('Arrival checklist', 'Updated checklist'))
+      if (touch) await use(show)
+      await expect(preview.getByRole('heading', { name: 'Updated checklist' })).toBeVisible()
+      await expect(button(dialog, 'Tablet')).toHaveAttribute('aria-pressed', 'true')
+      if (touch) {
+        await page.keyboard.press('Escape')
+        await expect(field).toBeFocused()
+        await expect(field).toHaveValue(source.replace('Arrival checklist', 'Updated checklist'))
+        await use(show)
+      }
+      await use(button(dialog, 'Add to batch'))
+      await expect(dialog).toHaveAccessibleName('Review block order')
+      await expect(dialog.locator('iframe')).toHaveCount(0)
+      await expect(canvas.getByRole('heading', { name: 'Updated checklist' })).toHaveCount(0)
+      await use(button(dialog, 'Insert together'))
+      await expect(canvas.getByRole('heading', { name: 'Updated checklist' })).toBeVisible()
+      await expect(canvas.getByRole('link', { name: 'guide' })).toHaveAttribute('href', '/guide')
+
+      const sandboxDenial =
+        "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed and the 'allow-scripts' permission is not set."
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
   test.describe(touch ? '320 px spreadsheet paste' : 'Desktop spreadsheet paste', () => {
     test.use({
       viewport: touch ? { width: 320, height: 680 } : { width: 1440, height: 900 },
@@ -897,6 +989,7 @@ for (const touch of [false, true]) {
       const dialog = page.locator('dialog.sigil-block-batch-dialog')
       const field = dialog.getByRole('textbox', { name: 'Spreadsheet data' })
       const format = dialog.getByRole('combobox', { name: 'Paste format' })
+      const headings = dialog.getByRole('checkbox', { name: 'Use first row as column headings' })
       const preview = dialog.frameLocator('iframe').getByRole('table')
       const table = page.frameLocator('.sigil-canvas-iframe').getByRole('table')
       const apply = button(dialog, 'Add to batch')
@@ -904,7 +997,27 @@ for (const touch of [false, true]) {
       const goodSource = badSource + '\t'
       await use(button(page, 'Add in batch'))
       await use(button(dialog, 'Paste text'))
-      await format.selectOption('tsv')
+      const clipboardAccepted = await dialog
+        .getByRole('textbox', { name: 'Text to add' })
+        .evaluate((control: HTMLTextAreaElement, value) => {
+          const clipboardData = new DataTransfer()
+          clipboardData.setData('text/plain', value)
+          if (
+            !control.dispatchEvent(
+              new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData }),
+            )
+          )
+            return false
+          control.value = value
+          control.dispatchEvent(
+            new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }),
+          )
+          return true
+        }, goodSource)
+      expect(clipboardAccepted).toBe(true)
+      await expect(format).toHaveValue('tsv')
+      await expect(dialog.getByText('Detected TSV spreadsheet data.')).toBeVisible()
+      await expect(headings).toBeChecked()
       await field.fill(badSource)
       await expect(field).toHaveAttribute('aria-invalid', 'true')
       await expect(field).toHaveAccessibleDescription(
@@ -918,6 +1031,11 @@ for (const touch of [false, true]) {
           el.value.slice(el.selectionStart, el.selectionEnd),
         ),
       ).toBe('Tour B\tStudio')
+      await headings.uncheck()
+      await expect(field).toHaveAccessibleDescription(
+        'Line 4 has 2 columns. The first line has 3. Check the separators.',
+      )
+      await headings.check()
       await field.fill(goodSource)
       await expect(field).not.toHaveAttribute('aria-invalid')
       await expect(dialog.getByRole('status')).toHaveText('Table (columns: 3, rows: 2)')
@@ -929,6 +1047,15 @@ for (const touch of [false, true]) {
       )
       await expect(preview.getByRole('cell').last()).toHaveText('')
       await expect(table).toHaveCount(0)
+      if (touch) await use(button(dialog, 'Back to text'))
+      await headings.uncheck()
+      if (touch) await use(button(dialog, 'Preview draft'))
+      await expect(preview.getByRole('columnheader')).toHaveText([
+        'Column 1',
+        'Column 2',
+        'Column 3',
+      ])
+      await expect(preview.getByRole('cell', { name: 'Session', exact: true })).toBeVisible()
       if (info.project.name === 'chromium')
         await page.screenshot({
           path: info.outputPath('spreadsheet-table-preview.png'),
@@ -944,10 +1071,12 @@ for (const touch of [false, true]) {
       await page.reload()
       await blank()
       await use(button(page, 'Continue batch (1)'))
-      await use(button(dialog, 'Edit table Session / Room / Notes'))
+      await use(button(dialog, 'Edit table Column 1 / Column 2 / Column 3'))
       await expect(format).toHaveValue('tsv')
       await expect(field).toHaveValue(goodSource)
+      await expect(headings).not.toBeChecked()
       await format.selectOption('csv')
+      await headings.check()
       const csv = 'Session,Room,Notes\n"Tour A, east",Hall,<em>Meet at 8</em>\nTour B,Studio,'
       await field.fill(csv)
       await use(button(dialog, 'Apply table'))
@@ -1632,7 +1761,10 @@ for (const width of [1440, 375]) {
         await expect(button(preview, '平板')).toBeFocused()
         for (const control of [
           button(preview, '手機'),
+          button(preview, '預覽寬度'),
           button(preview, '比較裝置'),
+          button(preview, '編輯插入文案'),
+          button(preview, '試看替換選取區塊'),
           button(order, '在頁面預覽'),
           preview.getByRole('region', { name: '捲動預覽內容' }),
           button(preview, '加入批次'),
@@ -1819,6 +1951,51 @@ for (const width of [1440, 375]) {
 
 test.describe('320×568 區塊插入順序', () => {
   test.use({ viewport: { width: 320, height: 568 }, hasTouch: true })
+  test('對照區塊時讓兩側跟隨插入位置，選用後只加入選定的 FAQ', async ({ page }, info) => {
+    const w = workspace(page, true)
+    await page.goto('/activity/')
+    const target = w.frame.locator('#event-info')
+    const original = await children(target)
+    await w.select(['活動頁'], '活動資訊')
+    await w.open('after', positions)
+    await w.search.fill('FAQ')
+    await button(w.library, '預覽 FAQ 常見問題').tap()
+    const dialog = page.getByRole('dialog', { name: '區塊預覽' })
+    const position = dialog.getByRole('combobox', { name: '插入位置' })
+    await button(dialog, '對照區塊').tap()
+    await button(dialog, '在頁面對照').tap()
+    const panes = dialog.locator('.sigil-block-preview-panes > section')
+    await expect(panes).toHaveCount(2)
+    const frames = [panes.first().frameLocator('iframe'), panes.last().frameLocator('iframe')]
+    for (const frame of frames)
+      await expect(frame.locator('#event-info + [data-sigil-incoming-block]')).toHaveCount(1)
+    await position.selectOption('first')
+    for (const frame of frames)
+      await expect(
+        frame.locator('#event-info > [data-sigil-incoming-block]:first-child'),
+      ).toHaveCount(1)
+    await button(dialog, '對照').tap()
+    const use = button(dialog, '選用此區塊')
+    await expect(panes.last().getByRole('region', { name: '捲動預覽內容' })).toBeInViewport({
+      ratio: 0.99,
+    })
+    await expect(button(dialog, '已選')).toBeInViewport({ ratio: 1 })
+    await expect(use).toBeInViewport({ ratio: 1 })
+    await expect(position).toBeInViewport({ ratio: 1 })
+    if (info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('placement-comparison.png'),
+        animations: 'disabled',
+      })
+    await use.tap()
+    await expect(position).toHaveValue('first')
+    expect(await children(target)).toEqual(original)
+    await button(dialog, '插入區塊').tap()
+    const faq = target.locator(':scope > [data-faq-accordion]:first-child')
+    await expect(faq).toHaveAttribute('data-sigil-selected', '1')
+    expect(await children(target)).toEqual([await faq.getAttribute('data-sigil-id'), ...original])
+  })
+
   test('短螢幕同時看得到前後圖層、區塊內容與確認操作', async ({ page }, info) => {
     const w = workspace(page, true)
     await page.goto('/activity/')
@@ -1831,6 +2008,13 @@ test.describe('320×568 區塊插入順序', () => {
     const confirm = button(dialog, '插入區塊')
     await expect(order).toBeInViewport({ ratio: 1 })
     await expect(order.getByRole('listitem')).toHaveCount(3)
+    const position = dialog.getByRole('combobox', { name: '插入位置' })
+    const caption = dialog.getByText('插入位置', { exact: true })
+    const box = (await position.boundingBox())!
+    const labelBox = (await caption.boundingBox())!
+    expect(box.x).toBeGreaterThanOrEqual(labelBox.x + labelBox.width)
+    expect(box.width).toBeGreaterThan(150)
+    await expect(position).toBeInViewport({ ratio: 1 })
     await expect(
       dialog
         .frameLocator('iframe[title="手機版面預覽"]')
@@ -1842,7 +2026,7 @@ test.describe('320×568 區塊插入順序', () => {
         body: await page.screenshot({ animations: 'disabled' }),
         contentType: 'image/png',
       })
-    await dialog.getByRole('combobox', { name: '插入位置' }).selectOption('before')
+    await position.selectOption('before')
     await expect(order.getByRole('listitem').last()).toHaveText(/後一個\s*活動資訊/)
     await confirm.tap()
     await expect(w.frame.locator('[data-faq-accordion] + #event-info')).toHaveCount(1)

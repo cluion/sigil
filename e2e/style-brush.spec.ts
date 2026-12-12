@@ -190,6 +190,194 @@ test('在畫布點選兩張票、取消再套用，只需要復原一次', async
   expect(errors).toEqual([])
 })
 
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px class targeting' : 'Desktop class targeting', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 812 } : { width: 1380, height: 860 },
+      hasTouch: touch,
+    })
+
+    test('從樣式刷依 CSS 類別加入跨容器元件，確認後可整批復原', async ({ page }, info) => {
+      const fixture = structuredClone(draft)
+      const parent = (id: string, name: string, children: ComponentNode[]): ComponentNode => ({
+        id,
+        name,
+        type: 'section',
+        children,
+      })
+      const withClass = (id: string, name: string, className = 'ticket-action'): ComponentNode => ({
+        ...ticket(id, name, true),
+        className,
+      })
+      const source = fixture.root.children![1]!
+      fixture.root.children = [
+        { ...source, className: 'ticket-action' },
+        parent('morning-group', '上午場', [
+          withClass('sample', '上午報名', 'ticket-action featured'),
+          withClass('prefix', '其他操作', 'ticket-action-alt'),
+        ]),
+        parent('afternoon-group', '下午場', [
+          withClass('afternoon', '下午報名'),
+          withClass('featured', '推薦場次', 'featured'),
+          {
+            ...withClass('hidden', '隱藏的報名'),
+            style: { ...ticket('hidden', '').style, display: 'none' },
+          },
+          {
+            ...withClass('other-device', '其他裝置才顯示'),
+            hiddenOn: [touch ? 'mobile' : 'desktop'],
+          },
+          {
+            ...withClass('unchanged', '樣式已符合的報名'),
+            style: source.style,
+            responsiveStyles: source.responsiveStyles,
+          },
+        ]),
+        parent('evening-group', '晚間場', [withClass('evening', '晚間報名')]),
+        {
+          ...parent('locked-group', '已鎖定', [withClass('locked', '已鎖定的報名')]),
+          locked: true,
+        },
+      ]
+      const { errors } = await openTickets(page, touch, fixture)
+      const activate = (control: Locator) => tapOrClick(control, touch)
+      await activate(trigger(page))
+      await choose(page, node(page, 'sample'), touch)
+      const tool = region(page)
+      await activate(button(tool, '已選元件'))
+      const classes = tool.locator('.sigil-brush-classes')
+      const summary = classes.locator('summary')
+      await expect(summary).toHaveText('依 CSS 類別加入')
+      await activate(summary)
+      await expect(classes.locator('code')).toHaveText(['.ticket-action', '.featured'])
+      await expect(classes.locator('small')).toHaveText(['加入 2 個', '加入 1 個'])
+      const matching = classes.getByRole('button', { name: /^\.ticket-action\b/ })
+      if (info.project.name === 'chromium') {
+        await matching.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'style-brush-classes-320.png' : 'style-brush-classes-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+      }
+      await matching.press('Enter')
+      await expect(classes).toBeHidden()
+      await expect(marked(page)).toHaveText(['上午報名', '下午報名', '晚間報名'])
+      await expect(tool.getByRole('button', { name: '定位 下午報名 (下午場)' })).toBeVisible()
+      await expect(tool.getByRole('button', { name: '定位 上午報名 (上午場)' })).toBeFocused()
+
+      await activate(button(tool, '預覽效果'))
+      const painted = touch ? 'rgb(132, 62, 45)' : paintedColor
+      for (const id of ['sample', 'afternoon', 'evening'])
+        await expect(node(page, id)).toHaveCSS('background-color', painted)
+      for (const id of ['prefix', 'featured', 'hidden', 'locked'])
+        await expect(node(page, id)).toHaveCSS('background-color', originalColor)
+      await expect(button(page, '存檔')).toBeDisabled()
+      await activate(button(tool, '套用至 3 個元件'))
+      await expect(tool).toBeHidden()
+      await expect(node(page, 'afternoon')).toHaveCSS('background-color', painted)
+      await expect(node(page, 'afternoon')).toHaveAttribute('class', /\bticket-action\b/)
+      if (touch) {
+        const drawer = page.locator('[data-compact-panel="settings"]')
+        await button(drawer, '關閉面板').tap()
+        await button(page, '更多工具').tap()
+      }
+      await activate(button(page, '復原'))
+      for (const id of ['sample', 'afternoon', 'evening'])
+        await expect(node(page, id)).toHaveCSS('background-color', originalColor)
+      await expect(button(page, '存檔')).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+for (const touch of [false, true]) {
+  test.describe(touch ? '320 px selected targets' : 'Desktop selected targets', () => {
+    test.use({
+      viewport: touch ? { width: 320, height: 812 } : { width: 1380, height: 860 },
+      hasTouch: touch,
+    })
+
+    test('檢查大量已選元件時可翻頁、搜尋路徑並移除個別結果', async ({ page }, info) => {
+      const fixture = structuredClone(draft)
+      fixture.root.children = [
+        fixture.root.children![1]!,
+        ...['北區', '東區', '西區'].map((name, group) => ({
+          id: 'group-' + group,
+          name,
+          type: 'section',
+          children: Array.from({ length: 8 }, (_, index) => ({
+            ...ticket('seat-' + group + '-' + index, '入場 ' + (index + 1)),
+            className: 'workshop-ticket',
+          })),
+        })),
+      ]
+      const { errors } = await openTickets(page, touch, fixture)
+      const activate = (control: Locator) => tapOrClick(control, touch)
+      await activate(trigger(page))
+      await choose(page, node(page, 'seat-0-0'), touch)
+      const tool = region(page)
+      const toggle = button(tool, '已選元件')
+      await activate(toggle)
+      const classes = tool.locator('.sigil-brush-classes')
+      await activate(classes.locator('summary'))
+      await classes.getByRole('button', { name: /^\.workshop-ticket/ }).press('Enter')
+      const search = tool.getByRole('searchbox', { name: '搜尋已選元件' })
+      const results = tool.getByRole('list', { name: '已選元件' })
+      await expect(results.getByRole('listitem')).toHaveCount(8)
+      await expect(tool.getByText('1–8 / 24', { exact: true })).toBeVisible()
+      await activate(button(tool, '下一頁'))
+      await expect(tool.getByText('9–16 / 24', { exact: true })).toBeVisible()
+      await expect(results.getByRole('button', { name: '定位 入場 1 (東區)' })).toBeFocused()
+      await activate(button(tool, '前一頁'))
+      await expect(tool.getByText('1–8 / 24', { exact: true })).toBeVisible()
+
+      await search.fill('５ 西區')
+      const locate = results.getByRole('button', { name: '定位 入場 5 (西區)' })
+      await expect(results.getByRole('listitem')).toHaveCount(1)
+      await expect(locate.locator('mark')).toHaveText(['5', '西區'])
+      await expect(tool.getByText('符合 1 筆', { exact: true })).toBeVisible()
+      await expect(button(tool, '清除全部 24 個')).toBeVisible()
+      await expect(button(tool, '套用至 24 個元件')).toBeEnabled()
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(
+            touch ? 'style-brush-review-search-320.png' : 'style-brush-review-search-desktop.png',
+          ),
+          animations: 'disabled',
+        })
+      }
+      await activate(toggle)
+      await activate(toggle)
+      await expect(search).toHaveValue('５ 西區')
+      await search.press('ArrowDown')
+      await expect(locate).toBeFocused()
+      await locate.press('Enter')
+      const excluded = node(page, 'seat-2-4')
+      await expect(excluded).toHaveAttribute('data-sigil-brush-located', '')
+      await expect(excluded).toBeInViewport()
+      await results.getByRole('button', { name: '移除 入場 5 (西區)' }).press('Enter')
+      await expect(tool.getByText('找不到相符的元件。可改用名稱或容器路徑。')).toBeVisible()
+      await expect(search).toBeFocused()
+      await search.press('Escape')
+      await expect(search).toHaveValue('')
+      await expect(tool.getByText('1–8 / 23', { exact: true })).toBeVisible()
+
+      await search.fill('東區 1')
+      await expect(results.getByRole('listitem')).toHaveCount(1)
+      await expect(button(page, '存檔')).toBeDisabled()
+      await activate(button(tool, '套用至 23 個元件'))
+      await expect(tool).toBeHidden()
+      const painted = touch ? 'rgb(132, 62, 45)' : paintedColor
+      await expect(node(page, 'seat-0-0')).toHaveCSS('background-color', painted)
+      await expect(node(page, 'seat-2-7')).toHaveCSS('background-color', painted)
+      await expect(excluded).toHaveCSS('background-color', originalColor)
+      expect(errors).toEqual([])
+    })
+  })
+}
+
 test('在畫布用鍵盤調整個別樣式並預覽兩張票，確認後可一次復原', async ({ page }, info) => {
   await page.setViewportSize({ width: 1380, height: 860 })
   const { errors } = await openTickets(page)

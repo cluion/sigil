@@ -110,6 +110,36 @@ describe('媒體來源', () => {
     element.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
   }
 
+  it('只有檔案大小資料時仍可開啟上限表單，並聚焦檔案上限', async () => {
+    mountPicker({
+      assets: {
+        list: () => [
+          { ...item, size: 1024 },
+          { id: 'large', name: 'Large', url: '/large.webp', size: 4096 },
+          { id: 'unknown', name: 'Unknown', url: '/unknown.png' },
+        ],
+      },
+      onPick: vi.fn(),
+      onClose: vi.fn(),
+    })
+    const dialog = currentDialog()
+    const trigger = dialog.querySelector<HTMLButtonElement>('.sigil-media-size-toggle')!
+    await vi.waitFor(() => expect(trigger.textContent).toBe('檔案大小上限'))
+    trigger.click()
+    const form = dialog.querySelector<HTMLFormElement>('.sigil-media-size-filter')!
+    const input = form.querySelector<HTMLInputElement>('.sigil-media-file-size-fields input')!
+    expect(document.activeElement).toBe(input)
+    expect(form.querySelector<HTMLElement>('.sigil-media-size-fields')?.hidden).toBe(true)
+    input.value = '1'
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    expect(trigger.textContent).toBe('檔案大小上限 · ≤ 1 KiB')
+    expect(form.hidden).toBe(true)
+    expect(document.activeElement).toBe(trigger)
+    expect([...dialog.querySelectorAll('.sigil-media-name')].map((el) => el.textContent)).toEqual([
+      'Image',
+    ])
+  })
+
   it('貼上圖片時回到素材庫，依順序上傳，確認預覽後才選用', async () => {
     const first = new File(['a'], 'first.png', { type: 'image/png' })
     const second = new File(['b'], 'second.webp', { type: 'image/webp' })
@@ -635,7 +665,7 @@ describe('openMediaPicker', () => {
     expect(document.activeElement).toBe(close)
 
     await vi.waitFor(() => expect(dialog.querySelector('.sigil-media-card')).toBeTruthy())
-    const preview = dialog.querySelector<HTMLButtonElement>('[data-media-preview-index]')!
+    const shortlist = dialog.querySelector<HTMLButtonElement>('[data-media-shortlist-index]')!
     document.dispatchEvent(
       new KeyboardEvent('keydown', {
         key: 'Tab',
@@ -644,7 +674,7 @@ describe('openMediaPicker', () => {
         cancelable: true,
       }),
     )
-    expect(document.activeElement).toBe(preview)
+    expect(document.activeElement).toBe(shortlist)
 
     document.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),

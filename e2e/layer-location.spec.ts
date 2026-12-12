@@ -138,6 +138,7 @@ test('Studio 從鎖定篩選解鎖圖層，返回後可復原並找回原結果'
   const errors = await openSchedule(page)
   const layer = page.getByRole('treeitem', { name: '上午梯次', exact: true })
   await layer.getByRole('button', { name: '鎖定', exact: true }).click()
+  await page.getByRole('button', { name: '篩選', exact: true }).press('Enter')
   const state = page.getByRole('combobox', { name: '圖層狀態', exact: true })
   await search(page).fill('上午')
   await state.selectOption({ label: '已鎖定' })
@@ -197,6 +198,7 @@ test('同名預約按鈕可依章節辨認，也能以場次與按鈕文字直�
   await expect(rows).toHaveAttribute('data-layer-result', 'afternoon-signup')
   await expect(rows.locator('.sigil-layer-search-section mark')).toHaveText('下午梯次')
   await expect(rows.locator('.sigil-layer-search-name mark')).toHaveText('預約名額')
+  await page.getByRole('button', { name: '篩選', exact: true }).press('Enter')
   const filter = page.getByRole('combobox', { name: '元件類型' })
   await expect(filter.locator('option[value="button"]')).toHaveText('按鈕 (1)')
   await info.attach('section-results', {
@@ -268,10 +270,21 @@ test('英文暗色 SDK 可依章節從同名按鈕選取晚間場次', async ({ 
   await expect(rows.last()).toHaveAccessibleName(/Evening session/)
   await expect(rows.last().locator('.sigil-layer-search-section-label')).toHaveText('Section')
   await expect(rows.last().locator('.sigil-layer-search-section')).toContainText('Evening session')
+  const groups = layerPanel.getByRole('button', { name: 'Sibling groups', exact: true })
+  await expect(groups).toHaveAttribute('aria-expanded', 'false')
+  await expect(rows.first()).toBeInViewport({ ratio: 1 })
+  await expect(rows.last()).toBeInViewport({ ratio: 1 })
+  const collapsedHeight = await height()
+  await groups.press('Enter')
+  await expect(groups).toHaveAttribute('aria-expanded', 'true')
   await expect.poll(height).toBeGreaterThan(treeHeight)
   await expect(rows.first()).toBeInViewport({ ratio: 1 })
   await expect(rows.last()).toBeInViewport({ ratio: 1 })
   const searchHeight = await height()
+  expect(searchHeight).toBeGreaterThan(collapsedHeight)
+  await groups.press('Escape')
+  await expect(groups).toHaveAttribute('aria-expanded', 'false')
+  await expect.poll(height).toBe(collapsedHeight)
   if (info.project.name === 'chromium')
     await info.attach('sections-sdk-dark', {
       body: await page.screenshot({ animations: 'disabled' }),
@@ -290,7 +303,12 @@ test('英文暗色 SDK 可依章節從同名按鈕選取晚間場次', async ({ 
   await expect.poll(height).toBe(treeHeight)
   await info.attach('sdk-section-layout', {
     contentType: 'application/json',
-    body: JSON.stringify({ treeHeight, searchHeight, restoredHeight: await height() }),
+    body: JSON.stringify({
+      treeHeight,
+      collapsedHeight,
+      searchHeight,
+      restoredHeight: await height(),
+    }),
   })
   expect(errors).toEqual([])
 })

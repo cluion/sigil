@@ -1465,6 +1465,170 @@ for (const touch of [false, true]) {
       viewport: touch ? { width: 375, height: 812 } : { width: 1440, height: 900 },
     })
 
+    test('在匯出清單預覽連結來源與目的地，切換裝置後可接續編輯', async ({ page }, info) => {
+      if (touch) await page.setViewportSize({ width: 320, height: 812 })
+      const errors = await prepareDemo(page)
+      const key = 'sigil-demo-activity-v1'
+      const draft = {
+        version: 1,
+        root: {
+          id: 'export-link-audit',
+          type: 'section',
+          children: [
+            {
+              id: 'link',
+              type: 'text',
+              tagName: 'a',
+              content: '查看課程',
+              attributes: { href: '#schedule' },
+            },
+            {
+              id: 'missing',
+              type: 'text',
+              tagName: 'a',
+              content: '查看舊教材',
+              attributes: { href: '#archived' },
+            },
+            {
+              id: 'external',
+              type: 'text',
+              tagName: 'a',
+              content: '外部報名',
+              attributes: { href: 'https://example.com/signup' },
+            },
+            {
+              id: 'disclosure',
+              type: 'section',
+              tagName: 'details',
+              hiddenOn: ['mobile'],
+              style: { 'margin-top': '800px' },
+              children: [
+                { id: 'summary', type: 'text', tagName: 'summary', content: '課程時程' },
+                {
+                  id: 'target',
+                  type: 'text',
+                  tagName: 'p',
+                  content: '上午十點準時開始。',
+                  attributes: { id: 'schedule' },
+                },
+              ],
+            },
+            {
+              id: 'top',
+              type: 'text',
+              tagName: 'a',
+              content: '回到頁首',
+              attributes: { href: '#top' },
+              style: { 'margin-top': '900px', display: 'block' },
+            },
+          ],
+        },
+      }
+      await page.addInitScript(
+        ({ key, draft }) => {
+          if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify(draft))
+        },
+        { key, draft },
+      )
+      await page.goto('/activity/')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (scope: Page | Locator, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      if (touch && !(await button(page, '匯出').isVisible())) await use(button(page, '更多工具'))
+      await use(button(page, '匯出'))
+      const exporter = page.getByRole('dialog', { name: '匯出 HTML', exact: true })
+      const links = exporter.locator('details.sigil-page-links')
+      await use(links.locator('summary'))
+      const search = links.getByRole('searchbox', { name: '搜尋頁面連結' })
+      const affected = links.getByRole('combobox', { name: '受影響裝置' })
+      const trigger = button(links, '預覽連結 查看課程')
+      const preview = page.getByRole('dialog', { name: '頁內連結預覽', exact: true })
+      const frame = preview.frameLocator('iframe')
+      const marker = frame.locator('[data-sigil-preview-current]')
+      const showTarget = button(preview, '查看目的地')
+      const back = button(preview, '返回連結清單')
+      const device = preview.getByRole('combobox', { name: '預覽裝置' })
+      const original = await page.evaluate((key) => localStorage.getItem(key), key)
+      await expect(button(links, '預覽連結 外部報名')).toHaveCount(0)
+      await search.fill('回到頁首')
+      await use(button(links, '預覽連結 回到頁首'))
+      await expect(marker).toHaveAttribute('data-sigil-id', 'top')
+      await expect
+        .poll(() =>
+          frame.locator('body').evaluate((body) => body.ownerDocument.scrollingElement?.scrollTop),
+        )
+        .toBeGreaterThan(0)
+      await use(showTarget)
+      await expect(preview.getByRole('status')).toContainText('目的地是頁首。')
+      await expect
+        .poll(() =>
+          frame.locator('body').evaluate((body) => body.ownerDocument.scrollingElement?.scrollTop),
+        )
+        .toBe(0)
+      await use(back)
+
+      await affected.selectOption('mobile')
+      await search.fill('查看課程')
+      await use(trigger)
+      await expect(device).toHaveValue('mobile')
+      await expect(marker).toHaveAttribute('data-sigil-id', 'link')
+      await use(showTarget)
+      await expect(preview.getByRole('status')).toHaveText('目前裝置的預覽看不到目的地。')
+      await device.selectOption('desktop')
+      await expect(marker).toHaveAttribute('data-sigil-id', 'target')
+      await expect(marker).toBeInViewport()
+      await expect(frame.locator('details[data-sigil-id="disclosure"]')).toHaveJSProperty(
+        'open',
+        true,
+      )
+      if (touch) {
+        await use(button(preview, '原始大小'))
+        await expect(button(preview, '原始大小')).toHaveAttribute('aria-pressed', 'true')
+        await expect
+          .poll(async () => (await preview.locator('iframe').boundingBox())?.width ?? 0)
+          .toBeGreaterThan(960)
+        const stage = preview.getByRole('region', { name: '頁面預覽', exact: true })
+        expect(await stage.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true)
+        await expect(marker).toBeInViewport()
+        await expect
+          .poll(() =>
+            frame
+              .locator('body')
+              .evaluate((body) => body.ownerDocument.scrollingElement?.scrollTop),
+          )
+          .toBeGreaterThan(250)
+      }
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('export-link-audit.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button(preview, '查看來源'))
+      await expect(marker).toHaveAttribute('data-sigil-id', 'link')
+      if (touch) await use(back)
+      else await page.keyboard.press('Escape')
+      await expect(preview).toBeHidden()
+      await expect(trigger).toBeFocused()
+      await expect(affected).toHaveValue('mobile')
+      await expect(search).toHaveValue('查看課程')
+
+      await search.fill('查看舊教材')
+      await use(button(links, '預覽連結 查看舊教材'))
+      await expect(preview.getByRole('status')).toContainText('找不到頁內目的地。')
+      await expect(showTarget).toBeDisabled()
+      await use(button(preview, '編輯連結'))
+      await expect(exporter).toBeHidden()
+      await expect(page.getByRole('textbox', { name: '連結網址', exact: true })).toHaveValue(
+        '#archived',
+      )
+      await use(button(page, '返回連結檢查'))
+      await expect(search).toHaveValue('查看舊教材')
+      await expect(affected).toHaveValue('mobile')
+      expect(await page.evaluate((key) => localStorage.getItem(key), key)).toBe(original)
+      expect(errors.filter((error) => !error.includes('allow-scripts'))).toEqual([])
+    })
+
     test('依裝置下載所有相符連結，並保留篩選進入畫布與整組修復', async ({ page }, info) => {
       if (touch) await page.setViewportSize({ width: 320, height: 812 })
       const errors = await prepareDemo(page)
@@ -2984,6 +3148,175 @@ test('從工程示例開啟工作坊，直接在畫布以快捷鍵存檔並重�
   expect(errors).toEqual([])
 })
 
+test('重新整理活動頁可接續尚未存檔的畫布文字，存檔後清除本分頁暫存', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/activity/')
+  const heading = canvas(page).getByRole('heading', { level: 1 })
+  const box = (await heading.boundingBox())!
+  await page.mouse.dblclick(box.x + box.width / 2, box.y + box.height / 2)
+  const field = canvas(page).getByRole('textbox', { name: '活動標題', exact: true })
+  await expect(field).toBeFocused()
+  const title = '尚未完成畫布編輯的活動標題'
+  await page.keyboard.insertText(title)
+  await expect(field).toHaveText(title)
+  const reload = () => {
+    page.once('dialog', (prompt) => prompt.accept())
+    return page.reload()
+  }
+  const stored = () => page.evaluate(() => localStorage.getItem('sigil-demo-activity-v1'))
+  await reload()
+  await expect(page.locator('#draft-recovery-message')).toHaveText('已接續此分頁的未儲存修改。')
+  await expect(heading).toHaveText(title)
+  await expect(page.locator('.sigil-status-dirty')).toHaveText('未儲存')
+  expect(await stored()).toBeNull()
+  const save = page.getByRole('button', { name: '存檔', exact: true })
+  await save.click()
+  await expect(save).toBeDisabled()
+  await expect(page.locator('#draft-recovery-feedback')).toBeHidden()
+  expect(await stored()).toContain(title)
+  await page.reload()
+  await expect(heading).toHaveText(title)
+  await expect(page.locator('#draft-recovery-feedback')).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test('暫存活動頁未儲存的裝置照片，縮到 320 px 後重新整理仍可接續', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/activity/')
+  const photo = canvas(page).getByRole('img')
+  await page.mouse.click(...(await coverCenter(page)))
+  await page
+    .getByRole('toolbar', { name: '元件操作' })
+    .getByRole('button', { name: '更換圖片', exact: true })
+    .click()
+  await choosePhotoFile(page, photoFile)
+  await expect(photo).toHaveJSProperty('naturalWidth', 3)
+  const src = (await photo.getAttribute('src'))!
+  const menu = page.locator('.host-options')
+  await menu.locator('summary').click()
+  await menu.getByRole('button', { name: '暫存目前修改', exact: true }).click()
+  await expect(menu.getByRole('status').filter({ hasText: '已暫存於此分頁。' })).toBeVisible()
+  const stored = () => page.evaluate(() => localStorage.getItem('sigil-demo-activity-v1'))
+  expect(await stored()).toBeNull()
+  await page.setViewportSize({ width: 320, height: 740 })
+  page.once('dialog', (prompt) => prompt.accept())
+  await page.reload()
+  await expect(page.locator('#draft-recovery-feedback')).toBeVisible()
+  await expect(photo).toHaveAttribute('src', src)
+  await expect(photo).toHaveJSProperty('naturalHeight', 2)
+  expect(await stored()).toBeNull()
+  if (info.project.name === 'chromium') {
+    await page.screenshot({ path: info.outputPath('activity-recovery-320.png') })
+  }
+  expect(errors).toEqual([])
+})
+
+test('接續分頁暫存遇到他頁更新時保留原稿，並可另存副本', async ({ page, context }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto('/activity/')
+  const original = '已儲存的工作坊原稿'
+  const pending = '本分頁暫存的報名修改'
+  const otherTitle = '其他分頁已儲存的標題'
+  const copyTitle = '由分頁暫存建立的副本'
+  const save = page.getByRole('button', { name: '存檔', exact: true })
+  await editTitle(page, original)
+  await save.click()
+  await expect(page.locator('#workspace-title')).toHaveText(original)
+  await editTitle(page, pending)
+  const menu = page.locator('.host-options')
+  await menu.locator('summary').click()
+  await expect(menu.getByRole('status').filter({ hasText: '已暫存於此分頁。' })).toBeVisible()
+  const other = await context.newPage()
+  try {
+    await other.setViewportSize({ width: 1440, height: 900 })
+    await other.goto(page.url())
+    await expect(canvas(other).getByRole('heading', { level: 1 })).toHaveText(original)
+    await editTitle(other, otherTitle)
+    await other.getByRole('button', { name: '存檔', exact: true }).click()
+    await expect(other.locator('#workspace-title')).toHaveText(otherTitle)
+  } finally {
+    await other.close()
+  }
+  const stored = () => page.evaluate(() => localStorage.getItem('sigil-demo-activity-v1'))
+  const latest = await stored()
+  expect(latest).toContain(otherTitle)
+  page.once('dialog', (prompt) => prompt.accept())
+  await page.reload()
+  await expect(canvas(page).getByRole('heading', { level: 1 })).toHaveText(pending)
+  await expect(page.locator('#page-status')).toContainText('已儲存版本已變更')
+  const savedVersion = page.getByRole('link', { name: '開啟已儲存版本（新分頁）', exact: true })
+  const [opened] = await Promise.all([context.waitForEvent('page'), savedVersion.click()])
+  try {
+    await expect(canvas(opened).getByRole('heading', { level: 1 })).toHaveText(otherTitle)
+    await expect(opened.locator('#draft-recovery-feedback')).toBeHidden()
+  } finally {
+    await opened.close()
+  }
+  await save.click()
+  await expect(page.locator('#page-status')).toContainText('本機草稿已變更')
+  expect(await stored()).toBe(latest)
+  await page.getByRole('button', { name: '另存目前修改', exact: true }).click()
+  const copy = page.getByRole('dialog', { name: '另存副本', exact: true })
+  await copy.getByRole('textbox', { name: '副本名稱' }).fill(copyTitle)
+  await copy.getByRole('button', { name: '儲存副本', exact: true }).click()
+  await expect(copy.getByRole('link', { name: '開啟副本（新分頁）' })).toBeVisible()
+  expect(
+    await page.evaluate(
+      (name) => localStorage.getItem('sigil-demo-activity-page-v1:' + name),
+      copyTitle,
+    ),
+  ).toContain(pending)
+  expect(await stored()).toBe(latest)
+  expect(errors).toEqual([])
+})
+
+test('分頁暫存遇到容量限制時保留上次內容，重試後可接續最新修改', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 900 })
+  const key = 'sigil-demo-activity-recovery-v1:sigil-demo-activity-v1'
+  await page.addInitScript((checkpointKey) => {
+    const write = Storage.prototype.setItem
+    Storage.prototype.setItem = function (name, value) {
+      if (
+        this === sessionStorage &&
+        name === checkpointKey &&
+        this.getItem('test-recovery-full') === '1'
+      )
+        throw new DOMException('Recovery storage full', 'QuotaExceededError')
+      write.call(this, name, value)
+    }
+  }, key)
+  await page.goto('/activity/')
+  await editTitle(page, '第一次成功暫存的標題')
+  const menu = page.locator('.host-options')
+  const summary = menu.locator('summary')
+  const status = menu.locator('#draft-checkpoint-status')
+  await summary.click()
+  await expect(status).toHaveText('已暫存於此分頁。')
+  const read = () => page.evaluate((name) => sessionStorage.getItem(name), key)
+  const first = await read()
+  expect(first).toContain('第一次成功暫存的標題')
+  await page.evaluate(() => sessionStorage.setItem('test-recovery-full', '1'))
+  await summary.click()
+  const latest = '暫存失敗後重新嘗試的標題'
+  await editTitle(page, latest)
+  await summary.click()
+  await expect(status).toHaveText('無法暫存目前修改。請存檔或下載備份。')
+  expect(await read()).toBe(first)
+  await page.evaluate(() => sessionStorage.removeItem('test-recovery-full'))
+  await menu.getByRole('button', { name: '暫存目前修改', exact: true }).click()
+  await expect(status).toHaveText('已暫存於此分頁。')
+  expect(await read()).toContain(latest)
+  page.once('dialog', (prompt) => prompt.accept())
+  await page.reload()
+  await expect(canvas(page).getByRole('heading', { level: 1 })).toHaveText(latest)
+  await expect(page.locator('#draft-recovery-feedback')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 for (const unavailable of ['拒絕存取', '草稿格式損壞'] as const) {
   test(`本機${unavailable}仍可編輯和匯出，並保留已有資料`, async ({ page, browser }, testInfo) => {
     const key = 'sigil-demo-activity-v1'
@@ -4177,6 +4510,67 @@ test.describe('本機活動頁觸控', () => {
     })
   })
 
+  test('手機從設定暫看畫布再回到原欄位，保留選取與原抽屜入口', async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 320, height: 760 })
+    await page.goto('/activity/')
+    const opener = page.getByRole('button', { name: '圖層／設定', exact: true })
+    await opener.tap()
+    const drawer = page.locator('[data-compact-panel="settings"]')
+    const info = await activityLayer(page, ['活動頁'], '活動資訊')
+    await info.tap()
+    const style = drawer.getByRole('tab', { name: '樣式', exact: true })
+    await style.press('Enter')
+    const styleSearch = drawer.getByRole('searchbox', { name: '尋找樣式欄位', exact: true })
+    await styleSearch.fill('border-radius')
+    await styleSearch.press('Enter')
+    const radius = drawer.locator('[data-style-property="border-radius"]')
+    await expect(radius).toBeFocused()
+    const styleScroll = drawer.locator('.sigil-inspector-body')
+    const savedTop = await styleScroll.evaluate((el) => el.scrollTop)
+    expect(savedTop).toBeGreaterThan(0)
+    const peek = drawer.getByRole('button', { name: '看畫布', exact: true })
+    const resume = page.getByRole('button', { name: '繼續編輯', exact: true })
+    const selected = canvas(page).locator('#event-info')
+    await peek.tap()
+    await expect(drawer).toHaveAttribute('data-open', 'false')
+    await expect(drawer).toBeHidden()
+    await expect(selected).toHaveAttribute('data-sigil-selected', '1')
+    await expect(selected).toBeInViewport()
+    await expect(resume).toBeFocused()
+    if (testInfo.project.name === 'chromium')
+      await page.screenshot({
+        path: testInfo.outputPath('studio-settings-peek.png'),
+        animations: 'disabled',
+      })
+    await resume.press('Enter')
+    await expect(radius).toBeFocused()
+    expect(
+      Math.abs((await styleScroll.evaluate((el) => el.scrollTop)) - savedTop),
+    ).toBeLessThanOrEqual(1)
+    await peek.tap()
+    await resume.tap()
+    await expect(peek).toBeFocused()
+    expect(
+      Math.abs((await styleScroll.evaluate((el) => el.scrollTop)) - savedTop),
+    ).toBeLessThanOrEqual(1)
+    await expect(style).toHaveAttribute('aria-selected', 'true')
+    await page.keyboard.press('Escape')
+    await expect(drawer).toHaveAttribute('data-open', 'false')
+    await expect(opener).toBeFocused()
+    await expect(page.getByRole('button', { name: '存檔', exact: true })).toBeDisabled()
+
+    await opener.tap()
+    await info.tap()
+    await peek.tap()
+    const nextHeading = canvas(page).getByRole('heading', { name: '參加前的小提醒', exact: true })
+    await nextHeading.scrollIntoViewIfNeeded()
+    const box = (await nextHeading.boundingBox())!
+    await page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+    await expect(nextHeading).toHaveAttribute('data-sigil-selected', '1')
+    await expect(resume).toBeHidden()
+    await expect(page.getByRole('button', { name: '編輯 常見問題標題', exact: true })).toBeVisible()
+  })
+
   test('手機格線項目可觸控讓標題橫跨整列，並還原繼承', async ({ page }, testInfo) => {
     await page.goto('/activity/')
     const info = canvas(page).locator('#event-info')
@@ -4408,8 +4802,10 @@ test.describe('本機活動頁觸控', () => {
     await settings.getByRole('textbox', { name: '類別名稱', exact: true }).fill('workshop-hero')
     await settings.getByRole('button', { name: '套用類別', exact: true }).tap()
     await expect(hero).toHaveClass('workshop-hero')
-    await settings.getByText('重用本頁類別', { exact: true }).tap()
-    await settings
+    await settings.getByRole('button', { name: '檢查類別 workshop-hero', exact: true }).tap()
+    const classDetails = settings.getByRole('region', { name: 'workshop-hero', exact: true })
+    await expect(classDetails.getByRole('status')).toHaveText('1 個元件')
+    await classDetails
       .getByRole('button', { name: '查找使用類別 workshop-hero 的圖層', exact: true })
       .tap()
     const classSearch = settings.getByRole('searchbox', { name: '搜尋圖層', exact: true })
@@ -4417,7 +4813,11 @@ test.describe('本機活動頁觸控', () => {
     await expect(classSearch).toHaveValue('class:workshop-hero')
     await expect(settings.locator('[data-layer-result="activity-hero"]')).toBeVisible()
     await expect(hero).toHaveAttribute('data-sigil-selected', '1')
-    await settings.getByRole('button', { name: '元件設定', exact: true }).tap()
+    await settings.getByRole('button', { name: '返回 CSS 類別', exact: true }).tap()
+    await expect(classDetails).toBeVisible()
+    await expect(
+      classDetails.getByRole('button', { name: '查找使用類別 workshop-hero 的圖層', exact: true }),
+    ).toBeFocused()
     await trigger.tap()
     await dialog.getByRole('button', { name: '關閉', exact: true }).tap()
     await expect(trigger).toBeFocused()

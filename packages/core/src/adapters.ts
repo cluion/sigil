@@ -1,4 +1,4 @@
-import type { ComponentNode, SigilDoc } from './model/types.js'
+import type { ComponentNode, ResponsiveDevice, SigilDoc } from './model/types.js'
 
 /**
  * ProjectStore — 頁面文件存取
@@ -15,6 +15,13 @@ export interface LinkPage {
   sections?: readonly { anchor: string; title: string }[]
   /** Optional read-only snapshot for the editor's destination preview. */
   loadPreview?(signal: AbortSignal): SigilDoc | null | Promise<SigilDoc | null>
+  /** Open the authoring page represented by the preview. Return a message to keep the preview open. */
+  openEditor?(request: {
+    snapshot: SigilDoc
+    componentId?: string
+    device: ResponsiveDevice
+    signal: AbortSignal
+  }): boolean | string | Promise<boolean | string>
 }
 
 export interface PageLinkCatalog {
@@ -30,6 +37,8 @@ export interface AssetItem {
   name?: string
   mimeType?: string
   thumbUrl?: string
+  /** Original file size in bytes, when known to the store. */
+  size?: number
   /** Original image dimensions in pixels, when known to the store. */
   width?: number
   height?: number
@@ -62,6 +71,8 @@ export interface TemplateDef {
   label: string
   /** 面板分類，預設「範本」 */
   category?: string
+  /** Author-facing guidance shown in the template library. */
+  usageNote?: string
   icon?: string
   /** 預存子樹 */
   node: ComponentNode

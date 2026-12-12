@@ -10,6 +10,7 @@ import type {
 import { findNode, type ComponentNode } from '@cluion/sigil-core'
 import { createComponentHeading } from './component-heading.js'
 import type { CanvasHandle } from './canvas.js'
+import { mountQuickStylePanel } from './quick-style-panel.js'
 import { createListFields } from './list-fields.js'
 import { createSelectOptionsButton } from './select-option-editor.js'
 import { createFormSubmissionButton } from './form-submission-settings.js'
@@ -37,7 +38,8 @@ import {
   preserveBoxSpacingFocus,
 } from './box-spacing-field.js'
 import { createAnchorField } from './anchor-field.js'
-import { createComponentClassesField } from './component-classes-field.js'
+import { createComponentClassesField, type ClassUsageOrigin } from './component-classes-field.js'
+import { createContentFieldFinder } from './content-field-finder.js'
 import { createGridColumns, supportsGridColumns } from './grid-columns.js'
 import { createGridItem } from './grid-item.js'
 import { createFlexWrapField } from './flex-wrap-field.js'
@@ -77,8 +79,14 @@ import {
   type StyleSearchField,
   type StyleSearchPreferences,
 } from './style-search.js'
-import type { DeclarationComparisonSession } from './device-declaration-comparison.js'
-import { mountDeviceStyleDeclarations } from './device-style-declarations.js'
+import type {
+  DeclarationComparisonLaunch,
+  DeclarationComparisonSession,
+} from './device-declaration-comparison.js'
+import {
+  mountDeviceStyleDeclarations,
+  type StyleDeclarationSearchOrigin,
+} from './device-style-declarations.js'
 import {
   decorateStyleControl,
   deviceLabel,
@@ -96,8 +104,10 @@ export interface PropsPanelOptions {
   preparePageImageLocation?: PreparePageImageLocation
   /** 同一引擎的編輯畫布，供預覽批次變更或直接刷樣式。 */
   canvasFrame?: HTMLIFrameElement
+  canvasStyleTools?: CanvasHandle['styleTools']
   previewForm?: CanvasHandle['previewForm']
   previewInteractionFeedback?: CanvasHandle['previewInteractionFeedback']
+  onInspectComponentFocus?: (id: string) => boolean
   acceptsStyleDeclaration?(property: string, value: string): boolean
   /** 開始刷樣式前暫時收起面板，可回傳在確認或取消後還原面板的函式。 */
   prepareStyleBrush?: PrepareStyleBrush
@@ -120,7 +130,8 @@ export interface PropsPanelOptions {
   linkTargetViewport?: LinkTargetViewport
   linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
-  onFindClassUsage?: (name: string) => boolean
+  onFindClassUsage?: (name: string, origin: ClassUsageOrigin) => boolean
+  onFindStyleUsage?: (origin: StyleDeclarationSearchOrigin) => boolean
   onEditDocumentStylesheets?: (trigger: HTMLElement, className?: string) => boolean
   onRenameClass?: (trigger: HTMLElement, className: string) => boolean
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
@@ -162,7 +173,14 @@ export interface PropsPanelHandle {
   addAlbumPhotos?: (trigger?: HTMLElement) => void
   /** Reveal a CSS property in the currently displayed device styles. */
   revealStyleField?: (property: string) => void
-  openDeclarationComparison?: (trigger: HTMLButtonElement) => void
+  openContentFinder?: () => boolean
+  revealClasses?: (id: string) => HTMLInputElement | undefined
+  openStyleUsageOrigin?(origin: StyleDeclarationSearchOrigin): boolean
+  openDeclarationComparison?(trigger: HTMLButtonElement): void
+  openDeclarationComparison?(
+    trigger: HTMLButtonElement,
+    launch: DeclarationComparisonLaunch,
+  ): boolean | void
   revealDeviceVisibility?: () => void
   destroy(): void
 }
@@ -177,6 +195,7 @@ export function createPropsPanel(
   const title = document.createElement('h3')
   title.style.overflowWrap = 'anywhere'
   const heading = createComponentHeading(title, engine, opts, true)
+  const contentFieldFinder = createContentFieldFinder(container.ownerDocument, opts?.i18n)
 
   let form: PropFormHandle | undefined
   let imageFields: ReturnType<typeof createImageFields> | undefined
@@ -184,14 +203,14 @@ export function createPropsPanel(
   const imageReplacement = createImageReplacement(engine, opts, () => device)
   const figureCaption = createFigureCaptionField(engine, opts)
   const albumActions = createAlbumPhotoActions(engine, container, opts)
-  const list = createListFields(engine, opts)
+  const list = createListFields(engine, { ...opts, getDevice: () => device })
   const faqTools = createFAQTools(engine, container, opts)
   let faq: ReturnType<typeof createFAQFields>
   let format: ReturnType<typeof mountTextFormat>
   let disposeText: (() => void) | undefined
   let framing: ReturnType<typeof createImageFraming> | undefined
   let styles: ReturnType<typeof appendStyleField> | undefined
-  const expandedSpacing = new Set<string>()
+  const expandedSpacing = new Set<string>(['quick-style-closed'])
   const styleSearchPreferences = createStyleSearchPreferences(
     container.ownerDocument.defaultView,
     opts?.styleFieldPinStorageKey,
@@ -212,10 +231,12 @@ export function createPropsPanel(
       findUses: opts?.onFindClassUsage,
       editCss: opts?.onEditDocumentStylesheets,
       renameClass: opts?.onRenameClass,
+      canvas: opts?.canvasFrame && { frame: opts.canvasFrame, getDevice: () => device },
     },
   )
 
   function render(keepMedia = false): void {
+    const restoreFinderFocus = contentFieldFinder.hasFocus()
     const refocusCaption = figureCaption.preserveFocus()
     const refocusFAQ = faqTools.review.preserveFocus(container)
     const refocusStyle =
@@ -268,6 +289,7 @@ export function createPropsPanel(
     const root = engine.getTree()
     styleSearchPreferences.updateTarget(root.id, id)
     const node = id ? findNode(root, id) : null
+    if (!node) contentFieldFinder.detach()
     figureCaption.bind(node)
     albumActions.bind(node)
     container.replaceChildren()
@@ -319,7 +341,13 @@ export function createPropsPanel(
       link = createLinkFields(engine, node, opts)
       container.append(link.el)
     }
-    focusRing = createKeyboardFocusRingField(engine, node, container.ownerDocument, opts?.i18n)
+    focusRing = createKeyboardFocusRingField(
+      engine,
+      node,
+      container.ownerDocument,
+      opts?.i18n,
+      opts?.onInspectComponentFocus,
+    )
     if (focusRing) container.append(focusRing.el)
     interaction = createInteractionFeedbackField(
       engine,
@@ -353,6 +381,18 @@ export function createPropsPanel(
       container.append(anchor.el)
     }
     form = appendShortcodePropsField(container, engine, node, opts, form)
+    contentFieldFinder.mount(
+      title,
+      JSON.stringify([root.id, node.id]),
+      Array.from(container.children).filter(
+        (element) =>
+          element !== title &&
+          element !== componentClasses.element &&
+          element !== anchor?.el &&
+          element !== framing?.el,
+      ),
+      restoreFinderFocus,
+    )
     if (node.id !== engine.getTree().id)
       gridControls.push(createGridItem(engine, node, device, opts?.i18n, opts?.richText))
     if (!richText && supportsGridColumns(node)) {
@@ -373,6 +413,7 @@ export function createPropsPanel(
     }
     styles = appendStyleField(
       container,
+      componentClasses.element,
       engine,
       node,
       device,
@@ -433,7 +474,11 @@ export function createPropsPanel(
     canAddAlbumPhotos: albumActions.canAdd,
     addAlbumPhotos: albumActions.addPhotos,
     revealStyleField: (property) => styles?.reveal(property),
-    openDeclarationComparison: (trigger) => styles?.openComparison(trigger),
+    openContentFinder: contentFieldFinder.open,
+    revealClasses: (id) => componentClasses.reveal(id),
+    openStyleUsageOrigin: (origin) => styles?.focusUsage(origin) ?? false,
+    openDeclarationComparison: (trigger: HTMLButtonElement, launch?: DeclarationComparisonLaunch) =>
+      styles?.openComparison(trigger, launch),
     revealDeviceVisibility: () => focusDeviceVisibility(container, device),
     setDevice(next) {
       if (device === next) return
@@ -441,6 +486,7 @@ export function createPropsPanel(
       render()
     },
     destroy() {
+      contentFieldFinder.detach()
       faqTools.destroy()
       componentClasses.destroy()
       list.destroy()
@@ -574,6 +620,7 @@ function appendShortcodePropsField(
  */
 function appendStyleField(
   container: HTMLElement,
+  classField: HTMLElement,
   engine: Engine,
   node: ComponentNode,
   device: ResponsiveDevice,
@@ -589,6 +636,18 @@ function appendStyleField(
     options ?? {}
   const events = new AbortController()
   const { signal } = events
+  if (options?.canvasStyleTools)
+    mountQuickStylePanel(
+      container,
+      engine,
+      node.id,
+      device,
+      options.canvasStyleTools,
+      expandedSpacing,
+      signal,
+      i18n,
+      { beforeFields: classField },
+    )
   const fields: ReturnType<typeof createBoxSpacingField>[] = []
   const refreshers: ((current: ComponentNode) => void)[] = []
   const heading = document.createElement('h4')
@@ -705,6 +764,7 @@ function appendStyleField(
     i18n,
     acceptsTypographyValue,
     options?.acceptsStyleDeclaration,
+    options?.canvasFrame,
   )
   container.append(typeFields.el)
   refreshers.push(typeFields.refresh)
@@ -800,6 +860,7 @@ function appendStyleField(
       i18n,
       canvasFrame: options?.canvasFrame,
       onReveal: onRevealDeclaration,
+      onFindUsage: options?.onFindStyleUsage,
       comparison: declarationComparison,
       acceptsStyleDeclaration: options?.acceptsStyleDeclaration,
     },
@@ -819,6 +880,7 @@ function appendStyleField(
   })
   return {
     reveal: declarations.reveal,
+    focusUsage: declarations.focusUsage,
     openComparison: declarations.openComparison,
     destroy() {
       events.abort()

@@ -69,6 +69,128 @@ function mountPreview(change: Partial<Options> = {}) {
   return { mount, trigger, preview, onInsert, onClose, handle, dialog, button }
 }
 describe('block preview dialog', () => {
+  it('filters live catalog choices without loading samples and restores focus when dismissed', () => {
+    const i18n = createI18n({ zh: {}, en: {} }, 'zh')
+    const block = { id: 'current', label: 'Hero', preview: vi.fn(() => sample) }
+    const stale = { id: 'removed', label: 'Deleted', preview: vi.fn(() => sample) }
+    const next = {
+      id: 'other',
+      label: '<b>Agenda</b>',
+      keywords: ['timeline'],
+      preview: vi.fn(() => sample),
+    }
+    const removed = new Set<string>()
+    const h = mountPreview({
+      i18n,
+      block,
+      browse: { results: [block, stale, next], sameNames: false },
+      isCurrent: (id) => !removed.has(id),
+    })
+    const jump = h.button('1 / 3')
+    jump.click()
+    const chooser = h.dialog.querySelector('dialog')!
+    expect(chooser.querySelector('b')).toBeNull()
+    expect(chooser.textContent).toContain('<b>Agenda</b>')
+    const search = chooser.querySelector('input')!
+    search.value = 'timeline'
+    search.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    i18n.setLocale('en')
+    expect(chooser.querySelector('h3')?.textContent).toBe('Switch preview block')
+    expect(chooser.querySelectorAll('[data-block-id]')).toHaveLength(1)
+    search.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }),
+    )
+    expect(chooser.open).toBe(true)
+    search.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+    )
+    expect(document.activeElement).toBe(jump)
+    expect(h.onClose).not.toHaveBeenCalled()
+    h.button('Compare blocks').click()
+    removed.add('removed')
+    h.handle.refreshPlacement?.()
+    expect(h.dialog.querySelector('[data-block-id="removed"]')).toBeNull()
+    expect(stale.preview).not.toHaveBeenCalled()
+    expect(next.preview).not.toHaveBeenCalled()
+    expect(block.preview).toHaveBeenCalledOnce()
+    h.dialog.querySelector<HTMLButtonElement>('[data-block-id="other"]')!.click()
+    expect(next.preview).toHaveBeenCalledOnce()
+    expect(h.dialog.querySelectorAll('iframe')).toHaveLength(2)
+    expect(h.onInsert).not.toHaveBeenCalled()
+    jump.click()
+    h.dialog.querySelector<HTMLButtonElement>('[data-block-id="other"]')!.click()
+    expect(h.dialog.querySelectorAll('iframe')).toHaveLength(1)
+    expect(h.button('Compare blocks').getAttribute('aria-pressed')).toBe('false')
+    jump.click()
+    h.handle.close()
+    expect(h.mount.querySelector('dialog')).toBeNull()
+    expect(h.onClose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps duplicate labels stable and returns to navigation if all comparisons disappear', () => {
+    const block = { id: 'spring', label: '海報', preview: () => sample }
+    const summer = { ...block, id: 'summer' }
+    const fall = { ...block, id: 'fall' }
+    let available = true
+    const h = mountPreview({
+      block,
+      browse: { results: [block, summer, fall], sameNames: false },
+      isCurrent: (id) => id === block.id || available,
+    })
+    const jump = h.button('1 / 3')
+    h.button('對照區塊').click()
+    const search = h.dialog.querySelector<HTMLInputElement>('dialog input')!
+    search.value = 'fall'
+    search.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    expect(h.dialog.querySelector('[data-block-id="fall"]')?.textContent).toContain('海報 · 3')
+    available = false
+    h.handle.refreshPlacement?.()
+    expect(h.dialog.querySelector('dialog')).toBeNull()
+    expect(document.activeElement).toBe(jump)
+    expect(h.dialog.querySelector('.sigil-block-preview-label strong')?.textContent).toBe(
+      '海報 · 1',
+    )
+    expect(block.label).toBe('海報')
+    expect(h.onInsert).not.toHaveBeenCalled()
+  })
+
+  it('keeps edited copy on both sides when block factories generate fresh node IDs', () => {
+    let serial = 0
+    const hero = {
+      id: 'hero',
+      label: '主視覺',
+      editableCopy: true,
+      preview: () => ({
+        ...sample,
+        children: [{ id: 'text-' + ++serial, type: 'text', content: 'Spring' }],
+      }),
+    }
+    const other = { id: 'other', label: '活動流程', preview: () => sample }
+    const h = mountPreview({ block: hero, browse: { results: [hero, other], sameNames: false } })
+    h.button('編輯插入文案').click()
+    const field = h.dialog.querySelector('textarea')!
+    field.value = 'Autumn'
+    field.dispatchEvent(new InputEvent('input', { bubbles: true }))
+    h.button('1 / 2').click()
+    h.dialog.querySelector<HTMLButtonElement>('[data-block-id="other"]')!.click()
+    h.button('對照區塊').click()
+    expect(h.dialog.querySelector('dialog')).toBeNull()
+    expect(vi.mocked(createBlockPreviewFrame).mock.calls.at(-1)![1].children?.[0]?.content).toBe(
+      'Autumn',
+    )
+    h.button('選用此區塊').click()
+    expect(h.dialog.querySelector('textarea')?.value).toBe('Autumn')
+    expect(h.onInsert).not.toHaveBeenCalled()
+    h.button('插入區塊').click()
+    expect(h.onInsert).toHaveBeenCalledWith(
+      hero.id,
+      undefined,
+      expect.objectContaining({
+        children: [expect.objectContaining({ content: 'Autumn' })],
+      }),
+    )
+  })
+
   it('keeps copy edits per template and only submits the editable text of the selected sample', () => {
     const template: ComponentNode = {
       ...sample,

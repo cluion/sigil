@@ -380,7 +380,13 @@ function workshopTemplates(): TemplateDef[] {
         'Late admission for the evening exhibition.',
         false,
       ),
-      { id: 'archive-photo', label: 'Archive cover', category: 'Archive', node: archivedPicture },
+      {
+        id: 'archive-photo',
+        label: 'Archive cover',
+        category: 'Archive',
+        ...(query.has('template-notes') && { usageNote: 'Use for the orientation handoff.' }),
+        node: archivedPicture,
+      },
     ]
   }
   if (query.has('archived-picture')) {
@@ -437,9 +443,11 @@ const editor = createEditor({
   acceptsColorValue: query.has('plain-colors') ? (value) => !/^var\(/i.test(value) : undefined,
   acceptsTypographyValue: query.has('plain-font-sizes')
     ? (property, value) => property !== 'font-size' || /px$/i.test(value)
-    : query.has('limited-text-spacing')
-      ? (property, value) => property !== 'letter-spacing' || value !== '4px'
-      : undefined,
+    : query.has('relative-font-sizes')
+      ? (property, value) => property !== 'font-size' || /rem$/i.test(value)
+      : query.has('limited-text-spacing')
+        ? (property, value) => property !== 'letter-spacing' || value !== '4px'
+        : undefined,
   acceptsStyleDeclaration: query.has('no-justified-text')
     ? (property, value) => property !== 'text-align' || value !== 'justify'
     : query.has('limited-text-wrap')
@@ -461,6 +469,7 @@ const editor = createEditor({
         {
           id: 'illustration',
           name: 'Mountain illustration',
+          ...(query.has('media-file-size') && { size: 24 * 1024 }),
           url: query.has('remote-replacement')
             ? 'https://placehold.co/sigil-replacement-candidate.svg'
             : illustration,
@@ -472,6 +481,7 @@ const editor = createEditor({
                 name: 'Printmaking photo',
                 url: artwork,
                 ...(query.has('media-sorting') && { width: 1200, height: 800 }),
+                ...(query.has('media-file-size') && { size: 768 * 1024 }),
               },
             ]
           : []),
@@ -483,6 +493,7 @@ const editor = createEditor({
                 url: illustration + '#proof-10',
                 width: 2048,
                 height: 300,
+                ...(query.has('media-file-size') && { size: 1536 * 1024 }),
               },
               {
                 id: 'proof-2',
@@ -490,6 +501,7 @@ const editor = createEditor({
                 url: illustration + '#proof-2',
                 width: 1200,
                 height: 1600,
+                ...(query.has('media-file-size') && { size: 40 * 1024 }),
               },
               {
                 id: 'proof-archive',

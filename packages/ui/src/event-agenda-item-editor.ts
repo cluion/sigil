@@ -7,6 +7,7 @@ import {
 } from '@cluion/sigil-core'
 import { isOpaqueComponent } from './component-name.js'
 import {
+  canEditEventAgendaItem,
   createEventAgendaFields,
   eventAgendaText,
   isEventAgendaList,
@@ -15,7 +16,6 @@ import {
   type SessionDraft,
 } from './event-agenda-fields.js'
 import { uiText } from './i18n.js'
-import { attribute } from './link-destination.js'
 import { readNativeList } from './native-list.js'
 
 type RichText = Pick<RichTextResolver, 'supports'>
@@ -94,17 +94,7 @@ export function createEventAgendaItemEditor(opts: Options) {
     const item = list.children?.find((child) => child.id === node.id)
     const current = item && readEventAgendaItem(item)
     if (!item || !current) return
-    const { time, title, details, description } = current
-    const editable = [item, time, title, details, description].every(
-      (part) =>
-        !part ||
-        (!part.locked &&
-          !part.hidden &&
-          attribute(part, 'hidden') === undefined &&
-          attribute(part, 'inert') === undefined &&
-          attribute(part, 'aria-hidden')?.trim().toLowerCase() !== 'true' &&
-          !isOpaqueComponent(part, { richText })),
-    )
+    const editable = canEditEventAgendaItem(item, current, richText)
     if (engine.getTree() === root && engine.getSelection() === node.id) {
       return { root, item, parts: current, editable }
     }

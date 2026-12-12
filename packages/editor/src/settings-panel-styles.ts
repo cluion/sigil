@@ -63,6 +63,19 @@ export const settingsPanelStyles = `
   flex-basis:auto;block-size:auto;max-block-size:clamp(10rem,82%,42rem);
 }
 .sigil-sdk-settings .sigil-layer-views {display:flex;flex-wrap:wrap;gap:4px;padding:6px;}
+.sigil-sdk-panels:not([data-compact]) .sigil-layer-views {
+  display:grid;grid-template-columns:1fr 1.45fr 1fr;
+  gap:0;padding:0;border-block-end:1px solid var(--chrome-line);
+}
+.sigil-sdk-panels:not([data-compact]) .sigil-layer-views > :is([data-layer-view],.sigil-layer-rename-picker) {
+  min-inline-size:0;padding-inline:4px;border:0;border-radius:0;text-wrap:balance;
+}
+.sigil-sdk-panels:not([data-compact]) .sigil-layer-views > [aria-pressed=true] {
+  box-shadow:inset 0 -2px currentColor;
+}
+.sigil-sdk-panels:not([data-compact]) .sigil-layer-search-disclosure {
+  min-block-size:var(--layer-search-control-size);
+}
 .sigil-sdk-settings .sigil-layer-row {
   min-block-size:32px;min-inline-size:0;gap:4px;padding-inline-end:4px;
 }

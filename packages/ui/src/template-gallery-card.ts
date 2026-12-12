@@ -63,8 +63,8 @@ ${templateCategoryFilterStyles}
 .sigil-gallery-description .sigil-gallery-detail,.sigil-gallery-description .sigil-gallery-category {
   color:var(--gallery-muted);font:inherit;font-size:12px;line-height:1.5;
 }
-.sigil-gallery-description .sigil-gallery-match {font-size:12px;line-height:1.5;}
-.sigil-gallery-match mark {
+.sigil-gallery-description :is(.sigil-gallery-match,.sigil-gallery-note) {font-size:12px;line-height:1.5;}
+:is(.sigil-gallery-match,.sigil-gallery-note) mark {
   background:var(--library-active,var(--sigil-color-accent-soft,#eef2ff));color:inherit;font-weight:650;
 }
 .sigil-gallery-description > .sigil-gallery-accessible {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);}
@@ -89,6 +89,7 @@ export function renderGalleryCard(
     identity?: { parts: readonly string[]; text: string }
     queryTerms: readonly string[]
     content: readonly string[]
+    usageNote?: string
   },
 ): string | undefined {
   const doc = item.ownerDocument
@@ -147,6 +148,17 @@ export function renderGalleryCard(
   add('sigil-gallery-title', fullPhotoTitle)
   add('sigil-gallery-detail', detail)
   add('sigil-gallery-detail', image?.alt)
+  const usageNote = options?.usageNote?.trim()
+  if (usageNote) {
+    const terms = options?.queryTerms ?? []
+    const match = terms.length ? contentSearchExcerpt([usageNote], terms) : undefined
+    if (match) {
+      const line = span('sigil-gallery-note')
+      highlightSearchText(line, match.text, [...terms])
+      description.append(line)
+      shown.add(usageNote)
+    } else add('sigil-gallery-note', usageNote)
+  }
   add('sigil-gallery-category', category)
   if (options?.queryTerms.length) {
     const visible = normalizeSearchText([...shown].join(' '))

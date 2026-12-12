@@ -53,6 +53,7 @@ beforeEach(() => {
         readHeading: vi.fn(() => undefined),
         readSearchComponent: vi.fn(() => undefined),
         hasHiddenStyle: vi.fn(() => false),
+        readComputedHidingStyle: vi.fn(() => undefined),
         setComparedStyles: vi.fn(),
         readWrappingStyle: vi.fn(() => undefined),
         readTypography: vi.fn(() => undefined),

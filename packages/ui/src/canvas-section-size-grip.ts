@@ -3,7 +3,11 @@ import {
   createTextValueField,
   type AppearanceControlsOptions,
 } from './canvas-appearance-controls.js'
-import { canvasAncestors, measureCanvasOverlay } from './canvas-overlay-geometry.js'
+import {
+  canvasAncestors,
+  measureCanvasOverlay,
+  positionTextControls,
+} from './canvas-overlay-geometry.js'
 import type { SectionAlignment } from './canvas-section-size-draft.js'
 import { uiText } from './i18n.js'
 import { watchDrag } from './pointer-drag.js'
@@ -22,6 +26,12 @@ const styles = `
 .sigil-section-size-grip:is([data-edge=left],[data-edge=right]) span::before {width:6px;height:10px;border:0;border-inline:1px solid currentColor;}
 .sigil-section-size-grip:is(:hover,[data-dragging],:focus-visible) span {background:#4338ca;color:#fff;}
 .sigil-section-size-grip:focus-visible {outline:2px solid #4338ca;outline-offset:-3px;border-radius:6px;}
+.sigil-font-size-grip {cursor:ew-resize;}
+.sigil-font-size-grip span {gap:9px;padding:5px 9px;border-radius:7px;font-variant-numeric:tabular-nums;
+  box-shadow:0 0 0 2px #ffffffdf,0 2px 8px #17203329;}
+.sigil-font-size-grip span::before,.sigil-font-size-grip span::after {
+  content:'';width:5px;height:5px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(135deg);}
+.sigil-font-size-grip span::after {transform:rotate(-45deg);}
 `
 
 const gripLabels = {
@@ -69,7 +79,7 @@ export function createCanvasSectionSizeField(
 ) {
   const field = createTextValueField(doc, onInput)
   field.focusTarget.id = 'sigil-section-size-' + createId()
-  const grip = createSectionSizeGrip({
+  const grip = createCanvasSizeGrip({
     ...options,
     property,
     input: field.focusTarget,
@@ -100,16 +110,18 @@ export function createCanvasSectionSizeField(
   }
 }
 
-function createSectionSizeGrip(options: {
+export function createCanvasSizeGrip(options: {
   container: HTMLElement
   iframe: HTMLIFrameElement
   target: HTMLElement
-  property: SectionSize
+  property: SectionSize | 'font-size'
   alignment?(): SectionAlignment | undefined
   input: HTMLElement
   read(): string
   write(value: string): void
+  captureDraft?(): () => void
   accepts(value: string): boolean
+  onRejected?(): void
   valid(): boolean
   onClose(): void
 }) {
@@ -125,6 +137,11 @@ function createSectionSizeGrip(options: {
   const grip = doc.createElement('button')
   grip.type = 'button'
   grip.className = 'sigil-section-size-grip'
+  const font = options.property === 'font-size'
+  if (font) {
+    grip.classList.add('sigil-font-size-grip')
+    grip.setAttribute('aria-keyshortcuts', 'ArrowLeft ArrowRight Shift+ArrowLeft Shift+ArrowRight')
+  }
   grip.hidden = true
   grip.setAttribute('aria-controls', input.id)
   const value = doc.createElement('span')
@@ -143,7 +160,8 @@ function createSectionSizeGrip(options: {
         size: number
         edge: Edge
         scale: number
-        previous: string
+        moved: boolean
+        restore(): void
         unwatch(): void
       }
     | undefined
@@ -152,14 +170,21 @@ function createSectionSizeGrip(options: {
     enabled && options.valid()
       ? measureCanvasOverlay(container, iframe, target, outer, inner)
       : undefined
-  const horizontal = options.property === 'max-width'
+  const horizontal = font || options.property === 'max-width'
   const axis = horizontal ? 'x' : 'y'
   const size = (style: CSSStyleDeclaration) =>
-    Number.parseFloat(horizontal ? style.width : style.height)
+    Number.parseFloat(font ? style.fontSize : horizontal ? style.width : style.height)
   const anchor = (style: CSSStyleDeclaration) =>
-    horizontal
+    horizontal && !font
       ? widthAnchor(target, style, options.alignment?.())
       : ({ edge: 'bottom', ratio: 1 } as const)
+
+  function positionFont(g: NonNullable<ReturnType<typeof measure>>) {
+    positionTextControls(grip, g, 112, !!drag)
+    const px = Number(size(g.content.style).toFixed(2))
+    const text = px + ' px'
+    if (value.textContent !== text) value.textContent = text
+  }
 
   function position() {
     const g = measure()
@@ -168,6 +193,7 @@ function createSectionSizeGrip(options: {
       grip.hidden = true
       return
     }
+    if (font) return positionFont(g)
     const { edge } = drag ?? anchor(g.content.style)
     const cross = horizontal ? 'y' : 'x'
     const start = horizontal ? 'left' : 'top'
@@ -222,16 +248,25 @@ function createSectionSizeGrip(options: {
   }
 
   function writePixels(px: number) {
-    const value = `${Math.max(0, Math.round(px))}px`
+    const value =
+      (font ? Math.max(1, Math.round(px * 100) / 100) : Math.max(0, Math.round(px))) + 'px'
     if (options.accepts(value)) write(value)
+    else options.onRejected?.()
   }
 
   function move(event: PointerEvent) {
     if (event.pointerId !== drag?.id || !enabled || !options.valid()) return
     const position = horizontal ? event.clientX : event.clientY
     const delta = Math.round((position - drag.origin) / drag.scale)
-    if (delta) writePixels(drag.size + delta)
-    else write(drag.previous)
+    if (delta) {
+      drag.moved = true
+      writePixels(drag.size + delta)
+    } else drag.restore()
+  }
+
+  function focusInput() {
+    input.focus({ preventScroll: true })
+    if (font && input instanceof win.HTMLInputElement) input.select()
   }
 
   function finish(restore: boolean) {
@@ -241,7 +276,7 @@ function createSectionSizeGrip(options: {
     held.unwatch()
     grip.removeAttribute('data-dragging')
     if (grip.hasPointerCapture?.(held.id)) grip.releasePointerCapture(held.id)
-    if (restore && options.valid()) write(held.previous)
+    if (restore && options.valid()) held.restore()
     schedule()
   }
 
@@ -257,20 +292,28 @@ function createSectionSizeGrip(options: {
       event.preventDefault()
       grip.focus({ preventScroll: true })
       const id = event.pointerId
+      const previous = options.read()
+      const restore = options.captureDraft?.() ?? (() => write(previous))
       drag = {
         id,
         origin: horizontal ? event.clientX : event.clientY,
-        size: baseline,
+        size: font ? Math.round(baseline) : baseline,
+        moved: false,
         edge,
-        scale: (g.frame[axis] * g.content[axis] * (edge === 'left' ? -1 : 1)) / ratio,
-        previous: options.read(),
+        // Font size is scrubbed in screen pixels, independent of canvas zoom.
+        scale: font ? 3 : (g.frame[axis] * g.content[axis] * (edge === 'left' ? -1 : 1)) / ratio,
+        restore() {
+          if (previous !== options.read() || (this.moved && options.captureDraft)) restore()
+        },
         unwatch: watchDrag(
           grip,
           move,
           (end) => {
             if (end.pointerId !== id) return
             move(end)
+            const tap = font && drag && !drag.moved
             finish(false)
+            if (tap && enabled && options.valid()) focusInput()
           },
           () => finish(true),
           id,
@@ -292,7 +335,7 @@ function createSectionSizeGrip(options: {
   grip.addEventListener(
     'click',
     (event) => {
-      if (event.detail === 0 && enabled) input.focus({ preventScroll: true })
+      if (event.detail === 0 && enabled) focusInput()
     },
     { signal },
   )
@@ -318,7 +361,7 @@ function createSectionSizeGrip(options: {
       if (!Number.isFinite(baseline)) return
       event.preventDefault()
       event.stopPropagation()
-      writePixels(baseline + direction * (event.shiftKey ? 10 : 1))
+      writePixels(baseline + direction * (event.shiftKey ? (font ? 4 : 10) : 1))
     },
     { signal },
   )
@@ -337,6 +380,8 @@ function createSectionSizeGrip(options: {
     refresh(available: boolean, label: string) {
       enabled = available
       grip.setAttribute('aria-label', label)
+      const description = input.getAttribute('aria-describedby')
+      if (description) grip.setAttribute('aria-describedby', description)
       grip.title = label
       if (!available && !drag) grip.hidden = true
       else schedule()

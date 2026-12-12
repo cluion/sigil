@@ -1,7 +1,9 @@
 import {
   findComponentPath,
   INTERACTION_FEEDBACK_ATTRIBUTE,
+  KEYBOARD_FOCUS_RING_ATTRIBUTE,
   isInteractionFeedback,
+  isKeyboardFocusRing,
   type ComponentNode,
   type Engine,
   type I18n,
@@ -9,6 +11,7 @@ import {
 } from '@cluion/sigil-core'
 import type { CanvasHandle } from './canvas.js'
 import { uiText } from './i18n.js'
+import { canInspectAuthoredFocus, supportsFocusRing } from './keyboard-focus-ring-field.js'
 import { attribute, attributeKey } from './link-destination.js'
 
 const copy = {
@@ -21,9 +24,11 @@ const copy = {
   rest: ['預設狀態', 'Resting'],
   hover: ['滑鼠移上', 'Hover'],
   pressed: ['按下', 'Pressed'],
+  focus: ['鍵盤焦點', 'Keyboard focus'],
 } as const
 
 const styles = `
+[data-interaction-for] .sigil-field[hidden] {display:none;}
 .sigil-interaction-select {display:block;position:relative;min-inline-size:0;}
 .sigil-interaction-select > select {
   appearance:none;display:block;inline-size:100%;min-block-size:44px;
@@ -65,18 +70,17 @@ export function createInteractionFeedbackField(
   preview?: CanvasHandle['previewInteractionFeedback'],
 ) {
   const tag = targetTag(node)
-  if (!tag) return
+  if (!tag && !(preview && supportsFocusRing(node))) return
   const el = doc.createElement('div')
   el.dataset.interactionFor = node.id
   const style = doc.createElement('style')
   style.textContent = styles
   el.append(style)
-  const preset = control('preset', 'title', [
-    'inherit',
-    'tone',
-    tag === 'button' ? 'lift' : 'underline',
-  ])
-  const sample = preview && control('preview', 'preview', ['rest', 'hover', 'pressed'])
+  const preset =
+    tag && control('preset', 'title', ['inherit', 'tone', tag === 'button' ? 'lift' : 'underline'])
+  const sample =
+    preview &&
+    control('preview', 'preview', tag ? ['rest', 'hover', 'pressed', 'focus'] : ['rest', 'focus'])
 
   function control(
     key: 'preset' | 'preview',
@@ -101,7 +105,7 @@ export function createInteractionFeedbackField(
     selectWrap.append(select)
     wrap.append(caption, selectWrap)
     el.append(wrap)
-    return { caption, select, options, label }
+    return { wrap, caption, select, options, label }
   }
 
   function currentPath() {
@@ -115,20 +119,34 @@ export function createInteractionFeedbackField(
   function sync() {
     const path = currentPath()
     const current = path.at(-1)
-    el.hidden =
-      targetTag(current) !== tag || (tag === 'a' && attribute(current, 'href') === undefined)
-    preset.select.disabled = el.hidden || path.some((part) => part.locked)
-    const value = attribute(current, INTERACTION_FEEDBACK_ATTRIBUTE)
-    preset.select.value =
-      value && preset.options.some((entry) => entry.id === value) ? value : 'inherit'
-    if (sample) {
-      sample.select.disabled =
-        el.hidden ||
-        preset.select.value === 'inherit' ||
-        (tag === 'button' && attribute(current, 'disabled') !== undefined) ||
-        attribute(current, 'aria-disabled')?.toLowerCase() === 'true'
-      if (sample.select.disabled) resetPreview()
+    const link = tag === 'a' && attribute(current, 'href') !== undefined
+    const offersPreset = !!tag && targetTag(current) === tag && (tag !== 'a' || link)
+    const disabled = attribute(current, 'disabled') !== undefined
+    const ariaDisabled = attribute(current, 'aria-disabled')?.toLowerCase() === 'true'
+    const value = offersPreset && attribute(current, INTERACTION_FEEDBACK_ATTRIBUTE)
+    const interactive =
+      !!preset &&
+      !!value &&
+      preset.options.some((entry) => entry.id === value && entry.id !== 'inherit')
+    if (preset) {
+      preset.wrap.hidden = !offersPreset
+      preset.select.disabled = !offersPreset || path.some((part) => part.locked)
+      preset.select.value = interactive ? value : 'inherit'
     }
+    if (sample) {
+      const pointer = interactive && !(disabled || ariaDisabled)
+      const focus =
+        !!current &&
+        canInspectAuthoredFocus(current) &&
+        (isKeyboardFocusRing(attribute(current, KEYBOARD_FOCUS_RING_ATTRIBUTE)) ||
+          (link && !ariaDisabled && value === 'underline'))
+      sample.wrap.hidden = !offersPreset && !focus
+      sample.select.disabled = !pointer && !focus
+      for (const { id, option } of sample.options)
+        option.disabled = id === 'focus' ? !focus : id !== 'rest' && !pointer
+      if (sample.select.selectedOptions[0]?.disabled || sample.select.disabled) resetPreview()
+    }
+    el.hidden = !offersPreset && (!sample || sample.wrap.hidden)
   }
   function refreshLocale() {
     const locale =
@@ -146,7 +164,7 @@ export function createInteractionFeedbackField(
       for (const { id, option } of field.options) option.textContent = t(id)
     }
   }
-  preset.select.addEventListener('change', () => {
+  preset?.select.addEventListener('change', () => {
     const value = preset.select.value
     sync()
     if (
@@ -168,7 +186,7 @@ export function createInteractionFeedbackField(
     if (
       sample.select.disabled ||
       el.closest('[hidden],[inert]') ||
-      (state !== 'hover' && state !== 'pressed') ||
+      (state !== 'hover' && state !== 'pressed' && state !== 'focus') ||
       !preview?.(node.id, state)
     )
       resetPreview()

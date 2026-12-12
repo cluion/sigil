@@ -15,7 +15,12 @@ import {
 } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
 import { createLayerRenameForm } from './layer-rename.js'
-import { createLayerDrag, type LayerDropTarget, type StartLayerMove } from './layer-drag.js'
+import {
+  createLayerDrag,
+  LAYER_EXPAND_DELAY,
+  type LayerDropTarget,
+  type StartLayerMove,
+} from './layer-drag.js'
 import { createLayerBatch, type LayerSelection } from './layer-batch.js'
 import { createLayerComparePicker } from './layer-compare-picker.js'
 import type { ColorPins } from './color-pins.js'
@@ -23,10 +28,13 @@ import type { LayerClipboard } from './layer-clipboard.js'
 import {
   createLayerSearch,
   layerDeviceSummary,
+  type LayerSearchOrigin,
+  type LayerStyleSearchOrigin,
   type LayerSearchViewport,
   type SavedLayerSearchCommand,
 } from './layer-search.js'
 import { createHeadingOutline, type HeadingOutlineReorderRequest } from './heading-outline.js'
+import type { LayerSearchReviewOptions } from './layer-search-review.js'
 import { findComponentPath } from './component-path.js'
 import {
   componentDisplayName,
@@ -46,6 +54,7 @@ import { figureCaptionHistoryChange } from './figure-caption-history.js'
 import type { AcceptsTypographyValue } from './typography.js'
 import type { StyleTransferSnapshot } from './style-transfer-targets.js'
 import type { FocusedLayerBranch } from './canvas-layer-branch.js'
+import type { CanvasLayerMatches } from './canvas-layer-matches.js'
 import { normalizeSearchText } from './search-excerpt.js'
 
 type InsertPatch = Extract<Patch, { type: 'insert' }>
@@ -71,9 +80,12 @@ export interface LayersPanelOptions {
   ariaLabel?: string
   /** 在圖層樹上方提供可搜尋整份文件的欄位。 */
   searchable?: boolean
+  /** Start with quick type filters and a collapsed advanced search on desktop. */
+  collapsibleFilters?: boolean
   /** Persist saved layer searches in the supplied document scope. */
   searchStorageKey?: string | false
   searchViewport?: LayerSearchViewport
+  searchReview?: LayerSearchReviewOptions
   /** 提供依文件順序瀏覽原生標題的檢視。 */
   headingOutline?: boolean
   /** 在標題大綱提供層級檢查入口。 */
@@ -91,6 +103,8 @@ export interface LayersPanelOptions {
   onPreviewLayer?: (id: string | null, options?: { keepScroll?: boolean }) => boolean | void
   /** Highlight a focused or hovered tree row on the canvas without revealing it. */
   onHighlightLayer?: (id: string | null) => void
+  /** Mirror the temporary search batch selection on the canvas. */
+  onPickLayerMatches?: (matches: CanvasLayerMatches | null) => void
   onFocusedBranch?: (branch: FocusedLayerBranch | null) => void
   /** 點選圖層或按 Enter、空白鍵確認選取後觸發。 */
   onActivate?: (id: string) => void
@@ -153,7 +167,9 @@ export function createLayersPanel(
   /** 顯示容器內的搜尋結果，保留原查詢與畫布選取。 */
   searchWithin: (id: string) => boolean
   /** Find an authored CSS class across the page while keeping the canvas selection. */
-  searchClass: (name: string) => boolean
+  searchClass: (name: string, origin?: LayerSearchOrigin) => boolean
+  /** Find a property declared on any device while keeping the canvas selection. */
+  searchStyleProperty: (property: string, origin?: LayerStyleSearchOrigin) => boolean
   /** Build palette entries for the current document's saved layer searches. */
   savedSearchCommands: () => readonly SavedLayerSearchCommand[]
   /** Find named layers from the workspace command palette. */
@@ -320,6 +336,54 @@ export function createLayersPanel(
   padding-inline-end:var(--layer-search-control-size);
 }
 .sigil-layer-search-disclosure {flex:none;min-inline-size:44px;min-block-size:44px;white-space:nowrap;}
+.sigil-layer-quick-kinds:not([hidden]) {
+  display:flex;flex:1 0 76px;gap:2px;align-items:center;
+}
+.sigil-layer-search-controls .sigil-layer-quick-kinds:not([hidden]) > button {
+  display:grid;place-items:center;flex:1;max-inline-size:42px;min-block-size:var(--layer-search-control-size);
+  background:transparent;border:1px solid transparent;border-radius:5px;padding:0;cursor:pointer;
+  color:var(--layer-muted,var(--sigil-color-muted,#475569));
+}
+.sigil-layer-quick-kinds svg {
+  width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;
+}
+.sigil-layer-search .sigil-layer-quick-kinds > button:is(:hover,:focus-visible,[aria-pressed=true]) {
+  background:var(--layer-tint,var(--sigil-color-accent-soft,#eef2ff));
+  color:var(--layer-focus,var(--sigil-color-accent-hover,#4338ca));
+}
+.sigil-layer-search .sigil-layer-quick-kinds > button[aria-pressed=true] {border-color:currentColor;}
+.sigil-layer-search .sigil-layer-quick-kinds > button:focus-visible {outline:2px solid currentColor;outline-offset:-2px;}
+.sigil-layer-search-controls .sigil-layer-quick-kinds:not([hidden]) ~ .sigil-layer-batch-toggle {
+  min-block-size:var(--layer-search-control-size);
+}
+@container sigil-layer-controls (width < 350px) {
+  .sigil-layer-search-controls:has(.sigil-layer-quick-kinds:not([hidden])) > .sigil-layer-search-field {
+    flex-basis:100%;
+  }
+}
+@container sigil-layer-controls (width < 205px) {
+  .sigil-layer-search .sigil-layer-quick-kinds:not([hidden]) ~ .sigil-btn {
+    padding-inline:3px;min-inline-size:32px;font-size:12px;
+  }
+  .sigil-layer-quick-kinds:not([hidden]) ~ .sigil-layer-search-disclosure::after {display:none;}
+}
+@container sigil-layer-controls (width < 170px) {
+  .sigil-layer-quick-kinds:not([hidden]):not(:focus-within) {display:none;}
+}
+@media(pointer:coarse) {
+  .sigil-layer-quick-kinds:not([hidden]) {flex-basis:136px;}
+  .sigil-layer-search-controls .sigil-layer-quick-kinds:not([hidden]) > button {max-inline-size:48px;}
+}
+.sigil-layer-search-source-actions:not([hidden]) {
+  display:flex;flex-wrap:wrap;gap:4px;grid-column:1/-1;margin-block-end:4px;
+}
+.sigil-layer-search-source-actions .sigil-btn:not([hidden]) {
+  min-block-size:44px;min-inline-size:44px;max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;
+}
+.sigil-layer-search-return {flex:1 1 auto;}
+.sigil-layer-search-source-actions .sigil-layer-style-value-filter[aria-pressed=true] {
+  border-color:currentColor;font-weight:600;
+}
 .sigil-layer-search-disclosure[hidden],.sigil-layer-search-options[hidden] {display:none;}
 .sigil-layer-search-disclosure[data-active-filters] {font-weight:700;color:var(--sigil-color-accent,#4338ca);}
 .sigil-layer-active-filters:not([hidden]) {display:flex;flex-wrap:wrap;gap:4px;grid-column:1/-1;}
@@ -329,8 +393,11 @@ export function createLayersPanel(
 }
 .sigil-layer-active-filters .sigil-btn:focus-visible {outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;}
 .sigil-layer-search-options {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--sigil-space-2,6px);min-inline-size:0;}
-.sigil-layer-search-reset-filters:not([hidden]) {
-  justify-self:start;min-block-size:var(--layer-search-control-size);max-inline-size:100%;
+.sigil-layer-search-syntax {margin:0;line-height:1.5;overflow-wrap:anywhere;}
+.sigil-layer-filter-actions {display:flex;flex-wrap:wrap;gap:6px;}
+.sigil-layer-search-declaration > code {color:inherit;font-weight:600;}
+.sigil-layer-filter-actions > button {
+  min-block-size:var(--layer-search-control-size);max-inline-size:100%;
   white-space:normal;text-align:start;overflow-wrap:anywhere;
 }
 .sigil-layer-search-filters {
@@ -426,6 +493,17 @@ export function createLayersPanel(
 }
 .sigil-layer-row[data-layer-drop] { position:relative; }
 .sigil-layer-row[data-layer-drop=inside] { outline:2px solid var(--sigil-color-accent,#4f46e5); outline-offset:-2px; }
+.sigil-layer-row[data-layer-expanding] [data-layer-action=toggle] {
+  color:var(--sigil-color-accent,#4f46e5); background:var(--sigil-color-accent-soft,#e0e7ff);
+}
+@media (prefers-reduced-motion:no-preference) {
+  @keyframes sigil-expand-layer { from { transform:scaleX(0); } to { transform:scaleX(1); } }
+  .sigil-layer-row[data-layer-expanding]::after {
+    content:""; position:absolute; inset:auto 2px 2px; height:3px; pointer-events:none;
+    background:var(--sigil-color-accent,#4f46e5); transform-origin:left;
+    animation:sigil-expand-layer ${LAYER_EXPAND_DELAY}ms linear both;
+  }
+}
 .sigil-layer-row:is([data-layer-drop=before],[data-layer-drop=after])::before {
   content:''; position:absolute; inset-inline:4px; height:2px; background:var(--sigil-color-accent,#4f46e5); z-index:1; pointer-events:none;
 }
@@ -599,25 +677,142 @@ export function createLayersPanel(
   border-block-end:0;border-radius:2px 2px 0 0;
 }
 .sigil-layer-search-source {max-inline-size:100%;min-block-size:44px;white-space:normal;overflow-wrap:anywhere;}
-.sigil-layer-search-actions:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-block:4px;}
-.sigil-layer-search-actions > button {max-inline-size:100%;min-block-size:36px;white-space:normal;}
-.sigil-layer-search-menu:not([hidden]) {display:inline-flex;align-items:center;gap:8px;}
-.sigil-layer-search-menu::after {
+.sigil-layer-search-result-header {
+  display:flex;align-items:center;justify-content:space-between;gap:8px;min-inline-size:0;
+}
+.sigil-layer-search-result-header:not(:has(.sigil-layer-result-options[hidden])) {
+  margin-block-end:4px;
+}
+.sigil-layer-search-result-header > .sigil-layer-search-status {min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-layer-search-result-header > .sigil-layer-result-options {
+  flex:none;min-block-size:44px;min-inline-size:44px;max-inline-size:60%;white-space:normal;
+}
+.sigil-layer-result-options[aria-expanded=true] {font-weight:600;}
+.sigil-layer-result-bar[data-sticky] {
+  position:sticky;inset-block-start:0;z-index:1;display:flow-root;
+  background:var(--layer-surface,var(--sigil-color-surface,Canvas));
+  border-block-end:1px solid var(--layer-line,var(--sigil-color-border,#cbd5e1));
+}
+:is(.sigil-layer-search-results,.sigil-sdk-layers):has(.sigil-layer-result-bar[data-sticky]) {
+  scroll-padding-block-start:110px;
+}
+.sigil-layer-search-result-header,.sigil-layer-search-actions {container:sigil-layer-tools / inline-size;}
+.sigil-layer-search-actions:not([hidden]) {
+  display:flex;flex-wrap:wrap;align-items:center;gap:3px;margin-block:3px 6px;
+}
+.sigil-layer-search .sigil-layer-result-tool:not([hidden]) {
+  display:inline-flex;align-items:center;justify-content:center;gap:6px;
+  min-block-size:var(--layer-search-control-size);min-inline-size:var(--layer-search-control-size);
+  padding-inline:5px;max-inline-size:100%;font-size:12px;white-space:normal;
+}
+.sigil-layer-search .sigil-layer-result-tool:not([data-result-tool=batch]) {
+  background:transparent;box-shadow:none;border-color:transparent;
+  color:var(--layer-muted,var(--sigil-color-muted,#475569));
+}
+.sigil-layer-search .sigil-layer-result-tool[data-result-tool=batch] {margin-inline-start:auto;}
+.sigil-layer-search .sigil-layer-result-tool[data-result-tool=group] {flex:none;}
+.sigil-layer-search .sigil-layer-result-tool:disabled {opacity:.55;cursor:not-allowed;}
+.sigil-layer-search .sigil-layer-result-tool:is(:hover,:focus-visible,[aria-expanded=true],[aria-pressed=true],[data-filtered]) {
+  background:var(--layer-tint,var(--sigil-color-accent-soft,#eef2ff));
+  color:var(--layer-focus,var(--sigil-color-accent-hover,#4338ca));
+}
+.sigil-layer-search .sigil-layer-result-tool:is([aria-pressed=true],[data-filtered]) {border-color:currentColor;}
+.sigil-layer-result-tool svg {
+  flex:none;width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;
+}
+.sigil-layer-result-tool:is([data-result-tool=group],[data-result-tool=batch])::after {
   content:'';flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;
   transform:translateY(-2px) rotate(45deg);
 }
-.sigil-layer-search-batch-excluded {color:var(--sigil-color-muted,#475569);}
+.sigil-layer-result-tool[aria-expanded=true]::after {transform:translateY(2px) rotate(225deg);}
+@container sigil-layer-tools (width < 35rem) {
+  .sigil-layer-result-tool:not([data-result-tool=batch],[data-result-tool=group]) span {display:none;}
+}
+@container sigil-layer-tools (width < 280px) {
+  .sigil-layer-result-tool[data-result-tool=group] span {display:none;}
+}
+@container sigil-layer-tools (width >= 205px) and (width < 35rem) {
+  .sigil-layer-result-tool[data-result-tool=batch] svg {display:none;}
+}
+@container sigil-layer-tools (width < 205px) {
+  .sigil-layer-result-tool[data-result-tool=batch] span {display:none;}
+  .sigil-layer-search .sigil-layer-result-tool:not([hidden]) {min-inline-size:29px;padding-inline:4px;}
+}
+@container sigil-layer-tools (165px <= width < 205px) {
+  .sigil-layer-result-tool[data-result-tool=batch][data-short] span {display:inline;}
+  .sigil-layer-result-tool[data-result-tool=batch][data-short] svg {display:none;}
+}
+.sigil-layer-result-selection:not([hidden]) {
+  display:flex;flex-wrap:wrap;gap:3px;margin-block-end:6px;
+}
+.sigil-layer-search .sigil-layer-result-selection > button {
+  flex:1 0 auto;min-block-size:var(--layer-search-control-size);padding-inline:2px;font-size:12px;white-space:nowrap;
+}
+.sigil-layer-result-selection .sigil-layer-pick-history:not([hidden]) {
+  display:flex;gap:2px;margin-inline-start:auto;
+}
+.sigil-layer-search .sigil-layer-pick-history button.sigil-btn {
+  display:grid;place-items:center;padding:0;flex:none;
+  inline-size:28px;min-block-size:var(--layer-search-control-size);
+  background:transparent;color:inherit;border-color:transparent;box-shadow:none;
+}
+.sigil-layer-search .sigil-layer-pick-history button[aria-disabled=true] {opacity:.4;cursor:default;}
+.sigil-layer-search .sigil-layer-pick-history button:is(:focus-visible,:hover):not([aria-disabled=true]) {
+  background:var(--layer-tint,var(--sigil-color-accent-soft,#eef2ff));color:var(--layer-focus,#4338ca);
+}
+@media(pointer:coarse),(max-width:900px) {
+  .sigil-layer-search .sigil-layer-pick-history button.sigil-btn {inline-size:44px;min-block-size:44px;}
+}
+.sigil-layer-search-list[data-choosing-matches] .sigil-layer-search-result-actions {display:none;}
+.sigil-layer-search-list[data-choosing-matches] .sigil-layer-search-result-row {display:block;}
+.sigil-layer-search .sigil-layer-search-result[data-canvas-hover] {
+  outline:2px solid var(--layer-focus,#4338ca);outline-offset:-2px;
+}
+.sigil-layer-search .sigil-layer-search-result[data-canvas-box-hit] {
+  --hit-color:var(--layer-focus,#4338ca);
+  outline:2px solid var(--hit-color);outline-offset:-2px;
+  background:color-mix(in srgb,var(--hit-color) 12%,var(--layer-surface,#fff));
+}
+.sigil-layer-search .sigil-layer-search-result[data-canvas-box-hit=add] {--hit-color:#047857;}
+.sigil-layer-search .sigil-layer-search-result[data-canvas-box-hit=remove] {--hit-color:#be123c;outline-style:dashed;}
+.sigil-theme-dark .sigil-layer-search .sigil-layer-search-result[data-canvas-box-hit=add] {--hit-color:#6ee7b7;}
+.sigil-theme-dark .sigil-layer-search .sigil-layer-search-result[data-canvas-box-hit=remove] {--hit-color:#fda4af;}
+.sigil-layer-search-list[data-choosing-matches] .sigil-layer-search-result[role=checkbox] {
+  position:relative;padding-inline-end:32px;user-select:none;
+}
+.sigil-layer-search .sigil-layer-search-result[role=checkbox][aria-disabled=true] {
+  color:var(--layer-muted,var(--sigil-color-muted,#475569));cursor:not-allowed;
+}
+.sigil-layer-search-result[role=checkbox]::before {
+  content:'';box-sizing:border-box;position:absolute;inset-inline-end:6px;inset-block-start:10px;
+  width:16px;height:16px;border:1px solid var(--layer-muted,var(--sigil-color-muted,#64748b));border-radius:4px;
+}
+.sigil-layer-search-result[role=checkbox][aria-disabled=true]::before {border-style:dashed;}
+.sigil-layer-search-result[role=checkbox][aria-checked=true]::before {
+  border-color:transparent;background:var(--layer-focus,var(--sigil-color-accent,#4338ca));
+}
+.sigil-layer-search-result[role=checkbox][aria-checked=true]::after {
+  content:'';position:absolute;inset-inline-end:11px;inset-block-start:12px;
+  width:5px;height:9px;border:solid var(--layer-surface,var(--sigil-color-surface,Canvas));
+  border-width:0 2px 2px 0;transform:rotate(45deg);
+}
+@media(forced-colors:active) {
+  .sigil-layer-search-result[role=checkbox]::before {border:1px solid ButtonText;}
+  .sigil-layer-search-result[role=checkbox][aria-checked=true]::after {border-color:ButtonText;}
+}
+.sigil-layer-search-batch-excluded {color:var(--layer-muted,var(--sigil-color-muted,#475569));}
 @media(pointer:coarse),(max-width:900px){.sigil-layer-search-actions > button {min-block-size:44px;}}
 .sigil-layer-search-batch:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; margin-block:4px 8px; }
 .sigil-layer-search-batch > span { font-size:.86em; color:var(--sigil-color-muted); overflow-wrap:anywhere; }
-.sigil-layer-search-batch > button { max-width:100%; min-height:32px; white-space:normal; }
+.sigil-layer-search-batch > button { max-width:100%; min-height:var(--layer-search-control-size); white-space:normal; }
 .sigil-layer-search-group-only[aria-pressed=true] {
   border-color:var(--sigil-color-accent,#4338ca); background:var(--sigil-color-accent-soft,#eef2ff);
   color:var(--sigil-color-accent,#4338ca); font-weight:600;
 }
 .sigil-layer-search-group:not([hidden]) { display:grid; flex:1 1 100%; gap:4px; min-width:0; }
 .sigil-layer-search-group > select {
-  -webkit-appearance:none; appearance:none; grid-area:2/1; width:100%; min-width:0; min-height:32px;
+  -webkit-appearance:none; appearance:none; grid-area:2/1; width:100%; min-width:0;
+  min-height:var(--layer-search-control-size);
   padding-inline-end:26px; text-overflow:ellipsis;
 }
 .sigil-layer-search-group:not([hidden])::after {
@@ -781,6 +976,15 @@ export function createLayersPanel(
     label: typeLabel,
     startMove: opts?.startMove,
     batchFor: (id) => batch?.batchFor(id),
+    expandForDrag(node) {
+      const row = rows.get(node.id)
+      if (!row || !node.children?.length || expanded.has(node.id)) return
+      toggleBranch(node, true)
+      return () => {
+        if (destroyed || rows.get(node.id) !== row) return
+        toggleBranch(node, false)
+      }
+    },
     onStart() {
       highlightRow()
       opts?.onPreviewLayer?.(null, { keepScroll: true })
@@ -850,15 +1054,27 @@ export function createLayersPanel(
   const search = opts?.searchable
     ? createLayerSearch(engine, {
         tree: treeView,
+        collapsibleFilters: opts.collapsibleFilters,
         i18n: opts.i18n,
         labelForNode: typeLabel,
         richText: opts.richText,
         searchStorageKey: opts.searchStorageKey,
         searchViewport: opts.searchViewport,
+        review: opts.searchReview && {
+          ...opts.searchReview,
+          showSearch() {
+            if (editing || !opts.searchReview?.showSearch()) return false
+            if (showingOutline) setOutlineActive(false)
+            leaveRevealedTree()
+            return true
+          },
+        },
         getDevice: opts.getDevice,
         preserveSearchOnActivate: opts.preserveSearchOnActivate,
         onSearchWithin: searchWithin,
         onPreviewLayer: opts.onPreviewLayer,
+        onHighlightLayer: opts.onHighlightLayer,
+        onPickLayerMatches: opts.onPickLayerMatches,
         onShowTree: syncPendingSelection,
         onEscapeToTree: returnFromKeyboardSearch,
         onActivate: activate,
@@ -971,13 +1187,17 @@ export function createLayersPanel(
     return search.searchWithin(id)
   }
 
-  function searchClass(name: string): boolean {
+  function searchCss(
+    kind: 'class' | 'style',
+    name: string,
+    origin?: LayerStyleSearchOrigin,
+  ): boolean {
     if (destroyed || !search) return false
     stopRenaming()
     leaveRevealedTree()
     setPicking(false)
     if (showingOutline) setOutlineActive(false)
-    return search.searchClass(name)
+    return search.searchCss(kind, name, origin)
   }
 
   function syncPendingSelection(): void {
@@ -2456,6 +2676,7 @@ export function createLayersPanel(
   treeView.addEventListener('pointermove', onPointerMove)
   treeView.addEventListener('pointerout', onPointerOut)
   const unsub = engine.subscribe((event) => {
+    if (event.type === 'metadata' || event.type === 'stylesheets') search?.invalidateMatchEdit()
     if (event.type === 'selection' || highlightedRow?.isConnected === false) highlightRow()
     if (savedExpansion && engine.getTree().id !== savedExpansion.rootId) {
       savedExpansion = undefined
@@ -2642,7 +2863,8 @@ export function createLayersPanel(
     focusBranch,
     canSearchWithin: (id) => search?.canSearchWithin(id) ?? false,
     searchWithin,
-    searchClass,
+    searchClass: (name, origin) => searchCss('class', name, origin),
+    searchStyleProperty: (property, origin) => searchCss('style', property, origin),
     paletteLayers,
     canCompareWithLayer: layerComparison.canOpen,
     compareWithLayer: layerComparison.open,

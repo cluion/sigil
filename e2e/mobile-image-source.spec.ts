@@ -3,6 +3,7 @@ import type { SigilEditor } from '@cluion/sigil'
 import { findNode, responsiveImageSourceMedia } from '@cluion/sigil-core'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { prepareDemo } from './demo-fixture'
+import { imagesForReview } from './page-image-alt'
 import { enforcedPolicy } from './security-policy'
 
 // Query the scriptless comparison frames through their hosting document.
@@ -81,6 +82,193 @@ async function shot(page: Page, info: TestInfo, name: string) {
 for (const touch of [false, true]) {
   test.describe(touch ? '390 px 選圖比較' : '桌面選圖比較', () => {
     test.use({ viewport: { width: touch ? 390 : 1360, height: 850 }, hasTouch: touch })
+
+    test('跨搜尋與圖片來源整理候選清單，比較後可回到原本結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?image-width&asset-usage&media-sorting')
+      const cover = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="cover-photo"]')
+      await expect(cover).toHaveJSProperty('naturalWidth', 1200)
+      const originalUrl = (await cover.getAttribute('src'))!
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('cover-photo'),
+      )
+      const replace = button(
+        page.getByRole('toolbar', { name: 'Component actions' }),
+        'Replace image',
+      )
+      await use(replace)
+      const media = page.getByRole('dialog', { name: 'Media library', exact: true })
+      const search = media.getByRole('searchbox')
+      const back = button(media, 'Back to results')
+      const add = button(media, 'Add to shortlist')
+      async function shortlistImage() {
+        await expect(add).toBeEnabled()
+        await use(add)
+        await expect(button(media, 'Remove from shortlist')).toBeVisible()
+      }
+      const candidate = media.locator('[data-media-preview-photo="candidate"]')
+      const reference = media.locator('[data-media-preview-photo="current"]')
+      const tray = media.getByRole('region', { name: 'Image shortlist' })
+      const before = await snapshot(page)
+      await search.fill('Mountain illustration')
+      const shortlistMountain = button(media, 'Shortlist Mountain illustration')
+      if (!touch) {
+        await search.press('ArrowDown')
+        await expect(button(media, 'Mountain illustration')).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(button(media, 'View full image Mountain illustration')).toBeFocused()
+        await page.keyboard.press('Tab')
+        await expect(shortlistMountain).toBeFocused()
+      }
+      await use(shortlistMountain)
+      await expect(shortlistMountain).toHaveAttribute('aria-pressed', 'true')
+      if (touch) await expect(shortlistMountain).toBeInViewport({ ratio: 1 })
+      else await expect(shortlistMountain).toBeFocused()
+      await expect(search).toBeVisible()
+
+      await search.fill('Catalog photo 2')
+      await use(button(media, 'View full image Catalog photo 2'))
+      await shortlistImage()
+      await use(button(media, 'Set as comparison reference'))
+      await use(back)
+      await use(media.getByRole('tab', { name: 'Page images', exact: true }))
+      await search.fill('People arranging printed papers')
+      const shortlistWorkshop = button(media, 'Shortlist Workshop cover')
+      await use(shortlistWorkshop)
+      await expect(shortlistWorkshop).toHaveAttribute('aria-pressed', 'true')
+      await use(shortlistWorkshop)
+      await expect(shortlistWorkshop).toHaveAttribute('aria-pressed', 'false')
+      await use(shortlistWorkshop)
+      const compare = button(tray, 'Compare shortlisted images (3)')
+      await expect(tray.getByRole('listitem')).toHaveCount(3)
+      await use(compare)
+      const strip = media.getByRole('group', { name: 'Shortlisted images' })
+      const baseline = media.getByRole('combobox', { name: 'Comparison reference' })
+      const zoom = media.getByRole('combobox', { name: 'Preview zoom' })
+      const mountain = button(strip, 'Mountain illustration')
+      const catalog = button(strip, 'Catalog photo 2')
+      const workshop = button(strip, 'Workshop cover')
+      await expect(reference.locator('figcaption')).toContainText('Mountain illustration')
+      await expect(candidate.locator('img')).toHaveAttribute('src', /#proof-2$/)
+      await expect(catalog).toHaveAttribute('aria-current', 'true')
+      await expect(reference.locator('img')).toHaveJSProperty('naturalWidth', 1200)
+      await use(workshop)
+      await expect(candidate.locator('img')).toHaveAttribute('src', originalUrl)
+      await expect(candidate.locator('img')).toHaveJSProperty('naturalWidth', 1200)
+      if (!touch) {
+        await workshop.press('ArrowLeft')
+        await expect(catalog).toBeFocused()
+        await expect(catalog).toHaveAttribute('aria-current', 'true')
+        await use(workshop)
+      }
+      await expect(zoom).toBeVisible()
+      await zoom.selectOption('1.5')
+      await baseline.selectOption({ label: 'Workshop cover' })
+      await expect(reference.locator('img')).toHaveAttribute('src', originalUrl)
+      await expect(mountain).toHaveAttribute('aria-current', 'true')
+      await expect(zoom).toHaveValue('1.5')
+      await expect(button(media, 'Sync panning')).toHaveAttribute('aria-pressed', 'true')
+      await use(catalog)
+      await expect(candidate.locator('img')).toHaveAttribute('src', /#proof-2$/)
+      await baseline.selectOption('')
+      await expect(reference).toBeHidden()
+      await expect(catalog).toHaveAttribute('aria-current', 'true')
+      await baseline.selectOption({ label: 'Workshop cover' })
+      await expect(reference.locator('img')).toHaveAttribute('src', originalUrl)
+      await zoom.selectOption('fit')
+      await expect(button(media, 'Use image')).toBeEnabled()
+      if (touch) await expect(button(media, 'Use image')).toBeInViewport({ ratio: 1 })
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('shortlist-comparison.png'),
+          animations: 'disabled',
+        })
+      }
+      expect(await snapshot(page)).toEqual(before)
+      await use(back)
+      await expect(compare).toBeFocused()
+      await expect(shortlistWorkshop).toHaveAttribute('aria-pressed', 'true')
+      await expect(search).toHaveValue('People arranging printed papers')
+      await expect(media.locator('.sigil-media-reference-summary')).toContainText('Catalog photo 2')
+      await use(compare)
+      await expect(reference.locator('img')).toHaveAttribute('src', originalUrl)
+      await expect(catalog).toHaveAttribute('aria-current', 'true')
+      await use(back)
+
+      await use(tray.getByRole('button', { name: /Remove .*Workshop cover.* from shortlist/ }))
+      await expect(tray.getByRole('listitem')).toHaveCount(2)
+      await expect(shortlistWorkshop).toHaveAttribute('aria-pressed', 'false')
+      await use(button(tray, 'Compare shortlisted images (2)'))
+      await expect(reference.locator('figcaption')).toContainText('Mountain illustration')
+      await expect(candidate.locator('img')).toHaveAttribute('src', /#proof-2$/)
+      const apply = button(media, 'Use image')
+      await expect(apply).toBeEnabled()
+      await use(apply)
+      await expect(media).toBeHidden()
+      await expect(cover).toHaveAttribute('src', /#proof-2$/)
+      await use(replace)
+      await expect(tray).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
+    if (touch) {
+      test('320 px 從縮圖標記候選，清單滿時移出一張即可繼續挑選', async ({ page }, info) => {
+        await page.setViewportSize({ width: 320, height: 720 })
+        const errors = await prepareDemo(page)
+        await page.goto('/fixtures/viewport-sdk.html?image-width&asset-usage&media-keyboard')
+        await page.evaluate(() =>
+          (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('cover-photo'),
+        )
+        await button(
+          page.getByRole('toolbar', { name: 'Component actions' }),
+          'Replace image',
+        ).tap()
+        const media = page.getByRole('dialog', { name: 'Media library', exact: true })
+        const search = media.getByRole('searchbox')
+        const tray = media.getByRole('region', { name: 'Image shortlist' })
+        const before = await snapshot(page)
+        const shortlist = (number: number) =>
+          button(media, 'Shortlist Catalog photo ' + String(number).padStart(2, '0'))
+        await search.fill('Catalog photo')
+        await shortlist(1).tap()
+        await expect(shortlist(1)).toBeInViewport({ ratio: 1 })
+        for (let number = 2; number <= 8; number++) await shortlist(number).tap()
+        const compare = button(tray, 'Compare shortlisted images (8)')
+        await expect(compare).toBeVisible()
+        await expect(tray.getByRole('listitem')).toHaveCount(8)
+        await expect(shortlist(9)).toBeDisabled()
+        await expect(shortlist(9)).toHaveAccessibleDescription('Shortlist is full')
+        await expect(shortlist(1)).toBeEnabled()
+        await search.fill('Catalog photo 01')
+        await expect(shortlist(1)).toHaveAttribute('aria-pressed', 'true')
+        if (info.project.name === 'chromium') {
+          await shortlist(1).scrollIntoViewIfNeeded()
+          await page.screenshot({
+            path: info.outputPath('shortlist-from-results-320.png'),
+            animations: 'disabled',
+          })
+        }
+        await shortlist(1).tap()
+        await search.fill('Catalog photo 09')
+        await expect(shortlist(9)).toBeEnabled()
+        await shortlist(9).tap()
+        await expect(shortlist(9)).toHaveAttribute('aria-pressed', 'true')
+        await expect(tray.getByRole('listitem')).toHaveCount(8)
+        await compare.tap()
+        await expect(media.locator('[data-media-preview-photo="current"] img')).toHaveAttribute(
+          'src',
+          /#catalog-02$/,
+        )
+        await button(media, 'Back to results').tap()
+        await expect(compare).toBeFocused()
+        await expect(search).toHaveValue('Catalog photo 09')
+        expect(await snapshot(page)).toEqual(before)
+        expect(errors).toEqual([])
+      })
+    }
 
     test('保留候選圖片作為比較基準，換搜尋與來源後可套用另一張照片', async ({ page }, info) => {
       const errors = await prepareDemo(page)
@@ -232,7 +420,7 @@ for (const [width, columns] of [
     } while (selected <= 36)
     await expect(photo(selected)).toBeFocused()
     await expect(grid.locator('.sigil-media-tile')).toHaveCount(42)
-    expect(await grid.locator('button[tabindex="0"]').count()).toBe(2)
+    await expect(grid.locator('button[tabindex="0"]')).toHaveCount(3)
     await expect(photo(selected)).toBeInViewport({ ratio: 0.95 })
 
     await page.keyboard.press('Shift+Enter')
@@ -251,6 +439,9 @@ for (const [width, columns] of [
     await page.keyboard.press('Tab')
     const preview = button(grid, 'View full image ' + photoName(selected))
     await expect(preview).toBeFocused()
+    await page.keyboard.press('Tab')
+    const shortlist = button(grid, 'Shortlist ' + photoName(selected))
+    await expect(shortlist).toBeFocused()
     if (width === 390 && info.project.name === 'chromium')
       await page.screenshot({
         path: info.outputPath('media-grid-keyboard-focus.png'),
@@ -258,6 +449,8 @@ for (const [width, columns] of [
       })
     await page.keyboard.press('Tab')
     await expect(button(media, 'Close')).toBeFocused()
+    await page.keyboard.press('Shift+Tab')
+    await expect(shortlist).toBeFocused()
     await page.keyboard.press('Shift+Tab')
     await expect(preview).toBeFocused()
     await page.keyboard.press('Shift+Tab')
@@ -863,6 +1056,189 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('sorts and compares original image file sizes before applying a replacement', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        `/fixtures/viewport-sdk.html?image-width&asset-usage&media-sorting&media-file-size&theme=${touch ? 'dark' : 'light'}`,
+      )
+      const cover = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="cover-photo"]')
+      await expect(cover).toHaveJSProperty('naturalWidth', 1200)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.select('cover-photo')
+      })
+      const before = await snapshot(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page.getByRole('toolbar', { name: 'Component actions' }), 'Replace image'))
+      const dialog = page.getByRole('dialog', { name: 'Media library', exact: true })
+      const sort = dialog.getByRole('combobox', { name: 'Sort by', exact: true })
+      const names = dialog.locator('.sigil-media-name')
+      await sort.selectOption({ label: 'Largest file first' })
+      await expect(names).toHaveText([
+        'Catalog photo 10',
+        'Printmaking photo',
+        'Catalog photo 2',
+        'Mountain illustration',
+        'Catalog photo archive',
+      ])
+      await expect(button(dialog, 'View full image Catalog photo 10')).toHaveAccessibleDescription(
+        /1\.5 MiB/,
+      )
+      await use(dialog.getByRole('tab', { name: 'Page images', exact: true }))
+      await expect(
+        dialog.locator('.sigil-media-metadata').filter({ hasText: '768 KiB' }),
+      ).toBeVisible()
+      await use(dialog.getByRole('tab', { name: 'Asset library', exact: true }))
+      await expect(sort).toHaveValue('largest')
+      await sort.selectOption({ label: 'Smallest file first' })
+      await dialog.getByRole('searchbox').fill('Catalog photo')
+      await expect(names).toHaveText([
+        'Catalog photo 2',
+        'Catalog photo 10',
+        'Catalog photo archive',
+      ])
+      await use(button(dialog, 'View full image Catalog photo 2'))
+      await expect(dialog.locator('.sigil-media-preview-info')).toContainText('40 KiB')
+      await use(button(dialog, 'Compare with current image'))
+      const fileSizes = dialog.locator('.sigil-media-preview-file-sizes')
+      await expect(fileSizes.locator('dd')).toHaveText(['768 KiB', '40 KiB'])
+      const setReference = button(dialog, 'Set as comparison reference')
+      await expect(setReference).toBeEnabled()
+      await use(setReference)
+      await use(button(dialog, 'Next image'))
+      await expect(fileSizes.locator('dd')).toHaveText(['40 KiB', '1.5 MiB'])
+      await expect(fileSizes).toBeInViewport({ ratio: 0.95 })
+      const pick = button(dialog, 'Use image')
+      await expect(pick).toBeEnabled()
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('media-file-sizes.png'),
+          animations: 'disabled',
+        })
+      }
+      expect(await snapshot(page)).toEqual(before)
+      await use(button(dialog, 'Next image'))
+      await expect(fileSizes.locator('dd')).toHaveText(['40 KiB', 'Size unknown'])
+      await use(button(dialog, 'Previous image'))
+      await use(button(dialog, 'Previous image'))
+      await expect(pick).toBeEnabled()
+      await use(pick)
+      await expect(cover).toHaveAttribute('src', /#proof-2$/)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      expect((await snapshot(page)).doc).toEqual(before.doc)
+      expect(errors).toEqual([])
+    })
+
+    test('combines a file size budget with pixel limits and restores the saved filter', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(
+        `/fixtures/viewport-sdk.html?image-width&asset-usage&media-sorting&media-file-size&asset-pins&theme=${touch ? 'dark' : 'light'}`,
+      )
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const dialog = page.getByRole('dialog', { name: 'Media library', exact: true })
+      async function openPicker() {
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.select('cover-photo')
+        })
+        await use(button(page.getByRole('toolbar', { name: 'Component actions' }), 'Replace image'))
+        await expect(dialog.locator('.sigil-media-name').first()).toBeVisible()
+      }
+      await openPicker()
+      const before = await snapshot(page)
+      const trigger = dialog.getByRole('button', { name: /^Image and file size/ })
+      const form = dialog.getByRole('form', { name: 'Image and file size', exact: true })
+      const minWidth = form.getByRole('spinbutton', { name: 'Min width (px)', exact: true })
+      const maxSize = form.getByRole('spinbutton', { name: 'Max file size (KiB)', exact: true })
+      const apply = button(form, 'Apply size limits')
+      const names = dialog.locator('.sigil-media-name')
+      await use(trigger)
+      await expect(minWidth).toBeFocused()
+      await expect(maxSize).toBeInViewport({ ratio: 0.95 })
+      await expect(apply).toBeInViewport({ ratio: 0.95 })
+      await minWidth.fill('1200')
+      await maxSize.fill('0.5')
+      await use(apply)
+      await expect(maxSize).toBeFocused()
+      await expect(maxSize).toHaveAttribute('aria-invalid', 'true')
+      await expect(form.getByRole('alert')).toContainText('whole number in KiB')
+      await maxSize.fill('40')
+      await use(apply)
+      await expect(trigger).toBeFocused()
+      await expect(trigger).toHaveText('Image and file size · 1200 × – px · ≤ 40 KiB')
+      await expect(names).toHaveText(['Catalog photo 2'])
+      await use(trigger)
+      await expect(maxSize).toHaveValue('40')
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('media-file-size-budget.png'),
+          animations: 'disabled',
+        })
+      }
+      await form.getByRole('checkbox', { name: 'Include unknown sizes', exact: true }).check()
+      await use(apply)
+      await expect(names).toHaveText(['Mountain illustration', 'Catalog photo 2'])
+      await use(trigger)
+      await form.getByRole('checkbox', { name: 'Include images with unknown file size' }).check()
+      await use(apply)
+      await expect(trigger).toContainText('Includes unknown file sizes')
+      await expect(names).toHaveText([
+        'Mountain illustration',
+        'Catalog photo 2',
+        'Catalog photo archive',
+      ])
+      await use(dialog.getByRole('tab', { name: 'Page images', exact: true }))
+      await expect(trigger).toHaveText('Image and file size')
+      await expect(
+        dialog.locator('.sigil-media-metadata').filter({ hasText: '768 KiB' }),
+      ).toBeVisible()
+      await use(dialog.getByRole('tab', { name: 'Asset library', exact: true }))
+      await expect(trigger).toContainText('≤ 40 KiB')
+      await use(button(dialog, 'Save filters'))
+      const saved = dialog.getByRole('region', { name: 'Saved filters', exact: true })
+      await saved
+        .getByRole('textbox', { name: 'Filter name', exact: true })
+        .fill('Lightweight photos')
+      await use(button(saved, 'Save filters'))
+      await expect(saved.getByText('These filters are saved as Lightweight photos.')).toBeVisible()
+      expect(await snapshot(page)).toEqual(before)
+
+      await page.reload()
+      await openPicker()
+      await expect(trigger).toHaveText('Image and file size')
+      await use(button(dialog, 'Saved filters'))
+      const open = saved.getByRole('button', { name: /^Open Lightweight photos/ })
+      await expect(open).toHaveAccessibleName(/≤ 40 KiB.*unknown file size/)
+      await use(open)
+      await expect(names).toHaveText([
+        'Mountain illustration',
+        'Catalog photo 2',
+        'Catalog photo archive',
+      ])
+      await use(trigger)
+      await expect(minWidth).toHaveValue('1200')
+      await expect(maxSize).toHaveValue('40')
+      await form.getByRole('checkbox', { name: 'Include images with unknown file size' }).uncheck()
+      await maxSize.fill('1')
+      await use(apply)
+      await expect(names).toHaveCount(0)
+      await expect(
+        dialog.getByText('No images match these filters.', { exact: true }),
+      ).toBeVisible()
+      await use(button(dialog, 'Clear filters'))
+      await expect(trigger).toHaveText('Image and file size')
+      await expect(names).toHaveCount(5)
+      expect(errors).toEqual([])
+    })
+
     test('saves and restores named asset filters across selection contexts', async ({
       page,
     }, info) => {
@@ -1249,6 +1625,141 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('filters asset results by device and opens their matching image locations', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?image-width&asset-usage')
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const replace = button(
+        page.getByRole('toolbar', { name: 'Component actions' }),
+        'Replace image',
+      )
+      const media = page.getByRole('dialog', { name: 'Media library', exact: true })
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('cover-photo'),
+      )
+      await activate(replace)
+      const assetUrl = (name: string) => button(media, name).locator('img').getAttribute('src')
+      const artwork = (await assetUrl('Printmaking photo'))!
+      const illustration = (await assetUrl('Mountain illustration'))!
+      await activate(button(media, 'Close'))
+      await page.evaluate(
+        ({ artwork, illustration, tablet }) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          const root = engine.getTree().id
+          engine.batch(() => {
+            engine.insert(root, {
+              id: 'desktop-proof',
+              type: 'image',
+              name: 'Wall proof',
+              hiddenOn: ['mobile', 'tablet'],
+              attributes: { src: artwork, alt: 'Desktop edition' },
+            })
+            engine.insert(root, {
+              id: 'custom-density',
+              type: 'image',
+              name: 'Density experiment',
+              attributes: { src: artwork, srcset: illustration + ' 2x' },
+            })
+            engine.insert(root, {
+              id: 'illustration-picture',
+              type: 'section',
+              tagName: 'picture',
+              attributes: { 'data-mobile-picture': 'v1' },
+              children: [
+                {
+                  id: 'illustration-tablet',
+                  type: 'section',
+                  tagName: 'source',
+                  attributes: { 'data-mobile-image': 'v1', media: tablet, srcset: illustration },
+                },
+                {
+                  id: 'illustrated-trail',
+                  type: 'image',
+                  name: 'Illustrated trail',
+                  attributes: { src: artwork + '#fallback', alt: 'Hill route' },
+                },
+              ],
+            })
+            engine.insert(root, {
+              id: 'phone-illustration',
+              type: 'image',
+              name: 'Pocket map',
+              hiddenOn: ['desktop', 'tablet'],
+              attributes: { src: illustration },
+            })
+          })
+        },
+        { artwork, illustration, tablet: responsiveImageSourceMedia.tablet },
+      )
+      const before = await snapshot(page)
+      await activate(replace)
+      const filter = media.getByRole('combobox', { name: 'Page usage', exact: true })
+      const names = media.locator('.sigil-media-card .sigil-media-name')
+      const search = media.getByRole('searchbox')
+      await media.getByRole('combobox', { name: 'Sort by', exact: true }).selectOption('usage')
+      await expect(names).toHaveText(['Printmaking photo', 'Mountain illustration'])
+      await expect(filter.locator('option[value="mobile"]')).toHaveText('Mobile (2)')
+      await expect(filter.locator('option[value="desktop"]')).toHaveText('Desktop (1)')
+      await filter.selectOption('mobile')
+      await expect(names).toHaveText(['Mountain illustration', 'Printmaking photo'])
+      await expect(button(media, 'Mountain illustration')).toHaveAccessibleDescription(
+        /Uses on mobile: 2/,
+      )
+      await expect(button(media, 'Printmaking photo')).toHaveAccessibleDescription(
+        /Uses on mobile: 1/,
+      )
+      await search.fill('Desktop edition')
+      await expect(names).toHaveCount(0)
+      await expect(button(media, 'Show all assets')).toBeVisible()
+      await search.fill('Hill route')
+      await expect(names).toHaveText(['Mountain illustration'])
+      if (info.project.name === 'chromium') await shot(page, info, 'asset-results-by-device')
+
+      const locations = button(media, 'View locations Mountain illustration')
+      await activate(locations)
+      const list = media.getByRole('list', { name: 'Image locations', exact: true })
+      const device = media.getByRole('combobox', { name: 'Display device', exact: true })
+      await expect(device).toHaveValue('mobile')
+      await expect(list.getByRole('listitem')).toHaveCount(2)
+      const inherited = list.getByRole('listitem').filter({ hasText: 'Illustrated trail' })
+      await expect(button(inherited, 'Show on Mobile canvas')).toBeVisible()
+      await expect(button(inherited, 'Replace tablet image')).toBeVisible()
+      await activate(button(media, 'Back to results'))
+      await expect(locations).toBeFocused()
+      await expect(search).toHaveValue('Hill route')
+
+      await activate(media.getByRole('tab', { name: 'Page images', exact: true }))
+      await expect(filter).toHaveValue('all')
+      await expect(filter.locator('option')).toHaveText([
+        'All images (3)',
+        'Desktop (2)',
+        'Tablet (2)',
+        'Mobile (2)',
+      ])
+      await filter.selectOption('desktop')
+      await expect(names).toHaveCount(2)
+      await activate(media.getByRole('tab', { name: 'Asset library', exact: true }))
+      await expect(filter).toHaveValue('mobile')
+      await expect(names).toHaveText(['Mountain illustration'])
+
+      const saved = media.getByRole('region', { name: 'Saved filters', exact: true })
+      await activate(button(media, 'Save filters'))
+      await saved.getByRole('textbox', { name: 'Filter name' }).fill('Phone assets')
+      await activate(button(saved, 'Save filters'))
+      await expect(saved.getByText('These filters are saved as Phone assets.')).toBeVisible()
+      await activate(button(media, 'Saved filters'))
+      await filter.selectOption('desktop')
+      await expect(names).toHaveCount(0)
+      await activate(button(media, 'Saved filters'))
+      await activate(saved.getByRole('button', { name: /^Open Phone assets.*Mobile/ }))
+      await expect(filter).toHaveValue('mobile')
+      await expect(names).toHaveText(['Mountain illustration'])
+      expect(await snapshot(page)).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
     test('filters assets by page usage and reveals the exact authored location', async ({
       page,
     }, info) => {
@@ -1290,6 +1801,9 @@ for (const touch of [false, true]) {
         'All assets (2)',
         'Used here (1)',
         'Unused here (1)',
+        'Desktop (1)',
+        'Tablet (1)',
+        'Mobile (1)',
       ])
       await expect(button(media, 'Printmaking photo')).toHaveAccessibleDescription(
         /Uses on this page: 2/,
@@ -1310,7 +1824,7 @@ for (const touch of [false, true]) {
 
       await filter.selectOption('used')
       await activate(media.getByRole('tab', { name: 'Page images' }))
-      await expect(filter).toBeHidden()
+      await expect(filter).toHaveValue('all')
       await activate(library)
       await expect(library).toHaveAttribute('aria-selected', 'true')
       await expect(filter).toHaveValue('used')
@@ -3728,6 +4242,511 @@ const uploaded = {
     'iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGO4oxEKQQxwFgBUGggXKr8ekwAAAABJRU5ErkJggg==',
     'base64',
   ),
+}
+
+for (const studio of [true, false]) {
+  test.describe(studio ? '桌面 Studio 素材圖源' : '320px SDK 素材圖源', () => {
+    test.use({ viewport: { width: studio ? 1360 : 320, height: 820 }, hasTouch: !studio })
+
+    test('依裝置篩選素材位置，沿用繼承圖源和平板圖的手機預覽', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (studio ? zh : en)
+      const activate = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&asset-usage')
+      const artwork = new URL(
+        '../examples/laravel/public/workshop-printmaking.webp',
+        import.meta.url,
+      ).pathname
+      const shared = new URL('/@fs' + artwork, page.url()).href
+      const another = shared + '?alternate=1'
+      await page.evaluate(
+        ({ shared, another, tablet, mobile, studio }) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, {
+            children: [
+              {
+                id: 'all-widths',
+                type: 'image',
+                name: 'Shared photo',
+                attributes: { src: shared },
+              },
+              {
+                id: 'inherited-picture',
+                type: 'section',
+                tagName: 'picture',
+                attributes: { 'data-mobile-picture': 'v1' },
+                children: [
+                  {
+                    id: 'tablet-only-source',
+                    type: 'section',
+                    tagName: 'source',
+                    attributes: { 'data-mobile-image': 'v1', media: tablet, srcset: shared },
+                  },
+                  {
+                    id: 'inherited-cover',
+                    type: 'image',
+                    name: 'Inherited on phone',
+                    attributes: { src: another },
+                  },
+                ],
+              },
+              {
+                id: 'mobile-picture',
+                type: 'section',
+                tagName: 'picture',
+                attributes: { 'data-mobile-picture': 'v1' },
+                children: [
+                  {
+                    id: 'different-mobile-image',
+                    type: 'section',
+                    tagName: 'source',
+                    attributes: { 'data-mobile-image': 'v1', media: mobile, srcset: another },
+                  },
+                  {
+                    id: 'different-on-mobile',
+                    type: 'image',
+                    name: 'Different on phone',
+                    attributes: { src: shared },
+                  },
+                ],
+              },
+              {
+                id: 'hidden-on-mobile',
+                type: 'section',
+                hiddenOn: ['mobile'],
+                children: [
+                  {
+                    id: 'hidden-image',
+                    type: 'image',
+                    name: 'Hidden on phone',
+                    attributes: { src: shared },
+                  },
+                ],
+              },
+              {
+                id: 'unknown-density',
+                type: 'image',
+                name: 'Custom source',
+                attributes: { src: shared, srcset: another + ' 2x' },
+              },
+            ],
+          })
+          if (!studio) engine.select('all-widths')
+        },
+        {
+          shared,
+          another,
+          tablet: responsiveImageSourceMedia.tablet,
+          mobile: responsiveImageSourceMedia.mobile,
+          studio,
+        },
+      )
+      const iframe = page.locator('.sigil-canvas-iframe')
+      await expect(
+        iframe.contentFrame().locator('[data-sigil-id="inherited-cover"]'),
+      ).toBeAttached()
+      const readWidth = () =>
+        iframe.evaluate((frame: HTMLIFrameElement) => frame.contentWindow!.innerWidth)
+      const originalWidth = await readWidth()
+      if (studio) await activate(page.getByTitle('插入圖片至頁尾', { exact: true }))
+      else
+        expect(
+          await page.evaluate(() =>
+            (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('insert-image-here'),
+          ),
+        ).toBe(true)
+      const media = page.getByRole('dialog', {
+        name: label('插入圖片至頁尾', 'Insert image here'),
+        exact: true,
+      })
+      await activate(
+        media.getByRole('tab', { name: label('本頁圖片', 'Page images'), exact: true }),
+      )
+      await activate(button(media, label('查看位置 Shared photo', 'View locations Shared photo')))
+      const select = (dialog: Locator) =>
+        dialog.getByRole('combobox', {
+          name: label('顯示裝置', 'Display device'),
+          exact: true,
+        })
+      const list = (dialog: Locator) =>
+        dialog.getByRole('list', {
+          name: label('圖片使用位置', 'Image locations'),
+          exact: true,
+        })
+      const named = (dialog: Locator, name: string) =>
+        list(dialog).getByRole('listitem').filter({ hasText: name })
+      await expect(list(media).getByRole('listitem')).toHaveCount(5)
+      await select(media).selectOption('mobile')
+      await expect(list(media).getByRole('listitem')).toHaveCount(2)
+      await expect(named(media, 'Inherited on phone')).toBeVisible()
+      await expect(named(media, 'Shared photo')).toBeVisible()
+      await expect(
+        media.getByText(/另有 1 處需預覽|Device usage is unknown for 1 other/),
+      ).toBeVisible()
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('image-location-device-filter.png'),
+          animations: 'disabled',
+        })
+      }
+
+      await activate(
+        button(named(media, 'Inherited on phone'), label('預覽所在版面', 'Preview in layout')),
+      )
+      const preview = media.getByRole('region', { name: label('圖片所在版面', 'Image in layout') })
+      await expect(button(preview, label('在手機畫布定位', 'Show on Mobile canvas'))).toBeVisible()
+      await expect
+        .poll(() => paintedImage(preview.locator('iframe'), 'inherited-cover'))
+        .toMatchObject({ viewport: studio ? 375 : originalWidth, url: shared })
+      await expect(button(preview, label('更換平板圖', 'Replace tablet image'))).toBeVisible()
+      await expect(button(preview, label('更換手機圖', 'Replace mobile image'))).toHaveCount(0)
+      await activate(button(preview, label('返回使用位置', 'Back to locations')))
+      await expect(select(media)).toHaveValue('mobile')
+      await activate(
+        button(
+          named(media, 'Inherited on phone'),
+          label('在手機畫布定位', 'Show on Mobile canvas'),
+        ),
+      )
+      await expect(media).toBeHidden()
+      const previous = button(page, label('上一處圖片位置', 'Previous image location'))
+      await activate(previous)
+      await expect(iframe.contentFrame().locator('[data-sigil-id="all-widths"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await activate(button(page, label('返回圖片使用位置', 'Return to image locations')))
+      const review = page.getByRole('dialog', {
+        name: label('圖片使用位置', 'Image locations'),
+        exact: true,
+      })
+      await expect(select(review)).toHaveValue('mobile')
+      await expect(
+        button(named(review, 'Shared photo'), label('在手機畫布定位', 'Show on Mobile canvas')),
+      ).toBeFocused()
+      await expect.poll(readWidth).toBe(originalWidth)
+      await select(review).selectOption('tablet')
+      await expect(list(review).getByRole('listitem')).toHaveCount(4)
+      await expect(named(review, 'Hidden on phone')).toBeVisible()
+      await select(review).selectOption('desktop')
+      await expect(list(review).getByRole('listitem')).toHaveCount(3)
+      await expect(named(review, 'Inherited on phone')).toHaveCount(0)
+
+      await select(review).selectOption('mobile')
+      await activate(
+        button(named(review, 'Inherited on phone'), label('預覽所在版面', 'Preview in layout')),
+      )
+      const layout = review.getByRole('region', { name: label('圖片所在版面', 'Image in layout') })
+      await activate(button(layout, label('更換平板圖', 'Replace tablet image')))
+      const picker = page.getByRole('dialog', {
+        name: label('媒體庫', 'Media library'),
+        exact: true,
+      })
+      await activate(
+        picker.getByRole('tab', { name: label('本頁圖片', 'Page images'), exact: true }),
+      )
+      await activate(button(picker, 'Inherited on phone'))
+      await expect(picker).toBeHidden()
+      await expect(
+        iframe.contentFrame().locator('[data-sigil-id="tablet-only-source"]'),
+      ).toHaveAttribute('srcset', another)
+      await activate(button(page, label('返回圖片使用位置', 'Return to image locations')))
+      await expect(select(review)).toHaveValue('mobile')
+      await expect(list(review).getByRole('listitem')).toHaveCount(1)
+      await expect(named(review, 'Shared photo')).toBeVisible()
+      await expect.poll(readWidth).toBe(originalWidth)
+      expect(errors.filter((error) => error !== sandboxMessage)).toEqual([])
+    })
+
+    test('從素材使用位置直接更換指定的平板圖源', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (studio ? zh : en)
+      const activate = (control: Locator) => (studio ? control.press('Enter') : control.tap())
+      const src = 'https://placehold.co/200x120.png'
+      const candidate = 'https://placehold.co/320x180.png'
+      await page.goto(studio ? '/' : '/fixtures/viewport-sdk.html?sections&asset-usage')
+      await page.evaluate(
+        async ({ src, candidate, tablet, mobile, studio }) => {
+          const app = (window as unknown as { __sigil: SigilEditor }).__sigil
+          app.engine.update(app.engine.getTree().id, {
+            children: [
+              {
+                id: 'shared-picture',
+                type: 'section',
+                tagName: 'picture',
+                attributes: { 'data-mobile-picture': 'v1' },
+                children: [
+                  {
+                    id: 'phone-source',
+                    type: 'section',
+                    tagName: 'source',
+                    attributes: { 'data-mobile-image': 'v1', media: mobile, srcset: src },
+                  },
+                  {
+                    id: 'tablet-source',
+                    type: 'section',
+                    tagName: 'source',
+                    attributes: { 'data-mobile-image': 'v1', media: tablet, srcset: src },
+                  },
+                  {
+                    id: 'shared-cover',
+                    type: 'image',
+                    name: 'Shared cover',
+                    attributes: { src, alt: 'Keep this description' },
+                  },
+                ],
+              },
+              {
+                id: 'locked-cover',
+                type: 'image',
+                name: 'Locked cover',
+                locked: true,
+                attributes: { src },
+              },
+              {
+                id: 'candidate-cover',
+                type: 'image',
+                name: 'Replacement photo',
+                attributes: { src: candidate },
+              },
+            ],
+          })
+          if (!studio) app.engine.select('candidate-cover')
+        },
+        {
+          src,
+          candidate,
+          tablet: responsiveImageSourceMedia.tablet,
+          mobile: responsiveImageSourceMedia.mobile,
+          studio,
+        },
+      )
+      const iframe = page.locator('.sigil-canvas-iframe')
+      const width = () =>
+        iframe.evaluate((frame: HTMLIFrameElement) => frame.contentWindow!.innerWidth)
+      const originalWidth = await width()
+      const picture = iframe.contentFrame().locator('[data-sigil-id="shared-picture"]')
+      await expect(picture).toBeAttached()
+      if (studio) await activate(page.getByTitle('插入圖片至頁尾', { exact: true }))
+      else
+        expect(
+          await page.evaluate(() =>
+            (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('insert-image-here'),
+          ),
+        ).toBe(true)
+      const library = page.getByRole('dialog', {
+        name: label('插入圖片至頁尾', 'Insert image here'),
+        exact: true,
+      })
+      await expect(library).toBeVisible()
+      await activate(
+        library.getByRole('tab', { name: label('本頁圖片', 'Page images'), exact: true }),
+      )
+      await activate(button(library, label('查看位置 Shared cover', 'View locations Shared cover')))
+      const choices = (dialog: Locator) =>
+        dialog.getByRole('listitem').filter({ hasText: 'Shared cover' })
+      const locked = library.getByRole('listitem').filter({ hasText: 'Locked cover' })
+      await expect(locked.locator('[data-media-location-replace]')).toHaveCount(0)
+      await activate(choices(library).locator('summary'))
+      const replaceTablet = (dialog: Locator) =>
+        button(dialog, label('更換平板圖', 'Replace tablet image'))
+      await expect(replaceTablet(choices(library))).toBeVisible()
+      if (info.project.name === 'chromium') {
+        await replaceTablet(choices(library)).scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('media-location-replace.png'),
+          animations: 'disabled',
+        })
+      }
+      await activate(replaceTablet(choices(library)))
+      const picker = page.getByRole('dialog', {
+        name: label('媒體庫', 'Media library'),
+        exact: true,
+      })
+      await expect(library).toBeHidden()
+      await expect(picker).toBeVisible()
+      await expect.poll(width).toBe(768)
+      await page.keyboard.press('Escape')
+      const back = button(page, label('返回圖片使用位置', 'Return to image locations'))
+      await activate(back)
+      const review = page.getByRole('dialog', {
+        name: label('圖片使用位置', 'Image locations'),
+        exact: true,
+      })
+      await expect(replaceTablet(choices(review))).toBeFocused()
+      await expect.poll(width).toBe(originalWidth)
+
+      await activate(button(choices(review), label('預覽所在版面', 'Preview in layout')))
+      const layout = review.getByRole('region', { name: label('圖片所在版面', 'Image in layout') })
+      await activate(layout.locator('.sigil-media-replacement-options summary'))
+      await activate(replaceTablet(layout))
+      await expect(picker).toBeVisible()
+      await activate(
+        picker.getByRole('tab', { name: label('本頁圖片', 'Page images'), exact: true }),
+      )
+      await activate(button(picker, 'Replacement photo'))
+      await expect(picker).toBeHidden()
+      await expect(picture.locator('[data-sigil-id="tablet-source"]')).toHaveAttribute(
+        'srcset',
+        candidate,
+      )
+      await expect(picture.locator('[data-sigil-id="phone-source"]')).toHaveAttribute('srcset', src)
+      await expect(picture.locator('img')).toHaveAttribute('src', src)
+      await expect(picture.locator('img')).toHaveAttribute('alt', 'Keep this description')
+      await activate(back)
+      await expect(review).toBeVisible()
+      await expect(replaceTablet(choices(review))).toHaveCount(0)
+      await expect.poll(width).toBe(originalWidth)
+      await page.keyboard.press('Escape')
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(picture.locator('[data-sigil-id="tablet-source"]')).toHaveAttribute(
+        'srcset',
+        src,
+      )
+      expect(errors.filter((error) => error !== sandboxMessage)).toEqual([])
+    })
+  })
+}
+
+for (const width of [320, 1360]) {
+  test.describe(`${width}px 素材位置描述`, () => {
+    test.use({ viewport: { width, height: 810 }, hasTouch: width === 320 })
+
+    test('批次更新同一素材的各處描述後返回原使用位置', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/activity/')
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const cover = frame.locator('img[data-sigil-id="activity-image"]')
+      await expect(cover).toHaveJSProperty('naturalWidth', 1200)
+      const src = (await cover.getAttribute('src'))!
+      const draft = imagesForReview(src)
+      draft.root.children = [
+        {
+          id: 'activity-image',
+          type: 'image',
+          name: '桌面封面',
+          attributes: { src, alt: '原始活動照片' },
+        },
+        {
+          id: 'phone-picture',
+          type: 'section',
+          tagName: 'picture',
+          attributes: { 'data-mobile-picture': 'v1' },
+          children: [
+            {
+              id: 'phone-source',
+              type: 'section',
+              tagName: 'source',
+              attributes: {
+                'data-mobile-image': 'v1',
+                media: responsiveImageSourceMedia.mobile,
+                srcset: src,
+              },
+            },
+            {
+              id: 'phone-cover',
+              type: 'image',
+              name: '手機封面',
+              attributes: { src: src + '#fallback' },
+            },
+          ],
+        },
+        {
+          id: 'other-cover',
+          type: 'image',
+          name: '其他封面',
+          attributes: { src: src + '#another', alt: '另一張照片的描述' },
+        },
+        ...Array.from({ length: 12 }, (_, index) => ({
+          id: `proof-${index}`,
+          type: 'image',
+          name: `印刷色票 ${index + 1}`,
+          attributes: { src, alt: `色票 ${index + 1}` },
+        })),
+      ]
+      await page.evaluate(
+        (doc) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(doc)),
+        draft,
+      )
+      await page.reload()
+      const use = (control: Locator) => (width === 320 ? control.tap() : control.press('Enter'))
+      if (width === 320) await use(button(page, '更多工具'))
+      await use(
+        width === 320
+          ? button(page, '插入圖片至頁尾')
+          : page.getByTitle('插入圖片至頁尾', { exact: true }),
+      )
+      const media = page.getByRole('dialog', { name: '插入圖片至頁尾', exact: true })
+      const catalogFilter = media.getByRole('combobox', { name: '本頁使用情況' })
+      await catalogFilter.selectOption('used')
+      await use(button(media, '查看位置 工作坊版畫照片'))
+      const locationSearch = media.getByRole('searchbox', {
+        name: '搜尋區段、圖層或替代文字',
+      })
+      await locationSearch.fill('封面')
+      const edit = button(media, '編輯各處圖片描述')
+      await use(edit)
+      const audit = page.getByRole('dialog', { name: '素材使用位置的描述', exact: true })
+      await expect(audit.getByText('工作坊版畫照片', { exact: true })).toBeVisible()
+      const imageList = audit.getByRole('listbox', { name: '頁面圖片' })
+      await expect(imageList.getByRole('option')).toHaveCount(14)
+      const alt = audit.getByRole('textbox', { name: '替代文字', exact: true })
+      const search = audit.getByRole('searchbox', { name: '搜尋圖片' })
+      await search.fill('封面')
+      await expect(imageList.getByRole('option')).toHaveCount(2)
+      await imageList.getByRole('option', { name: /手機封面/ }).click()
+      await expect(audit.locator('.sigil-alt-current img')).toHaveAttribute('src', src)
+      await alt.fill('版畫紙張的近照')
+      await imageList.getByRole('option', { name: /桌面封面/ }).click()
+      await alt.fill('學員在桌邊整理版畫')
+      await use(button(audit, '核對草稿（2）'))
+      const drafts = audit.getByRole('region', { name: '核對圖片描述草稿' })
+      await expect(drafts.getByRole('checkbox')).toHaveCount(2)
+      const phone = frame.locator('img[data-sigil-id="phone-cover"]')
+      await expect(cover).toHaveAttribute('alt', '原始活動照片')
+      expect(await phone.getAttribute('alt')).toBeNull()
+      if (width === 320 && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('description-drafts-from-asset-320.png'),
+          animations: 'disabled',
+        })
+      await use(button(drafts, '套用所選描述'))
+      await expect(cover).toHaveAttribute('alt', '學員在桌邊整理版畫')
+      await expect(phone).toHaveAttribute('alt', '版畫紙張的近照')
+      await expect(frame.locator('img[data-sigil-id="other-cover"]')).toHaveAttribute(
+        'alt',
+        '另一張照片的描述',
+      )
+      await use(button(audit, '完成'))
+      await expect(audit).toBeHidden()
+      await expect(edit).toBeFocused()
+      await expect(locationSearch).toHaveValue('封面')
+      const locations = media.getByRole('list', { name: '圖片使用位置' })
+      await expect(locations).toContainText('版畫紙張的近照')
+      await expect(locations).toContainText('學員在桌邊整理版畫')
+      await locationSearch.fill('')
+      await use(button(media, '下一頁'))
+      await expect(locations).toContainText('印刷色票 12')
+      await use(edit)
+      await use(button(audit, '完成'))
+      await expect(edit).toBeFocused()
+      await expect(locations.getByRole('listitem')).toHaveCount(2)
+      await expect(locations).toContainText('印刷色票 12')
+      await use(button(media, '返回搜尋結果'))
+      await expect(catalogFilter).toHaveValue('used')
+      await page.keyboard.press('Escape')
+      await expect(media).toBeHidden()
+      const undo = button(page, '復原')
+      if (!(await undo.isVisible())) await use(button(page, '更多工具'))
+      await use(undo)
+      await expect(cover).toHaveAttribute('alt', '原始活動照片')
+      expect(await phone.getAttribute('alt')).toBeNull()
+      await expect(undo).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+  })
 }
 
 test.describe('320px 觸控 Studio', () => {

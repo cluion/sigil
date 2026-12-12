@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode } from '@cluion/sigil-core'
-import { layerSearchActions, prepareDemo } from './demo-fixture'
+import { layerSearchActions, openLayerResultOptions, prepareDemo } from './demo-fixture'
 
 const booking = (id: string, name = 'Ticket registration'): ComponentNode => ({
   id,
@@ -57,6 +57,7 @@ for (const touch of [false, true]) {
       }
 
       await query.fill('Ticket registration')
+      await openLayerResultOptions(panel, use)
       await expect(results).toHaveCount(4)
       await use(button(panel, 'Review matches'))
       const review = page.getByRole('dialog', { name: 'Review matching layers' })
@@ -138,6 +139,7 @@ for (const touch of [false, true]) {
         engine.update('keep-morning', { locked: true })
       })
       const unlockedBatch = layerSearchActions(page, panel, use)
+      await openLayerResultOptions(panel, use)
       await use(unlockedBatch.trigger)
       await expect(unlockedBatch.item('Rename matches (1)')).toBeVisible()
       await expect(unlockedBatch.item('Rename matches (2)')).toHaveCount(0)

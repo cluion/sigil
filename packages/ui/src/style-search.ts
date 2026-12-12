@@ -108,8 +108,12 @@ export function mountStyleSearch(
   const input = doc.createElement('input')
   input.type = 'search'
   input.className = 'sigil-input'
-  input.placeholder = uiText(i18n, 'style.search', '尋找樣式欄位')
-  input.setAttribute('aria-label', input.placeholder)
+  input.placeholder = uiText(i18n, 'style.search_placeholder', '欄位或值')
+  input.setAttribute('aria-label', uiText(i18n, 'style.search', '尋找樣式欄位'))
+  input.setAttribute(
+    'aria-description',
+    uiText(i18n, 'style.search_description', '可搜尋欄位、CSS 屬性或值。輸入 =24px 可比對完整值。'),
+  )
   input.autocomplete = 'off'
   input.spellcheck = false
   input.value = search.query
@@ -417,42 +421,53 @@ export function mountStyleSearch(
     search.query = input.value
     search.source = sourceFilter.value
     renderPinned()
-    const words = input.value.normalize('NFKC').split(/\s+/).map(normalize).filter(Boolean)
+    const phrase = input.value.trim()
+    const exactValue = phrase.startsWith('=') ? phrase.slice(1).trim() : undefined
+    const valueQuery = phrase.toLowerCase()
+    const words = phrase.normalize('NFKC').split(/\s+/).map(normalize).filter(Boolean)
     const query = words.join('')
     const scoped = search.source !== 'all'
-    const searching = !!query || scoped
+    const searching = !!phrase || scoped
     retainLabel.hidden = !searching && !retain.checked
     const recent = !searching && showRecent
     const matches = searching
       ? entries
-          .filter(
-            (entry) =>
-              available(entry.element, entry.panel) &&
-              (!query ||
-                entry.terms.some((term) => term.includes(query)) ||
-                words.every(
-                  (word) =>
-                    entry.section.includes(word) || entry.terms.some((term) => term.includes(word)),
-                )) &&
-              (!scoped || matchesSource(entry)),
-          )
-          .sort((a, b) => rank(a.terms) - rank(b.terms))
+          .flatMap((entry) => {
+            if (!available(entry.element, entry.panel)) return []
+            const { value, source } = readValue(entry)
+            if (
+              scoped &&
+              (!value || !source || (source === device) !== (search.source === 'current'))
+            )
+              return []
+            const priority = rank(entry, source ? value : undefined)
+            return priority === undefined ? [] : [{ entry, priority }]
+          })
+          .sort((a, b) => a.priority - b.priority)
+          .map(({ entry }) => entry)
       : recent
         ? recentProperties.flatMap((property) => {
             const entry = entries.find((item) => item.property === property)
             return entry && available(entry.element, entry.panel) ? [entry] : []
           })
         : []
-    function matchesSource(entry: StyleSearchField) {
-      const { value, source } = readValue(entry)
-      return (
-        !!value && !!source && (search.source === 'current' ? source === device : source !== device)
+    function rank(
+      { terms, section }: (typeof entries)[number],
+      value?: string,
+    ): number | undefined {
+      if (!phrase) return 0
+      if (exactValue !== undefined) return exactValue && value === exactValue ? 0 : undefined
+      if (query && terms.includes(query)) return 0
+      const foldedValue = value?.toLowerCase()
+      if (foldedValue === valueQuery) return 1
+      if (query && terms.some((term) => term.startsWith(query))) return 2
+      if (query && terms.some((term) => term.includes(query))) return 3
+      if (
+        query &&
+        words.every((word) => section.includes(word) || terms.some((term) => term.includes(word)))
       )
-    }
-    function rank(terms: string[]): number {
-      if (terms.includes(query)) return 0
-      if (terms.some((term) => term.startsWith(query))) return 1
-      return terms.some((term) => term.includes(query)) ? 2 : 3
+        return 4
+      if (foldedValue?.includes(valueQuery)) return 5
     }
     let message = ''
     if (searching) {
@@ -463,7 +478,7 @@ export function mountStyleSearch(
           )
         : scoped
           ? uiText(i18n, 'style.search_source_empty', '此來源沒有符合的欄位。')
-          : uiText(i18n, 'style.search_empty', '找不到符合的欄位，試試「內距」或「padding」。')
+          : uiText(i18n, 'style.search_empty', '找不到符合的欄位。可試試「內距」、24px 或 =24px。')
     }
     if (status.textContent !== message) status.textContent = message
     recentHeading.hidden = !recent || !matches.length

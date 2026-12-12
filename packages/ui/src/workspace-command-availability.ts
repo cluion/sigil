@@ -2,6 +2,11 @@ import type { CommandContext, CommandDefinition, ReactiveI18n } from '@cluion/si
 import type { CommandPaletteItem } from './command-palette.js'
 import { uiText } from './i18n.js'
 
+const needsSelection = [
+  '先在畫布或圖層選取元件。',
+  'Select a component on the canvas or in Layers.',
+] as const
+
 const labels = {
   undo: ['目前沒有可復原的編輯。', 'There are no edits to undo.'],
   redo: ['先復原一筆編輯，才有項目可重做。', 'Undo an edit first to make it available to redo.'],
@@ -11,9 +16,11 @@ const labels = {
     'Select a location that can contain the copied component.',
   ],
   'paste-empty': ['先在編輯器複製一個元件。', 'Copy a component in the editor first.'],
-  'find-style-field': [
-    '先在畫布或圖層選取元件。',
-    'Select a component on the canvas or in Layers.',
+  'find-content-field': needsSelection,
+  'find-style-field': needsSelection,
+  'edit-component-classes': [
+    '先選取未鎖定且不在鎖定容器內的元件。',
+    'Select an unlocked component outside locked containers.',
   ],
   'compare-device-declarations': [
     '選取有裝置專屬樣式的元件。',

@@ -17,6 +17,8 @@ export interface PreviewBookmark extends ReadingBookmarkDetails {
   editable?: boolean
 }
 
+export type ReadingBookmarkReviewItem = Pick<PreviewBookmark, 'key' | 'pinnedAt'>
+
 export interface PreviewBookmarks {
   view: { query: string; order: 'recent' | 'position'; review: ReviewFilter; lastKey?: string }
   read(): { entries: readonly PreviewBookmark[]; currentAvailable: boolean; currentSaved: boolean }
@@ -92,10 +94,11 @@ export function createPreviewBookmarkControl(
     jump(key: string): void
     jumpAtSavedViewport?(key: string): void
     edit?(key: string): void
+    startReview?(items: readonly ReadingBookmarkReviewItem[], start: number): void
     standalone?: boolean
   },
 ) {
-  const { jump, jumpAtSavedViewport, edit, standalone = false } = options
+  const { jump, jumpAtSavedViewport, edit, startReview, standalone = false } = options
   const { view } = actions
   const details = standalone ? undefined : doc.createElement('details')
   const element = details ?? doc.createElement('section')
@@ -132,6 +135,9 @@ export function createPreviewBookmarkControl(
   filters.className = 'sigil-preview-bookmark-filters'
   filters.append(searchRow, review, order)
   const empty = doc.createElement('p')
+  const start = doc.createElement('button')
+  start.type = 'button'
+  start.hidden = true
   const list = doc.createElement('ul')
   list.setAttribute('role', 'list')
   const editor = doc.createElement('form')
@@ -167,7 +173,8 @@ export function createPreviewBookmarkControl(
   notice.setAttribute('role', 'status')
   notice.setAttribute('aria-atomic', 'true')
   notice.hidden = true
-  element.append(toggle, filters, editor, notice, empty, list)
+  element.append(toggle, filters, start, editor, notice, empty, list)
+  let pending: ReadingBookmarkReviewItem[] = []
   let editing: PreviewBookmark | undefined
   let composing = false
 
@@ -301,6 +308,13 @@ export function createPreviewBookmarkControl(
       view.review === 'all'
         ? found
         : found.filter((entry) => !!entry.completed === (view.review === 'completed'))
+    const ordered =
+      view.order === 'position' ? [...matches].sort((a, b) => a.percent - b.percent) : matches
+    pending = startReview
+      ? ordered.filter((entry) => !entry.completed).map(({ key, pinnedAt }) => ({ key, pinnedAt }))
+      : []
+    start.hidden = !!edited || !pending.length
+    start.textContent = text('bookmark_start_review', '開始預覽校稿', 'Start preview review')
     empty.hidden = !!edited || matches.length !== 0
     empty.textContent = entries.length
       ? text('bookmark_no_matches', '找不到符合的書籤。', 'No matching bookmarks.')
@@ -311,8 +325,6 @@ export function createPreviewBookmarkControl(
       ? (doc.activeElement as HTMLButtonElement)
       : null
     let nextFocus: HTMLButtonElement | undefined
-    const ordered =
-      view.order === 'position' ? [...matches].sort((a, b) => a.percent - b.percent) : matches
     const items = ordered.map((entry) => {
       const row = doc.createElement('li')
       const destination = doc.createElement('button')
@@ -501,6 +513,16 @@ export function createPreviewBookmarkControl(
   toggle.addEventListener('click', () => {
     actions.toggleCurrent()
     refresh()
+  })
+  start.addEventListener('click', () => {
+    if (!start.hidden)
+      startReview?.(
+        pending,
+        Math.max(
+          0,
+          pending.findIndex(({ key }) => key === view.lastKey),
+        ),
+      )
   })
   cancel.addEventListener('click', endEdit)
   editor.addEventListener('compositionstart', () => {

@@ -18,6 +18,7 @@ import {
   type DeviceStyleValue,
 } from './style-device.js'
 import {
+  fontFamilyChoices,
   presets,
   presetLabels,
   sameTypography,
@@ -43,11 +44,7 @@ const typeChoices = {
     ['600', '600', '半粗體', 'Semibold'],
     ['bold', 'bold', '粗體', 'Bold'],
   ],
-  'font-family': [
-    ['system', 'system-ui, sans-serif', '系統無襯線', 'System sans serif'],
-    ['serif', 'Georgia, "Times New Roman", serif', '襯線', 'Serif'],
-    ['monospace', 'ui-monospace, monospace', '等寬', 'Monospace'],
-  ],
+  'font-family': fontFamilyChoices,
 } as const
 const wrapChoices = {
   'white-space': [
@@ -114,6 +111,7 @@ export function createTypographyFields(
   i18n?: I18n,
   accepts?: AcceptsTypographyValue,
   acceptsDeclaration?: (property: string, value: string) => boolean,
+  canvasFrame?: HTMLIFrameElement,
 ) {
   const el = document.createElement('div')
   el.className = 'sigil-typography-fields'
@@ -248,6 +246,7 @@ export function createTypographyFields(
             target: deviceLabel(device, i18n),
             sample: componentDisplayName(node, { i18n }),
             current,
+            layout: canvasFrame && { canvasFrame, engine, device, id: node.id },
             validate(value) {
               if (fluid.disabled || engine.getSelection() !== node.id || effective !== current)
                 return t(

@@ -6,9 +6,13 @@ export function isKeyboardFocusRing(value: string | undefined): value is keyof t
   return value !== undefined && Object.hasOwn(colors, value)
 }
 
-export const KEYBOARD_FOCUS_RING_CSS = Object.entries(colors)
-  .map(
-    ([preset, color]) =>
-      `[${KEYBOARD_FOCUS_RING_ATTRIBUTE}="${preset}"]:focus-visible{outline:3px solid ${color};outline-offset:3px}`,
-  )
-  .join('')
+export function keyboardFocusRingStyles(state: string) {
+  return Object.entries(colors)
+    .map(
+      ([preset, color]) =>
+        `[${KEYBOARD_FOCUS_RING_ATTRIBUTE}="${preset}"]${state}{outline:3px solid ${color};outline-offset:3px}`,
+    )
+    .join('')
+}
+
+export const KEYBOARD_FOCUS_RING_CSS = keyboardFocusRingStyles(':focus-visible')

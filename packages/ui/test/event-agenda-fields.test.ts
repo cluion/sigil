@@ -5,13 +5,75 @@ import {
 } from '@cluion/sigil-blocks'
 import { createEngine, createI18n, findNode } from '@cluion/sigil-core'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CreateEventAgendaItem } from '../src/event-agenda-fields.js'
+import {
+  agendaStartTime,
+  readAgendaTime,
+  type CreateEventAgendaItem,
+} from '../src/event-agenda-fields.js'
+import { reviewAgendaTimes } from '../src/event-agenda-review.js'
 import { createInspector } from '../src/inspector.js'
 import { createPropsPanel } from '../src/props.js'
 
 const cleanups: (() => void)[] = []
 afterEach(() => {
   while (cleanups.length) cleanups.pop()!()
+})
+
+describe('agenda start times', () => {
+  it.each([
+    ['09:00–10:30', 9 * 3600],
+    ['9:05:02', 9 * 3600 + 5 * 60 + 2],
+    ['上午 １２：３０', 30 * 60],
+    ['下午 2:15 至 3:00', 14 * 3600 + 15 * 60],
+    ['12:05 PM', 12 * 3600 + 5 * 60],
+    ['9:00 AM to 10:30 AM', 9 * 3600],
+  ])('reads %s', (text, seconds) => {
+    expect(agendaStartTime(text)).toBe(seconds)
+  })
+
+  it.each(['待定', '24:00', '13:15 PM', '9:73', '6:00–7:30 PM', '09:00–待定', 'Day 2 08:00'])(
+    'leaves %s unrecognized',
+    (text) => expect(agendaStartTime(text)).toBeUndefined(),
+  )
+
+  it('reads AM/PM ranges and the boundary at midnight without counting an overnight range', () => {
+    expect(readAgendaTime('下午 1:00–2:15')).toEqual({ start: 46_800, end: 51_300 })
+    expect(readAgendaTime('23:30–24:00')).toEqual({ start: 84_600, end: 86_400 })
+    expect(readAgendaTime('23:30–00:30')).toEqual({ start: 84_600, issue: 'rangeOrder' })
+    expect(readAgendaTime('上午 11:30–12:30')).toEqual({ start: 41_400, issue: 'rangeOrder' })
+  })
+})
+
+describe('agenda time review', () => {
+  it('joins overlap chains, preserves touching intervals and separates unverified items', () => {
+    const list = blockEventAgenda({
+      items: [
+        { time: '10:25–11:30', title: 'C' },
+        { time: '09:00–10:00', title: 'A' },
+        { time: '09:45–10:30', title: 'B' },
+        { time: '11:30–12:00', title: 'Next' },
+        { time: '16:50–17:10', title: 'E' },
+        { time: '17:00–17:45', title: 'F' },
+        { time: '待定', title: 'Pending' },
+        { time: '18:00', title: 'Start only' },
+        { time: '23:00–01:00', title: 'Overnight' },
+      ],
+    }).children!.at(-1)!
+    list.children![2]!.locked = true
+    const review = reviewAgendaTimes(list)
+    expect(review.checked).toBe(6)
+    expect(review.conflicting).toBe(5)
+    expect(review.overlaps.map((group) => group.map(({ title }) => title))).toEqual([
+      ['A', 'B', 'C'],
+      ['E', 'F'],
+    ])
+    expect(review.overlaps[0]![1]!.editable).toBe(false)
+    expect(review.unverified.map(({ reason }) => reason)).toEqual([
+      'invalidTime',
+      'missingEnd',
+      'rangeOrder',
+    ])
+  })
 })
 
 describe.each([createInspector, createPropsPanel])('%p', (mount) => {
@@ -94,6 +156,23 @@ describe.each([createInspector, createPropsPanel])('%p', (mount) => {
       status,
     }
   }
+
+  it('keeps a locked agenda reviewable without offering edit controls', () => {
+    const ui = setup({
+      items: [
+        { time: '09:00–10:00', title: 'Opening' },
+        { time: '09:45–10:30', title: 'Demo' },
+      ],
+    })
+    ui.engine.update(ui.sessions.id, { locked: true })
+    const review = ui.container.querySelector<HTMLDetailsElement>('.sigil-agenda-time-review')!
+    expect(review.hidden).toBe(false)
+    review.open = true
+    review.dispatchEvent(new Event('toggle'))
+    expect(review.querySelector('summary')?.textContent).toContain('有重疊 2 場')
+    expect(review.querySelector('ul')?.textContent).toContain('Opening')
+    expect(review.querySelectorAll('ul button')).toHaveLength(0)
+  })
 
   it('opens on an earlier agenda block, preserves drafts between its list and section, and adds a native entry in one undo step', () => {
     const ui = setup({ legacy: true })

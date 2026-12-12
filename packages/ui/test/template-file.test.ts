@@ -55,17 +55,25 @@ describe('Sigil template files', () => {
   it('reports unsupported versions separately', () => {
     expect(readTemplateFile(rawFile(node, 2))).toEqual({ ok: false, reason: 'version' })
   })
+
+  it.each([280, 281])('checks usage note length on portable files (%i)', (length) => {
+    const usageNote = '甲'.repeat(length)
+    const encoded = writeTemplateFile({ ...template, usageNote })
+    if (length === 280) {
+      expect(readTemplateFile(encoded!)).toEqual({ ok: true, template: { ...template, usageNote } })
+    } else expect(encoded).toBeUndefined()
+  })
 })
 
 describe('Sigil template collections', () => {
-  const first = { ...template, label: '展覽封面', id: 'other-library' }
+  const first = { ...template, label: '展覽封面', id: 'other-library', usageNote: '印刷展覽用' }
   const second = { ...template, label: '展覽資訊' }
   const entries = [prepareTemplateCollectionEntry(first)!, prepareTemplateCollectionEntry(second)!]
   const collection = writeTemplateCollection(entries)!
 
   it('round trips distinct templates and counts multibyte data for the download limit', () => {
     expect(new TextEncoder().encode(collection).byteLength).toBe(templateCollectionBytes(entries))
-    const expected = { ...template, label: first.label }
+    const expected = { ...template, label: first.label, usageNote: first.usageNote }
     expect(readTemplateUpload(collection)).toEqual({
       kind: 'collection',
       templates: [

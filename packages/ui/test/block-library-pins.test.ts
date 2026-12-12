@@ -79,6 +79,61 @@ function press(target: HTMLElement, key: string, options: KeyboardEventInit = {}
 }
 
 describe('區塊釘選與結果導覽', () => {
+  it('瀏覽圖卡只讀取定義資料，切換清單、釘選與語系不會呼叫工廠', () => {
+    const i18n = createI18n({ zh: {}, en: {} })
+    const title = { ...definition('heading', '標題'), rootTag: 'h2', preview: vi.fn() }
+    const custom = {
+      ...definition('__proto__', '自訂'),
+      rootTag: 'div',
+      icon: '<img src=x>',
+      preview: vi.fn(),
+    }
+    const lib = setup([title, custom], { i18n })
+    const toggle = lib.box.querySelector<HTMLButtonElement>('.sigil-block-view')!
+    const original = lib.engine.getTree()
+    expect(lib.item('heading').querySelector('.sigil-block-diagram svg')).toBeTruthy()
+    expect(lib.item('__proto__').querySelector('.sigil-block-diagram')?.textContent).toBe(
+      custom.icon,
+    )
+    expect(lib.box.querySelector('img')).toBeNull()
+    lib.pin('heading').click()
+    lib.filter.click()
+    expect(toggle.hidden).toBe(true)
+    lib.filter.click()
+    lib.query('標題')
+    toggle.click()
+    expect(toggle.title).toBe('切換為區塊圖卡')
+    expect(lib.box.querySelector('.sigil-block-diagram')).toBeNull()
+    i18n.setLocale('en')
+    expect(toggle.title).toBe('Show block cards')
+    toggle.click()
+    expect(toggle.title).toBe('Show block list')
+    expect(lib.ids()).toEqual(['heading'])
+    expect(lib.item('heading').querySelector('.sigil-block-diagram')).toBeTruthy()
+    expect(lib.pin('heading').getAttribute('aria-pressed')).toBe('true')
+    for (const def of [title, custom]) {
+      expect(def.create).not.toHaveBeenCalled()
+      expect(def.preview).not.toHaveBeenCalled()
+    }
+    expect(lib.engine.getTree()).toBe(original)
+    expect(lib.engine.canUndo()).toBe(false)
+  })
+
+  it('自訂區塊庫保留清單預設，儲存空間不可用時仍可切換與插入', () => {
+    vi.spyOn(window, 'sessionStorage', 'get').mockImplementation(() => {
+      throw new DOMException('Storage unavailable', 'SecurityError')
+    })
+    const def = definition('note', '備註')
+    const lib = setup([def], { workspaceSessionStorageKey: 'test' })
+    const toggle = lib.box.querySelector<HTMLButtonElement>('.sigil-block-view')!
+    expect(lib.box.querySelector('.sigil-block-diagram')).toBeNull()
+    toggle.click()
+    expect(lib.item('note').querySelector('.sigil-block-diagram')).toBeTruthy()
+    lib.item('note').click()
+    expect(def.create).toHaveBeenCalledTimes(1)
+    expect(lib.engine.getTree().children?.at(-1)?.content).toBe('備註')
+  })
+
   it('釘選不會建立區塊，篩選與搜尋保留分類、選取、文件與復原紀錄', () => {
     const faq = definition('accordion', '折疊式 FAQ', '行銷')
     const text = definition('text', '文字')

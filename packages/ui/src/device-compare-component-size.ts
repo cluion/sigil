@@ -4,6 +4,8 @@ import {
   comparedComputedStylesCss,
   createComparedComputedStyles,
   type ComparedComputedStyleView,
+  type ComparedStyleDeclaration,
+  type EditComparedDeclaration,
 } from './device-compare-computed-styles.js'
 import {
   compareSpacingProperties,
@@ -895,7 +897,12 @@ export function openCompareComponentSize(options: {
   onScanWidths?(trigger: HTMLButtonElement): boolean
   computedStyles?: {
     properties(): readonly string[]
+    declarations(
+      device: ResponsiveDevice,
+      properties: readonly string[],
+    ): readonly (ComparedStyleDeclaration | undefined)[] | undefined
     initialView?: ComparedComputedStyleView
+    declarationEditor?(side: SizeRow['side']): EditComparedDeclaration | undefined
     edit?(side: SizeRow['side'], view: ComparedComputedStyleView, property?: string): boolean
   }
   readStyles?(side: SizeRow['side'], properties: readonly string[]): readonly string[] | undefined
@@ -1711,17 +1718,22 @@ export function openCompareComponentSize(options: {
       const properties = computedOptions.properties()
       computedPanel.update(
         properties,
-        rows.map(({ side, pane, device, width, viewportLabel, size, canEditComputed }) => {
-          const values = readStyles(side, properties)
-          return {
-            side,
-            pane,
-            viewport: viewportLabel ?? `${device} · ${width} px`,
-            values,
-            unavailable: values ? undefined : size.kind === 'box' ? 'unavailable' : size.kind,
-            editable: canEditComputed && !!values,
-          }
-        }),
+        rows.map(
+          ({ side, pane, device, deviceKey, width, viewportLabel, size, canEditComputed }) => {
+            const values = readStyles(side, properties)
+            return {
+              side,
+              pane,
+              device: deviceKey,
+              viewport: viewportLabel ?? `${device} · ${width} px`,
+              values,
+              declarations: values && computedOptions.declarations(deviceKey, properties),
+              editDeclaration: values && computedOptions.declarationEditor?.(side),
+              unavailable: values ? undefined : size.kind === 'box' ? 'unavailable' : size.kind,
+              editable: canEditComputed && !!values,
+            }
+          },
+        ),
       )
       return
     }

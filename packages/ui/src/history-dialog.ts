@@ -18,6 +18,11 @@ import {
 import { createBlockPreviewFrame } from './block-preview-frame.js'
 import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { downloadFile, downloadFilename } from './download-file.js'
+import {
+  describeHistoryStyleChanges,
+  historyStyleCaptions,
+  historyStyleHighlights,
+} from './history-style-summary.js'
 import { subscribeLocale } from './i18n.js'
 import { openHistoryFieldReview, openHistoryStepComparison } from './page-change-review.js'
 import { highlightSearchText, normalizeSearchText, searchExcerpt } from './search-excerpt.js'
@@ -41,10 +46,19 @@ const stepReferences = new WeakMap<
 >()
 const devices = ['desktop', 'tablet', 'mobile'] as const
 const captions = {
+  ...historyStyleCaptions,
   title: ['編輯歷程', 'Edit history'],
   list: ['歷程步驟', 'History steps'],
   search: ['搜尋歷程', 'Search history'],
   clear_search: ['清除搜尋', 'Clear search'],
+  action_type: ['動作類型', 'Action type'],
+  all_actions: ['所有動作', 'All actions'],
+  action_count: ['{action} · {count}', '{action} · {count}'],
+  clear_filters: ['清除篩選', 'Clear filters'],
+  no_action_matches: [
+    '沒有符合這類動作的步驟。可改選動作類型或清除篩選。',
+    'No steps match this action type. Choose another action or clear the filters.',
+  ],
   matches: ['{count} 個相符步驟', '{count} matching steps'],
   one_match: ['1 個相符步驟', '1 matching step'],
   no_matches: [
@@ -241,6 +255,23 @@ const styles = `
 .sigil-history-search input::placeholder { color: var(--history-muted); opacity: 1; }
 .sigil-history-search input::-webkit-search-cancel-button { display: none; }
 .sigil-history-search-status,.sigil-history-download-status { margin: 0; color: var(--history-muted); overflow-wrap: anywhere; }
+.sigil-history-action-filter { display:flex; flex-wrap:wrap; gap:6px; align-items:end; }
+.sigil-history-action-filter label { display:grid; flex:1 1 8rem; gap:4px; min-width:0; }
+.sigil-history-action-filter select {
+  box-sizing:border-box; min-width:0; width:100%; min-height:36px; padding:5px 8px;
+  border:1px solid var(--history-border); border-radius:6px;
+  background-color:var(--history-surface); color:inherit; font:inherit; font-size:1rem;
+  -webkit-appearance:none; appearance:none; padding-inline-end:24px; text-overflow:ellipsis;
+  background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),
+    linear-gradient(135deg,currentColor 50%,transparent 50%);
+  background-position:right 12px center,right 8px center;
+  background-size:4px 4px; background-repeat:no-repeat;
+}
+.sigil-history-action-filter select:dir(rtl) { background-position:left 8px center,left 12px center; }
+@media (forced-colors:active) {
+  .sigil-history-action-filter select { appearance:auto; background-image:none; }
+}
+.sigil-history-dialog .sigil-history-action-filter button { min-height:36px; }
 .sigil-history-filters {display:flex;flex-wrap:wrap;column-gap:12px;align-items:center;}
 .sigil-history-filters:not(:has(label:not([hidden]))) {display:none;}
 .sigil-history-filters label {display:flex;align-items:center;gap:8px;min-block-size:32px;overflow-wrap:anywhere;cursor:pointer;}
@@ -296,6 +327,9 @@ const styles = `
 .sigil-history-description { min-width: 0; display: grid; overflow-wrap: anywhere; }
 .sigil-history-label { font-weight: 600; }
 .sigil-history-target, .sigil-history-detail { font-size: .875em; color: var(--history-muted); }
+.sigil-history-style-detail {
+  font: .875em/1.5 ui-monospace, monospace; color: var(--history-muted);
+}
 .sigil-history-description mark { color: var(--history-text); background: var(--history-match); }
 .sigil-history-states { display: grid; justify-items: end; gap: 2px; white-space: nowrap; }
 .sigil-history-status, .sigil-history-saved, .sigil-history-reference { color: var(--history-muted); font-size: .875em; }
@@ -309,6 +343,7 @@ const styles = `
   .sigil-history-dialog :is(button, input, select, summary), .sigil-history-entry { min-height: 44px; }
 }
 @media (max-width: 480px) {
+  .sigil-history-dialog .sigil-history-action-filter :is(select,button) { min-height:44px; }
   .sigil-history-search .sigil-history-clear_search {
     flex: 0 0 44px; min-height: 44px; padding: 0; font-size: 0;
   }
@@ -405,6 +440,14 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   list.autofocus = true
   list.setAttribute('role', 'listbox')
   query.setAttribute('aria-controls', list.id)
+  const actionFilter = doc.createElement('div')
+  actionFilter.className = 'sigil-history-action-filter'
+  const actionField = doc.createElement('label')
+  const actionCaption = doc.createElement('span')
+  const actionPicker = doc.createElement('select')
+  actionPicker.setAttribute('aria-controls', list.id)
+  actionField.append(actionCaption, actionPicker)
+  actionFilter.append(actionField)
   const steps = doc.createElement('div')
   steps.className = 'sigil-history-steps'
   const referenceStrip = doc.createElement('div')
@@ -443,6 +486,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   checkpointStatus.hidden = true
   steps.append(
     search,
+    actionFilter,
     filters,
     searchStatus,
     referenceStrip,
@@ -547,6 +591,12 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     searchHistory()
     query.focus({ preventScroll: true })
   })
+  const clearFilters = button(actionFilter, 'clear_filters', () => {
+    actionPicker.value = ''
+    namedOnly.checked = componentOnly.checked = false
+    applyFilters()
+    ;(actionFilter.hidden ? query : actionPicker).focus({ preventScroll: true })
+  })
   const first = button(pages, 'first', () => choose(0))
   const present = button(pages, 'current_step', () => choose(current))
   const lastSaved = button(pages, 'last_saved', () => choose(savedIndex))
@@ -627,6 +677,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   let terms: string[] = []
   let matches: number[] = []
   const scopedResults = new Map<number, PageChange>()
+  const styleSummaries = new Map<number, readonly string[]>()
   const cachedChanges = new WeakMap<ComponentNode, WeakMap<ComponentNode, PageChange | null>>()
   let rendered = new Map<number, HTMLElement>()
   let comparison: ReturnType<typeof openHistoryStepComparison> | undefined
@@ -671,8 +722,11 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
   function caption(key: keyof typeof captions) {
     return translate(key, captions[key])
   }
+  function hasStepFilters() {
+    return !!actionPicker.value || componentOnly.checked || namedOnly.checked
+  }
   function hasFilters() {
-    return !!terms.length || componentOnly.checked || namedOnly.checked
+    return !!terms.length || hasStepFilters()
   }
   function componentChange(index: number) {
     const previous = state.entries[index - 1]
@@ -701,6 +755,28 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (!node || isOpaqueComponent(node, { richText: opts.richText })) return
     if (!change.after || !change.before || change.fields.some(({ field }) => field === 'content'))
       return node.content?.trim()
+  }
+  function stylesForStep(index: number, scoped?: PageChange): readonly string[] {
+    if (scoped) return describeHistoryStyleChanges([scoped], caption, nodeLabel)
+    const entry = state.entries[index]
+    if (!entry || (entry.kind !== 'style' && entry.kind !== 'group' && entry.kind !== 'update'))
+      return []
+    const cached = styleSummaries.get(entry.id)
+    if (cached) return cached
+    const previous = state.entries[index - 1]
+    const before = previous && engine.getHistoryDocument?.(previous.id)
+    const after = before && engine.getHistoryDocument?.(entry.id)
+    const summaries =
+      before && after
+        ? describeHistoryStyleChanges(
+            comparePageDocuments(before, after, { stylesOnly: true }),
+            caption,
+            nodeLabel,
+            !entry.target,
+          )
+        : []
+    styleSummaries.set(entry.id, summaries)
+    return summaries
   }
   function arrangeStepActions() {
     if (componentOnly.checked) {
@@ -1356,6 +1432,25 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
           highlightSearchText(detail, detailText, terms)
           description.append(detail)
         }
+        const styleDetails = stylesForStep(index, scoped)
+        const highlights = historyStyleHighlights(styleDetails, terms)
+        for (const summary of highlights) {
+          const line = doc.createElement('span')
+          line.className = 'sigil-history-style-detail'
+          const text = summary.length <= 84 ? summary : searchExcerpt(summary, terms)
+          highlightSearchText(line, text, terms)
+          description.append(line)
+        }
+        const hiddenStyles = styleDetails.length - highlights.length
+        if (hiddenStyles > 0) {
+          const rest = doc.createElement('span')
+          rest.className = 'sigil-history-detail'
+          rest.textContent = caption(hiddenStyles === 1 ? 'style_one_more' : 'style_more').replace(
+            '{count}',
+            String(hiddenStyles),
+          )
+          description.append(rest)
+        }
         option.append(description, states)
         rendered.set(index, option)
         fragment.append(option)
@@ -1395,9 +1490,13 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     matches = []
     scopedResults.clear()
     const filtered = hasFilters()
+    const action = actionPicker.value
+    const counts = new Map<HistoryKind, number>()
     let latest: number | undefined
+    let available = 0
     namedFilter.hidden = !names.size && !namedOnly.checked
     for (const [index, entry] of state.entries.entries()) {
+      if (!counts.has(entry.kind)) counts.set(entry.kind, 0)
       const stepName = names.get(entry.id)
       if (namedOnly.checked && !stepName) continue
       const scoped = componentOnly.checked ? componentChange(index) : undefined
@@ -1417,11 +1516,15 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
             ...labels,
             entry.kind,
             ...scopedText,
+            ...stylesForStep(index, scoped),
             stepName,
           ].join(' '),
         )
         if (!terms.every((term) => text.includes(term))) continue
       }
+      available++
+      counts.set(entry.kind, counts.get(entry.kind)! + 1)
+      if (action && action !== entry.kind) continue
       matches.push(index)
       if (index <= current) latest = index
       if (scoped) scopedResults.set(index, scoped)
@@ -1429,21 +1532,55 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     if (!matches.includes(selected)) {
       selected = preferRecent ? (latest ?? matches[0] ?? -1) : filtered ? -1 : current
     }
+    renderActionFilters(counts, available, action)
     clear.hidden = !query.value.length
     searchStatus.hidden = !filtered
     const key =
       matches.length === 0
-        ? namedOnly.checked
-          ? 'no_named_matches'
-          : componentOnly.checked
-            ? 'no_component_matches'
-            : 'no_matches'
+        ? action
+          ? 'no_action_matches'
+          : namedOnly.checked
+            ? 'no_named_matches'
+            : componentOnly.checked
+              ? 'no_component_matches'
+              : 'no_matches'
         : matches.length === 1
           ? 'one_match'
           : 'matches'
     const message = filtered ? caption(key).replace('{count}', String(matches.length)) : ''
     if (searchStatus.textContent !== message) searchStatus.textContent = message
     render(true)
+  }
+  function renderActionFilters(
+    counts: ReadonlyMap<HistoryKind, number>,
+    available: number,
+    action: string,
+  ) {
+    const options = doc.createDocumentFragment()
+    function addOption(value: string, label: string, count: number) {
+      const option = doc.createElement('option')
+      option.value = value
+      option.textContent = caption('action_count')
+        .replace('{action}', () => label)
+        .replace('{count}', String(count))
+      options.append(option)
+    }
+    addOption('', caption('all_actions'), available)
+    for (const kind of Object.keys(kinds) as HistoryKind[]) {
+      if (counts.has(kind) || kind === action)
+        addOption(kind, translate('kind.' + kind, kinds[kind]), counts.get(kind) ?? 0)
+    }
+    actionPicker.replaceChildren(options)
+    actionPicker.value = action
+    actionFilter.hidden = counts.size < 2 && !hasStepFilters()
+    clearFilters.hidden = !hasStepFilters()
+  }
+  function applyFilters(preferRecent = false) {
+    start = -1
+    arrangeStepActions()
+    refreshMatches(preferRecent)
+    list.scrollTop = 0
+    rendered.get(selected)?.scrollIntoView?.({ block: 'nearest' })
   }
   function searchHistory() {
     terms = normalizeSearchText(query.value).split(' ').filter(Boolean)
@@ -1452,6 +1589,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     list.scrollTop = 0
   }
   function refreshLocale() {
+    styleSummaries.clear()
     const listHadFocus = doc.activeElement === list
     title.textContent = caption('title')
     query.placeholder = caption('search')
@@ -1459,6 +1597,8 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     clear.textContent = caption('clear_search')
     clear.title = clear.textContent
     clear.setAttribute('aria-label', clear.textContent)
+    actionCaption.textContent = caption('action_type')
+    clearFilters.textContent = caption('clear_filters')
     list.setAttribute('aria-label', caption('list'))
     first.textContent = caption('first')
     present.textContent = caption('current_step')
@@ -1500,6 +1640,7 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     }
   }
   function refreshHistory() {
+    styleSummaries.clear()
     downloadNote = undefined
     const previousId = naming?.entry.id ?? viewed?.entry.id ?? state.entries[selected]?.id
     const followCurrent = !naming && !viewed && selected === current
@@ -1581,17 +1722,8 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
     { signal },
   )
   namedOnly.addEventListener('change', searchHistory, { signal })
-  componentOnly.addEventListener(
-    'change',
-    () => {
-      start = -1
-      arrangeStepActions()
-      refreshMatches(componentOnly.checked)
-      list.scrollTop = 0
-      rendered.get(selected)?.scrollIntoView?.({ block: 'nearest' })
-    },
-    { signal },
-  )
+  actionPicker.addEventListener('change', () => applyFilters(!!actionPicker.value), { signal })
+  componentOnly.addEventListener('change', () => applyFilters(componentOnly.checked), { signal })
   nameInput.addEventListener(
     'input',
     () => {
@@ -1723,6 +1855,8 @@ export function openHistoryDialog(opts: HistoryDialogOptions): {
         const stops = [
           query,
           clear,
+          actionPicker,
+          clearFilters,
           componentOnly,
           namedOnly,
           compareCurrent,

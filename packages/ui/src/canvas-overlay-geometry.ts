@@ -60,6 +60,48 @@ function projectAxes(nodes: readonly HTMLElement[]) {
   return layers
 }
 
+export function canvasElementAxes(element: HTMLElement) {
+  return projectAxes(canvasAncestors(element))?.get(element)
+}
+
+/** Keep text controls above the visible text when possible so wrapping doesn't move them. */
+export function positionTextControls(
+  controls: HTMLElement,
+  geometry: NonNullable<ReturnType<typeof measureCanvasOverlay>>,
+  pixels: number,
+  dragging: boolean,
+  inset = 0,
+) {
+  const { viewport, frame, top, bottom, left, right, content, frameX, frameY, fx, fy } = geometry
+  const width = pixels / frame.x
+  const height = 44 / frame.y
+  controls.hidden =
+    (!dragging && (bottom <= top || right <= left)) ||
+    viewport.right - viewport.left < width ||
+    viewport.bottom - viewport.top < height
+  if (controls.hidden) return
+  const end = content.style.direction === 'rtl' ? left - width / 3 : right - (width * 2) / 3
+  const x = Math.max(
+    viewport.left + inset / frame.x,
+    Math.min(end, viewport.right - width - inset / frame.x),
+  )
+  const below = top - height < viewport.top
+  let y = Math.max(viewport.top, Math.min(below ? bottom : top - height, viewport.bottom - height))
+  const neighbor = below
+    ? geometry.target.nextElementSibling
+    : geometry.target.previousElementSibling
+  const box = neighbor?.getBoundingClientRect()
+  if (box && box.left < x + width && box.right > x && box.top < y + height && box.bottom > y) {
+    const clear = below ? box.bottom : box.top - height
+    if (clear >= viewport.top && clear + height <= viewport.bottom && Math.abs(clear - y) <= height)
+      y = clear
+  }
+  controls.style.left = frameX + x * fx + 'px'
+  controls.style.top = frameY + y * fy + 'px'
+  controls.style.width = width * fx + 'px'
+  controls.style.height = height * fy + 'px'
+}
+
 /** Project the visible iframe box into the canvas overlay, including clipping and axis-aligned scaling. */
 export function measureCanvasOverlay(
   container: HTMLElement,
@@ -90,7 +132,7 @@ export function measureCanvasOverlay(
     container.clientTop +
     container.scrollTop +
     iframe.clientTop * fy
-  const clip = {
+  const viewport = {
     left: Math.max(0, (container.scrollLeft - frameX) / fx),
     top: Math.max(0, (container.scrollTop - frameY) / fy),
     right: Math.min(
@@ -102,6 +144,8 @@ export function measureCanvasOverlay(
       (container.scrollTop + container.clientHeight - frameY) / fy,
     ),
   }
+  // The target can be clipped by an ancestor. Its controls live outside the iframe.
+  const clip = { ...viewport }
   for (const [el, layer] of inner) {
     if (
       el === target ||
@@ -134,6 +178,8 @@ export function measureCanvasOverlay(
     host,
     frame,
     content,
+    target,
+    viewport,
     clip,
     rect,
     left,

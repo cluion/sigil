@@ -10,6 +10,8 @@ function assertAsset(value: unknown): asserts value is AssetItem {
     !isPersistentAssetUrl(value.url) ||
     (value.name !== undefined && typeof value.name !== 'string') ||
     (value.mimeType !== undefined && typeof value.mimeType !== 'string') ||
+    (value.size !== undefined &&
+      (typeof value.size !== 'number' || !Number.isSafeInteger(value.size) || value.size <= 0)) ||
     (value.thumbUrl !== undefined && !isPersistentAssetUrl(value.thumbUrl))
   ) {
     throw new Error('Invalid asset response: expected an asset with a persistent HTTP URL')

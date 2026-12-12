@@ -5,7 +5,10 @@ import {
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
 } from '@cluion/sigil-core'
+import { openComponentClassesPreview } from './component-classes-preview.js'
+import { componentDisplayName } from './component-name.js'
 import { uiText } from './i18n.js'
 import { attribute } from './link-destination.js'
 import { normalizeSearchText } from './search-excerpt.js'
@@ -13,13 +16,19 @@ import {
   componentClassNames as classNames,
   splitClassNames as classTokens,
 } from './component-class-names.js'
+import type { StylePreviewView } from './style-transfer-preview-panel.js'
 
 const labels = {
   title: ['CSS 類別', 'CSS classes'],
   names: ['類別名稱', 'Class names'],
   empty: ['尚未設定 CSS 類別。', 'No CSS classes assigned.'],
+  inspect: ['檢查類別 {name}', 'Inspect class {name}'],
+  close: ['收合', 'Close'],
+  unapplied: ['尚未套用到此元件', 'Pending on this component'],
   remove: ['移除類別 {name}', 'Remove class {name}'],
   apply: ['套用類別', 'Apply classes'],
+  preview: ['預覽版面', 'Preview layout'],
+  previewFailed: ['目前無法開啟版面預覽。', 'The layout preview could not be opened.'],
   reset: ['捨棄變更', 'Discard changes'],
   library: ['重用本頁類別', 'Reuse page classes'],
   editCss: ['編輯文件樣式表', 'Edit document stylesheets'],
@@ -65,9 +74,15 @@ const css = `
 .sigil-component-classes button {max-inline-size:100%;white-space:normal;overflow-wrap:anywhere;}
 .sigil-component-class-actions,.sigil-component-class-chips {display:flex;flex-wrap:wrap;gap:6px;}
 .sigil-component-classes ul {padding:0;list-style:none;}
-.sigil-component-class-chips li {min-inline-size:0;max-inline-size:100%;}
+.sigil-component-class-chips li {display:flex;align-items:center;gap:2px;min-inline-size:0;max-inline-size:100%;}
 .sigil-component-class-chips button {display:inline-flex;align-items:center;gap:6px;text-align:start;}
-.sigil-component-class-chips code {font:inherit;font-family:ui-monospace,monospace;min-inline-size:0;}
+.sigil-component-classes code {font:inherit;font-family:ui-monospace,monospace;min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-component-class-chips [data-class-chip] {flex:none;min-inline-size:44px;justify-content:center;}
+.sigil-component-class-chips [aria-expanded=true] {background:var(--sigil-color-accent-soft,#eef2ff);}
+.sigil-component-class-inspection:not([hidden]) {display:grid;gap:6px;min-inline-size:0;padding:8px;
+  border:1px solid var(--sigil-color-border,#d4d8e3);border-radius:8px;}
+.sigil-component-class-inspection header {display:flex;align-items:center;justify-content:space-between;gap:6px;}
+.sigil-component-class-inspection header button {flex:none;}
 .sigil-component-class-library {border-block-start:1px solid var(--sigil-color-border,#d4d8e3);}
 .sigil-component-class-library summary {box-sizing:border-box;cursor:pointer;padding-block:10px;font-weight:600;}
 .sigil-component-class-library[open] > :not(summary) {margin-block-start:6px;}
@@ -107,6 +122,11 @@ function classesOnPage(root: ComponentNode) {
   return classes
 }
 
+export interface ClassUsageOrigin {
+  componentId: string
+  restore(): boolean
+}
+
 export function createComponentClassesField(
   doc: Document,
   engine: Engine,
@@ -116,11 +136,13 @@ export function createComponentClassesField(
     findUses,
     editCss,
     renameClass,
+    canvas,
   }: {
     compact?: boolean
-    findUses?: (name: string) => boolean
-    editCss?: (trigger: HTMLElement, className?: string) => boolean
+    findUses?: (name: string, origin: ClassUsageOrigin) => boolean
+    editCss?: (trigger: HTMLElement, className?: string, componentId?: string) => boolean
     renameClass?: (trigger: HTMLElement, name: string) => boolean
+    canvas?: { frame: HTMLIFrameElement; getDevice(): ResponsiveDevice }
   } = {},
 ) {
   const t = (key: keyof typeof labels) => {
@@ -157,6 +179,34 @@ export function createComponentClassesField(
   chips.setAttribute('role', 'list')
   const empty = doc.createElement('p')
   empty.className = 'sigil-muted'
+  const inspection = doc.createElement('section')
+  inspection.className = 'sigil-component-class-inspection'
+  inspection.id = id + '-inspection'
+  inspection.hidden = true
+  const inspectionHead = doc.createElement('header')
+  const inspectionName = doc.createElement('code')
+  inspectionName.id = id + '-inspected-class'
+  inspection.setAttribute('aria-labelledby', inspectionName.id)
+  const closeInspection = button()
+  inspectionHead.append(inspectionName, closeInspection)
+  const inspectionStatus = doc.createElement('p')
+  inspectionStatus.className = 'sigil-muted'
+  inspectionStatus.setAttribute('role', 'status')
+  const inspectionActions = doc.createElement('div')
+  inspectionActions.className = 'sigil-component-class-actions'
+  const inspectFind = findUses && button()
+  const inspectRules = editCss && button()
+  const inspectRename = renameClass && button()
+  if (inspectFind) inspectionActions.append(inspectFind)
+  if (inspectRules) {
+    inspectRules.setAttribute('aria-haspopup', 'dialog')
+    inspectionActions.append(inspectRules)
+  }
+  if (inspectRename) {
+    inspectRename.setAttribute('aria-haspopup', 'dialog')
+    inspectionActions.append(inspectRename)
+  }
+  inspection.append(inspectionHead, inspectionStatus, inspectionActions)
   const form = doc.createElement('form')
   const namesLabel = doc.createElement('label')
   namesLabel.className = 'sigil-field-label'
@@ -169,7 +219,13 @@ export function createComponentClassesField(
   apply.type = 'submit'
   apply.className = 'sigil-btn sigil-btn--primary'
   const reset = button()
-  actions.append(apply, reset)
+  const showPreview = canvas && button()
+  actions.append(apply)
+  if (showPreview) {
+    showPreview.setAttribute('aria-haspopup', 'dialog')
+    actions.append(showPreview)
+  }
+  actions.append(reset)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   status.className = 'sigil-muted'
@@ -187,11 +243,11 @@ export function createComponentClassesField(
   const libraryEmpty = doc.createElement('p')
   libraryEmpty.className = 'sigil-muted'
   const more = button()
-  form.append(namesLabel, names, actions)
+  form.append(namesLabel, names, chips, empty, inspection, actions)
   library.append(summary, searchLabel, search, results, libraryEmpty, more)
   const body = doc.createElement('div')
   body.className = 'sigil-component-classes-body'
-  body.append(chips, empty, form, status, library)
+  body.append(form, status, library)
   const stylesheets = editCss && button()
   if (stylesheets) {
     stylesheets.setAttribute('aria-haspopup', 'dialog')
@@ -203,17 +259,80 @@ export function createComponentClassesField(
   element.append(title, style, body)
 
   let target: string | undefined
+  let binding = 0
   let original = ''
+  let appliedNames: string[] = []
+  let inspected: string | undefined
   let locked = false
   let stale = false
   let limit = pageSize
-  let message: 'applied' | 'failed' | 'findFailed' | undefined
+  let message: 'applied' | 'failed' | 'findFailed' | 'previewFailed' | undefined
+  let preview: ReturnType<typeof openComponentClassesPreview>
+  let previewView: StylePreviewView | undefined
+  function usageLabel(count: number) {
+    return count === 1 ? t('usedOne') : t('used').replace('{count}', String(count))
+  }
+  function libraryLayerAction(name: string) {
+    return Array.from(results.querySelectorAll<HTMLButtonElement>('[data-find-class-layers]')).find(
+      (button) => button.dataset.findClassLayers === name,
+    )
+  }
+  function findLayers(name: string, fromLibrary = false) {
+    const componentId = target
+    if (!componentId || !element.isConnected || engine.getSelection() !== componentId) return
+    const savedBinding = binding
+    const savedOriginal = original
+    const savedDraft = names.value
+    const savedSearch = search.value
+    const savedLimit = limit
+    if (
+      findUses?.(name, {
+        componentId,
+        restore() {
+          if (
+            target !== componentId ||
+            engine.getSelection() !== componentId ||
+            !element.isConnected
+          )
+            return false
+          if (savedBinding !== binding && !dirty()) {
+            original = savedOriginal
+            names.value = savedDraft
+          }
+          if (compact) (element as HTMLDetailsElement).open = true
+          if (fromLibrary) {
+            library.open = true
+            search.value = savedSearch
+            limit = savedLimit
+          } else inspected = name
+          refresh()
+          const action = fromLibrary
+            ? libraryLayerAction(name)
+            : inspected === name && inspectFind && !inspectFind.hidden
+              ? inspectFind
+              : undefined
+          ;(action ?? names).focus()
+          return true
+        },
+      })
+    )
+      return
+    message = 'findFailed'
+    status.hidden = false
+    status.textContent = t(message)
+  }
+  function openRename(trigger: HTMLElement, name: string) {
+    if (element.isConnected && target === engine.getSelection() && renameClass?.(trigger, name))
+      return
+    status.hidden = false
+    status.textContent = t('renameFailed')
+  }
   function openCss(trigger: HTMLElement, className?: string) {
     if (
       !element.isConnected ||
       !target ||
       engine.getSelection() !== target ||
-      editCss?.(trigger, className)
+      editCss?.(trigger, className, target)
     )
       return
     status.hidden = false
@@ -230,6 +349,8 @@ export function createComponentClassesField(
 
   function renderLibrary(tokens: readonly string[]) {
     if (!library.open) return
+    const active = doc.activeElement as HTMLElement | null
+    const focusedClass = results.contains(active) ? active?.dataset.findClassLayers : undefined
     const query = normalizeSearchText(search.value)
     const used = new Set(tokens)
     const matches = classesOnPage(engine.getTree()).filter(
@@ -245,7 +366,7 @@ export function createComponentClassesField(
       const token = doc.createElement('code')
       token.textContent = name
       const usage = doc.createElement('small')
-      usage.textContent = count === 1 ? t('usedOne') : t('used').replace('{count}', String(count))
+      usage.textContent = usageLabel(count)
       if (included) usage.prepend(t('inList') + ' · ')
       add.setAttribute(
         'aria-label',
@@ -259,18 +380,13 @@ export function createComponentClassesField(
       item.append(add)
       if (findUses) {
         const find = button()
-        find.dataset.findClassLayers = ''
+        find.dataset.findClassLayers = name
         find.textContent = t('find')
         find.setAttribute(
           'aria-label',
           t('findClass').replace('{name}', () => name),
         )
-        find.addEventListener('click', () => {
-          if (element.isConnected && target === engine.getSelection() && findUses(name)) return
-          message = 'findFailed'
-          status.hidden = false
-          status.textContent = t(message)
-        })
+        find.addEventListener('click', () => findLayers(name, true))
         item.append(find)
       }
       if (editCss) {
@@ -294,12 +410,7 @@ export function createComponentClassesField(
           'aria-label',
           t('renameClass').replace('{name}', () => name),
         )
-        rename.addEventListener('click', () => {
-          if (element.isConnected && target === engine.getSelection() && renameClass(rename, name))
-            return
-          status.hidden = false
-          status.textContent = t('renameFailed')
-        })
+        rename.addEventListener('click', () => openRename(rename, name))
         item.append(rename)
       }
       return item
@@ -307,14 +418,90 @@ export function createComponentClassesField(
     results.replaceChildren(...rows)
     libraryEmpty.hidden = matches.length > 0
     more.hidden = matches.length <= limit
+    if (focusedClass) (libraryLayerAction(focusedClass) ?? search).focus({ preventScroll: true })
+  }
+
+  function focusChip(name: string, preventScroll = true) {
+    const chip = Array.from(chips.querySelectorAll<HTMLButtonElement>('[data-inspect-class]')).find(
+      (button) => button.dataset.inspectClass === name,
+    )
+    ;(chip ?? names).focus({ preventScroll })
+  }
+
+  function hideInspection() {
+    const name = inspected
+    inspected = undefined
+    render()
+    if (name) focusChip(name, false)
+  }
+
+  function renderInspection() {
+    inspection.hidden = inspected === undefined
+    if (inspected === undefined) return
+    const name = inspected
+    const count = classesOnPage(engine.getTree()).find((entry) => entry.name === name)?.count ?? 0
+    inspectionName.textContent = name
+    closeInspection.textContent = t('close')
+    const description = appliedNames.includes(name)
+      ? usageLabel(count)
+      : usageLabel(count) + ' · ' + t('unapplied')
+    if (inspectionStatus.textContent !== description) inspectionStatus.textContent = description
+    if (inspectFind) {
+      inspectFind.hidden = !count
+      inspectFind.textContent = t('find')
+      inspectFind.setAttribute(
+        'aria-label',
+        t('findClass').replace('{name}', () => name),
+      )
+    }
+    if (inspectRules) {
+      inspectRules.textContent = t('findCss')
+      inspectRules.setAttribute(
+        'aria-label',
+        t('findCssClass').replace('{name}', () => name),
+      )
+    }
+    if (inspectRename) {
+      inspectRename.hidden = !count
+      inspectRename.textContent = t('rename')
+      inspectRename.setAttribute(
+        'aria-label',
+        t('renameClass').replace('{name}', () => name),
+      )
+    }
   }
 
   function render() {
     const tokens = classTokens(names.value)
+    if (inspected !== undefined && !tokens.includes(inspected)) inspected = undefined
     const current = doc.activeElement as HTMLElement | null
     const focusToken = current?.dataset.classChip
+    const focusInspection = current?.dataset.inspectClass
     const pills = tokens.map((name, index) => {
       const item = doc.createElement('li')
+      const token = doc.createElement('code')
+      token.textContent = name
+      if (findUses || editCss || renameClass) {
+        const inspect = button()
+        inspect.dataset.inspectClass = name
+        inspect.setAttribute('aria-controls', inspection.id)
+        inspect.setAttribute('aria-expanded', String(inspected === name))
+        inspect.setAttribute(
+          'aria-label',
+          t('inspect').replace('{name}', () => name),
+        )
+        inspect.append(token)
+        inspect.addEventListener('click', () => {
+          if (inspected === name) return hideInspection()
+          inspected = name
+          render()
+          const next = Array.from(inspectionActions.querySelectorAll('button')).find(
+            (action) => !action.hidden,
+          )
+          ;(next ?? closeInspection).focus()
+        })
+        item.append(inspect)
+      } else item.append(token)
       const remove = button()
       remove.disabled = locked
       remove.dataset.classChip = name
@@ -322,15 +509,13 @@ export function createComponentClassesField(
         'aria-label',
         t('remove').replace('{name}', () => name),
       )
-      const token = doc.createElement('code')
-      token.textContent = name
       const icon = doc.createElement('span')
       icon.setAttribute('aria-hidden', 'true')
       icon.textContent = '×'
-      remove.append(token, icon)
+      remove.append(icon)
       remove.addEventListener('click', () => {
         setNames(classTokens(names.value).filter((entry) => entry !== name))
-        const buttons = chips.querySelectorAll('button')
+        const buttons = chips.querySelectorAll<HTMLButtonElement>('[data-class-chip]')
         ;(buttons[Math.min(index, buttons.length - 1)] ?? names).focus()
       })
       item.append(remove)
@@ -338,13 +523,18 @@ export function createComponentClassesField(
     })
     chips.replaceChildren(...pills)
     if (focusToken && !locked)
-      pills
-        .find((item) => item.firstElementChild?.getAttribute('data-class-chip') === focusToken)
-        ?.querySelector('button')
+      Array.from(chips.querySelectorAll<HTMLButtonElement>('[data-class-chip]'))
+        .find((button) => button.dataset.classChip === focusToken)
         ?.focus({ preventScroll: true })
+    if (focusInspection) focusChip(focusInspection)
+    renderInspection()
     empty.hidden = tokens.length > 0
     names.readOnly = locked
     apply.disabled = locked || stale || !dirty()
+    if (showPreview) {
+      showPreview.hidden = !dirty()
+      showPreview.disabled = apply.disabled
+    }
     reset.hidden = !dirty() && !stale
     const feedback =
       message === 'findFailed'
@@ -366,6 +556,7 @@ export function createComponentClassesField(
     empty.textContent = t('empty')
     namesLabel.textContent = t('names')
     apply.textContent = t('apply')
+    if (showPreview) showPreview.textContent = t('preview')
     reset.textContent = t('reset')
     summary.textContent = t('library')
     searchLabel.textContent = t('search')
@@ -379,12 +570,29 @@ export function createComponentClassesField(
     const path = target ? findComponentPath(engine.getTree(), target) : []
     const live = path.at(-1)
     locked = !live || path.some((node) => node.locked)
-    const value = classNames(live).join(' ')
+    appliedNames = classNames(live)
+    const value = appliedNames.join(' ')
     stale = value !== original && dirty() && draft() !== value
     if (value !== original && !stale) original = names.value = value
     render()
   }
 
+  closeInspection.addEventListener('click', hideInspection)
+  inspection.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || event.isComposing) return
+    event.stopPropagation()
+    event.preventDefault()
+    hideInspection()
+  })
+  inspectFind?.addEventListener('click', () => {
+    if (inspected !== undefined) findLayers(inspected)
+  })
+  inspectRules?.addEventListener('click', () => {
+    if (inspected !== undefined) openCss(inspectRules, inspected)
+  })
+  inspectRename?.addEventListener('click', () => {
+    if (inspected !== undefined) openRename(inspectRename, inspected)
+  })
   names.addEventListener('input', (event) => {
     if ((event as InputEvent).isComposing) return
     message = undefined
@@ -411,8 +619,7 @@ export function createComponentClassesField(
     refresh()
     names.focus()
   })
-  form.addEventListener('submit', (event) => {
-    event.preventDefault()
+  function editableTarget() {
     if (apply.disabled || !target || engine.getSelection() !== target || !element.isConnected)
       return
     const path = findComponentPath(engine.getTree(), target)
@@ -421,6 +628,11 @@ export function createComponentClassesField(
       refresh()
       return
     }
+    return node
+  }
+  function applyDraft(restoreFocus: boolean) {
+    const node = editableTarget()
+    if (!node) return false
     const value = draft()
     engine.batch(() =>
       engine.update(node.id, {
@@ -428,13 +640,55 @@ export function createComponentClassesField(
         ...(attribute(node, 'class') !== undefined && { removeAttributes: ['class'] }),
       }),
     )
-    if (target !== node.id || engine.getSelection() !== node.id) return
-    message =
+    const applied =
       classNames(findComponentPath(engine.getTree(), node.id).at(-1)).join(' ') === value
-        ? 'applied'
-        : 'failed'
-    names.focus({ preventScroll: true })
-    refresh()
+    if (target === node.id && engine.getSelection() === node.id) {
+      message = applied ? 'applied' : 'failed'
+      if (restoreFocus) names.focus({ preventScroll: true })
+      refresh()
+    }
+    return applied
+  }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault()
+    applyDraft(true)
+  })
+  showPreview?.addEventListener('click', () => {
+    const node = editableTarget()
+    if (!node || !canvas || preview) return
+    const savedBinding = binding
+    const className = draft()
+    try {
+      preview = openComponentClassesPreview({
+        canvasFrame: canvas.frame,
+        device: canvas.getDevice(),
+        engine,
+        i18n,
+        trigger: showPreview,
+        target: { id: node.id, path: componentDisplayName(node, { i18n }) },
+        className,
+        previous: previewView,
+        isCurrent: () =>
+          binding === savedBinding &&
+          engine.getSelection() === node.id &&
+          draft() === className &&
+          !apply.disabled &&
+          element.isConnected,
+        apply: () => applyDraft(false),
+        onClose(view, restoreFocus) {
+          preview = undefined
+          if (binding !== savedBinding || engine.getSelection() !== node.id) return
+          previewView = view
+          if (restoreFocus && element.isConnected) names.focus({ preventScroll: true })
+        },
+      })
+    } catch {
+      preview = undefined
+    }
+    if (!preview) {
+      message = 'previewFailed'
+      render()
+    }
   })
   library.addEventListener('toggle', () => renderLibrary(classTokens(names.value)))
   search.addEventListener('input', () => {
@@ -463,9 +717,17 @@ export function createComponentClassesField(
 
   return {
     element,
+    reveal(id: string) {
+      if (target !== id || engine.getSelection() !== id || !element.isConnected || locked) return
+      if (element instanceof HTMLDetailsElement) element.open = true
+      return names
+    },
     bind(id: string) {
       if (target !== id) {
         target = id
+        binding++
+        previewView = undefined
+        inspected = undefined
         original = names.value = search.value = ''
         message = undefined
         library.open = false
@@ -477,6 +739,7 @@ export function createComponentClassesField(
     refreshLocale,
     destroy() {
       target = undefined
+      preview?.close(false)
       unsubscribe()
     },
   }

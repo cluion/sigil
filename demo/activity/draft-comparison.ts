@@ -16,6 +16,7 @@ interface ComparisonTarget {
   label: string
   initialMatch?: DraftContentMatch
   read(): string | null
+  href(match?: DraftContentMatch, device?: ResponsiveDevice): string
   open(match?: DraftContentMatch, device?: ResponsiveDevice): void
 }
 
@@ -39,12 +40,14 @@ export function mountDraftComparison(
   revealCurrent: (id: string, device?: ResponsiveDevice) => boolean,
 ) {
   const dialog = document.querySelector<HTMLDialogElement>('#draft-comparison-dialog')!
+  const body = dialog.querySelector<HTMLElement>('.local-draft-comparison-body')!
   const returnBar = document.getElementById('draft-review-return')!
   const returnStatus = document.getElementById('draft-review-return-status')!
   const returnToReview = document.querySelector<HTMLButtonElement>('#draft-review-resume')!
   const dismissReturn = document.querySelector<HTMLButtonElement>('#draft-review-dismiss')!
   const close = dialog.querySelector<HTMLButtonElement>('#draft-comparison-close')!
   const openOther = dialog.querySelector<HTMLButtonElement>('#draft-comparison-open')!
+  const openTab = dialog.querySelector<HTMLAnchorElement>('#draft-comparison-new-tab')!
   const targetField = dialog.querySelector<HTMLLabelElement>('#draft-comparison-target-field')!
   const targetSelect = dialog.querySelector<HTMLSelectElement>('#draft-comparison-target')!
   const sync = dialog.querySelector<HTMLButtonElement>('#draft-comparison-sync')!
@@ -165,6 +168,36 @@ export function mountDraftComparison(
     updatePreviewControls()
   }
 
+  function destination(comparison: Comparison) {
+    const { matches, matchIndex, matchVisible } = panes.other
+    const match = matches[matchIndex]
+    return { match, device: matchVisible ? comparison.device : match?.device }
+  }
+
+  function updateOpenTab() {
+    openTab.hidden = !active?.saved
+    if (!active?.saved) {
+      openTab.removeAttribute('href')
+      return
+    }
+    const { match, device } = destination(active)
+    openTab.href = active.target.href(match, device)
+  }
+
+  function revealMatchInBody(mount: HTMLElement) {
+    const frame = mount.querySelector('iframe')
+    const target = frame?.contentDocument?.querySelector('[data-sigil-batch-preview-current]')
+    if (!frame?.clientHeight || !target || getComputedStyle(frame).visibility !== 'visible') return
+    const bounds = body.getBoundingClientRect()
+    const viewport = frame.getBoundingClientRect()
+    const scale = viewport.height / frame.clientHeight
+    const match = target.getBoundingClientRect()
+    const top = viewport.top + scale * match.top
+    const bottom = viewport.top + scale * match.bottom
+    if (top < bounds.top || bottom - top > bounds.height) body.scrollTop += top - bounds.top - 8
+    else if (bottom > bounds.bottom) body.scrollTop += bottom - bounds.bottom + 8
+  }
+
   function locateMatch(side: Side, { preferVisible = false, reveal = true } = {}) {
     if (!active) return
     const pane = panes[side]
@@ -176,6 +209,7 @@ export function mountDraftComparison(
       previous.hidden = next.hidden = true
       position.textContent = matchBar.hidden ? '' : '目前草稿沒有符合的文字。'
       excerpt.textContent = ''
+      if (side === 'other') updateOpenTab()
       return
     }
     const focused = document.activeElement
@@ -206,8 +240,10 @@ export function mountDraftComparison(
       match.label && match.label !== match.text.trim() ? `${match.label} · ` : ''
     const terms = [query]
     highlightSearchText(excerpt, searchExcerpt(match.text, terms), terms)
+    if (side === 'other') updateOpenTab()
     if (focused === previous && previous.disabled) next.focus({ preventScroll: true })
     if (focused === next && next.disabled) previous.focus({ preventScroll: true })
+    if (visible && reveal) revealMatchInBody(pane.mount)
   }
 
   function moveMatch(side: Side, offset: -1 | 1) {
@@ -231,6 +267,9 @@ export function mountDraftComparison(
     comparison.snapshot = undefined
     pane.matchBar.hidden = true
     openOther.disabled = true
+    const restoreTabFocus = document.activeElement === openTab
+    if (restoreTabFocus) close.focus({ preventScroll: true })
+    updateOpenTab()
     pane.frame?.destroy()
     pane.frame = undefined
     updatePreviewControls()
@@ -261,6 +300,8 @@ export function mountDraftComparison(
         (query && !pane.matches.length ? '比較稿已沒有符合原搜尋的元件。' : '')
       openOther.disabled = false
       locateMatch('other', { preferVisible: true })
+      if (restoreTabFocus && document.activeElement === close)
+        openTab.focus({ preventScroll: true })
       if (linked) setReadingSource('current')
       updatePreviewControls()
       if (comparison.resume) {
@@ -278,6 +319,7 @@ export function mountDraftComparison(
   function release() {
     const previous = active
     active = undefined
+    updateOpenTab()
     currentSnapshot = undefined
     review?.close()
     query = ''
@@ -302,11 +344,19 @@ export function mountDraftComparison(
 
   function setPendingReturn(request?: ComparisonRequest) {
     pendingReturn = request
-    const count = request?.resume?.review.queued?.reduce(
-      (sum, { fields }) => sum + fields.length,
-      0,
-    )
-    returnStatus.textContent = count ? `已勾選 ${count} 個欄位。` : ''
+    const reviewState = request?.resume?.review
+    const fields = reviewState?.queued?.reduce((sum, edit) => sum + edit.fields.length, 0) ?? 0
+    const blocks = reviewState?.queuedBlocks?.length ?? 0
+    const moves = reviewState?.queuedMoves?.length ?? 0
+    const removals = reviewState?.queuedRemovals?.length ?? 0
+    const counts = []
+    if (blocks) counts.push(`${blocks} 個新增區塊`)
+    if (moves) counts.push(`${moves} 筆搬移`)
+    if (removals) counts.push(`${removals} 筆移除`)
+    if (fields) counts.push(`${fields} 個欄位`)
+    const caption =
+      counts.length > 1 ? `${counts.slice(0, -1).join('、')}與 ${counts.at(-1)}` : counts[0]
+    returnStatus.textContent = caption ? `已勾選 ${caption}。` : ''
     returnBar.hidden = !request
   }
 
@@ -405,6 +455,7 @@ export function mountDraftComparison(
     button.addEventListener('click', () => {
       const side = button.dataset.comparisonShow as Side
       show(side)
+      if (panes[side].matchVisible) revealMatchInBody(panes[side].mount)
       setReadingSource(side)
     })
   }
@@ -446,7 +497,7 @@ export function mountDraftComparison(
     const previous = release()
     previous?.restoreFocus(previous.target.id, dialog.returnValue === 'opening', match)
   })
-  openOther.addEventListener('click', () => {
+  function confirmComparison() {
     const comparison = active
     if (!comparison?.saved) return
     try {
@@ -458,10 +509,21 @@ export function mountDraftComparison(
       void loadTarget(comparison, true)
       return
     }
-    const { matches, matchIndex, matchVisible } = panes.other
-    const match = matches[matchIndex]
+    return comparison
+  }
+
+  openOther.addEventListener('click', () => {
+    const comparison = confirmComparison()
+    if (!comparison) return
+    const { match, device } = destination(comparison)
     dialog.close('opening')
-    comparison.target.open(match, matchVisible ? comparison.device : match?.device)
+    comparison.target.open(match, device)
+  })
+  openTab.addEventListener('click', (event) => {
+    if (!confirmComparison()) event.preventDefault()
+  })
+  openTab.addEventListener('auxclick', (event) => {
+    if (event.button === 1 && !confirmComparison()) event.preventDefault()
   })
 
   function open({

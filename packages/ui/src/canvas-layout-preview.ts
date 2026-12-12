@@ -78,6 +78,16 @@ export function fitDockedLayoutPreview(
   if (delta) frame.defaultView?.scrollBy({ top: delta, behavior: 'instant' })
 }
 
+// CSSOM rules used for previews don't fire DOM mutation or engine patch events.
+const previewObservers = new WeakMap<HTMLElement, Set<() => void>>()
+
+export function observeLayoutPreview(element: HTMLElement, listener: () => void) {
+  const observers = previewObservers.get(element) ?? new Set<() => void>()
+  observers.add(listener)
+  previewObservers.set(element, observers)
+  return () => observers.delete(listener)
+}
+
 export function createLayoutStylePreview<Property extends string>(
   options: Pick<CanvasLayoutEditorOptions, 'engine' | 'element' | 'device' | 'canContinue'>,
   probes: Record<Property, readonly string[]>,
@@ -182,6 +192,7 @@ export function createLayoutStylePreview<Property extends string>(
       if (value && !protectedProperties.has(property))
         rule.style.setProperty(property, value, 'important')
     }
+    previewObservers.get(element)?.forEach((listener) => listener())
   }
   function applyPatch(patch: ComponentUpdate, matches: (style: Style) => boolean) {
     if (!keepsInlinePriority(element, updateNode(node, node.id, patch), device)) return 'protected'
@@ -300,6 +311,7 @@ export function createLayoutStylePreview<Property extends string>(
         projected?.show()
       }
       keepLayoutPreviewInFrame(element)
+      previewObservers.get(element)?.forEach((listener) => listener())
       return true
     },
   }

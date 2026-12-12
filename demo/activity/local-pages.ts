@@ -1,5 +1,5 @@
 import type { SigilApp } from '@cluion/sigil-app'
-import { readPageMetadataUrl, type LinkPage } from '@cluion/sigil-core'
+import { readPageMetadataUrl, type LinkPage, type ResponsiveDevice } from '@cluion/sigil-core'
 import {
   collectLinkPageSections,
   highlightSearchText,
@@ -23,6 +23,14 @@ import {
   type ArchiveResult,
 } from './draft-grouping'
 import { mountDraftSearchReview, type DraftReviewSearch } from './draft-search-review'
+import { mountDraftIncomingLinks } from './draft-incoming-links'
+import {
+  openDraftLinkRepair,
+  repairParameter,
+  stageDraftLinkRepair,
+  takeDraftLinkRepair,
+  type DraftLinkRepairPlan,
+} from './draft-link-repair'
 import { DraftLockError, withDraftWriteLock } from './draft-write-lock'
 import {
   createDraftShortcuts,
@@ -46,6 +54,9 @@ import {
 
 const prefix = 'sigil-demo-activity-page-v1:'
 const defaultLabel = '預設草稿'
+const linkedFrom = 'linked-from'
+const linkedReview = 'linked-review'
+const returnToIncomingReview = 'review-incoming'
 const draftPageSize = 24
 const matchPageSize = 8
 const draftContentSearchDelay = 100
@@ -111,7 +122,17 @@ export function draftKey(name: string | null) {
   return name === null ? 'sigil-demo-activity-v1' : prefix + name
 }
 
-export async function listDraftLinkPages(current: string | null, signal: AbortSignal) {
+type OpenLinkedDraft = (
+  key: string,
+  saved: string,
+  request: Parameters<NonNullable<LinkPage['openEditor']>>[0],
+) => ReturnType<NonNullable<LinkPage['openEditor']>>
+
+export async function listDraftLinkPages(
+  current: string | null,
+  signal: AbortSignal,
+  openLinkedDraft: OpenLinkedDraft,
+) {
   const currentKey = draftKey(current)
   const pages = new Map<string, LinkPage>()
   const keys = Object.keys(localStorage).filter(
@@ -136,6 +157,7 @@ export async function listDraftLinkPages(current: string | null, signal: AbortSi
           url,
         })
       } else {
+        const previews = new WeakMap<object, string>()
         pages.set(url, {
           title,
           url,
@@ -145,9 +167,14 @@ export async function listDraftLinkPages(current: string | null, signal: AbortSi
             const stored = localStorage.getItem(key)
             if (!stored) return null
             const snapshot = await decodeDraft(stored)
-            return !signal.aborted && readPageMetadataUrl(snapshot.meta?.canonicalUrl) === url
-              ? snapshot
-              : null
+            if (signal.aborted || readPageMetadataUrl(snapshot.meta?.canonicalUrl) !== url)
+              return null
+            previews.set(snapshot, stored)
+            return snapshot
+          },
+          openEditor(request) {
+            const reviewed = previews.get(request.snapshot)
+            return reviewed ? openLinkedDraft(key, reviewed, request) : false
           },
         })
       }
@@ -158,14 +185,46 @@ export async function listDraftLinkPages(current: string | null, signal: AbortSi
   return Array.from(pages.values()).sort((a, b) => draftOrder.compare(a.title, b.title))
 }
 
-function draftUrl(name: string | null) {
+export function draftUrl(name: string | null) {
   const url = new URL(location.href)
   url.hash = ''
   url.searchParams.delete('component')
   url.searchParams.delete('component-device')
+  url.searchParams.delete(linkedFrom)
+  url.searchParams.delete(linkedReview)
+  url.searchParams.delete(returnToIncomingReview)
+  url.searchParams.delete(repairParameter)
   if (name === null) url.searchParams.delete('draft')
   else url.searchParams.set('draft', name)
   return url.href
+}
+
+function draftLocation(href: string, match?: DraftContentMatch, device?: ResponsiveDevice) {
+  const target = new URL(href)
+  if (match) {
+    target.searchParams.set('component', match.id)
+    target.searchParams.set('component-device', device ?? match.device)
+  }
+  return target.href
+}
+
+function linkedDraftSource(currentKey: string) {
+  const url = new URL(location.href)
+  const incoming = url.searchParams.get(linkedFrom)
+  if (incoming !== null) {
+    const review = url.searchParams.get(linkedReview) === '1'
+    url.searchParams.delete(linkedFrom)
+    url.searchParams.delete(linkedReview)
+    history.replaceState(
+      { ...history.state, sigilLinkedFrom: incoming, sigilLinkedReview: review },
+      '',
+      url,
+    )
+  }
+  const key: unknown = history.state?.sigilLinkedFrom
+  if (typeof key !== 'string' || key === currentKey) return
+  const name = draftNameForKey(key)
+  if (name !== undefined) return { key, name, review: history.state?.sigilLinkedReview === true }
 }
 
 async function createDraft(
@@ -197,6 +256,9 @@ export function mountDraftNavigation(
   const switchMount = document.querySelector<HTMLElement>('#sigil-root .sigil-app')!
   const navigation = document.getElementById('local-pages')!
   const returnToDraft = navigation.querySelector<HTMLButtonElement>('#return-to-draft')!
+  const linkedReturn = document.getElementById('linked-draft-return')!
+  const linkedReturnButton = linkedReturn.querySelector('button')!
+  const linkedReturnStatus = linkedReturn.querySelector('p')!
   const search = navigation.querySelector<HTMLInputElement>('#local-draft-query')!
   const searchField = navigation.querySelector<HTMLSelectElement>('#local-draft-search-field')!
   const groupFilterRow = navigation.querySelector<HTMLElement>('#local-draft-group-row')!
@@ -462,18 +524,18 @@ export function mountDraftNavigation(
     labelInput.select()
   }
 
-  function draftLink(entry: DraftEntry, match?: DraftContentMatch, individual = false) {
+  function draftLink(
+    entry: DraftEntry,
+    match?: DraftContentMatch,
+    individual = false,
+    device?: ResponsiveDevice,
+  ) {
     const link = document.createElement('a')
-    const target = new URL(entry.href ?? draftUrl(current))
-    if (match) {
-      target.searchParams.set('component', match.id)
-      target.searchParams.set('component-device', match.device)
-    }
     draftLinks.set(link, {
       draftKey: entry.id,
       ...(match && { match: { id: match.id, device: match.device, detail: individual } }),
     })
-    link.href = target.href
+    link.href = draftLocation(entry.href ?? draftUrl(current), match, device)
     link.dataset.draftFocus = (individual ? 'match:' : 'draft:') + link.href
     return link
   }
@@ -562,30 +624,34 @@ export function mountDraftNavigation(
     },
   ) {
     if (busy) return
-    const targets = entries
-      .filter((entry) => entry.href)
-      .map((entry) => ({
-        id: entry.id,
-        label: entry.label,
-        initialMatch:
-          entry.id === start.id && initialMatch ? initialMatch : hits?.get(entry.id)?.[0],
-        read() {
-          return (
-            localStorage.getItem(entry.id) ??
-            (entry.id === draftKey(null) ? (defaultSnapshot ??= initialDocument(null)) : null)
-          )
+    const targets = entries.flatMap((entry) => {
+      const { href } = entry
+      if (!href) return []
+      return [
+        {
+          id: entry.id,
+          label: entry.label,
+          initialMatch:
+            entry.id === start.id && initialMatch ? initialMatch : hits?.get(entry.id)?.[0],
+          read() {
+            return (
+              localStorage.getItem(entry.id) ??
+              (entry.id === draftKey(null) ? (defaultSnapshot ??= initialDocument(null)) : null)
+            )
+          },
+          href: (match?: DraftContentMatch, device?: ResponsiveDevice) =>
+            draftLocation(href, match, device),
+          open(match?: DraftContentMatch, device?: DraftContentMatch['device']) {
+            if (fromSwitcher) {
+              openSwitcherDraft(entry, fromSwitcher.resume.query, match, device)
+              return
+            }
+            const destination = draftLink(entry, match, !!match, device)
+            void open(destination.href, { result: draftLinks.get(destination) })
+          },
         },
-        open(match?: DraftContentMatch, device?: DraftContentMatch['device']) {
-          if (fromSwitcher && entry.href) {
-            openSwitcherDraft(entry, fromSwitcher.resume.query, match, device)
-            return
-          }
-          const destination = draftLink(entry, match, !!match)
-          const url = new URL(destination.href)
-          if (match && device) url.searchParams.set('component-device', device)
-          void open(url.href, { result: draftLinks.get(destination) })
-        },
-      }))
+      ]
+    })
     comparison.open({
       choices: targets,
       selected: start.id,
@@ -926,11 +992,8 @@ export function mountDraftNavigation(
     review?: DraftSearchReview,
   ) {
     if (!entry.href) return
-    const url = new URL(entry.href)
     let switchSearch: DraftSearchState | undefined
     if (match) {
-      url.searchParams.set('component', match.id)
-      url.searchParams.set('component-device', device ?? match.device)
       switchSearch = {
         field: 'content',
         query,
@@ -941,7 +1004,11 @@ export function mountDraftNavigation(
         ...(review && { review }),
       }
     }
-    void open(url.href, { notice: switchStatus, destinationKey: entry.id, switchSearch })
+    void open(draftLocation(entry.href, match, device), {
+      notice: switchStatus,
+      destinationKey: entry.id,
+      switchSearch,
+    })
   }
 
   function openSwitcher(trigger?: HTMLElement, resume?: DraftSwitcherResume): boolean {
@@ -1249,9 +1316,12 @@ export function mountDraftNavigation(
       switchSearch?: DraftSearchState
       notice?: HTMLElement
       destinationKey?: string
+      signal?: AbortSignal
+      validateDestination?(): string | undefined
+      prepareNavigation?(target: URL): void
     },
   ) {
-    if (busy) return
+    if (busy || options?.signal?.aborted) return false
     const {
       newName,
       result: chosen,
@@ -1259,6 +1329,9 @@ export function mountDraftNavigation(
       switchSearch,
       notice = status,
       destinationKey,
+      signal,
+      validateDestination,
+      prepareNavigation,
     } = options ?? {}
     const query = reviewState ?? searchSnapshot(chosen)
     const startingSearch = savedSearch
@@ -1272,13 +1345,18 @@ export function mountDraftNavigation(
     nameInput.readOnly = true
     notice.textContent = ''
     try {
+      const stale = validateDestination?.()
+      if (stale) {
+        notice.textContent = stale
+        return false
+      }
       if (app.isDirty() || app.isSaving()) {
         notice.textContent = '正在儲存目前草稿…'
         try {
           await app.save()
         } catch {
           notice.textContent = '目前草稿未能儲存。請處理存檔訊息後再切換。'
-          return
+          return false
         }
       }
       const pendingClipboard = finishClipboardWrite()
@@ -1292,7 +1370,7 @@ export function mountDraftNavigation(
       if (result === 'exists') {
         notice.textContent = '已有同名草稿。請從清單開啟，或輸入其他名稱。'
         nameInput.focus()
-        return
+        return false
       }
       const searchToVerify = reviewState ?? switchSearch
       if (searchToVerify?.result?.match) {
@@ -1310,12 +1388,12 @@ export function mountDraftNavigation(
           notice.textContent = '目的草稿已變更，請核對更新後的搜尋結果。'
           review.refresh()
           if (menu.open) refreshList(true)
-          return
+          return false
         }
       }
       if (result === 'changed' || !canLeave()) {
         notice.textContent = '編輯內容又有變更，請儲存後再切換草稿。'
-        return
+        return false
       }
       if (
         destinationKey &&
@@ -1323,7 +1401,7 @@ export function mountDraftNavigation(
         localStorage.getItem(destinationKey) === null
       ) {
         notice.textContent = '目的草稿已不存在。請重新選擇要開啟的草稿。'
-        return
+        return false
       }
       const latest = searchSnapshot()
       if (
@@ -1335,16 +1413,29 @@ export function mountDraftNavigation(
           latest.query !== reviewState.query)
       ) {
         notice.textContent = '搜尋條件已變更，請從目前的結果重新開始核對。'
-        return
+        return false
+      }
+      if (signal?.aborted) return false
+      const changed = validateDestination?.()
+      if (changed) {
+        notice.textContent = changed
+        return false
       }
       const sameSearch = query?.field === latest?.field && query?.query === latest?.query
       rememberSearch(switchSearch ?? (sameSearch ? query : latest))
+      if (prepareNavigation) {
+        const target = new URL(url)
+        prepareNavigation(target)
+        url = target.href
+      }
       location.assign(url)
+      return true
     } catch (error) {
       notice.textContent =
         error instanceof DraftLockError
           ? error.message
           : '無法開啟草稿。請確認瀏覽器允許儲存資料，且有足夠空間。'
+      return false
     } finally {
       busy = false
       review.setNavigating(false)
@@ -1354,6 +1445,99 @@ export function mountDraftNavigation(
       refreshList()
     }
   }
+
+  const source = linkedDraftSource(currentKey)
+  if (source) {
+    linkedReturn.hidden = false
+    linkedReturnButton.textContent = source.review
+      ? '返回連入連結檢查'
+      : `返回來源草稿「${source.name ?? defaultLabel}」`
+    linkedReturnButton.addEventListener('click', () => {
+      const url = new URL(draftUrl(source.name))
+      if (source.review) url.searchParams.set(returnToIncomingReview, '1')
+      void open(url.href, {
+        destinationKey: source.key,
+        notice: linkedReturnStatus,
+      })
+    })
+  }
+
+  async function openReviewedDraft(
+    key: string,
+    saved: string,
+    request: { componentId: string; device: ResponsiveDevice; signal: AbortSignal },
+    fromIncomingReview = false,
+    repair?: DraftLinkRepairPlan,
+  ) {
+    const name = draftNameForKey(key)
+    if (name === undefined || key === currentKey || request.signal.aborted) return false
+    const url = new URL(draftUrl(name))
+    url.searchParams.set(linkedFrom, currentKey)
+    if (fromIncomingReview) url.searchParams.set(linkedReview, '1')
+    url.searchParams.set('component', request.componentId)
+    url.searchParams.set('component-device', request.device)
+    const notice = document.createElement('p')
+    const opened = await open(url.href, {
+      destinationKey: key,
+      signal: request.signal,
+      notice,
+      prepareNavigation: repair ? (url) => stageDraftLinkRepair(url, repair) : undefined,
+      validateDestination() {
+        if (localStorage.getItem(key) !== saved) {
+          return fromIncomingReview
+            ? '來源草稿已變更。請重新檢查這份清單。'
+            : '連結草稿已變更。請返回連結網址，再開啟預覽核對。'
+        }
+      },
+    })
+    return opened || notice.textContent || false
+  }
+
+  const openLinkedDraft: OpenLinkedDraft = (key, saved, request) =>
+    openReviewedDraft(key, saved, {
+      componentId: request.componentId ?? request.snapshot.root.id,
+      device: request.device,
+      signal: request.signal,
+    })
+
+  const openIncomingLinks = mountDraftIncomingLinks({
+    app,
+    currentKey,
+    listKeys: () =>
+      Object.keys(localStorage).filter(
+        (key) => key !== currentKey && draftNameForKey(key) !== undefined,
+      ),
+    labelFor: (key) => shortcuts.readDraftLabel(key) || draftNameForKey(key) || defaultLabel,
+    openSource: ({ key, saved, link }, signal, repairAnchor) =>
+      openReviewedDraft(
+        key,
+        saved,
+        { componentId: link.sourceId, device: link.devices[0] ?? 'desktop', signal },
+        true,
+        repairAnchor !== undefined
+          ? {
+              sourceKey: key,
+              targetKey: currentKey,
+              sourceId: link.sourceId,
+              oldHref: link.href,
+              anchor: repairAnchor,
+            }
+          : undefined,
+      ),
+  })
+  const reviewUrl = new URL(location.href)
+  if (reviewUrl.searchParams.get(returnToIncomingReview) === '1') {
+    reviewUrl.searchParams.delete(returnToIncomingReview)
+    history.replaceState(history.state, '', reviewUrl)
+    queueMicrotask(() => openIncomingLinks(true))
+  }
+  const repair = takeDraftLinkRepair(currentKey, source?.review ? source.key : undefined)
+  if (repair)
+    queueMicrotask(() =>
+      openDraftLinkRepair(app, repair, linkedReturnButton, () => {
+        linkedReturnStatus.textContent = '已更新連結。可使用復原，或返回檢查並儲存。'
+      }),
+    )
 
   returnToDraft.addEventListener('click', () => {
     if (previousDraftUrl) void open(previousDraftUrl)
@@ -1712,5 +1896,5 @@ export function mountDraftNavigation(
   switchTrigger.disabled = false
   switchTrigger.addEventListener('click', () => openSwitcher(switchTrigger))
   refreshList()
-  return { openSwitcher }
+  return { openSwitcher, openLinkedDraft, openIncomingLinks }
 }

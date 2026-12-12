@@ -2,6 +2,7 @@ import { createId, type I18n, type ReactiveI18n, type TemplateDef } from '@cluio
 import { subscribeLocale, uiText } from './i18n.js'
 import type { TemplateSaveResult } from './template-library.js'
 import { templateCardSummary } from './template-card-summary.js'
+import { createTemplateUsageNoteField, isTemplateUsageNote } from './template-usage-note.js'
 
 const labels = {
   edit: ['編輯範本資料', 'Edit template details'],
@@ -10,6 +11,11 @@ const labels = {
   copy_name: ['{name} 副本', 'Copy of {name}'],
   name: ['範本名稱', 'Template name'],
   category: ['分類', 'Category'],
+  usage_note: ['使用備註（選填）', 'Usage note (optional)'],
+  invalid_usage_note: [
+    '請縮短備註或移除特殊控制字元。',
+    'Shorten the note or remove control characters.',
+  ],
   close: ['關閉', 'Close'],
   cancel: ['取消', 'Cancel'],
   save: ['儲存變更', 'Save changes'],
@@ -58,15 +64,16 @@ export const templateDetailsDialogCss = `
 .sigil-template-details-dialog h2 {font-size:1.125rem;margin:0 0 12px;overflow-wrap:anywhere;}
 .sigil-template-details-dialog .sigil-template-details-fields {display:grid;gap:10px;}
 .sigil-template-details-dialog label {display:grid;gap:4px;}
-.sigil-template-details-dialog input {inline-size:100%;min-inline-size:0;box-sizing:border-box;font-size:16px;}
-.sigil-template-details-dialog :is(button,input) {
+.sigil-template-details-dialog :is(input,textarea) {inline-size:100%;min-inline-size:0;box-sizing:border-box;font-size:16px;}
+.sigil-template-details-dialog textarea {resize:vertical;}
+.sigil-template-details-dialog :is(button,input,textarea) {
   min-block-size:44px;border:1px solid var(--template-line);border-radius:6px;padding:6px 10px;
   background:var(--template-bg);color:var(--template-text);
 }
 .sigil-template-details-dialog button {font:inherit;font-weight:550;cursor:pointer;}
 .sigil-template-details-dialog button.sigil-btn--primary {background:var(--template-accent);color:var(--template-on-accent);border-color:transparent;}
 .sigil-template-details-dialog button:disabled {opacity:.55;cursor:default;}
-.sigil-template-details-dialog :is(button,input):focus-visible {
+.sigil-template-details-dialog :is(button,input,textarea):focus-visible {
   outline:2px solid var(--sigil-color-focus,#4f46e5);outline-offset:1px;
 }
 .sigil-template-details-dialog small {color:var(--template-muted);overflow-wrap:anywhere;}
@@ -121,6 +128,8 @@ export function openTemplateDetailsDialog(options: {
   const name = field()
   name.input.required = true
   const category = field()
+  const usageNote = createTemplateUsageNoteField(doc)
+  fields.append(usageNote.label)
   if (options.imported) {
     name.input.maxLength = category.input.maxLength = 200
     const { title, detail } = templateCardSummary(options.template.node)
@@ -129,6 +138,7 @@ export function openTemplateDetailsDialog(options: {
     if (summary.textContent) fields.append(summary)
   }
   const status = doc.createElement('p')
+  status.id = title.id + '-status'
   status.setAttribute('role', 'status')
   status.setAttribute('aria-atomic', 'true')
   const footer = doc.createElement('footer')
@@ -165,10 +175,21 @@ export function openTemplateDetailsDialog(options: {
     title.textContent = t(options.imported ? 'import' : copy ? 'copy' : 'edit')
     name.caption.textContent = t('name')
     category.caption.textContent = t('category')
+    usageNote.caption.textContent = t('usage_note')
     fields.hidden = phase === 'saved' || phase === 'needs-reload'
-    name.input.readOnly = category.input.readOnly = busy || phase === 'stale'
+    name.input.readOnly =
+      category.input.readOnly =
+      usageNote.input.readOnly =
+        busy || phase === 'stale'
     if (message === 'required') name.input.setAttribute('aria-invalid', 'true')
     else name.input.removeAttribute('aria-invalid')
+    if (message === 'invalid_usage_note') {
+      usageNote.input.setAttribute('aria-invalid', 'true')
+      usageNote.input.setAttribute('aria-describedby', status.id)
+    } else {
+      usageNote.input.removeAttribute('aria-invalid')
+      usageNote.input.removeAttribute('aria-describedby')
+    }
     dismiss.disabled = busy
     primary.disabled = busy || (phase === 'edit' && !changed())
     dismiss.textContent = t(fields.hidden ? 'close' : 'cancel')
@@ -211,7 +232,8 @@ export function openTemplateDetailsDialog(options: {
     return (
       copy ||
       name.input.value.trim() !== expected.label ||
-      category.input.value.trim() !== (expected.category ?? '')
+      category.input.value.trim() !== (expected.category ?? '') ||
+      usageNote.input.value.trim() !== (expected.usageNote ?? '')
     )
   }
 
@@ -224,7 +246,16 @@ export function openTemplateDetailsDialog(options: {
       name.input.focus()
       return
     }
-    if (phase === 'edit' && !changed()) return
+    const note = usageNote.input.value.trim()
+    if (phase === 'edit') {
+      if (!changed()) return
+      if (!isTemplateUsageNote(note)) {
+        message = 'invalid_usage_note'
+        render()
+        usageNote.input.focus()
+        return
+      }
+    }
     message = undefined
     busy = true
     render()
@@ -236,6 +267,7 @@ export function openTemplateDetailsDialog(options: {
           if (name.input.value.trim() === expected.label) name.input.value = current.label
           if (category.input.value.trim() === (expected.category ?? ''))
             category.input.value = current.category ?? ''
+          if (note === (expected.usageNote ?? '')) usageNote.input.value = current.usageNote ?? ''
           expected = current
           phase = 'edit'
         } else message = 'missing'
@@ -248,6 +280,8 @@ export function openTemplateDetailsDialog(options: {
         const next: TemplateDef = { ...expected, id, label }
         if (group) next.category = group
         else delete next.category
+        if (note) next.usageNote = note
+        else delete next.usageNote
         const result = await options.save(expected, next, canWrite)
         if (result === 'stale') phase = 'stale'
         else if (result === 'failed') message = 'failed'
@@ -306,6 +340,7 @@ export function openTemplateDetailsDialog(options: {
     observer.observe(ancestor, { childList: true, attributeFilter: ['hidden', 'inert'] })
   name.input.value = copy && !options.imported ? t('copy_name', expected.label) : expected.label
   category.input.value = expected.category ?? ''
+  usageNote.input.value = expected.usageNote ?? ''
   render()
   mount.append(dialog)
   try {

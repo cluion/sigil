@@ -1088,6 +1088,129 @@ for (const touch of [false, true]) {
       expect(errors).toEqual([])
     })
 
+    test('可儲存指令搜尋條件並在同一工作區重新使用', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&command-palette-scope=palette-searches')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const trigger = page.getByRole('button', { name: 'Search commands', exact: true })
+      const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
+      const input = palette.getByRole('combobox')
+      const saved = palette.getByRole('button', { name: 'Saved searches', exact: true })
+      const library = palette.getByRole('region', { name: 'Saved searches', exact: true })
+      const save = library.getByRole('button', { name: 'Save current search', exact: true })
+      const back = library.getByRole('button', { name: 'Back to search', exact: true })
+      const contentSearch = library.getByRole('button', {
+        name: 'replace All commands · Content and links',
+        exact: true,
+      })
+      const layerSearch = library.getByRole('button', { name: 'agenda Layers', exact: true })
+      const purpose = palette.getByRole('button', { name: 'Filter by purpose', exact: true })
+
+      await use(trigger)
+      await expect(saved).toBeHidden()
+      await input.fill('replace')
+      await use(purpose)
+      await use(
+        palette
+          .getByRole('region', { name: 'Filter by purpose' })
+          .getByRole('button', { name: /^Content and links \(/ }),
+      )
+      await use(saved)
+      await expect(save).toBeFocused()
+      await expect(library.getByRole('status')).toHaveText('No saved searches yet.')
+      await use(save)
+      await expect(contentSearch).toBeFocused()
+      await expect(library.getByRole('status')).toHaveText('Search saved.')
+      await expect(save).toBeHidden()
+      await use(back)
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('replace')
+      await use(palette.getByRole('button', { name: 'Layers', exact: true }))
+      await input.fill('agenda')
+      await use(saved)
+      await use(save)
+      await expect(layerSearch).toBeFocused()
+      await expect(library.getByRole('listitem')).toHaveCount(2)
+      expect(await library.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      if (info.project.name === 'chromium') {
+        await palette.screenshot({
+          path: info.outputPath('saved-palette-searches.png'),
+          animations: 'disabled',
+        })
+      }
+
+      await page.reload()
+      await use(trigger)
+      await expect(
+        palette.getByRole('button', { name: 'Recent searches', exact: true }),
+      ).toBeHidden()
+      const inlineSearch = palette.getByRole('option', {
+        name: 'Saved search “agenda”',
+        exact: true,
+      })
+      const returnSearch = palette.getByRole('button', {
+        name: 'Back to previous search',
+        exact: true,
+      })
+      await input.fill('saved search age')
+      await expect(inlineSearch).toHaveAttribute('aria-selected', 'true')
+      await expect(inlineSearch).toHaveAccessibleDescription('Layers')
+      if (info.project.name === 'chromium') {
+        await palette.screenshot({
+          path: info.outputPath('saved-palette-search-inline.png'),
+          animations: 'disabled',
+        })
+      }
+      if (touch) await inlineSearch.tap()
+      else await input.press('Enter')
+      await expect(palette).toBeVisible()
+      await expect(input).toHaveValue('agenda')
+      await expect(palette.getByRole('button', { name: 'Layers', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      await expect(inlineSearch).toBeHidden()
+      if (touch) await returnSearch.tap()
+      else await input.press('Escape')
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('saved search age')
+      await expect(inlineSearch).toHaveAttribute('aria-selected', 'true')
+      await expect(returnSearch).toBeHidden()
+
+      await use(saved)
+      await use(contentSearch)
+      await expect(input).toBeFocused()
+      await expect(input).toHaveValue('replace')
+      await expect(purpose).toHaveText('Content and links')
+      await expect(
+        palette.getByRole('option', { name: 'Find and replace', exact: true }),
+      ).toBeVisible()
+      await use(saved)
+      await use(layerSearch)
+      await expect(input).toHaveValue('agenda')
+      await expect(palette.getByRole('button', { name: 'Layers', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      )
+      await expect(palette.getByRole('option').first()).toBeVisible()
+
+      await use(saved)
+      await use(
+        library.getByRole('button', { name: 'Remove saved search “agenda · Layers”', exact: true }),
+      )
+      await expect(contentSearch).toBeFocused()
+      await expect(library.getByRole('status')).toHaveText('Saved search removed.')
+      await page.reload()
+      await use(trigger)
+      await use(saved)
+      await expect(library.getByRole('listitem')).toHaveCount(1)
+      await expect(contentSearch).toBeVisible()
+      await page.goto('/fixtures/viewport-sdk.html?sections&command-palette-scope=another-palette')
+      await use(trigger)
+      await expect(saved).toBeHidden()
+      expect(errors).toEqual([])
+    })
+
     test('最近搜尋可重開原查詢、返回或清除工作階段紀錄', async ({ page }, info) => {
       const errors = await prepareDemo(page)
       await page.goto('/fixtures/viewport-sdk.html')
@@ -1237,6 +1360,35 @@ test('Studio 從工具列執行的指令可從最近使用重開', async ({ page
   await expect(recent).toBeVisible()
   await recent.click()
   await expect(find).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('Studio 可保存本次編輯階段的搜尋，重開面板後接續操作', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  const trigger = page.getByRole('button', { name: '搜尋指令', exact: true })
+  const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+  const search = palette.getByRole('combobox', { name: '搜尋指令' })
+  const saved = palette.getByRole('button', { name: '已儲存搜尋', exact: true })
+  const library = palette.getByRole('region', { name: '已儲存搜尋', exact: true })
+  const find = page.getByRole('dialog', { name: '尋找與取代', exact: true })
+  await trigger.press('Enter')
+  await search.fill('尋找與取代')
+  await saved.press('Enter')
+  await library.getByRole('button', { name: '儲存目前搜尋', exact: true }).press('Enter')
+  await expect(library.getByRole('status')).toHaveText('這筆搜尋已保留在目前的編輯階段。')
+  await library.getByRole('button', { name: '返回搜尋', exact: true }).press('Enter')
+  await search.press('Escape')
+  await trigger.press('Enter')
+  await saved.press('Enter')
+  await library.getByRole('button', { name: /^尋找與取代/ }).press('Enter')
+  await expect(search).toHaveValue('尋找與取代')
+  await expect(find).toBeHidden()
+  await search.press('Enter')
+  await expect(find).toBeVisible()
+  await page.reload()
+  await trigger.press('Enter')
+  await expect(saved).toBeHidden()
   expect(errors).toEqual([])
 })
 
@@ -1718,11 +1870,12 @@ for (const touch of [false, true]) {
       await query.fill('歷程')
       await run('edit-history')
       const history = page.getByRole('dialog', { name: '編輯歷程', exact: true })
-      await expect(history.getByRole('listbox')).toBeFocused()
-      await expect(history.getByRole('option')).toHaveCount(2)
-      const opened = history.getByRole('option', { name: /開啟文件/ })
+      const steps = history.getByRole('listbox', { name: '歷程步驟', exact: true })
+      await expect(steps).toBeFocused()
+      await expect(steps.getByRole('option')).toHaveCount(2)
+      const opened = steps.getByRole('option', { name: /開啟文件/ })
       if (touch) await opened.tap()
-      else await history.getByRole('listbox').press('Home')
+      else await steps.press('Home')
       await activate(history.getByRole('button', { name: '回到這一步', exact: true }))
       await expect(section).toHaveCSS('padding-top', '24px')
       if (touch) await button('更多工具').tap()
@@ -1778,6 +1931,7 @@ for (const touch of [false, true]) {
       const search = help.getByRole('searchbox', { name: 'Search commands or keys' })
       const platform = help.getByRole('combobox', { name: 'Key labels' })
       const list = help.getByRole('region', { name: 'Shortcut list' })
+      const bindings = list.locator('.sigil-shortcut-bindings')
       const record = help.getByRole('button', { name: 'Find by keystroke', exact: true })
       const download = help.getByRole('button', { name: 'Download shortcut list', exact: true })
       await expect(search).toBeFocused()
@@ -1785,18 +1939,18 @@ for (const touch of [false, true]) {
       await use(record)
       await record.press('Shift+F6')
       await expect(list.locator('dt')).toHaveText(['Focus the previous editor pane'])
-      await expect(list.locator('dd')).toHaveText(['Shift+F6'])
+      await expect(bindings).toHaveText(['Shift+F6'])
       await search.fill('zoom editing canvas')
       await expect(list.locator('dt')).toHaveText([
         'Zoom in on the editing canvas',
         'Zoom out on the editing canvas',
         'Reset editing canvas zoom to 100%',
       ])
-      await expect(list.locator('dd')).toHaveText(['=', '-', '0'])
+      await expect(bindings).toHaveText(['=', '-', '0'])
       await use(record)
       await record.press('Equal')
       await expect(list.locator('dt')).toHaveText(['Zoom in on the editing canvas'])
-      await expect(list.locator('dd')).toHaveText(['='])
+      await expect(bindings).toHaveText(['='])
       await search.fill('ctrl+k')
       await expect(list.locator('dt')).toHaveText([
         'Search commands',
@@ -1805,7 +1959,7 @@ for (const touch of [false, true]) {
       ])
       await search.fill('Ctrl+Alt+K')
       await expect(list.locator('dt')).toHaveText(['Pinned commands'])
-      await expect(list.locator('dd')).toHaveText(['Ctrl+Alt+K'])
+      await expect(bindings).toHaveText(['Ctrl+Alt+K'])
       await search.fill('ctrl+k')
       await use(help.getByRole('button', { name: 'Inline text', exact: true }))
       await expect(list.locator('dt')).toHaveText(['Edit link for selected text'])
@@ -1824,11 +1978,11 @@ for (const touch of [false, true]) {
       await expect(search).toBeFocused()
       await expect(search).toHaveValue('Alt+F8')
       await expect(list.locator('dt')).toHaveText(['Replay from host'])
-      await expect(list.locator('dd')).toHaveText(['Alt+F8 / Ctrl+Alt+8'])
+      await expect(bindings).toHaveText(['Alt+F8 / Ctrl+Alt+8'])
       await expect(page.locator('html')).not.toHaveAttribute('data-custom-shortcut')
       await platform.selectOption('mac')
       await expect(search).toHaveValue('⌥F8')
-      await expect(list.locator('dd')).toHaveText(['⌥F8 / ⌘⌥8'])
+      await expect(bindings).toHaveText(['⌥F8 / ⌘⌥8'])
       const pending = page.waitForEvent('download')
       await use(download)
       const file = await pending
@@ -1840,7 +1994,7 @@ for (const touch of [false, true]) {
       await use(help.getByRole('button', { name: 'Inline text', exact: true }))
       await search.fill('Shift+F1')
       await expect(list.locator('dt')).toHaveText(['Edit the previous search match'])
-      await expect(list.locator('dd')).toHaveText(['⇧F1'])
+      await expect(bindings).toHaveText(['⇧F1'])
       await use(help.getByRole('button', { name: 'Preview', exact: true }))
       await search.fill('Shift+F8')
       await expect(list.locator('dt')).toHaveText(['Toggle keyboard focus markers'])
@@ -1873,6 +2027,45 @@ for (const touch of [false, true]) {
       await expect(entry).toBeFocused()
       await entry.press('Alt+F8')
       await expect(page.locator('html')).toHaveAttribute('data-custom-shortcut', 'ran')
+      expect(errors).toEqual([])
+    })
+
+    test('從快捷鍵清單執行查到的指令，按鍵查找期間不會觸發指令', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?custom-shortcut')
+      const entry = page.getByRole('button', { name: 'Search commands', exact: true })
+      await use(entry)
+      const palette = page.getByRole('dialog', { name: 'Command palette' })
+      await palette.getByRole('combobox', { name: 'Search commands' }).fill('keyboard shortcuts')
+      await use(palette.getByRole('option', { name: 'Keyboard shortcuts', exact: true }))
+      const help = page.getByRole('dialog', { name: 'Keyboard shortcuts' })
+      const search = help.getByRole('searchbox', { name: 'Search commands or keys' })
+      await search.fill('undo')
+      await expect(help.getByText('There are no edits to undo.')).toBeVisible()
+      await expect(help.getByRole('button', { name: 'Run Undo', exact: true })).toHaveCount(0)
+
+      const record = help.getByRole('button', { name: 'Find by keystroke' })
+      await use(record)
+      await record.press('Alt+F8')
+      const html = page.locator('html')
+      await expect(html).not.toHaveAttribute('data-custom-shortcut')
+      const run = help.getByRole('button', { name: 'Run Replay from host' })
+      await search.press('ArrowDown')
+      await expect(run).toBeFocused()
+      await run.press('ArrowUp')
+      await expect(search).toBeFocused()
+      await search.press('ArrowDown')
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath(touch ? 'shortcut-run-320.png' : 'shortcut-run-desktop.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(run)
+      await expect(help).toBeHidden()
+      await expect(html).toHaveAttribute('data-custom-shortcut', 'ran')
+      await expect(entry).toBeFocused()
       expect(errors).toEqual([])
     })
 
@@ -2062,6 +2255,22 @@ for (const touch of [false, true]) {
     })
   })
 }
+
+test('Studio 可從快捷鍵清單直接開啟尋找與取代', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/activity/')
+  const trigger = page.getByRole('button', { name: '快捷鍵', exact: true })
+  await trigger.press('Enter')
+  const help = page.getByRole('dialog', { name: '快捷鍵', exact: true })
+  await help.getByRole('searchbox').fill('尋找與取代')
+  await help.getByRole('button', { name: '執行「尋找與取代」', exact: true }).press('Enter')
+  await expect(help).toBeHidden()
+  const find = page.getByRole('dialog', { name: '尋找與取代', exact: true })
+  await expect(find).toBeVisible()
+  await find.getByRole('button', { name: '取消', exact: true }).press('Enter')
+  await expect(page.locator('.sigil-workspace-rail [data-command-id="find-replace"]')).toBeFocused()
+  expect(errors).toEqual([])
+})
 
 test('Studio 自訂快捷鍵可從畫布開啟尋找與取代', async ({ page }) => {
   const errors = await prepareDemo(page)

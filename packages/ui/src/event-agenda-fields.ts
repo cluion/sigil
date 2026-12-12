@@ -1,5 +1,13 @@
-import { type ComponentNode, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
+import {
+  type ComponentNode,
+  type I18n,
+  type ReactiveI18n,
+  type RichTextResolver,
+} from '@cluion/sigil-core'
+import { clockTimeInSeconds } from './clock-time.js'
+import { isOpaqueComponent } from './component-name.js'
 import { uiText } from './i18n.js'
+import { attribute } from './link-destination.js'
 
 export interface SessionDraft {
   time: string
@@ -32,6 +40,23 @@ export function readEventAgendaItem(item: ComponentNode) {
   return { time, details, title, description }
 }
 
+export function canEditEventAgendaItem(
+  item: ComponentNode,
+  parts: NonNullable<ReturnType<typeof readEventAgendaItem>>,
+  richText?: Pick<RichTextResolver, 'supports'>,
+) {
+  return [item, parts.time, parts.title, parts.details, parts.description].every(
+    (part) =>
+      !part ||
+      (!part.locked &&
+        !part.hidden &&
+        attribute(part, 'hidden') === undefined &&
+        attribute(part, 'inert') === undefined &&
+        attribute(part, 'aria-hidden')?.trim().toLowerCase() !== 'true' &&
+        !isOpaqueComponent(part, { richText })),
+  )
+}
+
 const copy = {
   time: ['時間（必填）', 'Time (required)'],
   title: ['場次名稱（必填）', 'Session title (required)'],
@@ -39,6 +64,7 @@ const copy = {
   add: ['新增場次', 'Add session'],
   apply: ['套用場次修改', 'Apply session changes'],
   items: ['活動場次', 'Sessions'],
+  reorder: ['排列活動場次', 'Reorder sessions'],
   search: ['尋找時間或場次名稱', 'Find by time or session title'],
   added: ['已新增場次「{title}」。', 'Added session “{title}”.'],
   saved: ['已更新場次「{title}」。', 'Updated session “{title}”.'],
@@ -71,6 +97,44 @@ export function eventAgendaItemLabel(node: ComponentNode): string {
   )
     return ''
   return [time.content?.trim(), title.content?.trim()].filter(Boolean).join(' · ')
+}
+
+type AgendaTime =
+  { start: number; end: number } | { start: number; issue: 'missingEnd' | 'rangeOrder' }
+
+export function readAgendaTime(value: string): AgendaTime | undefined {
+  const parts = value
+    .normalize('NFKC')
+    .trim()
+    .split(/\s*(?:[–—−~〜-]|至|到|\bto\b)\s*/iu)
+  if (parts.length > 2) return
+  function parse(part: string) {
+    const match = /^(?:(上午|下午)\s*)?([\d:]+)(?:\s*(am|pm))?$/i.exec(part)
+    if (!match || (match[1] && match[3])) return
+    const marker = match[1] ?? match[3]?.toLowerCase()
+    const period: 'am' | 'pm' | undefined =
+      marker === '上午' || marker === 'am' ? 'am' : marker ? 'pm' : undefined
+    const seconds = clockTimeInSeconds(match[2]!, period)
+    if (seconds !== undefined) return { seconds, period, clock: match[2]! }
+  }
+  const start = parse(parts[0]!)
+  if (!start) return
+  if (parts.length === 1) return { start: start.seconds, issue: 'missingEnd' }
+  const last = parts[1]!
+  if (/^24:00(?::00)?$/.test(last)) return { start: start.seconds, end: 86_400 }
+  const end = parse(last)
+  // An AM/PM suffix on the end can refer to the entire range.
+  if (!end || (!start.period && end.period)) return
+  const endSeconds =
+    (start.period && !end.period ? clockTimeInSeconds(end.clock, start.period) : undefined) ??
+    end.seconds
+  return endSeconds > start.seconds
+    ? { start: start.seconds, end: endSeconds }
+    : { start: start.seconds, issue: 'rangeOrder' }
+}
+
+export function agendaStartTime(value: string): number | undefined {
+  return readAgendaTime(value)?.start
 }
 
 export function isEventAgendaList(node: ComponentNode): boolean {

@@ -113,9 +113,11 @@ export function indexLayerSections(
   {
     devices = pageDevices,
     includeHeading = false,
+    renderedHeadings,
   }: {
     devices?: readonly ResponsiveDevice[]
     includeHeading?: boolean
+    renderedHeadings?: ReadonlyMap<string, Pick<LayerSection, 'title' | 'level'>>
   } = {},
 ) {
   const sections = new Map<string, LayerSection>()
@@ -147,14 +149,19 @@ export function indexLayerSections(
     inherited?: LayerSection,
     inheritedDevices = devices,
   ): LayerSection | undefined {
-    const visible = sectionDevices(node, inheritedDevices)
-    const level = visible.length ? headingRank(node) : undefined
+    const rendered = renderedHeadings?.get(node.id)
+    const visible = renderedHeadings ? inheritedDevices : sectionDevices(node, inheritedDevices)
+    const level = renderedHeadings
+      ? rendered?.level
+      : visible.length
+        ? headingRank(node)
+        : undefined
     if (level !== undefined) {
       while (section && section !== inherited && section.level >= level) section = section.parent
     }
     const enclosing = section
     if (level !== undefined) {
-      const title = titleOf(node, visible)
+      const title = rendered?.title ?? titleOf(node, visible)
       if (title) {
         headingTitles.set(node.id, title)
         section = { id: node.id, title, level, parent: section }

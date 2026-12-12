@@ -20,6 +20,9 @@ export const classRuleProperties = [
   ['max-width', '最大寬度', 'Maximum width', '40rem'],
   ['border-radius', '圓角', 'Corner radius', '12px'],
   ['opacity', '不透明度', 'Opacity', '0.85'],
+  ['display', '顯示方式', 'Display', 'block'],
+  ['visibility', '可見性', 'Visibility', 'visible'],
+  ['content-visibility', '內容可見性', 'Content visibility', 'auto'],
 ] as const
 
 const states = [

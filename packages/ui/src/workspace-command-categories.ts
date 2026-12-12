@@ -12,6 +12,7 @@ export const commandCategoryLabels = {
 
 const groups = {
   insert: [
+    'quick-insert-block',
     'insert-image-here',
     'add-album-photos',
     'reorder-album-photos',
@@ -23,6 +24,7 @@ const groups = {
   ],
   content: [
     'find-replace',
+    'find-content-field',
     'repair-page-links',
     'review-heading-levels',
     'review-page-contents',
@@ -35,7 +37,9 @@ const groups = {
   ],
   style: [
     'find-style-field',
+    'edit-component-classes',
     'compare-device-declarations',
+    'review-responsive-overrides',
     'page-color-replace',
     'manage-workspace-swatches',
     'edit-device-visibility',
@@ -49,6 +53,7 @@ const groups = {
     'adjust-opacity',
     'adjust-orientation',
     'adjust-font-size',
+    'adjust-typeface',
     'adjust-text-spacing',
     'adjust-text-wrap',
     'adjust-text-alignment',
@@ -64,6 +69,9 @@ const groups = {
     'adjust-grid-flow',
     'adjust-overflow',
     'adjust-sticky',
+    'adjust-stacking',
+    'adjust-position',
+    'adjust-anchor-spacing',
   ],
   canvas: [
     'select-parent',
@@ -105,6 +113,7 @@ const groups = {
     'rename-layer',
     'search-within-container',
     'compare-with-layer',
+    'measure-with-layer',
     'move-up',
     'move-down',
     'move-to-range-start',

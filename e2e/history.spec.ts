@@ -88,7 +88,7 @@ for (const touch of [false, true]) {
           'Selected component only · Afternoon signup',
         ),
       })
-      const rows = history.getByRole('option')
+      const rows = history.getByRole('listbox').getByRole('option')
       const row = (id: number) => history.locator(`[data-history-id="${id}"]`)
       const search = history.getByRole('searchbox', { name: label('搜尋歷程', 'Search history') })
       const historyButton = (name: string) => history.getByRole('button', { name, exact: true })
@@ -387,6 +387,7 @@ for (const touch of [false, true]) {
         exact: true,
       })
       const current = review.getByRole('region', { name: 'Current draft', exact: true })
+      const versions = review.getByRole('group', { name: 'Preview version', exact: true })
       const result = review.getByRole('region', {
         name: 'After restoring selected fields',
         exact: true,
@@ -430,12 +431,14 @@ for (const touch of [false, true]) {
           )
         })
       await expect(mobile).toHaveAttribute('aria-pressed', 'true')
+      if (touch) await use(button(versions, 'Current draft'))
       await expect
         .poll(() => version(current))
         .toEqual({ text: 'Published schedule', size: '29px', color: 'rgb(40, 79, 103)' })
+      await expect.poll(() => visiblyLocated(current)).toBe(true)
+      if (touch) await use(button(versions, 'After restoring selected fields'))
       const expected = { text: 'Original invitation', size: '19px', color: 'rgb(40, 79, 103)' }
       await expect.poll(() => version(result)).toEqual(expected)
-      await expect.poll(() => visiblyLocated(current)).toBe(true)
       await expect.poll(() => visiblyLocated(result)).toBe(true)
       await expect(liveHeading).toHaveText('Published schedule')
       if (touch && info.project.name === 'chromium') {
@@ -687,6 +690,7 @@ for (const touch of [false, true]) {
       await expect(navigation.getByRole('heading')).toHaveText('Follow-up note')
       await expect(mobile).toHaveAttribute('aria-pressed', 'true')
       const reference = review.getByRole('region', { name: 'Reference step', exact: true })
+      if (touch) await use(review.getByRole('button', { name: 'Reference step', exact: true }))
       await expect(
         reference.frameLocator('iframe').locator('[data-sigil-preview-focus="outlined"]'),
       ).toHaveText('Arrive early')
@@ -836,7 +840,10 @@ for (const touch of [false, true]) {
           .getByRole('region', { name, exact: true })
           .frameLocator('iframe')
           .locator('[data-sigil-id="heading"]')
+      const versions = review.getByRole('group', { name: 'Preview version', exact: true })
+      if (touch) await use(button(versions, 'Current draft'))
       await expect(heading('Current draft')).toHaveText('Updated programme')
+      if (touch) await use(button(versions, 'After restoring selected fields'))
       await expect(heading('After restoring selected fields')).toHaveText('Approved programme')
       await expect(heading('After restoring selected fields')).toHaveCSS('font-size', '29px')
       await expect(button(review, 'Edit this layer’s selections')).toBeHidden()
@@ -875,6 +882,104 @@ for (const touch of [false, true]) {
         engine.undo()
       })
       expect((await snapshot()).document).toEqual(edited.document)
+      expect(errors).toEqual([])
+    })
+
+    test('摺疊歷程比對的相同文字，預覽並只還原一處改動', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&theme=dark')
+      const middle =
+        'The desk checks every reservation and issues a <badge> before the event.\n\n'.repeat(8)
+      const before = `活動日期：週六。\n${middle}Meet at noon.`
+      const after = `活動日期：週日。\n${middle}Meet at dusk.`
+      const editHeading = (content: string) =>
+        page.evaluate((content) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          engine.update('heading', { name: 'Meeting notice', content })
+          engine.checkpointHistory()
+        }, content)
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (parent: Page | Locator, name: string) =>
+        parent.getByRole('button', { name, exact: true })
+      const trigger = button(page, 'Edit history')
+      const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      await editHeading(before)
+      await use(trigger)
+      await use(button(history, 'Set as comparison reference'))
+      await use(button(history, 'Close'))
+      await editHeading(after)
+      await use(trigger)
+      await use(button(history, 'Compare with current draft'))
+
+      const review = page.getByRole('dialog', { name: 'Compare history steps', exact: true })
+      await use(button(review, 'Meeting notice · Edited'))
+      const values = review.locator('dd.sigil-page-change-text')
+      await expect(values.first().locator('del')).toHaveText(['週六', 'noon'])
+      await expect(values.last().locator('ins')).toHaveText(['週日', 'dusk'])
+      await expect(review.locator('badge')).toHaveCount(0)
+      const expand = button(review, 'Show full text')
+      await expect(expand).toHaveAttribute('aria-expanded', 'false')
+      if (touch) expect((await expand.boundingBox())!.height).toBeGreaterThanOrEqual(44 - 0.001)
+      await expect(values.first().locator('.sigil-page-change-text-fold')).toHaveCount(1)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('text-differences.png'),
+          animations: 'disabled',
+        })
+      }
+      const content = review.getByRole('checkbox', { name: 'Restore “Content”', exact: true })
+      await use(content, 'Space')
+      await use(expand)
+      const fold = button(review, 'Fold unchanged text')
+      await expect(fold).toHaveAttribute('aria-expanded', 'true')
+      if (!touch) await expect(fold).toBeFocused()
+      expect(await values.allTextContents()).toEqual([before, after])
+      await expect(content).toBeChecked()
+      await use(fold)
+      await expect(expand).toHaveAttribute('aria-expanded', 'false')
+      await expect(values.last().locator('.sigil-page-change-text-fold')).toHaveCount(1)
+      await expect(content).toBeChecked()
+
+      const choices = review.locator('.sigil-page-change-text-parts')
+      await use(choices.locator('summary'))
+      const date = choices.getByRole('checkbox', { name: 'Change 1, 週日 → 週六', exact: true })
+      const time = choices.getByRole('checkbox', { name: 'Change 2, dusk → noon', exact: true })
+      await expect(date).toBeChecked()
+      await expect(time).toBeChecked()
+      await use(date, 'Space')
+      await expect(content).toHaveJSProperty('indeterminate', true)
+      await expect(time).toBeChecked()
+      await expect(choices.locator('summary')).toHaveText('1 of 2 text changes selected')
+      const expected = after.replace('dusk', 'noon')
+      await use(button(review, 'Preview restore result'))
+      const version = 'After restoring selected fields'
+      if (touch) await use(button(review, version))
+      await expect(
+        review
+          .getByRole('region', { name: version, exact: true })
+          .frameLocator('iframe')
+          .locator('[data-sigil-id="heading"]'),
+      ).toHaveText(expected)
+      const live = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="heading"]')
+      await expect(live).toHaveText(after)
+      await use(button(review, 'Back to field changes'))
+      await expect(time).toBeChecked()
+      await expect(date).not.toBeChecked()
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('partial-text-restore.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button(review, 'Restore selected fields (1)'))
+      await expect(live).toHaveText(expected)
+      await use(button(review, 'Back to history'))
+      await use(button(history, 'Close'))
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.undo()
+      })
+      await expect(live).toHaveText(after)
       expect(errors).toEqual([])
     })
 
@@ -987,11 +1092,12 @@ for (const touch of [false, true]) {
       const history = page.getByRole('dialog', { name: 'Edit history', exact: true })
       const search = history.getByRole('searchbox', { name: 'Search history' })
       const compare = history.getByRole('button', { name: 'Compare with previous step' })
-      await history.getByRole('option', { name: /Opened document/ }).click()
+      const steps = history.getByRole('listbox')
+      await steps.getByRole('option', { name: /Opened document/ }).click()
       await expect(compare).toBeDisabled()
       await search.fill('Afternoon agenda')
-      await expect(history.getByRole('option')).toHaveCount(1)
-      const row = history.getByRole('option', { name: /Afternoon agenda/ })
+      await expect(steps.getByRole('option')).toHaveCount(1)
+      const row = steps.getByRole('option', { name: /Afternoon agenda/ })
       if (touch) await row.tap()
       else await search.press('ArrowDown')
       await use(compare)
@@ -1001,8 +1107,10 @@ for (const touch of [false, true]) {
       await use(review.getByRole('button', { name: 'Agenda title · Edited', exact: true }))
       await expect(review.getByText('Previous step', { exact: true })).toBeVisible()
       await expect(review.getByText('Selected step', { exact: true })).toBeVisible()
-      await expect(review.getByText('Morning agenda', { exact: true })).toBeVisible()
-      await expect(review.getByText('Afternoon agenda', { exact: true })).toBeVisible()
+      await expect(review.locator('dd.sigil-page-change-text')).toHaveText([
+        'Morning agenda',
+        'Afternoon agenda',
+      ])
       await expect(review.getByText('Current agenda', { exact: true })).toHaveCount(0)
       await expect(review.getByRole('checkbox')).toHaveCount(0)
       await expect(review.getByRole('button', { name: 'Locate on canvas' })).toHaveCount(0)
@@ -1016,6 +1124,7 @@ for (const touch of [false, true]) {
         ['Selected step', 'Afternoon agenda'],
       ]) {
         const version = review.getByRole('region', { name: label, exact: true })
+        if (touch) await use(review.getByRole('button', { name: label, exact: true }))
         const title = version.frameLocator('iframe').getByRole('heading', { name: heading })
         await expect(title).toBeVisible()
         await expect(title).toHaveCSS('font-size', '16px')
@@ -1073,9 +1182,9 @@ for (const viewport of [
       const more = command('更多工具')
       const dialog = page.getByRole('dialog', { name: '編輯歷程', exact: true })
       const list = dialog.getByRole('listbox')
-      const steps = dialog.getByRole('option')
+      const steps = dialog.getByRole('listbox').getByRole('option')
       const current = dialog.locator('[role="option"][aria-current="step"]')
-      const opened = dialog.getByRole('option', { name: /開啟文件/ })
+      const opened = dialog.getByRole('listbox').getByRole('option', { name: /開啟文件/ })
       const apply = dialog.getByRole('button', { name: '回到這一步', exact: true })
       const action = page.getByRole('toolbar', { name: '元件操作', exact: true })
       const activate = (el: Locator) => (touch ? el.tap() : el.press('Enter'))
@@ -1128,7 +1237,9 @@ for (const viewport of [
       expect(duplicateId).not.toBe(originalId)
       await openHistory()
       await expect(steps).toHaveCount(3)
-      await expect(dialog.getByRole('option', { name: new RegExp(first) })).toHaveCount(1)
+      await expect(
+        dialog.getByRole('listbox').getByRole('option', { name: new RegExp(first) }),
+      ).toHaveCount(1)
       const lastId = await current.getAttribute('data-history-id')
       expect(lastId).toBeTruthy()
       await expect(current).toHaveAttribute('aria-selected', 'true')
@@ -1231,7 +1342,7 @@ test('工程示例切換英文後可從 Edit history 查閱文件起點', async 
   const history = page.getByRole('button', { name: 'Edit history', exact: true })
   await history.press('Enter')
   const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
-  const initial = dialog.getByRole('option', { name: /Opened document/ })
+  const initial = dialog.getByRole('listbox').getByRole('option', { name: /Opened document/ })
   await expect(initial).toHaveAttribute('aria-current', 'step')
   await expect(initial).toHaveAttribute('aria-selected', 'true')
   await expect(dialog.getByText('開啟文件', { exact: true })).toHaveCount(0)
@@ -1243,6 +1354,144 @@ test('工程示例切換英文後可從 Edit history 查閱文件起點', async 
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 歷程搜尋' : '桌面鍵盤歷程搜尋', () => {
     test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
+
+    test('依動作類型篩選長歷程，保留搜尋並逐步預覽樣式', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      const steps = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+        engine.update('heading', { name: 'Agenda heading' })
+        engine.update('heading', {
+          style: { 'border-radius': '12px' },
+          responsiveStyles: { mobile: { 'font-size': '18px', 'letter-spacing': '2px' } },
+        })
+        const firstStyle = engine.getHistory().currentId
+        for (let index = 1; index <= 48; index++) {
+          const content = 'Draft headline ' + String(index).padStart(2, '0')
+          engine.batch(() => engine.update('heading', { content }))
+        }
+        engine.update('heading', {
+          style: { 'border-radius': '24px' },
+          responsiveStyles: { mobile: { 'font-size': '21px' } },
+        })
+        const secondStyle = engine.getHistory().currentId
+        engine.insert('agenda', { id: 'history-note', type: 'text', content: 'Workshop note' })
+        engine.update('history-note', { style: { 'border-radius': '6px' } })
+        const sheets = engine.toJSON().stylesheets
+        engine.updateStylesheets?.(sheets, [
+          ...(sheets ?? []),
+          { id: 'layout-ledger', rules: '.ledger-note { display: block; }' },
+        ])
+        engine.select('heading')
+        return {
+          firstStyle,
+          secondStyle,
+          sheetStep: engine.getHistory().currentId,
+          live: engine.toJSON(),
+          history: engine.getHistory(),
+        }
+      })
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      await use(page.getByRole('button', { name: 'Edit history', exact: true }))
+      const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const action = dialog.getByRole('combobox', { name: 'Action type', exact: true })
+      const search = dialog.getByRole('searchbox', { name: 'Search history', exact: true })
+      const scope = dialog.getByRole('checkbox', {
+        name: 'Selected component only · Agenda heading',
+      })
+      const matches = dialog.getByRole('listbox').getByRole('option')
+      const row = (id: number) => dialog.locator(`[data-history-id="${id}"]`)
+      await expect(action.locator('option[value=text]')).toHaveText('Edited text · 48')
+      await expect(action.locator('option[value=style]')).toHaveText('Changed styles · 4')
+      await action.selectOption('style')
+      await expect(row(steps.firstStyle)).toContainText(
+        'Base styles · border-radius · Unset → 12px',
+      )
+      await expect(row(steps.firstStyle)).toContainText('more style change')
+      await search.fill('mobile letter-spacing 2px')
+      await expect(matches).toHaveCount(1)
+      await expect(row(steps.firstStyle)).toContainText(
+        'Mobile · letter-spacing · No override → 2px',
+      )
+      await expect(
+        row(steps.firstStyle).locator('mark').filter({ hasText: 'letter-spacing' }),
+      ).toBeVisible()
+      await search.fill('layout-ledger')
+      await expect(matches).toHaveCount(1)
+      await expect(row(steps.sheetStep)).toContainText('Added stylesheet “layout-ledger”')
+      await use(button('Clear search'))
+      await action.selectOption('text')
+      await expect(matches).toHaveCount(40)
+      await expect(matches.first()).toHaveAttribute('aria-setsize', '48')
+      await expect(matches.first()).toHaveAttribute('aria-posinset', '9')
+      await use(button('Earlier steps'))
+      await expect(matches.first()).toContainText('Draft headline 01')
+
+      await search.fill('draft headline 01')
+      await expect(action.locator('option[value=text]')).toHaveText('Edited text · 1')
+      await action.selectOption('style')
+      await expect(action.locator('option:checked')).toHaveText('Changed styles · 0')
+      await expect(dialog.getByRole('status')).toContainText('No steps match this action type')
+      await expect(matches).toHaveCount(0)
+      await expect(button('Preview this step')).toBeHidden()
+      await use(button('Clear filters'))
+      await expect(action).toBeFocused()
+      await expect(search).toHaveValue('draft headline 01')
+      await expect(matches).toHaveCount(1)
+      await use(button('Clear search'))
+      await use(scope, 'Space')
+      await expect(action.locator('option[value=style]')).toHaveText('Changed styles · 2')
+      await action.selectOption('style')
+      await expect(matches).toHaveCount(2)
+      await expect(row(steps.secondStyle)).toHaveAttribute('aria-selected', 'true')
+      await expect(row(steps.secondStyle)).toContainText(
+        'Base styles · border-radius · 12px → 24px',
+      )
+      await expect(row(steps.secondStyle)).toContainText('Mobile · font-size · 18px → 21px')
+      expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+      if (touch) expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('history-action-filter.png'),
+          animations: 'disabled',
+        })
+      }
+      if (touch) await row(steps.firstStyle).tap()
+      else {
+        await search.press('ArrowDown')
+        await dialog.getByRole('listbox').press('Home')
+      }
+      const inspect = button('Preview this step')
+      await use(inspect)
+      const heading = dialog.frameLocator('iframe').locator('[data-sigil-id="heading"]')
+      if (touch) {
+        await dialog.getByRole('combobox', { name: 'Preview device' }).selectOption('mobile')
+        await expect(heading).toHaveCSS('font-size', '18px')
+      }
+      await expect(heading).toHaveCSS('border-top-left-radius', '12px')
+      await expect(dialog.getByText('Result 1 of 2', { exact: true })).toBeVisible()
+      await use(button('Preview next step'))
+      await expect(heading).toHaveCSS('border-top-left-radius', '24px')
+      if (touch) await expect(heading).toHaveCSS('font-size', '21px')
+      await expect(button('Preview next step')).toBeDisabled()
+      await use(button('Back to history'))
+      await expect(inspect).toBeFocused()
+      await expect(action).toHaveValue('style')
+      await expect(scope).toBeChecked()
+      await expect(row(steps.secondStyle)).toHaveAttribute('aria-selected', 'true')
+      await use(button('Clear filters'))
+      await expect(scope).not.toBeChecked()
+      await expect(action).toHaveValue('')
+      await use(button('Close'))
+      expect(
+        await page.evaluate(() => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+          return { live: engine.toJSON(), history: engine.getHistory() }
+        }),
+      ).toEqual({ live: steps.live, history: steps.history })
+      expect(errors).toEqual([])
+    })
 
     test('跨頁搜尋較早的文字，確認後才回到該步驟', async ({ page }, info) => {
       const errors = await prepareDemo(page)
@@ -1276,7 +1525,7 @@ for (const touch of [false, true]) {
       await search.fill('no matching text')
       await expect(dialog.getByRole('status')).toContainText('No matching steps')
       await expect(list).toBeHidden()
-      await expect(restore).toBeDisabled()
+      await expect(restore).toBeHidden()
       await search.fill('edited text agenda heading early registration')
       await expect(dialog.getByRole('status')).toHaveText('2 matching steps')
       await expect(options).toHaveCount(2)
@@ -1334,9 +1583,10 @@ for (const touch of [false, true]) {
       const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
       const search = dialog.getByRole('searchbox', { name: 'Search history' })
       await search.fill('Trial copy')
-      await expect(dialog.getByRole('option')).toHaveCount(2)
-      const earlier = dialog.getByRole('option', { name: /Trial copy alpha/ })
-      const later = dialog.getByRole('option', { name: /Trial copy beta/ })
+      const matches = dialog.getByRole('listbox').getByRole('option')
+      await expect(matches).toHaveCount(2)
+      const earlier = dialog.getByRole('listbox').getByRole('option', { name: /Trial copy alpha/ })
+      const later = dialog.getByRole('listbox').getByRole('option', { name: /Trial copy beta/ })
       if (touch) await earlier.tap()
       else await search.press('ArrowDown')
       const openPreview = dialog.getByRole('button', { name: 'Preview this step', exact: true })
@@ -1437,7 +1687,7 @@ for (const touch of [false, true]) {
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       await use(page.getByRole('button', { name: 'Edit history', exact: true }))
       const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
-      const row = dialog.getByRole('option', { name: /Multiple changes/ })
+      const row = dialog.getByRole('listbox').getByRole('option', { name: /Multiple changes/ })
       await (touch ? row.tap() : row.click())
       await use(dialog.getByRole('button', { name: 'Preview this step' }))
       const preview = dialog.frameLocator('iframe[title="Page layout preview"]')
@@ -1512,7 +1762,7 @@ for (const touch of [false, true]) {
       await use(trigger)
       const dialog = page.getByRole('dialog', { name: 'Edit history', exact: true })
       const search = dialog.getByRole('searchbox', { name: 'Search history' })
-      const row = dialog.getByRole('option', { name: /Earlier agenda/ })
+      const row = dialog.getByRole('listbox').getByRole('option', { name: /Earlier agenda/ })
       const openPreview = dialog.getByRole('button', { name: 'Preview this step' })
       await search.fill('Earlier agenda')
       if (touch) await row.tap()
@@ -1525,7 +1775,7 @@ for (const touch of [false, true]) {
       await use(dialog.getByRole('button', { name: 'Save name', exact: true }))
       await expect(row).toContainText('Before spring redesign')
       await search.fill('Before spring redesign')
-      await expect(dialog.getByRole('option')).toHaveCount(1)
+      await expect(dialog.getByRole('listbox').getByRole('option')).toHaveCount(1)
       await expect(row).toHaveAttribute('aria-selected', 'true')
       const download = dialog.getByRole('button', { name: 'Download JSON', exact: true })
       async function expectDownload() {

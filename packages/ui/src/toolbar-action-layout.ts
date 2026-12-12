@@ -1,6 +1,10 @@
 import { createWorkspaceStorageValues } from './workspace-storage-values.js'
 
-export type ToolbarActionLayout = 'all' | 'focused'
+export type ToolbarActionLayout = 'all' | 'focused' | 'adaptive'
+
+export function isToolbarActionLayout(value: unknown): value is ToolbarActionLayout {
+  return value === 'all' || value === 'focused' || value === 'adaptive'
+}
 
 const namespace = 'sigil:toolbar-action-layout:'
 const layoutEvent = 'sigil-toolbar-action-layout'
@@ -22,7 +26,7 @@ export function createToolbarActionLayout(
   const values = createWorkspaceStorageValues<ToolbarActionLayout>(
     storage,
     namespace,
-    (raw) => (raw === 'focused' || raw === 'all' ? raw : undefined),
+    (raw) => (isToolbarActionLayout(raw) ? raw : undefined),
     (value) => value,
   )
   let current = values.read(key) ?? 'all'

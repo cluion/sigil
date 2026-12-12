@@ -80,6 +80,9 @@
               顯示更多草稿
             </button>
             <div class="local-draft-actions">
+              <button id="check-incoming-links" type="button" aria-haspopup="dialog">
+                檢查連入連結
+              </button>
               <button id="batch-draft-group" type="button" aria-haspopup="dialog" disabled>
                 批次分組
               </button>
@@ -110,6 +113,8 @@
             草稿中的裝置照片儲存在此瀏覽器。下載 HTML 時會一併存入用到的裝置照片與範本封面。 可加入
             PNG、JPEG、WebP，每張最多 2 MiB、長寬各最多 4096 像素，總容量取決於瀏覽器剩餘空間。
           </p>
+          <button id="checkpoint-draft" type="button" hidden>暫存目前修改</button>
+          <p id="draft-checkpoint-status" role="status"></p>
           <button id="reload-page" type="button">重新載入</button>
         </div>
       </details>
@@ -119,6 +124,10 @@
         <button id="draft-review-dismiss" type="button" aria-label="關閉返回草稿差異">關閉</button>
       </div>
     </header>
+    <div class="host-feedback" id="linked-draft-return" hidden>
+      <button type="button">返回來源草稿</button>
+      <p role="status"></p>
+    </div>
     <section id="draft-search-review" class="draft-search-review" aria-label="核對草稿文字" hidden>
       <div class="draft-search-review-context">
         <strong id="draft-search-review-query"></strong>
@@ -138,12 +147,98 @@
     <div class="host-feedback" id="draft-feedback" hidden>
       <p id="page-status" role="status" data-error="true"></p>
       <button id="copy-conflict" type="button" aria-haspopup="dialog" hidden>另存目前修改</button>
+      <a id="draft-recovery-saved" target="_blank" rel="noopener noreferrer" hidden>
+        開啟已儲存版本（新分頁）
+      </a>
       <a id="default-draft-link" href="./" hidden>返回預設草稿</a>
+    </div>
+    <div class="host-feedback" id="draft-recovery-feedback" hidden>
+      <p id="draft-recovery-message" role="status"></p>
     </div>
     <div class="host-feedback" id="template-status" role="status" hidden></div>
     <div class="host-feedback" id="layer-clipboard-status" role="status" hidden></div>
     <p class="host-feedback" id="draft-switch-status" role="status"></p>
     <main id="sigil-root" aria-label="活動頁編輯器"></main>
+    <dialog
+      id="draft-incoming-links"
+      class="host-copy-dialog"
+      aria-labelledby="draft-incoming-links-title"
+    >
+      <header>
+        <h2 id="draft-incoming-links-title">連入連結</h2>
+        <button id="draft-incoming-close" type="button">關閉</button>
+      </header>
+      <p id="draft-incoming-address"></p>
+      <div class="draft-incoming-filters">
+        <label>
+          搜尋連結
+          <input id="draft-incoming-search" type="search" autocomplete="off" />
+        </label>
+        <label>
+          顯示範圍
+          <select id="draft-incoming-filter">
+            <option value="all">全部連結</option>
+            <option value="issues">找不到目標或裝置問題</option>
+            <option value="selected">目前選取的章節</option>
+          </select>
+        </label>
+      </div>
+      <div class="draft-incoming-summary">
+        <p id="draft-incoming-count" role="status"></p>
+        <button id="draft-incoming-refresh" type="button">重新檢查</button>
+      </div>
+      <p id="draft-incoming-notice" role="status"></p>
+      <ol id="draft-incoming-results" aria-label="連入連結清單" role="list"></ol>
+      <button id="draft-incoming-more" type="button" hidden>顯示更多連結</button>
+    </dialog>
+    <dialog
+      id="draft-link-repair-choice"
+      class="host-copy-dialog"
+      aria-labelledby="draft-link-repair-choice-title"
+    >
+      <div class="host-copy-fields">
+        <h2 id="draft-link-repair-choice-title">選擇新章節</h2>
+        <p id="draft-link-repair-source"></p>
+        <dl class="draft-link-repair-addresses">
+          <dt>目前網址</dt>
+          <dd id="draft-link-repair-original"></dd>
+          <dt>新網址</dt>
+          <dd id="draft-link-repair-preview"></dd>
+        </dl>
+        <label for="draft-link-repair-destination">新的目的章節</label>
+        <select id="draft-link-repair-destination"></select>
+        <p id="draft-link-repair-choice-status" role="status"></p>
+        <footer>
+          <button id="draft-link-repair-back" type="button">返回清單</button>
+          <button id="draft-link-repair-open-source" class="host-copy-primary" type="button">
+            前往來源核對
+          </button>
+        </footer>
+      </div>
+    </dialog>
+    <dialog
+      id="draft-link-repair-confirmation"
+      class="host-copy-dialog"
+      aria-labelledby="draft-link-repair-confirmation-title"
+    >
+      <div class="host-copy-fields">
+        <h2 id="draft-link-repair-confirmation-title">核對連結修復</h2>
+        <p id="draft-link-repair-context"></p>
+        <dl class="draft-link-repair-addresses">
+          <dt>目前網址</dt>
+          <dd id="draft-link-repair-current"></dd>
+          <dt>新網址</dt>
+          <dd id="draft-link-repair-replacement"></dd>
+        </dl>
+        <p id="draft-link-repair-status" role="status"></p>
+        <footer>
+          <button id="draft-link-repair-cancel" type="button">取消</button>
+          <button id="draft-link-repair-apply" class="host-copy-primary" type="button">
+            套用新目的地
+          </button>
+        </footer>
+      </div>
+    </dialog>
     <dialog
       id="activity-copy-dialog"
       class="host-copy-dialog"
@@ -336,92 +431,109 @@
       aria-labelledby="draft-comparison-heading"
       aria-describedby="draft-comparison-open-note"
     >
-      <div class="local-draft-comparison-heading local-draft-comparison-controls">
+      <header class="local-draft-comparison-heading local-draft-comparison-controls">
         <h2 id="draft-comparison-heading">比對草稿</h2>
         <button id="draft-comparison-differences" type="button" aria-haspopup="dialog" disabled>
           查看差異
         </button>
-      </div>
-      <div class="local-draft-comparison-toolbar">
-        <div class="local-draft-comparison-controls local-draft-comparison-actions">
-          <div class="local-draft-comparison-controls" role="group" aria-label="預覽裝置">
-            <button type="button" data-comparison-device="desktop" aria-pressed="false">
-              桌面
+      </header>
+      <div class="local-draft-comparison-body">
+        <div class="local-draft-comparison-toolbar">
+          <div class="local-draft-comparison-controls local-draft-comparison-actions">
+            <div class="local-draft-comparison-controls" role="group" aria-label="預覽裝置">
+              <button type="button" data-comparison-device="desktop" aria-pressed="false">
+                桌面
+              </button>
+              <button type="button" data-comparison-device="tablet" aria-pressed="false">
+                平板
+              </button>
+              <button type="button" data-comparison-device="mobile" aria-pressed="false">
+                手機
+              </button>
+            </div>
+            <button
+              id="draft-comparison-sync"
+              type="button"
+              aria-controls="draft-comparison-panes"
+              aria-pressed="false"
+              disabled
+            >
+              同步捲動
             </button>
-            <button type="button" data-comparison-device="tablet" aria-pressed="false">平板</button>
-            <button type="button" data-comparison-device="mobile" aria-pressed="false">手機</button>
           </div>
-          <button
-            id="draft-comparison-sync"
-            type="button"
-            aria-controls="draft-comparison-panes"
-            aria-pressed="false"
-            disabled
-          >
-            同步捲動
+          <label id="draft-comparison-target-field" class="local-draft-comparison-target" hidden>
+            切換比較稿
+            <select id="draft-comparison-target"></select>
+          </label>
+        </div>
+        <div
+          class="local-draft-comparison-controls local-draft-comparison-tabs"
+          role="group"
+          aria-label="顯示草稿"
+        >
+          <button type="button" data-comparison-show="current" aria-pressed="false">
+            目前草稿
           </button>
+          <button type="button" data-comparison-show="other" aria-pressed="true">比較稿</button>
         </div>
-        <label id="draft-comparison-target-field" class="local-draft-comparison-target" hidden>
-          切換比較稿
-          <select id="draft-comparison-target"></select>
-        </label>
-      </div>
-      <div
-        class="local-draft-comparison-controls local-draft-comparison-tabs"
-        role="group"
-        aria-label="顯示草稿"
-      >
-        <button type="button" data-comparison-show="current" aria-pressed="false">目前草稿</button>
-        <button type="button" data-comparison-show="other" aria-pressed="true">比較稿</button>
-      </div>
-      <div class="local-draft-comparison-match-row">
-        <div
-          class="local-draft-comparison-controls local-draft-comparison-matches"
-          role="group"
-          aria-label="目前草稿搜尋結果"
-          data-comparison-search="current"
-          hidden
-        >
-          <button type="button" data-match-previous>上一筆</button>
-          <p role="status" aria-atomic="true">
-            <strong></strong>
-            <span></span>
-          </p>
-          <button type="button" data-match-next>下一筆</button>
+        <div class="local-draft-comparison-match-row">
+          <div
+            class="local-draft-comparison-controls local-draft-comparison-matches"
+            role="group"
+            aria-label="目前草稿搜尋結果"
+            data-comparison-search="current"
+            hidden
+          >
+            <button type="button" data-match-previous>上一筆</button>
+            <p role="status" aria-atomic="true">
+              <strong></strong>
+              <span></span>
+            </p>
+            <button type="button" data-match-next>下一筆</button>
+          </div>
+          <div
+            class="local-draft-comparison-controls local-draft-comparison-matches"
+            role="group"
+            aria-label="比較稿搜尋結果"
+            data-comparison-search="other"
+            hidden
+          >
+            <button type="button" data-match-previous>上一筆</button>
+            <p role="status" aria-atomic="true">
+              <strong></strong>
+              <span></span>
+            </p>
+            <button type="button" data-match-next>下一筆</button>
+          </div>
         </div>
-        <div
-          class="local-draft-comparison-controls local-draft-comparison-matches"
-          role="group"
-          aria-label="比較稿搜尋結果"
-          data-comparison-search="other"
-          hidden
-        >
-          <button type="button" data-match-previous>上一筆</button>
-          <p role="status" aria-atomic="true">
-            <strong></strong>
-            <span></span>
-          </p>
-          <button type="button" data-match-next>下一筆</button>
+        <div class="local-draft-comparison-panes" id="draft-comparison-panes">
+          <section data-comparison-pane="current" aria-labelledby="draft-comparison-current">
+            <h3 id="draft-comparison-current"></h3>
+            <p class="local-draft-comparison-note" id="draft-comparison-current-note"></p>
+            <div data-comparison-stage></div>
+            <p role="status"></p>
+          </section>
+          <section data-comparison-pane="other" aria-labelledby="draft-comparison-other">
+            <h3 id="draft-comparison-other"></h3>
+            <p class="local-draft-comparison-note">比較稿</p>
+            <div data-comparison-stage></div>
+            <p role="status"></p>
+          </section>
         </div>
+        <p id="draft-comparison-sync-status" role="status" hidden>另一份草稿沒有對應位置。</p>
       </div>
-      <div class="local-draft-comparison-panes" id="draft-comparison-panes">
-        <section data-comparison-pane="current" aria-labelledby="draft-comparison-current">
-          <h3 id="draft-comparison-current"></h3>
-          <p class="local-draft-comparison-note" id="draft-comparison-current-note"></p>
-          <div data-comparison-stage></div>
-          <p role="status"></p>
-        </section>
-        <section data-comparison-pane="other" aria-labelledby="draft-comparison-other">
-          <h3 id="draft-comparison-other"></h3>
-          <p class="local-draft-comparison-note">比較稿</p>
-          <div data-comparison-stage></div>
-          <p role="status"></p>
-        </section>
-      </div>
-      <p id="draft-comparison-sync-status" role="status" hidden>另一份草稿沒有對應位置。</p>
-      <p id="draft-comparison-open-note">開啟比較稿時，會先儲存目前修改。</p>
       <footer>
+        <p id="draft-comparison-open-note">「開啟比較稿」會先儲存目前修改。</p>
         <button id="draft-comparison-close" type="button" autofocus>返回草稿清單</button>
+        <a
+          id="draft-comparison-new-tab"
+          target="_blank"
+          rel="noopener noreferrer"
+          aria-describedby="draft-comparison-other"
+          hidden
+        >
+          在新分頁開啟
+        </a>
         <button id="draft-comparison-open" type="button" class="host-copy-primary" disabled>
           開啟比較稿
         </button>

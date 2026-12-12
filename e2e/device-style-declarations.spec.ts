@@ -11,6 +11,106 @@ for (const touch of [false, true]) {
   test.describe(touch ? '320 px CSS 宣告' : '桌面 CSS 宣告', () => {
     test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
 
+    test('finds layers from a CSS declaration and returns to the original viewport and control', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto(`/fixtures/viewport-sdk.html?sections&theme=${touch ? 'dark' : 'light'}`)
+      const before = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', {
+          responsiveStyles: { mobile: { 'padding-inline': '12px 24px' } },
+        })
+        engine.update('reserve-0', { style: { 'padding-inline': '18px' } })
+        engine.update('reserve-1', { style: { 'padding-inline': '12px 24px' } })
+        engine.select('heading')
+        return engine.toJSON()
+      })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const button = (name: string) => page.getByRole('button', { name, exact: true })
+      const query = page.getByRole('searchbox', { name: 'Search layers', exact: true })
+      await query.fill('Workshop agenda')
+      if (touch) {
+        await use(button('Search commands'))
+        const commands = page.getByRole('combobox', { name: 'Search commands' })
+        await commands.fill('Open component properties')
+        await use(page.getByRole('option', { name: /^Open component properties/ }))
+      }
+      await use(page.locator('.sigil-viewport-width-trigger'))
+      const width = page
+        .getByRole('dialog', { name: 'Canvas width' })
+        .getByRole('spinbutton', { name: 'Width (px)' })
+      await width.fill('412')
+      await width.press('Enter')
+      await expect(width).toBeHidden()
+
+      const declarations = page.locator('.sigil-sdk-props .sigil-device-declarations')
+      const summary = declarations.locator(':scope > summary')
+      await use(summary)
+      const find = declarations.getByRole('button', {
+        name: 'Find layers declaring padding-inline',
+      })
+      await expect(find).toBeVisible()
+      expect((await find.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      await use(find)
+      await expect(query).toBeFocused()
+      await expect(query).toHaveValue('style:padding-inline')
+      const results = page.locator('.sigil-layer-search [data-layer-result]')
+      await expect(results).toHaveCount(3)
+      const next = page.locator('.sigil-layer-search [data-layer-result="reserve-0"]')
+      await expect(next).toContainText('Desktop · padding-inline: 18px')
+      const sameValue = button('Same value')
+      const back = button('Back to CSS declaration')
+      await use(sameValue)
+      await expect(sameValue).toHaveAttribute('aria-pressed', 'true')
+      if (touch) {
+        const sameRow = await Promise.all([back.boundingBox(), sameValue.boundingBox()])
+        expect(sameRow[0]?.y).toBe(sameRow[1]?.y)
+      } else await expect(sameValue).toBeFocused()
+      await expect(query).toHaveValue('style:padding-inline="12px 24px"')
+      await expect(results).toHaveCount(2)
+      await expect(next).toHaveCount(0)
+      await expect(results.first()).toContainText('Mobile · padding-inline: 12px 24px')
+      await expect(results.last()).toContainText('Desktop · padding-inline: 12px 24px')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('same-style-value-320.png'),
+          animations: 'disabled',
+        })
+      await use(sameValue)
+      await expect(sameValue).toHaveAttribute('aria-pressed', 'false')
+      await expect(results).toHaveCount(3)
+      await expect(back).toBeVisible()
+      await use(button('Desktop'))
+      await use(next)
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.locator('[data-sigil-id="reserve-0"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await use(back)
+      await expect(canvas.locator('[data-sigil-id="heading"]')).toHaveAttribute(
+        'data-sigil-selected',
+        '1',
+      )
+      await expect(button('Mobile')).toHaveAttribute('aria-pressed', 'true')
+      await expect(page.locator('.sigil-viewport-width-trigger')).toContainText('412')
+      await expect(find).toBeFocused()
+      await expect(find).toBeInViewport()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('find-declarations-320.png'),
+          animations: 'disabled',
+        })
+      if (touch) await use(button('Back to layers'))
+      await expect(query).toHaveValue('Workshop agenda')
+      const after = await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.toJSON(),
+      )
+      expect(after).toEqual(before)
+      expect(errors).toEqual([])
+    })
+
     test('filters declarations and reviews selections from different searches before removing them', async ({
       page,
     }, info) => {
@@ -912,6 +1012,43 @@ async function capture(page: Page, info: TestInfo, name: string): Promise<void> 
       contentType: 'image/png',
     })
 }
+
+test('Studio 可從手機樣式宣告查找圖層並回到原控制項', async ({ page }) => {
+  const errors = await openActivity(page)
+  await (await activityTitle(page)).press('Enter')
+  const mobile = page.getByRole('button', { name: '手機', exact: true })
+  await mobile.press('Enter')
+  const panel = page.locator('.sigil-inspector')
+  await panel.getByRole('tab', { name: '樣式', exact: true }).press('Enter')
+  const declarations = panel.locator('.sigil-device-declarations')
+  await declarations.locator('summary').press('Enter')
+  const find = declarations.getByRole('button', { name: '查找宣告 min-height 的圖層' })
+  await find.press('Enter')
+  const query = page.getByRole('searchbox', { name: '搜尋圖層', exact: true })
+  await expect(query).toBeFocused()
+  await expect(query).toHaveValue('style:min-height')
+  const result = page.locator('[data-layer-result="activity-title"]')
+  await expect(result).toContainText('手機 · min-height: 70px')
+  await page.getByRole('button', { name: '只看相同值', exact: true }).press('Enter')
+  await expect(query).toHaveValue('style:min-height=70px')
+  await expect(result).not.toContainText('桌面 · min-height: 36px')
+  await page.getByRole('button', { name: '桌面', exact: true }).press('Enter')
+  await page.getByRole('button', { name: '返回 CSS 宣告', exact: true }).press('Enter')
+  await expect(mobile).toHaveAttribute('aria-pressed', 'true')
+  await expect(find).toBeFocused()
+  await expect(query).toHaveValue('')
+  const filters = page.getByRole('button', { name: '篩選', exact: true })
+  if ((await filters.getAttribute('aria-expanded')) === 'false') await filters.press('Enter')
+  await page.getByRole('button', { name: '新增 CSS 篩選', exact: true }).press('Enter')
+  const picker = page.getByRole('dialog', { name: '依 CSS 篩選圖層', exact: true })
+  await picker.getByRole('searchbox', { name: '搜尋 CSS 屬性' }).fill('min-height')
+  await picker.getByRole('button', { name: /^min-height\s+/ }).press('Enter')
+  await picker.getByRole('searchbox', { name: '搜尋 CSS 值' }).fill('70px')
+  await picker.getByRole('button', { name: /^70px\s+/ }).press('Enter')
+  await expect(query).toHaveValue('style:min-height=70px')
+  await expect(result).toContainText('手機 · min-height: 70px')
+  expect(errors).toEqual([])
+})
 
 test('Studio 貼上 CSS 時遵守活動草稿的樣式限制，修正後可儲存', async ({ page }) => {
   const errors = await openActivity(page)

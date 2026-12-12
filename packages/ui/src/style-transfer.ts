@@ -15,7 +15,11 @@ import { uiText } from './i18n.js'
 import { appliedStylesMessage, deviceLabel } from './style-device.js'
 import { openStyleTransferDialog } from './style-transfer-dialog.js'
 import { openStyleBrush } from './style-brush.js'
-import { createStylePresetLibrary } from './style-preset-library.js'
+import {
+  createStylePresetLibrary,
+  type PresetPreviewSelection,
+  type PresetPreviewStatus,
+} from './style-preset-library.js'
 import { createStylePresets, type StylePreset } from './style-presets.js'
 import {
   copyComponentStyles,
@@ -104,9 +108,11 @@ export function createStyleTransfer(
         brushButton: HTMLButtonElement
         refreshActions(): void
         load(preset: StylePreset): void
+        previewPresetStatus(preset: StylePreset): PresetPreviewStatus | undefined
+        previewPreset(selection: PresetPreviewSelection, trigger: HTMLButtonElement): void
       }
     | undefined
-  let dialog: { id: string; device: ResponsiveDevice; close(): void } | undefined
+  let dialog: { isCurrent(): boolean; close(): void } | undefined
   let brush: { id: string; device: ResponsiveDevice; close(): void } | undefined
   let store: ReturnType<typeof createStylePresets> | undefined
   let storeOwner: Window | null | undefined
@@ -142,6 +148,10 @@ export function createStyleTransfer(
       if (selection) return { device: selection.device, values: selection.values }
     },
     onUse: (preset) => live?.load(preset),
+    preview: canvasFrame && {
+      status: (preset) => live?.previewPresetStatus(preset),
+      open: (selection, trigger) => live?.previewPreset(selection, trigger),
+    },
     onLoadStateChange: () => live?.refreshActions(),
   })
 
@@ -202,7 +212,7 @@ export function createStyleTransfer(
     )
   }
 
-  function brushContext(id: string, device: ResponsiveDevice): boolean {
+  function matchesSelection(id: string, device: ResponsiveDevice): boolean {
     return !destroyed && live?.id === id && live.device === device && engine.getSelection() === id
   }
 
@@ -216,12 +226,12 @@ export function createStyleTransfer(
     const open = dialog
     if (open)
       queueMicrotask(() => {
-        if (dialog === open && !canApply(open.id, open.device)) open.close()
+        if (dialog === open && !open.isCurrent()) open.close()
       })
     const painting = brush
     if (painting)
       queueMicrotask(() => {
-        if (brush === painting && !brushContext(painting.id, painting.device)) painting.close()
+        if (brush === painting && !matchesSelection(painting.id, painting.device)) painting.close()
       })
   }
 
@@ -278,6 +288,17 @@ export function createStyleTransfer(
         refresh(current)
         ;(apply.disabled ? batch : apply).focus()
       },
+      previewPresetStatus(preset) {
+        const current = selected()
+        if (!current) return
+        if (lockedBranch()) return 'locked'
+        const source = styleSnapshot(preset.name, preset.device, preset.values)
+        return Object.keys(styleTransferChanges(source.values, current, device, source.selected))
+          .length
+          ? 'ready'
+          : 'same'
+      },
+      previewPreset: (selection, trigger) => openTransfer(trigger, true, selection),
     }
     const feedback = doc.createElement('div')
     feedback.className = 'sigil-style-transfer-feedback'
@@ -567,7 +588,7 @@ export function createStyleTransfer(
         const finishWorkspace = options.prepareStyleBrush?.()
         function finish(count: number, returnFocus: boolean): void {
           brush = undefined
-          const current = brushContext(node.id, device)
+          const current = matchesSelection(node.id, device)
           if (count && current) appliedToTargets(count)
           finishWorkspace?.(returnFocus && current)
           const trigger = live?.brushButton
@@ -587,7 +608,7 @@ export function createStyleTransfer(
             i18n,
             richText,
             snapshot: selection,
-            canApply: () => brushContext(node.id, device),
+            canApply: () => matchesSelection(node.id, device),
             onClose: finish,
           })
           if (handle) {
@@ -606,9 +627,19 @@ export function createStyleTransfer(
       },
       { signal },
     )
-    function openTransfer(trigger: HTMLButtonElement, previewSelection = false) {
-      const selection = selectedStyle()
-      if (dialog || brush || !selection || trigger.disabled || !canApply(node.id, device)) return
+    function openTransfer(
+      trigger: HTMLButtonElement,
+      previewSelection = false,
+      presetPreview?: PresetPreviewSelection,
+    ) {
+      const preset = presetPreview?.preset
+      const selection = preset
+        ? styleSnapshot(preset.name, preset.device, preset.values)
+        : selectedStyle()
+      const isCurrent = preset
+        ? () => matchesSelection(node.id, device)
+        : () => canApply(node.id, device)
+      if (dialog || brush || !selection || trigger.disabled || !isCurrent()) return
       const mount =
         container.closest<HTMLElement>('.sigil-inspector-wrap,.sigil-sdk-settings') ??
         container.closest<HTMLElement>('.sigil-inspector') ??
@@ -622,25 +653,37 @@ export function createStyleTransfer(
           canvasFrame,
           trigger,
           getTrigger: () => {
+            if (preset) return library.previewFocusTarget()
             if (!previewSelection || !live) return live?.button
             if (!live.previewButton.disabled) return live.previewButton
             return live.applyButton.disabled ? live.button : live.applyButton
           },
           ...(previewSelection && { previewTargetId: node.id }),
+          ...(presetPreview &&
+            presetPreview.candidates.length > 1 && {
+              presetChoices: {
+                selected: presetPreview.preset.id,
+                entries: presetPreview.candidates.map((candidate) => ({
+                  id: candidate.id,
+                  snapshot: styleSnapshot(candidate.name, candidate.device, candidate.values),
+                })),
+                onApplied: library.selectPreviewedPreset,
+              },
+            }),
           i18n,
           richText,
           snapshot: selection,
-          canApply: () => canApply(node.id, device),
+          canApply: isCurrent,
           onClose() {
             closed = true
             dialog = undefined
           },
           onApplied(count) {
-            if (!canApply(node.id, device)) return
+            if (!isCurrent()) return
             appliedToTargets(count)
           },
         })
-        if (!closed) dialog = { id: node.id, device, close: handle.close }
+        if (!closed) dialog = { isCurrent, close: handle.close }
       } catch {
         status.textContent = previewSelection
           ? uiText(i18n, 'style.open_preview_failed', '無法開啟樣式預覽。')

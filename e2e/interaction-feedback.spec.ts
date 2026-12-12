@@ -5,12 +5,13 @@ import { prepareDemo } from './demo-fixture'
 
 const previewMarker = 'data-sigil-interaction-preview'
 const feedbackAttribute = 'data-interaction-feedback'
+const focusRingAttribute = 'data-keyboard-focus-ring'
 
 test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async ({ page, context }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await prepareDemo(page)
   await page.goto('/fixtures/viewport-sdk.html?sections')
-  await page.evaluate(() => {
+  await page.evaluate((ringAttribute) => {
     const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
     engine.update(engine.getTree().id, {
       children: [
@@ -29,6 +30,12 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
           style: { 'text-decoration': 'none' },
         },
         {
+          id: 'email',
+          type: 'element',
+          tagName: 'input',
+          attributes: { type: 'email', 'aria-label': 'Email', [ringAttribute]: 'blue' },
+        },
+        {
           id: 'sold-out',
           type: 'button',
           content: 'Sold out',
@@ -37,11 +44,12 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
       ],
     })
     engine.select('reserve')
-  })
+  }, focusRingAttribute)
   const iframe = page.frameLocator('.sigil-canvas-iframe')
   const register = iframe.getByRole('button', { name: 'Reserve a seat' })
   const program = iframe.getByRole('link', { name: 'Read the program' })
   const preset = page.getByRole('combobox', { name: 'Interaction feedback', exact: true })
+  const outline = page.getByRole('combobox', { name: 'Keyboard focus outline', exact: true })
   const state = page.getByRole('combobox', { name: 'Preview interaction state', exact: true })
   const history = () =>
     page.evaluate(() => {
@@ -50,6 +58,18 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
     })
 
   await expect(state).toBeDisabled()
+  await outline.selectOption('yellow')
+  const focusedOutlineId = await history()
+  await state.focus()
+  await state.selectOption('focus')
+  await expect(register).toHaveCSS('outline-color', 'rgb(253, 224, 71)')
+  await expect(register).toHaveCSS('outline-width', '3px')
+  await expect(register).toHaveCSS('outline-offset', '3px')
+  await expect(state).toBeFocused()
+  expect(await history()).toBe(focusedOutlineId)
+  await outline.selectOption('dark')
+  await expect(state).toHaveValue('focus')
+  await expect(register).toHaveCSS('outline-color', 'rgb(23, 32, 51)')
   await preset.selectOption('lift')
   const authoredId = await history()
   await state.selectOption('hover')
@@ -76,6 +96,18 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
   await preset.selectOption('underline')
   await state.selectOption('hover')
   await expect(program).toHaveCSS('text-decoration-line', 'underline')
+  await state.selectOption('focus')
+  await expect(program).toHaveCSS('text-decoration-line', 'underline')
+
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('email'),
+  )
+  await expect(program).not.toHaveAttribute(previewMarker)
+  await expect(preset).toHaveCount(0)
+  await state.selectOption('focus')
+  const email = iframe.getByRole('textbox', { name: 'Email', exact: true })
+  await expect(email).toHaveCSS('outline-color', 'rgb(29, 78, 216)')
+  await expect(email).toHaveCSS('outline-offset', '3px')
 
   const html = await page.evaluate(() =>
     (window as unknown as { __sigil: SigilEditor }).__sigil.toHTML('static'),
@@ -86,6 +118,10 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
   try {
     await reader.setContent(html)
     const button = reader.getByRole('button', { name: 'Reserve a seat' })
+    await reader.keyboard.press('Tab')
+    await expect(button).toBeFocused()
+    await expect(button).toHaveCSS('outline-color', 'rgb(23, 32, 51)')
+    await expect(button).toHaveCSS('outline-offset', '3px')
     await button.hover()
     await expect(button).toHaveCSS('translate', '0px -2px')
     await reader.mouse.down()
@@ -101,6 +137,9 @@ test('嵌入版在畫布模擬按鈕與連結，匯出保留原生互動', async
     await reader.close()
   }
 
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.engine.select('program'),
+  )
   await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
   await expect(preset).toHaveValue('inherit')
   await expect(state).toBeDisabled()
@@ -140,6 +179,7 @@ test.describe('320 px 互動效果', () => {
     const settings = page.locator('[data-compact-panel="settings"]')
     const preset = settings.getByRole('combobox', { name: '互動效果', exact: true })
     const state = settings.getByRole('combobox', { name: '互動狀態預覽', exact: true })
+    const outline = settings.getByRole('combobox', { name: '鍵盤焦點外框', exact: true })
     await preset.selectOption('tone')
     await state.selectOption('hover')
     const target = page
@@ -148,6 +188,9 @@ test.describe('320 px 互動效果', () => {
     await expect(target).toHaveCSS('filter', 'brightness(0.94)')
     await state.selectOption('pressed')
     await expect(target).toHaveCSS('filter', 'brightness(0.85)')
+    await outline.selectOption('yellow')
+    await state.selectOption('focus')
+    await expect(target).toHaveCSS('outline-color', 'rgb(253, 224, 71)')
     await state.scrollIntoViewIfNeeded()
     await expect(state).toBeInViewport({ ratio: 1 })
     const bounds = (await state.boundingBox())!
@@ -161,7 +204,7 @@ test.describe('320 px 互動效果', () => {
     }
     await settings.getByRole('button', { name: '關閉面板', exact: true }).tap()
     await expect(target).toBeInViewport()
-    await expect(target).toHaveCSS('filter', 'brightness(0.85)')
+    await expect(target).toHaveCSS('outline-color', 'rgb(253, 224, 71)')
     await page.getByRole('button', { name: '存檔', exact: true }).tap()
     await expect
       .poll(() =>
@@ -170,7 +213,7 @@ test.describe('320 px 互動效果', () => {
           return saved.root.children?.find((item) => item.id === 'register')?.attributes
         }),
       )
-      .toEqual({ type: 'button', [feedbackAttribute]: 'tone' })
+      .toEqual({ type: 'button', [feedbackAttribute]: 'tone', [focusRingAttribute]: 'yellow' })
     await page.getByRole('button', { name: '預覽', exact: true }).tap()
     await expect(target).not.toHaveAttribute(previewMarker)
     await expect(target).toHaveCSS('filter', 'none')

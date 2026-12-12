@@ -287,6 +287,152 @@ test('在同名的場次連結之間往返，改完網址後從較早的選取�
   expect(errors).toEqual([])
 })
 
+for (const studio of [true, false]) {
+  test(`${studio ? 'Studio' : 'SDK'} 從元件路徑預看上層範圍，確認後才切換選取`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const errors = studio ? await openSchedule(page) : await prepareDemo(page)
+    if (!studio) {
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate((children) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children })
+      }, schedule.root.children)
+    }
+    await select(page, 'evening-signup')
+    const trail = path(page, studio ? '元件路徑' : 'Component path').locator('.sigil-path-trail')
+    const root = trail.locator('button').first()
+    const current = trail.locator('[aria-current="location"]')
+    const parent = button(trail, '傍晚套色場')
+    const canvas = page.frameLocator('.sigil-canvas-iframe')
+    const highlight = canvas.locator('[data-sigil-layer-highlight]')
+    const leaf = node(page, 'evening-signup')
+    const scrollBefore = (await geometry(leaf)).scroll
+    expect(scrollBefore).toBeGreaterThan(0)
+    await parent.hover()
+    await expect(highlight).toHaveAttribute('data-sigil-id', 'evening')
+    await expect(leaf).toHaveAttribute('data-sigil-selected', '1')
+    await page.mouse.move(1, 1)
+    await expect(highlight).toHaveCount(0)
+
+    await current.press('ArrowLeft')
+    await expect(parent).toBeFocused()
+    await expect(highlight).toHaveAttribute('data-sigil-id', 'evening')
+    if (studio && info.project.name === 'chromium')
+      await page.screenshot({
+        path: info.outputPath('breadcrumb-ancestor-highlight.png'),
+        animations: 'disabled',
+      })
+    await page.keyboard.press('Home')
+    await expect(root).toBeFocused()
+    await page.keyboard.press('End')
+    await expect(current).toBeFocused()
+    await expect(highlight).toHaveCount(0)
+    await expect(leaf).toHaveAttribute('data-sigil-selected', '1')
+    expect((await geometry(leaf)).scroll).toBe(scrollBefore)
+    await page.keyboard.press('ArrowLeft')
+    await page.keyboard.press('Enter')
+    await expect(node(page, 'evening')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(highlight).toHaveCount(0)
+    const previous = button(
+      path(page, studio ? '元件路徑' : 'Component path'),
+      studio ? '上一個選取' : 'Previous selection',
+    )
+    await previous.press('Enter')
+    await expectLocated(page, 'evening-signup')
+    expect(errors).toEqual([])
+  })
+
+  test(`${studio ? 'Studio' : 'SDK'} 前後選取會恢復各自的畫布尺寸、倍率與捲動`, async ({
+    page,
+  }, info) => {
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const errors = studio ? await openSchedule(page) : await prepareDemo(page)
+    if (!studio) {
+      await page.goto('/fixtures/viewport-sdk.html?sections')
+      await page.evaluate((children) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children })
+      }, schedule.root.children)
+    }
+    const label = (zh: string, en: string) => (studio ? zh : en)
+    const frame = page.locator('.sigil-canvas-iframe')
+    const measurements = () =>
+      frame.evaluate((iframe: HTMLIFrameElement) => ({
+        width: iframe.contentWindow!.innerWidth,
+        scroll: iframe.contentWindow!.scrollY,
+      }))
+    const zoom = page.getByRole('combobox', { name: label('編輯倍率', 'Editing zoom') })
+    async function expectPosition(position: Awaited<ReturnType<typeof measurements>>) {
+      await expect.poll(async () => (await measurements()).width).toBe(position.width)
+      // A transformed iframe can round a restored scroll offset to a different subpixel.
+      await expect
+        .poll(async () => Math.abs((await measurements()).scroll - position.scroll))
+        .toBeLessThanOrEqual(1)
+    }
+    async function width(value: number) {
+      await page.locator('.sigil-viewport-width-trigger').press('Enter')
+      const input = page
+        .getByRole('dialog', { name: label('畫布寬度', 'Canvas width'), exact: true })
+        .getByRole('spinbutton')
+      await input.fill(String(value))
+      await input.press('Enter')
+      await expect.poll(async () => (await measurements()).width).toBe(value)
+    }
+    async function place(id: string, offset: number) {
+      await node(page, id).evaluate(async (el, offset) => {
+        const view = el.ownerDocument.defaultView!
+        await new Promise<void>((resolve) =>
+          view.requestAnimationFrame(() => view.requestAnimationFrame(() => resolve())),
+        )
+        view.scrollTo({
+          top: view.scrollY + el.getBoundingClientRect().top - offset,
+          behavior: 'instant',
+        })
+      }, offset)
+      return measurements()
+    }
+    await width(1024)
+    await zoom.selectOption('fit')
+    await select(page, 'lesson-2')
+    const desktop = await place('lesson-2', 110)
+    expect(desktop.scroll).toBeGreaterThan(0)
+    await page.locator('[role="treeitem"][data-layer-id="lesson-8"]').press('Enter')
+    await expect(node(page, 'lesson-8')).toHaveAttribute('data-sigil-selected', '1')
+    await width(430)
+    await zoom.selectOption('1.25')
+    const mobile = await place('lesson-8', 145)
+    expect(mobile.scroll).toBeGreaterThan(desktop.scroll + 300)
+
+    const trail = path(page, label('元件路徑', 'Component path'))
+    const previous = button(trail, label('上一個選取', 'Previous selection'))
+    const next = button(trail, label('下一個選取', 'Next selection'))
+    await expect(previous).toHaveAccessibleDescription(/1024 px/)
+    await previous.press('Enter')
+    await expect(node(page, 'lesson-2')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(zoom).toHaveValue('fit')
+    await expectPosition(desktop)
+    await expect(next).toBeFocused()
+    await expect(next).toHaveAccessibleDescription(/430 px/)
+    await next.press('Enter')
+    await expect(node(page, 'lesson-8')).toHaveAttribute('data-sigil-selected', '1')
+    await expect(zoom).toHaveValue('1.25')
+    await expectPosition(mobile)
+    await expect(previous).toBeFocused()
+    if (studio) {
+      await expect(button(page, '存檔')).toBeDisabled()
+      await expect(button(page, '復原')).toBeDisabled()
+      if (info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('selection-viewports.png'),
+          animations: 'disabled',
+        })
+    }
+    expect(errors).toEqual([])
+  })
+}
+
 test('Studio 可從指令和右鍵選單切換同層元件，並沿選取歷程返回', async ({ page }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   const errors = await openSchedule(page)
@@ -846,6 +992,14 @@ test.describe('320px 觸控', () => {
     const route = button(page.locator('.sigil-sdk-footer'), 'Component path')
     await route.tap()
     const dialog = page.getByRole('dialog', { name: 'Component path' })
+    const parentCrumb = button(dialog, 'Afternoon sessions')
+    const currentCrumb = dialog.locator('[aria-current="location"]')
+    await expect(parentCrumb).toBeFocused()
+    await page.keyboard.press('ArrowDown')
+    await expect(currentCrumb).toBeFocused()
+    await page.keyboard.press('ArrowUp')
+    await expect(parentCrumb).toBeFocused()
+    await expect(node(page, 'slot-1')).toHaveAttribute('data-sigil-selected', '1')
     const adjacent = dialog.getByRole('group', { name: 'Adjacent components' })
     const previous = button(adjacent, 'Previous sibling')
     const next = button(adjacent, 'Next sibling')

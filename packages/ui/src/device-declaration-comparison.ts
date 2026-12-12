@@ -91,6 +91,12 @@ export interface DeclarationComparisonSession {
   current?: DeclarationComparisonReturn
 }
 
+export interface DeclarationComparisonLaunch {
+  property: string
+  device: ResponsiveDevice
+  onBack(): void
+}
+
 type ComparisonCell = Omit<DeclarationComparisonReturn, 'action'> & {
   action?: 'override' | 'edit' | 'create' | 'edit-shorthand' | 'edit-all'
   shorthandProperty?: string
@@ -160,6 +166,7 @@ const messages = {
     'Removed {count} overrides. Undo restores them in one step.',
   ],
   close: ['關閉', 'Close'],
+  back_to_overrides: ['返回裝置覆寫檢查', 'Return to device override review'],
 } as const
 
 const styles = `
@@ -310,12 +317,23 @@ export function openDeviceDeclarationComparison(options: {
   canvasFrame?: HTMLIFrameElement
   findField(property: string): StyleFieldLocation | undefined
   returnState?: DeclarationComparisonReturn
+  launch?: DeclarationComparisonLaunch
   reveal?: (state: DeclarationComparisonReturn) => void
   acceptsStyleDeclaration?(property: string, value: string): boolean
   i18n?: I18n
-}): void {
-  const { engine, nodeId, trigger, fallback, signal, findField, returnState, reveal, i18n } =
-    options
+}): boolean {
+  const {
+    engine,
+    nodeId,
+    trigger,
+    fallback,
+    signal,
+    findField,
+    returnState,
+    launch,
+    reveal,
+    i18n,
+  } = options
   const doc = trigger.ownerDocument
   const mount = trigger.closest('.sigil-app,.sigil-sdk') ?? doc.body
   const rootId = engine.getTree().id
@@ -328,10 +346,24 @@ export function openDeviceDeclarationComparison(options: {
       '.sigil-declaration-comparison[open],.sigil-device-declarations-dialog[open]',
     )
   )
-    return
+    return false
 
   let returned: ComparisonCell | undefined =
     returnState?.rootId === rootId && returnState.nodeId === nodeId ? returnState : undefined
+  if (launch) {
+    const { device, property } = launch
+    returned = {
+      rootId,
+      nodeId,
+      query: property,
+      overridesOnly: false,
+      showFallbacks: true,
+      scrollTop: 0,
+      device,
+      property,
+      value: ownDeviceStyle(initial, device)?.[property],
+    }
+  }
 
   function currentNode(): ComponentNode | undefined {
     const tree = engine.getTree()
@@ -418,7 +450,7 @@ export function openDeviceDeclarationComparison(options: {
   remove.textContent = label('remove')
   const close = doc.createElement('button')
   close.type = 'button'
-  close.textContent = label('close')
+  close.textContent = label(launch ? 'back_to_overrides' : 'close')
   actions.append(copy, remove, close)
   footer.append(status, actions)
   section.append(header, list, footer)
@@ -1042,11 +1074,20 @@ export function openDeviceDeclarationComparison(options: {
     dialog.setAttribute('aria-labelledby', removal.title.id)
     removal.title.focus({ preventScroll: true })
   })
-  close.addEventListener('click', () => finish())
+  function dismiss() {
+    if (closed) return
+    if (!launch || !currentNode()) {
+      finish()
+      return
+    }
+    finish(false)
+    launch.onBack()
+  }
+  close.addEventListener('click', dismiss)
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
     if (removal) removal.cancel()
-    else finish()
+    else dismiss()
   })
   dialog.addEventListener('close', () => finish())
   mount.append(dialog)
@@ -1054,4 +1095,5 @@ export function openDeviceDeclarationComparison(options: {
   dialog.showModal()
   if (returned && returnFocus) returnToCell(returnFocus, returned.scrollTop)
   else initialFocus.focus({ preventScroll: true })
+  return true
 }

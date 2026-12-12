@@ -9,17 +9,13 @@ import {
 import { openCommandPalette, type CommandPaletteItem } from './command-palette.js'
 import { uiText } from './i18n.js'
 import { openLayerCompareDialog } from './layer-compare-dialog.js'
+import { createLayerReferenceChoices, layerResultLabels } from './layer-reference-choices.js'
 
 const labels = {
+  ...layerResultLabels,
   title: ['選擇比較圖層', 'Choose a layer to compare'],
   search: ['搜尋比較圖層', 'Search layers to compare'],
-  results: ['圖層', 'Layers'],
-  count: ['{count} 個圖層', '{count} layers'],
-  one: ['1 個圖層', '1 layer'],
-  empty: ['沒有符合的圖層', 'No matching layers'],
   none: ['目前沒有其他可比較的圖層', 'No other layers to compare'],
-  more: ['顯示更多圖層', 'Show more layers'],
-  range: ['第 {start}–{end} 個，共 {count} 個圖層', '{start}–{end} of {count} layers'],
   keys: ['↑ ↓ 選擇 · Enter 比較', '↑ ↓ to select · Enter to compare'],
 } as const
 
@@ -63,13 +59,7 @@ export function createLayerComparePicker(options: {
     if (!frame || !fromId || !canOpen() || trigger.closest('[hidden],[inert]')) return false
     const doc = trigger.ownerDocument
     const mount = trigger.closest<HTMLElement>('.sigil-app,.sigil-sdk') ?? doc.body
-    let catalog:
-      | {
-          items: readonly CommandPaletteItem[]
-          document: Document | null
-          candidates: CommandPaletteItem[]
-        }
-      | undefined
+    const references = createLayerReferenceChoices(frame, options.items, fromId)
     let picker: ReturnType<typeof openCommandPalette> | undefined
     let closeComparison: (() => void) | undefined
     let referenceId: string | undefined
@@ -87,21 +77,7 @@ export function createLayerComparePicker(options: {
       )
     }
     function choices() {
-      if (!current()) return []
-      const items = options.items()
-      const canvas = frame!.contentDocument
-      if (catalog?.items === items && catalog.document === canvas) return catalog.candidates
-      const ids = new Set(
-        Array.from(
-          canvas?.querySelectorAll<HTMLElement>('[data-sigil-id]') ?? [],
-          (element) => element.dataset.sigilId,
-        ),
-      )
-      const candidates = items.filter(
-        ({ id, disabled }) => !disabled && id !== fromId && ids.has(id),
-      )
-      catalog = { items, document: canvas, candidates }
-      return candidates
+      return current() ? references() : []
     }
     function context() {
       if (!current() || !referenceId || !choices().some(({ id }) => id === referenceId)) return
@@ -110,7 +86,7 @@ export function createLayerComparePicker(options: {
       const reference = findNode(root, referenceId)
       if (!source || !reference) return
       const location = (id: string) =>
-        catalog?.items.find((entry) => entry.id === id)?.description ?? ''
+        options.items().find((entry) => entry.id === id)?.description ?? ''
       return {
         nodes: [source, reference] as const,
         device: options.device(),

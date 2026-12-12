@@ -7,39 +7,43 @@ function remainingScroll(delta: number, traveled: number): number {
   return Math.sign(delta) * Math.max(0, Math.abs(delta) - Math.abs(traveled))
 }
 
-export function scrollCanvasAncestors(
-  target: Element | null,
-  x: number,
-  y: number,
-  canUse?: (element: Element) => boolean,
-) {
+export function* canvasScrollChain(target: Element | null) {
   const doc = target?.ownerDocument
   const win = doc?.defaultView
-  if (!target?.isConnected || !doc || !win) return { x, y }
+  if (!target?.isConnected || !doc || !win) return
   const root = doc.scrollingElement ?? doc.documentElement
-  for (let element: Element | null = target; element && (x || y); element = element.parentElement) {
+  for (let element: Element | null = target; element; element = element.parentElement) {
     if (element === root || element === doc.documentElement) break
     if (element === doc.body) {
       const style = win.getComputedStyle(doc.documentElement)
       if (style.overflowX === 'visible' && style.overflowY === 'visible') break
     }
     const style = win.getComputedStyle(element)
-    const scrollX =
-      x && scrollable.test(style.overflowX) && element.scrollWidth > element.clientWidth
-    const scrollY =
-      y && scrollable.test(style.overflowY) && element.scrollHeight > element.clientHeight
+    const scrollX = scrollable.test(style.overflowX) && element.scrollWidth > element.clientWidth
+    const scrollY = scrollable.test(style.overflowY) && element.scrollHeight > element.clientHeight
     const holdX =
-      x &&
       style.overflowX !== 'visible' &&
       style.overflowX !== 'clip' &&
       stopsChaining.test(style.overscrollBehaviorX)
     const holdY =
-      y &&
       style.overflowY !== 'visible' &&
       style.overflowY !== 'clip' &&
       stopsChaining.test(style.overscrollBehaviorY)
-    if (!(scrollX || scrollY || holdX || holdY) || canUse?.(element) === false) continue
-    if (scrollX || scrollY) {
+    if (scrollX || scrollY || holdX || holdY) yield { element, scrollX, scrollY, holdX, holdY }
+  }
+}
+
+export function scrollCanvasAncestors(
+  target: Element | null,
+  x: number,
+  y: number,
+  canUse?: (element: Element) => boolean,
+) {
+  if (!x && !y) return { x, y }
+  for (const { element, scrollX, scrollY, holdX, holdY } of canvasScrollChain(target)) {
+    if (!(x && (scrollX || holdX)) && !(y && (scrollY || holdY))) continue
+    if (canUse?.(element) === false) continue
+    if ((x && scrollX) || (y && scrollY)) {
       const left = element.scrollLeft
       const top = element.scrollTop
       element.scrollBy({ left: scrollX ? x : 0, top: scrollY ? y : 0, behavior: 'instant' })
@@ -48,6 +52,7 @@ export function scrollCanvasAncestors(
     }
     if (holdX) x = 0
     if (holdY) y = 0
+    if (!x && !y) break
   }
   return { x, y }
 }

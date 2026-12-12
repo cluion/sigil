@@ -220,7 +220,11 @@ export function createTemplateLibraryController(
     const templateBlocks = templates.map((template) => {
       const block = options.mapTemplate(template)
       nextByBlockId.set(block.id, template)
-      return { ...block, templateSource: block.templateSource ?? template.node }
+      return {
+        ...block,
+        usageNote: template.usageNote,
+        templateSource: block.templateSource ?? template.node,
+      }
     })
     templatesByBlockId = nextByBlockId
     options.panel.reload(mergeBlocks(options.blocks, templateBlocks))
@@ -430,6 +434,8 @@ export function createTemplateLibraryController(
             const changed = { ...stored, label: next.label }
             if (next.category) changed.category = next.category
             else delete changed.category
+            if (next.usageNote) changed.usageNote = next.usageNote
+            else delete changed.usageNote
             return changed
           },
           canWrite,

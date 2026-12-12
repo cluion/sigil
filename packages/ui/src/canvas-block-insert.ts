@@ -6,7 +6,9 @@ import type {
   TypeRegistry,
 } from '@cluion/sigil-core'
 import { blockPlacementContext } from './block-placement.js'
+import { findInsertionGap } from './canvas-insertion-gap.js'
 import {
+  measureGapInsert,
   measureInsert,
   type FramePoint,
   type InsertPosition,
@@ -64,7 +66,13 @@ export function createCanvasBlockInsert(
   container.append(style, line, button)
 
   let hover: { id: string; point: FramePoint; entry: FramePoint } | undefined
-  type Anchor = { tree: ComponentNode; id: string; position: InsertPosition; entry?: FramePoint }
+  type Anchor = {
+    tree: ComponentNode
+    id: string
+    position: InsertPosition
+    entry?: FramePoint
+    gap?: { parent: string; point: FramePoint }
+  }
   let shown: Anchor | undefined
   let retained: Anchor | undefined
   let focusSelection: string | null = null
@@ -110,6 +118,22 @@ export function createCanvasBlockInsert(
         owner.parentElement?.getAttribute('data-sigil-id') !== context.location.parent.id)
     )
       return
+    const size = coarse.matches ? 44 : 28
+    if (point && context.positions.includes('last')) {
+      const gap = findInsertionGap(el, context.anchor, point)
+      if (gap) {
+        const geometry = measureGapInsert(container, iframe, gap, size, entry)
+        if (geometry)
+          return {
+            el: gap.item.element,
+            id: gap.item.anchor.id,
+            anchor: gap.item.anchor,
+            geometry,
+            entry,
+            gap: { parent: id, point },
+          }
+      }
+    }
     const empty =
       !context.anchor.children?.length &&
       !context.anchor.content?.trim() &&
@@ -120,7 +144,7 @@ export function createCanvasBlockInsert(
       owner.localName === 'picture' ? el : owner,
       empty,
       context.positions.includes('after'),
-      coarse.matches ? 44 : 28,
+      size,
       point,
       entry,
       pinned,
@@ -148,12 +172,15 @@ export function createCanvasBlockInsert(
       focused = undefined
     if (retained && (retained.tree !== root || retained.id !== selected)) retained = undefined
     const pin = focused ?? retained
+    const pinnedGap = pin?.gap && measure(pin.gap.parent, pin.gap.point, pin.entry)
     const target = pin
-      ? measure(pin.id, undefined, pin.entry, pin.position)
+      ? pinnedGap?.id === pin.id && pinnedGap.geometry.position === pin.position
+        ? pinnedGap
+        : measure(pin.id, undefined, pin.entry, pin.position)
       : (hover && measure(hover.id, hover.point, hover.entry)) || measure(selected)
     if (!target) return hide()
     const { el, id, geometry: g, anchor } = target
-    shown = { tree: root, id, position: g.position, entry: target.entry }
+    shown = { tree: root, id, position: g.position, entry: target.entry, gap: target.gap }
     if (observed !== el) {
       if (observed) resize?.unobserve(observed)
       observed = el

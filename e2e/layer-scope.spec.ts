@@ -125,6 +125,18 @@ for (const touch of [false, true]) {
       await search.fill('font size')
       await expect(font.getByRole('cell')).toHaveText(['24px', '18px'])
       await expect(font.getByRole('rowheader')).toContainText('-6 px')
+      const declarations = dialog.getByRole('combobox', { name: 'Component declarations' })
+      await declarations.selectOption({ label: 'Declaration differences' })
+      const note = '.sigil-compare-computed-declaration'
+      await expect(font.getByRole('cell').nth(0).locator(note)).toHaveText(
+        /Desktop declaration\s*24px/,
+      )
+      await expect(font.getByRole('cell').nth(1).locator(note)).toHaveCount(0)
+      await use(button('Swap columns'))
+      await expect(font.getByRole('cell').nth(1).locator(note)).toHaveText(
+        /Desktop declaration\s*24px/,
+      )
+      await expect(font.getByRole('cell').nth(0).locator(note)).toHaveCount(0)
       await dialog.press('Escape')
       await expect(actions).toBeFocused()
       for (const id of ['card-a', 'card-b'])
@@ -141,6 +153,38 @@ for (const touch of [false, true]) {
       await use(actions)
       await use(menu.getByRole('menuitem', { name: 'Compare layer styles' }))
       await search.fill('font size')
+      await declarations.selectOption({ label: 'Show declarations' })
+      const editSource = font.getByRole('button', {
+        name: /Edit Desktop declaration for font-size/,
+      })
+      await use(editSource)
+      const source = page.getByRole('dialog', { name: 'Edit CSS declaration', exact: true })
+      const value = source.getByRole('textbox', { name: 'CSS value' })
+      await expect(value).toHaveValue('24px')
+      await value.fill('22px')
+      await use(source.getByRole('button', { name: 'Review declarations', exact: true }))
+      await use(source.getByRole('button', { name: 'Apply declarations', exact: true }))
+      await expect(source).toBeHidden()
+      await expect(editSource).toBeFocused()
+      await expect(font.getByRole('cell').nth(1).locator(note)).toContainText('22px')
+      await page.evaluate(() => {
+        ;(window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo()
+      })
+      await expect(font.getByRole('cell').nth(1).locator(note)).toContainText('24px')
+      await use(editSource)
+      await value.fill('28px')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('card-a', { content: 'Updated workshop details' })
+      })
+      await use(source.getByRole('button', { name: 'Review declarations', exact: true }))
+      await expect(source.getByRole('alert')).toContainText('Reopen the comparison')
+      await expect(
+        source.getByRole('button', { name: 'Apply declarations', exact: true }),
+      ).toBeHidden()
+      await use(source.getByRole('button', { name: 'Cancel', exact: true }))
+      await expect(font.getByRole('cell').nth(1).locator(note)).toContainText('24px')
+      await declarations.selectOption({ label: 'Hide declarations' })
       await page.evaluate(() => {
         const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
         engine.update('card-b', { style: { display: 'none' } })
@@ -3588,6 +3632,14 @@ for (const touch of [false, true]) {
         host.getByRole('button', { name, exact: true })
       await use(button(page, 'Mobile'))
       const gallery = cropFixture()
+      findNode(gallery, 'wide-print')!.responsiveStyles!.mobile!['aspect-ratio'] = '3 / 1'
+      const detail = findNode(gallery, 'detail-print')!
+      detail.responsiveStyles!.mobile = {
+        ...detail.responsiveStyles!.mobile,
+        width: '64px',
+        height: '256px',
+        'aspect-ratio': '1 / 4',
+      }
       findNode(gallery, 'detail-picture')!.children!.splice(1, 0, {
         id: 'detail-tablet',
         type: 'section',
@@ -3636,12 +3688,72 @@ for (const touch of [false, true]) {
       await expect(after(firstReview)).toHaveAttribute('src', /batch-crop-detail\.svg$/)
       await expect(after(secondReview)).toHaveAttribute('src', /batch-crop-print\.webp$/)
       await expect(after(firstReview)).toHaveJSProperty('naturalHeight', 600)
-      expect(await read()).toEqual(original)
+      await expect(firstReview.locator('summary')).toHaveText('Adjust crop focus')
+      await expect(secondReview.locator('summary')).toHaveText('Adjust crop focus')
+      const full = button(dialog, 'Show full images')
+      const tall = after(secondReview)
+      await expect(full).toHaveAttribute('aria-pressed', 'false')
+      await expect(tall).toHaveCSS('object-fit', 'cover')
+      await expect(tall).toHaveCSS('object-position', '20% 75%')
+      const cropBox = (await tall.boundingBox())!
+      expect(cropBox.width / cropBox.height).toBeCloseTo(1 / 4, 2)
+      const well = secondReview.locator('figure').filter({ hasText: 'After swap' })
+      const figureBox = await well.boundingBox()
+      await use(full)
+      await expect(full).toHaveAttribute('aria-pressed', 'true')
+      await expect(after(firstReview)).toHaveCSS('object-fit', 'contain')
+      await expect(tall).toHaveCSS('object-position', '50% 50%')
+      expect((await tall.boundingBox())!.width).toBeGreaterThan(cropBox.width)
+      expect(await well.boundingBox()).toEqual(figureBox)
+      if (info.project.name === 'chromium' && touch) {
+        const path = info.outputPath('image-swap-full-320.png')
+        await dialog.screenshot({ path, animations: 'disabled' })
+        await info.attach('full image source swap', { path, contentType: 'image/png' })
+      }
+      await use(full)
+      await expect(tall).toHaveCSS('object-fit', 'cover')
+      async function editFocus(
+        card: Locator,
+        axis: 'Horizontal' | 'Vertical',
+        edge: 'start' | 'end',
+      ) {
+        const summary = card.locator('summary').filter({ hasText: 'Adjust crop focus' })
+        await use(summary)
+        const slider = card.getByRole('slider', { name: `${axis} focus` })
+        await expect(slider).toHaveValue(axis === 'Horizontal' ? '20' : '75')
+        if (touch) {
+          const { width, height } = (await slider.boundingBox())!
+          await slider.tap({ position: { x: edge === 'start' ? 4 : width - 4, y: height / 2 } })
+        } else {
+          await slider.press(edge === 'start' ? 'Home' : 'End')
+          await expect(slider).toHaveValue(edge === 'start' ? '0' : '100')
+        }
+        const value = Number(await slider.inputValue())
+        if (edge === 'start') expect(value).toBeLessThan(20)
+        else expect(value).toBeGreaterThan(80)
+        return axis === 'Horizontal' ? `${value}% 75%` : `20% ${value}%`
+      }
+      const draftFocus = await editFocus(secondReview, 'Horizontal', 'end')
+      await expect(tall).toHaveCSS('object-position', draftFocus)
+      await expect(second).toHaveCSS('object-position', '20% 75%')
+      await expect(after(firstReview)).toHaveCSS('object-position', '20% 75%')
+      if (!touch) {
+        const top = (card: Locator) =>
+          card
+            .locator('.sigil-swap-preview')
+            .first()
+            .evaluate((el) => el.getBoundingClientRect().top)
+        expect(await top(firstReview)).toBeCloseTo(await top(secondReview), 1)
+      }
       if (info.project.name === 'chromium') {
         const path = info.outputPath(touch ? 'image-swap-320.png' : 'image-swap-desktop.png')
         await dialog.screenshot({ path, animations: 'disabled' })
         await info.attach('image source swap', { path, contentType: 'image/png' })
       }
+      await use(button(secondReview, 'Reset focus'))
+      await expect(tall).toHaveCSS('object-position', '20% 75%')
+      await editFocus(firstReview, 'Vertical', 'end')
+      expect(await read()).toEqual(original)
       const actionBox = (await apply.boundingBox())!
       expect(Math.min(actionBox.width, actionBox.height) + 0.001).toBeGreaterThanOrEqual(44)
       if (touch) await use(cancel)
@@ -3651,18 +3763,30 @@ for (const touch of [false, true]) {
       expect(await read()).toEqual(original)
 
       await openSwap()
+      const firstPosition = await editFocus(firstReview, 'Vertical', 'end')
+      const secondPosition = await editFocus(secondReview, 'Horizontal', 'start')
+      await use(full)
+      await expect(secondReview.getByRole('slider')).toBeVisible()
+      await expect(tall).toHaveCSS('object-position', '50% 50%')
+      await use(full)
+      await expect(tall).toHaveCSS('object-position', secondPosition)
+      expect(await read()).toEqual(original)
       await use(apply)
       await expect(dialog).toBeHidden()
       await expect(group.getByRole('status')).toHaveText('Swapped the two image sources')
       await expect(first).toHaveAttribute('src', '/batch-crop-detail.svg')
       await expect(first).toHaveAttribute('alt', '版畫主圖')
-      await expect(first).toHaveCSS('object-position', '20% 75%')
+      await expect(first).toHaveCSS('object-position', firstPosition)
       await expect(second).toHaveAttribute('src', '/batch-crop-print.webp')
       await expect(second).toHaveAttribute('alt', '版畫細節照片')
+      await expect(second).toHaveCSS('object-position', secondPosition)
       await expect(source).toHaveAttribute('srcset', '/batch-crop-print.webp')
       const swapped = structuredClone(original)
       findNode(swapped, 'wide-print')!.attributes!.src = '/batch-crop-detail.svg'
       findNode(swapped, 'detail-mobile')!.attributes!.srcset = '/batch-crop-print.webp'
+      findNode(swapped, 'wide-print')!.responsiveStyles!.mobile!['object-position'] = firstPosition
+      findNode(swapped, 'detail-print')!.responsiveStyles!.mobile!['object-position'] =
+        secondPosition
       expect(await read()).toEqual(swapped)
       await expect
         .poll(() => second.evaluate((element: HTMLImageElement) => element.currentSrc))
@@ -4678,6 +4802,7 @@ test('從畫布指定同名卡片，檢查容器的搜尋、篩選與方向鍵�
   const errors = await openActivity(page)
   const search = query(page)
   await search.fill('報名')
+  await button(panel(page), '篩選').press('Enter')
   await kind(page).selectOption('link')
   await expect.poll(() => ids(results(page))).toEqual(['link-0', 'link-1'])
   await screenshot(page, info, 'entire-page')
@@ -4731,7 +4856,7 @@ for (const touch of [false, true]) {
       if (touch) await use(button(page, '圖層／設定'))
       const search = query(page)
       await search.fill('報名')
-      if (touch) await use(showFilters)
+      await use(showFilters)
       await kind(page).selectOption('link')
       if (touch) await use(showFilters)
       await expect.poll(() => ids(results(page))).toEqual(['link-0', 'link-1'])
@@ -4811,7 +4936,7 @@ for (const touch of [false, true]) {
       const search = query(page)
       await expect(search).toHaveAccessibleDescription(/報名按鈕區/)
       await search.fill('報名')
-      if (touch) await use(panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ }))
+      await use(panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ }))
       await kind(page).selectOption('link')
       if (touch) await use(panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ }))
       await expect.poll(() => ids(results(page))).toEqual(['link-1'])
@@ -4941,6 +5066,7 @@ test('英文嵌入版可從相片縮小搜尋範圍，接著用鍵盤選取結�
   await local.click()
   await expect(query(page)).toBeFocused()
   await expect.poll(() => ids(results(page))).toEqual(['cover-link', 'cover-photo'])
+  await button(panel(page), 'Filters').press('Enter')
   await kind(page).selectOption('image')
   await expect.poll(() => ids(results(page))).toEqual(['cover-photo'])
   await expect(button(panel(page), 'Search entire page')).toBeVisible()
@@ -4994,6 +5120,7 @@ for (const hidden of [false, true]) {
       await button(panel(page), '搜尋此容器').click()
       const search = query(page)
       await search.fill('報名')
+      await button(panel(page), '篩選').press('Enter')
       await kind(page).selectOption('link')
       await expect.poll(() => ids(results(page))).toEqual(['link-1'])
       await page.evaluate(() =>
@@ -5053,7 +5180,6 @@ for (const touch of [false, true]) {
       await expect(node(page, 'title')).toHaveText('版畫工作室開放日')
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       async function showFilters() {
-        if (!touch) return
         const filters = panel(page).getByRole('button', { name: /^篩選(?:\s|$)/ })
         if ((await filters.getAttribute('aria-expanded')) === 'false') await use(filters)
       }
@@ -5210,10 +5336,8 @@ for (const touch of [false, true]) {
       })
       const errors = await openActivity(page, fixture)
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
-      if (touch) {
-        await use(button(page, '圖層／設定'))
-        await use(button(panel(page), '篩選'))
-      }
+      if (touch) await use(button(page, '圖層／設定'))
+      await use(button(panel(page), '篩選'))
       const search = query(page)
       const state = panel(page).getByRole('combobox', { name: '圖層狀態' })
       const source = (name: string) => button(panel(page), `前往「報名」的鎖定來源「${name}」`)
@@ -5319,7 +5443,7 @@ for (const touch of [false, true]) {
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       const state = panel(page).getByRole('combobox', { name: 'Layer state' })
       const listedIds = () => expect.poll(() => ids(results(page)))
-      if (touch) await use(button(panel(page), 'Filters'))
+      await use(button(panel(page), 'Filters'))
       await kind(page).selectOption('link')
       await query(page).fill('ticket')
       await state.selectOption('onlyVisibleHere')
@@ -5447,7 +5571,7 @@ for (const touch of [false, true]) {
       })
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       const state = panel(page).getByRole('combobox', { name: 'Layer state' })
-      if (touch) await use(button(panel(page), 'Filters'))
+      await use(button(panel(page), 'Filters'))
       await kind(page).selectOption('link')
       await state.selectOption('ancestorHidden')
       await expect.poll(() => ids(results(page))).toEqual(['desktop-css-child'])
@@ -5509,6 +5633,7 @@ test('宿主開啟另一份含相同卡片 ID 的文件，回到新文件的圖�
   await expect(page.getByRole('treeitem', { name: '秋季版畫工作室', exact: true })).toBeVisible()
   await expect(button(panel(page), '搜尋整頁')).toBeHidden()
   await query(page).fill('報名')
+  await button(panel(page), '篩選').press('Enter')
   await kind(page).selectOption('link')
   await expect.poll(() => ids(results(page))).toEqual(['link-0', 'link-1'])
   expect(errors).toEqual([])

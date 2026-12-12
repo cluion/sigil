@@ -29,6 +29,8 @@ import {
   parseViewportSizeText,
   CANVAS_ZOOM_CHOICES,
   canvasZoomOption,
+  MAX_CANVAS_ZOOM,
+  MIN_CANVAS_ZOOM,
   type CanvasZoom,
 } from './viewport-width.js'
 
@@ -48,6 +50,8 @@ export interface ViewportWidthControlOptions {
   getTitle?(): string
   getTriggerLabel?(): string
   getReferenceWidth?(): number | null
+  /** Offer whole-pixel widths from the CSS rule being previewed. */
+  getRuleBreakpointWidths?(): readonly number[]
   getReferenceHeight?(): number | null | undefined
   /** Fill a size from the other comparison pane without committing it. */
   getOtherPreviewSize?(): { width: number; height?: number } | undefined
@@ -90,12 +94,19 @@ const labels = {
   zoom: ['預覽倍率', 'Preview zoom'],
   editing_zoom: ['編輯倍率', 'Editing zoom'],
   zoom_fit: ['符合工作區', 'Fit to workspace'],
+  zoom_custom: ['自訂倍率', 'Custom zoom'],
+  zoom_percentage: ['倍率（%）', 'Zoom (%)'],
+  zoom_invalid: [
+    '請輸入 {min}% 到 {max}% 之間的整數。',
+    'Enter a whole percentage from {min}% to {max}%.',
+  ],
   style: ['對應樣式 · {device}', 'Styles at this width · {device}'],
   mobile: ['手機', 'Mobile'],
   tablet: ['平板', 'Tablet'],
   desktop: ['桌面', 'Desktop'],
   invalid: ['請輸入 {min} 到 {max} 之間的整數。', 'Enter a whole number from {min} to {max}.'],
   breakpoints: ['斷點兩側', 'Breakpoint edges'],
+  rule_breakpoints: ['規則斷點兩側', 'Rule breakpoint edges'],
   recent: ['最近使用的寬度', 'Recently used widths'],
   pinned: ['常用寬度', 'Pinned widths'],
   pin_empty: ['固定寬度', 'Pin width'],
@@ -175,6 +186,7 @@ const css = `
 .sigil-viewport-width-dialog input {width:100%;margin:4px 0;font-size:16px;font-variant-numeric:tabular-nums;}
 .sigil-viewport-width-dialog :is(input,button,select):focus-visible {outline:2px solid var(--sigil-color-focus,var(--vw-accent));outline-offset:1px;}
 .sigil-viewport-width-dialog .sigil-viewport-width-zoom {display:grid; gap:4px; margin-block:12px;}
+.sigil-viewport-width-zoom > label {display:grid;gap:4px;}
 .sigil-viewport-width-dimensions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;}
 .sigil-viewport-width-size-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin-block-start:6px;}
 .sigil-viewport-width-size-actions p {flex:1 1 8rem;}
@@ -209,6 +221,11 @@ const css = `
 .sigil-viewport-width-manager button:disabled {opacity:.5;cursor:default;}
 .sigil-viewport-width-manager .sigil-width-unpin {color:var(--vw-error);justify-self:start;margin-block-start:10px;}
 .sigil-viewport-width-dialog footer {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:12px;}
+.sigil-viewport-width-dialog:has(.sigil-viewport-width-form:not([hidden])) {scroll-padding-block-end:78px;}
+.sigil-viewport-width-form > footer {
+  position:sticky;bottom:-16px;z-index:1;margin-inline:-16px;margin-block-end:-16px;
+  padding:8px 16px 16px;border-block-start:1px solid var(--vw-line);background:var(--vw-paper);
+}
 .sigil-viewport-width-dialog button[type=submit] {border-color:var(--vw-accent);background:var(--vw-accent);color:var(--vw-on-accent);}
 .sigil-viewport-width-dialog button[hidden] {display:none;}
 @container sigil-width-dialog (max-width:275px) {
@@ -218,6 +235,96 @@ const css = `
 }
 @media (hover:hover) { .sigil-viewport-width-dialog button:hover {text-decoration:underline;text-underline-offset:3px;} }
 `
+
+function createZoomDraft(
+  doc: Document,
+  initial: CanvasZoom,
+  label: 'zoom' | 'editing_zoom',
+  t: (key: keyof typeof labels) => string,
+  onInput: () => void,
+) {
+  const element = doc.createElement('div')
+  element.className = 'sigil-viewport-width-zoom'
+  const choiceLabel = doc.createElement('label')
+  const caption = doc.createElement('span')
+  const choices = doc.createElement('select')
+  const fit = doc.createElement('option')
+  const custom = doc.createElement('option')
+  for (const choice of CANVAS_ZOOM_CHOICES) {
+    const item = choice === 'fit' ? fit : doc.createElement('option')
+    item.value = String(choice)
+    if (typeof choice === 'number') item.textContent = `${Math.round(choice * 100)}%`
+    choices.append(item)
+  }
+  if (typeof initial === 'number' && !CANVAS_ZOOM_CHOICES.some((choice) => choice === initial)) {
+    const item = doc.createElement('option')
+    item.value = String(initial)
+    item.textContent = `${Math.round(initial * 100)}%`
+    choices.append(item)
+  }
+  custom.value = 'custom'
+  choices.append(custom)
+  choices.value = String(initial)
+  choiceLabel.append(caption, choices)
+
+  const customField = doc.createElement('div')
+  const customLabel = doc.createElement('label')
+  const percentage = doc.createElement('input')
+  percentage.id = 'sigil-viewport-zoom-' + createId()
+  percentage.type = 'number'
+  percentage.inputMode = 'numeric'
+  percentage.min = String(MIN_CANVAS_ZOOM * 100)
+  percentage.max = String(MAX_CANVAS_ZOOM * 100)
+  percentage.step = '1'
+  percentage.value = initial === 'fit' ? percentage.min : String(Math.round(initial * 100))
+  customLabel.htmlFor = percentage.id
+  const error = doc.createElement('p')
+  error.id = percentage.id + '-error'
+  error.setAttribute('role', 'alert')
+  percentage.setAttribute('aria-describedby', error.id)
+  customField.append(customLabel, percentage, error)
+  element.append(choiceLabel, customField)
+
+  let adjusted = false
+  function read() {
+    if (choices.value !== 'custom') return canvasZoomOption(choices.value)
+    const percent = percentage.valueAsNumber
+    if (Number.isInteger(percent)) return canvasZoomOption(String(percent / 100))
+  }
+
+  choices.addEventListener('change', () => {
+    adjusted = true
+    onInput()
+    if (choices.value === 'custom') {
+      percentage.focus()
+      percentage.select()
+    }
+  })
+  percentage.addEventListener('input', onInput)
+
+  return {
+    element,
+    adjusted: () => adjusted,
+    setDefault(value: CanvasZoom) {
+      if (!adjusted) choices.value = String(value)
+    },
+    read,
+    render(submitted: boolean) {
+      caption.textContent = t(label)
+      fit.textContent = t('zoom_fit')
+      custom.textContent = t('zoom_custom')
+      customLabel.textContent = t('zoom_percentage')
+      const isCustom = choices.value === 'custom'
+      customField.hidden = !isCustom
+      const invalid = submitted && isCustom && read() === undefined
+      percentage.setAttribute('aria-invalid', String(invalid))
+      error.textContent = invalid
+        ? t('zoom_invalid').replace('{min}', percentage.min).replace('{max}', percentage.max)
+        : ''
+    },
+    focus: () => percentage.focus(),
+  }
+}
 
 function createWidthTrial(
   doc: Document,
@@ -539,6 +646,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     title.id = 'sigil-viewport-title-' + createId()
     dialog.setAttribute('aria-labelledby', title.id)
     const form = doc.createElement('form')
+    form.className = 'sigil-viewport-width-form'
     form.noValidate = true
     const label = doc.createElement('label')
     const input = doc.createElement('input')
@@ -567,7 +675,12 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     apply.type = 'submit'
     const footer = doc.createElement('footer')
     footer.append(cancel, apply)
-    const breakpoints = createChoices('breakpoints', breakpointWidths)
+    const ruleWidths = [...new Set(options.getRuleBreakpointWidths?.().filter(isViewportWidth))]
+    const edgeWidths = ruleWidths.length ? ruleWidths : breakpointWidths
+    const breakpoints = createChoices(
+      ruleWidths.length ? 'rule_breakpoints' : 'breakpoints',
+      edgeWidths,
+    )
     const initialEditingZoom = options.editingZoom?.read()
     const initialZoom = initialEditingZoom ?? options.previewZoom?.read()
     type TrialPanel =
@@ -629,30 +742,16 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         )
       })
     }
-    const zoomField = initialZoom !== undefined ? doc.createElement('label') : undefined
-    const zoomCaption = zoomField && doc.createElement('span')
-    const zoom = zoomField && doc.createElement('select')
-    const fitOption = zoom && doc.createElement('option')
-    if (zoomField && zoom && zoomCaption && fitOption) {
-      zoomField.className = 'sigil-viewport-width-zoom'
-      for (const choice of CANVAS_ZOOM_CHOICES) {
-        const item = choice === 'fit' ? fitOption : doc.createElement('option')
-        item.value = String(choice)
-        if (typeof choice === 'number') item.textContent = `${Math.round(choice * 100)}%`
-        zoom.append(item)
-      }
-      if (
-        typeof initialZoom === 'number' &&
-        !CANVAS_ZOOM_CHOICES.some((choice) => choice === initialZoom)
-      ) {
-        const item = doc.createElement('option')
-        item.value = String(initialZoom)
-        item.textContent = `${Math.round(initialZoom * 100)}%`
-        zoom.append(item)
-      }
-      zoom.value = String(initialZoom)
-      zoomField.append(zoomCaption, zoom)
-    }
+    const zoomDraft =
+      initialZoom === undefined
+        ? undefined
+        : createZoomDraft(
+            doc,
+            initialZoom,
+            initialEditingZoom === undefined ? 'zoom' : 'editing_zoom',
+            t,
+            render,
+          )
     const initialHeight = options.previewSize?.readHeight()
     const heightRow = initialHeight !== undefined ? doc.createElement('div') : undefined
     const heightLabel = heightRow && doc.createElement('label')
@@ -662,8 +761,6 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     const swap = heightRow && doc.createElement('button')
     const pasteStatus = heightRow && doc.createElement('p')
     let pastedSize: ViewportSize | 'invalid' | undefined
-    let zoomAdjusted = false
-    zoom?.addEventListener('change', () => (zoomAdjusted = true))
     if (heightRow && heightLabel && heightCaption && height && heightError && swap && pasteStatus) {
       height.type = 'number'
       height.inputMode = 'numeric'
@@ -791,7 +888,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       sizeActions.append(pasteStatus, swap)
       form.append(dimensions, device, sizeActions)
     } else form.append(label, input, device, error)
-    if (zoomField) form.append(zoomField)
+    if (zoomDraft) form.append(zoomDraft.element)
     if (tryWidth) form.append(tryWidth)
     if (sizeShortcuts) form.append(sizeShortcuts.element)
     if (pinPanel) form.append(pinPanel)
@@ -824,7 +921,10 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
     doc.defaultView?.addEventListener('resize', fit)
     doc.addEventListener('scroll', fit, { capture: true, passive: true })
 
-    function createChoices(key: 'breakpoints' | 'recent' | 'pinned', widths: readonly number[]) {
+    function createChoices(
+      key: 'breakpoints' | 'rule_breakpoints' | 'recent' | 'pinned',
+      widths: readonly number[],
+    ) {
       const group = doc.createElement('section')
       group.className = 'sigil-viewport-width-choices'
       const heading = doc.createElement('h3')
@@ -861,7 +961,8 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       pinnedChoices?.group.remove()
       recentChoices?.group.remove()
       const recentShortcuts = recent.filter(
-        (width) => width !== referenceWidth && !pinnedWidths.includes(width),
+        (width) =>
+          width !== referenceWidth && !pinnedWidths.includes(width) && !edgeWidths.includes(width),
       )
       pinnedChoices = pinnedWidths.length ? createChoices('pinned', pinnedWidths) : undefined
       recentChoices = recentShortcuts.length ? createChoices('recent', recentShortcuts) : undefined
@@ -881,10 +982,7 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       }
       title.textContent = options.getTitle?.() ?? t('title')
       label.textContent = t('field')
-      if (zoomCaption && fitOption) {
-        zoomCaption.textContent = t(initialEditingZoom === undefined ? 'zoom' : 'editing_zoom')
-        fitOption.textContent = t('zoom_fit')
-      }
+      zoomDraft?.render(submitted)
       if (height && heightCaption && heightError && swap) {
         heightCaption.textContent = t('height')
         height.placeholder = t('automatic_height')
@@ -980,12 +1078,16 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
       if (restoreFocus && trigger.isConnected && !trigger.closest('[hidden],[inert]'))
         trigger.focus({ preventScroll: true })
     }
-    function chosenZoom() {
-      return canvasZoomOption(zoom?.value ?? '')
+    function validateZoom() {
+      if (!zoomDraft || zoomDraft.read() !== undefined) return true
+      submitted = true
+      render()
+      zoomDraft.focus()
+      return false
     }
     function updateDraftHeight() {
-      if (initialHeight === null && zoom && !zoomAdjusted)
-        zoom.value = height?.value ? 'fit' : String(initialZoom)
+      if (initialHeight === null && initialZoom !== undefined)
+        zoomDraft?.setDefault(height?.value ? 'fit' : initialZoom)
       render()
     }
     function fillSizeDraft(width: number, value?: number, fromPaste = false) {
@@ -1025,17 +1127,17 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         return true
       }
       if (value === initialHeight) return false
-      options.previewSize.set(width, value, chosenZoom())
+      options.previewSize.set(width, value, zoomDraft?.read())
       if (trackWidth && width !== null) remember(width)
       close(true)
       return true
     }
     function remember(width: number): void {
-      if (options.getViewportWidth() === width && !breakpointWidths.includes(width))
+      if (options.getViewportWidth() === width && !edgeWidths.includes(width))
         recent = [width, ...recent.filter((past) => past !== width)].slice(0, recentLimit)
     }
     function applyZoom() {
-      const choice = chosenZoom()
+      const choice = zoomDraft?.read()
       if (choice === undefined || choice === initialZoom) return
       if (initialEditingZoom === undefined) options.previewZoom?.set(choice)
       else options.editingZoom?.set(choice)
@@ -1048,13 +1150,14 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         options.editingZoom?.read() !== undefined
       )
         return
-      const zoom = initialHeight === null && !zoomAdjusted ? 'fit' : chosenZoom()
+      if (!validateZoom()) return
+      const zoom = initialHeight === null && !zoomDraft?.adjusted() ? 'fit' : zoomDraft?.read()
       options.previewSize?.set(size.width, size.height, zoom)
       remember(size.width)
       close(true)
     }
     function choose(width: number, keepWidth = false) {
-      if (active?.close !== close || !dialog.open || !dialog.isConnected) return
+      if (active?.close !== close || !dialog.open || !dialog.isConnected || !validateZoom()) return
       if (applyPreviewSize(keepWidth ? options.getViewportWidth() : width, !keepWidth)) return
       if (!keepWidth) {
         options.setViewportWidth(width)
@@ -1088,11 +1191,13 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
         input.focus()
         return
       }
-      const viewChanged = chosenZoom() !== initialZoom || draftHeight() !== (initialHeight ?? null)
+      const viewChanged =
+        zoomDraft?.read() !== initialZoom || draftHeight() !== (initialHeight ?? null)
       choose(width, width === initial && viewChanged)
     })
     reset.addEventListener('click', () => {
       if (!dialog.open || !dialog.isConnected || options.getViewportWidth() === null) return
+      if (!validateZoom()) return
       if (applyPreviewSize(null)) return
       options.resetViewportWidth()
       applyZoom()
@@ -1141,6 +1246,9 @@ export function createViewportWidthControl(options: ViewportWidthControlOptions)
   return {
     button,
     open,
+    close(restoreFocus = false) {
+      active?.close(restoreFocus)
+    },
     refresh,
     getPinnedWidths,
     getPinnedWidthName,

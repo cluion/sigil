@@ -92,6 +92,12 @@ export async function encodeDraft(doc: SigilDoc): Promise<string> {
   return JSON.stringify((await packDraft(doc)).draft)
 }
 
+export function encodePlainDraft(doc: SigilDoc): string | undefined {
+  if (localPhotoSlots(doc).length) return
+  assertDocument(doc)
+  return JSON.stringify(doc)
+}
+
 function parseDraft(input: unknown): {
   doc: SigilDoc
   photos?: { format: PhotoFormat; photoRefs: unknown[] }

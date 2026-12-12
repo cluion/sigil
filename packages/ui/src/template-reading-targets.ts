@@ -22,11 +22,12 @@ function indexTargets(root: ComponentNode, options: PageTextSearchOptions) {
   return { ids, texts }
 }
 
-/** Pair explicit anchors first, then native text that occurs once in each template. */
+/** Pair explicit anchors, unique text, and the shared components around the proposed insertion. */
 export function mapTemplateReadingTargets(
   primary: ComponentNode,
   secondary: ComponentNode,
   options: PageTextSearchOptions,
+  page?: ComponentNode,
 ) {
   const left = indexTargets(primary, options)
   const right = indexTargets(secondary, options)
@@ -42,5 +43,12 @@ export function mapTemplateReadingTargets(
   }
   pair(left.ids, right.ids)
   pair(left.texts, right.texts)
+  function sharePageTargets(node: ComponentNode) {
+    if (node.id === primary.id) return
+    forward.set(node.id, node.id)
+    reverse.set(node.id, node.id)
+    for (const child of node.children ?? []) sharePageTargets(child)
+  }
+  if (page) sharePageTargets(page)
   return { primary: forward, secondary: reverse }
 }

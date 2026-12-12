@@ -15,7 +15,12 @@ import {
   pageDevices,
 } from './component-path.js'
 import { isCanvasPickableBranch } from './device-compare-target.js'
-import { blockedBySettings } from './device-visibility.js'
+import {
+  blockedBySettings,
+  visibilityEffect,
+  visibilityForChildren,
+  type AncestorVisibility,
+} from './device-visibility.js'
 import { attribute } from './link-destination.js'
 
 export type PageImageVariant = 'default' | ImageSourceDevice
@@ -27,6 +32,8 @@ export interface PageImageLocation {
   alt?: string
   variant: PageImageVariant | 'both' | 'multiple'
   variants?: readonly PageImageVariant[]
+  /** Device layers that use this source under the authored visibility settings. */
+  displayOn?: readonly ResponsiveDevice[]
 }
 
 export function pageImageLocationVariants(
@@ -41,18 +48,44 @@ export function pageImageLocationVariants(
 export type PreparePageImageLocation = (
   location: PageImageLocation,
   url: string,
-) =>
-  | {
-      device: ResponsiveDevice
-      reveal(resume?: PageImageLocationResume): void
-      preview?(): PageImageLocationPreview | undefined
-    }
-  | undefined
+  device?: ResponsiveDevice,
+) => PageImageLocationDestination | undefined
+
+interface PageImageLocationDestination {
+  device: ResponsiveDevice
+  reveal(resume?: PageImageLocationResume): void
+  preview?(): PageImageLocationPreview | undefined
+  replacements?: readonly {
+    variant: PageImageVariant
+    open(resume?: PageImageLocationResume): void
+  }[]
+}
+
+export function wrapPageImageLocation(
+  destination: PageImageLocationDestination,
+  navigate: (
+    open: (resume?: PageImageLocationResume) => void,
+    resume: PageImageLocationResume | undefined,
+  ) => void,
+): PageImageLocationDestination {
+  return {
+    ...destination,
+    reveal: (resume) => navigate((point) => destination.reveal(point), resume),
+    ...(destination.replacements && {
+      replacements: destination.replacements.map((replacement) => ({
+        variant: replacement.variant,
+        open: (resume) => navigate((point) => replacement.open(point), resume),
+      })),
+    }),
+  }
+}
 
 export interface PageImageLocationResume {
   query: string
   offset: number
   name?: string
+  replacement?: PageImageVariant
+  device?: ResponsiveDevice
   sequence?: readonly { componentId: string; offset: number }[]
 }
 
@@ -96,6 +129,14 @@ function imageSources(image: ComponentNode, picture?: ComponentNode, richText?: 
   return result
 }
 
+function sourceVariant(
+  device: ResponsiveDevice,
+  sources: ReadonlyMap<PageImageVariant, unknown>,
+): PageImageVariant {
+  if (device === 'mobile' && sources.has('mobile')) return 'mobile'
+  return device !== 'desktop' && sources.has('tablet') ? 'tablet' : 'default'
+}
+
 export function pageImageLocationDevice(
   root: ComponentNode,
   location: PageImageLocation,
@@ -119,14 +160,8 @@ export function pageImageLocationDevice(
   if (variants.some((variant) => sources.get(variant)?.url !== url)) return
 
   return [current, ...pageDevices.filter((device) => device !== current)].find((device) => {
-    const variant =
-      device === 'mobile' && sources.has('mobile')
-        ? 'mobile'
-        : device !== 'desktop' && sources.has('tablet')
-          ? 'tablet'
-          : 'default'
     return (
-      variants.includes(variant) &&
+      variants.includes(sourceVariant(device, sources)) &&
       path.every((node) => isCanvasPickableBranch(node, device)) &&
       !blockedBySettings(path, device)
     )
@@ -164,6 +199,21 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
     { id: string; name: string; locations: PageImageLocation[]; terms: Set<string> }
   >()
   const ancestors: string[] = []
+  type Branch = {
+    node: ComponentNode
+    parent?: Branch
+    visibility?: Partial<Record<ResponsiveDevice, AncestorVisibility>>
+  }
+  function branchVisibility(branch: Branch, device: ResponsiveDevice): AncestorVisibility {
+    const cached = branch.visibility?.[device]
+    if (cached) return cached
+    const inherited = branch.parent ? branchVisibility(branch.parent, device) : {}
+    const next = inherited.blocked
+      ? inherited
+      : visibilityForChildren(inherited, branch.node, visibilityEffect(branch.node, device))
+    ;(branch.visibility ??= {})[device] = next
+    return next
+  }
   function add(url: string, id: string, location: PageImageLocation) {
     const { label, alt, path, variant } = location
     let source = sources.get(url)
@@ -183,7 +233,8 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
     if (alt) source.terms.add(alt)
     if (path) source.terms.add(path)
   }
-  function visit(node: ComponentNode, picture?: ComponentNode): void {
+  function visit(branch: Branch, picture?: ComponentNode): void {
+    const { node } = branch
     if (managed(node, richText)) return
     const tag = documentTag(node)
     if (tag === 'img') {
@@ -194,15 +245,31 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
         alt: attribute(node, 'alt')?.trim(),
       }
       const byUrl = new Map<string, { id: string; variants: PageImageVariant[] }>()
-      for (const [variant, { url, id }] of imageSources(node, picture, richText)) {
+      const authored = imageSources(node, picture, richText)
+      for (const [variant, { url, id }] of authored) {
         const existing = byUrl.get(url)
         if (existing) existing.variants.push(variant)
         else byUrl.set(url, { id, variants: [variant] })
       }
+      const authoredIds = new Set(Array.from(authored.values(), ({ id }) => id))
+      const recognized =
+        typeof document !== 'undefined' &&
+        !attribute(node, 'srcset') &&
+        !picture?.children?.some(
+          (child) => documentTag(child) === 'source' && !authoredIds.has(child.id),
+        )
       for (const [url, { id, variants }] of byUrl) {
-        if (variants.length === 1) add(url, id, { ...location, variant: variants[0]! })
-        else if (!variants.includes('tablet')) add(url, id, { ...location, variant: 'both' })
-        else add(url, id, { ...location, variant: 'multiple', variants })
+        const displayOn = recognized
+          ? pageDevices.filter((device) => {
+              if (!variants.includes(sourceVariant(device, authored))) return false
+              const state = branchVisibility(branch, device)
+              return !state.blocked && !state.hidden
+            })
+          : undefined
+        const details = { ...location, ...(displayOn && { displayOn }) }
+        if (variants.length === 1) add(url, id, { ...details, variant: variants[0]! })
+        else if (!variants.includes('tablet')) add(url, id, { ...details, variant: 'both' })
+        else add(url, id, { ...details, variant: 'multiple', variants })
       }
       return
     }
@@ -212,11 +279,12 @@ export function collectPageImages(root: ComponentNode, richText?: RichText): Pag
       if (label) ancestors.push(label)
       const children = node.children ?? []
       const last = tag === 'picture' ? children.at(-1) : undefined
-      for (const child of children) visit(child, child === last ? node : undefined)
+      for (const child of children)
+        visit({ node: child, parent: branch }, child === last ? node : undefined)
       if (label) ancestors.pop()
     }
   }
-  visit(root)
+  visit({ node: root })
   return Array.from(sources, ([url, { id, name, locations, terms }]) => ({
     id,
     url,

@@ -98,6 +98,8 @@ const propertyEdits = new Map<string, PropertyEdit>([
   ['overflow', { action: 'adjust-overflow' }],
   ['grid-auto-flow', { action: 'adjust-grid-flow' }],
   ['font-size', { action: 'adjust-font-size' }],
+  ['font-family', { action: 'adjust-typeface' }],
+  ['font-weight', { action: 'adjust-typeface' }],
   ['line-height', { action: 'adjust-text-spacing' }],
   ['letter-spacing', { action: 'adjust-text-spacing' }],
   ['text-align', { action: 'adjust-text-alignment' }],

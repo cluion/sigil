@@ -25,11 +25,14 @@ const styles = `
 }
 .sigil-empty-canvas-title { margin:0; font:inherit; font-size:clamp(17px,4vw,21px); font-weight:650; }
 .sigil-empty-canvas-actions { display:flex; flex-wrap:wrap; justify-content:center; gap:8px; }
+.sigil-empty-canvas-actions:has([data-empty-paste-text]) {
+  display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); inline-size:100%;
+}
 .sigil-empty-canvas .sigil-btn {
   box-sizing:border-box; pointer-events:auto; min-block-size:44px; max-inline-size:100%;
   padding:7px 12px; border:1px solid var(--sigil-color-border-strong,var(--chrome-line,#94a3b8));
   border-radius:7px; background:transparent; color:inherit; font:inherit; font-weight:550;
-  white-space:normal; cursor:pointer;
+  white-space:normal; overflow-wrap:anywhere; cursor:pointer;
 }
 .sigil-empty-canvas .sigil-btn:hover { background:var(--sigil-color-accent-soft,var(--chrome-tint,#eef2ff)); }
 .sigil-empty-canvas .sigil-btn--primary {
@@ -52,6 +55,7 @@ export function createEmptyCanvasGuide(
     richText?: Pick<RichTextResolver, 'supports'>
     addBlock?: (trigger: HTMLButtonElement) => void
     addImage?: (trigger: HTMLButtonElement) => void
+    pasteText?: (trigger: HTMLButtonElement) => void
     starter?: {
       canvasFrame: HTMLIFrameElement
       getDevice(): ResponsiveDevice
@@ -130,8 +134,13 @@ export function createEmptyCanvasGuide(
     })
   layout?.setAttribute('aria-haspopup', 'dialog')
   const blocks = button(options.addBlock)
+  const paste = engine.insertChildren ? button(options.pasteText) : undefined
+  if (paste) {
+    paste.dataset.emptyPasteText = ''
+    paste.setAttribute('aria-haspopup', 'dialog')
+  }
   const image = button(options.addImage)
-  ;(layout ?? blocks ?? image)?.classList.add('sigil-btn--primary')
+  ;(layout ?? blocks ?? paste ?? image)?.classList.add('sigil-btn--primary')
   panel.append(title)
   if (actions.childElementCount) panel.append(actions)
   guide.append(panel)
@@ -157,6 +166,12 @@ export function createEmptyCanvasGuide(
         options.i18n,
         'canvas.empty_start_layout',
         english ? 'Start with a layout' : '從起始版型開始',
+      )
+    if (paste)
+      paste.textContent = uiText(
+        options.i18n,
+        'canvas.empty_paste_text',
+        english ? 'Paste text' : '貼上文字',
       )
     if (image)
       image.textContent = uiText(

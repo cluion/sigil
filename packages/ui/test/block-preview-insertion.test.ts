@@ -63,6 +63,86 @@ function library(mountPreviewInPanel = false) {
   }
 }
 
+it('keeps quick insertion independent of the hidden library and cancels stale targets', () => {
+  const h = library()
+  const done = vi.fn()
+  const trigger = document.createElement('button')
+  h.surface.append(trigger)
+  h.panelBox.hidden = true
+  h.engine.select('heading')
+  expect(h.panel.openQuickInsert!(trigger, done)).toBe(true)
+  expect(h.panel.openQuickInsert!(trigger, done)).toBe(false)
+  const first = h.dialog().querySelector<HTMLButtonElement>('.sigil-quick-row button')!
+  expect(h.create).not.toHaveBeenCalled()
+  expect(h.preview).not.toHaveBeenCalled()
+  h.engine.select('tail')
+  expect(h.dialog()).toBeNull()
+  first.click()
+  expect(h.create).not.toHaveBeenCalled()
+  expect(h.panel.openQuickInsert!(trigger, done)).toBe(true)
+  h.engine.update('heading', { name: 'Revised' })
+  expect(h.dialog()).toBeNull()
+  expect(h.panel.openQuickInsert!(trigger, done)).toBe(true)
+  h.panel.reload([])
+  expect(h.dialog()).toBeNull()
+  expect(h.panel.canQuickInsert!()).toBe(false)
+  expect(done).not.toHaveBeenCalled()
+})
+
+it('rejects a quick insertion if the factory changes the destination during creation', () => {
+  const h = library()
+  const done = vi.fn()
+  h.engine.select('heading')
+  h.create.mockImplementationOnce(() => {
+    h.engine.insert('page', { id: 'other', type: 'text' }, 1)
+    return { id: 'obsolete', type: 'text', content: 'Should not appear' }
+  })
+  expect(h.panel.openQuickInsert!(h.button(), done)).toBe(true)
+  h.dialog().querySelector<HTMLButtonElement>('.sigil-quick-row button')!.click()
+  expect(h.create).toHaveBeenCalledTimes(1)
+  expect(h.engine.getTree().children?.map((n) => n.id)).toEqual(['heading', 'other', 'tail'])
+  expect(h.dialog()).toBeNull()
+  expect(h.recent.hidden).toBe(true)
+  expect(done).not.toHaveBeenCalled()
+})
+
+it('loads additional quick results on arrow navigation and rejects loose list items', () => {
+  const h = library()
+  const done = vi.fn()
+  const trigger = document.createElement('button')
+  h.surface.append(trigger)
+  h.engine.insert('page', { id: 'list', type: 'section', tagName: 'ol', children: [] })
+  h.engine.select('list')
+  const before = h.engine.getTree()
+  h.panel.reload(
+    Array.from({ length: 31 }, (_, i) => ({
+      id: 'item-' + i,
+      label: 'Item ' + i,
+      rootTag: 'h2',
+      create: () => ({ id: 'entry-' + i, type: 'text', tagName: i === 30 ? 'h2' : 'li' }),
+    })),
+  )
+  expect(h.panel.openQuickInsert!(trigger, done)).toBe(true)
+  expect(h.dialog().querySelector<HTMLSelectElement>('.sigil-block-placement-select')!.value).toBe(
+    'after',
+  )
+  const buttons = () =>
+    h.dialog().querySelectorAll<HTMLButtonElement>('.sigil-quick-row button:first-child')
+  expect(buttons()).toHaveLength(30)
+  buttons()[0]!.click()
+  expect(h.engine.getTree()).toBe(before)
+  expect(h.dialog().querySelector('[role=alert]')!.textContent).not.toBe('')
+  buttons()[29]!.focus()
+  buttons()[29]!.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }))
+  expect(buttons()).toHaveLength(31)
+  expect(document.activeElement).toBe(buttons()[30])
+  buttons()[30]!.click()
+  expect(h.engine.getSelection()).toBe('entry-30')
+  expect(done).toHaveBeenCalledOnce()
+  h.engine.undo()
+  expect(h.engine.getTree()).toEqual(before)
+})
+
 it('renders opt-in previews on demand, preserves filters and focus across locale changes', () => {
   const h = library()
   const search = h.panelBox.querySelector<HTMLInputElement>('input')!

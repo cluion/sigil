@@ -1069,6 +1069,81 @@ for (const width of [1440, 320]) {
       await expect(rooms).toHaveText(original)
     })
 
+    test('reviews trimmed whitespace in a row range and preserves excluded cells', async ({
+      page,
+    }, info) => {
+      await page.goto(`/fixtures/viewport-sdk.html?data-table&theme=${touch ? 'dark' : 'light'}`)
+      const original = [
+        ' Out of range ',
+        '\u00a0Annex\nNorth  door  ',
+        ' Keep this one ',
+        ' \t ',
+        'Studio',
+      ]
+      const node = blockDataTable({
+        caption: 'Workshop rooms',
+        headers: ['Session', 'Room'],
+        rows: original.map((room, index) => [`Session ${index + 1}`, room]),
+      })
+      await page.evaluate((table) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, { children: [table] })
+        engine.select(table.id)
+      }, node)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(page.getByRole('button', { name: 'Edit data table', exact: true }))
+      const dialog = page.locator('[data-data-table-dialog]')
+      const button = (name: string) => dialog.getByRole('button', { name, exact: true })
+      const cells = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-table-block] tbody td:nth-child(2)')
+      const ids = () =>
+        cells.evaluateAll((nodes) => nodes.map((cell) => cell.getAttribute('data-sigil-id')))
+      const beforeIds = await ids()
+      await dialog.locator('[data-data-table-header="1"]').focus()
+      await use(button('Arrange rows & columns'))
+      await use(button('Fill column…'))
+      await dialog.getByRole('combobox', { name: 'Fill method' }).selectOption('trim')
+      await dialog.getByRole('spinbutton', { name: 'First data row' }).fill('2')
+      const status = dialog.getByRole('status')
+      await expect(status).toHaveText('Cells to trim: 3.')
+      const row = (number: number) =>
+        dialog.getByRole('checkbox', { name: `Row ${number}`, exact: true })
+      await expect(row(1)).toHaveCount(0)
+      await expect(row(5)).toHaveCount(0)
+      const trimmed = dialog.getByRole('listitem').filter({
+        has: page.getByRole('checkbox', { name: 'Row 2', exact: true }),
+      })
+      await expect(trimmed.getByText('Whitespace characters removed: 3')).toBeVisible()
+      if (touch) await row(3).tap()
+      else await row(3).press('Space')
+      await expect(status).toHaveText('Cells to trim: 2.')
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('trim-table-whitespace-320.png') })
+      await use(button('Trim in draft'))
+      const firstChange = dialog.getByRole('textbox', { name: 'Row 2, column 2, Room' })
+      await expect(firstChange).toHaveValue('Annex\nNorth  door')
+      expect(await cells.allTextContents()).toEqual(original)
+      await use(button('Undo change'))
+      await expect(firstChange).toHaveValue(original[1]!)
+      await use(button('Redo change'))
+      await expect(firstChange).toHaveValue('Annex\nNorth  door')
+      await use(button('Apply table'))
+      await expect(dialog).toBeHidden()
+      expect(await cells.allTextContents()).toEqual([
+        original[0],
+        'Annex\nNorth  door',
+        original[2],
+        '',
+        'Studio',
+      ])
+      expect(await ids()).toEqual(beforeIds)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo(),
+      )
+      expect(await cells.allTextContents()).toEqual(original)
+    })
+
     test('previews time and number sequences by row, then stages both in one undo step', async ({
       page,
     }, info) => {

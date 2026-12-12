@@ -21,6 +21,7 @@ import type {
   PageTextVisitScan,
   ReturnToPageTextResults,
 } from './page-text-dialog.js'
+import { markPageTextMatch, pageTextOccurrenceKey } from './page-text-proofreading.js'
 import { trackPageTextReviewEdit } from './page-text-review-edits.js'
 import type { PageTextMatch } from './page-text-search.js'
 
@@ -352,16 +353,19 @@ const textVisitStyles = `
 }
 .sigil-page-text-visit-steps:not([hidden]) {display:flex;gap:4px;align-items:center;}
 .sigil-page-text-visit-steps > button,
-.sigil-page-text-visit .sigil-page-text-visit-edit:not([hidden]) {
+.sigil-page-text-visit :is(.sigil-page-text-visit-edit,.sigil-page-text-visit-mark):not([hidden]) {
   min-block-size:44px;min-inline-size:44px;padding:0;font-size:16px;
   color:inherit;background:var(--sigil-color-surface,var(--chrome-surface,#fff));
   border:1px solid var(--sigil-color-border,var(--chrome-line,#cbd5e1));border-radius:6px;
 }
-.sigil-page-text-visit .sigil-page-text-visit-edit:not([hidden]) {
+.sigil-page-text-visit :is(.sigil-page-text-visit-edit,.sigil-page-text-visit-mark):not([hidden]) {
   font:inherit;font-weight:600;padding-inline:6px;
 }
+.sigil-page-text-visit .sigil-page-text-visit-mark[data-reviewed] {
+  background:var(--sigil-color-accent-soft,var(--chrome-surface,#eef2ff));
+}
 .sigil-page-text-visit-steps > button[aria-disabled="true"] {opacity:.55;cursor:default;}
-.sigil-page-text-visit :is(.sigil-page-text-visit-edit, .sigil-page-text-visit-steps > button):focus-visible {
+.sigil-page-text-visit :is(.sigil-page-text-visit-edit,.sigil-page-text-visit-mark,.sigil-page-text-visit-steps > button):focus-visible {
   outline:2px solid var(--sigil-color-focus,#6366f1);outline-offset:-2px;
 }
 .sigil-page-text-visit-steps > [role="status"] {min-inline-size:7ch;text-align:center;font-variant-numeric:tabular-nums;}
@@ -375,6 +379,10 @@ const textVisitCopy = {
   occurrence_changed: ['原命中已變更', 'Original match changed'],
   edit_occurrence: ['編輯此處', 'Edit match'],
   edit_occurrence_unavailable: ['目前無法編輯此處', 'This match is unavailable for editing'],
+  mark_reviewed: ['標為已核對', 'Mark reviewed'],
+  mark_and_advance: ['標為已核對並前進', 'Mark reviewed and advance'],
+  remove_reviewed: ['取消已核對', 'Unmark reviewed'],
+  proofread_count: ['已核對 {count} / {total} 處', 'Reviewed {count} of {total}'],
 } as const
 
 export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(): void }) {
@@ -392,9 +400,11 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
   const previous = doc.createElement('button')
   const next = doc.createElement('button')
   const edit = doc.createElement('button')
-  previous.type = next.type = edit.type = 'button'
+  const mark = doc.createElement('button')
+  previous.type = next.type = edit.type = mark.type = 'button'
   previous.className = next.className = 'sigil-btn'
   edit.className = 'sigil-btn sigil-page-text-visit-edit'
+  mark.className = 'sigil-btn sigil-page-text-visit-mark'
   edit.setAttribute('aria-keyshortcuts', 'F2')
   previous.textContent = '←'
   next.textContent = '→'
@@ -436,7 +446,7 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
       },
     },
   )
-  bar.prepend(steps, edit)
+  bar.prepend(steps, edit, mark)
 
   function english() {
     const locale = (i18n as Partial<ReactiveI18n>).getLocale?.() ?? doc.documentElement.lang
@@ -455,9 +465,23 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
       edit.textContent = t('edit_occurrence')
       edit.title = edit.textContent + ' (F2)'
     }
-    const show = !!location && (location.total > 1 || !location.current || active?.editUnavailable)
+    const proofread = location?.proofread
+    bar.toggleAttribute('data-proofreading', !!proofread)
+    const match = location?.current
+    const checked = !!match && !!proofread?.marks.has(pageTextOccurrenceKey(match))
+    mark.hidden = !proofread || !match || engine.getSelection() !== match.nodeId
+    mark.toggleAttribute('data-reviewed', checked)
+    mark.textContent = t(
+      checked ? 'remove_reviewed' : proofread?.next ? 'mark_and_advance' : 'mark_reviewed',
+    )
+    const show =
+      !!location &&
+      (location.total > 1 ||
+        !location.current ||
+        active?.editUnavailable ||
+        !!proofread?.marks.size)
     steps.hidden = !show
-    bar.toggleAttribute('data-navigation', !!show || !!editable)
+    bar.toggleAttribute('data-navigation', !!show || !!editable || !mark.hidden)
     if (!show) return location
     steps.setAttribute('role', 'group')
     steps.setAttribute('aria-label', t('group'))
@@ -466,13 +490,29 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
     previous.hidden = next.hidden = location.total < 2
     previous.setAttribute('aria-disabled', String(!location.previous))
     next.setAttribute('aria-disabled', String(!location.next))
-    const message = !location.current
+    const position = !location.current
       ? t('occurrence_changed')
       : active?.editUnavailable
         ? t('edit_occurrence_unavailable')
         : `${location.position + 1} / ${location.total}`
+    const progress = proofread?.marks.size
+      ? t('proofread_count')
+          .replace('{count}', String(proofread.marks.size))
+          .replace('{total}', String(location.total))
+      : ''
+    const message = [position, progress].filter(Boolean).join(' · ')
     if (status.textContent !== message) status.textContent = message
     return location
+  }
+
+  function revealTarget(
+    session: Session,
+    target: { point: PageTextResumePoint; match: PageTextMatch },
+  ) {
+    session.point = target.point
+    session.editUnavailable = false
+    options.beforeVisit?.()
+    if (session === active && options.canReturn()) session.navigation?.reveal(target.match)
   }
 
   function step(direction: 'previous' | 'next') {
@@ -482,13 +522,34 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
     if (!navigation.scan(session.point)[direction]) return
     if (!options.prepareReturn() || session !== active) return
     const target = navigation.scan(session.point)[direction]
-    if (target) {
-      session.point = target.point
-      session.editUnavailable = false
-      options.beforeVisit?.()
-      if (session === active && options.canReturn()) navigation.reveal(target.match)
-    }
+    if (target) revealTarget(session, target)
     refresh()
+  }
+
+  function markCurrent() {
+    const session = active
+    const navigation = session?.navigation
+    if (!session || !navigation || mark.hidden || !options.canReturn()) return
+    if (!options.prepareReturn() || session !== active || !options.canReturn()) return
+    const { current, proofread } = navigation.scan(session.point)
+    if (!current || !proofread || engine.getSelection() !== current.nodeId) {
+      refresh()
+      return
+    }
+    const marked = new Map(proofread.marks)
+    const key = pageTextOccurrenceKey(current)
+    const removed = marked.delete(key)
+    if (!removed) marked.set(key, markPageTextMatch(current))
+    const marks = [...marked.values()]
+    const focus = doc.activeElement === mark
+    session.point = { ...session.point, proofread: marks }
+    if (!removed && proofread.next)
+      revealTarget(session, {
+        ...proofread.next,
+        point: { ...proofread.next.point, proofread: marks },
+      })
+    refresh()
+    if (focus && !mark.hidden) mark.focus({ preventScroll: true })
   }
 
   function editCurrent() {
@@ -530,6 +591,7 @@ export function createPageTextReviewVisit(options: VisitOptions & { clearMatch?(
   previous.addEventListener('click', () => step('previous'))
   next.addEventListener('click', () => step('next'))
   edit.addEventListener('click', editCurrent)
+  mark.addEventListener('click', markCurrent)
   bar.addEventListener('keydown', (event) => {
     if (
       edit.hidden ||

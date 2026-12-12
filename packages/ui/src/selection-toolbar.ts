@@ -54,6 +54,8 @@ import {
   type InlineEditError,
   type InlineTextMarkStates,
 } from './inline-edit-controls.js'
+import { quickFormatStyles } from './inline-quick-format.js'
+import type { TextSelection } from './plain-text-selection.js'
 import type { PlainEditingMode } from './plain-text-editing.js'
 import type { ReturnToPageTextResults } from './page-text-dialog.js'
 import { isNativeLink, supportsLinkSettings } from './link-fields.js'
@@ -65,7 +67,8 @@ import { openLayerVisibilityDialog } from './layer-visibility-dialog.js'
 import { openLayerRenameDialog } from './layer-rename.js'
 import { createOrderedItemPins } from './block-pins.js'
 import { createRecentItems } from './recent-blocks.js'
-import { createToolbarActionLayout } from './toolbar-action-layout.js'
+import { createToolbarActionLayout, type ToolbarActionLayout } from './toolbar-action-layout.js'
+import { createToolbarActionRows, toolbarActionRowStyles } from './toolbar-action-rows.js'
 import {
   componentActionPinsText,
   openComponentActionPins,
@@ -173,6 +176,22 @@ const actions = [
     path: 'M3 6V4h12v2M9 4v15m-3 0h6m2-7v-2h8v2m-4-2v9m-2 0h4',
   },
   {
+    id: 'edit-component-classes',
+    category: 'appearance',
+    key: 'style.edit_component_classes',
+    label: '編輯 CSS 類別',
+    englishLabel: 'Edit CSS classes',
+    path: 'm8 7-5 5 5 5m8-10 5 5-5 5m-2-13-4 16',
+  },
+  {
+    id: 'adjust-typeface',
+    category: 'appearance',
+    key: 'canvas.adjust_typeface',
+    label: '文字試排',
+    englishLabel: 'Adjust typography',
+    path: 'M2 19 8 5l6 14M4 15h8m4-4c1-2 6-2 6 1v7m0-5c-7-1-7 6-2 5l2-1',
+  },
+  {
     id: 'adjust-font-size',
     category: 'appearance',
     key: 'canvas.adjust_font_size',
@@ -250,6 +269,14 @@ const actions = [
     path: 'M3 4h18v16H3zM3 12h18M12 4v16',
   },
   {
+    id: 'quick-insert-block',
+    category: 'content',
+    key: 'blocks.quick_insert',
+    label: '快速插入區塊',
+    englishLabel: 'Quick insert block',
+    path: 'M11 3H4v7h7zM11 14H4v7h7zM21 14h-6v7h6zM18 3v7m-3.5-3.5h7',
+  },
+  {
     id: 'insert-image-here',
     category: 'content',
     key: 'media.insert_here',
@@ -316,11 +343,43 @@ const actions = [
     path: 'M4 4h16M7 8h10v5H7zM12 17v4m-2-2 2 2 2-2',
   },
   {
+    id: 'adjust-position',
+    category: 'layout',
+    key: 'canvas.adjust_position',
+    label: '調整定位',
+    englishLabel: 'Adjust positioning',
+    path: 'M12 2v5m0 10v5M2 12h5m10 0h5M8 8h8v8H8z',
+  },
+  {
+    id: 'adjust-anchor-spacing',
+    category: 'layout',
+    key: 'canvas.adjust_anchor_spacing',
+    label: '調整跳轉留白',
+    englishLabel: 'Adjust anchor spacing',
+    path: 'M4 4h16M12 7v8m-3-3 3 3 3-3M4 20h16',
+  },
+  {
+    id: 'adjust-stacking',
+    category: 'layout',
+    key: 'canvas.adjust_stacking',
+    label: '調整堆疊順序',
+    englishLabel: 'Adjust stacking order',
+    path: 'm12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5',
+  },
+  {
     id: 'adjust-flex-item',
     category: 'layout',
     key: 'layout_guides.flex_item',
     label: '調整 Flex 項目',
     path: 'M3 3v18m18-18v18M7 9h10v6H7zM5 12h2m10 0h2',
+  },
+  {
+    id: 'measure-with-layer',
+    category: 'layout',
+    key: 'layers.measure_with',
+    label: '量測與其他圖層的距離',
+    englishLabel: 'Measure distance to another layer',
+    path: 'M3 5v14M21 5v14M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3',
   },
   {
     id: 'inspect-box-model',
@@ -568,6 +627,65 @@ const actions = [
 
 type ToolbarActionId = (typeof actions)[number]['id']
 
+const contextualActions = {
+  image: [
+    'frame-image',
+    'resize-image',
+    'edit-image-description',
+    'edit-photo-caption',
+    'add-album-photos',
+    'reorder-album-photos',
+    'adjust-album-layout',
+    'adjust-radius',
+  ],
+  text: [
+    'adjust-font-size',
+    'adjust-text-color',
+    'adjust-text-alignment',
+    'adjust-text-spacing',
+    'edit-typography',
+    'adjust-text-wrap',
+    'adjust-typeface',
+    'adjust-background-color',
+  ],
+  container: [
+    'update-table-of-contents',
+    'adjust-padding',
+    'adjust-margin',
+    'adjust-background-color',
+    'adjust-radius',
+    'adjust-grid-flow',
+    'adjust-grid-span',
+    'insert-after',
+    'adjust-flex-item',
+  ],
+  common: ['paint-styles', 'move-to', 'duplicate', 'rename-layer', 'edit-device-visibility'],
+} as const satisfies Record<string, readonly ToolbarActionId[]>
+
+const rowLabels: Partial<Record<ToolbarActionId, readonly [string, string]>> = {
+  'frame-image': ['圖片構圖', 'Framing'],
+  'resize-image': ['圖片寬度', 'Image width'],
+  'edit-image-description': ['圖片描述', 'Alt text'],
+  'edit-photo-caption': ['照片圖說', 'Caption'],
+  'adjust-font-size': ['字級', 'Font size'],
+  'adjust-typeface': ['字型試排', 'Type preview'],
+  'adjust-text-color': ['文字顏色', 'Text color'],
+  'adjust-text-alignment': ['文字對齊', 'Alignment'],
+  'adjust-text-spacing': ['文字間距', 'Text spacing'],
+  'edit-typography': ['文字排版', 'Typography'],
+  'adjust-text-wrap': ['文字換行', 'Wrapping'],
+  'adjust-background-color': ['背景顏色', 'Background'],
+  'adjust-radius': ['圓角', 'Corners'],
+  'adjust-padding': ['內距', 'Padding'],
+  'adjust-margin': ['外距', 'Margin'],
+  'adjust-grid-flow': ['填入順序', 'Grid flow'],
+  'adjust-grid-span': ['跨欄', 'Column span'],
+  'insert-after': ['新增區塊', 'Add block'],
+  'paint-styles': ['樣式刷', 'Style brush'],
+  'move-to': ['移動', 'Move'],
+  duplicate: ['複製', 'Duplicate'],
+}
+
 const reverseMove = new Map<ToolbarActionId, ToolbarActionId>([
   ['move-up', 'move-down'],
   ['move-down', 'move-up'],
@@ -602,20 +720,25 @@ const actionPaletteCopy: Readonly<Partial<Record<string, readonly [string, strin
 const actionSearchAliases: Partial<Record<ToolbarActionId, readonly string[]>> = {
   'adjust-overflow': ['overflow-x', 'overflow-y', 'clip', 'scroll', '裁切', '捲動'],
   'adjust-sticky': ['position', 'sticky', 'scroll header', '黏性', '吸頂'],
+  'adjust-stacking': ['z-index', 'stacking order', 'bring to front', '堆疊', '圖層前後'],
+  'adjust-position': ['position', 'inset', 'absolute', 'fixed', 'top', 'left', '偏移'],
+  'adjust-anchor-spacing': ['scroll-margin-top', 'anchor offset', 'fragment', '錨點', '捲動留白'],
   'edit-image-description': ['alt text', 'alternative text', '替代文字', '替代描述'],
   'edit-photo-caption': ['figcaption', 'edit caption', '編輯圖說', '新增圖說'],
   'frame-image': ['object-fit', 'aspect-ratio', 'crop', '裁切', '長寬比'],
   'edit-link': ['href', '網址', '超連結'],
   'image-link': ['href', '圖片網址', '超連結'],
   'adjust-font-size': ['font-size', '字體大小'],
+  'adjust-typeface': ['font-family', 'font-weight', 'typeface', '字體', '字重', '排版預設'],
   'adjust-text-alignment': ['text-align', '靠左', '置中', '靠右'],
   'adjust-text-spacing': ['line-height', 'letter-spacing', '行高', '行距', '字距'],
   'adjust-text-wrap': ['white-space', 'overflow-wrap', '斷行'],
-  'adjust-text-color': ['字色', '字體顏色'],
+  'adjust-text-color': ['字色', '字體顏色', '從畫布取色', '滴管', 'eyedropper', 'pick from canvas'],
   'adjust-flex-layout': ['flex-direction', 'flex-wrap'],
   'adjust-grid-columns': ['grid-template-columns'],
   'adjust-grid-flow': ['grid-auto-flow'],
   'adjust-padding': ['內邊距', '內留白'],
+  'measure-with-layer': ['distance', 'spacing', 'ruler', 'gap', '量測距離', '間距', '尺規'],
   'inspect-box-model': [
     'box sizing',
     'computed styles',
@@ -633,12 +756,20 @@ const actionSearchAliases: Partial<Record<ToolbarActionId, readonly string[]>> =
   'adjust-radius': ['border-radius', 'corner radius', '圓弧'],
   'adjust-shadow': ['box-shadow', '投影'],
   'adjust-border': ['描邊'],
-  'adjust-background-color': ['background-color', '底色'],
+  'adjust-background-color': [
+    'background-color',
+    '底色',
+    '從畫布取色',
+    '滴管',
+    'eyedropper',
+    'pick from canvas',
+  ],
   'adjust-min-height': ['min-height'],
   'adjust-max-width': ['max-width'],
   'group-components': ['群組', '組合'],
   'ungroup-components': ['解除群組', '拆組'],
   'rename-layer': ['layer name', '圖層名稱', '改名'],
+  'edit-component-classes': ['class names', 'style classes', '樣式類別', '類別名稱'],
 }
 
 function actionSearchKeywords(id: ToolbarActionId): readonly string[] {
@@ -671,6 +802,7 @@ const pointerActionSize = 28
 const touchActionSize = 44
 const focusedActionSlots = 7
 const focusedActionColumns = 3
+const adaptiveActionWidth = 112
 
 const styles = `
 .sigil-selection-toolbar {
@@ -810,6 +942,9 @@ const styles = `
 .sigil-selection-identity button[data-find-actions]:not([hidden]) {
   color: var(--selection-highlight);
 }
+.sigil-selection-identity [data-toggle-action-layout][aria-pressed=true] {
+  background:var(--selection-tint);color:var(--selection-highlight);
+}
 .sigil-selection-commands { display: flex; flex-wrap: wrap; max-width: 100%; }
 .sigil-selection-commands button[data-overflow-hidden] { display: none !important; }
 .sigil-selection-toolbar [data-more-actions] { font: inherit; }
@@ -902,11 +1037,22 @@ const styles = `
   .sigil-selection-commands button {grid-column:1 / -1;}
 .sigil-selection-toolbar[data-focused-actions][data-expanded-actions]
   .sigil-selection-commands button::after {white-space:normal;overflow-wrap:anywhere;overflow:visible;}
+.sigil-selection-toolbar[data-adaptive-actions]:not([data-expanded-actions]) .sigil-selection-commands {
+  display:grid;grid-template-columns:repeat(var(--selection-adaptive-slots,1),minmax(0,1fr));
+}
+.sigil-selection-toolbar[data-adaptive-actions][data-focused-actions]:not([data-expanded-actions])
+  .sigil-selection-commands button:not([hidden]):not([data-more-actions]) {
+  display:flex;gap:4px;min-inline-size:0;width:100%;padding-inline:6px;font:inherit;text-align:start;
+}
+.sigil-selection-toolbar[data-adaptive-actions]:not([data-expanded-actions])
+  .sigil-selection-commands button:not([data-more-actions])::after {
+  content:attr(aria-label);min-inline-size:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
 .sigil-selection-toolbar[data-canvas-priority] {--selection-action-size: ${touchActionSize}px;}
 @container (min-width:700px) {
-  .sigil-selection-toolbar[data-focused-actions]:not([data-expanded-actions])
+  .sigil-selection-toolbar[data-focused-actions]:not([data-expanded-actions],[data-adaptive-actions])
     .sigil-selection-identity {flex:1 1 380px;}
-  .sigil-selection-toolbar[data-focused-actions]:not([data-expanded-actions])
+  .sigil-selection-toolbar[data-focused-actions]:not([data-expanded-actions],[data-adaptive-actions])
     .sigil-selection-commands {
     width:auto;flex:none;margin-inline-start:6px;padding-inline-start:6px;
     border-inline-start:1px solid var(--selection-line);
@@ -1264,7 +1410,7 @@ export function createSelectionToolbar(
 ) {
   const doc = container.ownerDocument
   const style = doc.createElement('style')
-  style.textContent = styles
+  style.textContent = styles + quickFormatStyles + (dock ? toolbarActionRowStyles : '')
   const bar = doc.createElement('div')
   const coarse = doc.defaultView?.matchMedia('(pointer: coarse)')
   const touchInput = doc.defaultView?.matchMedia('(any-pointer: coarse), (pointer: coarse)')
@@ -1320,7 +1466,7 @@ export function createSelectionToolbar(
   }
   identity.append(label)
   ;(dock ?? container).append(style, bar)
-  const editControls = dock && createInlineEditControls(dock, iframe, i18n, editing)
+  const editControls = dock && createInlineEditControls(dock, iframe, i18n, editing, container)
 
   const registry = commands?.registry ?? createCommandRegistry(createDefaultEditingCommands())
   let copied: ComponentNode | null = null
@@ -1444,6 +1590,7 @@ export function createSelectionToolbar(
   if (dock) identity.append(overlap)
   const buttons = actions.map((action) => {
     const button = iconButton(action.path)
+    if (dock) button.dataset.rowCategory = action.category
     const opensSettings =
       action.id === 'edit-leading-text' ||
       action.id === 'frame-image' ||
@@ -1461,11 +1608,13 @@ export function createSelectionToolbar(
     if (action.id === 'replace-image') button.dataset.imageAction = 'replace'
     if (action.id === 'frame-image') button.dataset.imageAction = 'frame'
     if (action.id === 'rename-layer') button.setAttribute('aria-keyshortcuts', 'F2')
+    if (action.id === 'quick-insert-block') button.setAttribute('aria-keyshortcuts', '/')
     if (
       action.id === 'move-to' ||
       action.id === 'edit-image-description' ||
       action.id === 'edit-photo-caption' ||
       action.id === 'add-album-photos' ||
+      action.id === 'quick-insert-block' ||
       action.id === 'insert-image-here' ||
       action.id === 'edit-data-table' ||
       action.id === 'update-table-of-contents' ||
@@ -1658,6 +1807,13 @@ export function createSelectionToolbar(
           onEditTypography?.(id, button)
           return
         }
+        if (action.id === 'quick-insert-block') {
+          if (dock && expanded) {
+            expanded = false
+            updateOverflow(true)
+          }
+          ;(available(button) ? button : more).focus({ preventScroll: true })
+        }
         if (
           action.id === 'add-album-photos' ||
           action.id === 'insert-image-here' ||
@@ -1672,6 +1828,7 @@ export function createSelectionToolbar(
         if (
           expanded &&
           (action.id === 'open-component-properties' ||
+            action.id === 'edit-component-classes' ||
             action.id === 'reveal-layer' ||
             isCanvasViewAction(action.id))
         ) {
@@ -1728,8 +1885,25 @@ export function createSelectionToolbar(
   findActions.append(doc.createElement('span'))
   findActions.hidden = true
   if (dock) identity.insertBefore(findActions, pinTrigger)
+  const layoutToggle = iconButton('M3 5h18v14H3zM3 10h18M7 14v2m5-2v2m5-2v2')
+  layoutToggle.dataset.toggleActionLayout = ''
+  layoutToggle.hidden = true
+  if (dock) identity.insertBefore(layoutToggle, pinTrigger)
+  const actionRows = dock
+    ? createToolbarActionRows(bar, commandGroup, iconButton, categoryOptions, usesEnglish, i18n)
+    : undefined
   const controls = dock
-    ? [moveHandle, locate, overlap, ...buttons, findActions, pinTrigger, more]
+    ? [
+        moveHandle,
+        locate,
+        overlap,
+        ...buttons,
+        findActions,
+        layoutToggle,
+        pinTrigger,
+        more,
+        ...actionRows!.controls,
+      ]
     : [moveHandle, ...buttons]
   let actionPalette: ReturnType<typeof openCommandPalette> | undefined
   let pinDialog: ReturnType<typeof openComponentActionPins> | undefined
@@ -1822,7 +1996,9 @@ export function createSelectionToolbar(
       },
       run(id) {
         const button = actionButtons.get(id)
-        if (!button || !available(button)) return
+        if (!button) return
+        actionRows?.include(button)
+        if (!available(button)) return
         focusToolbarButton(button)
         button.click()
       },
@@ -1889,6 +2065,7 @@ export function createSelectionToolbar(
     'select-parent',
     'adjust-margin',
     'inspect-box-model',
+    'measure-with-layer',
     'adjust-border',
     'adjust-background-color',
     'adjust-gradient',
@@ -1897,15 +2074,20 @@ export function createSelectionToolbar(
     'adjust-min-height',
     'adjust-max-width',
     'adjust-font-size',
+    'adjust-typeface',
     'adjust-text-spacing',
     'adjust-text-wrap',
     'adjust-grid-flow',
     'adjust-overflow',
     'adjust-sticky',
+    'adjust-stacking',
+    'adjust-position',
+    'adjust-anchor-spacing',
     'adjust-text-alignment',
     'adjust-text-color',
     'paste-layer-from-clipboard',
     'open-component-properties',
+    'edit-component-classes',
     'show-anchor-references',
     'rename-layer',
     'update-table-of-contents',
@@ -1924,6 +2106,7 @@ export function createSelectionToolbar(
     'reorder-album-photos',
     'add-album-photos',
     'adjust-album-layout',
+    'quick-insert-block',
     'insert-image-here',
     'group-components',
     'ungroup-components',
@@ -1947,6 +2130,7 @@ export function createSelectionToolbar(
   let pinFeedback: { pinned: boolean; name: string; sessionOnly: boolean } | undefined
   let reorderedCommands = false
   let matchingActions: HTMLButtonElement[] | undefined
+  let lastCondensedLayout: Exclude<ToolbarActionLayout, 'all'> = 'adaptive'
   function usesEnglish(): boolean {
     return /^en(?:-|$)/i.test(
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang,
@@ -1963,6 +2147,27 @@ export function createSelectionToolbar(
     more.setAttribute('aria-label', more.title)
     more.setAttribute('aria-expanded', String(expanded))
   }
+  function labelLayoutToggle(condensed: boolean) {
+    const english = usesEnglish()
+    const label = uiText(
+      i18n,
+      'canvas.simplify_actions',
+      english ? 'Simplify component toolbar' : '精簡元件工具列',
+    )
+    const pressed = String(condensed)
+    const title = condensed
+      ? uiText(i18n, 'canvas.expand_actions', english ? 'Show full toolbar' : '顯示完整工具列')
+      : label
+    if (layoutToggle.getAttribute('aria-label') !== label)
+      layoutToggle.setAttribute('aria-label', label)
+    if (layoutToggle.getAttribute('aria-pressed') !== pressed)
+      layoutToggle.setAttribute('aria-pressed', pressed)
+    if (layoutToggle.title !== title) layoutToggle.title = title
+  }
+  layoutToggle.addEventListener('click', () => {
+    if (!actionLayout || layoutToggle.closest('[hidden],[inert]')) return
+    actionLayout.set(actionLayout.get() === 'all' ? lastCondensedLayout : 'all')
+  })
   function orderCommands(
     row: readonly HTMLButtonElement[],
     firstButtons: readonly HTMLButtonElement[],
@@ -2017,10 +2222,14 @@ export function createSelectionToolbar(
     if (width <= 0 || (width === lastWidth && !force && !modeChanged)) return
     lastWidth = width
     const active = doc.activeElement
-    const focused = !compact && !!actionLayout && actionLayout.get() === 'focused'
+    const preferredLayout = actionLayout ? actionLayout.get() : 'all'
+    if (preferredLayout !== 'all') lastCondensedLayout = preferredLayout
+    const adaptive = !compact && preferredLayout === 'adaptive'
+    const focused = !compact && preferredLayout !== 'all'
     const usesOverflow = compact || focused
     findActions.hidden = compact
     bar.toggleAttribute('data-focused-actions', focused)
+    bar.toggleAttribute('data-adaptive-actions', adaptive)
     bar.toggleAttribute('data-canvas-priority', priority)
     const parentMoved = selectParent.parentElement !== (compact ? commandGroup : identity)
     if (parentMoved) {
@@ -2029,20 +2238,32 @@ export function createSelectionToolbar(
     }
     if (!compact && pinTrigger.parentElement !== identity) identity.append(pinTrigger)
     pinTrigger.hidden = compact && !expanded
-    if (
-      !usesOverflow &&
-      more.hidden &&
-      !parentMoved &&
-      !actionPins?.hasPins() &&
-      !reorderedCommands
-    )
-      return
-    const targetWidth = priority || coarse?.matches ? touchActionSize : pointerActionSize
     const commandButtons = buttons.filter((button) => button.parentElement === commandGroup)
     const row = commandButtons.filter((button) => !button.hidden)
+    const adaptiveCapacity = Math.floor(
+      (width + compactCommandGap) / (adaptiveActionWidth + compactCommandGap),
+    )
+    const layoutHidden = compact || (!focused && row.length <= adaptiveCapacity)
+    const layoutVisibilityChanged = layoutToggle.hidden !== layoutHidden
+    layoutToggle.hidden = layoutHidden
+    labelLayoutToggle(focused)
+    if (adaptive) bar.style.setProperty('--selection-adaptive-slots', String(adaptiveCapacity))
+    else bar.style.removeProperty('--selection-adaptive-slots')
+    const targetWidth = priority || coarse?.matches ? touchActionSize : pointerActionSize
     const pinned = pinOrder()
       .map((id) => actionButtons.get(id)!)
       .filter((button) => row.includes(button) && !button.disabled)
+    const kind =
+      target?.localName === 'img'
+        ? 'image'
+        : !editButton.hidden || !actionButtons.get('adjust-font-size')!.hidden
+          ? 'text'
+          : 'container'
+    const shortcuts = usesOverflow
+      ? []
+      : [...contextualActions[kind], ...contextualActions.common]
+          .map((id) => actionButtons.get(id)!)
+          .filter((button) => row.includes(button) && !button.disabled && !pinned.includes(button))
     const captionSpace =
       row.filter((button) => captionedShortcuts.has(button)).length *
       (compactCaptionWidth - targetWidth)
@@ -2053,13 +2274,15 @@ export function createSelectionToolbar(
       ? width <= 420
         ? 1
         : 2
-      : focused
-        ? Math.min(focusedActionSlots, naturalCapacity)
-        : naturalCapacity
+      : adaptive
+        ? adaptiveCapacity
+        : focused
+          ? Math.min(focusedActionSlots, naturalCapacity)
+          : naturalCapacity
     const count = usesOverflow && row.length > capacity ? row.length - capacity + 1 : 0
-    const overflowOrder = [
-      ...new Set([...secondary.filter((button) => row.includes(button)), ...[...row].reverse()]),
-    ]
+    const overflowOrder = count
+      ? [...new Set([...secondary.filter((button) => row.includes(button)), ...[...row].reverse()])]
+      : []
     if (count) {
       const image = target?.localName === 'img'
       function rank(button: HTMLButtonElement) {
@@ -2116,7 +2339,8 @@ export function createSelectionToolbar(
               !button.disabled,
           )
       : []
-    orderCommands(commandButtons, expanded ? (recent ? recentButtons : []) : pinned)
+    const first = expanded ? (recent ? recentButtons : []) : [...pinned, ...shortcuts]
+    orderCommands(commandButtons, first)
     if (expanded) {
       const enabledCategories = new Set<string>()
       actions.forEach((action, index) => {
@@ -2188,9 +2412,17 @@ export function createSelectionToolbar(
           (matchingActions ? !matchingActions.includes(button) : expanded !== extra.has(button)),
       )
     }
+    actionRows?.update(
+      usesOverflow ? undefined : (engine.getSelection() ?? undefined),
+      width,
+      usesOverflow ? [] : [...first, ...row.filter((button) => !first.includes(button))],
+      !!coarse?.matches,
+    )
     updateTabStop()
     if (findActions.hidden) actionPalette?.close()
-    if (!expanded && (active === actionSearch || active === actionCategory)) {
+    if (layoutVisibilityChanged && active === layoutToggle && layoutHidden && !findActions.hidden) {
+      findActions.focus({ preventScroll: true })
+    } else if (!expanded && (active === actionSearch || active === actionCategory)) {
       ;(more.hidden ? (controls.find(available) ?? bar) : more).focus({ preventScroll: true })
     } else {
       const activeButton = controls.find((button) => button === active)
@@ -2257,7 +2489,12 @@ export function createSelectionToolbar(
     )
   }
   function available(button: HTMLButtonElement): boolean {
-    return !button.disabled && !button.hidden && !button.hasAttribute('data-overflow-hidden')
+    return (
+      !button.disabled &&
+      !button.hidden &&
+      !button.hasAttribute('data-overflow-hidden') &&
+      !button.hasAttribute('data-row-filtered')
+    )
   }
   function updateMoveHandle(id: string | null): void {
     moveHandle.hidden = !touchInput?.matches || !id || !editing.canDrag(id) || !canMoveSelection()
@@ -2274,10 +2511,36 @@ export function createSelectionToolbar(
   bar.addEventListener('focusin', (event) => {
     if (controls.some((button) => button === event.target)) {
       for (const button of controls) button.tabIndex = button === event.target ? 0 : -1
+      if (event.target instanceof HTMLButtonElement && event.target.parentElement === commandGroup)
+        actionRows?.reveal(event.target)
     }
   })
+  function quickInsertKey(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey)
+      return
+    const command = registry.get('quick-insert-block')
+    const ctx = context()
+    if (!command || command.when?.(ctx) === false || registry.match(event, ctx)) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (!event.repeat) void registry.run(command.id, ctx).catch(showCommandError)
+  }
+
   bar.addEventListener('keydown', (event) => {
     if (event.isComposing || event.keyCode === 229) return
+    if (
+      event.key === '/' &&
+      !expanded &&
+      (event.target === bar || event.target instanceof HTMLButtonElement)
+    ) {
+      quickInsertKey(event)
+      return
+    }
+    if (actionRows?.navigate(event)) {
+      event.preventDefault()
+      event.stopPropagation()
+      return
+    }
     if (expanded && event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
@@ -2837,6 +3100,7 @@ export function createSelectionToolbar(
         `canvas.action_category_${option.value}`,
         english ? labels.en : labels.zh,
       )
+    actionRows?.translate()
     const locateText = uiText(i18n, 'canvas.locate_selection', '在畫布定位')
     locate.title = locateText
     locate.setAttribute('aria-label', locateText)
@@ -2857,6 +3121,10 @@ export function createSelectionToolbar(
           : uiText(i18n, action.key, fallback)
       const button = buttons[index]!
       labelAction(button, action.id === 'replace-image' ? imageCaption() : caption)
+      if (action.id === 'quick-insert-block') button.title = caption + ' (/)'
+      const short = rowLabels[action.id]
+      if (dock && short)
+        button.dataset.rowLabel = uiText(i18n, 'canvas.row.' + action.id, short[english ? 1 : 0])
       if (dock && 'compactCaption' in action) {
         const { key, en, zh } = action.compactCaption
         button.querySelector('span')!.textContent = uiText(i18n, key, english ? en : zh)
@@ -2884,7 +3152,7 @@ export function createSelectionToolbar(
         }
       }
     })
-    if (expanded) updateOverflow(true)
+    if (expanded || (target && !bar.hidden)) updateOverflow(true)
   }
   translate()
   const onPointerCapabilityChange = () => {
@@ -2918,10 +3186,13 @@ export function createSelectionToolbar(
     setParagraphJoin: (available: boolean) => editControls?.setParagraphJoin(available),
     setAdjacentText: (labels: AdjacentTextLabels) => editControls?.setAdjacentText(labels),
     setTextLink: (available: boolean) => editControls?.setTextLink(available),
-    setTextMarks: (states: InlineTextMarkStates) => editControls?.setTextMarks(states),
+    setTextMarks: (states: InlineTextMarkStates, selection?: TextSelection) =>
+      editControls?.setTextMarks(states, selection),
     showCommandError,
     setComposing: (composing: boolean) => editControls?.setComposing(composing),
     hasEditingFocus: () => editControls?.hasFocus() ?? false,
+    focusQuickFormat: () => editControls?.focusQuickFormat() ?? false,
+    quickFormatSelection: () => editControls?.quickSelection(),
     isTextFormatExpanded: () => editControls?.isFormatExpanded() ?? false,
     setTextFormatExpanded: (expanded: boolean) => editControls?.setFormatExpanded(expanded),
     focusEditingAction: () => editControls?.focus() ?? false,
@@ -2934,6 +3205,7 @@ export function createSelectionToolbar(
       position()
       const button = buttons[actions.findIndex((action) => action.id === id)]!
       if (!bar.hidden && !bar.closest('[inert]')) {
+        actionRows?.include(button)
         const trigger = available(button) ? button : more.hidden ? bar : more
         trigger.focus({ preventScroll: true })
       }
@@ -2978,6 +3250,7 @@ export function createSelectionToolbar(
     },
     revealSelection,
     renameSelection,
+    quickInsertKey,
     cancelInsertAfter,
     openInsertPicker,
     closeStructureDialog: () => closeStructureDialog?.(),
@@ -2989,8 +3262,9 @@ export function createSelectionToolbar(
     moveSelection,
     canEditSelectionVisibility: () => !!visibilitySelection(),
     editSelectionVisibility,
-    replaceImage() {
+    replaceImage(source?: 'default' | ImageSourceDevice) {
       position()
+      if (source && (responsiveImageDevice ?? 'default') !== source) return
       imageButton.click()
     },
     trackImagePicker(close: () => void) {
@@ -3206,6 +3480,7 @@ export function createSelectionToolbar(
         }
         if (
           action.id === 'add-album-photos' ||
+          action.id === 'quick-insert-block' ||
           action.id === 'insert-image-here' ||
           action.id === 'edit-data-table' ||
           action.id === 'update-table-of-contents' ||
@@ -3215,7 +3490,9 @@ export function createSelectionToolbar(
           action.id === 'copy-layer-to-clipboard' ||
           action.id === 'paste-layer-from-clipboard' ||
           action.id === 'open-component-properties' ||
+          action.id === 'edit-component-classes' ||
           action.id === 'inspect-box-model' ||
+          action.id === 'measure-with-layer' ||
           action.id === 'reveal-layer' ||
           action.id === 'search-within-container'
         ) {

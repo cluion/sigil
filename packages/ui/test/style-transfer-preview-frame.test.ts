@@ -97,7 +97,11 @@ it('previews exactly the one-step style edit, without changing the model, live c
   expect(ready).toHaveBeenCalledOnce()
   expect(preview.frame.style.width).toBe('437px')
   expect(copiedControl.value).toBe('Unsubmitted')
-  expect(copiedControl.disabled).toBe(true)
+  expect(copiedControl.disabled).toBe(input.disabled)
+  expect(copiedControl.tabIndex).toBe(-1)
+  expect(
+    copiedControl.dispatchEvent(new Event('beforeinput', { bubbles: true, cancelable: true })),
+  ).toBe(false)
   expect(selected.style.color).toBe('navy')
   expect(selected.style.getPropertyPriority('color')).toBe('important')
   expect(selected.style.fontWeight).toBe('600')

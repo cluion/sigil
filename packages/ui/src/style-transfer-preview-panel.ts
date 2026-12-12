@@ -26,6 +26,10 @@ export const previewCaptions = {
   overlay_compact: ['疊圖', 'Overlay'],
   overlay_position: ['疊圖分隔位置', 'Overlay divider position'],
   overlay_value: ['套用前 {before}%，套用後 {after}%', '{before}% before, {after}% after'],
+  overlay_reference_value: [
+    '{reference} {before}%，{candidate} {after}%',
+    '{reference} {before}%, {candidate} {after}%',
+  ],
   overlay_scroll_edge: ['其中一側已到捲動邊界。', 'One preview has reached its scroll limit.'],
   sync_scroll: ['同步捲動', 'Sync scrolling'],
   size_unavailable: ['無可量測尺寸', 'Size unavailable'],
@@ -80,6 +84,12 @@ export const styleChangesPreviewStyles = `
 .sigil-style-preview-overlay-controls:not([hidden]) {display:grid;flex:none;align-items:center;
   grid-template-columns:auto minmax(36px,1fr) auto;gap:8px;padding:0 12px;direction:ltr;color:var(--st-text);}
 .sigil-style-preview-overlay-controls span {font-weight:600;}
+.sigil-style-target-preview[data-reference-comparison] .sigil-style-preview-overlay-controls {
+  grid-template-columns:minmax(0,1fr) minmax(36px,2fr) minmax(0,1fr);
+}
+.sigil-style-target-preview[data-reference-comparison] :is(.sigil-style-preview-pane-label,.sigil-style-preview-overlay-controls span) {
+  overflow-wrap:anywhere;
+}
 .sigil-style-preview-overlay-controls input {min-inline-size:0;inline-size:100%;min-block-size:44px;margin:0;accent-color:var(--st-accent);}
 .sigil-style-preview-overlay-status {position:absolute;z-index:3;inset:auto 4px 4px auto;
   max-inline-size:calc(100% - 8px);margin:0;padding:4px 8px;border-radius:4px;
@@ -148,6 +158,7 @@ interface PanelOptions extends Omit<FrameOptions, 'title' | 'unavailableLabel' |
   initialPreviewDevice?: FrameOptions['device']
   initialView?: StylePreviewView
   comparisonProperties?: readonly string[]
+  referenceChanges?: NonNullable<FrameOptions['changes']>
   widthControl?: {
     mount: HTMLElement
     i18n?: I18n
@@ -175,8 +186,12 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   }
   const before = button(compare)
   const after = button(compare)
+  const referenceChanges = opts.referenceChanges
+  before.hidden = after.hidden = !!referenceChanges
+  mount.toggleAttribute('data-reference-comparison', !!referenceChanges)
   const comparisonProperties = opts.comparisonProperties
   const compareBoth =
+    referenceChanges ||
     comparisonProperties ||
     opts.draftVisibility ||
     opts.draftClasses?.size ||
@@ -317,22 +332,25 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   let measuring: { id: string; stopBefore?: () => void; stopAfter?: () => void } | undefined
   let reading: { text: StylePreviewText; path: string } | undefined
   // Keep the draft on its authored device layer when the preview changes.
-  const styleLayers =
-    opts.styleLayers ??
-    (opts.previewDeviceLabel && opts.changes
-      ? new Map(
-          [...opts.changes].map(([id, style]) => [
-            id,
-            opts.device === 'desktop' ? { style } : { responsiveStyles: { [opts.device]: style } },
-          ]),
-        )
-      : undefined)
+  function deviceLayers(changes: FrameOptions['changes']): FrameOptions['styleLayers'] {
+    if (!opts.previewDeviceLabel || !changes) return
+    return new Map(
+      [...changes].map(([id, style]) => [
+        id,
+        opts.device === 'desktop' ? { style } : { responsiveStyles: { [opts.device]: style } },
+      ]),
+    )
+  }
+  const styleLayers = opts.styleLayers ?? deviceLayers(opts.changes)
+  const referenceLayers = deviceLayers(referenceChanges)
   function makePreview(host: HTMLElement, side: PreviewSide, onReady: () => void) {
+    const reference = side === 'before' ? referenceChanges : undefined
     const frame = createStyleChangesPreviewFrame(host, {
       ...opts,
       device: displayDevice,
       viewportWidth: viewportWidth(displayDevice),
-      styleLayers,
+      changes: reference ?? opts.changes,
+      styleLayers: reference ? referenceLayers : styleLayers,
       // Build the baseline without requesting the replacement in its frame.
       initialDraftActive: opts.draftImageSources?.size
         ? side === 'after' && showingAfter
@@ -367,6 +385,23 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     locate()
     opts.onViewportChange?.(preview.frame)
   })
+  const win = doc.defaultView
+  let measuredWidth: number | undefined
+  let visibilityRequest: number | undefined
+  const viewportResize =
+    opts.widthControl &&
+    win?.ResizeObserver &&
+    new win.ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width === measuredWidth) return
+      measuredWidth = entry.contentRect.width
+      // The nested document may apply media queries after the parent sets the iframe width.
+      if (!ready || visibilityRequest !== undefined) return
+      visibilityRequest = win.requestAnimationFrame(() => {
+        visibilityRequest = undefined
+        locate(true)
+      })
+    })
+  viewportResize?.observe(preview.frame)
 
   const jump = createStylePreviewJump(viewport, jumpTrigger, opts.text, (nextIndex) => {
     reading = undefined
@@ -578,12 +613,19 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     const percent = divider.valueAsNumber
     panes?.style.setProperty('--st-overlay-reveal', percent + '%')
     panes?.toggleAttribute('data-overlay-end', percent === 0 || percent === 100)
+    const values: Record<string, string> = { before: String(percent), after: String(100 - percent) }
+    if (referenceChanges) {
+      values.reference = opts.text('before')
+      values.candidate = opts.text('after')
+    }
     divider.setAttribute(
       'aria-valuetext',
       opts
-        .text('overlay_value')
-        .replace('{before}', String(percent))
-        .replace('{after}', String(100 - percent)),
+        .text(referenceChanges ? 'overlay_reference_value' : 'overlay_value')
+        .replace(
+          /\{(before|after|reference|candidate)\}/g,
+          (full, key: string) => values[key] ?? full,
+        ),
     )
   }
   function keepLinkedReading(update: () => void) {
@@ -657,7 +699,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     }
     comparison = { original, frame, ready: false }
     overlay = withOverlay
-    frame.setAfter(false)
+    frame.setAfter(!!referenceChanges)
     if (actualSize) frame.setFit(false)
     preview.setAfter(true)
     refreshMode()
@@ -666,6 +708,7 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
     locate()
   }
   function switchView(nextAfter: boolean) {
+    if (referenceChanges) return
     const comparing = !!comparison
     if (!comparing && showingAfter === nextAfter) return
     const target = targets[index]
@@ -684,8 +727,9 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   after.addEventListener('click', () => switchView(true))
   compareBoth?.addEventListener('click', (event) => {
     if (overlay) setOverlay(false)
-    else if (comparison) switchView(showingAfter)
-    else {
+    else if (comparison) {
+      if (!referenceChanges) switchView(showingAfter)
+    } else {
       startComparison()
       if (panes?.hasAttribute('data-comparing') && event.detail > 0)
         revealStylePreviewViewport(viewport)
@@ -804,7 +848,8 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
   if (!showingAfter) preview.setAfter(false)
   if (actualSize) preview.setFit(false)
   translate(targets)
-  if (opts.initialView?.comparing) startComparison(opts.initialView.overlayPercent !== undefined)
+  if (referenceChanges || opts.initialView?.comparing)
+    startComparison(opts.initialView?.overlayPercent !== undefined)
   return {
     translate,
     frame: preview.frame,
@@ -841,10 +886,13 @@ export function createStyleChangesPreviewPanel(mount: HTMLElement, opts: PanelOp
       ).focus({
         preventScroll: true,
       }),
-    firstControl: before,
+    firstControl: referenceChanges ? compareBoth! : before,
     destroy() {
       if (overlayRequest !== undefined) doc.defaultView?.cancelAnimationFrame(overlayRequest)
+      viewportResize?.disconnect()
+      if (visibilityRequest !== undefined) win?.cancelAnimationFrame(visibilityRequest)
       widthControl?.destroy()
+      mount.removeAttribute('data-reference-comparison')
       mount.removeEventListener('keydown', dismissDifferences)
       jump.destroy()
       stopComparison()

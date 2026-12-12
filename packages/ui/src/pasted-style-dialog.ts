@@ -109,6 +109,10 @@ const labels = {
     '頁面已更新。請按「核對宣告」重新確認。',
     'The page changed. Review the declarations again.',
   ],
+  staleComparison: [
+    '頁面已更新。請重新開啟比較再編輯宣告。',
+    'The page changed. Reopen the comparison before editing this declaration.',
+  ],
   unavailable: ['目前無法編輯此元件。', 'This component cannot be edited right now.'],
   previewFailed: ['目前無法顯示預覽。', 'Could not open the preview.'],
   applyFailed: [
@@ -212,10 +216,13 @@ export function openPastedStyleDialog(options: {
   canvasFrame?: HTMLIFrameElement
   canvasDevice?: ResponsiveDevice
   initialPreviewDevice?: ResponsiveDevice
+  previewSize?: { width: number; height?: number }
   comparisonProperty?: string
   i18n?: I18n
   property?: string
   createOverride?: boolean
+  expectedRoot?: ComponentNode
+  isTargetActive?(): boolean
   fallbackFocus?(): HTMLElement | undefined
   accepts?(property: string, value: string): boolean
   onClose?(applied: boolean): void
@@ -226,13 +233,19 @@ export function openPastedStyleDialog(options: {
   const mount = trigger.closest('.sigil-app,.sigil-sdk') ?? doc.body
   const rootId = engine.getTree().id
   function target(root = engine.getTree()) {
-    if (signal.aborted || root.id !== rootId || engine.getSelection() !== nodeId) return
+    if (
+      signal.aborted ||
+      root.id !== rootId ||
+      !(options.isTargetActive?.() ?? engine.getSelection() === nodeId)
+    )
+      return
     const path = findComponentPath(root, nodeId)
     if (!path.some((node) => node.locked)) return path.at(-1)
   }
   const initial = target()
   if (
     !initial ||
+    (options.expectedRoot && options.expectedRoot !== engine.getTree()) ||
     !trigger.isConnected ||
     trigger.closest('[hidden],[inert]') ||
     mount.querySelector('.sigil-css-paste-dialog[open]')
@@ -640,6 +653,7 @@ export function openPastedStyleDialog(options: {
 
   function blocked(node: ComponentNode | undefined, fallback: ReturnType<typeof inherited>) {
     if (!node) return 'unavailable'
+    if (options.expectedRoot && options.expectedRoot !== engine.getTree()) return 'staleComparison'
     if (!property) return
     const stored = ownDeviceStyle(node, device)?.[property]
     if (creating) return stored ? 'overrideExists' : fallback ? undefined : 'inheritedRemoved'
@@ -800,7 +814,9 @@ export function openPastedStyleDialog(options: {
     const { style, responsiveStyles } =
       property && !creating ? layerPatch(staged.expected) : staged.update
     const canvasDevice = options.canvasDevice ?? device
-    const canvasWidth = canvasFrame.contentWindow?.innerWidth || canvasFrame.clientWidth
+    const canvasWidth =
+      options.previewSize?.width ??
+      (canvasFrame.contentWindow?.innerWidth || canvasFrame.clientWidth)
     const viewportWidth =
       canvasWidth > 0 && deviceForViewportWidth(canvasWidth) === canvasDevice
         ? canvasWidth
@@ -816,6 +832,7 @@ export function openPastedStyleDialog(options: {
         stylesheets: engine.toJSON().stylesheets,
         device: canvasDevice,
         viewportWidth,
+        viewportHeight: options.previewSize?.height,
         initialPreviewDevice: options.initialPreviewDevice ?? device,
         initialView: previewView,
         previewDeviceLabel: (item) => deviceLabel(item, i18n),

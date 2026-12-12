@@ -28,6 +28,95 @@ async function openStyleCommand(page: Page, locale: 'zh' | 'en', touch = false):
   await expect(palette).toBeHidden()
 }
 
+test('Studio 由內容搜尋指令定位圖片替代文字，仍可在原欄位編輯並復原', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1360, height: 820 })
+  const errors = await prepareDemo(page)
+  await page.route('**/finder-photo.svg', (route) =>
+    route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><path fill="#4f46e5" d="M0 0h60v40H0z"/></svg>',
+    }),
+  )
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'sigil-demo-activity-v1',
+      JSON.stringify({
+        version: 1,
+        root: {
+          id: 'page',
+          type: 'section',
+          children: [
+            {
+              id: 'finder-photo',
+              name: '工作坊封面',
+              type: 'image',
+              attributes: { src: '/finder-photo.svg', alt: '工作坊現場' },
+            },
+          ],
+        },
+      }),
+    )
+  })
+  await page.goto('/activity/')
+  const commandButton = page.getByRole('button', { name: '搜尋指令', exact: true })
+  const palette = page.getByRole('dialog', { name: '指令面板', exact: true })
+  const commandQuery = palette.getByRole('combobox', { name: '搜尋指令', exact: true })
+  const command = palette.getByRole('option', { name: '尋找內容設定', exact: true })
+  const openCommandSearch = async () => {
+    await commandButton.press('Enter')
+    await commandQuery.fill('Find content settings')
+  }
+  await openCommandSearch()
+  await expect(command).toBeDisabled()
+  await expect(command).toHaveAccessibleDescription('先在畫布或圖層選取元件。')
+  await commandQuery.press('Escape')
+  await page.getByRole('treeitem', { name: '工作坊封面', exact: true }).press('Enter')
+  const panel = page.locator('.sigil-inspector')
+  const finder = panel.locator('.sigil-content-field-finder')
+  const trigger = finder.locator('summary')
+  const query = finder.getByRole('searchbox', { name: '尋找內容設定' })
+  const apply = finder.getByRole('button', { name: '定位「替代文字」', exact: true })
+  const alt = panel.getByRole('textbox', { name: '替代文字', exact: true })
+  const undo = page.getByRole('button', { name: '復原', exact: true })
+  await panel.getByRole('tab', { name: '樣式', exact: true }).press('Enter')
+  await openCommandSearch()
+  await expect(command).toBeEnabled()
+  await commandQuery.press('Enter')
+  await expect(palette).toBeHidden()
+  await expect(panel.getByRole('tab', { name: '內容', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  )
+  await expect(query).toBeFocused()
+  await query.fill('不存在的欄位')
+  await expect(finder.getByRole('status')).toHaveText('找不到符合的內容設定。')
+  await query.press('Escape')
+  await expect(trigger).toBeFocused()
+  await expect(query).toBeHidden()
+  await trigger.press('Enter')
+  await query.fill('替代')
+  await query.press('ArrowDown')
+  await expect(apply).toBeFocused()
+  if (info.project.name === 'chromium')
+    await page.screenshot({
+      path: info.outputPath('content-field-finder-alt.png'),
+      animations: 'disabled',
+    })
+  await apply.press('Enter')
+  await expect(alt).toBeFocused()
+  await expect(query).toBeHidden()
+  await expect(alt).toHaveValue('工作坊現場')
+  await expect(undo).toBeDisabled()
+  await alt.fill('參加者排列版畫紙張')
+  const image = page
+    .frameLocator('.sigil-canvas-iframe')
+    .locator('img[data-sigil-id="finder-photo"]')
+  await expect(image).toHaveAttribute('alt', '參加者排列版畫紙張')
+  await undo.click()
+  await expect(image).toHaveAttribute('alt', '工作坊現場')
+  expect(errors).toEqual([])
+})
+
 test('Studio 由指令搜尋重用其他元件的最近樣式欄位', async ({ page }, info) => {
   const errors = await prepareDemo(page)
   await page.goto('/activity/')
@@ -281,6 +370,66 @@ test('Studio 從搜尋、釘選與最近定位核對手機樣式值及來源', a
   expect(errors).toEqual([])
 })
 
+test('Studio 可依樣式值及來源找到欄位，編輯後更新相符結果', async ({ page }) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilApp }).__sigil
+    engine.insert(engine.getTree().id, {
+      id: 'find-by-style-value',
+      type: 'text',
+      tagName: 'h2',
+      name: '搜尋值測試',
+      content: '搜尋值測試',
+      responsiveStyles: {
+        tablet: { 'font-size': '24px' },
+        mobile: { 'border-radius': '124px', 'background-color': '#abc123' },
+      },
+    })
+  })
+  await page.getByRole('treeitem', { name: '搜尋值測試', exact: true }).press('Enter')
+  await page.getByRole('button', { name: '手機', exact: true }).press('Enter')
+  await openStyleCommand(page, 'zh')
+
+  const panel = page.locator('.sigil-inspector')
+  const search = panel.getByRole('searchbox', { name: '尋找樣式欄位' })
+  const source = panel.getByRole('combobox', { name: '樣式來源' })
+  const results = panel.locator('.sigil-style-search > .sigil-style-search-results')
+  const size = results.getByRole('button', { name: /字級.*font-size/ })
+  const radius = results.getByRole('button', { name: /圓角.*border-radius/ })
+
+  await search.fill('#ABC')
+  await expect(
+    results.getByRole('button', { name: /背景顏色.*background-color/ }),
+  ).toHaveAccessibleDescription('#abc123 · 手機 覆寫')
+  await search.fill('24px')
+  await expect(radius).toHaveAccessibleDescription('124px · 手機 覆寫')
+  await search.press('ArrowDown')
+  await expect(size).toBeFocused()
+  await search.fill('=24px')
+  await expect(radius).toHaveCount(0)
+  await source.selectOption('current')
+  await expect(size).toHaveCount(0)
+  await source.selectOption('inherited')
+  await expect(size).toHaveAccessibleDescription('24px · 繼承 平板')
+  await panel.getByRole('checkbox', { name: '跨元件保留搜尋' }).press('Space')
+  await size.press('Enter')
+  const field = panel.getByLabel('字級', { exact: true })
+  await expect(field).toBeFocused()
+  await field.fill('28px')
+  await field.press('Enter')
+  const heading = page
+    .frameLocator('.sigil-canvas-iframe')
+    .getByRole('heading', { name: '搜尋值測試' })
+  await expect(heading).toHaveCSS('font-size', '28px')
+  await expect(search).toHaveValue('=24px')
+  await expect(size).toHaveCount(0)
+  await page.getByRole('button', { name: '復原', exact: true }).press('Enter')
+  await expect(heading).toHaveCSS('font-size', '24px')
+  await expect(size).toHaveAccessibleDescription('24px · 繼承 平板')
+  expect(errors).toEqual([])
+})
+
 test('Studio 鍵盤搜尋文字及外觀欄位，手機圓角可編輯和復原', async ({ page }, info) => {
   const errors = await prepareDemo(page)
   await page.goto('/activity/')
@@ -360,6 +509,34 @@ async function selectActivityTitle(page: Page, touch: boolean): Promise<void> {
 
 test.describe('320px 觸控', () => {
   test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('SDK 觸控可依樣式值搜尋並開啟目前裝置的欄位', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections')
+    const panel = page.locator('.sigil-sdk-settings')
+    const devices = page.getByRole('group', { name: 'Canvas controls' })
+    await panel.getByRole('treeitem', { name: 'Workshop agenda', exact: true }).tap()
+    await devices.getByRole('button', { name: 'Tablet', exact: true }).tap()
+    const search = panel.getByRole('searchbox', { name: 'Find style fields' })
+    const size = panel.getByRole('button', { name: /Font size.*font-size/ })
+    await search.fill('=24px')
+    await expect(size).toHaveAccessibleDescription('24px · Tablet Override')
+    await devices.getByRole('button', { name: 'Mobile', exact: true }).tap()
+    await expect(search).toHaveValue('=24px')
+    await expect(size).toHaveCount(0)
+    await search.fill('=16px')
+    await expect(size).toHaveAccessibleDescription('16px · Mobile Override')
+    if (info.project.name === 'chromium')
+      await panel.locator('.sigil-style-search').screenshot({
+        path: info.outputPath('style-value-search-320.png'),
+        animations: 'disabled',
+      })
+    await size.tap()
+    await expect(panel.getByLabel('Font size', { exact: true })).toBeFocused()
+    await expect(search).toHaveValue('')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320)
+    expect(errors).toEqual([])
+  })
 
   test('SDK 觸控切換元件時沿用樣式搜尋，並依裝置重算來源', async ({ page }, info) => {
     const errors = await prepareDemo(page)

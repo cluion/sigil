@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page, type TestInfo } from '@playwright/test'
 import { readFile } from 'node:fs/promises'
-import type { ComponentNode, SigilDoc } from '@cluion/sigil-core'
+import type { ComponentNode, HistoryEngine, SigilDoc } from '@cluion/sigil-core'
+import type { SigilEditor } from '@cluion/sigil'
 import { prepareDemo } from './demo-fixture'
 
 // Inspect the sandboxed preview through its parent document.
@@ -327,6 +328,189 @@ async function saveSdkPreset(panel: Locator, name: string) {
   await panel.getByRole('textbox', { name: 'Preset name', exact: true }).fill(name)
   await button(panel, 'Save preset').press('Enter')
 }
+
+test('SDK 更新預設時會重新核對另一個分頁的新版本', async ({ page }) => {
+  const other = await page.context().newPage()
+  const errors = await Promise.all([prepareDemo(page), prepareDemo(other)])
+  try {
+    const [first, second] = await Promise.all([prepareSdkLibrary(page), prepareSdkLibrary(other)])
+    await saveSdkPreset(first, 'Workshop card')
+    const library = (scope: Locator) => scope.locator('.sigil-preset-library')
+    const choose = (scope: Locator) =>
+      library(scope).getByRole('combobox', { name: 'Saved presets' })
+    for (const scope of [first, second]) {
+      await expect(choose(scope).locator('option:checked')).toHaveText('Workshop card')
+    }
+    await button(first, 'Pin preset').press('Enter')
+    await expect(button(second, 'Load “Workshop card”')).toBeEnabled()
+    for (const [tab, scope, size] of [
+      [page, first, '38px'],
+      [other, second, '42px'],
+    ] as const) {
+      await tab.evaluate((size) => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('heading', { style: { 'font-size': size } })
+      }, size)
+      await button(scope, 'Copy styles').press('Enter')
+      await openLibrary(tab, 'Style presets')
+      await button(scope, 'Update preset').press('Enter')
+      await expect(library(scope).locator('.sigil-preset-update-versions dd')).toHaveText([
+        '32px',
+        size,
+      ])
+    }
+    await button(second, 'Save update').press('Enter')
+    await expect(
+      library(second).getByText('Updated “Workshop card”.', { exact: true }),
+    ).toBeVisible()
+    await expect(
+      library(first).getByText(/This preset changed\. Review the latest version/),
+    ).toBeVisible()
+    await expect(button(first, 'Save update')).toBeHidden()
+    await expect(choose(first).locator('option:checked')).toHaveText('Workshop card')
+    await expect(button(first, 'Load “Workshop card”')).toBeEnabled()
+    await button(first, 'Update preset').press('Enter')
+    await expect(library(first).locator('.sigil-preset-update-versions dd')).toHaveText([
+      '42px',
+      '38px',
+    ])
+    await button(first, 'Cancel').press('Enter')
+    await expect(button(first, 'Update preset')).toBeFocused()
+    const id = await choose(first).inputValue()
+    await button(first, 'Update preset').press('Enter')
+    // Simulate a completed write whose cross-tab notification has not arrived.
+    await page.evaluate(async (id) => {
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('sigil-style-presets', 1)
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('presets', 'readwrite')
+          const request = tx.objectStore('presets').openCursor()
+          request.onsuccess = () => {
+            const cursor = request.result
+            if (!cursor) return tx.abort()
+            const value = cursor.value
+            if (value.id !== id) return cursor.continue()
+            cursor.update({ ...value, values: { ...value.values, 'font-size': '44px' } })
+          }
+          tx.oncomplete = () => resolve()
+          tx.onabort = () => reject(tx.error ?? new Error('Test preset no longer exists'))
+        })
+      } finally {
+        db.close()
+      }
+    }, id)
+    await expect(library(first).locator('.sigil-preset-update-versions dd')).toHaveText([
+      '42px',
+      '38px',
+    ])
+    await button(first, 'Save update').press('Enter')
+    await expect(
+      library(first).getByText(/This preset changed\. Review the latest version/),
+    ).toBeVisible()
+    await button(first, 'Update preset').press('Enter')
+    await expect(library(first).locator('.sigil-preset-update-versions dd')).toHaveText([
+      '44px',
+      '38px',
+    ])
+    await button(first, 'Cancel').press('Enter')
+    await expect(frame(page).getByRole('heading', { name: 'Workshop agenda' })).toHaveCSS(
+      'font-size',
+      '38px',
+    )
+    await expect(frame(other).getByRole('heading', { name: 'Workshop agenda' })).toHaveCSS(
+      'font-size',
+      '42px',
+    )
+    expect(errors.flat()).toEqual([])
+  } finally {
+    await other.close()
+  }
+})
+
+test.describe('320px 樣式預設更新', () => {
+  test.use({ viewport: { width: 320, height: 812 }, hasTouch: true })
+
+  test('合併宣告或預覽取代後，可沿用釘選捷徑載入新版', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await openDraft(page, brand)
+    await selectStyle(page, '秋季工作坊', '秋季入場證', true)
+    await button(page, '複製樣式').tap()
+    const range = button(page, '套用範圍')
+    if ((await range.getAttribute('aria-expanded')) === 'false') await range.tap()
+    const declarations = page.locator('.sigil-style-transfer-declarations')
+    await declarations.locator('summary').tap()
+    for (const property of ['color', 'border-radius', 'font-size', 'padding'])
+      await declarations.getByRole('checkbox', { name: property, exact: true }).uncheck()
+    await openLibrary(page)
+    const library = page.locator('.sigil-preset-library')
+    await library.locator('input[type="file"]').setInputFiles({
+      name: 'card.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: 'sigil-style-preset',
+          version: 1,
+          name: presetName,
+          device: 'desktop',
+          values: { 'background-color': '#667777', 'border-radius': '5px', padding: '12px' },
+        }),
+      ),
+    })
+    await button(library, '核對後儲存').tap()
+    const stored = library.getByRole('combobox', { name: '已儲存的預設', exact: true })
+    await expect(stored.locator('option:checked')).toHaveText(presetName)
+    const originalId = await stored.inputValue()
+    await button(library, '釘選預設').tap()
+    await expect(button(library, '取消釘選')).toBeEnabled()
+    await button(library, '更新預設').tap()
+    const mode = library.getByRole('combobox', { name: '更新方式', exact: true })
+    const before = library.locator('.sigil-preset-update-versions details').first()
+    const after = library.locator('.sigil-preset-update-versions details').last()
+    await expect(mode).toBeFocused()
+    await expect(before.locator('dd')).toHaveText(['#667777', '5px', '12px'])
+    await expect(after.locator('dd')).toHaveText(['5px', '12px', '#234e52'])
+    await mode.selectOption('replace')
+    await expect(after.locator('dd')).toHaveText(['#234e52'])
+    await expect(after.locator('summary')).toHaveText('更新後 · 手機')
+    await expect(library.getByText(/移除 2 項/)).toBeVisible()
+    if (info.project.name === 'chromium') {
+      await mode.scrollIntoViewIfNeeded()
+      await page.screenshot({
+        path: info.outputPath('preset-update-review-320.png'),
+        animations: 'disabled',
+      })
+    }
+    await button(library, '取消').tap()
+    await expect(button(library, '更新預設')).toBeFocused()
+    await button(library, '更新預設').tap()
+    await expect(mode).toHaveValue('merge')
+    await expect(before.locator('dd').first()).toHaveText('#667777')
+    await button(library, '儲存更新').tap()
+    await expect(library.getByText(`已更新「${presetName}」。`, { exact: true })).toBeVisible()
+    await expect(stored).toHaveValue(originalId)
+    await expect(button(library, `載入「${presetName}」`)).toBeEnabled()
+    await expect(frame(page).locator('[data-sigil-id="admission"]')).toHaveCSS(
+      'border-radius',
+      '14px',
+    )
+
+    await openDraft(page, spring)
+    await selectStyle(page, '春季工作坊', '上午入場證', true)
+    await openLibrary(page)
+    await button(library, `載入「${presetName}」`).tap()
+    const target = frame(page).locator('[data-sigil-id="admission"]')
+    await expect(target).toHaveCSS('background-color', original)
+    await button(page, '套用樣式').tap()
+    await expect(target).toHaveCSS('background-color', background)
+    await expect(target).toHaveCSS('border-radius', '5px')
+    await expect(target).toHaveCSS('padding-top', '12px')
+    expect(errors).toEqual([])
+  })
+})
 
 test('匯出單一外觀預設，在另一個瀏覽器工作區核對、改名後套用', async ({ page, browser }, info) => {
   await page.setViewportSize({ width: 1420, height: 878 })
@@ -716,6 +900,167 @@ test('瀏覽器拒用資料庫時明示只保留本次，當下仍可使用預�
   expect(errors).toEqual([])
 })
 
+test('SDK 在同一預覽切換候選預設，套用目前選項並保留原本複製的宣告', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  const settings = await prepareSdkLibrary(page)
+  const title = frame(page).getByRole('heading', { name: 'Workshop agenda', exact: true })
+  const before = await title.evaluate((node) => getComputedStyle(node).backgroundColor)
+  const originalColor = await title.evaluate((node) => getComputedStyle(node).color)
+  const engineState = () =>
+    page.evaluate(() => {
+      const { engine } = (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil
+      return { document: engine.toJSON(), history: engine.getHistory().entries.length }
+    })
+  const originalState = await engineState()
+  const library = settings.locator('.sigil-preset-library')
+  const previousCopy = settings.locator('.sigil-style-transfer-source')
+  const previousCopyText = await previousCopy.textContent()
+  const scope = settings.locator('[data-style-transfer="scope"]')
+  if ((await scope.getAttribute('aria-expanded')) === 'false') await scope.press('Enter')
+  const declarations = settings.locator('.sigil-style-transfer-declarations')
+  await declarations.locator('summary').press('Enter')
+  const fontSize = declarations.getByRole('checkbox', { name: 'font-size', exact: true })
+  await fontSize.uncheck()
+  const stored = library.getByRole('combobox', { name: 'Saved presets' })
+  const candidates = [
+    { name: 'Agenda highlight', values: appearance },
+    { name: 'Agenda dusk', values: { 'background-color': '#71464a', 'border-radius': '26px' } },
+    { name: 'Alternate card', values: { 'background-color': '#ffba90' } },
+  ]
+  for (const candidate of candidates) {
+    await library.locator('input[type="file"]').setInputFiles({
+      name: 'style-preset.json',
+      mimeType: 'application/json',
+      buffer: Buffer.from(
+        JSON.stringify({
+          format: 'sigil-style-preset',
+          version: 1,
+          device: 'desktop',
+          ...candidate,
+        }),
+      ),
+    })
+    await button(library, 'Save imported preset').press('Enter')
+    await expect(stored.locator('option:checked')).toHaveText(candidate.name)
+  }
+  const query = library.getByRole('searchbox', { name: 'Search presets', exact: true })
+  await query.fill('agenda')
+  await stored.selectOption({ label: 'Agenda highlight' })
+  const show = button(library, 'Preview preset')
+  await show.press('Enter')
+  const preview = page.getByRole('dialog', { name: 'Preview style application', exact: true })
+  const choose = preview.getByRole('combobox', { name: 'Switch preset', exact: true })
+  const compareWith = preview.getByRole('combobox', { name: 'Compare with', exact: true })
+  await expect(choose.locator('option:checked')).toHaveText(/Agenda highlight/)
+  await expect(choose.getByRole('option')).toHaveCount(2)
+  await expect(compareWith.locator('option:checked')).toHaveText('Current styles')
+  await previewBackground(preview, 'heading').toBe(background)
+  await button(preview, 'Before').press('Enter')
+  await previewBackground(preview, 'heading').toBe(before)
+  await expect(title).toHaveCSS('background-color', before)
+  await preview.locator('.sigil-viewport-width-trigger').press('Enter')
+  const width = page
+    .getByRole('dialog', { name: 'Preview width', exact: true })
+    .getByRole('spinbutton')
+  await width.fill('420')
+  await width.press('Enter')
+  await expect(preview.locator('iframe')).toHaveCSS('width', '420px')
+  await button(preview, 'After').press('Enter')
+  await previewBackground(preview, 'heading').toBe(background)
+  const both = button(preview, 'Compare both')
+  await both.press('Enter')
+  const originalHeading = preview
+    .frameLocator('iframe')
+    .first()
+    .locator('[data-sigil-id="heading"]')
+  const draftHeading = preview.frameLocator('iframe').last().locator('[data-sigil-id="heading"]')
+  await expect(draftHeading).toHaveCSS('background-color', background)
+  await choose.focus()
+  await choose.selectOption({ label: 'Agenda dusk · Desktop' })
+  await expect(choose).toBeFocused()
+  await expect(both).toHaveAttribute('aria-pressed', 'true')
+  await expect(preview.locator('iframe').first()).toHaveCSS('width', '420px')
+  await expect(preview.locator('iframe').last()).toHaveCSS('width', '420px')
+  await expect(preview.getByRole('combobox', { name: 'Preview device' })).toHaveValue('mobile')
+  await expect(originalHeading).toHaveCSS('background-color', before)
+  const dusk = 'rgb(113, 70, 74)'
+  await expect(draftHeading).toHaveCSS('background-color', dusk)
+  await compareWith.selectOption({ label: 'Agenda highlight · Desktop' })
+  await expect(both).toHaveAttribute('aria-pressed', 'true')
+  await expect(preview.locator('iframe').first()).toHaveAttribute('title', 'Agenda highlight')
+  await expect(preview.locator('iframe').last()).toHaveAttribute('title', 'Agenda dusk')
+  await expect(preview.locator('iframe').last()).toHaveCSS('width', '420px')
+  await expect(originalHeading).toHaveCSS('background-color', background)
+  await expect(draftHeading).toHaveCSS('background-color', dusk)
+  await button(preview, 'Style differences').press('Enter')
+  const differences = preview.getByRole('region', { name: 'Style differences' })
+  await expect(differences.getByRole('columnheader', { name: 'Agenda highlight' })).toBeVisible()
+  await expect(differences.getByRole('columnheader', { name: 'Agenda dusk' })).toBeVisible()
+  await expect(differences.getByRole('rowheader', { name: 'color', exact: true })).toBeVisible()
+  await button(preview, 'Close style differences').press('Enter')
+  await button(preview, 'Overlay comparison').press('Enter')
+  const divider = preview.getByRole('slider', { name: 'Overlay divider position' })
+  await divider.press('ArrowRight')
+  await expect(divider).toHaveAttribute('aria-valuetext', 'Agenda highlight 51%, Agenda dusk 49%')
+  await choose.selectOption({ label: 'Agenda highlight · Desktop' })
+  await expect(compareWith.locator('option:checked')).toHaveText(/Agenda dusk/)
+  await expect(divider).toHaveAttribute('aria-valuetext', 'Agenda dusk 51%, Agenda highlight 49%')
+  await expect(originalHeading).toHaveCSS('background-color', dusk)
+  await expect(draftHeading).toHaveCSS('background-color', background)
+  await expect(title).toHaveCSS('background-color', before)
+  await capture(info, page, 'switch-preview-without-loading')
+  await compareWith.selectOption('')
+  await expect(divider).toHaveAttribute('aria-valuetext', '51% before, 49% after')
+  await expect(originalHeading).toHaveCSS('background-color', before)
+  await expect(draftHeading).toHaveCSS('background-color', background)
+  expect(await engineState()).toEqual(originalState)
+  await page.keyboard.press('Escape')
+  await expect(preview).toBeHidden()
+  await expect(show).toBeFocused()
+  await expect(query).toHaveValue('agenda')
+  await expect(stored.locator('option:checked')).toHaveText('Agenda highlight')
+  await expect(previousCopy).toHaveText(previousCopyText!)
+  await expect(fontSize).not.toBeChecked()
+
+  await show.press('Enter')
+  await expect(choose.locator('option:checked')).toHaveText(/Agenda highlight/)
+  await choose.selectOption({ label: 'Agenda dusk · Desktop' })
+  await previewBackground(preview, 'heading').toBe(dusk)
+  await compareWith.selectOption({ label: 'Agenda highlight · Desktop' })
+  await expect(originalHeading).toHaveCSS('background-color', background)
+  await expect(draftHeading).toHaveCSS('background-color', dusk)
+  const apply = button(preview, 'Apply “Agenda dusk”')
+  await apply.focus()
+  await page.keyboard.press('Tab')
+  await expect(choose).toBeFocused()
+  await apply.press('Enter')
+  await expect(preview).toBeHidden()
+  await expect(title).toHaveCSS('background-color', dusk)
+  await expect(title).toHaveCSS('color', originalColor)
+  await expect(title).toHaveCSS('border-top-left-radius', '26px')
+  await expect(query).toHaveValue('agenda')
+  await expect(stored.locator('option:checked')).toHaveText('Agenda dusk')
+  await expect(previousCopy).toHaveText(previousCopyText!)
+  await expect(fontSize).not.toBeChecked()
+  await expect(show).toBeDisabled()
+  await expect(show).toHaveAccessibleDescription(
+    'The selected component already matches this preset.',
+  )
+  await expect(button(library, 'Load preset')).toBeFocused()
+  expect((await engineState()).history).toBe(originalState.history + 1)
+  await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+  await expect(title).toHaveCSS('background-color', before)
+  expect((await engineState()).document).toEqual(originalState.document)
+  await expect(show).toBeEnabled()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, { locked: true })
+  })
+  await expect(show).toBeDisabled()
+  await expect(show).toHaveAccessibleDescription(/Unlock the component or its container/)
+  expect(errors).toEqual([])
+})
+
 for (const touch of [false, true]) {
   test.describe(touch ? '320 px 搜尋預設' : '鍵盤搜尋預設', () => {
     test.use({ viewport: { width: touch ? 320 : 1420, height: 812 }, hasTouch: touch })
@@ -729,6 +1074,7 @@ for (const touch of [false, true]) {
       const stored = library.getByRole('combobox', { name: '已儲存的預設' })
       const presets = [
         { name: '入口配色', device: 'desktop', values: appearance },
+        { name: '入口配色（夜間）', device: 'desktop', values: { 'background-color': '#71464a' } },
         { name: '入口配色（手機）', device: 'mobile', values: { 'background-color': '#71464a' } },
         { name: '入口排版', device: 'desktop', values: { 'font-size': '40px' } },
       ]
@@ -752,10 +1098,14 @@ for (const touch of [false, true]) {
       else await query.press('Escape')
       await expect(query).toBeFocused()
       await expect(query).toHaveValue('')
-      await expect(stored.locator('option')).toHaveCount(3)
+      await expect(stored.locator('option')).toHaveCount(4)
       await query.fill('入口 桌面 外觀 background-color')
-      await expect(library.getByText('找到 1 個預設')).toBeVisible()
-      await expect(stored.locator('option')).toHaveText(['選擇預設', '入口配色'])
+      await expect(library.getByText('找到 2 個預設')).toBeVisible()
+      await expect(stored.locator('option')).toHaveText([
+        '選擇預設',
+        '入口配色',
+        '入口配色（夜間）',
+      ])
       await expect(button(library, '載入預設')).toBeDisabled()
       const target = frame(page).locator('[data-sigil-id="admission"]')
       await expect(target).toHaveCSS('background-color', original)
@@ -776,6 +1126,36 @@ for (const touch of [false, true]) {
         await library.locator('input[type="search"]').scrollIntoViewIfNeeded()
         await page.screenshot({ path: info.outputPath('style-preset-search-320.png') })
       }
+      const show = button(library, '預覽預設')
+      await use(show)
+      const preview = page.getByRole('dialog', { name: '預覽套用樣式', exact: true })
+      await previewBackground(preview, 'admission').toBe(background)
+      await expect(target).toHaveCSS('background-color', original)
+      const choose = preview.getByRole('combobox', { name: '切換預設', exact: true })
+      await expect(choose.getByRole('option')).toHaveCount(2)
+      await expect(choose).toBeInViewport({ ratio: 1 })
+      await choose.selectOption({ label: '入口配色（夜間） · 桌面' })
+      await previewBackground(preview, 'admission').toBe('rgb(113, 70, 74)')
+      const reference = preview.getByRole('combobox', { name: '對照預設', exact: true })
+      await expect(reference).toBeInViewport({ ratio: 1 })
+      await reference.selectOption({ label: '入口配色 · 桌面' })
+      const sample = (index: number) =>
+        preview.frameLocator('iframe').nth(index).locator('[data-sigil-id="admission"]')
+      await expect(sample(0)).toHaveCSS('background-color', background)
+      await expect(sample(1)).toHaveCSS('background-color', 'rgb(113, 70, 74)')
+      await expect(button(preview, '套用「入口配色（夜間）」')).toBeInViewport({ ratio: 1 })
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('style-preset-candidates-320.png'),
+          animations: 'disabled',
+        })
+      }
+      await use(button(preview, '取消'))
+      await expect(preview).toBeHidden()
+      await expect(show).toBeFocused()
+      await expect(query).toHaveValue('入口 桌面 外觀 background-color')
+      await expect(stored.locator('option:checked')).toHaveText('入口配色')
+      await expect(button(page, '套用樣式')).toBeDisabled()
       await use(button(library, '載入預設'))
       await expect(target).toHaveCSS('background-color', original)
       const apply = button(page, '套用樣式')

@@ -6,7 +6,7 @@ for (const studio of [true, false]) {
   for (const touch of [false, true]) {
     test.describe(`${studio ? 'Studio' : 'SDK'} ${touch ? '320 px' : 'keyboard'}`, () => {
       test.use({ viewport: { width: touch ? 320 : 1360, height: 810 }, hasTouch: touch })
-      test('starts an empty page from the canvas with a block, an image, or a layout', async ({
+      test('starts an empty page from the canvas with a block, an image, pasted text, or a layout', async ({
         page,
       }, info) => {
         const errors = await prepareDemo(page)
@@ -36,6 +36,7 @@ for (const studio of [true, false]) {
         })
         const add = button(guide, 'Add the first block', '加入第一個區塊')
         const addImage = button(guide, 'Add the first image', '加入第一張圖片')
+        const pasteText = button(guide, 'Paste text', '貼上文字')
         const startLayout = button(guide, 'Start with a layout', '從起始版型開始')
         const selected = canvas.locator('[data-sigil-selected="1"]')
         const undo = async () => {
@@ -50,7 +51,7 @@ for (const studio of [true, false]) {
             )
         }
         await expect(guide).toBeVisible()
-        for (const action of [startLayout, add, addImage]) {
+        for (const action of [startLayout, add, pasteText, addImage]) {
           await expect(action).toBeInViewport({ ratio: 0.99 })
           const bounds = (await action.boundingBox())!
           expect(bounds.height).toBeGreaterThanOrEqual(44)
@@ -118,6 +119,54 @@ for (const studio of [true, false]) {
         await expect(guide).toBeHidden()
         await undo()
         await expect(guide).toBeVisible()
+
+        const libraryVisible = await library.isVisible()
+        await use(pasteText)
+        const importText = page.locator('dialog.sigil-block-batch-dialog')
+        const text = importText.getByRole('textbox', {
+          name: studio ? '要加入的文字' : 'Text to add',
+        })
+        await expect(text).toBeFocused()
+        expect(await library.isVisible()).toBe(libraryVisible)
+        await text.fill('Discard this draft')
+        await use(button(importText, 'Cancel', '取消'))
+        await expect(importText).toBeHidden()
+        await expect(pasteText).toBeFocused()
+
+        await use(pasteText)
+        await expect(text).toHaveValue('')
+        await text.fill('## Workshop notes\n\nBring a **notebook**.\n\n- Check in\n- Find a seat')
+        const markdown = importText.getByRole('checkbox', {
+          name: studio ? '辨識 Markdown 格式' : 'Recognize Markdown formatting',
+        })
+        if (touch) await markdown.tap()
+        else await markdown.press('Space')
+        const addText = button(importText, 'Add to batch', '加入這批')
+        await expect(addText).toBeEnabled()
+        await use(addText)
+        await expect(importText).toHaveAccessibleName(
+          studio ? '核對區塊順序' : 'Review block order',
+        )
+        await use(button(importText, 'Preview layout', '預覽版面'))
+        const previewText = importText.frameLocator('iframe')
+        await expect(previewText.getByRole('heading', { name: 'Workshop notes' })).toBeVisible()
+        await expect(canvas.getByRole('heading', { name: 'Workshop notes' })).toHaveCount(0)
+        if (info.project.name === 'chromium' && touch)
+          await page.screenshot({
+            path: info.outputPath(`paste-empty-canvas-${studio ? 'studio' : 'sdk'}-320.png`),
+            animations: 'disabled',
+          })
+        await use(button(importText, 'Insert together', '一次加入'))
+        await expect(importText).toBeHidden()
+        await expect(selected).toHaveText('Workshop notes')
+        await expect(canvas.locator('p > strong')).toHaveText('notebook')
+        await expect(canvas.locator('ul > li')).toHaveText(['Check in', 'Find a seat'])
+        await expect(
+          page.getByRole('toolbar', { name: studio ? '元件操作' : 'Component actions' }),
+        ).toBeFocused()
+        await undo()
+        await expect(guide).toBeVisible()
+        await expect(canvas.getByRole('heading', { name: 'Workshop notes' })).toHaveCount(0)
 
         await use(startLayout)
         const layout = page.getByRole('dialog', {
@@ -257,6 +306,172 @@ for (const studio of [true, false]) {
     })
   }
 }
+
+test('pasted text asks for confirmation if content arrives on the previously empty page', async ({
+  page,
+}) => {
+  await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, { children: [] })
+  })
+  const guide = page.getByRole('region', { name: 'Start your page' })
+  await guide.getByRole('button', { name: 'Paste text', exact: true }).press('Enter')
+  const batch = page.locator('dialog.sigil-block-batch-dialog')
+  await batch.getByRole('textbox', { name: 'Text to add' }).fill('Keep my writing.')
+  await batch.getByRole('button', { name: 'Add to batch', exact: true }).press('Enter')
+  const apply = batch.getByRole('button', { name: 'Insert together', exact: true })
+  await expect(apply).toBeEnabled()
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.insert(engine.getTree().id, {
+      id: 'host-paragraph',
+      type: 'text',
+      content: 'Host update',
+    })
+  })
+  await expect(apply).toBeDisabled()
+  await expect(batch.getByRole('alert')).toContainText('The insertion position changed.')
+  await batch.getByRole('button', { name: 'Confirm current position' }).press('Enter')
+  await expect(apply).toBeEnabled()
+  await apply.press('Enter')
+  await expect(batch).toBeHidden()
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  const hostParagraph = frame.locator('[data-sigil-id="host-paragraph"]')
+  await expect(hostParagraph).toHaveText('Host update')
+  await expect(hostParagraph.locator('+ p')).toHaveText('Keep my writing.')
+})
+
+test('320 px Studio imports Markdown only after confirming replacement of text already typed', async ({
+  page,
+}, info) => {
+  await page.setViewportSize({ width: 320, height: 810 })
+  const errors = await prepareDemo(page)
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'sigil-demo-activity-v1',
+      JSON.stringify({ version: 1, root: { id: 'starting-page', type: 'section' } }),
+    )
+  })
+  await page.goto('/activity/')
+  const guide = page.getByRole('region', { name: '開始編排頁面' })
+  await guide.getByRole('button', { name: '貼上文字', exact: true }).click()
+  const batch = page.locator('dialog.sigil-block-batch-dialog')
+  const choose = batch.getByRole('button', { name: '選擇檔案', exact: true })
+  const text = batch.getByRole('textbox', { name: '要加入的文字' })
+  const markdown = '## 活動備忘\n\n攜帶 **識別證**。\n\n<b>這行保留為文字</b>'
+  const file = {
+    name: '活動備忘.markdown',
+    mimeType: 'text/markdown',
+    buffer: Buffer.from(markdown),
+  }
+  const chooseFile = async () => {
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser'), choose.click()])
+    await chooser.setFiles(file)
+  }
+  await text.fill('已輸入的原稿')
+  await chooseFile()
+  const keep = batch.getByRole('button', { name: '保留目前文字' })
+  await expect(keep).toBeVisible()
+  await expect(text).toHaveValue('已輸入的原稿')
+  await keep.click()
+  await expect(choose).toBeFocused()
+  await chooseFile()
+  await batch.getByRole('button', { name: '使用檔案文字' }).click()
+  await expect(text).toBeFocused()
+  await expect(text).toHaveValue(markdown)
+  await expect(batch.getByRole('checkbox', { name: '辨識 Markdown 格式' })).toBeChecked()
+  if (info.project.name === 'chromium') {
+    await choose.scrollIntoViewIfNeeded()
+    await page.screenshot({
+      path: info.outputPath('markdown-file-draft-320.png'),
+      animations: 'disabled',
+    })
+  }
+  await batch.getByRole('button', { name: '加入這批', exact: true }).click()
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  await expect(frame.getByRole('heading', { name: '活動備忘' })).toHaveCount(0)
+  await batch.getByRole('button', { name: '一次加入' }).click()
+  await expect(batch).toBeHidden()
+  await expect(frame.getByRole('heading', { name: '活動備忘', level: 2 })).toBeVisible()
+  await expect(frame.locator('p > strong')).toHaveText('識別證')
+  await expect(frame.getByText('<b>這行保留為文字</b>', { exact: true })).toBeVisible()
+  expect(errors).toEqual([])
+})
+
+test('SDK validates dropped text files and previews a CSV table before adding it', async ({
+  page,
+}) => {
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks')
+  await page.evaluate(() => {
+    const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+    engine.update(engine.getTree().id, { children: [] })
+  })
+  const guide = page.getByRole('region', { name: 'Start your page' })
+  await guide.getByRole('button', { name: 'Paste text', exact: true }).press('Enter')
+  const batch = page.locator('dialog.sigil-block-batch-dialog')
+  const area = batch.locator('.sigil-block-batch-text')
+  const status = area.locator('.sigil-block-batch-text-file').getByRole('status')
+  const text = batch.getByRole('textbox', { name: 'Text to add' })
+  async function drop(files: { name: string; source: string | number[] }[]) {
+    const dataTransfer = await page.evaluateHandle((files) => {
+      const transfer = new DataTransfer()
+      for (const { name, source } of files) {
+        const bytes = typeof source === 'string' ? source : new Uint8Array(source)
+        transfer.items.add(new File([bytes], name))
+      }
+      return transfer
+    }, files)
+    try {
+      await text.dispatchEvent('dragenter', { dataTransfer })
+      await expect(area).toHaveAttribute('data-file-drag', '')
+      await text.dispatchEvent('drop', { dataTransfer })
+      await expect(area).not.toHaveAttribute('data-file-drag')
+    } finally {
+      await dataTransfer.dispose()
+    }
+  }
+  await text.fill('Keep this draft')
+  await drop([{ name: 'page.html', source: '<h1>Ignore</h1>' }])
+  await expect(status).toContainText('Choose a TXT, Markdown, CSV, or TSV file.')
+  await drop([{ name: 'bad.txt', source: [255, 127] }])
+  await expect(status).toContainText('The file encoding could not be read.')
+  await drop([
+    { name: 'one.txt', source: '1' },
+    { name: 'two.txt', source: '2' },
+  ])
+  await expect(status).toHaveText('Load one file at a time.')
+  await area.locator('input[type=file]').setInputFiles({
+    name: 'too-long.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.alloc(256 * 1024 + 1, 'a'),
+  })
+  await expect(status).toHaveText('Choose a file up to 256 KiB.')
+  await expect(text).toHaveValue('Keep this draft')
+
+  await text.fill('')
+  const csv = 'Session,Venue\nWoodcut,"Room 2, South"\nPrint Lab,Studio'
+  await drop([{ name: 'workshops.csv', source: csv }])
+  await expect(status).toHaveText('Loaded “workshops.csv”')
+  await expect(batch.getByRole('combobox', { name: 'Paste format' })).toHaveValue('csv')
+  await expect(batch.getByRole('textbox', { name: 'Spreadsheet data' })).toHaveValue(csv)
+  const add = batch.getByRole('button', { name: 'Add to batch', exact: true })
+  await expect(add).toBeEnabled()
+  await add.press('Enter')
+  const frame = page.frameLocator('.sigil-canvas-iframe')
+  await expect(frame.getByRole('table')).toHaveCount(0)
+  await batch.getByRole('button', { name: 'Insert together', exact: true }).press('Enter')
+  await expect(frame.getByRole('columnheader', { name: 'Venue' })).toBeVisible()
+  await expect(frame.getByRole('cell', { name: 'Room 2, South' })).toBeVisible()
+  await page.evaluate(() =>
+    (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+  )
+  await expect(guide).toBeVisible()
+  await expect(frame.getByRole('table')).toHaveCount(0)
+  expect(errors).toEqual([])
+})
 
 test('a starting layout cannot overwrite a page that changes while its preview is open', async ({
   page,

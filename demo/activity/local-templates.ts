@@ -14,6 +14,7 @@ function templateRecord(id: IDBValidKey, raw: unknown) {
     !entry.label.trim() ||
     typeof entry.document !== 'string' ||
     (entry.category !== undefined && typeof entry.category !== 'string') ||
+    (entry.usageNote !== undefined && typeof entry.usageNote !== 'string') ||
     (entry.icon !== undefined && typeof entry.icon !== 'string')
   )
     throw new Error('無法讀取本機範本。')
@@ -22,6 +23,7 @@ function templateRecord(id: IDBValidKey, raw: unknown) {
     label: entry.label,
     document: entry.document,
     ...(entry.category !== undefined && { category: entry.category }),
+    ...(entry.usageNote !== undefined && { usageNote: entry.usageNote }),
     ...(entry.icon !== undefined && { icon: entry.icon }),
   }
 }
@@ -96,10 +98,16 @@ async function withTemplates<T>(
   }
 }
 
-async function encodeTemplate({ label, category, icon, node }: TemplateDef): Promise<string> {
+async function encodeTemplate({
+  label,
+  category,
+  usageNote,
+  icon,
+  node,
+}: TemplateDef): Promise<string> {
   // The activity draft encoder replaces embedded photos with local library references.
   const document = await encodeDraft({ version: 1, root: structuredClone(node) })
-  return JSON.stringify({ label, category, icon, document })
+  return JSON.stringify({ label, category, usageNote, icon, document })
 }
 
 export function createLocalTemplates(

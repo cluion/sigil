@@ -160,5 +160,86 @@ for (const touch of [false, true]) {
       }
       expect(errors).toEqual([])
     })
+
+    test('finds selected preview text from a locked paragraph and can edit another match', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      const children = [
+        doc.root.children![0]!,
+        { id: 'editable-time', type: 'text', tagName: 'p', content: 'Confirm the opening time.' },
+        { id: 'separate-words', type: 'text', tagName: 'p', content: 'Choose a time for opening.' },
+      ]
+      if (touch) {
+        await page.goto('/fixtures/viewport-sdk.html?sections')
+        await page.evaluate((children) => {
+          const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+          engine.update(engine.getTree().id, { children })
+        }, children)
+      } else {
+        await page.addInitScript(
+          (draft) => localStorage.setItem('sigil-demo-activity-v1', JSON.stringify(draft)),
+          { ...doc, root: { ...doc.root, children } },
+        )
+        await page.goto('/activity/')
+      }
+      const text = (zh: string, en: string) => (touch ? en : zh)
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await use(button(page, text('預覽', 'Preview')))
+      const dialog = page.getByRole('dialog', { name: text('在預覽中搜尋', 'Find in preview') })
+      const searchName = text('搜尋頁面文字', 'Search page text')
+      const search = dialog.getByRole('searchbox', { name: searchName })
+      await use(button(page, searchName))
+      await search.fill('older query')
+      await use(dialog.getByRole('button', { name: text('關閉', 'Close'), exact: true }))
+
+      const frame = page.frameLocator('.sigil-canvas-iframe')
+      const locked = frame.locator('[data-sigil-id=locked-time]')
+      const phrase = 'opening time'
+      if (touch) await selectWord(locked, phrase)
+      else await dragSelectWord(page, locked, phrase)
+      const find = button(page, text('搜尋選取文字', 'Find selected text'))
+      await expect(find).toHaveAccessibleDescription(phrase)
+      await expect(find).toBeInViewport({ ratio: 1 })
+      await expect(button(page, text('編輯選取文字', 'Edit selected text'))).toBeHidden()
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('find-selected-text-320.png') })
+      }
+      if (touch) await find.tap()
+      else await page.keyboard.press('ControlOrMeta+Shift+F')
+      await expect(search).toBeFocused()
+      await expect(search).toHaveValue(phrase)
+      await expect(find).toBeHidden()
+      const matches = dialog.locator('button[data-section-id]')
+      const matchPhrase = dialog.getByRole('button', { name: text('比對完整片語', 'Match phrase') })
+      await expect(matchPhrase).toHaveAttribute('aria-pressed', 'true')
+      await expect(matches).toHaveCount(2)
+      await expect(matches.locator('mark')).toHaveText([phrase, phrase])
+      if (touch && info.project.name === 'chromium') {
+        await page.screenshot({ path: info.outputPath('find-selected-phrase-320.png') })
+      }
+      await use(matchPhrase)
+      await expect(matchPhrase).toHaveAttribute('aria-pressed', 'false')
+      await expect(matches).toHaveCount(3)
+      await expect(matches.filter({ hasText: 'Choose a time for opening.' })).toBeVisible()
+      await use(matchPhrase)
+      await expect(matches).toHaveCount(2)
+      await use(matches.filter({ hasText: 'Confirm the opening time.' }))
+      const next = frame.locator('[data-sigil-id=editable-time]')
+      await expect(next).toBeFocused()
+      await use(button(page, text('編輯這處', 'Edit match')))
+      await expect(next).toHaveAttribute('role', 'textbox')
+      await expect(next).toBeFocused()
+      expect(await next.evaluate((el) => el.ownerDocument.getSelection()?.toString())).toBe(phrase)
+      await page.keyboard.insertText('arrival time')
+      await use(button(page, text('返回搜尋結果', 'Back to results')))
+      await expect(search).toHaveValue(phrase)
+      await expect(matchPhrase).toHaveAttribute('aria-pressed', 'true')
+      await expect(matches).toHaveCount(1)
+      await expect(matches).toHaveText(/Locked opening time/)
+      await expect(next).toHaveText('Confirm the arrival time.')
+      await expect(locked).toHaveText('Locked opening time')
+      expect(errors).toEqual([])
+    })
   })
 }

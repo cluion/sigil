@@ -19,6 +19,7 @@ import {
 type CatalogLink = {
   destination: PageLinkDestination
   load: NonNullable<LinkPage['loadPreview']>
+  edit?: LinkPage['openEditor']
 }
 
 function catalogAddress(href: string, publicPageUrl?: string) {
@@ -54,6 +55,7 @@ export async function findCatalogLink(
       fragment: address.fragment,
     },
     load: match.loadPreview.bind(match),
+    edit: typeof match.openEditor === 'function' ? match.openEditor.bind(match) : undefined,
   }
 }
 
@@ -80,6 +82,7 @@ export function openCatalogLinkPreview(
   dialog.setAttribute('aria-labelledby', title.id)
   dialog.append(sheet, title)
   const { i18n } = options
+  const { edit } = link
   function refresh() {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
@@ -96,6 +99,13 @@ export function openCatalogLinkPreview(
     i18n,
     initialDevice: options.device,
     back: () => close(),
+    edit: edit
+      ? async (request) => {
+          const result = await edit(request)
+          if (result === true && !request.signal.aborted) close(false)
+          return result
+        }
+      : undefined,
   })
   const stopLocale = subscribeLocale(i18n, () => {
     refresh()

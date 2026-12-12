@@ -8,6 +8,7 @@ import {
   type Engine,
   type I18n,
   type ReactiveI18n,
+  type ResponsiveDevice,
   type RichTextResolver,
 } from '@cluion/sigil-core'
 import { isOrderedListStart, orderedListStartRange } from './block-text-import.js'
@@ -25,6 +26,7 @@ import { createEventAgendaItemEditor } from './event-agenda-item-editor.js'
 import { contactListFor, createContactFields, type CreateContactDetail } from './contact-fields.js'
 import { createQuotationFields, readQuotation, type CreateQuotation } from './quotation-fields.js'
 import { eventAgendaExportText, openEventAgendaExportDialog } from './event-agenda-export-dialog.js'
+import { agendaTimeReviewStyles, createAgendaTimeReview } from './event-agenda-review-panel.js'
 import { closedCanvasDisclosures } from './canvas-visibility.js'
 import { uiText } from './i18n.js'
 import { attribute } from './link-destination.js'
@@ -32,6 +34,8 @@ import { listItemContent, readNativeList } from './native-list.js'
 import { readListMarkers } from './native-list-markers.js'
 import { listNestingTarget, planListNesting } from './list-nesting.js'
 import { previewSectionAvailable } from './preview-sections.js'
+import { canReorderChildren } from './reorder-children.js'
+import { openReorderDialog } from './reorder-dialog.js'
 import { createTextContent } from './text-content.js'
 
 const captions = {
@@ -136,6 +140,7 @@ const styles = `
   grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr)); }
 .sigil-event-agenda-actions { display:flex; flex-wrap:wrap; gap:8px; }
 .sigil-event-agenda-actions > button { flex:1 1 auto; }
+${agendaTimeReviewStyles}
 @media(pointer:coarse),(max-width:900px) {
   .sigil-list-fields :is(input,textarea,select,button) { min-block-size:44px; }
   .sigil-list-numbering input[type=number] { font-size:16px; }
@@ -369,7 +374,11 @@ function makeList(
   showItem: (id: string) => void,
   canvasFrame?: HTMLIFrameElement,
   mayReloadFrames?: (id: string) => boolean,
-  agendaOptions?: { createItem: CreateEventAgendaItem; i18n?: I18n },
+  agendaOptions?: {
+    createItem: CreateEventAgendaItem
+    i18n?: I18n
+    getDevice?: () => ResponsiveDevice
+  },
 ) {
   const events = new AbortController()
   const { signal } = events
@@ -482,12 +491,16 @@ function makeList(
   let page = 0
   let list: ComponentNode | undefined
   let agenda: ReturnType<typeof createEventAgendaFields> | undefined
+  let agendaReview: ReturnType<typeof createAgendaTimeReview> | undefined
+  let agendaVisit: { itemId: string; originId: string } | undefined
   let pasteButton: HTMLButtonElement | undefined
   let exportButton: HTMLButtonElement | undefined
+  let orderButton: HTMLButtonElement | undefined
   let pasteStatus: HTMLParagraphElement | undefined
   let pastedCount = 0
   let closePaste: (() => void) | undefined
   let closeExport: (() => void) | undefined
+  let closeOrder: (() => void) | undefined
   let agendaMode = false
   let composing = false
   let adding = false
@@ -518,6 +531,29 @@ function makeList(
   }
   function available() {
     return el.isConnected && !el.closest('[inert],[hidden]')
+  }
+  function openAgendaOrder() {
+    const selection = engine.getSelection()
+    if (!selection || !orderButton || orderButton.disabled || !available() || closeOrder) return
+    const node = current()
+    if (!node || !isEventAgendaList(node)) return
+    let opened = true
+    const close = openReorderDialog({
+      engine,
+      id,
+      agendaSelectionId: selection,
+      trigger: orderButton,
+      canvasFrame,
+      device: agendaOptions?.getDevice?.(),
+      i18n: agendaOptions?.i18n,
+      richText,
+      mayReloadFrames: mayReloadFrames && (() => mayReloadFrames(id)),
+      onClose() {
+        opened = false
+        closeOrder = undefined
+      },
+    })
+    if (opened) closeOrder = close
   }
   function formatPatch(node: ComponentNode, tag: 'ul' | 'ol'): ComponentUpdate {
     const removeAttributes =
@@ -910,6 +946,15 @@ function makeList(
       el.insertBefore(agenda.el, group)
     }
     if (agenda) agenda.el.hidden = !agendaMode
+    if (agendaMode && engine.reorderChildren && !orderButton) {
+      orderButton = button(doc, openAgendaOrder, signal)
+      orderButton.setAttribute('aria-haspopup', 'dialog')
+      group.insertBefore(orderButton, search)
+    }
+    if (orderButton) {
+      orderButton.hidden = !agendaMode
+      orderButton.disabled = !agendaMode || !canReorderChildren(engine.getTree(), id, richText)
+    }
     if (exportList && !exportButton) {
       exportButton = button(doc, openExport, signal)
       exportButton.setAttribute('aria-haspopup', 'dialog')
@@ -920,6 +965,25 @@ function makeList(
       exportButton.hidden = !exportList
       exportButton.disabled = !exportList?.children?.length
     }
+    if (exportList && !agendaReview) {
+      agendaReview = createAgendaTimeReview({
+        doc,
+        i18n: agendaOptions?.i18n,
+        richText,
+        edit(itemId) {
+          const originId = engine.getSelection()
+          if (!originId || !available() || !current()?.children?.some((item) => item.id === itemId))
+            return false
+          agendaVisit = { itemId, originId }
+          showItem(itemId)
+          if (engine.getSelection() === itemId) return true
+          agendaVisit = undefined
+          return false
+        },
+      })
+      el.insertBefore(agendaReview.element, agenda?.el ?? exportButton ?? group)
+    }
+    agendaReview?.refresh(exportList, agendaMode)
     if (agendaMode || !node) hint.hidden = true
     formatLabel.hidden = draftLabel.hidden = add.hidden = message.hidden = agendaMode || !node
     list = node
@@ -967,6 +1031,8 @@ function makeList(
       pasteButton.textContent = eventAgendaImportText(doc, agendaOptions?.i18n, 'title')
     if (exportButton)
       exportButton.textContent = eventAgendaExportText(doc, agendaOptions?.i18n, 'title')
+    if (orderButton) orderButton.textContent = eventAgendaText(doc, agendaOptions?.i18n, 'reorder')
+    agendaReview?.translate()
     showPasteStatus(pastedCount)
     if (feedback) showFeedback(feedback.key, feedback.count)
     if (unnamed !== t('unnamed') || empty !== t('empty')) drawRows()
@@ -978,9 +1044,18 @@ function makeList(
     translate,
     itemFilter,
     focusItem,
+    agendaReviewOrigin(itemId: string) {
+      return agendaVisit?.itemId === itemId ? agendaVisit.originId : undefined
+    },
+    focusAgendaReview(itemId: string) {
+      if (agendaVisit?.itemId !== itemId) return false
+      agendaVisit = undefined
+      return agendaReview?.focusReturn(itemId) ?? false
+    },
     destroy() {
       closePaste?.()
       closeExport?.()
+      closeOrder?.()
       markerObserver?.disconnect()
       if (markerFrame !== undefined) view?.cancelAnimationFrame(markerFrame)
       events.abort()
@@ -994,6 +1069,7 @@ export function createListFields(
     richText?: RichText
     i18n?: I18n
     canvasFrame?: HTMLIFrameElement
+    getDevice?: () => ResponsiveDevice
     mayReloadListFrames?: (id: string) => boolean
     revealListSelection?: () => void
     createEventAgendaItem?: CreateEventAgendaItem
@@ -1031,10 +1107,15 @@ export function createListFields(
     control?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
   }
   function returnToList(container: HTMLElement, id: string) {
-    const parent = findParent(engine.getTree(), id)
-    if (engine.getSelection() !== id || !parent || !listTag(parent) || !selectAndReveal(parent.id))
-      return
-    if (list?.id === parent.id && list.view.focusItem(id)) return
+    const tree = engine.getTree()
+    const parent = findParent(tree, id)
+    if (engine.getSelection() !== id || !parent || !listTag(parent)) return
+    const view = list?.id === parent.id ? list.view : undefined
+    const originId = view?.agendaReviewOrigin(id)
+    const origin = originId && originId !== parent.id ? findNode(tree, originId) : undefined
+    const destination = origin && findEventAgendaList(origin) === parent ? origin : parent
+    if (!selectAndReveal(destination.id)) return
+    if (view?.focusAgendaReview(id) || view?.focusItem(id)) return
     const control = container.querySelector<HTMLElement>(
       '.sigil-event-agenda-fields:not([hidden]) input, .sigil-list-format:not([hidden]) select',
     )
@@ -1133,6 +1214,7 @@ export function createListFields(
             options?.createEventAgendaItem && {
               createItem: options.createEventAgendaItem,
               i18n: options.i18n,
+              getDevice: options.getDevice,
             },
           ),
         }

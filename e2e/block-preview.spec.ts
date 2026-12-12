@@ -17,6 +17,127 @@ for (const touch of [false, true]) {
       hasTouch: touch,
     })
 
+    test('returns to the insertion point and updates visibility within one device size', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/fixtures/viewport-sdk.html?sections&batch-blocks')
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const snapshot = () =>
+        page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+      const stylesheetSaved = await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update(engine.getTree().id, {
+          children: [
+            {
+              id: 'session-intro',
+              type: 'text',
+              tagName: 'h2',
+              content: 'Workshop timeline',
+              style: { height: '1480px', margin: '0' },
+            },
+            {
+              id: 'evening-destination',
+              type: 'section',
+              name: 'Evening session',
+              className: 'evening-destination',
+              children: [
+                { id: 'evening-intro', type: 'text', tagName: 'h3', content: 'Bring an apron' },
+              ],
+            },
+          ],
+        })
+        return engine.updateStylesheets?.(engine.toJSON().stylesheets, [
+          {
+            id: 'evening-layout',
+            rules: '@media (max-width: 400px) { .evening-destination { display: none; } }',
+          },
+        ])
+      })
+      expect(stylesheetSaved).toBe(true)
+      const before = await snapshot()
+      const dialog = page.locator('dialog.sigil-block-preview-dialog')
+      async function setWidth(label: 'Preview width' | 'Comparison width', width: string) {
+        await use(dialog.getByRole('button', { name: new RegExp('^' + label) }))
+        const input = page.getByRole('dialog', { name: label, exact: true }).getByRole('spinbutton')
+        await input.fill(width)
+        await input.press('Enter')
+      }
+      await use(button(page, 'Preview Note'))
+      await use(button(dialog, 'Choose insertion target'))
+      await dialog.getByRole('searchbox', { name: 'Search layers' }).fill('Evening session')
+      const results = dialog.getByLabel('Matching insertion targets')
+      await expect(results.getByRole('option', { selected: true })).toHaveAttribute(
+        'data-target-id',
+        'evening-destination',
+      )
+      await use(button(dialog, 'Use this target'))
+      await dialog.getByRole('combobox', { name: 'Insertion position' }).selectOption('last')
+      if (touch) await setWidth('Preview width', '460')
+      await use(button(dialog, 'Preview in page'))
+
+      const panes = dialog.locator('.sigil-block-preview-panes > section')
+      const primary = panes.first()
+      const viewport = primary.getByRole('region', { name: 'Scroll preview content', exact: true })
+      const scrollTop = () =>
+        viewport.evaluate(
+          (element) =>
+            element.querySelector('iframe')!.contentDocument!.scrollingElement!.scrollTop,
+        )
+      async function returnAfterScrolling(action: Locator) {
+        await expect(action).toBeEnabled()
+        await expect.poll(scrollTop).toBeGreaterThan(900)
+        await viewport.press('Home')
+        await expect.poll(scrollTop).toBe(0)
+        await use(action)
+        await expect.poll(scrollTop).toBeGreaterThan(900)
+        await expect(viewport).toBeFocused()
+      }
+      const inserted = button(primary, 'Show inserted block')
+      await returnAfterScrolling(inserted)
+      await use(button(dialog, 'Before insertion'))
+      await returnAfterScrolling(button(primary, 'Show insertion position'))
+      await expect(inserted).toHaveCount(0)
+      await use(button(dialog, 'After insertion'))
+      expect(await snapshot()).toEqual(before)
+
+      await use(button(dialog, 'Mobile'))
+      await setWidth('Preview width', '420')
+      const hidden = 'A new block is hidden in this preview.'
+      await expect(inserted).toBeEnabled()
+      await expect(primary.getByText(hidden, { exact: true })).toBeHidden()
+      await setWidth('Preview width', '390')
+      await expect(inserted).toBeDisabled()
+      await expect(primary.getByText(hidden, { exact: true })).toBeVisible()
+      await setWidth('Preview width', '420')
+      await expect(inserted).toBeEnabled()
+      await expect(primary.getByText(hidden, { exact: true })).toBeHidden()
+
+      await use(button(dialog, 'Compare devices'))
+      const reference = panes.nth(1)
+      const referenceLocate = button(reference, 'Show inserted block')
+      await setWidth('Comparison width', '390')
+      await expect(referenceLocate).toBeDisabled()
+      await expect(reference.getByText(hidden, { exact: true })).toBeInViewport()
+      await expect(inserted).toBeEnabled()
+      if (touch && info.project.name === 'chromium')
+        await page.screenshot({
+          path: info.outputPath('locate-block-in-context-320.png'),
+          animations: 'disabled',
+        })
+      await setWidth('Comparison width', '420')
+      await expect(referenceLocate).toBeEnabled()
+      await use(referenceLocate)
+      await expect(reference.getByRole('region', { name: 'Scroll preview content' })).toBeFocused()
+      expect(await snapshot()).toEqual(before)
+      await use(button(dialog, 'Insert block'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(
+        canvas.locator('[data-sigil-id="evening-destination"] > :last-child'),
+      ).toContainText('Bring a notebook')
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
+    })
+
     test('finds same-name insertion containers by their visible page copy', async ({
       page,
     }, info) => {
@@ -1562,6 +1683,8 @@ for (const width of [1440, 375]) {
         }
         await button(dialog, '關閉').tap()
       } else {
+        await page.keyboard.press('Tab')
+        await expect(button(dialog, '預覽寬度')).toBeFocused()
         await page.keyboard.press('Tab')
         await expect(button(dialog, '比較裝置')).toBeFocused()
         await page.keyboard.press('Tab')

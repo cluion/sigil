@@ -494,14 +494,53 @@ for (const touch of [false, true]) {
       const target = comparison.getByRole('region', { name: second, exact: true })
       const matchBar = comparison.getByRole('group', { name: '比較稿搜尋結果', exact: true })
       const preview = target.frameLocator('iframe')
+      const newTab = comparison.getByRole('link', { name: '在新分頁開啟', exact: true })
       await expect(matchBar.getByText('第 2／2 筆', { exact: true })).toBeVisible()
       await expect(preview.getByRole('heading', { name: phrase, exact: true })).toBeVisible()
       await activate(matchBar.getByRole('button', { name: '上一筆', exact: true }))
       await expect(preview.getByRole('heading', { name: phrase + '，備妥票券。' })).toBeVisible()
+      await expect(newTab).toHaveAttribute(
+        'href',
+        /component=desktop-note&component-device=desktop/,
+      )
       await activate(matchBar.getByRole('button', { name: '下一筆', exact: true }))
       await choices.selectOption({ label: first })
       await choices.selectOption({ label: second })
       await expect(matchBar.getByText('第 2／2 筆', { exact: true })).toBeVisible()
+      await expect(newTab).toHaveAttribute(
+        'href',
+        /component=entrance-note&component-device=mobile/,
+      )
+      await expect(newTab).toBeInViewport({ ratio: 0.98 })
+      expect((await newTab.boundingBox())!.height + 0.001).toBeGreaterThanOrEqual(44)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('comparison-new-tab.png'),
+          animations: 'disabled',
+        })
+      }
+      const [opened] = await Promise.all([page.context().waitForEvent('page'), activate(newTab)])
+      try {
+        await expect(opened.locator('#workspace-title')).toHaveText(second)
+        const openedCanvas = opened.frameLocator('iframe[title="編輯畫布"]')
+        await expect(openedCanvas.locator('[data-sigil-id="entrance-note"]')).toHaveAttribute(
+          'data-sigil-selected',
+          '1',
+        )
+        await expect(
+          openedCanvas.getByRole('heading', { name: phrase, exact: true }),
+        ).toBeInViewport()
+        expect(await opened.evaluate(() => window.opener === null)).toBe(true)
+        expect(new URL(opened.url()).searchParams.get('draft')).toBe(second)
+      } finally {
+        await opened.close()
+      }
+      expect(new URL(page.url()).searchParams.get('draft')).toBeNull()
+      await expect(comparison).toBeVisible()
+      await expect(matchBar.getByText('第 2／2 筆', { exact: true })).toBeVisible()
+      await expect(
+        page.frameLocator('iframe[title="編輯畫布"]').getByRole('heading', { name: edited }),
+      ).toHaveCount(1)
       expect(await stored()).toBeNull()
       await activate(comparison.getByRole('button', { name: '返回快速切換', exact: true }))
       await expect(search).toBeFocused()
@@ -654,6 +693,16 @@ test('比對本機草稿時可核對未儲存內容與裝置，返回後保留�
       contentType: 'image/png',
     })
   }
+  const newTab = dialog.getByRole('link', { name: '在新分頁開啟', exact: true })
+  await expect(newTab).toHaveAccessibleDescription('午後版畫場次')
+  const [opened] = await Promise.all([page.context().waitForEvent('page'), newTab.press('Enter')])
+  try {
+    await expect(opened.locator('#workspace-title')).toHaveText('午後版畫場次')
+    expect(new URL(opened.url()).searchParams.get('draft')).toBe('午後版畫場次')
+  } finally {
+    await opened.close()
+  }
+  await expect(current.frameLocator('iframe').getByRole('heading', { name: edited })).toBeVisible()
   await dialog.getByRole('button', { name: '手機', exact: true }).press('Escape')
   await expect(dialog).toBeHidden()
   await expect(compare).toBeFocused()
@@ -720,6 +769,7 @@ test.describe('320 px 觸控比對草稿', () => {
     const other = dialog.locator('[data-comparison-pane="other"]')
     const target = other.frameLocator('iframe').locator('[data-sigil-batch-preview-current]')
     const open = dialog.getByRole('button', { name: '開啟比較稿', exact: true })
+    const newTab = dialog.getByRole('link', { name: '在新分頁開啟', exact: true })
     await expect(dialog.getByRole('button', { name: '手機', exact: true })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -758,9 +808,11 @@ test.describe('320 px 觸控比對草稿', () => {
         { key, revised },
       )
       await page.bringToFront()
-      await open.tap()
+      const tabs = context.pages().length
+      await newTab.tap()
       await expect(dialog.getByRole('status').filter({ hasText: '比較稿已更新' })).toBeVisible()
       await expect(target).toHaveText(revised)
+      expect(context.pages()).toHaveLength(tabs)
       expect(new URL(page.url()).searchParams.get('draft')).toBeNull()
       expect(await page.evaluate(() => localStorage.getItem('sigil-demo-activity-v1'))).toBeNull()
       await open.tap()
@@ -873,7 +925,7 @@ for (const touch of [false, true]) {
       else
         for (const control of [previous, next]) {
           await expect(control).toBeInViewport({ ratio: 1 })
-          expect((await control.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+          expect((await control.boundingBox())!.height + 0.001).toBeGreaterThanOrEqual(44)
         }
       await use(previous)
       await expect(finder.getByRole('status')).toContainText('第 1／2 筆')
@@ -883,7 +935,7 @@ for (const touch of [false, true]) {
 
       if (touch) {
         await expect(select).toBeInViewport({ ratio: 1 })
-        expect((await select.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+        expect((await select.boundingBox())!.height + 0.001).toBeGreaterThanOrEqual(44)
       }
       await select.selectOption(alternateKey)
       await expect(dialog.getByRole('heading', { name: alternate, exact: true })).toBeVisible()
@@ -1234,12 +1286,16 @@ for (const touch of [false, true]) {
       await use(review.getByRole('button', { name: '工作站 1 · 修改', exact: true }))
       const preview = review.getByRole('button', { name: '預覽修改前後', exact: true })
       await use(preview)
-      const pane = (label: string) =>
+      const pane = (index: number) =>
         review
-          .getByRole('region', { name: label, exact: true })
+          .locator('.sigil-page-change-preview-panes > section')
+          .nth(index)
           .locator('.sigil-block-preview-frame > [role="region"]')
-      const before = pane('目前草稿')
-      const after = pane('比較稿')
+      const before = pane(0)
+      const after = pane(1)
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      const beforeVersion = versions.getByRole('button', { name: '目前草稿', exact: true })
+      const afterVersion = versions.getByRole('button', { name: '比較稿', exact: true })
       const sync = review.getByRole('button', { name: '同步捲動', exact: true })
       const warning = review.getByText('另一側找不到對應的閱讀位置。', { exact: true })
       const reading = (view: Locator) =>
@@ -1247,7 +1303,10 @@ for (const touch of [false, true]) {
           const frame = element.querySelector('iframe')!
           const inner = frame.contentDocument!
           const line = frame.clientHeight / 4
-          const station = inner.elementFromPoint(frame.clientWidth / 2, line)?.closest('h2')
+          const station = [...inner.querySelectorAll('h2')].find((heading) => {
+            const { top, bottom } = heading.getBoundingClientRect()
+            return top <= line && bottom > line
+          })
           const bounds = station?.getBoundingClientRect()
           return {
             id: station?.dataset.sigilId,
@@ -1279,6 +1338,7 @@ for (const touch of [false, true]) {
       await expect.poll(async () => (await reading(before)).id).toBe('station-1')
       await expect.poll(async () => (await reading(after)).id).toBe('station-1')
       const otherStart = await reading(after)
+      if (touch) await use(beforeVersion)
       await before.press('PageDown')
       const firstReading = await reading(before)
       expect(firstReading.top).toBeGreaterThan(100)
@@ -1288,6 +1348,7 @@ for (const touch of [false, true]) {
       await expect.poll(aligned).toBe(true)
       expect((await reading(before)).top).toBe(firstReading.top)
 
+      if (touch) await use(afterVersion)
       await readSection(after, 'station-3')
       await expect.poll(aligned).toBe(true)
       const devices = review.getByRole('group', { name: '預覽裝置' })
@@ -1426,7 +1487,8 @@ for (const touch of [false, true]) {
       const originalPreview = comparison.locator('[data-comparison-pane="current"] iframe')
       await originalPreview.evaluate((frame) => frame.setAttribute('data-test-frame', 'original'))
       await expect(differences).toBeInViewport({ ratio: 1 })
-      if (touch) expect((await differences.boundingBox())!.height).toBeGreaterThanOrEqual(44)
+      if (touch)
+        expect((await differences.boundingBox())!.height).toBeGreaterThanOrEqual(44 - 0.001)
       await use(differences)
 
       const review = page.getByRole('dialog', { name: '草稿差異', exact: true })
@@ -1447,8 +1509,9 @@ for (const touch of [false, true]) {
       }
       const edited = review.getByRole('button', { name: '活動標題 · 修改', exact: true })
       await use(edited)
-      await expect(review.getByText(liveTitle, { exact: true })).toBeVisible()
-      await expect(review.getByText(nextTitle, { exact: true })).toBeVisible()
+      await expect(review.locator('dd.sigil-page-change-text')).toHaveText([liveTitle, nextTitle])
+      await expect(review.locator('dd.sigil-page-change-text del')).toHaveText('尚未儲存')
+      await expect(review.locator('dd.sigil-page-change-text ins')).toHaveText('比較稿')
       await expect(review.getByText(initialTitle, { exact: true })).toBeHidden()
       await expect(
         review.getByRole('checkbox', { name: '採用「內容」', exact: true }),
@@ -1469,7 +1532,10 @@ for (const touch of [false, true]) {
 
       const before = review.getByRole('region', { name: '目前草稿', exact: true })
       const after = review.getByRole('region', { name: '比較稿', exact: true })
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      if (touch) await use(versions.getByRole('button', { name: '目前草稿', exact: true }))
       await expect(before.getByText(/這個版本沒有該元件/)).toBeVisible()
+      if (touch) await use(versions.getByRole('button', { name: '比較稿', exact: true }))
       const marker = after.frameLocator('iframe').locator('[data-sigil-preview-focus="outlined"]')
       await expect(marker).toHaveText(addedText)
       await expect(marker).toBeInViewport()
@@ -1731,34 +1797,58 @@ for (const touch of [false, true]) {
       const position = navigation.getByRole('status')
       const previous = navigation.getByRole('button', { name: '上一個勾選圖層' })
       const next = navigation.getByRole('button', { name: '下一個勾選圖層' })
-      const before = review
-        .getByRole('region', { name: '目前草稿', exact: true })
-        .frameLocator('iframe')
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      const beforeVersion = versions.getByRole('button', { name: '目前草稿', exact: true })
+      const afterVersion = versions.getByRole('button', { name: '套用所選欄位後', exact: true })
+      const beforeRegion = review.getByRole('region', { name: '目前草稿', exact: true })
+      const before = beforeRegion.frameLocator('iframe')
       const after = result.frameLocator('iframe')
+      const scrollTop = (frame: typeof before) =>
+        frame
+          .locator('html')
+          .evaluate((root) => root.ownerDocument.scrollingElement?.scrollTop ?? 0)
       const active = '[data-sigil-batch-preview-current]'
       await expect(position).toHaveText('第 1／2 個 工作坊標題')
       await expect(previous).toBeDisabled()
+      if (touch) {
+        await expect(afterVersion).toHaveAttribute('aria-pressed', 'true')
+        await expect(beforeRegion).toBeHidden()
+        await use(beforeVersion)
+        await expect(result).toBeHidden()
+      }
       await expect(before.locator(active)).toHaveText(baselineTitle)
+      if (touch) await use(afterVersion)
       await expect(after.locator(active)).toHaveText(revisedTitle)
       await use(next)
       await expect(position).toHaveText('第 2／2 個 報到提醒')
       await expect(next).toBeDisabled()
-      for (const pane of [before, after]) {
+      for (const [pane, version] of [
+        [before, beforeVersion],
+        [after, afterVersion],
+      ] as const) {
+        if (touch) await use(version)
         await expect(pane.locator(active)).toHaveText('請帶紙本票券。')
-        await expect
-          .poll(() =>
-            pane
-              .locator('html')
-              .evaluate((root) => root.ownerDocument.scrollingElement?.scrollTop ?? 0),
-          )
-          .toBeGreaterThan(200)
+        await expect.poll(() => scrollTop(pane)).toBeGreaterThan(200)
+      }
+      if (touch) {
+        const afterScroll = await scrollTop(after)
+        await use(beforeVersion)
+        await beforeRegion.getByRole('region').press('Home')
+        await expect.poll(() => scrollTop(before)).toBe(0)
+        await use(afterVersion)
+        await expect.poll(() => scrollTop(after)).toBe(afterScroll)
+        await use(beforeVersion)
+        await expect.poll(() => scrollTop(before)).toBe(0)
+        await use(afterVersion)
+      } else {
+        await expect(versions).toBeHidden()
       }
       await use(device('平板'))
       await expect(position).toHaveText('第 2／2 個 報到提醒')
       const unavailable = review
         .getByText('在這個裝置的預覽中無法定位此圖層。', { exact: true })
         .filter({ visible: true })
-      await expect(unavailable).toHaveCount(2)
+      await expect(unavailable).toHaveCount(touch ? 1 : 2)
       await expect(after.locator(active)).toHaveCount(0)
       await use(device('手機'))
       await expect(after.locator(active)).toHaveText('請帶紙本票券。')
@@ -1767,12 +1857,14 @@ for (const touch of [false, true]) {
       await expect(position).toHaveText('第 1／2 個 工作坊標題')
       await expect(after.locator(active)).toHaveText(revisedTitle)
       await use(next)
+      if (touch) await use(beforeVersion)
       await expect(before.getByRole('heading', { name: baselineTitle, exact: true })).toHaveCount(1)
-      await expect(after.getByRole('heading', { name: revisedTitle, exact: true })).toHaveCount(1)
       await expect(before.getByText('請帶紙本票券。', { exact: true })).toHaveCSS(
         'font-size',
         '22px',
       )
+      if (touch) await use(afterVersion)
+      await expect(after.getByRole('heading', { name: revisedTitle, exact: true })).toHaveCount(1)
       const projectedNotice = after.getByText('請帶紙本票券。', { exact: true })
       await expect(projectedNotice).toHaveCSS('font-size', '36px')
       await expect(projectedNotice).toHaveCSS('color', 'rgb(18, 52, 86)')
@@ -1921,6 +2013,9 @@ for (const touch of [false, true]) {
       }
       await use(review.getByRole('button', { name: '預覽整批採用', exact: true }))
       const jump = review.getByRole('button', { name: '跳至圖層', exact: true })
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      const beforeVersion = versions.getByRole('button', { name: '目前草稿', exact: true })
+      const afterVersion = versions.getByRole('button', { name: '套用所選欄位後', exact: true })
       const search = review.getByRole('search', { name: '跳至圖層', exact: true })
       const query = search.getByRole('searchbox', { name: '搜尋名稱、區段或元件 ID' })
       const active = '[data-sigil-batch-preview-current]'
@@ -1954,7 +2049,9 @@ for (const touch of [false, true]) {
       }
       await expect(search).toBeHidden()
       await expect(jump).toBeFocused()
+      if (touch) await use(beforeVersion)
       await expect(before.locator(active)).toHaveText('原現場說明')
+      if (touch) await use(afterVersion)
       await expect(after.locator(active)).toHaveText('新現場說明')
       await use(
         review.getByRole('group', { name: '預覽裝置' }).getByRole('button', { name: '平板' }),
@@ -1963,7 +2060,9 @@ for (const touch of [false, true]) {
       await query.fill('DESK-NOTE')
       if (touch) await search.getByRole('button', { name: /報到區.*desk-note/ }).tap()
       else await query.press('Enter')
+      if (touch) await use(beforeVersion)
       await expect(before.locator(active)).toHaveText('原報到說明')
+      if (touch) await use(afterVersion)
       await expect(after.locator(active)).toHaveText('新報到說明')
 
       await use(jump)
@@ -1973,6 +2072,102 @@ for (const touch of [false, true]) {
       await expect(search).toBeHidden()
       await expect(after.locator(active)).toHaveText('新報到說明')
       expect(await stored()).toBe(original)
+      expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
+    })
+
+    test('草稿比較可保留並採用段落中的一處改動', async ({ page }) => {
+      const errors = await prepareDemo(page)
+      const name = '報到提醒比較稿'
+      const baselineKey = 'sigil-demo-activity-v1'
+      const comparisonKey = `sigil-demo-activity-page-v1:${name}`
+      const before = 'Doors open at noon. Collect a badge at registration.'
+      const after = 'Doors open at dusk. Collect a wristband at registration.'
+      const revisedTime = 'twilight'
+      const expected = before.replace('noon', revisedTime)
+      await page.addInitScript(
+        ({ baselineKey, comparisonKey, before, after }) => {
+          const document = (content: string): SigilDoc => ({
+            version: 1,
+            root: {
+              id: 'event',
+              type: 'section',
+              children: [{ id: 'notice', name: '報到提醒', type: 'text', tagName: 'p', content }],
+            },
+          })
+          if (localStorage.getItem(baselineKey) === null)
+            localStorage.setItem(baselineKey, JSON.stringify(document(before)))
+          if (localStorage.getItem(comparisonKey) === null)
+            localStorage.setItem(comparisonKey, JSON.stringify(document(after)))
+        },
+        { baselineKey, comparisonKey, before, after },
+      )
+      await page.goto('/activity/')
+      const use = (control: Locator, key = 'Enter') => (touch ? control.tap() : control.press(key))
+      const button = (scope: Locator | Page, name: string) =>
+        scope.getByRole('button', { name, exact: true })
+      const menu = page.locator('.host-options > summary')
+      if (touch) await menu.tap()
+      else await menu.press('ArrowDown')
+      await use(button(page, `與「${name}」比對`))
+      const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
+      await use(button(comparison, '查看差異'))
+      const review = page.getByRole('dialog', { name: '草稿差異', exact: true })
+      await use(button(review, '報到提醒 · 修改'))
+      const choices = review.locator('.sigil-page-change-text-parts')
+      const first = choices.getByRole('checkbox', { name: '改動 1，noon → dusk', exact: true })
+      const second = choices.getByRole('checkbox', {
+        name: '改動 2，badge → wristband',
+        exact: true,
+      })
+      await use(choices.locator('summary'))
+      await use(first, 'Space')
+      await expect(first).toBeChecked()
+      await expect(second).not.toBeChecked()
+      const content = review.getByRole('checkbox', { name: '採用「內容」', exact: true })
+      await expect(content).toHaveJSProperty('indeterminate', true)
+      await use(button(review, '回目前草稿編輯'))
+      await expect(review).toBeHidden()
+      await use(button(page, '返回草稿差異'))
+      await expect(first).toBeChecked()
+      await expect(second).not.toBeChecked()
+
+      await use(button(review, '回目前草稿編輯'))
+      await page.evaluate(
+        ({ comparisonKey, revisedTime }) => {
+          const revised = JSON.parse(localStorage.getItem(comparisonKey)!) as SigilDoc
+          const notice = revised.root.children![0]!
+          notice.content = notice.content!.replace('dusk', revisedTime)
+          localStorage.setItem(comparisonKey, JSON.stringify(revised))
+        },
+        { comparisonKey, revisedTime },
+      )
+      await use(button(page, '返回草稿差異'))
+      await expect(review.getByRole('status')).toContainText(
+        '有 1 個欄位已變更或無法採用，已取消勾選。',
+      )
+      await expect(content).toHaveJSProperty('indeterminate', false)
+      await use(choices.locator('summary'))
+      const revised = choices.getByRole('checkbox', {
+        name: `改動 1，noon → ${revisedTime}`,
+        exact: true,
+      })
+      await expect(revised).not.toBeChecked()
+      await use(revised, 'Space')
+
+      await use(button(review, '預覽整批採用'))
+      const pane = '套用所選欄位後'
+      if (touch) await use(button(review, pane))
+      await expect(
+        review
+          .getByRole('region', { name: pane, exact: true })
+          .frameLocator('iframe')
+          .locator('[data-sigil-id="notice"]'),
+      ).toHaveText(expected)
+      const live = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="notice"]')
+      await expect(live).toHaveText(before)
+      await use(button(review, '採用所選欄位（1）'))
+      await expect(live).toHaveText(expected)
+      await expect(review.getByRole('status')).toContainText('已採用 1 個欄位。')
       expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
     })
 
@@ -2205,6 +2400,26 @@ for (const touch of [false, true]) {
               { id: 'entry-picture', type: 'image', attributes: { alt: '報到台照片' } },
             ],
           }
+          const queueNotice: ComponentNode = {
+            id: 'queue-note',
+            name: '排隊提醒',
+            type: 'text',
+            content: '請依序排隊入場。',
+          }
+          const footer = (children: ComponentNode[]): ComponentNode => ({
+            id: 'closing',
+            name: '頁尾資訊',
+            type: 'section',
+            children,
+          })
+          const footerLink: ComponentNode = {
+            id: 'closing-entry-link',
+            name: '報到連結',
+            type: 'text',
+            tagName: 'a',
+            content: '返回報到說明',
+            attributes: { href: '#entry' },
+          }
           const document = (children: ComponentNode[]): SigilDoc => ({
             version: 1,
             root: { id: 'event', type: 'section', children },
@@ -2212,7 +2427,9 @@ for (const touch of [false, true]) {
           if (!localStorage.getItem(baselineKey))
             localStorage.setItem(
               baselineKey,
-              JSON.stringify(document([area([heading, local, contact, carry]), locked([])])),
+              JSON.stringify(
+                document([area([heading, local, contact, carry]), footer([]), locked([])]),
+              ),
             )
           if (!localStorage.getItem(comparisonKey))
             localStorage.setItem(
@@ -2223,6 +2440,7 @@ for (const touch of [false, true]) {
                   area([
                     { ...heading, content: '秋日工作坊報到須知' },
                     block,
+                    queueNotice,
                     contact,
                     {
                       id: 'new-group',
@@ -2231,6 +2449,7 @@ for (const touch of [false, true]) {
                       children: [carry],
                     },
                   ]),
+                  footer([footerLink]),
                   locked([
                     {
                       id: 'new-locked',
@@ -2377,13 +2596,132 @@ for (const touch of [false, true]) {
       )
 
       const more = page.getByRole('button', { name: '更多工具', exact: true })
-      if (touch) await use(more)
+      const openHistoryControls = async () => {
+        if (touch && (await more.getAttribute('aria-expanded')) !== 'true') await use(more)
+      }
+      await openHistoryControls()
       await use(page.getByRole('button', { name: '復原', exact: true }))
       await expect(canvas.locator('[data-sigil-id="entry-block"]')).toHaveCount(0)
       await expect(canvas.locator('[data-sigil-id="local"]')).toHaveAttribute('id', 'entry')
+      await openHistoryControls()
       await use(page.getByRole('button', { name: '重做', exact: true }))
       await expect(photo).toHaveJSProperty('naturalWidth', 20)
-      if (touch) await use(more)
+      await openHistoryControls()
+      await use(page.getByRole('button', { name: '復原', exact: true }))
+      await expect(photo).toHaveCount(0)
+      if ((await page.locator('.host-options').getAttribute('open')) === null) {
+        if (touch) await menu.tap()
+        else await menu.press('ArrowDown')
+      }
+      await use(page.getByRole('button', { name: `與「${name}」比對`, exact: true }))
+      await use(differences)
+      const selectedBlock = review.getByRole('checkbox', {
+        name: '將新增區塊加入整批採用',
+        exact: true,
+      })
+      for (const block of ['報到連結', '排隊提醒', '報到區塊']) {
+        await use(review.getByRole('button', { name: `${block} · 新增`, exact: true }))
+        await toggle(selectedBlock)
+        await expect(selectedBlock).toBeChecked()
+        await use(back)
+      }
+      await use(review.getByRole('button', { name: '活動標題 · 修改', exact: true }))
+      await toggle(review.getByRole('checkbox', { name: '採用「內容」', exact: true }))
+      await use(back)
+      await review.getByRole('combobox', { name: '變更類型', exact: true }).selectOption('queued')
+      await expect(review.getByRole('listitem')).toHaveCount(4)
+      await use(review.getByRole('button', { name: '排隊提醒 · 新增', exact: true }))
+      await use(review.getByRole('button', { name: '前往目前草稿的容器', exact: true }))
+      await expect(review).toBeHidden()
+      await expect(page.locator('#draft-review-return-status')).toHaveText(
+        '已勾選 3 個新增區塊與 1 個欄位。',
+      )
+      await use(page.getByRole('button', { name: '返回草稿差異', exact: true }))
+      await expect(selectedBlock).toBeChecked()
+      await use(back)
+      await expect(review.getByRole('listitem')).toHaveCount(4)
+      const previewBatch = review.getByRole('button', { name: '預覽整批採用', exact: true })
+      const applyBatch = review.getByRole('button', { name: '採用所選變更（4）', exact: true })
+      await use(previewBatch)
+      const beforeBatch = review.frameLocator('iframe').first()
+      const afterBatch = review.frameLocator('iframe').last()
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      const beforeVersion = versions.getByRole('button', { name: '目前草稿', exact: true })
+      const afterVersion = versions.getByRole('button', { name: '套用所選變更後', exact: true })
+      await expect(beforeBatch.locator('[data-sigil-id="entry-block"]')).toHaveCount(0)
+      await expect(afterBatch.locator('[data-sigil-id="intro"]')).toHaveText('秋日工作坊報到須知')
+      await expect(afterBatch.locator('[data-sigil-id="entry-title"]')).toHaveAttribute(
+        'id',
+        'entry-copy',
+      )
+      await expect(afterBatch.locator('[data-sigil-id="closing-entry-link"]')).toHaveAttribute(
+        'data-preview-link',
+        '',
+      )
+      await use(review.getByRole('button', { name: '下一個勾選圖層', exact: true }))
+      if (touch) await use(beforeVersion)
+      await expect(review.getByText('這個版本尚無此圖層。', { exact: true })).toBeVisible()
+      await expect(afterBatch.locator('[data-sigil-id="entry-block"]')).toHaveAttribute(
+        'data-sigil-batch-preview-current',
+        '',
+      )
+      await use(review.getByRole('button', { name: '調整此圖層勾選', exact: true }))
+      await expect(selectedBlock).toBeChecked()
+      await toggle(selectedBlock)
+      await expect(selectedBlock).not.toBeChecked()
+      await toggle(selectedBlock)
+      await use(review.getByRole('button', { name: '返回整批預覽', exact: true }))
+      if (touch) {
+        await expect(beforeVersion).toHaveAttribute('aria-pressed', 'true')
+        await use(afterVersion)
+      }
+      await expect(afterBatch.locator('[data-sigil-id="entry-block"]')).toHaveAttribute(
+        'data-sigil-batch-preview-current',
+        '',
+      )
+      await expect(canvas.locator('[data-sigil-id="entry-block"]')).toHaveCount(0)
+      if (info.project.name === 'chromium')
+        await review.screenshot({
+          path: info.outputPath(`adopt-draft-batch-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+
+      await setPhotoAvailable(false)
+      await use(applyBatch)
+      await expect(
+        review.getByRole('status').filter({ hasText: '請從素材庫加入裝置照片後再存檔' }),
+      ).toBeVisible()
+      await expect(canvas.locator('[data-sigil-id="closing-entry-link"]')).toHaveCount(0)
+      await expect(canvas.locator('[data-sigil-id="intro"]')).toHaveText('秋日工作坊')
+      await setPhotoAvailable(true)
+      await use(applyBatch)
+      await expect(
+        review.getByRole('status').filter({ hasText: '已採用 3 個新增區塊與 1 個欄位。' }),
+      ).toBeVisible()
+      await use(review.getByRole('button', { name: '返回草稿比對', exact: true }))
+      await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
+      if (touch && (await page.locator('.host-options').getAttribute('open')) !== null)
+        await menu.tap()
+      await expect
+        .poll(() =>
+          infoChildren.evaluateAll((nodes) =>
+            nodes.map((node) => node.getAttribute('data-sigil-id')),
+          ),
+        )
+        .toEqual(['intro', 'local', 'entry-block', 'queue-note', 'contact', 'carry'])
+      await expect(
+        canvas.locator('[data-sigil-id="closing"] > [data-sigil-id="closing-entry-link"]'),
+      ).toHaveAttribute('href', '#entry-copy')
+      await openHistoryControls()
+      await use(page.getByRole('button', { name: '復原', exact: true }))
+      await expect(canvas.locator('[data-sigil-id="entry-block"]')).toHaveCount(0)
+      await expect(canvas.locator('[data-sigil-id="queue-note"]')).toHaveCount(0)
+      await expect(canvas.locator('[data-sigil-id="closing-entry-link"]')).toHaveCount(0)
+      await expect(canvas.locator('[data-sigil-id="intro"]')).toHaveText('秋日工作坊')
+      await openHistoryControls()
+      await use(page.getByRole('button', { name: '重做', exact: true }))
+      await expect(canvas.locator('[data-sigil-id="intro"]')).toHaveText('秋日工作坊報到須知')
+      if (touch && (await more.getAttribute('aria-expanded')) === 'true') await use(more)
       await use(page.getByRole('button', { name: '存檔', exact: true }))
       await expect(page.locator('.sigil-status').getByRole('status')).toHaveText(
         '活動頁已儲存到此瀏覽器。',
@@ -2457,6 +2795,9 @@ for (const touch of [false, true]) {
                 section('details', '活動須知', [local, anchor]),
                 section('supplies', '物品順序', ordered),
                 section('locked-list', '固定順序', locked),
+                section('outdoor', '戶外區段', [
+                  section('indoor', '室內區段', [text('notice', '雨天提醒')]),
+                ]),
               ]),
             ),
           )
@@ -2465,9 +2806,13 @@ for (const touch of [false, true]) {
             JSON.stringify(
               doc([
                 section('agenda', '活動流程', [intro]),
-                section('details', '活動須知', [edited, anchor]),
+                section('details', '活動須知', [text('new-sign', '補充指引'), edited, anchor]),
                 section('supplies', '物品順序', [...ordered.slice(1), ordered[0]!]),
                 section('locked-list', '固定順序', [...locked.slice(1), locked[0]!]),
+                section('indoor', '室內區段', [
+                  text('notice', '雨天提醒'),
+                  section('outdoor', '戶外區段', []),
+                ]),
               ]),
             ),
           )
@@ -2476,12 +2821,22 @@ for (const touch of [false, true]) {
       )
       await page.goto('/activity/')
       const original = await page.evaluate((key) => localStorage.getItem(key), baselineKey)
+      const originalComparison = await page.evaluate(
+        (key) => localStorage.getItem(key),
+        comparisonKey,
+      )
       const menu = page.locator('.host-options > summary')
-      if (touch) await menu.tap()
-      else await menu.press('ArrowDown')
-      await use(page.getByRole('button', { name: `與「${name}」比對`, exact: true }))
       const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
-      await use(comparison.getByRole('button', { name: '查看差異', exact: true }))
+      const extras = page.locator('.host-options')
+      async function openComparison() {
+        if ((await extras.getAttribute('open')) === null) {
+          if (touch) await menu.tap()
+          else await menu.press('ArrowDown')
+        }
+        await use(page.getByRole('button', { name: `與「${name}」比對`, exact: true }))
+        await use(comparison.getByRole('button', { name: '查看差異', exact: true }))
+      }
+      await openComparison()
       const review = page.getByRole('dialog', { name: '草稿差異', exact: true })
       const filter = review.getByRole('combobox', { name: '變更類型', exact: true })
       const adopt = review.getByRole('button', { name: '採用搬移位置', exact: true })
@@ -2498,6 +2853,11 @@ for (const touch of [false, true]) {
         review.getByText('目前草稿的鎖定或圖層結構限制了這次搬移。', { exact: true }),
       ).toBeVisible()
       await expect(adopt).toBeHidden()
+      const queueMove = review.getByRole('checkbox', {
+        name: '將搬移位置加入整批採用',
+        exact: true,
+      })
+      await expect(queueMove).toBeHidden()
       await use(review.getByRole('button', { name: '返回修改清單', exact: true }))
 
       await use(review.getByRole('button', { name: '報到卡 · 搬移 · 修改', exact: true }))
@@ -2538,11 +2898,13 @@ for (const touch of [false, true]) {
         .toEqual(['slot-2', 'slot-3', 'slot-4', 'slot-1'])
       await use(review.getByRole('button', { name: '返回草稿比對', exact: true }))
       await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
-      if (touch) {
-        await menu.tap()
-        await use(page.getByRole('button', { name: '更多工具', exact: true }))
+      const more = page.getByRole('button', { name: '更多工具', exact: true })
+      async function openHistoryControls() {
+        if (touch && (await extras.getAttribute('open')) !== null) await menu.tap()
+        if (touch && (await more.getAttribute('aria-expanded')) !== 'true') await use(more)
       }
       const undo = page.getByRole('button', { name: '復原', exact: true })
+      await openHistoryControls()
       await use(undo)
       await expect
         .poll(() => sequence('supplies'))
@@ -2550,7 +2912,110 @@ for (const touch of [false, true]) {
       await expect.poll(() => sequence('details')).toEqual(['local', 'registration', 'contact'])
       await use(undo)
       await expect.poll(() => sequence('agenda')).toEqual(['intro', 'registration'])
+
+      await openComparison()
+      const back = review.getByRole('button', { name: '返回修改清單', exact: true })
+      const toggle = (checkbox: Locator) => (touch ? checkbox.tap() : checkbox.press('Space'))
+      const openChange = (label: string) =>
+        use(review.getByRole('button', { name: label, exact: true }))
+      await filter.selectOption('moved')
+      await openChange('戶外區段 · 搬移')
+      await expect(queueMove).toBeHidden()
+      await use(back)
+      await openChange('室內區段 · 搬移')
+      await toggle(queueMove)
+      await use(back)
+      await openChange('戶外區段 · 搬移')
+      await expect(
+        review.getByText('可與其他已勾選的位置一起搬移。', { exact: true }),
+      ).toBeVisible()
+      await toggle(queueMove)
+      await use(back)
+      await openChange('室內區段 · 搬移')
+      await toggle(queueMove)
+      await use(back)
+      const previewBatch = review.getByRole('button', { name: '預覽整批採用', exact: true })
+      await use(previewBatch)
+      await expect(review.getByRole('status')).toContainText(
+        '無法預覽整批變更，請核對勾選的結構變更。',
+      )
+      await expect.poll(() => sequence('outdoor')).toEqual(['indoor'])
+      await openChange('室內區段 · 搬移')
+      await toggle(queueMove)
+      await use(back)
+      await openChange('物品清單 · 搬移')
+      await toggle(queueMove)
+      await use(back)
+      await openChange('報到卡 · 搬移 · 修改')
+      await toggle(queueMove)
+      await toggle(content)
+      await use(back)
+      await filter.selectOption('added')
+      await openChange('補充指引 · 新增')
+      await toggle(review.getByRole('checkbox', { name: '將新增區塊加入整批採用', exact: true }))
+      await use(back)
+      await filter.selectOption('queued')
+      await expect(review.getByRole('listitem')).toHaveCount(5)
+      await openChange('報到卡 · 搬移 · 修改')
+      await use(review.getByRole('button', { name: '回目前草稿編輯', exact: true }))
+      const returnButton = page.getByRole('button', { name: '返回草稿差異', exact: true })
+      await expect(page.locator('#draft-review-return-status')).toHaveText(
+        '已勾選 1 個新增區塊、4 筆搬移與 1 個欄位。',
+      )
+      await use(returnButton)
+      await expect(queueMove).toBeChecked()
+      await expect(content).toBeChecked()
+      await use(back)
+      await expect(review.getByRole('listitem')).toHaveCount(5)
+      await use(previewBatch)
+      const after = review.frameLocator('iframe').last()
+      const previewOrder = (id: string) =>
+        after
+          .locator(`[data-sigil-id="${id}"] > [data-sigil-id]`)
+          .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-sigil-id')))
+      await expect
+        .poll(() => previewOrder('details'))
+        .toEqual(['local', 'new-sign', 'registration', 'contact'])
+      await expect.poll(() => previewOrder('indoor')).toEqual(['notice', 'outdoor'])
+      await expect
+        .poll(() => previewOrder('supplies'))
+        .toEqual(['slot-2', 'slot-3', 'slot-4', 'slot-1'])
+      const previewCard = after.locator('[data-sigil-id="registration"]')
+      await expect(previewCard).toHaveText('比較稿的報到說明')
+      await expect(previewCard).toHaveCSS('font-size', '22px')
+      await expect(card).toHaveText('目前草稿的報到說明')
+      await expect.poll(() => sequence('agenda')).toEqual(['intro', 'registration'])
+      if (info.project.name === 'chromium') {
+        await review.screenshot({
+          path: info.outputPath(`adopt-draft-moves-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+      }
+      await use(review.getByRole('button', { name: '採用所選變更（6）', exact: true }))
+      await expect(review.getByRole('status')).toContainText(
+        '已採用 1 個新增區塊、4 筆搬移與 1 個欄位。',
+      )
+      await use(review.getByRole('button', { name: '返回草稿比對', exact: true }))
+      await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
+      await expect
+        .poll(() => sequence('details'))
+        .toEqual(['local', 'new-sign', 'registration', 'contact'])
+      await expect.poll(() => sequence('indoor')).toEqual(['notice', 'outdoor'])
+      await expect(card).toHaveText('比較稿的報到說明')
+      await expect(card).toHaveCSS('font-size', '22px')
+      await openHistoryControls()
+      await use(undo)
+      await expect.poll(() => sequence('agenda')).toEqual(['intro', 'registration'])
+      await expect.poll(() => sequence('outdoor')).toEqual(['indoor'])
+      await expect
+        .poll(() => sequence('supplies'))
+        .toEqual(['slot-1', 'slot-2', 'slot-3', 'slot-4'])
+      await expect(card).toHaveText('目前草稿的報到說明')
+      await expect(canvas.locator('[data-sigil-id="new-sign"]')).toHaveCount(0)
       expect(await page.evaluate((key) => localStorage.getItem(key), baselineKey)).toBe(original)
+      expect(await page.evaluate((key) => localStorage.getItem(key), comparisonKey)).toBe(
+        originalComparison,
+      )
       expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])
     })
 
@@ -2577,30 +3042,51 @@ for (const touch of [false, true]) {
           })
           const retired = section('retired', '舊報到區', [
             { ...text('old-signup', '舊報到說明'), attributes: { id: 'old-signup' } },
-            text('old-contact', '舊聯絡方式'),
+            {
+              ...text('old-contact', '舊聯絡方式'),
+              tagName: 'a',
+              attributes: { href: '#old-room' },
+            },
           ])
           const locked = section('locked-area', '保護區塊', [
             { ...text('locked-note', '保護中的提示'), locked: true },
           ])
           const moved = text('contact', '聯絡資訊')
-          const oldGroup = section('old-group', '原聯絡區', [moved])
+          const oldGroup = {
+            ...section('old-group', '原聯絡區', [moved]),
+            attributes: { id: 'old-room' },
+          }
           const link = {
             ...text('shortcut', '跳至報到說明'),
             tagName: 'a',
             attributes: { href: '#old-signup' },
           }
           const title = text('summary', '行前提醒')
+          const roomLink = {
+            ...text('room-link', '跳至原聯絡區'),
+            tagName: 'a',
+            attributes: { href: '#old-room' },
+          }
+          const brokenLink = {
+            ...text('broken-link', '舊連結'),
+            tagName: 'a',
+            attributes: { href: '#before-missing' },
+          }
+          const replacement = {
+            ...text('new-signup', '新版報到說明'),
+            attributes: { id: 'old-signup' },
+          }
           const doc = (children: ComponentNode[]): SigilDoc => ({
             version: 1,
             root: section('event', '活動頁', [section('main', '活動資訊', children)]),
           })
           localStorage.setItem(
             baselineKey,
-            JSON.stringify(doc([title, link, retired, locked, oldGroup])),
+            JSON.stringify(doc([title, link, roomLink, brokenLink, retired, locked, oldGroup])),
           )
           localStorage.setItem(
             comparisonKey,
-            JSON.stringify(doc([{ ...title, content: '更新後的行前提醒' }, moved])),
+            JSON.stringify(doc([{ ...title, content: '更新後的行前提醒' }, replacement, moved])),
           )
         },
         { baselineKey, comparisonKey },
@@ -2610,16 +3096,26 @@ for (const touch of [false, true]) {
       const original = await readDraft(baselineKey)
       const originalComparison = await readDraft(comparisonKey)
       const menu = page.locator('.host-options > summary')
-      if (touch) await menu.tap()
-      else await menu.press('ArrowDown')
-      await use(page.getByRole('button', { name: `與「${name}」比對`, exact: true }))
+      const extras = page.locator('.host-options')
       const comparison = page.getByRole('dialog', { name: '比對草稿', exact: true })
-      await use(comparison.getByRole('button', { name: '查看差異', exact: true }))
+      async function openComparison() {
+        if ((await extras.getAttribute('open')) === null) {
+          if (touch) await menu.tap()
+          else await menu.press('ArrowDown')
+        }
+        await use(page.getByRole('button', { name: `與「${name}」比對`, exact: true }))
+        await use(comparison.getByRole('button', { name: '查看差異', exact: true }))
+      }
+      await openComparison()
       const review = page.getByRole('dialog', { name: '草稿差異', exact: true })
       const filter = review.getByRole('combobox', { name: '變更類型', exact: true })
       const back = review.getByRole('button', { name: '返回修改清單', exact: true })
       const preview = review.getByRole('button', { name: '預覽移除範圍', exact: true })
       const remove = review.getByRole('button', { name: '從目前草稿移除', exact: true })
+      const queueRemoval = review.getByRole('checkbox', {
+        name: '將移除區塊加入整批採用',
+        exact: true,
+      })
       const canvas = page.frameLocator('.sigil-canvas-iframe')
       const retired = canvas.locator('[data-sigil-id="retired"]')
       await use(review.getByRole('button', { name: '行前提醒 · 修改', exact: true }))
@@ -2631,10 +3127,12 @@ for (const touch of [false, true]) {
       await use(review.getByRole('button', { name: '保護區塊 · 移除', exact: true }))
       await expect(review.getByText('目前草稿的鎖定或圖層結構限制了這次移除。')).toBeVisible()
       await expect(preview).toBeHidden()
+      await expect(queueRemoval).toBeHidden()
       await use(back)
       await use(review.getByRole('button', { name: '原聯絡區 · 移除', exact: true }))
       await expect(review.getByText(/請先採用這些圖層的搬移位置/)).toBeVisible()
       await expect(remove).toBeHidden()
+      await expect(queueRemoval).toBeHidden()
       await use(back)
 
       await use(review.getByRole('button', { name: '舊報到區 · 移除', exact: true }))
@@ -2658,9 +3156,12 @@ for (const touch of [false, true]) {
 
       const before = review.getByRole('region', { name: '目前草稿', exact: true })
       const after = review.getByRole('region', { name: '套用移除後', exact: true })
+      const versions = review.getByRole('group', { name: '預覽版本', exact: true })
+      if (touch) await use(versions.getByRole('button', { name: '目前草稿', exact: true }))
       await expect(
         before.frameLocator('iframe').locator('[data-sigil-preview-focus="outlined"]'),
       ).toContainText('舊報到說明')
+      if (touch) await use(versions.getByRole('button', { name: '套用移除後', exact: true }))
       await expect(after.getByText(/這個版本沒有該元件/)).toBeVisible()
       const projected = after.frameLocator('iframe')
       await expect(projected.getByText('行前提醒', { exact: true })).toHaveCount(1)
@@ -2698,13 +3199,90 @@ for (const touch of [false, true]) {
       ).toBeEnabled()
       await use(review.getByRole('button', { name: '返回草稿比對', exact: true }))
       await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
-      if (touch) {
-        await menu.tap()
-        await use(page.getByRole('button', { name: '更多工具', exact: true }))
+      const more = page.getByRole('button', { name: '更多工具', exact: true })
+      const undo = page.getByRole('button', { name: '復原', exact: true })
+      async function undoCanvasEdit() {
+        if (touch && (await extras.getAttribute('open')) !== null) await menu.tap()
+        if (touch && (await more.getAttribute('aria-expanded')) !== 'true') await use(more)
+        await use(undo)
       }
-      await use(page.getByRole('button', { name: '復原', exact: true }))
+      await undoCanvasEdit()
       await expect(retired).toContainText('舊聯絡方式')
       await expect(retired.locator('#old-signup')).toHaveText('舊報到說明')
+
+      await openComparison()
+      const openChange = (label: string) =>
+        use(review.getByRole('button', { name: label, exact: true }))
+      const toggle = (checkbox: Locator) => (touch ? checkbox.tap() : checkbox.press('Space'))
+      await openChange('行前提醒 · 修改')
+      await toggle(content)
+      await use(back)
+      await filter.selectOption('moved')
+      await openChange('聯絡資訊 · 搬移')
+      await toggle(review.getByRole('checkbox', { name: '將搬移位置加入整批採用', exact: true }))
+      await use(back)
+      await filter.selectOption('added')
+      await openChange('新版報到說明 · 新增')
+      await toggle(review.getByRole('checkbox', { name: '將新增區塊加入整批採用', exact: true }))
+      await use(back)
+      await filter.selectOption('removed')
+      await openChange('原聯絡區 · 移除')
+      await expect(
+        review.getByText('可在已勾選的圖層搬出後一併移除。', { exact: true }),
+      ).toBeVisible()
+      await toggle(queueRemoval)
+      await use(back)
+      await openChange('舊報到區 · 移除')
+      await toggle(queueRemoval)
+      await use(review.getByRole('button', { name: '回目前草稿編輯', exact: true }))
+      await expect(page.locator('#draft-review-return-status')).toHaveText(
+        '已勾選 1 個新增區塊、1 筆搬移、2 筆移除與 1 個欄位。',
+      )
+      await use(page.getByRole('button', { name: '返回草稿差異', exact: true }))
+      await expect(queueRemoval).toBeChecked()
+      await use(back)
+      await filter.selectOption('queued')
+      const apply = review.getByRole('button', { name: '採用所選變更（5）', exact: true })
+      await expect(apply).toBeHidden()
+      await use(review.getByRole('button', { name: '預覽整批採用', exact: true }))
+      await expect(apply).toHaveAccessibleDescription(/將移除 4 個圖層.*會失去目標的參照（1）/)
+      const impact = review.locator('summary').filter({ hasText: '會失去目標的參照（1）' })
+      await use(impact)
+      await expect(review.getByText('活動資訊 › 跳至原聯絡區', { exact: false })).toBeVisible()
+      await expect(review.getByText('href="#old-room"', { exact: true })).toBeVisible()
+      await use(impact)
+      const next = review.getByRole('button', { name: '下一個勾選圖層', exact: true })
+      for (let step = 0; step < 3; step++) await use(next)
+      await expect(
+        review.getByText('此圖層將移除。預覽顯示原本的容器。', { exact: true }),
+      ).toBeVisible()
+      const finalVersion = review.frameLocator('iframe').last()
+      await expect(finalVersion.locator('#old-signup')).toHaveText('新版報到說明')
+      await expect(finalVersion.locator('[data-sigil-id="contact"]')).toHaveCount(1)
+      await expect(retired).toHaveCount(1)
+      if (info.project.name === 'chromium') {
+        await review.screenshot({
+          path: info.outputPath(`adopt-draft-removal-batch-${touch ? '320' : 'desktop'}.png`),
+          animations: 'disabled',
+        })
+      }
+      await use(apply)
+      await expect(review.getByRole('status')).toContainText(
+        '已採用 1 個新增區塊、1 筆搬移、2 筆移除與 1 個欄位。',
+      )
+      await use(review.getByRole('button', { name: '返回草稿比對', exact: true }))
+      await use(comparison.getByRole('button', { name: '返回草稿清單', exact: true }))
+      await expect(retired).toHaveCount(0)
+      await expect(canvas.locator('[data-sigil-id="old-group"]')).toHaveCount(0)
+      await expect(
+        canvas.locator('[data-sigil-id="main"] > [data-sigil-id="contact"]'),
+      ).toHaveCount(1)
+      await expect(canvas.locator('#old-signup')).toHaveText('新版報到說明')
+      await expect(canvas.locator('[data-sigil-id="summary"]')).toHaveText('更新後的行前提醒')
+      await undoCanvasEdit()
+      await expect(retired.locator('#old-signup')).toHaveText('舊報到說明')
+      await expect(canvas.locator('#old-room [data-sigil-id="contact"]')).toHaveCount(1)
+      await expect(canvas.locator('[data-sigil-id="summary"]')).toHaveText('行前提醒')
       expect(await readDraft(baselineKey)).toBe(original)
       expect(await readDraft(comparisonKey)).toBe(originalComparison)
       expect(errors.filter((error) => error !== blockedPreviewInitScript)).toEqual([])

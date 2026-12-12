@@ -10,6 +10,7 @@ import { inheritedStylePreview } from './canvas-style-preview.js'
 import type { ComponentDisplayNameOptions } from './component-name.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { editingPickers } from './preview-picker.js'
+import { highlightSearchText, normalizeSearchText } from './search-excerpt.js'
 import { createStyleBrushModel } from './style-brush-model.js'
 import { deviceLabel } from './style-device.js'
 import type { StyleTransferSnapshot } from './style-transfer-targets.js'
@@ -33,6 +34,24 @@ const words = {
   ],
   count: ['已選 {n} 個', '{n} selected'],
   review: ['已選元件', 'Selected components'],
+  reviewSearch: ['搜尋已選元件', 'Search selected components'],
+  reviewSearchHelp: [
+    '以元件名稱或容器路徑篩選清單。',
+    'Filter the list by component name or container path.',
+  ],
+  clearReviewSearch: ['清除搜尋', 'Clear search'],
+  noReviewMatches: [
+    '找不到相符的元件。可改用名稱或容器路徑。',
+    'No matches. Try a component name or container path.',
+  ],
+  reviewPage: ['{first}–{last} / {n}', '{first}–{last} / {n}'],
+  reviewMatches: ['符合 {n} 筆', 'Matching components: {n}'],
+  reviewPageLabel: [
+    '第 {first} 到 {last} 筆，符合 {n} 個元件',
+    'Showing {first} to {last} of {n} matching components',
+  ],
+  reviewPrevious: ['前一頁', 'Previous page'],
+  reviewNext: ['下一頁', 'Next page'],
   empty: ['尚未選取元件', 'No components selected'],
   locate: ['定位 {name}', 'Locate {name}'],
   locateFailed: [
@@ -42,9 +61,16 @@ const words = {
   remove: ['移除', 'Remove'],
   removeTarget: ['移除 {name}', 'Remove {name}'],
   clear: ['清除全部', 'Clear selection'],
+  clearWhileSearching: ['清除全部 {n} 個', 'Clear all {n} selected'],
   addMatching: ['加入 {n} 個同類', 'Add {n} matches'],
   addOneMatching: ['加入 1 個同類', 'Add 1 match'],
   matchingHelp: ['加入同一容器內的同類元件。', 'Add matching components in the same container.'],
+  byClass: ['依 CSS 類別加入', 'Add by CSS class'],
+  addClassCount: ['加入 {n} 個', 'Add {n}'],
+  addClassHelp: [
+    '加入本頁可編輯且樣式有差異的 {class} 元件',
+    'Add editable {class} components on this page that have different styles',
+  ],
   apply: ['套用至 {n} 個元件', 'Apply to {n} components'],
   one: ['套用至 1 個元件', 'Apply to 1 component'],
   cancel: ['取消', 'Cancel'],
@@ -59,6 +85,7 @@ const words = {
   selected: ['已勾選', 'Selected'],
   failed: ['無法套用樣式，請重試。', 'Could not apply styles. Try again.'],
 } as const
+const reviewPageSize = 8
 
 const css = `
 .sigil-style-brush {display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;box-sizing:border-box;max-inline-size:100%;padding:8px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:6px;background:var(--sigil-color-surface,#fff);color:var(--sigil-color-text,#172033);font:14px/1.35 var(--sigil-font-sans,system-ui,sans-serif);}
@@ -73,7 +100,7 @@ const css = `
 .sigil-style-brush .sigil-brush-apply {background:var(--sigil-color-accent,#4338ca);border-color:transparent;color:#fff;font-weight:600;}
 .sigil-style-brush button[aria-pressed=true] {background:var(--sigil-color-accent-soft,#eef2ff);color:var(--sigil-color-accent,#4338ca);border-color:currentColor;}
 .sigil-style-brush button:is(:disabled,[aria-disabled=true]) {opacity:.55;cursor:default;}
-.sigil-style-brush :is(button:focus-visible,summary:focus-visible,label:has(input:focus-visible)) {outline:2px solid currentColor;outline-offset:-4px;}
+.sigil-style-brush :is(button:focus-visible,summary:focus-visible,input:focus-visible,label:has(input:focus-visible)) {outline:2px solid currentColor;outline-offset:-4px;}
 .sigil-style-brush button[aria-expanded]::after {content:'';display:inline-block;inline-size:.42em;block-size:.42em;margin-inline-start:.6em;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-.16em) rotate(45deg);}
 .sigil-style-brush button[aria-expanded=true]::after {transform:rotate(225deg);}
 .sigil-style-brush .sigil-brush-scope {display:flex;flex:1 0 100%;flex-wrap:wrap;align-items:center;gap:4px 8px;box-sizing:border-box;min-inline-size:0;margin:0;padding:4px;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
@@ -87,13 +114,29 @@ const css = `
 .sigil-style-brush .sigil-brush-declarations[open] .sigil-brush-declaration-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));max-block-size:min(18dvh,8.5rem);overflow:auto;overscroll-behavior:contain;}
 .sigil-style-brush .sigil-brush-declaration-list label {display:grid;grid-template-columns:auto minmax(0,2fr) minmax(0,1fr);gap:8px;}
 .sigil-style-brush .sigil-brush-declaration-list label code:last-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--sigil-color-muted,#64748b);}
-.sigil-style-brush .sigil-brush-review {flex:1 0 100%;box-sizing:border-box;max-block-size:min(25dvh,12rem);min-inline-size:0;padding:6px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
+.sigil-style-brush .sigil-brush-review:not([hidden]) {flex:1 0 100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto;gap:4px;box-sizing:border-box;max-block-size:min(30dvh,14rem);min-inline-size:0;padding:6px;border:1px solid var(--sigil-color-border,#cbd5e1);border-radius:5px;}
+.sigil-style-brush .sigil-brush-review:has(>.sigil-brush-review-query[hidden]) {max-block-size:min(25dvh,12rem);}
+.sigil-style-brush .sigil-brush-review-content {grid-row:2;min-block-size:0;overflow:auto;overscroll-behavior:contain;}
+.sigil-style-brush .sigil-brush-review-query:not([hidden]) {grid-row:1;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px;}
+.sigil-style-brush .sigil-brush-review-search {grid-column:1/-1;box-sizing:border-box;inline-size:100%;min-block-size:44px;min-inline-size:0;padding:6px 10px;border:1px solid var(--sigil-color-border-strong,#94a3b8);border-radius:5px;background:var(--sigil-color-surface,#fff);color:inherit;font:inherit;font-size:max(16px,1em);}
+.sigil-style-brush .sigil-brush-review-search:has(+button:not([hidden])) {grid-column:auto;}
+.sigil-style-brush .sigil-brush-review-search::-webkit-search-cancel-button {display:none;}
+.sigil-style-brush .sigil-brush-review-query button {min-inline-size:44px;}
+.sigil-style-brush .sigil-brush-review-pages:not([hidden]) {grid-row:3;display:flex;align-items:center;justify-content:space-between;gap:6px;}
+.sigil-style-brush .sigil-brush-review-page {min-inline-size:0;overflow-wrap:anywhere;margin-inline:auto;color:var(--sigil-color-muted,#475569);font-variant-numeric:tabular-nums;}
 .sigil-style-brush .sigil-brush-review ul {display:grid;gap:4px;list-style:none;margin:0;padding:0;}
 .sigil-style-brush .sigil-brush-review li {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;}
 .sigil-style-brush .sigil-brush-review p {margin:4px;}
 .sigil-style-brush .sigil-brush-review small {display:block;color:var(--sigil-color-muted,#64748b);}
+.sigil-style-brush .sigil-brush-review mark {background:var(--sigil-color-accent-soft,#eef2ff);color:inherit;font-weight:650;}
 .sigil-style-brush .sigil-brush-review li button:first-child {min-inline-size:0;text-align:start;overflow-wrap:anywhere;}
 .sigil-style-brush .sigil-brush-review-actions {display:flex;flex-wrap:wrap;justify-content:flex-end;gap:6px;margin-block-start:6px;}
+.sigil-style-brush .sigil-brush-classes {margin-block:6px;border-block-start:1px solid var(--sigil-color-border,#cbd5e1);}
+.sigil-style-brush .sigil-brush-classes summary {box-sizing:border-box;min-block-size:44px;padding:12px 6px;cursor:pointer;}
+.sigil-style-brush .sigil-brush-classes li {display:block;}
+.sigil-style-brush .sigil-brush-classes li button {display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;}
+.sigil-style-brush .sigil-brush-classes code {min-inline-size:0;overflow-wrap:anywhere;}
+.sigil-style-brush .sigil-brush-classes small {flex:none;font-variant-numeric:tabular-nums;}
 .sigil-style-brush .sigil-brush-review [hidden] {display:none;}
 .sigil-theme-dark .sigil-style-brush {color-scheme:dark;background:var(--sigil-color-surface,#1e293b);color:var(--sigil-color-text,#f1f5f9);}
 .sigil-theme-dark .sigil-style-brush .sigil-brush-apply {background:var(--sigil-color-accent,#a5b4fc);color:#111827;}
@@ -214,12 +257,45 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   review.hidden = true
   reviewToggle.setAttribute('aria-controls', review.id)
   reviewToggle.setAttribute('aria-expanded', 'false')
+  const reviewQuery = doc.createElement('div')
+  reviewQuery.className = 'sigil-brush-review-query'
+  const reviewSearch = doc.createElement('input')
+  reviewSearch.className = 'sigil-brush-review-search'
+  reviewSearch.type = 'search'
+  reviewSearch.autocomplete = 'off'
+  const clearSearch = doc.createElement('button')
+  clearSearch.type = 'button'
+  clearSearch.textContent = '×'
+  reviewQuery.append(reviewSearch, clearSearch)
+  const reviewContent = doc.createElement('div')
+  reviewContent.className = 'sigil-brush-review-content'
   const list = doc.createElement('ul')
+  list.id = review.id + '-list'
   list.setAttribute('role', 'list')
+  reviewSearch.setAttribute('aria-controls', list.id)
+  const reviewPages = doc.createElement('div')
+  reviewPages.className = 'sigil-brush-review-pages'
+  const previousPage = doc.createElement('button')
+  const nextPage = doc.createElement('button')
+  previousPage.type = nextPage.type = 'button'
+  previousPage.setAttribute('aria-controls', list.id)
+  nextPage.setAttribute('aria-controls', list.id)
+  const pageCount = doc.createElement('span')
+  pageCount.className = 'sigil-brush-review-page'
+  pageCount.setAttribute('role', 'status')
+  reviewPages.append(previousPage, pageCount, nextPage)
   const locateStatus = doc.createElement('p')
   locateStatus.setAttribute('role', 'status')
   locateStatus.hidden = true
   const empty = doc.createElement('p')
+  empty.setAttribute('role', 'status')
+  const classes = doc.createElement('details')
+  classes.className = 'sigil-brush-classes'
+  classes.hidden = true
+  const classSummary = doc.createElement('summary')
+  const classList = doc.createElement('ul')
+  classList.setAttribute('role', 'list')
+  classes.append(classSummary, classList)
   const reviewActions = doc.createElement('div')
   reviewActions.className = 'sigil-brush-review-actions'
   const addMatching = doc.createElement('button')
@@ -227,7 +303,8 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   const clear = doc.createElement('button')
   clear.type = 'button'
   reviewActions.append(addMatching, clear)
-  review.append(locateStatus, empty, list, reviewActions)
+  reviewContent.append(locateStatus, empty, list, classes, reviewActions)
+  review.append(reviewQuery, reviewContent, reviewPages)
   const actions = doc.createElement('div')
   actions.className = 'sigil-brush-actions'
   const preview = doc.createElement('button')
@@ -249,6 +326,7 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
   let session: ReturnType<typeof register>
   let located: Element | undefined
   let reviewSignature: string | undefined
+  let reviewPage = 0
   const marked = new Map<string, Element>()
   const projections = new Map<
     string,
@@ -273,21 +351,36 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
       undefined
     )
   }
-  function matchingElements() {
-    const choice = model.matchingSiblings()
-    const anchor = choice && targetElement(choice.anchorId)
-    if (!choice || !anchor) return []
+  function visibleMatches(candidates: ReadonlySet<string>, tag?: string) {
     const matches: { id: string; el: Element }[] = []
+    if (!candidates.size) return matches
     for (const el of inside!.querySelectorAll('[data-sigil-id]')) {
       const id = el.getAttribute('data-sigil-id')!
       if (
-        choice.candidates.has(id) &&
-        el.localName === anchor.localName &&
+        candidates.has(id) &&
+        (tag === undefined || el.localName === tag) &&
         el.checkVisibility?.({ visibilityProperty: true }) !== false
       )
         matches.push({ id, el })
     }
     return matches
+  }
+  function matchingElements() {
+    const choice = model.matchingSiblings()
+    const anchor = choice && targetElement(choice.anchorId)
+    return choice && anchor ? visibleMatches(choice.candidates, anchor.localName) : []
+  }
+  function classChoices() {
+    const groups = model.matchingClasses()
+    const visible = new Set(
+      visibleMatches(new Set(groups.flatMap(({ candidates }) => candidates))).map(({ id }) => id),
+    )
+    return groups
+      .map(({ name, candidates }) => ({
+        name,
+        count: candidates.filter((id) => visible.has(id)).length,
+      }))
+      .filter(({ count }) => count > 0)
   }
   function markPicked(id: string, el: Element) {
     marked.set(id, el)
@@ -363,14 +456,34 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     reviewToggle.textContent = t('review')
     if (review.hidden) return
     const targets = model.reviewTargets()
+    if (targets.length === 0) reviewSearch.value = ''
+    const query = normalizeSearchText(reviewSearch.value)
+    const terms = query ? query.split(' ') : []
+    const matches = query
+      ? targets.filter(({ name, ancestors }) => {
+          const searchable = normalizeSearchText([name, ...ancestors].join(' '))
+          return terms.every((term) => searchable.includes(term))
+        })
+      : targets
+    const lastPage = Math.max(0, Math.ceil(matches.length / reviewPageSize) - 1)
+    reviewPage = Math.max(0, Math.min(lastPage, reviewPage))
+    const first = reviewPage * reviewPageSize
+    const visible = matches.slice(first, first + reviewPageSize)
     const matchCount = matchingElements().length
+    const byClass = classChoices()
     const signature = JSON.stringify([
       language(),
       t('same'),
       t('locate'),
       t('removeTarget'),
       matchCount,
-      targets,
+      byClass,
+      targets.length,
+      visible,
+      matches.length,
+      reviewPage,
+      query,
+      !!reviewSearch.value,
     ])
     if (signature === reviewSignature) return
     reviewSignature = signature
@@ -380,19 +493,69 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     const rowIndex = oldRow ? Array.from(list.children).indexOf(oldRow) : -1
     const focusedId = rowIndex >= 0 ? oldRow?.dataset.targetId : undefined
     const removeFocused = oldRow?.lastElementChild === focused
-    empty.textContent = t('empty')
-    empty.hidden = targets.length > 0
+    reviewQuery.hidden = targets.length < 5 && !reviewSearch.value && focused !== reviewSearch
+    reviewSearch.placeholder = t('reviewSearch')
+    reviewSearch.setAttribute('aria-label', t('reviewSearch'))
+    reviewSearch.setAttribute('aria-description', t('reviewSearchHelp'))
+    clearSearch.hidden = !reviewSearch.value
+    clearSearch.setAttribute('aria-label', t('clearReviewSearch'))
+    empty.textContent = t(targets.length ? 'noReviewMatches' : 'empty')
+    empty.hidden = matches.length > 0
+    reviewPages.hidden = !lastPage && (!query || !matches.length)
+    previousPage.hidden = nextPage.hidden = !lastPage
+    previousPage.disabled = reviewPage === 0
+    nextPage.disabled = reviewPage >= lastPage
+    previousPage.textContent = t('reviewPrevious')
+    nextPage.textContent = t('reviewNext')
+    const range = (key: 'reviewPage' | 'reviewPageLabel') =>
+      t(key, matches.length)
+        .replace('{first}', String(first + 1))
+        .replace('{last}', String(first + visible.length))
+    pageCount.textContent = lastPage ? range('reviewPage') : t('reviewMatches', matches.length)
+    if (lastPage) pageCount.setAttribute('aria-label', range('reviewPageLabel'))
+    else pageCount.removeAttribute('aria-label')
     addMatching.textContent = t(matchCount === 1 ? 'addOneMatching' : 'addMatching', matchCount)
     addMatching.setAttribute('aria-description', t('matchingHelp'))
     addMatching.hidden = !matchCount
-    clear.textContent = t('clear')
+    const focusedClass = classes.contains(focused)
+    classes.hidden = !byClass.length
+    if (classes.hidden) classes.open = false
+    classSummary.textContent = t('byClass')
+    classList.replaceChildren(
+      ...byClass.map(({ name, count }) => {
+        const row = doc.createElement('li')
+        const button = doc.createElement('button')
+        button.type = 'button'
+        const token = doc.createElement('code')
+        token.textContent = '.' + name
+        const caption = doc.createElement('small')
+        caption.textContent = t('addClassCount', count)
+        button.setAttribute(
+          'aria-description',
+          t('addClassHelp').replace('{class}', () => token.textContent!),
+        )
+        button.append(token, caption)
+        button.addEventListener('click', () => {
+          if (writing || !current()) return
+          const group = model.matchingClasses().find((group) => group.name === name)
+          if (!group) return
+          for (const { id, el } of visibleMatches(new Set(group.candidates))) {
+            if (model.add(id)) markPicked(id, el)
+          }
+          refresh()
+        })
+        row.append(button)
+        return row
+      }),
+    )
+    clear.textContent = t(query ? 'clearWhileSearching' : 'clear', targets.length)
     const wasClearing = focused === clear
     clear.hidden = !targets.length
     reviewActions.hidden = !targets.length
     list.setAttribute('aria-label', t('review'))
-    list.hidden = !targets.length
+    list.hidden = !visible.length
     list.replaceChildren(
-      ...targets.map(({ id, name, ancestors, ready }) => {
+      ...visible.map(({ id, name, ancestors, ready }) => {
         const row = doc.createElement('li')
         row.dataset.targetId = id
         const path = ancestors.join(' › ')
@@ -403,12 +566,16 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
           'aria-label',
           t('locate').replace('{name}', () => context),
         )
-        locate.textContent = t('locate').replace('{name}', () => name)
+        highlightSearchText(
+          locate,
+          t('locate').replace('{name}', () => name),
+          terms,
+        )
         if (!ready) locate.setAttribute('aria-description', t('same'))
         const details = [path, ready ? '' : t('same')].filter(Boolean).join(' · ')
         if (details) {
           const caption = doc.createElement('small')
-          caption.textContent = details
+          highlightSearchText(caption, details, terms)
           locate.append(caption)
         }
         locate.addEventListener('click', () => locateTarget(id))
@@ -427,15 +594,25 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
         return row
       }),
     )
-    if (rowIndex >= 0 && targets.length) {
-      const sameRow = targets.findIndex(({ id }) => id === focusedId)
-      const next = list.children[sameRow >= 0 ? sameRow : Math.min(rowIndex, targets.length - 1)]!
+    if (rowIndex >= 0 && visible.length) {
+      const sameRow = visible.findIndex(({ id }) => id === focusedId)
+      const next = list.children[sameRow >= 0 ? sameRow : Math.min(rowIndex, visible.length - 1)]!
       ;(next.children[removeFocused ? 1 : 0] as HTMLButtonElement).focus()
     } else if (rowIndex >= 0 || (wasClearing && !targets.length)) {
-      reviewToggle.focus({ preventScroll: true })
-    } else if (focused === addMatching && addMatching.hidden) {
+      ;(reviewQuery.hidden ? reviewToggle : reviewSearch).focus({ preventScroll: true })
+    } else if (
+      (focused === addMatching && addMatching.hidden) ||
+      (focusedClass && classes.hidden)
+    ) {
       ;(list.querySelector('button') ?? reviewToggle).focus()
+    } else if (focusedClass) {
+      classSummary.focus({ preventScroll: true })
     }
+  }
+  function changeReviewPage(page: number) {
+    reviewPage = page
+    refreshReview()
+    reviewContent.scrollTop = 0
   }
   function restorePreview(id: string) {
     const projection = projections.get(id)
@@ -589,6 +766,38 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     },
     { signal },
   )
+  reviewSearch.addEventListener(
+    'input',
+    (event) => {
+      if (!(event as InputEvent).isComposing) changeReviewPage(0)
+    },
+    { signal },
+  )
+  reviewSearch.addEventListener('compositionend', () => changeReviewPage(0), { signal })
+  reviewSearch.addEventListener(
+    'keydown',
+    (event) => {
+      if (event.key !== 'ArrowDown' || event.isComposing || event.keyCode === 229) return
+      const first = list.querySelector('button')
+      if (first) {
+        event.preventDefault()
+        first.focus()
+      }
+    },
+    { signal },
+  )
+  function resetReviewSearch() {
+    reviewSearch.value = ''
+    reviewSearch.focus({ preventScroll: true })
+    changeReviewPage(0)
+  }
+  clearSearch.addEventListener('click', resetReviewSearch, { signal })
+  function stepReviewPage(direction: -1 | 1) {
+    changeReviewPage(reviewPage + direction)
+    list.querySelector('button')?.focus({ preventScroll: true })
+  }
+  previousPage.addEventListener('click', () => stepReviewPage(-1), { signal })
+  nextPage.addEventListener('click', () => stepReviewPage(1), { signal })
   addMatching.addEventListener(
     'click',
     () => {
@@ -670,6 +879,15 @@ export function openStyleBrush(options: StyleBrushOptions): { close(): void } | 
     if (event.target !== surface && !bar.contains(event.target as Node)) return
     event.preventDefault()
     event.stopPropagation()
+    if (!review.hidden && event.target === reviewSearch && reviewSearch.value) {
+      resetReviewSearch()
+      return
+    }
+    if (!review.hidden && classes.open && classes.contains(event.target as Node)) {
+      classes.open = false
+      classSummary.focus({ preventScroll: true })
+      return
+    }
     if (!review.hidden && (event.target === reviewToggle || review.contains(event.target as Node)))
       return closeReview()
     if (!scope.hidden && (event.target === scopeToggle || scope.contains(event.target as Node))) {

@@ -324,6 +324,9 @@ test('只有套用的試色會跨重開出現在最近用色，可直接重用�
   await button(background, '套用背景顏色').press('Enter')
   await expect(target(page)).toHaveCSS('background-color', 'rgb(36, 105, 92)')
 
+  // 同分頁重開會接續未存修改，先復原才能確認最近用色獨立於頁面色票。
+  await button(page, '復原').click()
+  await expect(target(page)).toHaveCSS('background-color', desktopColor)
   await page.reload()
   await expect(target(page)).toHaveCSS('background-color', desktopColor)
   const source = page.getByRole('treeitem', { name: '週日場次開放報名', exact: true })

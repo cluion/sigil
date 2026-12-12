@@ -4,6 +4,7 @@ import {
   insertNode,
   isPageDirection,
   isPageLanguageTag,
+  listHtmlReferencesAffectedByRemoval,
   readPageIcon,
   isPageMetadataText,
   readPageMetadataUrl,
@@ -11,11 +12,13 @@ import {
   type ComponentNode,
   type Engine,
   type HistoryEngine,
+  type HtmlAnchorReference,
   type I18n,
   type PageChange,
   type PageChangeField,
   type PageChangeKind,
   type PageChangeLocation,
+  type PageEdits,
   type PageFieldEdits,
   type PageMetadataPatch,
   type ReactiveI18n,
@@ -24,15 +27,18 @@ import {
   type RichTextResolver,
   type SigilDoc,
 } from '@cluion/sigil-core'
-import { componentDisplayName } from './component-name.js'
+import { componentDisplayName, isOpaqueComponent } from './component-name.js'
 import { findComponentPath, pageDevices, visibleOnDevices } from './component-path.js'
-import { planDraftBlockAdoption } from './draft-block-adoption.js'
+import { planDraftBlockAdoption, planDraftBlockChanges } from './draft-block-adoption.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import {
   openPageChangePreview,
+  pageChangePreviewStyles,
   type PageChangePreviewTarget,
   type PageChangePreviewViewport,
 } from './page-change-preview.js'
+import { applyPageChangeText, comparePageChangeText } from './page-change-text.js'
+import { canEditPlainContent } from './text-content.js'
 
 export interface PageChangeReviewOptions {
   mount: HTMLElement
@@ -66,18 +72,37 @@ type HistoryStepComparisonOptions = SnapshotComparisonOptions & {
   describeSteps(): { reference: string; selected: string }
 }
 
+type QueuedField = PageChangeField & { textParts?: readonly number[] }
+type FieldSelections = Map<PageChangeField, readonly number[] | undefined>
+
 export interface DraftComparisonReviewState {
   search: string
   filter: PageChangeKind | 'all' | 'queued'
   selectedId?: string | null
   limit: number
   scrollTop: number
-  queued?: readonly { id: string | undefined; fields: readonly PageChangeField[] }[]
+  queued?: readonly { id: string | undefined; fields: readonly QueuedField[] }[]
+  queuedBlocks?: readonly DraftBlockSelection[]
+  queuedRemovals?: readonly DraftBlockSelection[]
+  queuedMoves?: readonly {
+    id: string
+    origin: DraftMovePosition
+    destination: DraftMovePosition
+  }[]
   preview?: {
     change?: PageChangePreviewViewport
     batch?: PageChangePreviewViewport
     linked: boolean
   }
+}
+
+type DraftBlockSelection = { id: string; node: ComponentNode; parentId: string; position: number }
+
+type DraftMovePosition = {
+  parentId: string
+  position: number
+  previousId?: string
+  nextId?: string
 }
 
 export type DraftComparisonReviewOptions = SnapshotComparisonOptions & {
@@ -212,12 +237,14 @@ const copy = {
   previewEditFields: ['調整此圖層勾選', 'Edit this layer’s selections'],
   previewReturnToBatch: ['返回整批預覽', 'Back to batch preview'],
   previewBatchResult: ['套用所選欄位後', 'After applying selected fields'],
+  previewChangesResult: ['套用所選變更後', 'After applying selected changes'],
   previewRestoreResult: ['還原所選欄位後', 'After restoring selected fields'],
   previewBatchFailed: [
     '無法預覽所選欄位，請重新核對。',
     'Review the selected fields to preview them.',
   ],
   preview_device: ['預覽裝置', 'Preview device'],
+  previewVersions: ['預覽版本', 'Preview version'],
   previewWidth: ['預覽寬度', 'Preview width'],
   previewSync: ['同步捲動', 'Sync scrolling'],
   previewSyncMissing: [
@@ -239,6 +266,11 @@ const copy = {
   previewLayerUnavailable: [
     '在這個裝置的預覽中無法定位此圖層。',
     'This layer cannot be located in this device preview.',
+  ],
+  previewBatchMissing: ['這個版本尚無此圖層。', 'This version does not contain this layer.'],
+  previewBatchRemoved: [
+    '此圖層將移除。預覽顯示原本的容器。',
+    'This layer will be removed. The preview shows its former container.',
   ],
   preview_missing: [
     '這個版本沒有該元件，預覽顯示所在容器。',
@@ -280,6 +312,49 @@ const copy = {
     'Could not apply the selected fields. Review the differences again.',
   ],
   adoptBlock: ['採用新增區塊', 'Apply added block'],
+  queueBlock: ['將新增區塊加入整批採用', 'Include this added block in the batch'],
+  queueMove: ['將搬移位置加入整批採用', 'Include this move in the batch'],
+  queueRemoval: ['將移除區塊加入整批採用', 'Include this removal in the batch'],
+  queuedBlock: ['已勾選整個新增區塊', 'Added block selected'],
+  queuedMove: ['已勾選搬移位置', 'Move selected'],
+  queuedRemoval: ['已勾選移除區塊', 'Removal selected'],
+  uncheckedBlocks: [
+    '有 {count} 個新增區塊已變更或無法採用，已取消勾選。',
+    '{count} added blocks changed or could not be applied and were deselected.',
+  ],
+  uncheckedMoves: [
+    '有 {count} 筆搬移的位置已變更或無法採用，已取消勾選。',
+    '{count} moves changed position or could not be applied and were deselected.',
+  ],
+  uncheckedRemovals: [
+    '有 {count} 個待移除區塊已變更或無法移除，已取消勾選。',
+    '{count} blocks changed or could no longer be removed and were deselected.',
+  ],
+  queuedAddedCount: ['{count} 個新增區塊', '{count} added blocks'],
+  queuedAddedOne: ['1 個新增區塊', '1 added block'],
+  queuedMovedCount: ['{count} 筆搬移', '{count} moves'],
+  queuedMovedOne: ['1 筆搬移', '1 move'],
+  queuedRemovedCount: ['{count} 筆移除', '{count} removals'],
+  queuedRemovedOne: ['1 筆移除', '1 removal'],
+  queuedFieldCount: ['{count} 個欄位', '{count} fields'],
+  queuedFieldOne: ['1 個欄位', '1 field'],
+  queuedListDivider: ['、', ', '],
+  queuedListJoin: ['與 ', ' and '],
+  queuedBlocksStatus: ['已勾選 {changes}。', 'Selected {changes}.'],
+  applyQueuedChanges: ['採用所選變更（{count}）', 'Apply selected changes ({count})'],
+  validateQueuedChanges: ['正在檢查整批變更…', 'Checking the selected changes…'],
+  appliedQueuedChanges: [
+    '已採用 {changes}。可用「復原」撤回。',
+    'Applied {changes}. You can undo this.',
+  ],
+  queuedChangesFailed: [
+    '無法採用整批變更，請重新核對。',
+    'Could not apply the selected changes. Review the batch and try again.',
+  ],
+  previewQueuedChangesFailed: [
+    '無法預覽整批變更，請核對勾選的結構變更。',
+    'Could not preview the selected changes. Review the selected structural changes.',
+  ],
   adoptBlockBefore: [
     '將插入「{parent}」，位於「{sibling}」之前。',
     'Inserts into “{parent}” before “{sibling}”.',
@@ -331,6 +406,14 @@ const copy = {
     '目前草稿的鎖定或圖層結構限制了這次搬移。',
     'The current draft’s locks or layer structure prevent this move.',
   ],
+  adoptMoveWithBatch: [
+    '可與其他已勾選的位置一起搬移。',
+    'This move can be applied with the other selected positions.',
+  ],
+  adoptRemovalWithBatch: [
+    '可在已勾選的圖層搬出後一併移除。',
+    'This block can be removed after the selected layers are moved out.',
+  ],
   adoptMoveAligned: [
     '這個元件已在對應位置。',
     'This component is already in the corresponding position.',
@@ -346,6 +429,14 @@ const copy = {
   ],
   previewRemoval: ['預覽移除範圍', 'Preview removal'],
   removalPreviewResult: ['套用移除後', 'After removal'],
+  batchRemovalScope: [
+    '將移除 {count} 個圖層（含子圖層）。',
+    'Removes {count} layers, including child layers.',
+  ],
+  batchRemovalReferenceCount: [
+    '會失去目標的參照（{count}）',
+    'References losing a target ({count})',
+  ],
   removalPreviewBack: ['返回移除明細', 'Back to removal details'],
   adoptRemoval: ['從目前草稿移除', 'Remove from current draft'],
   adoptRemovalOne: [
@@ -382,6 +473,17 @@ const copy = {
   historyBack: ['返回歷程', 'Back to history'],
   draftBack: ['返回草稿比對', 'Back to draft comparison'],
   missing: ['未設定', 'Unset'],
+  showFullText: ['展開完整文字', 'Show full text'],
+  hideUnchangedText: ['摺疊相同文字', 'Fold unchanged text'],
+  foldedText: ['已摺疊相同文字', 'Unchanged text folded'],
+  chooseTextParts: ['選擇部分文字改動', 'Choose individual text changes'],
+  selectedTextParts: [
+    '已選 {count}／{total} 處文字改動',
+    '{count} of {total} text changes selected',
+  ],
+  textPart: ['改動 {index}，{from} → {to}', 'Change {index}, {from} → {to}'],
+  emptyTextPart: ['無文字', 'No text'],
+  whitespaceTextPart: ['空白字元', 'Whitespace'],
   iconPng: ['自訂 PNG 圖示', 'Custom PNG icon'],
   missingLayer: ['無此元件', 'Component absent'],
   locked: ['已鎖定', 'Locked'],
@@ -442,6 +544,8 @@ const styles = `
 }
 .sigil-page-change-review::backdrop { background:#0f172a70; }
 .sigil-page-change-review [hidden] { display:none!important; }
+.sigil-page-change-block-queue {display:flex;align-items:center;gap:8px;min-block-size:44px;cursor:pointer;}
+.sigil-page-change-block-queue input {inline-size:18px;block-size:18px;flex:none;}
 .sigil-page-change-panel { display:flex; flex-direction:column; max-height:calc(100dvh - 26px); }
 .sigil-page-change-review :is(h2,h3,h4,p,ul,dl,dd) { margin:0; overflow-wrap:anywhere; }
 .sigil-page-change-review header { padding:12px 16px; border-block-end:1px solid var(--sigil-color-border,#cbd5e1); }
@@ -477,6 +581,28 @@ const styles = `
 .sigil-page-change-detail dl > div { padding:8px 10px; border-radius:6px; border:1px solid var(--sigil-color-border,#cbd5e1); min-width:0; }
 .sigil-page-change-detail dt { font-size:.875em; font-weight:600; }
 .sigil-page-change-detail dd { white-space:pre-wrap; margin-block-start:4px; }
+.sigil-page-change-text del { color:#842029; background:#fce8e6; text-decoration:line-through; }
+.sigil-page-change-text ins { color:#0c5832; background:#d5f5e1; text-decoration:underline; text-underline-offset:.15em; }
+.sigil-theme-dark .sigil-page-change-text del { color:#ffd2ce; background:#542427; }
+.sigil-theme-dark .sigil-page-change-text ins { color:#b0f1c8; background:#143b2c; }
+.sigil-page-change-text-fold { color:var(--page-change-muted); padding-inline:3px; font-weight:600; }
+.sigil-page-change-text-fold-label { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
+.sigil-page-change-review .sigil-page-change-text-toggle {
+  justify-self:start; font-size:.875em; cursor:pointer;
+}
+.sigil-page-change-text-parts {
+  border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px; padding-inline:10px;
+}
+.sigil-page-change-text-parts summary { cursor:pointer; min-block-size:44px; align-content:center; }
+.sigil-page-change-text-parts summary:focus-visible {
+  outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:1px;
+}
+.sigil-page-change-text-parts label {
+  min-block-size:44px; border-block-start:1px solid var(--sigil-color-border,#cbd5e1);
+  padding-block:6px;
+}
+.sigil-page-change-text-parts input { flex:none; }
+.sigil-page-change-text-parts bdi { white-space:pre-wrap; }
 .sigil-page-change-field { display:grid; gap:4px; }
 .sigil-page-change-field label { display:flex; align-items:center; gap:8px; min-height:36px; cursor:pointer; }
 .sigil-page-change-field label:has(input:checked) { color:var(--sigil-color-accent,#4338ca); }
@@ -488,68 +614,15 @@ const styles = `
   padding:6px 9px; border-inline-start:3px solid currentColor; border-radius:4px;
   background:var(--sigil-color-warning-soft,#fffbeb); color:var(--sigil-color-warning-text,#92400e);
 }
+.sigil-page-change-removal-warning summary { cursor:pointer; min-block-size:44px; align-content:center; overflow-wrap:anywhere; }
+.sigil-page-change-removal-warning ul { padding-inline-start:20px; max-block-size:min(24dvh,14rem); overflow:auto; }
+.sigil-page-change-removal-warning li { margin-block-end:4px; }
 .sigil-theme-dark .sigil-page-change-removal-warning {
   background:var(--sigil-color-warning-soft,#3b2914); color:var(--sigil-color-warning-text,#fcd38a);
 }
 .sigil-page-change-review button:disabled { opacity:.55; }
 .sigil-page-change-review[data-previewing] { width:min(62rem,calc(100% - 24px)); container:sigil-page-change / inline-size; }
-.sigil-page-change-preview-toolbar { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; margin-block-end:10px; }
-.sigil-page-change-preview-tools { display:flex; flex-wrap:wrap; gap:6px; }
-.sigil-page-change-preview-size { display:flex; gap:6px; max-inline-size:100%; }
-.sigil-page-change-preview-devices { display:flex; flex-wrap:wrap; gap:6px; }
-.sigil-page-change-preview-nav { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:6px; max-inline-size:100%; }
-.sigil-page-change-preview-position { display:flex; flex-wrap:wrap; justify-content:center; align-items:baseline; gap:0 8px; padding-inline:4px; text-align:center; }
-.sigil-page-change-preview-position small { color:var(--page-change-muted); font-variant-numeric:tabular-nums; }
-.sigil-page-change-preview-nav button[aria-disabled=true] { opacity:.55; }
-.sigil-page-change-preview-search [role=search] {
-  display:grid; gap:6px; margin-block-end:10px; padding:8px;
-  border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px;
-}
-.sigil-page-change-preview-search [role=search] > div:first-child {
-  display:grid; grid-template-columns:minmax(0,1fr) auto; gap:6px;
-}
-.sigil-page-change-preview-search input { min-inline-size:0; }
-.sigil-page-change-preview-search .sigil-style-preview-jump-results {
-  display:grid; gap:4px; max-block-size:min(13rem,27dvh); overflow:auto; overscroll-behavior:contain;
-}
-.sigil-page-change-preview-search .sigil-style-preview-jump-results button { text-align:start; overflow-wrap:anywhere; }
-.sigil-page-change-preview-search .sigil-style-preview-jump-results button:hover { background:var(--sigil-color-accent-soft,#eef2ff); }
-.sigil-page-change-preview-tools button[aria-pressed=true] { color:var(--sigil-color-accent,#4338ca); background:var(--sigil-color-accent-soft,#eef2ff); border-color:currentColor; }
-.sigil-theme-dark .sigil-page-change-preview-tools button[aria-pressed=true] { color:var(--sigil-color-accent,#a5b4fc); background:var(--sigil-color-accent-soft,#343d61); }
-.sigil-page-change-detail .sigil-page-change-sync-status { margin-block-end:8px; }
-.sigil-page-change-preview-panes { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
-.sigil-page-change-preview-panes section { display:grid; align-content:start; gap:6px; min-inline-size:0; padding:8px; border:1px solid var(--sigil-color-border,#cbd5e1); border-radius:6px; }
-.sigil-page-change-preview-panes h4 { font-size:inherit; }
-.sigil-page-change-preview-panes section > div { --sigil-block-preview-height:clamp(160px,44dvh,460px); }
-.sigil-page-change-preview-panes [role=region]:focus-visible { outline:2px solid var(--sigil-color-focus,#6366f1); outline-offset:-2px; }
-@container sigil-page-change (min-width:561px) {
-  .sigil-page-change-preview-panes { row-gap:4px; }
-  .sigil-page-change-preview-panes section { grid-row:span 4; grid-template-rows:subgrid; }
-  .sigil-page-change-preview-panes h4 { grid-row:1; }
-  .sigil-page-change-preview-panes section > .sigil-page-change-muted { grid-row:2; }
-  .sigil-page-change-preview-panes section > div { grid-row:3; }
-  .sigil-page-change-preview-panes section > [role=status] { grid-row:4; }
-}
-@container sigil-page-change (max-width:560px) {
-  .sigil-page-change-preview-nav { flex-basis:100%; }
-  .sigil-page-change-preview-position { flex-direction:column; align-items:center; line-height:1.3; }
-  .sigil-page-change-preview-search input { font-size:16px; }
-  .sigil-page-change-preview-panes { grid-template-columns:minmax(0,1fr); }
-  .sigil-page-change-preview-panes section > div { --sigil-block-preview-height:clamp(112px,22dvh,210px); }
-  [data-draft-comparison]:has(footer .sigil-page-change-primary:not([hidden]))
-    .sigil-page-change-preview-panes section > div { --sigil-block-preview-height:clamp(104px,19dvh,185px); }
-}
-@container sigil-page-change (max-width:420px) {
-  .sigil-page-change-preview-tools { inline-size:100%; }
-  .sigil-page-change-preview-size { display:grid; flex-basis:100%; grid-template-columns:minmax(0,1fr) auto; }
-  .sigil-page-change-preview-devices { flex-wrap:nowrap; gap:4px; }
-  .sigil-page-change-preview-devices button { flex:1 1 auto; padding-inline:3px; font-size:.9375em; overflow-wrap:anywhere; }
-}
-@container sigil-page-change (max-width:360px) {
-  [data-restore-preview] .sigil-page-change-preview-panes section > div {
-    --sigil-block-preview-height:clamp(112px,15dvh,160px);
-  }
-}
+${pageChangePreviewStyles}
 @media(max-width:520px) {
   .sigil-page-change-tools, .sigil-page-change-detail dl { grid-template-columns:minmax(0,1fr); }
   .sigil-page-change-steps { grid-template-columns:minmax(0,1fr); gap:4px; }
@@ -568,6 +641,14 @@ const styles = `
 
 const kinds = ['added', 'removed', 'moved', 'edited'] as const
 const componentFields = ['content', 'name'] as const
+const comparedTextFields = new Set([
+  'content',
+  'name',
+  'title',
+  'seoTitle',
+  'description',
+  'shareImageAlt',
+])
 const metadataFields = [
   'seoTitle',
   'description',
@@ -620,10 +701,10 @@ const draftCopy: Partial<Record<Copy, Copy>> = {
 
 function componentRestorePatch(
   node: ComponentNode,
-  selections: ReadonlySet<PageChangeField>,
+  selections: FieldSelections,
 ): RestoreComponentChanges {
   const patch: RestoreComponentChanges = {}
-  const fields = [...selections]
+  const fields = [...selections.keys()]
   for (const field of componentFields)
     if (fields.some((entry) => entry.field === field)) patch[field] = node[field]
   for (const device of ['desktop', 'tablet', 'mobile'] as const) {
@@ -682,6 +763,7 @@ function openChangeReview(
   const engine = draftApply?.engine ?? historyRestore?.engine ?? saved?.engine
   const canQueue = !!engine?.restorePageFields
   const canPreviewBatch = canQueue && !!engine?.previewPageFields
+  const canQueueBlocks = !!(draftApply && engine?.applyPageEdits && engine.previewPageEdits)
   const batchPreviewLabel = draftApply ? 'previewBatch' : 'previewRestore'
   const doc = mount.ownerDocument
   const dialog = doc.createElement('dialog')
@@ -763,15 +845,37 @@ function openChangeReview(
   const structuralHint = doc.createElement('p')
   structuralHint.id = 'sigil-draft-block-' + createId()
   structuralHint.className = 'sigil-page-change-muted'
+  const queueBlock = field(doc.createElement('input'))
+  queueBlock.control.type = 'checkbox'
+  queueBlock.label.className = 'sigil-page-change-block-queue'
   const removalWarning = doc.createElement('p')
   removalWarning.id = structuralHint.id + '-references'
   removalWarning.className = 'sigil-page-change-removal-warning'
   removalWarning.hidden = true
+  const batchImpact = doc.createElement('div')
+  batchImpact.className = 'sigil-page-change-removal-warning'
+  batchImpact.hidden = true
+  const batchImpactScope = doc.createElement('p')
+  batchImpactScope.id = structuralHint.id + '-batch-removal'
+  const batchImpactDetails = doc.createElement('details')
+  const batchImpactCaption = doc.createElement('summary')
+  batchImpactCaption.id = batchImpactScope.id + '-refs'
+  const batchImpactReferences = doc.createElement('ul')
+  batchImpactDetails.append(batchImpactCaption, batchImpactReferences)
+  batchImpact.append(batchImpactScope, batchImpactDetails)
   const detailBody = doc.createElement('div')
   detailBody.className = 'sigil-page-change-detail'
   const previewHost = doc.createElement('div')
   previewHost.hidden = true
-  detail.append(overview, structuralHint, removalWarning, detailBody, previewHost)
+  detail.append(
+    overview,
+    structuralHint,
+    queueBlock.label,
+    removalWarning,
+    detailBody,
+    batchImpact,
+    previewHost,
+  )
   viewport.append(list, detail)
 
   function button() {
@@ -818,13 +922,22 @@ function openChangeReview(
   let changePreviewViewport = drafts?.resume?.preview?.change
   let visual: ReturnType<typeof openPageChangePreview> | undefined
   let batchPreview = false
+  let batchRemoval:
+    | { projection: ComponentNode; count: number; references: readonly HtmlAnchorReference[] }
+    | undefined
   let batchFieldReview: BatchFieldReview | undefined
   let limit = pageSize
   let stale = false
   let closed = false
   let applying = false
   let feedback = ''
-  const checked = new Map<PageChange, Set<PageChangeField>>()
+  const checked = new Map<PageChange, FieldSelections>()
+  const expandedText = new WeakSet<PageChangeField>()
+  const expandedTextChoices = new WeakMap<PageChangeField, boolean>()
+  const textComparisons = new WeakMap<PageChangeField, ReturnType<typeof comparePageChangeText>>()
+  const checkedBlocks = new Set<PageChange>()
+  const hasQueued = () => checked.size > 0 || checkedBlocks.size > 0
+  const hasQueuedRemovals = () => [...checkedBlocks].some(({ after }) => !after)
   const rowActions = new Map<PageChange, HTMLButtonElement>()
   let names = new WeakMap<PageChangeLocation, string>()
   let visible: PageChange[] = []
@@ -917,7 +1030,7 @@ function openChangeReview(
         (kind === 'restorable'
           ? change.fields.some((field) => canRestore(change, field))
           : kind === 'queued'
-            ? checked.has(change)
+            ? checked.has(change) || checkedBlocks.has(change)
             : kind === 'all' || change.kinds.includes(kind)) && matches(change, query),
     )
     const fragment = doc.createDocumentFragment()
@@ -940,10 +1053,17 @@ function openChangeReview(
           .replace('{kinds}', categories),
       )
       const count = checked.get(change)?.size
-      if (count) {
+      const structural = checkedBlocks.has(change)
+      if (count || structural) {
         const summary = doc.createElement('small')
         summary.id = 'sigil-restore-selection-' + createId()
-        summary.textContent = t('queuedFields').replace('{count}', String(count))
+        summary.textContent = [
+          structural &&
+            t(!change.after ? 'queuedRemoval' : change.before ? 'queuedMove' : 'queuedBlock'),
+          count && t('queuedFields').replace('{count}', String(count)),
+        ]
+          .filter(Boolean)
+          .join(' · ')
         action.append(summary)
         action.setAttribute('aria-describedby', summary.id)
       }
@@ -960,7 +1080,72 @@ function openChangeReview(
     return count
   }
   function snapshotChecked() {
-    return Array.from(checked, ([change, fields]) => ({ id: change.id, fields: [...fields] }))
+    return Array.from(checked, ([change, fields]) => ({
+      id: change.id,
+      fields: Array.from(fields, ([field, textParts]) =>
+        textParts ? { ...field, textParts } : field,
+      ),
+    }))
+  }
+  function queuedChangeCounts() {
+    let added = 0
+    let moved = 0
+    let removed = 0
+    for (const { before, after } of checkedBlocks) {
+      if (!after) removed++
+      else if (before) moved++
+      else added++
+    }
+    const fields = checkedCount()
+    const parts = [
+      added &&
+        t(added === 1 ? 'queuedAddedOne' : 'queuedAddedCount').replace('{count}', String(added)),
+      moved &&
+        t(moved === 1 ? 'queuedMovedOne' : 'queuedMovedCount').replace('{count}', String(moved)),
+      removed &&
+        t(removed === 1 ? 'queuedRemovedOne' : 'queuedRemovedCount').replace(
+          '{count}',
+          String(removed),
+        ),
+      fields &&
+        t(fields === 1 ? 'queuedFieldOne' : 'queuedFieldCount').replace('{count}', String(fields)),
+    ].filter(Boolean)
+    return parts.length > 1
+      ? parts.slice(0, -1).join(t('queuedListDivider')) + t('queuedListJoin') + parts.at(-1)
+      : String(parts[0] ?? '')
+  }
+  function snapshotBlocks(kind: 'insert' | 'remove' = 'insert'): DraftBlockSelection[] {
+    return Array.from(checkedBlocks).flatMap(({ id, before, after }) => {
+      const location = kind === 'insert' ? !before && after : !after && before
+      return id && location && location.parent
+        ? [
+            {
+              id,
+              node: location.node,
+              parentId: location.parent.node.id,
+              position: location.position,
+            },
+          ]
+        : []
+    })
+  }
+  function movePosition(location?: PageChangeLocation): DraftMovePosition | undefined {
+    const parent = location?.parent?.node
+    if (!parent || !location) return
+    const { position } = location
+    return {
+      parentId: parent.id,
+      position,
+      previousId: parent.children?.[position - 1]?.id,
+      nextId: parent.children?.[position + 1]?.id,
+    }
+  }
+  function snapshotMoves(): NonNullable<DraftComparisonReviewState['queuedMoves']> {
+    return Array.from(checkedBlocks).flatMap(({ id, before, after }) => {
+      const origin = movePosition(before)
+      const destination = movePosition(after)
+      return id && origin && destination ? [{ id, origin, destination }] : []
+    })
   }
   function checkedEdits(source: SigilDoc): PageFieldEdits {
     const components = new Map<string, RestoreComponentChanges>()
@@ -969,18 +1154,37 @@ function openChangeReview(
       if (change.id === undefined) {
         metadata = {}
         for (const field of metadataFields) {
-          if ([...fields].some((entry) => entry.field === field))
+          if ([...fields.keys()].some((entry) => entry.field === field))
             Object.assign(metadata, { [field]: source.meta?.[field] })
         }
       } else {
         const location = draftApply ? change.after : change.before
-        if (location) components.set(change.id, componentRestorePatch(location.node, fields))
+        if (!location) continue
+        const patch = componentRestorePatch(location.node, fields)
+        for (const [field, selectedParts] of fields) {
+          if (!selectedParts) continue
+          patch.content = applyPageChangeText(
+            textComparison(field)!,
+            selectedParts,
+            draftApply ? 'after' : 'before',
+          )
+        }
+        components.set(change.id, patch)
       }
     }
     return { components, ...(metadata && { metadata }) }
   }
+  function checkedPageEdits(baseline: SigilDoc, source: SigilDoc): PageEdits | undefined {
+    const structure = planDraftBlockChanges(
+      baseline.root,
+      source.root,
+      changes.filter((change) => checkedBlocks.has(change)),
+      richText,
+    )
+    if (structure) return { ...checkedEdits(source), ...structure }
+  }
   function updateRestoreButton(previewRemoval = false) {
-    const count = checkedCount()
+    const count = checkedCount() + checkedBlocks.size
     restore.disabled = !count || stale || applying
     restore.classList.toggle('sigil-page-change-primary', !restore.disabled)
     preview.classList.toggle('sigil-page-change-primary', previewRemoval && restore.disabled)
@@ -988,66 +1192,233 @@ function openChangeReview(
       'sigil-page-change-primary',
       restore.disabled && !stale && adoptBlock.hidden && !previewRemoval,
     )
-    restore.textContent = count ? t('restoreCount').replace('{count}', String(count)) : t('restore')
+    restore.textContent = count
+      ? t(checkedBlocks.size ? 'applyQueuedChanges' : 'restoreCount').replace(
+          '{count}',
+          String(count),
+        )
+      : t('restore')
   }
   function updateBatchPreviewButton() {
     const adjusting = !!batchFieldReview
+    const fieldSelections = selected && checked.get(selected)
+    const hasPartialText = fieldSelections && [...fieldSelections.values()].some(Boolean)
     const canReview =
-      !visual && !!checked.size && (!selected || !!componentRestore || !!historical?.restore)
+      !visual &&
+      hasQueued() &&
+      (!selected || !!componentRestore || !!historical?.restore || hasPartialText)
     previewBatch.hidden = !canPreviewBatch || (!adjusting && !canReview)
-    previewBatch.disabled = !checked.size || stale || applying
+    previewBatch.disabled = !hasQueued() || stale || applying
     previewBatch.classList.toggle('sigil-page-change-primary', adjusting)
     previewBatch.textContent = t(adjusting ? 'previewReturnToBatch' : batchPreviewLabel)
+  }
+  function textComparison(field: PageChangeField) {
+    if (textComparisons.has(field)) return textComparisons.get(field)
+    const parts =
+      comparedTextFields.has(field.field) && field.before !== undefined && field.after !== undefined
+        ? comparePageChangeText(field.before, field.after)
+        : undefined
+    textComparisons.set(field, parts)
+    return parts
+  }
+  function selectableTextParts(change: PageChange, field: PageChangeField) {
+    if (field.field !== 'content' || !change.before || !change.after) return
+    for (const version of [change.before, change.after]) {
+      if (!canEditPlainContent(version.node)) return
+      for (let part: PageChangeLocation | undefined = version; part; part = part.parent) {
+        if (isOpaqueComponent(part.node, { richText })) return
+      }
+    }
+    const parts = textComparison(field)?.flatMap((part, index) =>
+      part.kind === 'changed' ? [{ ...part, index }] : [],
+    )
+    if (parts && parts.length > 1) return parts
+  }
+  function addTextChoices(
+    group: HTMLElement,
+    field: PageChangeField,
+    parts: NonNullable<ReturnType<typeof selectableTextParts>>,
+    selection: () => readonly number[],
+    update: (indices: readonly number[]) => void,
+  ) {
+    const details = doc.createElement('details')
+    details.className = 'sigil-page-change-text-parts sigil-page-change-text'
+    const summary = doc.createElement('summary')
+    const count = selection().length
+    details.open = expandedTextChoices.get(field) ?? (count > 0 && count < parts.length)
+    details.addEventListener('toggle', () => {
+      expandedTextChoices.set(field, details.open)
+    })
+    details.append(summary)
+    const describe = (value: string) =>
+      !value ? t('emptyTextPart') : !value.trim() ? t('whitespaceTextPart') : value
+    const controls = parts.map(({ index, before, after }, position) => {
+      const control = doc.createElement('input')
+      control.type = 'checkbox'
+      control.disabled = stale
+      const from = describe(draftApply ? before : after)
+      const to = describe(draftApply ? after : before)
+      const substitutions = { index: String(position + 1), from, to }
+      control.setAttribute(
+        'aria-label',
+        t('textPart').replace(
+          /\{(index|from|to)\}/g,
+          (_, key: keyof typeof substitutions) => substitutions[key],
+        ),
+      )
+      const label = doc.createElement('label')
+      const values = doc.createElement('span')
+      const removed = doc.createElement('bdi')
+      removed.textContent = from
+      const inserted = doc.createElement('bdi')
+      inserted.textContent = to
+      const del = doc.createElement('del')
+      del.append(removed)
+      const ins = doc.createElement('ins')
+      ins.append(inserted)
+      values.append(del, ' → ', ins)
+      label.append(control, values)
+      details.append(label)
+      control.addEventListener('change', () => {
+        const indices = new Set(selection())
+        if (control.checked) indices.add(index)
+        else indices.delete(index)
+        update([...indices])
+      })
+      return { index, control }
+    })
+    group.append(details)
+    return () => {
+      const indices = new Set(selection())
+      for (const { index, control } of controls) control.checked = indices.has(index)
+      summary.textContent = indices.size
+        ? t('selectedTextParts')
+            .replace('{count}', String(indices.size))
+            .replace('{total}', String(parts.length))
+        : t('chooseTextParts')
+    }
   }
   function pair(
     label: string,
     before: string | undefined,
     after: string | undefined,
-    restoreField?: { change: PageChange; field: PageChangeField },
+    entry?: { change: PageChange; field: PageChangeField; restorable: boolean },
   ) {
     const group = doc.createElement('section')
     group.className = 'sigil-page-change-field'
     const caption = doc.createElement('h4')
-    if (restoreField) {
-      const { change, field } = restoreField
+    group.append(caption)
+    if (entry?.restorable) {
+      const { change, field } = entry
       const control = doc.createElement('input')
       control.type = 'checkbox'
-      control.checked = checked.get(change)?.has(field) ?? false
       control.disabled = stale
       control.setAttribute(
         'aria-label',
         t('restoreField').replace('{field}', () => label),
       )
-      control.addEventListener('change', () => {
-        const fields = checked.get(change) ?? new Set<PageChangeField>()
-        if (control.checked) fields.add(field)
+      const parts = selectableTextParts(change, field)
+      const allParts = parts?.map(({ index }) => index) ?? []
+      const selection = () => {
+        const fields = checked.get(change)
+        return fields?.has(field) ? (fields.get(field) ?? allParts) : []
+      }
+      function updateSelection(enabled: boolean, indices?: readonly number[]) {
+        const fields: FieldSelections = checked.get(change) ?? new Map()
+        if (enabled) fields.set(field, indices)
         else fields.delete(field)
         if (fields.size) checked.set(change, fields)
         else checked.delete(change)
+        sync()
         feedback = ''
         updateRestoreButton()
         updateBatchPreviewButton()
         renderStatus()
-      })
+      }
+      const syncParts =
+        parts &&
+        addTextChoices(group, field, parts, selection, (indices) => {
+          updateSelection(indices.length > 0, indices.length === parts.length ? undefined : indices)
+        })
+      function sync() {
+        const fields = checked.get(change)
+        control.indeterminate = !!fields?.get(field)
+        control.checked = !control.indeterminate && !!fields?.has(field)
+        syncParts?.()
+      }
+      sync()
+      control.addEventListener('change', () => updateSelection(control.checked))
       const toggle = doc.createElement('label')
       toggle.append(control, label)
       caption.append(toggle)
     } else caption.textContent = label
     const values = doc.createElement('dl')
-    for (const [version, value] of [
-      ['saved', before],
-      ['current', after],
-    ] as const) {
+    const field = entry?.field
+    const parts = field && textComparison(field)
+    const definitions = (['saved', 'current'] as const).map((version) => {
       const column = doc.createElement('div')
       const term = doc.createElement('dt')
       term.textContent = t(version)
       const definition = doc.createElement('dd')
       definition.dir = 'auto'
-      definition.textContent = value ?? t('missing')
       column.append(term, definition)
       values.append(column)
+      return definition
+    })
+    function renderText(expanded: boolean) {
+      for (const [side, definition, value] of [
+        ['before', definitions[0]!, before],
+        ['after', definitions[1]!, after],
+      ] as const) {
+        if (!parts) {
+          definition.textContent = value ?? t('missing')
+          continue
+        }
+        definition.className = 'sigil-page-change-text'
+        definition.replaceChildren()
+        for (const part of parts) {
+          if (part.kind === 'changed') {
+            if (!part[side]) continue
+            const mark = side === 'before' ? doc.createElement('del') : doc.createElement('ins')
+            mark.textContent = part[side]
+            definition.append(mark)
+          } else if (!expanded && part.context) {
+            const fold = doc.createElement('span')
+            fold.className = 'sigil-page-change-text-fold'
+            const ellipsis = doc.createElement('span')
+            ellipsis.setAttribute('aria-hidden', 'true')
+            ellipsis.textContent = '…'
+            const description = doc.createElement('span')
+            description.className = 'sigil-page-change-text-fold-label'
+            description.textContent = t('foldedText')
+            fold.append(ellipsis, description)
+            definition.append(part.context.start, fold, part.context.end)
+          } else definition.append(part.text)
+        }
+      }
     }
-    group.append(caption, values)
+    caption.after(values)
+    renderText(!!field && expandedText.has(field))
+    if (field && parts?.some((part) => part.kind === 'common' && part.context)) {
+      const toggle = doc.createElement('button')
+      toggle.type = 'button'
+      toggle.className = 'sigil-page-change-text-toggle'
+      values.id = 'sigil-page-change-text-' + createId()
+      toggle.setAttribute('aria-controls', values.id)
+      const updateToggle = (expanded: boolean) => {
+        toggle.setAttribute('aria-expanded', String(expanded))
+        toggle.textContent = t(expanded ? 'hideUnchangedText' : 'showFullText')
+      }
+      updateToggle(expandedText.has(field))
+      toggle.addEventListener('click', () => {
+        const expanded = !expandedText.has(field)
+        if (expanded) expandedText.add(field)
+        else expandedText.delete(field)
+        renderText(expanded)
+        updateToggle(expanded)
+      })
+      values.before(toggle)
+    }
     detailBody.append(group)
   }
   function position(location: PageChangeLocation | undefined) {
@@ -1151,12 +1522,11 @@ function openChangeReview(
       if (componentRestore && !restorable) continue
       const plain = fieldLabels[field.field]?.[localeIndex()] ?? field.field
       const label = field.key ? plain + ' · ' + field.key : plain
-      pair(
-        label,
-        displayValue(field.field, field.before),
-        displayValue(field.field, field.after),
-        restorable ? { change, field } : undefined,
-      )
+      pair(label, displayValue(field.field, field.before), displayValue(field.field, field.after), {
+        change,
+        field,
+        restorable,
+      })
     }
   }
   function currentDraftTarget(change?: PageChange) {
@@ -1178,6 +1548,82 @@ function openChangeReview(
     )
       return
     return planDraftBlockAdoption(reference.root, current.root, change, richText)
+  }
+
+  function canQueueWithBatch(change: PageChange, plan: ReturnType<typeof blockAdoption>) {
+    return (
+      !!reference &&
+      !!checkedBlocks.size &&
+      plan &&
+      'reason' in plan &&
+      (plan.reason === 'adoptMoveBlocked' || plan.reason === 'adoptRemovalOverlap') &&
+      !!planDraftBlockChanges(
+        reference.root,
+        current.root,
+        changes.filter((entry) => entry === change || checkedBlocks.has(entry)),
+        richText,
+      )
+    )
+  }
+
+  function reviewBatchRemoval(
+    baseline: ComponentNode,
+    projection: ComponentNode,
+    removals: NonNullable<PageEdits['removals']>,
+  ) {
+    const remaining = new Set<string>()
+    const stack = [projection]
+    for (let node = stack.pop(); node; node = stack.pop()) {
+      remaining.add(node.id)
+      node.children?.forEach((child) => stack.push(child))
+    }
+    let count = 0
+    stack.push(baseline)
+    for (let node = stack.pop(); node; node = stack.pop()) {
+      if (!remaining.has(node.id)) count++
+      node.children?.forEach((child) => stack.push(child))
+    }
+    const removedIds = new Set(removals.map(({ id }) => id))
+    return {
+      projection,
+      count,
+      references: listHtmlReferencesAffectedByRemoval(baseline, removedIds, undefined, projection),
+    }
+  }
+
+  function updateBatchImpact() {
+    batchImpact.hidden = !batchRemoval
+    restore.classList.toggle('sigil-page-change-destructive', !!batchRemoval)
+    if (!batchRemoval) {
+      restore.removeAttribute('aria-describedby')
+      return
+    }
+    const { count, references, projection } = batchRemoval
+    batchImpactScope.textContent = t('batchRemovalScope').replace('{count}', String(count))
+    batchImpactDetails.hidden = !references.length
+    restore.setAttribute(
+      'aria-describedby',
+      references.length ? `${batchImpactScope.id} ${batchImpactCaption.id}` : batchImpactScope.id,
+    )
+    if (!references.length) return
+    batchImpactCaption.textContent = t('batchRemovalReferenceCount').replace(
+      '{count}',
+      String(references.length),
+    )
+    batchImpactReferences.replaceChildren(
+      ...references.map(({ nodeId, attribute, value }) => {
+        const row = doc.createElement('li')
+        const path = findComponentPath(projection, nodeId)
+        const description = path.length > 1 ? path.slice(1) : path
+        const name = description
+          .map((node) => componentDisplayName(node, { i18n, richText, root: node === projection }))
+          .join(' › ')
+        const reference = doc.createElement('code')
+        reference.textContent = `${attribute}="${value}"`
+        row.append(name || nodeId, ' · ', reference)
+        return row
+      }),
+    )
   }
 
   function updateBlockAction(plan: ReturnType<typeof blockAdoption>) {
@@ -1217,7 +1663,19 @@ function openChangeReview(
       }
       adoptBlock.textContent = t(blockActionCopy[action.kind][0])
     }
-    adoptBlock.hidden = !action || (!!removal && !visual)
+    const queued = !!selected && checkedBlocks.has(selected)
+    const dependent = !!selected && canQueueBlocks && !stale && canQueueWithBatch(selected, plan)
+    if (dependent)
+      structuralHint.textContent = t(
+        selected?.after ? 'adoptMoveWithBatch' : 'adoptRemovalWithBatch',
+      )
+    queueBlock.label.hidden = !canQueueBlocks || (!queued && !action && !dependent) || batchPreview
+    queueBlock.name.textContent = t(
+      !selected?.after ? 'queueRemoval' : selected.before ? 'queueMove' : 'queueBlock',
+    )
+    queueBlock.control.checked = queued
+    queueBlock.control.disabled = stale || applying
+    adoptBlock.hidden = !action || queued || !!batchFieldReview || (!!removal && !visual)
     adoptBlock.disabled = stale || applying
     adoptBlock.classList.toggle('sigil-page-change-destructive', !!removal)
     if (removal)
@@ -1231,7 +1689,6 @@ function openChangeReview(
 
   function updateView() {
     dialog.toggleAttribute('data-previewing', !!visual)
-    previewHost.toggleAttribute('data-restore-preview', batchPreview && !draftApply)
     const inspecting = !!selected || !!visual
     tools.hidden = list.hidden = inspecting || !!componentRestore
     if (steps) steps.hidden = componentRestore ? !!visual : inspecting
@@ -1245,7 +1702,7 @@ function openChangeReview(
     editPreviewFields.hidden =
       !!componentRestore ||
       !previewTarget ||
-      (checked.size === 1 && selected?.id === previewTarget.id)
+      (checked.size === 1 && !checkedBlocks.size && selected?.id === previewTarget.id)
     editPreviewFields.disabled = stale || applying
     back.disabled = applying
     const sourceLost = !!historyRestore && !readHistorySource()
@@ -1256,7 +1713,7 @@ function openChangeReview(
       (!draftTarget && (!saved || !!visual || !selected?.revealId || !reference))
     reveal.disabled = stale || applying
     const activeChange = selected
-    const removal = updateBlockAction(batchFieldReview ? undefined : blockAdoption(activeChange))
+    const removal = updateBlockAction(blockAdoption(activeChange))
     back.textContent = t(
       !visual || (batchPreview && !selected && !componentRestore)
         ? 'back'
@@ -1268,9 +1725,11 @@ function openChangeReview(
     restore.hidden =
       !!batchFieldReview ||
       (!!visual && !batchPreview) ||
-      (!checked.size && !activeChange?.fields.some((field) => canRestore(activeChange, field)))
+      (hasQueuedRemovals() && !batchPreview) ||
+      (!hasQueued() && !activeChange?.fields.some((field) => canRestore(activeChange, field)))
     updateRestoreButton(removal && !visual && !stale)
     updateBatchPreviewButton()
+    updateBatchImpact()
     more.hidden = inspecting || visible.length <= limit
     const index = selected ? visible.indexOf(selected) : -1
     const canBrowse = index >= 0 && visible.length > 1 && !batchPreview && !batchFieldReview
@@ -1326,7 +1785,7 @@ function openChangeReview(
         ? t(
             componentRestore
               ? 'historyComponentStale'
-              : canQueue && checked.size
+              : canQueue && hasQueued()
                 ? 'staleQueued'
                 : 'stale',
           )
@@ -1336,7 +1795,7 @@ function openChangeReview(
             ? componentRestoreStatus(componentRestore)
             : !changes.length
               ? t('unchanged')
-              : batchFieldReview && !checked.size
+              : batchFieldReview && !hasQueued()
                 ? t('noQueued')
                 : selected || batchPreview
                   ? ''
@@ -1352,15 +1811,23 @@ function openChangeReview(
                         .replace('{visible}', String(Math.min(limit, visible.length)))
                         .replace('{total}', String(changes.length))
     const staged =
-      !stale && checked.size > 1
-        ? t('queuedStatus')
-            .replace('{fields}', String(checkedCount()))
-            .replace('{items}', String(checked.size))
-        : ''
+      !stale && checkedBlocks.size
+        ? t('queuedBlocksStatus').replace('{changes}', queuedChangeCounts())
+        : !stale && checked.size > 1
+          ? t('queuedStatus')
+              .replace('{fields}', String(checkedCount()))
+              .replace('{items}', String(checked.size))
+          : ''
     const text = [stale ? '' : feedback, message, staged].filter(Boolean).join(' ')
     if (status.textContent !== text) status.textContent = text
   }
-  function reload(updatedDraft?: SigilDoc, staged?: DraftComparisonReviewState['queued']): number {
+  function reload(
+    updatedDraft?: SigilDoc,
+    staged?: DraftComparisonReviewState['queued'],
+    stagedBlocks?: DraftComparisonReviewState['queuedBlocks'],
+    stagedMoves?: DraftComparisonReviewState['queuedMoves'],
+    stagedRemovals?: DraftComparisonReviewState['queuedRemovals'],
+  ) {
     closeVisual()
     if (draftApply) reference = updatedDraft ?? reference
     else if (engine) {
@@ -1373,6 +1840,7 @@ function openChangeReview(
     selected = undefined
     batchFieldReview = undefined
     checked.clear()
+    checkedBlocks.clear()
     feedback = ''
     limit = pageSize
     names = new WeakMap()
@@ -1382,33 +1850,119 @@ function openChangeReview(
     if (componentRestore) {
       selected = changes.find((change) => change.fields.some((field) => canRestore(change, field)))
     }
-    let dropped = 0
+    let droppedFields = 0
+    let droppedBlocks = 0
+    let droppedMoves = 0
+    let droppedRemovals = 0
     if (canQueue && staged?.length) {
       const byId = new Map(changes.map((change) => [change.id, change]))
       for (const { id, fields } of staged) {
         const change = byId.get(id)
-        dropped += fields.length
+        droppedFields += fields.length
         if (!change) continue
-        const retained = change.fields.filter(
-          (field) =>
-            canRestore(change, field) &&
-            fields.some(
-              (selected) =>
-                selected.field === field.field &&
-                selected.key === field.key &&
-                selected.before === field.before &&
-                selected.after === field.after,
-            ),
-        )
-        if (retained.length) checked.set(change, new Set(retained))
+        const retained: FieldSelections = new Map()
+        for (const field of change.fields) {
+          if (!canRestore(change, field)) continue
+          const prior = fields.find(
+            (entry) =>
+              entry.field === field.field &&
+              entry.key === field.key &&
+              entry.before === field.before &&
+              entry.after === field.after,
+          )
+          if (!prior) continue
+          if (prior.textParts === undefined) {
+            retained.set(field, undefined)
+            continue
+          }
+          const choices = selectableTextParts(change, field)
+          const requested = prior.textParts
+          if (!choices || !Array.isArray(requested) || !requested.length) continue
+          const known = new Set(choices.map(({ index }) => index))
+          const valid = [...new Set(requested)]
+          if (!valid.every((index) => known.has(index))) continue
+          retained.set(field, valid.length === choices.length ? undefined : valid)
+        }
+        if (retained.size) checked.set(change, retained)
       }
-      dropped -= checkedCount()
+      droppedFields -= checkedCount()
     }
-    if (!checked.size && filter.control.value === 'queued') filter.control.value = defaultFilter
+    if (canQueueBlocks && stagedBlocks?.length) {
+      const available = new Map(changes.map((change) => [change.id, change]))
+      for (const entry of stagedBlocks) {
+        const change = available.get(entry.id)
+        const action = blockAdoption(change)
+        if (
+          change &&
+          action &&
+          'kind' in action &&
+          action.kind === 'insert' &&
+          action.parent.id === entry.parentId &&
+          change.after?.position === entry.position &&
+          JSON.stringify(action.node) === JSON.stringify(entry.node)
+        )
+          checkedBlocks.add(change)
+        else droppedBlocks++
+      }
+    }
+    if (canQueueBlocks && stagedMoves?.length) {
+      const byId = new Map(stagedMoves.map((entry) => [entry.id, entry]))
+      droppedMoves = stagedMoves.length
+      for (const change of changes) {
+        const entry = change.id && byId.get(change.id)
+        if (!entry || !change.kinds.includes('moved')) continue
+        const positionUnchanged = (position: DraftMovePosition, location?: PageChangeLocation) => {
+          const current = movePosition(location)
+          return (
+            current?.parentId === position.parentId &&
+            current.position === position.position &&
+            current.previousId === position.previousId &&
+            current.nextId === position.nextId
+          )
+        }
+        if (
+          !positionUnchanged(entry.origin, change.before) ||
+          !positionUnchanged(entry.destination, change.after)
+        )
+          continue
+        const action = blockAdoption(change)
+        if (
+          (action && 'kind' in action && action.kind === 'move') ||
+          canQueueWithBatch(change, action)
+        ) {
+          checkedBlocks.add(change)
+          droppedMoves--
+        }
+      }
+    }
+    if (canQueueBlocks && stagedRemovals?.length) {
+      const byId = new Map(stagedRemovals.map((entry) => [entry.id, entry]))
+      droppedRemovals = stagedRemovals.length
+      for (const change of changes) {
+        const entry = change.id && byId.get(change.id)
+        if (!entry || change.after || !change.before) continue
+        const { node, position, parent } = change.before
+        if (
+          parent?.node.id !== entry.parentId ||
+          position !== entry.position ||
+          JSON.stringify(node) !== JSON.stringify(entry.node)
+        )
+          continue
+        const action = blockAdoption(change)
+        if (
+          (action && 'kind' in action && action.kind === 'remove') ||
+          canQueueWithBatch(change, action)
+        ) {
+          checkedBlocks.add(change)
+          droppedRemovals--
+        }
+      }
+    }
+    if (!hasQueued() && filter.control.value === 'queued') filter.control.value = defaultFilter
     renderList()
     updateView()
     viewport.scrollTop = 0
-    return dropped
+    return { droppedFields, droppedBlocks, droppedMoves, droppedRemovals }
   }
   function readHistorySource() {
     if (!historyRestore) return
@@ -1530,6 +2084,8 @@ function openChangeReview(
     visual?.destroy()
     visual = undefined
     batchPreview = false
+    batchRemoval = undefined
+    batchImpactDetails.open = false
   }
   function close(restore = true) {
     if (closed) return
@@ -1548,15 +2104,28 @@ function openChangeReview(
   function draftReviewState(preserveChecked = false): DraftComparisonReviewState {
     const filterValue = filter.control.value as DraftComparisonReviewState['filter']
     const queued = preserveChecked && checked.size ? snapshotChecked() : undefined
+    const queuedBlocks = preserveChecked ? snapshotBlocks() : []
+    const queuedMoves = preserveChecked ? snapshotMoves() : []
+    const queuedRemovals = preserveChecked ? snapshotBlocks('remove') : []
     const change = visual && !batchPreview ? visual.readViewport() : changePreviewViewport
     const batch = visual && batchPreview ? visual.readViewport() : batchPreviewViewport
     return {
       search: search.control.value,
-      filter: filterValue === 'queued' && !queued ? 'all' : filterValue,
+      filter:
+        filterValue === 'queued' &&
+        !queued &&
+        !queuedBlocks.length &&
+        !queuedMoves.length &&
+        !queuedRemovals.length
+          ? 'all'
+          : filterValue,
       selectedId: selected && (selected.id ?? null),
       limit,
       scrollTop: selected ? listScroll : viewport.scrollTop,
       ...(queued && { queued }),
+      ...(queuedBlocks.length && { queuedBlocks }),
+      ...(queuedMoves.length && { queuedMoves }),
+      ...(queuedRemovals.length && { queuedRemovals }),
       ...(change || batch
         ? { preview: { change, batch, linked: visual?.isScrollLinked() ?? previewScrollLinked } }
         : {}),
@@ -1632,19 +2201,22 @@ function openChangeReview(
   })
   previewBatch.addEventListener('click', () => {
     notifyChange()
-    if (!canPreviewBatch || !reference || !checked.size || stale || applying || visual || closed)
+    if (!canPreviewBatch || !reference || !hasQueued() || stale || applying || visual || closed)
       return
     const source = draftApply ? current : reference
     const baseline = draftApply ? reference : current
-    const edits = checkedEdits(source)
     let projection: SigilDoc | undefined
+    let edits: PageEdits | undefined
     try {
-      projection = engine?.previewPageFields?.(baseline, edits)
+      if (checkedBlocks.size) {
+        edits = checkedPageEdits(baseline, source)
+        if (edits) projection = engine?.previewPageEdits?.(baseline, edits)
+      } else projection = engine?.previewPageFields?.(baseline, checkedEdits(source))
     } catch {
       // A custom engine can reject the projection before opening the preview.
     }
     if (!projection) {
-      feedback = t('previewBatchFailed')
+      feedback = t(checkedBlocks.size ? 'previewQueuedChangesFailed' : 'previewBatchFailed')
       renderStatus()
       return
     }
@@ -1656,9 +2228,15 @@ function openChangeReview(
       renderList()
     }
     batchPreview = true
+    if (edits?.removals?.length)
+      batchRemoval = reviewBatchRemoval(baseline.root, projection.root, edits.removals)
     const layers = new Map<string, PageChangeLocation>()
     for (const change of checked.keys()) {
       const location = draftApply ? change.before : change.after
+      if (change.id !== undefined && location) layers.set(change.id, location)
+    }
+    for (const change of checkedBlocks) {
+      const location = change.after ?? change.before
       if (change.id !== undefined && location) layers.set(change.id, location)
     }
     startPreview(
@@ -1671,7 +2249,7 @@ function openChangeReview(
         },
       },
       draftApply
-        ? { current: 'previewBatchResult' }
+        ? { current: checkedBlocks.size ? 'previewChangesResult' : 'previewBatchResult' }
         : {
             saved: 'current',
             current: 'previewRestoreResult',
@@ -1685,7 +2263,7 @@ function openChangeReview(
     const target = visual.getTarget()
     if (!target) return
     const change = changes.find((entry) => entry.id === target.id)
-    if (!change || !checked.has(change)) return
+    if (!change || (!checked.has(change) && !checkedBlocks.has(change))) return
     batchFieldReview = { target, listScroll: previewReturnScroll }
     closeVisual()
     select(change, batchFieldReview.listScroll)
@@ -1722,6 +2300,15 @@ function openChangeReview(
     if (!id) return
     close(false)
     saved.onReveal(id)
+  })
+  queueBlock.control.addEventListener('change', () => {
+    notifyChange()
+    if (!selected || stale || applying || queueBlock.label.hidden) return
+    if (queueBlock.control.checked) checkedBlocks.add(selected)
+    else checkedBlocks.delete(selected)
+    feedback = ''
+    renderList()
+    updateView()
   })
   adoptBlock.addEventListener('click', async () => {
     if (!draftApply || !engine || !reference || applying || batchFieldReview) return
@@ -1781,27 +2368,91 @@ function openChangeReview(
     if (closed) return
     if (applied) {
       draftApply.onApplied()
-      reload(engine.toJSON(), snapshotChecked())
+      reload(
+        engine.toJSON(),
+        snapshotChecked(),
+        snapshotBlocks(),
+        snapshotMoves(),
+        snapshotBlocks('remove'),
+      )
       feedback = t(success)
     } else feedback = error ?? failed
     updateView()
     if (applied) search.control.focus({ preventScroll: true })
     else adoptBlock.focus({ preventScroll: true })
   })
-  restore.addEventListener('click', () => {
+  async function adoptQueuedChanges(expected: SigilDoc, source: SigilDoc) {
+    if (!draftApply || !engine) return
+    const failed = t('queuedChangesFailed')
+    let edits: PageEdits | undefined
+    let candidate: SigilDoc | undefined
+    try {
+      edits = checkedPageEdits(expected, source)
+      if (edits) candidate = engine.previewPageEdits?.(expected, edits)
+    } catch {
+      /* Leave the checked items in place if the engine cannot project them. */
+    }
+    if (!edits || !candidate) {
+      feedback = failed
+      updateView()
+      return
+    }
+    applying = true
+    feedback = t('validateQueuedChanges')
+    updateView()
+    let error: string | undefined
+    try {
+      error = await draftApply.validateStructuralChange?.(candidate)
+    } catch {
+      error = failed
+    } finally {
+      applying = false
+    }
+    if (closed) return
+    notifyChange()
+    if (stale) {
+      refresh.focus({ preventScroll: true })
+      return
+    }
+    let applied = false
+    if (!error) {
+      applying = true
+      try {
+        applied = engine.applyPageEdits?.(expected, edits) ?? false
+      } catch {
+        error = failed
+      } finally {
+        applying = false
+      }
+    }
+    if (closed) return
+    if (applied) {
+      const counts = queuedChangeCounts()
+      draftApply.onApplied()
+      reload(engine.toJSON())
+      feedback = t('appliedQueuedChanges').replace('{changes}', counts)
+    } else feedback = error ?? failed
+    updateView()
+    if (applied) search.control.focus({ preventScroll: true })
+    else restore.focus({ preventScroll: true })
+  }
+
+  restore.addEventListener('click', async () => {
     if (!engine) return
     notifyChange()
     if (
       !reference ||
-      !checked.size ||
+      !hasQueued() ||
       stale ||
       applying ||
       batchFieldReview ||
+      (hasQueuedRemovals() && !batchRemoval) ||
       (visual && !batchPreview)
     )
       return
     const source = draftApply ? current : reference
     const expected = draftApply ? reference : current
+    if (checkedBlocks.size) return adoptQueuedChanges(expected, source)
     const activeChange = selected
     const count = checkedCount()
     const edits = checkedEdits(source)
@@ -1851,7 +2502,13 @@ function openChangeReview(
     search.control.value = resume.search
     filter.control.value = resume.filter
   }
-  const dropped = reload(undefined, resume?.queued)
+  const { droppedFields, droppedBlocks, droppedMoves, droppedRemovals } = reload(
+    undefined,
+    resume?.queued,
+    resume?.queuedBlocks,
+    resume?.queuedMoves,
+    resume?.queuedRemovals,
+  )
   if (resume) limit = Math.max(pageSize, resume.limit)
   translate()
   mount.append(dialog)
@@ -1862,11 +2519,20 @@ function openChangeReview(
     visible.find((change) => (change.id ?? null) === resume.selectedId)
   if (entry) select(entry)
   else focusReview()
-  if (dropped) {
-    feedback = t(dropped === 1 ? 'draftUncheckedOne' : 'draftUnchecked').replace(
-      '{count}',
-      String(dropped),
-    )
+  if (droppedFields || droppedBlocks || droppedMoves || droppedRemovals) {
+    feedback = [
+      droppedFields
+        ? t(droppedFields === 1 ? 'draftUncheckedOne' : 'draftUnchecked').replace(
+            '{count}',
+            String(droppedFields),
+          )
+        : '',
+      droppedBlocks ? t('uncheckedBlocks').replace('{count}', String(droppedBlocks)) : '',
+      droppedMoves ? t('uncheckedMoves').replace('{count}', String(droppedMoves)) : '',
+      droppedRemovals ? t('uncheckedRemovals').replace('{count}', String(droppedRemovals)) : '',
+    ]
+      .filter(Boolean)
+      .join(' ')
     renderStatus()
   }
   if (draftApply) notifyChange()

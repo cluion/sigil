@@ -1,11 +1,13 @@
 import { createId, type I18n, type ReactiveI18n, type ResponsiveDevice } from '@cluion/sigil-core'
 import { createBlockPreviewFrame } from './block-preview-frame.js'
+import { pageDevices } from './component-path.js'
 import { uiText } from './i18n.js'
 import {
   pageImageLocationVariants,
   type PageImageLocation,
   type PageImageLocationPreview,
   type PageImageLocationResume,
+  type PageImageVariant,
   type PreparePageImageLocation,
 } from './page-images.js'
 
@@ -13,6 +15,16 @@ const pageSize = 12
 const captions = {
   locations: ['圖片使用位置', 'Image locations'],
   search: ['搜尋區段、圖層或替代文字', 'Search sections, layers, or alternative text'],
+  display_device: ['顯示裝置', 'Display device'],
+  all_devices: ['所有裝置', 'All devices'],
+  unknown_devices: [
+    '另有 {count} 處需預覽才能確認使用的裝置。',
+    'Device usage is unknown for {count} other locations. Check them in preview.',
+  ],
+  unknown_device: [
+    '另有 1 處需預覽才能確認使用的裝置。',
+    'Device usage is unknown for 1 other location. Check it in preview.',
+  ],
   range: ['第 {start}–{end} 處，共 {total} 處', '{start}–{end} of {total} locations'],
   count: ['{total} 個使用位置', '{total} locations'],
   empty: ['找不到符合的使用位置。', 'No matching locations.'],
@@ -27,6 +39,10 @@ const captions = {
   previous: ['上一頁', 'Previous page'],
   next: ['下一頁', 'Next page'],
   reveal: ['在{device}畫布定位', 'Show on {device} canvas'],
+  replace_source: ['更換圖源', 'Replace image source'],
+  replace_default: ['更換預設圖', 'Replace default image'],
+  replace_tablet: ['更換平板圖', 'Replace tablet image'],
+  replace_mobile: ['更換手機圖', 'Replace mobile image'],
   preview: ['預覽所在版面', 'Preview in layout'],
   preview_region: ['圖片所在版面', 'Image in layout'],
   preview_previous: ['上一個位置', 'Previous location'],
@@ -48,7 +64,10 @@ export function createMediaUsageList(
   doc: Document,
   i18n: I18n | undefined,
   signal: AbortSignal,
-  prepareLocation?: (location: PageImageLocation) => ReturnType<PreparePageImageLocation>,
+  prepareLocation?: (
+    location: PageImageLocation,
+    device?: ResponsiveDevice,
+  ) => ReturnType<PreparePageImageLocation>,
 ) {
   const el = doc.createElement('section')
   el.className = 'sigil-media-usage'
@@ -57,11 +76,25 @@ export function createMediaUsageList(
   const search = doc.createElement('input')
   search.type = 'search'
   search.autocomplete = 'off'
+  const deviceField = doc.createElement('label')
+  deviceField.className = 'sigil-media-usage-device'
+  const deviceCaption = doc.createElement('span')
+  const deviceFilter = doc.createElement('select')
+  const deviceOptions = new Map(
+    (['all', ...pageDevices] as const).map((value) => {
+      const option = doc.createElement('option')
+      option.value = value
+      deviceFilter.append(option)
+      return [value, option] as const
+    }),
+  )
+  deviceField.append(deviceCaption, deviceFilter)
   const list = doc.createElement('ol')
   list.setAttribute('role', 'list')
   list.tabIndex = 0
   list.id = el.id + '-list'
   search.setAttribute('aria-controls', list.id)
+  deviceFilter.setAttribute('aria-controls', list.id)
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
   const navigation = doc.createElement('div')
@@ -107,17 +140,22 @@ export function createMediaUsageList(
   const earlier = action(() => stepPreview(-1))
   const later = action(() => stepPreview(1))
   const locate = action(() => revealLocation(previewing?.index))
+  const replaceInPreview = doc.createElement('div')
+  replaceInPreview.className = 'sigil-media-location-actions'
+  replaceInPreview.hidden = true
   const feedback = doc.createElement('p')
   feedback.setAttribute('role', 'status')
   feedback.hidden = true
   actions.append(earlier, later, back)
-  context.append(heading, detail, actions, host, feedback, locate)
-  el.append(search, status, list, navigation, context)
+  context.append(heading, detail, actions, host, feedback, locate, replaceInPreview)
+  el.append(search, deviceField, status, list, navigation, context)
   let locations: readonly PageImageLocation[] = []
   let matches: { item: PageImageLocation; index: number }[] = []
   let offset = 0
   let restoreListScroll = 0
   let restoreOffset = 0
+  let device: ResponsiveDevice | undefined
+  let unknown = 0
   let previewing:
     | {
         index: number
@@ -140,16 +178,24 @@ export function createMediaUsageList(
   }
   function findMatches() {
     const terms = normalize(search.value).split(/\s+/u).filter(Boolean)
+    unknown = 0
     matches = locations.flatMap((item, index) => {
-      if (!terms.length) return [{ item, index }]
-      const text = normalize([item.label, item.path, item.alt, variantLabel(item)].join(' '))
-      return terms.every((term) => text.includes(term)) ? [{ item, index }] : []
+      if (terms.length) {
+        const text = normalize([item.label, item.path, item.alt, variantLabel(item)].join(' '))
+        if (!terms.every((term) => text.includes(term))) return []
+      }
+      if (device && !item.displayOn?.includes(device)) {
+        if (!item.displayOn) unknown++
+        return []
+      }
+      return [{ item, index }]
     })
     if (offset >= matches.length) offset = 0
   }
   function destinationAt(index?: number) {
     const item = index === undefined ? undefined : locations[index]
-    return item?.componentId ? prepareLocation?.(item) : undefined
+    const destination = item?.componentId ? prepareLocation?.(item, device) : undefined
+    return device && destination?.device !== device ? undefined : destination
   }
   function deviceName(device: ResponsiveDevice) {
     const labels = { desktop: '桌面', tablet: '平板', mobile: '手機' }
@@ -158,26 +204,60 @@ export function createMediaUsageList(
   function revealLabel(device: ResponsiveDevice) {
     return t('reveal').replace('{device}', () => deviceName(device))
   }
+  function locationPoint(index?: number, replacement?: PageImageVariant): PageImageLocationResume {
+    const match = matches.findIndex((entry) => entry.index === index)
+    return {
+      query: search.value,
+      offset: match < 0 ? offset : Math.floor(match / pageSize) * pageSize,
+      replacement,
+      device,
+      sequence: matches.flatMap(({ item }, position) =>
+        item.componentId
+          ? [{ componentId: item.componentId, offset: Math.floor(position / pageSize) * pageSize }]
+          : [],
+      ),
+    }
+  }
   function revealLocation(index?: number) {
     const destination = destinationAt(index)
-    if (destination) {
-      const match = matches.findIndex((entry) => entry.index === index)
-      destination.reveal({
-        query: search.value,
-        offset: match < 0 ? offset : Math.floor(match / pageSize) * pageSize,
-        sequence: matches.flatMap(({ item }, position) =>
-          item.componentId
-            ? [
-                {
-                  componentId: item.componentId,
-                  offset: Math.floor(position / pageSize) * pageSize,
-                },
-              ]
-            : [],
-        ),
-      })
+    if (destination) destination.reveal(locationPoint(index))
+    else if (previewing) showPreviewFailure()
+    else status.textContent = t('unavailable')
+  }
+  function replaceLocation(index: number, variant: string | undefined) {
+    const replacement = destinationAt(index)?.replacements?.find((item) => item.variant === variant)
+    if (replacement) {
+      replacement.open(locationPoint(index, replacement.variant))
     } else if (previewing) showPreviewFailure()
     else status.textContent = t('unavailable')
+  }
+  function replacementControls(
+    index: number,
+    destination: ReturnType<PreparePageImageLocation>,
+    description: string,
+  ) {
+    const buttons =
+      destination?.replacements?.map(({ variant }) => {
+        const button = doc.createElement('button')
+        button.type = 'button'
+        button.dataset.mediaLocationReplace = String(index)
+        button.dataset.mediaVariant = variant
+        button.textContent = t(`replace_${variant}`)
+        button.setAttribute('aria-haspopup', 'dialog')
+        if (description) button.setAttribute('aria-description', description)
+        return button
+      }) ?? []
+    if (buttons.length < 2) return buttons[0]
+    const section = doc.createElement('details')
+    section.className = 'sigil-media-replacement-options'
+    const summary = doc.createElement('summary')
+    summary.textContent = t('replace_source')
+    if (description) summary.setAttribute('aria-description', description)
+    const actions = doc.createElement('div')
+    actions.className = 'sigil-media-location-actions'
+    actions.append(...buttons)
+    section.append(summary, actions)
+    return section
   }
   function adjacentPreview(delta: -1 | 1) {
     if (!previewing) return
@@ -223,6 +303,9 @@ export function createMediaUsageList(
     earlier.setAttribute('aria-disabled', String(adjacentPreview(-1) === undefined))
     later.setAttribute('aria-disabled', String(adjacentPreview(1) === undefined))
     locate.textContent = revealLabel(device)
+    const newActions = replacementControls(index, destinationAt(index), heading.textContent)
+    replaceInPreview.replaceChildren(...(newActions ? [newActions] : []))
+    replaceInPreview.hidden = !newActions
   }
   function showPreviewFailure() {
     const message = t('preview_unavailable')
@@ -276,7 +359,7 @@ export function createMediaUsageList(
     if (!reusable) previewing?.frame.destroy()
     previewing = { index, frame, model }
     feedback.hidden = true
-    search.hidden = list.hidden = navigation.hidden = status.hidden = true
+    search.hidden = deviceField.hidden = list.hidden = navigation.hidden = status.hidden = true
     frame.locateComponent?.(node.id)
     refreshPreview()
     if (opening) back.focus()
@@ -304,10 +387,13 @@ export function createMediaUsageList(
   }
   function render() {
     const end = Math.min(offset + pageSize, matches.length)
-    const message = t(!matches.length ? 'empty' : matches.length > pageSize ? 'range' : 'count')
+    const count = t(!matches.length ? 'empty' : matches.length > pageSize ? 'range' : 'count')
       .replace('{start}', String(offset + 1))
       .replace('{end}', String(end))
       .replace('{total}', String(matches.length))
+    const unknownMessage =
+      unknown === 1 ? t('unknown_device') : t('unknown_devices').replace('{count}', String(unknown))
+    const message = unknown ? count + ' · ' + unknownMessage : count
     if (status.textContent !== message) status.textContent = message
     list.hidden = !matches.length
     list.replaceChildren(
@@ -351,6 +437,12 @@ export function createMediaUsageList(
             actions.append(preview)
           }
           actions.append(button)
+          const replacements = replacementControls(
+            index,
+            destination,
+            button.getAttribute('aria-description') ?? '',
+          )
+          if (replacements) actions.append(replacements)
           row.append(actions)
         }
         return row
@@ -369,6 +461,14 @@ export function createMediaUsageList(
     search.setAttribute('aria-label', t('search'))
     search.placeholder = t('search')
     search.hidden = locations.length <= pageSize && !search.value
+    const hasDevices =
+      device !== undefined || locations.some(({ displayOn }) => displayOn !== undefined)
+    deviceField.hidden = !hasDevices || !!previewing
+    deviceCaption.textContent = t('display_device')
+    deviceFilter.value = device ?? 'all'
+    for (const [value, option] of deviceOptions) {
+      option.textContent = value === 'all' ? t('all_devices') : deviceName(value)
+    }
     previous.textContent = t('previous')
     next.textContent = t('next')
     findMatches()
@@ -390,14 +490,24 @@ export function createMediaUsageList(
     { signal },
   )
   search.addEventListener('compositionend', onSearch, { signal })
-  list.addEventListener(
+  deviceFilter.addEventListener(
+    'change',
+    () => {
+      device = pageDevices.find((value) => value === deviceFilter.value)
+      onSearch()
+    },
+    { signal },
+  )
+  el.addEventListener(
     'click',
     (event) => {
       const button = (event.target as Element | null)?.closest<HTMLButtonElement>(
-        'button:is([data-media-location],[data-media-location-preview])',
+        'button:is([data-media-location],[data-media-location-preview],[data-media-location-replace])',
       )
       if (!button || el.hidden) return
-      if (button.dataset.mediaLocationPreview !== undefined)
+      if (button.dataset.mediaLocationReplace !== undefined)
+        replaceLocation(Number(button.dataset.mediaLocationReplace), button.dataset.mediaVariant)
+      else if (button.dataset.mediaLocationPreview !== undefined)
         showPreview(Number(button.dataset.mediaLocationPreview))
       else revealLocation(Number(button.dataset.mediaLocation))
     },
@@ -405,14 +515,24 @@ export function createMediaUsageList(
   )
   return {
     el,
-    focus: () => list.focus({ preventScroll: true }),
+    focus: () =>
+      (list.hidden && !deviceField.hidden ? deviceFilter : list).focus({ preventScroll: true }),
+    getDevice: () => device,
     refresh,
     closePreview,
-    set(next: readonly PageImageLocation[] | undefined) {
+    update(next: readonly PageImageLocation[] | undefined) {
+      const scroll = list.scrollTop
+      locations = next ?? []
+      refresh()
+      list.scrollTop = scroll
+    },
+    set(next: readonly PageImageLocation[] | undefined, initialDevice?: ResponsiveDevice) {
       closePreview(false)
       locations = next ?? []
       matches = []
       offset = 0
+      device = initialDevice
+      deviceFilter.value = device ?? 'all'
       search.value = ''
       list.replaceChildren()
       el.hidden = true
@@ -420,6 +540,7 @@ export function createMediaUsageList(
     restore(point: PageImageLocationResume, componentId: string, fallback: HTMLElement) {
       el.hidden = false
       search.value = point.query
+      device = pageDevices.find((value) => value === point.device)
       findMatches()
       const match = matches.findIndex(({ item }) => item.componentId === componentId)
       offset =
@@ -428,11 +549,28 @@ export function createMediaUsageList(
           : Math.min(point.offset, Math.max(0, Math.ceil(matches.length / pageSize) - 1) * pageSize)
       refresh()
       const index = matches[match]?.index
+      const replacement =
+        index !== undefined && point.replacement
+          ? list.querySelector<HTMLButtonElement>(
+              `[data-media-location-replace="${index}"][data-media-variant="${CSS.escape(point.replacement)}"]`,
+            )
+          : null
+      const choices = replacement?.closest<HTMLDetailsElement>('.sigil-media-replacement-options')
+      if (choices) choices.open = true
       const button =
         index === undefined
           ? null
           : list.querySelector<HTMLElement>(`[data-media-location="${index}"]`)
-      const focus = button ?? (!search.hidden ? search : !list.hidden ? list : fallback)
+      const focus =
+        replacement ??
+        button ??
+        (!search.hidden
+          ? search
+          : !list.hidden
+            ? list
+            : !deviceField.hidden
+              ? deviceFilter
+              : fallback)
       focus.focus()
     },
   }

@@ -11,13 +11,20 @@ import type {
 import { createId, findNode, type ComponentNode } from '@cluion/sigil-core'
 import { createComponentHeading } from './component-heading.js'
 import type { CanvasHandle } from './canvas.js'
+import { mountQuickStylePanel } from './quick-style-panel.js'
 import {
   createDeviceVisibilityField,
   focusDeviceVisibility,
   preserveDeviceVisibilityFocus,
 } from './device-visibility.js'
-import type { DeclarationComparisonSession } from './device-declaration-comparison.js'
-import { mountDeviceStyleDeclarations } from './device-style-declarations.js'
+import type {
+  DeclarationComparisonLaunch,
+  DeclarationComparisonSession,
+} from './device-declaration-comparison.js'
+import {
+  mountDeviceStyleDeclarations,
+  type StyleDeclarationSearchOrigin,
+} from './device-style-declarations.js'
 import { createListFields } from './list-fields.js'
 import { createSelectOptionsButton } from './select-option-editor.js'
 import { createFormSubmissionButton } from './form-submission-settings.js'
@@ -42,7 +49,8 @@ import {
 } from './box-spacing-field.js'
 import { boxSides, readBoxSpacing, setBoxShorthand, type BoxProperty } from './box-spacing.js'
 import { createAnchorField } from './anchor-field.js'
-import { createComponentClassesField } from './component-classes-field.js'
+import { createComponentClassesField, type ClassUsageOrigin } from './component-classes-field.js'
+import { createContentFieldFinder } from './content-field-finder.js'
 import { createGridColumns, supportsGridColumns } from './grid-columns.js'
 import { createGridItem } from './grid-item.js'
 import { createFlexWrapField, readFlexDirection, setFlexDirection } from './flex-wrap-field.js'
@@ -115,8 +123,10 @@ export interface InspectorOptions {
   preparePageImageLocation?: PreparePageImageLocation
   /** 同一引擎的編輯畫布，供預覽批次變更或直接刷樣式。 */
   canvasFrame?: HTMLIFrameElement
+  canvasStyleTools?: CanvasHandle['styleTools']
   previewForm?: CanvasHandle['previewForm']
   previewInteractionFeedback?: CanvasHandle['previewInteractionFeedback']
+  onInspectComponentFocus?: (id: string) => boolean
   acceptsStyleDeclaration?(property: string, value: string): boolean
   /** 開始刷樣式前暫時收起面板，可回傳在確認或取消後還原面板的函式。 */
   prepareStyleBrush?: PrepareStyleBrush
@@ -139,8 +149,13 @@ export interface InspectorOptions {
   linkTargetViewport?: LinkTargetViewport
   linkPages?: PageLinkCatalog
   onInspectAnchorReferences?: (nodeId: string, trigger: HTMLButtonElement) => void
-  onFindClassUsage?: (name: string) => boolean
-  onEditDocumentStylesheets?: (trigger: HTMLElement, className?: string) => boolean
+  onFindClassUsage?: (name: string, origin: ClassUsageOrigin) => boolean
+  onFindStyleUsage?: (origin: StyleDeclarationSearchOrigin) => boolean
+  onEditDocumentStylesheets?: (
+    trigger: HTMLElement,
+    className?: string,
+    componentId?: string,
+  ) => boolean
   onRenameClass?: (trigger: HTMLElement, className: string) => boolean
   /** 格式切換會重載內嵌頁面時，在寫入前顯示確認。 */
   mayReloadListFrames?: (listId: string) => boolean
@@ -170,9 +185,18 @@ export interface InspectorHandle {
   setDevice(device: ResponsiveDevice): void
   stylePresetCommands?: StylePresetCommands
   readCopiedStyles?: () => StyleTransferSnapshot | undefined
+  openClassUsageOrigin?(origin: ClassUsageOrigin): boolean
+  openClasses?(id: string): boolean
+  openStyleUsageOrigin?(origin: StyleDeclarationSearchOrigin): boolean
   /** Show responsive styles and optionally focus the search or a CSS property. */
   openStyles?: (id: string, focus?: 'search' | 'visibility' | { property: string }) => void
-  openDeclarationComparison?: (id: string, trigger: HTMLButtonElement) => void
+  openContentFinder?: (id: string) => boolean
+  openDeclarationComparison?(id: string, trigger: HTMLButtonElement): void
+  openDeclarationComparison?(
+    id: string,
+    trigger: HTMLButtonElement,
+    launch: DeclarationComparisonLaunch,
+  ): boolean | void
   /** Open the asset picker for the selected image and return its close callback. */
   replaceImage?: ReplaceImage
   canAddAlbumPhotos?: () => boolean
@@ -215,6 +239,9 @@ export function createInspector(
   const head = document.createElement('h3')
   head.className = 'sigil-inspector-head'
   const heading = createComponentHeading(head, engine, opts)
+  const contentFieldFinder = createContentFieldFinder(container.ownerDocument, opts?.i18n)
+  const textPreferences = new Set<string>()
+  let refreshTextStyles: (() => void) | undefined
 
   let tab: InspectorTab = 'content'
   let device: ResponsiveDevice = opts?.device ?? 'desktop'
@@ -290,7 +317,7 @@ export function createInspector(
     opts?.styleFieldPinStorageKey,
   )
   const styleTransfer = createStyleTransfer(engine, opts)
-  const list = createListFields(engine, opts)
+  const list = createListFields(engine, { ...opts, getDevice: () => device })
   const faqTools = createFAQTools(engine, container, opts)
   const componentClasses = createComponentClassesField(
     container.ownerDocument,
@@ -300,6 +327,7 @@ export function createInspector(
       findUses: opts?.onFindClassUsage,
       editCss: opts?.onEditDocumentStylesheets,
       renameClass: opts?.onRenameClass,
+      canvas: opts?.canvasFrame && { frame: opts.canvasFrame, getDevice: () => device },
     },
   )
   const contentDisposers: (() => void)[] = []
@@ -362,6 +390,7 @@ export function createInspector(
   }
 
   function disposeContent(): void {
+    refreshTextStyles = undefined
     list.detach()
     declarations = undefined
     for (const dispose of contentDisposers.splice(0)) dispose()
@@ -406,6 +435,8 @@ export function createInspector(
     const root = engine.getTree()
     styleSearchPreferences.updateTarget(root.id, id)
     const node = id ? findNode(root, id) : null
+    const restoreFinderFocus = contentFieldFinder.hasFocus()
+    if (tab !== 'content' || !node) contentFieldFinder.detach()
     const refocusCaption = figureCaption.preserveFocus()
     const refocusInteraction =
       preserveInteractionFeedbackFocus(body, id) ?? preserveKeyboardFocusRingField(body, id)
@@ -488,6 +519,37 @@ export function createInspector(
       }
       if (hasAnchorShortcut(node)) {
         addShortcut('sigil-anchor-action', 'anchor.edit', '編輯頁內錨點', () => openAnchor(node.id))
+      }
+      contentFieldFinder.mount(
+        head,
+        JSON.stringify([root.id, node.id]),
+        Array.from(body.children).filter((element) => element !== head),
+        restoreFinderFocus,
+      )
+      const tools = opts?.canvasStyleTools
+      if (tools && canEditPlainContent(node) && !opts?.richText?.supports(node)) {
+        const slot = document.createElement('div')
+        body.append(slot)
+        let events: AbortController | undefined
+        refreshTextStyles = () => {
+          events?.abort()
+          slot.replaceChildren()
+          events = new AbortController()
+          mountQuickStylePanel(
+            slot,
+            engine,
+            id,
+            device,
+            tools,
+            textPreferences,
+            events.signal,
+            opts.i18n,
+            { textOnly: true },
+          )
+        }
+        refreshTextStyles()
+        contentLocaleRefreshers.push(refreshTextStyles)
+        contentDisposers.push(() => events?.abort())
       }
     } else if (tab === 'style') {
       declarations = renderStyle(
@@ -587,13 +649,39 @@ export function createInspector(
       list.refreshLocale()
       figureCaption.refreshLocale()
       for (const refresh of contentLocaleRefreshers) refresh()
+      contentFieldFinder.refreshLocale()
     } else render()
   })
   render()
   return {
     replaceImage: imageReplacement.replaceImage,
+    openContentFinder(id) {
+      if (destroyed || engine.getSelection() !== id) return false
+      tabBtns.content.click()
+      return contentFieldFinder.open()
+    },
     stylePresetCommands: styleTransfer.presetCommands(container.ownerDocument),
     readCopiedStyles: styleTransfer.readCopiedStyles,
+    openClassUsageOrigin(origin) {
+      if (destroyed || engine.getSelection() !== origin.componentId) return false
+      tabBtns.advanced.click()
+      return origin.restore()
+    },
+    openClasses(id) {
+      if (destroyed || engine.getSelection() !== id) return false
+      if (tab !== 'advanced') tabBtns.advanced.click()
+      const field = componentClasses.reveal(id)
+      if (!field) return false
+      body.scrollTop +=
+        componentClasses.element.getBoundingClientRect().top - body.getBoundingClientRect().top - 8
+      field.focus({ preventScroll: true })
+      return field.ownerDocument.activeElement === field
+    },
+    openStyleUsageOrigin(origin) {
+      if (destroyed || engine.getSelection() !== origin.componentId) return false
+      if (tab !== 'style') tabBtns.style.click()
+      return declarations?.focusUsage(origin) ?? false
+    },
     canAddAlbumPhotos: albumActions.canAdd,
     addAlbumPhotos: albumActions.addPhotos,
     openStyles(id, focus) {
@@ -609,10 +697,14 @@ export function createInspector(
       if (search) search.focus()
       else tabBtns.style.focus({ preventScroll: true })
     },
-    openDeclarationComparison(id, trigger) {
+    openDeclarationComparison(
+      id: string,
+      trigger: HTMLButtonElement,
+      launch?: DeclarationComparisonLaunch,
+    ) {
       if (destroyed || engine.getSelection() !== id) return
       if (tab !== 'style') tabBtns.style.click()
-      declarations?.openComparison(trigger)
+      return declarations?.openComparison(trigger, launch)
     },
     openImageFraming,
     openImageSource(id, device) {
@@ -642,6 +734,7 @@ export function createInspector(
       if (destroyed || device === next) return
       device = next
       if (tab === 'style') render()
+      else refreshTextStyles?.()
     },
     destroy() {
       if (destroyed) return
@@ -654,6 +747,7 @@ export function createInspector(
       albumActions.destroy()
       styleTransfer.destroy()
       disposeContent()
+      contentFieldFinder.detach()
       styleSearchPreferences.pinned.destroy()
       list.destroy()
       unsub()
@@ -749,7 +843,13 @@ function renderContent(
     registerDestroy?.(link.destroy)
     registerLocaleRefresh?.(link.refreshLocale)
   }
-  const focusRing = createKeyboardFocusRingField(engine, node, container.ownerDocument, opts?.i18n)
+  const focusRing = createKeyboardFocusRingField(
+    engine,
+    node,
+    container.ownerDocument,
+    opts?.i18n,
+    opts?.onInspectComponentFocus,
+  )
   if (focusRing) {
     container.append(focusRing.el)
     registerDestroy?.(focusRing.destroy)
@@ -932,6 +1032,17 @@ function renderStyle(
   contextHint.textContent = inheritanceLabel(device, i18n)
   context.append(contextTitle, contextHint)
   container.appendChild(context)
+  if (options?.canvasStyleTools)
+    mountQuickStylePanel(
+      container,
+      engine,
+      node.id,
+      device,
+      options.canvasStyleTools,
+      expanded,
+      signal,
+      i18n,
+    )
   const visibility = createDeviceVisibilityField(engine, node, i18n)
   container.appendChild(visibility.el)
   registerDestroy(visibility.destroy)
@@ -1354,6 +1465,7 @@ function renderStyle(
     i18n,
     options?.acceptsTypographyValue,
     options?.acceptsStyleDeclaration,
+    options?.canvasFrame,
   )
   typography.append(typeFields.el)
   watch(typeFields.refresh)
@@ -1385,6 +1497,7 @@ function renderStyle(
       i18n,
       canvasFrame: options?.canvasFrame,
       onReveal: onRevealDeclaration,
+      onFindUsage: options?.onFindStyleUsage,
       comparison: declarationComparison,
       acceptsStyleDeclaration: options?.acceptsStyleDeclaration,
     },

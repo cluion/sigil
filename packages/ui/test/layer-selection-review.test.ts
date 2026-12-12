@@ -7,7 +7,7 @@ afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup()
 })
 
-function setup() {
+function setup(reviewHeadings = false) {
   const members: ComponentNode[] = Array.from({ length: 42 }, (_, index) => ({
     id: `card-${index + 1}`,
     type: 'section',
@@ -28,10 +28,22 @@ function setup() {
   const trigger = document.createElement('button')
   document.body.append(trigger)
   const onClose = vi.fn()
+  const cards = engine.getTree().children!
+  const headings = cards.map((card) => card.children![0]!)
   const close = openLayerSelectionReview({
     engine,
-    anchor: 'card-1',
-    members: engine.getTree().children!,
+    ...(reviewHeadings
+      ? {
+          members: headings,
+          matches: {
+            paths: new Map(headings.map(({ id }) => [id, 'Page › Session card'])),
+            parentIds: new Map(headings.map(({ id }, index) => [id, cards[index]!.id])),
+            initialFilter: 'kept' as const,
+            isCurrent: () => true,
+            getPreview: () => ({ device: 'desktop' as const }),
+          },
+        }
+      : { anchor: 'card-1', members: cards }),
     trigger,
     i18n: createI18n({ zh: {}, en: {} }, 'en'),
     onClose,
@@ -54,6 +66,44 @@ function setup() {
 }
 
 describe('reviewing a batch selection', () => {
+  it('keeps container identity across pages and returns keyboard focus after drilling down', () => {
+    const { button, checks, dialog, query, onClose } = setup(true)
+    button('By container').click()
+    expect(checks()).toHaveLength(40)
+    button('Show more containers').click()
+    expect(document.activeElement).toBe(checks()[40])
+    const last = () => dialog.querySelector<HTMLElement>('[data-review-container="card-42"]')!
+    last().querySelector('button')!.click()
+    expect(checks()).toHaveLength(1)
+    expect(checks()[0]!.closest('li')?.textContent).toContain('Printing slot 42')
+    checks()[0]!.click()
+    dialog.querySelector<HTMLButtonElement>('[data-review-parent]')!.click()
+    expect(checks()).toHaveLength(42)
+    expect(document.activeElement).toBe(last().querySelector('button'))
+    query('heading-42')
+    expect(checks()).toHaveLength(1)
+    expect(last().querySelector('strong')?.textContent).toBe('Page › Session card · 42')
+    expect(checks()[0]!.checked).toBe(false)
+    button('Use selection').click()
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(
+      Array.from({ length: 41 }, (_, i) => 'heading-' + (i + 1)),
+    )
+  })
+
+  it('discards the entire grouped draft when the underlying tree changes', () => {
+    const { button, checks, engine, onClose } = setup(true)
+    button('By container').click()
+    checks()[0]!.click()
+    expect(button('Use selection').disabled).toBe(false)
+    engine.update('card-1', { locked: true })
+    expect(checks().every((check) => check.disabled)).toBe(true)
+    expect(button('By container').disabled).toBe(true)
+    expect(button('Use selection').disabled).toBe(true)
+    expect(document.activeElement).toBe(button('Cancel'))
+    button('Cancel').click()
+    expect(onClose).toHaveBeenCalledExactlyOnceWith(undefined)
+  })
+
   it('finds a card beyond the rendered page by excerpt and keeps exclusions across queries', () => {
     const { engine, trigger, dialog, search, button, checks, query, onClose } = setup()
     const before = engine.getTree()

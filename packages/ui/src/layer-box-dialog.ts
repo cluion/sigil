@@ -278,7 +278,7 @@ ${layerStyleReferenceStyles}
 .sigil-layer-spacing[data-search-batch] .sigil-style-preview-location {flex:none;}
 @media(max-width:620px) {
  .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] {overflow:hidden;}
- .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] > form:has(.sigil-style-preview-panes[data-comparing]) {min-block-size:0;}
+ .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] > form:not([hidden]):has(.sigil-style-preview-panes[data-comparing]) {min-block-size:0;}
  .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] .sigil-style-target-preview:not([hidden]) {
   overflow:auto;overscroll-behavior:contain;}
  .sigil-layer-spacing:is([data-box-reference],[data-search-batch])[data-preview] .sigil-style-preview-viewport {min-block-size:8rem;}

@@ -59,6 +59,7 @@ import {
   type TypographyReading,
 } from './device-compare-wrap-report.js'
 import { canEditComponentOnDevice } from './device-compare-target.js'
+import { readComputedHidingStyle } from './device-compare-visibility.js'
 import type { VisibilityStyleProperty } from './device-visibility.js'
 import { componentReportLocation } from './component-report-location.js'
 import { indexLayerSections } from './layer-section.js'
@@ -730,12 +731,15 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       const copy = inner.createElement('style')
       copy.textContent = original.textContent
       copy.media = original.media
+      const sheetId = original.getAttribute('data-sigil-document-style')
+      if (sheetId !== null) copy.setAttribute('data-sigil-document-style', sheetId)
       inner.head.append(copy)
     }
     // Custom canvases may provide document rules only through the snapshot.
     if (!sourceDoc.head.querySelector('style[data-sigil-document-style]')) {
-      for (const { rules } of opts.stylesheets ?? []) {
+      for (const { id, rules } of opts.stylesheets ?? []) {
         const sheet = inner.createElement('style')
+        sheet.setAttribute('data-sigil-document-style', id)
         sheet.textContent = rules
         inner.head.append(sheet)
       }
@@ -1524,6 +1528,10 @@ export function createDeviceCompareFrame(mount: HTMLElement, opts: FrameOptions)
       const entry = model.get(id)
       if (target && entry)
         return { node: entry.node, copy: readCopy ? previewElementText(target) : '' }
+    },
+    readComputedHidingStyle(id: string) {
+      const target = elements.get(id)
+      if (target) return readComputedHidingStyle(target)
     },
     hasHiddenStyle(id: string, property: VisibilityStyleProperty): boolean {
       const target = elements.get(id)

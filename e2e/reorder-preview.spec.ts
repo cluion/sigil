@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { SigilEditor } from '@cluion/sigil'
 import type { ComponentNode } from '@cluion/sigil-core'
+import { blockEventAgenda } from '@cluion/sigil-blocks'
 import { prepareDemo } from './demo-fixture'
 
 // Playwright's DOM snapshot collector tries to run inside scriptless preview frames.
@@ -56,6 +57,167 @@ for (const touch of [false, true]) {
     test.use({
       viewport: { width: touch ? 320 : 1360, height: touch ? 680 : 860 },
       hasTouch: touch,
+    })
+
+    test('檢查場次時段能定位並修正重疊，再返回最新結果', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const agenda = blockEventAgenda({
+        title: 'Workshop schedule',
+        items: [
+          { time: '09:00–10:00', title: 'Opening' },
+          { time: '09:45–10:30', title: 'Session to edit' },
+          { time: '10:30–11:00', title: 'Next session' },
+          { time: '11:15', title: 'Afternoon notes' },
+        ],
+      })
+      const sessions = agenda.children!.at(-1)!
+      const item = sessions.children![1]!
+      sessions.children![0]!.locked = true
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/')
+      await openOrder(page, agenda, agenda.id, touch ? 'open-component-properties' : undefined)
+
+      const review = page.locator('.sigil-agenda-time-review')
+      const summary = review.locator('summary')
+      await expect(summary).toContainText(label('有重疊 2 場', 'Overlapping (2)'))
+      await activate(summary)
+      await expect(review.getByText(label('第 1 組重疊', 'Overlap group 1'))).toBeVisible()
+      await expect(review.getByText('Opening', { exact: true })).toBeVisible()
+      await expect(review.getByText(label('無法在此編輯', 'Read only'))).toBeVisible()
+      await expect(review.getByRole('button', { name: /Opening/ })).toHaveCount(0)
+      await expect(review.getByText('Next session', { exact: true })).toHaveCount(0)
+      const edit = review.getByRole('button', { name: /Session to edit/ })
+      if (info.project.name === 'chromium') {
+        await edit.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('agenda-time-review.png'),
+          animations: 'disabled',
+        })
+      }
+      await activate(edit)
+      const time = page.getByRole('textbox', {
+        name: label('時間（必填）', 'Time (required)'),
+        exact: true,
+      })
+      await expect(time).toBeFocused()
+      await expect(time).toHaveValue('09:45–10:30')
+      await time.fill('10:00–10:30')
+      await activate(
+        page.getByRole('button', {
+          name: label('套用場次修改', 'Apply session changes'),
+          exact: true,
+        }),
+      )
+      const canvasItem = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator(`[data-sigil-id="${item.id}"]`)
+      await expect(canvasItem).toContainText('10:00–10:30')
+      await activate(
+        page.getByRole('button', { name: label('返回清單', 'Back to list'), exact: true }),
+      )
+      await expect(summary).toBeFocused()
+      await expect(review.getByRole('status')).toHaveText(
+        label('已核對的時段沒有重疊。', 'No overlaps among the checked times.'),
+      )
+      await expect
+        .poll(() =>
+          page.evaluate(() =>
+            (window as unknown as { __sigil: SigilEditor }).__sigil.engine.getSelection(),
+          ),
+        )
+        .toBe(agenda.id)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect(edit).toContainText('09:45–10:30')
+      const scope = review.getByRole('combobox', { name: label('檢查結果', 'Time check results') })
+      await scope.selectOption('unverified')
+      await expect(review.getByRole('button', { name: /Afternoon notes/ })).toContainText(
+        label('請補上結束時間。', 'Add an end time.'),
+      )
+      expect(errors).toEqual([])
+    })
+
+    test('從活動流程面板按開始時間預排，保留未辨識時間與鎖定區間', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      const label = (zh: string, en: string) => (touch ? en : zh)
+      const activate = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      const agenda = blockEventAgenda({
+        title: 'Workshop schedule',
+        items: [
+          { time: '2:15 PM', title: 'Late studio' },
+          { time: '待定', title: 'Open discussion' },
+          { time: '9:00–10:00', title: 'Morning studio' },
+          { time: '下午 1:00', title: 'Early afternoon' },
+          { time: '13:00', title: 'Same time' },
+          { time: '16:00', title: 'Fixed break' },
+          { time: '20:00', title: 'Evening studio' },
+          { time: '17:00', title: 'After the break' },
+        ],
+      })
+      const sessions = agenda.children!.at(-1)!
+      const original = sessions.children!.map(({ id }) => id)
+      sessions.children![5]!.locked = true
+      await page.goto(touch ? '/fixtures/viewport-sdk.html?sections' : '/')
+      await openOrder(page, agenda, agenda.id, touch ? 'open-component-properties' : undefined)
+      const actionName = label('排列活動場次', 'Reorder sessions')
+      const action = page.getByRole('button', { name: actionName, exact: true })
+      const order = page.getByRole('dialog', { name: actionName, exact: true })
+      await activate(action)
+      await expect(order.getByRole('combobox', { name: label('排序依據', 'Sort by') })).toHaveValue(
+        'time',
+      )
+      await expect(
+        order.getByText(/1 個場次的時間無法辨識|One session has an unrecognized time/),
+      ).toBeVisible()
+      const sort = button(order, label('時間由早到晚', 'Earliest first'))
+      if (info.project.name === 'chromium') {
+        await sort.scrollIntoViewIfNeeded()
+        await page.screenshot({
+          path: info.outputPath('agenda-time-tools.png'),
+          animations: 'disabled',
+        })
+      }
+      await activate(sort)
+      const sessionList = order.getByRole('listbox', {
+        name: label('場次順序', 'Session order'),
+      })
+      await expect(sessionList).toBeInViewport()
+      if (touch) expect((await sessionList.boundingBox())?.height).toBeGreaterThanOrEqual(132)
+      const draft = [2, 1, 3, 4, 0, 5, 6, 7].map((index) => original[index])
+      const live = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator(`[data-sigil-id="${sessions.id}"]`)
+      await expect.poll(() => ids(live)).toEqual(original)
+      const previewName = label('比較排列前後', 'Compare before and after')
+      await activate(button(order, previewName))
+      const preview = page.getByRole('dialog', { name: previewName, exact: true })
+      const before = container(
+        preview.getByRole('region', { name: label('目前順序', 'Current order') }),
+        sessions.id,
+      )
+      const after = container(
+        preview.getByRole('region', { name: label('排列草稿', 'Draft order') }),
+        sessions.id,
+      )
+      await expect.poll(() => ids(before)).toEqual(original)
+      await expect.poll(() => ids(after)).toEqual(draft)
+      if (info.project.name === 'chromium') {
+        await page.screenshot({
+          path: info.outputPath('agenda-time-order.png'),
+          animations: 'disabled',
+        })
+      }
+      await activate(button(preview, label('套用順序', 'Apply order')))
+      await expect(order).toBeHidden()
+      await expect(action).toBeFocused()
+      await expect.poll(() => ids(live)).toEqual(draft)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor }).__sigil.runCommand('undo'),
+      )
+      await expect.poll(() => ids(live)).toEqual(original)
+      expect(errors).toEqual([])
     })
 
     test('先比較響應式排列，返回後保留草稿並可套用及復原', async ({ page }, info) => {

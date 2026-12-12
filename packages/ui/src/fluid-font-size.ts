@@ -1,5 +1,10 @@
 import { createId, type I18n } from '@cluion/sigil-core'
+import {
+  openFluidFontLayoutPreview,
+  type FluidFontPageContext,
+} from './fluid-font-layout-preview.js'
 import { uiText } from './i18n.js'
+import type { StylePreviewView } from './style-transfer-preview-panel.js'
 
 interface Scale {
   narrowWidth: number
@@ -61,7 +66,8 @@ const styles = `
 .sigil-fluid-font-preview {display:grid;gap:4px;min-inline-size:0;}
 .sigil-fluid-font-preview label {display:flex;justify-content:space-between;flex-wrap:wrap;}
 .sigil-fluid-font-sample {max-block-size:min(8rem,26dvh);overflow:auto;overflow-wrap:anywhere;padding:8px;background:var(--sigil-color-surface-2,var(--fluid-preview,#f1f5f9));border-radius:6px;}
-.sigil-fluid-font footer {display:flex;justify-content:flex-end;gap:8px;}
+.sigil-fluid-font footer {display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;}
+.sigil-fluid-font footer .sigil-fluid-layout-trigger {margin-inline-end:auto;}
 .sigil-fluid-font [hidden] {display:none;}
 `
 
@@ -73,6 +79,7 @@ export function openFluidFontSize(options: {
   target: string
   sample: string
   current?: string
+  layout?: FluidFontPageContext
   validate(value: string): string
   write(value: string): void
 }) {
@@ -158,11 +165,22 @@ export function openFluidFontSize(options: {
   const apply = doc.createElement('button')
   apply.type = 'submit'
   apply.textContent = t('apply', '套用字級', 'Apply font size')
+  const layout = options.layout && doc.createElement('button')
+  if (layout) {
+    layout.type = 'button'
+    layout.className = 'sigil-fluid-layout-trigger'
+    layout.textContent = t('layout_open', '預覽頁面版面', 'Preview page layout')
+    layout.setAttribute('aria-haspopup', 'dialog')
+    footer.append(layout)
+  }
   footer.append(cancel, apply)
   form.append(title, target, fields, message, preview, footer)
   dialog.append(sheet, form)
 
   let previewWidth = original.narrowWidth
+  let layoutView: { sliderWidth: number; view: StylePreviewView } | undefined
+  let pagePreview: ReturnType<typeof openFluidFontLayoutPreview>
+  let closed = false
   function sync() {
     const scale = {
       narrowWidth: narrow.valueAsNumber,
@@ -204,6 +222,7 @@ export function openFluidFontSize(options: {
     message.hidden = !error
     if (message.textContent !== error) message.textContent = error
     apply.disabled = !!error
+    if (layout) layout.disabled = !!error
     preview.hidden = !valid
     if (valid) {
       slider.min = String(scale.narrowWidth)
@@ -221,6 +240,9 @@ export function openFluidFontSize(options: {
   }
 
   function close() {
+    if (closed) return
+    closed = true
+    pagePreview?.close(false)
     signal.removeEventListener('abort', close)
     dialog.close()
     dialog.remove()
@@ -234,10 +256,55 @@ export function openFluidFontSize(options: {
   })
   form.addEventListener('submit', (event) => {
     event.preventDefault()
+    if (!pagePreview) applyValue()
+  })
+  function applyValue(expected?: string) {
     const value = sync()
-    if (!value) return
+    if (!value || closed) return
+    if (expected !== undefined && expected !== value) {
+      message.hidden = false
+      message.textContent = t(
+        'layout_edited',
+        '字級草稿已更新，請重新預覽。',
+        'The font size draft changed. Open the preview again.',
+      )
+      return
+    }
     close()
     options.write(value)
+  }
+  layout?.addEventListener('click', () => {
+    if (closed || pagePreview || !options.layout) return
+    const value = sync()
+    if (!value) return
+    try {
+      pagePreview = openFluidFontLayoutPreview({
+        ...options.layout,
+        trigger: layout,
+        i18n,
+        english,
+        name: options.sample,
+        value,
+        width: previewWidth,
+        previous: layoutView?.sliderWidth === previewWidth ? layoutView.view : undefined,
+        validate: options.validate,
+        onApply: () => applyValue(value),
+        onClose(view, restoreFocus) {
+          pagePreview = undefined
+          layoutView = { sliderWidth: previewWidth, view }
+          if (restoreFocus && !closed && dialog.open) layout.focus({ preventScroll: true })
+        },
+      })
+      if (pagePreview) return
+    } catch {
+      // The scale remains editable when the canvas preview cannot be mounted.
+    }
+    message.hidden = false
+    message.textContent = t(
+      'layout_failed',
+      '目前無法載入頁面預覽。',
+      'The page preview could not be loaded.',
+    )
   })
   cancel.addEventListener('click', close)
   dialog.addEventListener('cancel', (event) => {

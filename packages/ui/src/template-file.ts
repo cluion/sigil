@@ -4,6 +4,7 @@ import {
   type ComponentNode,
   type TemplateDef,
 } from '@cluion/sigil-core'
+import { isTemplateUsageNote } from './template-usage-note.js'
 
 export const TEMPLATE_FILE_LIMIT = 4 * 1024 * 1024
 export const TEMPLATE_COLLECTION_LIMIT = 24 * 1024 * 1024
@@ -35,7 +36,7 @@ const functions = new Set(
   ),
 )
 
-type TemplateData = Pick<TemplateDef, 'label' | 'category' | 'node'>
+type TemplateData = Pick<TemplateDef, 'label' | 'category' | 'usageNote' | 'node'>
 type FileResult =
   { ok: true; template: TemplateData } | { ok: false; reason: 'invalid' | 'version' | 'size' }
 type UploadResult =
@@ -167,11 +168,21 @@ function decodeTemplate(data: unknown): FileResult {
     if (
       !label(data.label) ||
       (data.category !== undefined && !label(data.category)) ||
+      (data.usageNote !== undefined && !isTemplateUsageNote(data.usageNote)) ||
       !nativeTree(data.node)
     )
       return { ok: false, reason: 'invalid' }
     migrate({ version: 1, root: data.node })
-    return { ok: true, template: { label: data.label, category: data.category, node: data.node } }
+    const usageNote = data.usageNote?.trim()
+    return {
+      ok: true,
+      template: {
+        label: data.label,
+        category: data.category,
+        ...(usageNote && { usageNote }),
+        node: data.node,
+      },
+    }
   } catch {
     return { ok: false, reason: 'invalid' }
   }
@@ -226,8 +237,13 @@ export function readTemplateUpload(text: string): UploadResult {
   }
 }
 
-export function writeTemplateFile({ label, category, node }: TemplateData): string | undefined {
-  const text = JSON.stringify({ format, version, label, category, node }, null, 2) + '\n'
+export function writeTemplateFile({
+  label,
+  category,
+  usageNote,
+  node,
+}: TemplateData): string | undefined {
+  const text = JSON.stringify({ format, version, label, category, usageNote, node }, null, 2) + '\n'
   if (readTemplateFile(text).ok) return text
 }
 

@@ -342,7 +342,7 @@ for (const touch of [false, true]) {
     }, info) => {
       const errors = await prepareDemo(page)
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
-      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards')
+      await page.goto('/fixtures/viewport-sdk.html?sections&templates&gallery-cards&template-notes')
       const panel = page.locator('.sigil-blocks-panel')
       await panel.getByRole('searchbox').fill('Archive cover')
       await use(button(panel, 'Archive cover Template actions'))
@@ -355,6 +355,7 @@ for (const touch of [false, true]) {
         format: 'sigil-template',
         version: 1,
         label: 'Archive cover',
+        usageNote: 'Use for the orientation handoff.',
       })
 
       await page.goto('/fixtures/viewport-sdk.html?sections&templates')
@@ -378,6 +379,9 @@ for (const touch of [false, true]) {
       await expect(name).toHaveValue('Archive cover')
       await expect(name).toBeFocused()
       await expect(category).toHaveValue('Archive')
+      await expect(dialog.getByRole('textbox', { name: 'Usage note (optional)' })).toHaveValue(
+        'Use for the orientation handoff.',
+      )
       await use(button(dialog, 'Cancel'))
       await expect(importer).toBeFocused()
       expect(await snapshot(page)).toEqual(before)
@@ -393,6 +397,8 @@ for (const touch of [false, true]) {
       const card = button(panel, 'Insert Portable exhibition cover')
       await expect(card).toBeFocused()
       expect(await snapshot(page)).toEqual(before)
+      await panel.getByRole('searchbox').fill('orientation handoff')
+      await expect(card).toBeVisible()
       await use(card)
       const picture = page
         .frameLocator('.sigil-canvas-iframe')
@@ -1829,12 +1835,17 @@ for (const touch of [false, true]) {
       await activate(button(dialog, 'Before replacement'))
       const replace = button(dialog, 'Replace block')
       await expect(replace).toBeDisabled()
+      const viewport = dialog.getByRole('region', { name: 'Scroll preview content' })
+      await activate(button(dialog, 'Show original block'))
+      await expect(viewport).toBeFocused()
       await expect(
         scene.getByRole('heading', { name: 'Evening session', exact: true }),
       ).toBeVisible()
       await expect(replacement).toHaveCount(0)
       await activate(button(dialog, 'After replacement'))
       await expect(replace).toBeEnabled()
+      await activate(button(dialog, 'Show replacement'))
+      await expect(viewport).toBeFocused()
       await expect(replacement.getByRole('heading', { name: 'Open studio' })).toBeInViewport()
       expect(await snapshot(page)).toEqual(before)
       await shot(page, info, touch ? 'replace-template-320' : 'replace-template-desktop')
@@ -2401,7 +2412,7 @@ for (const width of [1440, 375]) {
         if (request.url().includes('unopened-gallery-rack')) requests.push(request.url())
       })
       await page.goto(
-        '/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections&search-template-content',
+        '/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections&search-template-content&template-notes',
       )
       const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
       const panel = page.locator('.sigil-blocks-panel')
@@ -2437,6 +2448,9 @@ for (const width of [1440, 375]) {
       const palette = page.getByRole('dialog', { name: 'Command palette', exact: true })
       const query = palette.getByRole('combobox', { name: 'Search commands' })
       const result = palette.getByRole('option', { name: 'Preview Exhibition card', exact: true })
+      await query.fill('orientation handoff')
+      const archive = palette.getByRole('option', { name: 'Preview Archive cover', exact: true })
+      await expect(archive.locator('mark')).toHaveText(['orientation', 'handoff'])
       await query.fill('collector drying rack')
       await expect(result).toHaveCount(1)
       await expect(result.locator('mark')).toHaveText(['drying', 'rack'])
@@ -3013,6 +3027,121 @@ for (const width of [1440, 375]) {
       await expect(cards).toHaveCount(0)
       await expect(filter).toHaveAttribute('aria-pressed', 'true')
       expect(errors).toEqual([])
+    })
+
+    test('在同一頁面位置對照兩份範本，保留各自文案直到確認插入', async ({ page }, info) => {
+      const errors = await prepareDemo(page)
+      if (touch) await page.setViewportSize({ width: 320, height: 760 })
+      const use = (control: Locator) => (touch ? control.tap() : control.press('Enter'))
+      await page.goto('/fixtures/viewport-sdk.html?templates&gallery-cards&insert-blocks&sections')
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('break', {
+          style: { 'max-width': '270px', padding: '16px' },
+          children: [
+            { id: 'context-intro', type: 'text', tagName: 'h2', content: 'Printmaking sessions' },
+            { id: 'context-next', type: 'text', tagName: 'p', content: 'For registered visitors' },
+          ],
+        })
+      })
+      await page.getByRole('searchbox', { name: 'Search layers' }).fill('Break')
+      await page.getByRole('searchbox', { name: 'Search layers' }).press('Enter')
+      await openLibraryForSelection(page, use)
+      const library = page.locator('.sigil-blocks-panel')
+      await use(button(library, 'Template gallery'))
+      await library.getByRole('searchbox').fill('Exhibition card')
+      await use(
+        button(library.locator('[data-block-id="template:carving"]'), 'Preview Exhibition card'),
+      )
+      const dialog = page.getByRole('dialog', { name: 'Block preview', exact: true })
+      const choice = dialog.getByRole('combobox', { name: 'Templates with this name' })
+      const position = dialog.getByRole('combobox', { name: 'Insertion position' })
+      const copy = dialog
+        .getByRole('region', { name: 'Copy for this insertion' })
+        .getByRole('textbox')
+        .first()
+      const compare = button(dialog, 'Compare variants')
+      const contextual = button(dialog, 'Compare in page')
+      const pane = (name: string) => dialog.getByRole('region', { name, exact: true })
+      const selected = pane('Selected version')
+      const reference = pane('Comparison version')
+      const target = '[data-sigil-id="break"]'
+      const incoming = '[data-sigil-incoming-block]'
+      const left = selected.frameLocator('iframe')
+      const right = reference.frameLocator('iframe')
+      await use(button(dialog, 'Mobile'))
+      await position.selectOption('first')
+      await use(button(dialog, 'Edit insertion copy'))
+      await copy.fill('Morning relief printing')
+      await choice.selectOption('template:evening')
+      await copy.fill('Evening open studio')
+      await choice.selectOption('template:carving')
+      await expect(copy).toHaveValue('Morning relief printing')
+      await use(button(dialog, 'Preview in page'))
+      const before = await snapshot(page)
+      await use(compare)
+      await expect(contextual).toHaveAttribute('aria-pressed', 'true')
+      if (touch) {
+        const bounds = (await contextual.boundingBox())!
+        const compareBounds = (await compare.boundingBox())!
+        expect(bounds.width).toBeGreaterThan(55)
+        expect(bounds.y).toBe(compareBounds.y)
+      }
+      for (const [preview, content] of [
+        [left, 'Morning relief printing'],
+        [right, 'Evening open studio'],
+      ] as const) {
+        await expect(preview.locator(target)).toHaveCSS('max-width', '270px')
+        await expect(preview.locator(`${target} > :first-child${incoming}`)).toContainText(content)
+        await expect(preview.getByText('For registered visitors')).toBeVisible()
+      }
+      await expect(selected.locator('iframe')).toHaveCSS('width', '375px')
+      await expect(reference.locator('iframe')).toHaveCSS('width', '375px')
+      await use(contextual)
+      await expect(contextual).toHaveAttribute('aria-pressed', 'false')
+      await expect(right.getByText('For registered visitors')).toHaveCount(0)
+      await expect(right.getByText('Evening open studio')).toBeVisible()
+      await use(contextual)
+      await position.selectOption('last')
+      await expect(left.locator(`${target} > :last-child${incoming}`)).toContainText(
+        'Morning relief printing',
+      )
+      await expect(right.locator(`${target} > :last-child${incoming}`)).toContainText(
+        'Evening open studio',
+      )
+      expect(await snapshot(page)).toEqual(before)
+      await page.evaluate(() => {
+        const { engine } = (window as unknown as { __sigil: SigilEditor }).__sigil
+        engine.update('context-next', { content: 'Check in at the courtyard' })
+      })
+      await expect(left.getByText('Check in at the courtyard')).toBeVisible()
+      await expect(right.getByText('Check in at the courtyard')).toBeVisible()
+      const beforeInsert = await snapshot(page)
+      if (touch) {
+        const modes = dialog.getByRole('group', { name: 'View versions', exact: true })
+        await use(button(modes, 'Comparison'))
+        await expect(button(modes, 'Comparison')).toHaveAttribute('aria-pressed', 'true')
+        await expect(right.getByText('Evening open studio')).toBeInViewport()
+        if (info.project.name === 'chromium')
+          await page.screenshot({ path: info.outputPath('compare-in-page-320.png') })
+      }
+      await use(button(touch ? dialog.locator('footer') : reference, 'Use this version'))
+      await expect(position).toHaveValue('last')
+      await expect(choice).toHaveValue('template:evening')
+      await expect(button(dialog, 'Preview in page')).toHaveAttribute('aria-pressed', 'true')
+      await expect(dialog.frameLocator('iframe').locator(incoming)).toContainText(
+        'Evening open studio',
+      )
+      expect(await snapshot(page)).toEqual(beforeInsert)
+      await use(button(dialog, 'Insert block'))
+      const canvas = page.frameLocator('.sigil-canvas-iframe')
+      await expect(canvas.locator(`${target} > :last-child`)).toContainText('Evening open studio')
+      await expect(canvas.getByText('Morning relief printing')).toHaveCount(0)
+      await page.evaluate(() =>
+        (window as unknown as { __sigil: SigilEditor<HistoryEngine> }).__sigil.engine.undo(),
+      )
+      expect((await snapshot(page)).document).toEqual(beforeInsert.document)
+      expect(errors.filter((message) => message !== sandboxDenial)).toEqual([])
     })
 
     test('同一視窗切換同名範本，沿用裝置與位置並插入目前這份', async ({ page }, info) => {

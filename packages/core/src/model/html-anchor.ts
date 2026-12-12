@@ -198,20 +198,29 @@ export function removeHtmlReferencesOutsideFragment(
   return rewrite(fragmentRoot)
 }
 
-/** Find surviving references that would lose their targets, optionally recording the affected HTML IDs. */
+/** Find references that lose targets after removal, including any repairs in the projected tree. */
 export function listHtmlReferencesAffectedByRemoval(
   root: ComponentNode,
   removedIds: ReadonlySet<string>,
   lostTargets?: Set<string>,
+  projection?: ComponentNode,
 ): HtmlAnchorReference[] {
   if (!removedIds.size) return []
-  const remaining = indexDocument(root, undefined, removedIds)
+  const remaining = projection
+    ? indexDocument(projection)
+    : indexDocument(root, undefined, removedIds)
   if (!remaining.references.length) return []
   const original = indexDocument(root)
   const removed = (name: string) => original.hasTarget(name) && !remaining.hasTarget(name)
   const removedId = (name: string) => original.counts.has(name) && !remaining.counts.has(name)
   const affected: HtmlAnchorReference[] = []
   for (const ref of remaining.references) {
+    if (
+      projection &&
+      ref.fragment &&
+      remaining.hasTarget(resolvedId(ref.fragment.literal, remaining.hasTarget))
+    )
+      continue
     const names = ref.fragment
       ? [resolvedId(ref.fragment.literal, original.hasTarget)]
       : ref.value.split(/[\t\n\f\r ]+/)

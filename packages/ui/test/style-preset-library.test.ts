@@ -104,6 +104,33 @@ it('renames, cancels deletion and confirms removal by stable id', async () => {
   expect(h.use).not.toHaveBeenCalled()
 })
 
+it('replaces the stored declarations and source device only after confirming the comparison', async () => {
+  const h = await fixture()
+  const added = await h.store.add('報名卡', 'tablet', { color: 'navy', padding: '12px' })
+  if (!added.ok) throw new Error('missing fixture')
+  await h.store.setPinned(added.id, true)
+  h.setDraft({ color: 'teal' })
+  h.button('樣式預設').click()
+  h.button('更新預設').click()
+  const mode = h.container.querySelector<HTMLSelectElement>('.sigil-preset-update select')!
+  expect(document.activeElement).toBe(mode)
+  mode.value = 'replace'
+  mode.dispatchEvent(new Event('change'))
+  expect(h.store.list()[0]).toMatchObject({
+    device: 'tablet',
+    values: { color: 'navy', padding: '12px' },
+  })
+  expect(h.container.querySelector('.sigil-preset-update [role=status]')?.textContent).toContain(
+    '移除 1 項',
+  )
+  h.button('儲存更新').click()
+  await vi.waitFor(() => expect(h.status()).toContain('已更新「報名卡」'))
+  expect(h.store.list()).toEqual([
+    { id: added.id, name: '報名卡', device: 'mobile', values: { color: 'teal' }, pinned: true },
+  ])
+  expect(h.use).not.toHaveBeenCalled()
+})
+
 it('keeps the name and caret during panel refresh and handles removal from another view', async () => {
   const h = await fixture()
   const added = await h.store.add('原名稱', 'desktop', { padding: '4px' })

@@ -623,18 +623,26 @@ describe('createApp', () => {
     const shortcuts = mount.querySelector<HTMLDialogElement>('.sigil-shortcut-dialog')!
     expect(shortcuts.open).toBe(true)
     expect(shortcuts.querySelector('h2')?.textContent).toBe('Keyboard shortcuts')
-    expect([...shortcuts.querySelectorAll('dt')].map((item) => item.textContent)).toEqual(
+    expect(
+      [...shortcuts.querySelectorAll('dt')].map((item) => item.firstChild?.textContent),
+    ).toEqual(
       expect.arrayContaining([
         'Delete',
         'Undo',
         'Redo',
         'Find and replace',
         'Search commands',
+        'Focus quick formatting',
         'Copy',
         'Paste',
         'Save',
       ]),
     )
+    expect(
+      [...shortcuts.querySelectorAll('.sigil-shortcut-prerequisite')].map(
+        (item) => item.textContent,
+      ),
+    ).toContain('There are no edits to undo.')
     shortcuts.dispatchEvent(new Event('cancel', { cancelable: true }))
 
     app.engine.select('image')
@@ -976,7 +984,7 @@ describe('createApp', () => {
     mount.remove()
   })
 
-  it('未選取時 Inspector 顯示引導', () => {
+  it('未選取時 Inspector 收起並在頁面總覽顯示引導', () => {
     const mount = document.createElement('div')
     const app = createApp({
       mount,
@@ -985,8 +993,8 @@ describe('createApp', () => {
         root: { id: 'r', type: 'section', children: [{ id: 't', type: 'text', content: 'x' }] },
       },
     })
-    const empty = mount.querySelector('.sigil-inspector .sigil-empty')
-    expect(empty?.textContent).toMatch(/選取|畫布/)
+    expect(mount.querySelector<HTMLElement>('.sigil-inspector')!.hidden).toBe(true)
+    expect(mount.querySelector('.sigil-overview-guide')?.textContent).toMatch(/畫布/)
     app.destroy()
   })
 
@@ -1162,6 +1170,8 @@ describe('createApp', () => {
       expect(left.querySelector('[role="tree"]')).toBeTruthy()
       expect(left.contains(navigation)).toBe(true)
       expect(right.querySelector('[role="tree"]')).toBeNull()
+      const overview = right.querySelector<HTMLElement>('.sigil-overview-panel')!
+      expect(overview.hidden).toBe(false)
       expect(left.querySelector('.sigil-document-name')?.textContent).toBe('工作坊')
       expect(library.hidden).toBe(true)
       structure.click()
@@ -1179,9 +1189,10 @@ describe('createApp', () => {
         .querySelector<HTMLElement>('[role="button"]')!
         .dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       expect(app.engine.getSelection()).toBe('item')
-      expect(right.querySelector<HTMLInputElement>('.sigil-inspector-body input')?.value).toBe(
-        'hello',
-      )
+      expect(overview.hidden).toBe(true)
+      expect(
+        right.querySelector<HTMLInputElement>('.sigil-inspector-body .sigil-text-content')?.value,
+      ).toBe('hello')
       expect(library.hidden).toBe(true)
       expect(left.querySelector('[role="treeitem"][aria-selected="true"]')).toBeTruthy()
       add.click()

@@ -1,20 +1,26 @@
-interface MediaFileDropOptions {
+interface FileDropOptions {
   enabled(): boolean
   busy?(): boolean
   onFiles(files: File[]): void
   signal: AbortSignal
+  dragAttribute?: 'data-file-drag' | 'data-media-file-drag'
 }
 
-/** Accept files dragged into the library from outside the document. */
-export function bindMediaFileDrop(
+/** Accept files dragged from outside the document. */
+export function bindFileDrop(
   target: HTMLElement,
-  { enabled, busy, onFiles, signal }: MediaFileDropOptions,
+  { enabled, busy, onFiles, signal, dragAttribute = 'data-file-drag' }: FileDropOptions,
 ): void {
   let depth = 0
   let internalDrag = false
+  const highlight = (active: boolean) => {
+    if (dragAttribute === 'data-media-file-drag')
+      target.toggleAttribute('data-media-file-drag', active)
+    else target.toggleAttribute('data-file-drag', active)
+  }
   const clear = () => {
     depth = 0
-    target.removeAttribute('data-media-file-drag')
+    highlight(false)
   }
   const transferFor = (event: DragEvent) => {
     const transfer = event.dataTransfer
@@ -63,7 +69,7 @@ export function bindMediaFileDrop(
     (event) => {
       if (!transferFor(event)) return
       depth++
-      target.setAttribute('data-media-file-drag', '')
+      highlight(true)
     },
     { signal },
   )
@@ -73,7 +79,7 @@ export function bindMediaFileDrop(
       const transfer = transferFor(event)
       if (!transfer) return
       transfer.dropEffect = 'copy'
-      target.setAttribute('data-media-file-drag', '')
+      highlight(true)
     },
     { signal },
   )

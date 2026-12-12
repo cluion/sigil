@@ -1,5 +1,6 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
+import { previewHeadingLevelLabel, type PreviewHeadingLevel } from './preview-sections.js'
 
 const styles = `
 .sigil-preview-search-navigation:not([hidden]) {
@@ -37,7 +38,7 @@ const styles = `
 }
 .sigil-preview-text-selection > span { padding-inline:4px; min-inline-size:0; max-inline-size:20rem; }
 .sigil-preview-text-selection > button {
-  flex:none; padding-inline:12px; font-weight:600; touch-action:manipulation;
+  flex:none; padding-inline:8px; font-weight:600; touch-action:manipulation; white-space:nowrap;
 }
 .sigil-preview-search-return { flex-wrap:wrap; }
 .sigil-preview-search-return > button { padding-inline:12px; font-weight:600; touch-action:manipulation; }
@@ -98,7 +99,7 @@ export function activatePreviewButtonOnTap(button: HTMLElement): void {
   )
 }
 
-type PreviewEditReturn = 'search' | 'preview' | 'form-test' | 'clipping'
+type PreviewEditReturn = 'search' | 'preview' | 'form-test' | 'clipping' | 'bookmark-review'
 
 export function createPreviewSearchNavigation(
   before: HTMLElement,
@@ -109,6 +110,7 @@ export function createPreviewSearchNavigation(
     dismiss(): void
     editMatch(): void
     editSelectedText(): void
+    findSelectedText(): void
     selectionMount: HTMLElement
     returnAfterEdit(destination: PreviewEditReturn): void
     retestForm(): void
@@ -178,17 +180,21 @@ export function createPreviewSearchNavigation(
   selectedExcerpt.id = 'sigil-preview-text-selection-' + createId()
   selectedExcerpt.dir = 'auto'
   const editSelection = button('', options.editSelectedText)
-  editSelection.setAttribute('aria-describedby', selectedExcerpt.id)
   editSelection.setAttribute('aria-keyshortcuts', 'F2')
-  editSelection.addEventListener('mousedown', (event) => {
-    if (event.button === 0) event.preventDefault()
-  })
-  activatePreviewButtonOnTap(editSelection)
-  selectionBar.append(selectedExcerpt, editSelection)
+  const findSelection = button('', options.findSelectedText)
+  findSelection.setAttribute('aria-haspopup', 'dialog')
+  for (const action of [findSelection, editSelection]) {
+    action.setAttribute('aria-describedby', selectedExcerpt.id)
+    action.addEventListener('mousedown', (event) => {
+      if (event.button === 0) event.preventDefault()
+    })
+    activatePreviewButtonOnTap(action)
+  }
+  selectionBar.append(selectedExcerpt, findSelection, editSelection)
   before.before(sheet, group, returnBar)
   options.selectionMount.append(selectionBar)
 
-  let selectedText: string | undefined
+  let selectedText: { excerpt: string; editable: boolean } | undefined
   let current:
     | {
         scope: 'headings' | 'page-text'
@@ -196,6 +202,7 @@ export function createPreviewSearchNavigation(
         index: number
         total: number
         canEditMatch: boolean
+        headingLevel?: PreviewHeadingLevel
       }
     | undefined
 
@@ -207,8 +214,14 @@ export function createPreviewSearchNavigation(
 
   function renderSelectedText() {
     selectionBar.hidden = !selectedText
-    selectedExcerpt.textContent = selectedText ?? ''
-    editSelection.textContent = text('edit_selection', '編輯選取文字', 'Edit selected text')
+    selectedExcerpt.textContent = selectedText?.excerpt ?? ''
+    editSelection.hidden = !selectedText?.editable
+    editSelection.textContent = text('edit_selection_short', '編輯', 'Edit')
+    editSelection.title = text('edit_selection', '編輯選取文字', 'Edit selected text')
+    editSelection.setAttribute('aria-label', editSelection.title)
+    findSelection.textContent = text('find_selection_short', '搜尋', 'Find')
+    findSelection.title = text('find_selection', '搜尋選取文字', 'Find selected text')
+    findSelection.setAttribute('aria-label', findSelection.title)
   }
 
   function render() {
@@ -227,10 +240,17 @@ export function createPreviewSearchNavigation(
       returnButton.textContent = text('return', '返回預覽搜尋', 'Return to preview search')
     } else if (editReturn) {
       returnButton.removeAttribute('aria-haspopup')
-      returnButton.textContent =
-        editReturn === 'form-test'
-          ? text('return_form_test', '返回表單測試', 'Resume form test')
-          : text('return_reading', '返回剛才的預覽', 'Resume preview')
+      if (editReturn === 'bookmark-review')
+        returnButton.textContent = text(
+          'return_bookmark_review',
+          '返回閱讀書籤校稿',
+          'Return to bookmark review',
+        )
+      else
+        returnButton.textContent =
+          editReturn === 'form-test'
+            ? text('return_form_test', '返回表單測試', 'Resume form test')
+            : text('return_reading', '返回剛才的預覽', 'Resume preview')
     }
     renderSelectedText()
     group.hidden = !current
@@ -240,11 +260,13 @@ export function createPreviewSearchNavigation(
     }
     const { scope, label, index, total, canEditMatch } = current
     const headings = scope === 'headings'
+    const level = headings && previewHeadingLevelLabel(current.headingLevel ?? 'all')
     group.toggleAttribute('data-heading-navigation', headings)
     const focused = doc.activeElement
     queryLabel.textContent =
       headings && !label ? text('heading_list_short', '標題', 'Headings') : label
-    count.textContent = total ? `${index + 1} / ${total}` : text('empty', '無結果', 'No matches')
+    const position = total ? `${index + 1} / ${total}` : text('empty', '無結果', 'No matches')
+    count.textContent = level ? `${level} · ${position}` : position
     const status = total
       ? (headings
           ? text(
@@ -259,7 +281,7 @@ export function createPreviewSearchNavigation(
       : headings
         ? text('heading_empty', '目前裝置沒有可見標題', 'No visible headings in this viewport')
         : text('empty_status', '目前裝置沒有相符文字', 'No matching text in this viewport')
-    const location = headings && label ? label + ' · ' + status : status
+    const location = [headings && label, status, level].filter(Boolean).join(' · ')
     if (announcement.textContent !== location) announcement.textContent = location
     reopen.setAttribute(
       'aria-label',
@@ -272,7 +294,7 @@ export function createPreviewSearchNavigation(
             () => label,
           )) +
         ' · ' +
-        status,
+        (level ? `${status} · ${level}` : status),
     )
     group.setAttribute(
       'aria-label',
@@ -319,10 +341,11 @@ export function createPreviewSearchNavigation(
       current = position
       render()
     },
-    setSelectedText(next?: string, top?: number) {
+    setSelectedText(next?: typeof selectedText, top?: number) {
       selectionBar.style.top = top === undefined ? '' : `${top}px`
       selectionBar.toggleAttribute('data-above', top !== undefined)
-      if (selectedText === next) return
+      if (selectedText?.excerpt === next?.excerpt && selectedText?.editable === next?.editable)
+        return
       selectedText = next
       renderSelectedText()
     },

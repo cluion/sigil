@@ -27,6 +27,9 @@ export const pageLinkDestinationStyles = `
   color:var(--sigil-color-on-accent,var(--chrome-on-accent,#fff));
   background:var(--sigil-color-accent,var(--chrome-accent,#4338ca));border-color:transparent;
 }
+.sigil-page-link-destination [data-picker-confirm][aria-disabled="true"] {
+  opacity:0.65;cursor:wait;
+}
 `
 
 const copy = {
@@ -34,6 +37,9 @@ const copy = {
   back: ['返回搜尋結果', 'Back to results'],
   close: ['返回連結網址', 'Back to link address'],
   choose: ['使用這個目的地', 'Use this destination'],
+  edit: ['開啟草稿編輯', 'Open draft for editing'],
+  opening: ['正在開啟草稿…', 'Opening draft…'],
+  edit_failed: ['無法開啟草稿。請再試一次。', 'Could not open the draft. Try again.'],
   loading: ['正在載入頁面預覽…', 'Loading page preview…'],
   unavailable: ['無法載入此頁面的預覽。', 'This page preview is unavailable.'],
   missing: [
@@ -66,6 +72,7 @@ export function createPageLinkDestinationPreview(
     i18n?: I18n
     back(): void
     choose?(): void
+    edit?: LinkPage['openEditor']
     initialDevice?: ResponsiveDevice
   },
 ) {
@@ -92,6 +99,9 @@ export function createPageLinkDestinationPreview(
   status.setAttribute('role', 'status')
   const stage = doc.createElement('div')
   stage.className = 'sigil-page-link-destination-stage'
+  const editStatus = doc.createElement('p')
+  editStatus.setAttribute('role', 'status')
+  editStatus.hidden = true
   const footer = doc.createElement('footer')
   const back = doc.createElement('button')
   const choose = doc.createElement('button')
@@ -100,14 +110,17 @@ export function createPageLinkDestinationPreview(
   activatePreviewButtonOnTap(back)
   activatePreviewButtonOnTap(choose)
   footer.append(back)
-  if (options.choose) footer.append(choose)
-  el.append(heading, address, label, status, stage, footer)
+  if (options.choose || options.edit) footer.append(choose)
+  el.append(heading, address, label, status, stage, editStatus, footer)
   mount.append(el)
 
   const controller = new AbortController()
   let device: ResponsiveDevice = options.initialDevice ?? 'desktop'
   let notice: Notice | undefined = 'loading'
   let preview: ReturnType<typeof createReadOnlyPagePreview> | undefined
+  let snapshot: SigilDoc | undefined
+  let componentId: string | undefined
+  let openingEditor = false
   function t(key: keyof typeof copy) {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
@@ -121,11 +134,13 @@ export function createPageLinkDestinationPreview(
     caption.textContent = t('device')
     for (const { device, option } of devices)
       option.textContent = `${deviceLabel(device, i18n)} · ${COMPARE_DEVICE_WIDTHS[device]} px`
-    select.disabled = !preview
+    select.disabled = !preview || openingEditor
     select.value = device
     back.textContent = t(options.choose ? 'back' : 'close')
-    choose.textContent = t('choose')
+    choose.textContent = t(options.edit ? 'edit' : 'choose')
     choose.disabled = !preview
+    if (openingEditor) choose.setAttribute('aria-disabled', 'true')
+    else choose.removeAttribute('aria-disabled')
     status.textContent = notice ? t(notice) : ''
     stage.hidden = !preview
   }
@@ -148,7 +163,9 @@ export function createPageLinkDestinationPreview(
   })
   back.addEventListener('click', options.back)
   choose.addEventListener('click', () => {
-    if (preview && !controller.signal.aborted) options.choose?.()
+    if (!preview || openingEditor || controller.signal.aborted) return
+    if (options.edit && snapshot) void edit(snapshot, options.edit)
+    else options.choose?.()
   })
   refresh()
   back.focus({ preventScroll: true })
@@ -156,9 +173,10 @@ export function createPageLinkDestinationPreview(
 
   async function open() {
     try {
-      const snapshot = await load(controller.signal)
+      const loaded = await load(controller.signal)
       if (controller.signal.aborted) return
-      if (!snapshot || snapshot.version !== 1 || !snapshot.root?.id) return fail('unavailable')
+      if (!loaded || loaded.version !== 1 || !loaded.root?.id) return fail('unavailable')
+      snapshot = loaded
       const focusId = destination.anchor
         ? sectionId(snapshot, destination.anchor, destination.fragment)
         : !options.choose && destination.fragment
@@ -166,6 +184,7 @@ export function createPageLinkDestinationPreview(
           : undefined
       if (destination.anchor && !focusId) return fail('missing')
       notice = focusId === null ? 'missing' : undefined
+      componentId = focusId ?? undefined
       // The frame measures its live stage while locating the destination.
       stage.hidden = false
       preview = createReadOnlyPagePreview(stage, snapshot, {
@@ -184,6 +203,34 @@ export function createPageLinkDestinationPreview(
       refresh()
     } catch {
       if (!controller.signal.aborted) fail('unavailable')
+    }
+  }
+
+  async function edit(current: SigilDoc, openEditor: NonNullable<LinkPage['openEditor']>) {
+    openingEditor = true
+    editStatus.hidden = false
+    editStatus.textContent = t('opening')
+    refresh()
+    let failure: string | undefined
+    try {
+      const result = await openEditor({
+        snapshot: current,
+        componentId,
+        device,
+        signal: controller.signal,
+      })
+      if (result !== true)
+        failure = typeof result === 'string' && result ? result : t('edit_failed')
+    } catch {
+      failure = t('edit_failed')
+    } finally {
+      if (!controller.signal.aborted) {
+        openingEditor = false
+        editStatus.hidden = !failure
+        editStatus.textContent = failure ?? ''
+        refresh()
+        if (failure && doc.activeElement === doc.body) choose.focus({ preventScroll: true })
+      }
     }
   }
 

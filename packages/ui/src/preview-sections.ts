@@ -7,6 +7,7 @@ import {
 import { inlineTextTags, isOpaqueComponent } from './component-name.js'
 import { documentTag } from './component-path.js'
 import { visitHeadings } from './heading-level-review.js'
+import { indexLayerSections, type LayerSection } from './layer-section.js'
 import { createLiteralMatcher } from './page-text-search.js'
 import { matchRanges } from './search-excerpt.js'
 import { resolveLinkFragment } from './link-fragment.js'
@@ -16,6 +17,23 @@ export interface PreviewSection {
   title: string
   level: number
   section?: string
+}
+
+export const previewHeadingLevels = ['all', 'primary', '1', '2', '3', '4', '5', '6'] as const
+export type PreviewHeadingLevel = (typeof previewHeadingLevels)[number]
+
+export function previewHeadingLevelLabel(filter: PreviewHeadingLevel): string | undefined {
+  if (filter !== 'all') return filter === 'primary' ? 'H1–H2' : 'H' + filter
+}
+
+export function matchesPreviewHeadingLevel(
+  { level }: Pick<PreviewSection, 'level'>,
+  filter: PreviewHeadingLevel,
+): boolean {
+  return (
+    filter === 'all' ||
+    (filter === 'primary' ? level === 1 || level === 2 : level === Number(filter))
+  )
 }
 
 export type SectionDifferenceFilter = 'all' | 'visibility' | 'text' | 'wrap'
@@ -30,6 +48,7 @@ export interface ComparedHeadingText {
 
 export interface PreviewSectionSearchResult extends PreviewSection {
   anchor?: string
+  chapter?: LayerSection
   previews?: readonly ComparedHeadingText[]
   textHit?: { start: number; end: number; index: number; total: number }
 }
@@ -61,12 +80,21 @@ export function matchingPreviewAnchors<T extends PreviewSectionSearchResult>(
 }
 
 export interface PreviewTextMatching {
+  phrase?: boolean
   matchCase?: boolean
   wholeWord?: boolean
 }
 
+export function matchesPreviewPhrase(matching: PreviewTextMatching): boolean {
+  return matching.phrase ?? (!!matching.matchCase || !!matching.wholeWord)
+}
+
 export function samePreviewTextMatching(a: PreviewTextMatching, b: PreviewTextMatching): boolean {
-  return !!a.matchCase === !!b.matchCase && !!a.wholeWord === !!b.wholeWord
+  return (
+    matchesPreviewPhrase(a) === matchesPreviewPhrase(b) &&
+    !!a.matchCase === !!b.matchCase &&
+    !!a.wholeWord === !!b.wholeWord
+  )
 }
 
 export function sectionResultKey(entry: PreviewSectionSearchResult): string {
@@ -163,9 +191,21 @@ export function findPreviewTextMatches<
 >(entries: readonly T[], query: string, matching: PreviewTextMatching = {}): T[] {
   const phrase = query.trim().replace(/\s+/g, ' ')
   if (!phrase) return [...entries]
-  if (matching.matchCase || matching.wholeWord) {
+  if (matchesPreviewPhrase(matching)) {
     const find = createLiteralMatcher(phrase, matching)
     return entries.flatMap((entry) => withTextHits(entry, Array.from(find(entry.title))))
+  }
+  if (matching.matchCase || matching.wholeWord) {
+    const find = createLiteralMatcher(phrase, matching)
+    const [firstWord, ...otherWords] = phrase
+      .split(' ')
+      .map((word) => createLiteralMatcher(word, matching))
+    return entries.flatMap((entry) => {
+      const first = firstWord!(entry.title).next().value
+      if (!first || !otherWords.every((word) => !word(entry.title).next().done)) return []
+      const hits = Array.from(find(entry.title))
+      return withTextHits(entry, hits.length ? hits : [first])
+    })
   }
   const terms = sectionSearchTerms(query)
   return entries.flatMap((entry) =>
@@ -270,7 +310,7 @@ export function readPreviewText(
             start: renderedTextOffset(content, hit.start),
             end: renderedTextOffset(content, hit.end),
           }
-        : matching.matchCase || matching.wholeWord
+        : matchesPreviewPhrase(matching) || matching.matchCase || matching.wholeWord
           ? undefined
           : matchRanges(content, terms, true)[0]
     if (!match) return
@@ -296,7 +336,8 @@ export function readPreviewText(
     }
   }
   const concealed = new Map<Element, boolean>()
-  const entries: (PreviewSection & { editable: boolean })[] = []
+  const entries: (PreviewSectionSearchResult & { editable: boolean })[] = []
+  const renderedHeadings = new Map<string, Pick<LayerSection, 'title' | 'level'>>()
   for (const target of doc.querySelectorAll<HTMLElement>('[data-sigil-id]')) {
     const id = target.dataset.sigilId!
     const node = native.get(id)
@@ -311,12 +352,20 @@ export function readPreviewText(
     const title = previewElementText(target, undefined, skipChild(grouped))
     if (!title) continue
     const level = /^h[1-6]$/.test(target.localName) ? Number(target.localName.slice(1)) : 0
+    if (level) renderedHeadings.set(id, { title, level })
     entries.push({
       id,
       title,
       level,
       editable: !target.closest('[data-sigil-locked="1"]'),
     })
+  }
+  if (renderedHeadings.size) {
+    const { sections } = indexLayerSections(root, richText, {
+      includeHeading: true,
+      renderedHeadings,
+    })
+    for (const entry of entries) entry.chapter = sections.get(entry.id)
   }
   return { entries, locateMatch, offsetsForRange }
 }

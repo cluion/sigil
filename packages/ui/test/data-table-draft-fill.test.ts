@@ -81,6 +81,18 @@ it('replaces a column range, skips equal values and reserves clearing for the ex
   expect(draft.rows.map(({ cells }) => cells[1])).toEqual(values)
 })
 
+it('trims only changed cells in the selected column and row range', () => {
+  expect(planTableColumnFill(draft, 1, 2, 4, { kind: 'trim' })).toEqual({
+    cells: [
+      { row: 1, text: 'Annex\nNorth door' },
+      { row: 2, text: '' },
+    ],
+    missingAbove: 0,
+  })
+  expect(planTableColumnFill(draft, 1, 4, 6, { kind: 'trim' })?.cells).toEqual([])
+  expect(draft.rows.map(({ cells }) => cells[1])).toEqual(values)
+})
+
 it('wraps time sequences at midnight and rejects unusable sequences without staging cells', () => {
   expect(
     planTableColumnFill(draft, 1, 3, 6, { kind: 'time', start: 23 * 60 + 45, step: 15 }),

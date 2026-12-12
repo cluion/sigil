@@ -1,29 +1,41 @@
 import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import { subscribeLocale, uiText } from './i18n.js'
+import { layerSectionTitles, type LayerSection } from './layer-section.js'
 import {
   createPreviewBookmarkControl,
+  type ReadingBookmarkReviewItem,
   readingBookmarkStyles,
   type PreviewBookmarks,
 } from './preview-reading-bookmarks.js'
 import {
   findPreviewTextMatches,
   matchingPreviewAnchors,
+  matchesPreviewHeadingLevel,
   matchesSectionDifference,
   matchesSectionSearch,
   normalizeSectionSearch as fold,
   previewAnchorQuery,
+  previewHeadingLevelLabel,
+  previewHeadingLevels,
   samePreviewTextMatching,
+  matchesPreviewPhrase,
   sectionResultKey,
   sectionSearchKeys,
   sectionSearchTerms,
   sectionTextVariants,
   sectionWrapVariants,
   type ComparedHeadingText,
+  type PreviewHeadingLevel,
   type PreviewSectionSearchResult,
   type PreviewTextMatching,
   type SectionDifferenceFilter,
 } from './preview-sections.js'
 import { highlightSearchText, searchExcerpt, searchExcerptAt } from './search-excerpt.js'
+import {
+  createSectionPeekPanel,
+  sectionPeekStyles,
+  type CanvasSectionPeek,
+} from './section-peek-panel.js'
 
 const PAGE_SIZE = 24
 
@@ -72,7 +84,14 @@ const styles = `
   background:transparent; border:1px solid var(--sigil-color-border-strong,#64748b); border-radius:6px;
 }
 .sigil-preview-sections-dialog input { width:100%; }
+.sigil-preview-sections-dialog input::placeholder {color:var(--sigil-color-muted,#475569);opacity:1;}
+.sigil-preview-sections-dialog.sigil-theme-dark input::placeholder {color:var(--sigil-color-muted,#cbd5e1);}
+.sigil-preview-sections-search:has(> select:not([hidden])) {
+  display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:stretch;gap:6px;
+}
+.sigil-preview-sections-search > select {max-inline-size:9rem;min-inline-size:0;text-overflow:ellipsis;}
 .sigil-preview-sections-filters { display:flex; flex-wrap:wrap; gap:8px; margin-block-start:8px; }
+.sigil-preview-sections-text-options {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));}
 .sigil-preview-sections-filters button {
   max-width:100%; white-space:normal; overflow-wrap:anywhere; border-color:var(--sigil-color-border,#cbd5e1);
 }
@@ -113,6 +132,14 @@ const styles = `
   list-style:none; display:grid; gap:4px;
 }
 .sigil-preview-sections-dialog ol:empty { min-height:0; padding:0; }
+.sigil-preview-sections-dialog .sigil-preview-sections-chapter-jump ol {
+  max-height:min(27dvh,14rem); margin-block-end:6px;
+}
+.sigil-preview-sections-chapter-jump li > button {
+  width:100%; display:flex; align-items:center; justify-content:space-between; gap:8px;
+  text-align:start; overflow-wrap:anywhere; border-color:var(--sigil-color-border,#cbd5e1);
+}
+.sigil-preview-sections-chapter-jump small { flex:none; font-variant-numeric:tabular-nums; }
 .sigil-preview-sections-dialog li:has(.sigil-preview-sections-edit) {
   display:grid; grid-template-columns:minmax(0,1fr) auto; gap:8px;
 }
@@ -290,6 +317,7 @@ export function openPreviewBookmarksDialog<T>(options: {
   jump(key: string): T | undefined
   jumpAtSavedViewport?(key: string): T | undefined
   edit?(key: string): T | undefined
+  startReview?(items: readonly ReadingBookmarkReviewItem[], start: number): T | undefined
   onClose(destination?: T): void
 }) {
   const { trigger, i18n } = options
@@ -334,6 +362,13 @@ export function openPreviewBookmarksDialog<T>(options: {
           text('bookmark_unavailable', '目前無法前往此書籤。', 'This bookmark is unavailable.'),
         )),
     edit: options.edit && ((key) => choose(options.edit?.(key), bookmarkEditUnavailable(text))),
+    startReview:
+      options.startReview &&
+      ((items, start) =>
+        choose(
+          options.startReview?.(items, start),
+          text('bookmark_unavailable', '目前無法前往此書籤。', 'This bookmark is unavailable.'),
+        )),
     standalone: true,
   })
   dialog.append(style, header, control.element, status)
@@ -377,6 +412,10 @@ export function openPreviewSectionsDialog<T>(options: {
   searchDevices?: boolean
   resumeCurrentMatch?: boolean
   lastEdited?: boolean
+  headingLevel?: {
+    active: PreviewHeadingLevel
+    onChange(active: PreviewHeadingLevel): void
+  }
   differenceFilter?: {
     active: SectionDifferenceFilter
     onChange(active: SectionDifferenceFilter): void
@@ -387,6 +426,7 @@ export function openPreviewSectionsDialog<T>(options: {
     jump(key: string): T | undefined
     jumpAtSavedViewport?(key: string): T | undefined
     edit?(key: string): T | undefined
+    startReview?(items: readonly ReadingBookmarkReviewItem[], start: number): T | undefined
   }
   history?: {
     initialOpen?: boolean
@@ -408,6 +448,7 @@ export function openPreviewSectionsDialog<T>(options: {
   }
   read(): PreviewSectionData
   anchors?(): PreviewSectionData
+  peek?: CanvasSectionPeek
   jump(
     id: string,
     entry: PreviewSectionSearchResult,
@@ -417,13 +458,16 @@ export function openPreviewSectionsDialog<T>(options: {
   edit?(id: string, entry: PreviewSectionSearchResult): T | undefined
   onClose(query: string, destination?: T): void
 }) {
-  const { trigger, i18n, differenceFilter, pageText } = options
+  const { trigger, i18n, differenceFilter, pageText, headingLevel } = options
   const doc = trigger.ownerDocument
   const dialog = doc.createElement('dialog')
   dialog.className = 'sigil-preview-sections-dialog'
   dialog.classList.toggle('sigil-theme-dark', !!trigger.closest('.sigil-theme-dark'))
   const style = doc.createElement('style')
-  style.textContent = styles + (options.bookmarks ? readingBookmarkStyles : '')
+  style.textContent =
+    styles +
+    (options.bookmarks ? readingBookmarkStyles : '') +
+    (options.peek ? sectionPeekStyles : '')
   const header = doc.createElement('div')
   header.className = 'sigil-preview-sections-head'
   const title = doc.createElement('h2')
@@ -435,6 +479,20 @@ export function openPreviewSectionsDialog<T>(options: {
   const search = doc.createElement('input')
   search.type = 'search'
   search.value = options.query
+  const searchRow = doc.createElement('div')
+  searchRow.className = 'sigil-preview-sections-search'
+  searchRow.append(search)
+  const levels = headingLevel && doc.createElement('select')
+  let activeLevel = headingLevel?.active ?? 'all'
+  if (levels) {
+    for (const level of previewHeadingLevels) {
+      const option = doc.createElement('option')
+      option.value = level
+      levels.append(option)
+    }
+    levels.value = activeLevel
+    searchRow.append(levels)
+  }
   let searchPageText = pageText?.active === true
   let showingAnchors = false
   const anchorQuery = () =>
@@ -481,10 +539,24 @@ export function openPreviewSectionsDialog<T>(options: {
   status.setAttribute('role', 'status')
   const download = options.download && doc.createElement('button')
   const replace = pageText?.replace && doc.createElement('button')
-  const results = download || replace ? doc.createElement('div') : status
+  const peekToggle = options.peek && doc.createElement('button')
+  let peekEnabled = false
+  const results = download || replace || peekToggle ? doc.createElement('div') : status
   if (results !== status) {
     results.className = 'sigil-preview-sections-results'
     results.append(status)
+  }
+  if (peekToggle) {
+    peekToggle.type = 'button'
+    peekToggle.dataset.peekToggle = ''
+    peekToggle.setAttribute('aria-pressed', 'false')
+    peekToggle.addEventListener('click', () => {
+      if (composing || imeTimer !== undefined) return
+      peekEnabled = !peekEnabled
+      peekToggle.setAttribute('aria-pressed', String(peekEnabled))
+      search.focus({ preventScroll: true })
+    })
+    results.append(peekToggle)
   }
   if (replace) {
     replace.type = 'button'
@@ -527,6 +599,16 @@ export function openPreviewSectionsDialog<T>(options: {
   list.id = title.id + '-list'
   list.setAttribute('role', 'list')
   search.setAttribute('aria-controls', list.id)
+  levels?.setAttribute('aria-controls', list.id)
+  const chapterJump = pageText && doc.createElement('details')
+  const chapterSummary = chapterJump && doc.createElement('summary')
+  const chapterList = chapterJump && doc.createElement('ol')
+  if (chapterJump && chapterSummary && chapterList) {
+    chapterJump.className = 'sigil-preview-sections-position sigil-preview-sections-chapter-jump'
+    chapterJump.hidden = true
+    chapterList.setAttribute('role', 'list')
+    chapterJump.append(chapterSummary, chapterList)
+  }
   const scope = pageText && doc.createElement('div')
   const headingsButton = scope && doc.createElement('button')
   const pageTextButton = scope && doc.createElement('button')
@@ -542,19 +624,23 @@ export function openPreviewSectionsDialog<T>(options: {
   }
   const textOptions = pageText && doc.createElement('div')
   const textOptionButtons = textOptions && {
+    phrase: doc.createElement('button'),
     matchCase: doc.createElement('button'),
     wholeWord: doc.createElement('button'),
   }
   if (textOptions && textOptionButtons) {
-    textOptions.className = 'sigil-preview-sections-filters'
+    textOptions.className = 'sigil-preview-sections-filters sigil-preview-sections-text-options'
     textOptions.setAttribute('role', 'group')
-    for (const key of ['matchCase', 'wholeWord'] as const) {
+    for (const key of ['phrase', 'matchCase', 'wholeWord'] as const) {
       const button = textOptionButtons[key]
       button.type = 'button'
       button.setAttribute('aria-controls', list.id)
       button.addEventListener('click', () => {
         if (!searchPageText || composing || imeTimer !== undefined) return
-        matching = { ...matching, [key]: !matching[key] }
+        matching = {
+          ...matching,
+          [key]: !(key === 'phrase' ? matchesPreviewPhrase(matching) : matching[key]),
+        }
         pageText?.onMatchingChange(matching)
         translateSearch()
         searchChanged()
@@ -571,11 +657,12 @@ export function openPreviewSectionsDialog<T>(options: {
   const pages = doc.createElement('div')
   pages.className = 'sigil-preview-sections-pages'
   pages.append(earlier, more)
-  dialog.append(style, header, search, currentSection, results)
+  dialog.append(style, header, searchRow, currentSection, results)
+  if (chapterJump) dialog.append(chapterJump)
   if (downloadError) dialog.append(downloadError)
   dialog.append(list, pages)
-  if (filters) search.after(filters)
-  if (scope) search.after(scope)
+  if (filters) searchRow.after(filters)
+  if (scope) searchRow.after(scope)
   if (scope && textOptions) scope.after(textOptions)
 
   type IndexedSection = PreviewSectionResult & {
@@ -593,6 +680,7 @@ export function openPreviewSectionsDialog<T>(options: {
         matches: IndexedSection[]
       }
     | undefined
+  let groupedMatches: readonly IndexedSection[] | undefined
   let resumeCurrentMatch = options.resumeCurrentMatch === true
   let initial = true
   let start = 0
@@ -615,6 +703,39 @@ export function openPreviewSectionsDialog<T>(options: {
       ? uiText(i18n, 'canvas.edit_sections_' + key, editingLabel[english ? 1 : 0])
       : uiText(i18n, 'canvas.preview_sections_' + key, english ? en : zh)
   }
+
+  const sectionPeek =
+    options.peek &&
+    createSectionPeekPanel({
+      dialog,
+      titleId: title.id,
+      peek: options.peek,
+      text,
+      matches: matchingEntries,
+      context: contextOf,
+      focusResult(key) {
+        const index = matchingEntries().findIndex((entry) => sectionResultKey(entry) === key)
+        if (index >= 0 && (index < start || index >= limit)) {
+          start = Math.floor(index / PAGE_SIZE) * PAGE_SIZE
+          limit = start + PAGE_SIZE
+          render()
+        }
+        const target = buttons().find((button) => button.dataset.resultKey === key)
+        if (target) target.focus()
+        else search.focus({ preventScroll: true })
+      },
+      confirm(entry) {
+        choose(() => options.jump(entry.id, entry, search.value, matchingEntries()))
+        if (!closed) search.focus({ preventScroll: true })
+      },
+      unavailable() {
+        status.textContent = text(
+          'peek_unavailable',
+          '此處目前無法暫覽。',
+          'This section is unavailable to preview.',
+        )
+      },
+    })
 
   const positionTargets = Array.isArray(options.position)
     ? options.position
@@ -655,6 +776,14 @@ export function openPreviewSectionsDialog<T>(options: {
           choose(
             () => bookmarkActions.edit?.(key),
             () => bookmarkEditUnavailable(text),
+          )),
+      startReview:
+        bookmarkActions.startReview &&
+        ((items, start) =>
+          choose(
+            () => bookmarkActions.startReview?.(items, start),
+            () =>
+              text('bookmark_unavailable', '目前無法前往此書籤。', 'This bookmark is unavailable.'),
           )),
     })
   if (bookmarks) (position?.element ?? currentSection).after(bookmarks.element)
@@ -725,8 +854,13 @@ export function openPreviewSectionsDialog<T>(options: {
     return Array.from(list.querySelectorAll('[data-section-id]'))
   }
 
-  function contextOf(entry: IndexedSection): string {
-    const context = [entry.anchor ? '#' + entry.anchor : undefined, entry.section]
+  function contextOf(entry: PreviewSectionResult & { occurrence?: number }): string {
+    const chapter = entry.chapter?.id === entry.id ? entry.chapter.parent : entry.chapter
+    const context = [
+      entry.anchor ? '#' + entry.anchor : undefined,
+      entry.section,
+      ...layerSectionTitles(chapter),
+    ]
     if (entry.occurrence)
       context.push(
         text('occurrence', '第 {count} 處', 'Occurrence {count}').replace(
@@ -784,7 +918,8 @@ export function openPreviewSectionsDialog<T>(options: {
   function textCaption(entry: PreviewSectionResult, terms: string[]) {
     const wording = entry.level ? doc.createElement('strong') : doc.createElement('span')
     const hit = entry.textHit
-    if (hit && (matching.matchCase || matching.wholeWord)) {
+    const literal = matchesPreviewPhrase(matching) || matching.matchCase || matching.wholeWord
+    if (hit && literal) {
       const { before, match, after } =
         hit.total > 1 || entry.title.length > 84
           ? searchExcerptAt(entry.title, hit, hit.total > 1 ? 24 : undefined)
@@ -809,7 +944,7 @@ export function openPreviewSectionsDialog<T>(options: {
       return { excerpt, wording }
     }
     const excerpt = entry.title.length > 84 ? searchExcerpt(entry.title, terms) : entry.title
-    if (matching.matchCase || matching.wholeWord) wording.textContent = excerpt
+    if (literal) wording.textContent = excerpt
     else highlightSearchText(wording, excerpt, terms)
     return { excerpt, wording }
   }
@@ -870,9 +1005,13 @@ export function openPreviewSectionsDialog<T>(options: {
     const terms = sectionSearchTerms(search.value, options.searchDevices)
     const active = activeFilter()
     const candidates =
-      active === 'all'
+      active === 'all' && activeLevel === 'all'
         ? entries
-        : entries.filter((entry) => matchesSectionDifference(entry, active))
+        : entries.filter(
+            (entry) =>
+              matchesPreviewHeadingLevel(entry, activeLevel) &&
+              matchesSectionDifference(entry, active),
+          )
     return terms.length
       ? candidates.filter((entry) =>
           entry.searchKeys.some((key) => matchesSectionSearch(key, terms)),
@@ -880,9 +1019,79 @@ export function openPreviewSectionsDialog<T>(options: {
       : candidates
   }
 
+  function renderChapterJump(matches: readonly IndexedSection[]) {
+    if (!chapterJump || !chapterSummary || !chapterList || groupedMatches === matches) return
+    groupedMatches = matches
+    const groups = new Map<LayerSection | undefined, { first: number; count: number }>()
+    if (searchPageText && search.value.trim()) {
+      matches.forEach(({ chapter }, index) => {
+        const group = groups.get(chapter)
+        if (group) group.count++
+        else groups.set(chapter, { first: index, count: 1 })
+      })
+    }
+    const focused = chapterJump.contains(doc.activeElement)
+    chapterJump.hidden = groups.size < 2
+    if (chapterJump.hidden) {
+      chapterJump.open = false
+      chapterList.replaceChildren()
+      if (focused) search.focus({ preventScroll: true })
+      return
+    }
+    chapterSummary.textContent = text('jump_chapter', '跳到章節', 'Jump to section')
+    const labels = new Map<string, number>()
+    const choices = Array.from(groups, ([chapter, group]) => {
+      const label = chapter
+        ? layerSectionTitles(chapter).join(' › ')
+        : text('outside_chapters', '未分章節', 'Outside sections')
+      labels.set(label, (labels.get(label) ?? 0) + 1)
+      return { ...group, label }
+    })
+    const seen = new Map<string, number>()
+    chapterList.replaceChildren(
+      ...choices.map(({ first, count, label }) => {
+        const item = doc.createElement('li')
+        const button = doc.createElement('button')
+        button.type = 'button'
+        button.setAttribute('aria-controls', list.id)
+        const caption = doc.createElement('span')
+        const occurrence = (seen.get(label) ?? 0) + 1
+        seen.set(label, occurrence)
+        caption.textContent =
+          (labels.get(label) ?? 0) > 1
+            ? text('chapter_occurrence', '{label}（第 {number} 處）', '{label} (section {number})')
+                .replace('{number}', String(occurrence))
+                .replace('{label}', () => label)
+            : label
+        const hits = doc.createElement('small')
+        hits.textContent = text(
+          'chapter_match_count',
+          '{count} 處',
+          count === 1 ? '{count} match' : '{count} matches',
+        ).replace('{count}', String(count))
+        button.append(caption, hits)
+        button.addEventListener('click', () => {
+          if (composing || imeTimer !== undefined) return
+          chapterJump.open = false
+          if (first < start || first >= limit) {
+            start = Math.floor(first / PAGE_SIZE) * PAGE_SIZE
+            limit = start + PAGE_SIZE
+            render()
+          }
+          buttons()[first - start]?.focus()
+        })
+        item.append(button)
+        return item
+      }),
+    )
+    if (focused) chapterSummary.focus({ preventScroll: true })
+  }
+
   function render() {
     const pageTerms = searchPageText ? sectionSearchTerms(search.value) : undefined
     const matches = matchingEntries()
+    renderChapterJump(matches)
+    if (peekToggle) peekToggle.disabled = matches.length === 0
     if (replace) replace.hidden = !searchPageText || !search.value.trim()
     if (download && downloadError) {
       download.disabled = matches.length === 0
@@ -941,7 +1150,7 @@ export function openPreviewSectionsDialog<T>(options: {
                     '找不到符合的換行差異。',
                     'No matching headings have different line counts.',
                   )
-                : fold(search.value)
+                : fold(search.value) || activeLevel !== 'all'
                   ? text('no_matches', '找不到符合的標題。', 'No matching headings.')
                   : text(
                       'empty',
@@ -977,9 +1186,11 @@ export function openPreviewSectionsDialog<T>(options: {
         caption.append(small)
       }
       button.append(caption)
-      button.addEventListener('click', () =>
-        choose(() => options.jump(entry.id, entry, search.value, matches)),
-      )
+      button.addEventListener('click', () => {
+        if (composing || imeTimer !== undefined) return
+        if (peekEnabled && sectionPeek) sectionPeek.show(entry)
+        else choose(() => options.jump(entry.id, entry, search.value, matches))
+      })
       row.append(button)
       if (entry.editable && options.edit) {
         const edit = doc.createElement('button')
@@ -1021,6 +1232,7 @@ export function openPreviewSectionsDialog<T>(options: {
       const target = replacement ?? search
       target.focus({ preventScroll: true })
     }
+    sectionPeek?.refresh()
   }
 
   function choose(resolve: () => T | undefined, failure?: () => string) {
@@ -1109,12 +1321,15 @@ export function openPreviewSectionsDialog<T>(options: {
         ),
       )
     else search.removeAttribute('aria-description')
+    if (levels) levels.hidden = searchPageText || showingAnchors
     search.placeholder =
-      !searchPageText && options.anchors
-        ? text('anchor_hint', '標題、區段或 #錨點', 'Heading, section, or #anchor')
-        : options.searchDevices
-          ? text('search_devices_hint', '標題、區段或裝置', 'Heading, section, or device')
-          : label
+      levels && !levels.hidden
+        ? text('heading_search_short', '搜尋標題', 'Find heading')
+        : !searchPageText && options.anchors
+          ? text('anchor_hint', '標題、區段或 #錨點', 'Heading, section, or #anchor')
+          : options.searchDevices
+            ? text('search_devices_hint', '標題、區段或裝置', 'Heading, section, or device')
+            : label
     if (scope && headingsButton && pageTextButton) {
       scope.setAttribute('aria-label', text('search_scope', '搜尋範圍', 'Search scope'))
       headingsButton.textContent = text('scope_headings', '標題', 'Headings')
@@ -1125,11 +1340,18 @@ export function openPreviewSectionsDialog<T>(options: {
     if (textOptions && textOptionButtons) {
       textOptions.hidden = !searchPageText
       textOptions.setAttribute('aria-label', text('text_options', '文字比對選項', 'Text matching'))
+      textOptionButtons.phrase.textContent = text('match_phrase_short', '完整片語', 'Phrase')
+      textOptionButtons.phrase.setAttribute(
+        'aria-label',
+        text('match_phrase', '比對完整片語', 'Match phrase'),
+      )
+      textOptionButtons.phrase.setAttribute('aria-pressed', String(matchesPreviewPhrase(matching)))
       textOptionButtons.matchCase.textContent = text('match_case', '區分大小寫', 'Match case')
       textOptionButtons.wholeWord.textContent = text('whole_word', '整詞比對', 'Whole words')
       textOptionButtons.matchCase.setAttribute('aria-pressed', String(!!matching.matchCase))
       textOptionButtons.wholeWord.setAttribute('aria-pressed', String(!!matching.wholeWord))
     }
+    groupedMatches = undefined
     list.setAttribute(
       'aria-label',
       searchPageText
@@ -1164,7 +1386,16 @@ export function openPreviewSectionsDialog<T>(options: {
       ? text('text_title', '在預覽中搜尋', 'Find in preview')
       : text('title', '跳至章節', 'Jump to section')
     closeButton.textContent = text('close', '關閉', 'Close')
+    if (peekToggle) peekToggle.textContent = text('peek_results', '暫覽結果', 'Preview results')
     if (replace) replace.textContent = text('replace_text', '尋找與取代', 'Find and replace')
+    if (levels) {
+      levels.setAttribute('aria-label', text('heading_level', '標題層級', 'Heading level'))
+      for (const option of levels.options) {
+        option.textContent =
+          previewHeadingLevelLabel(option.value as PreviewHeadingLevel) ??
+          text('heading_level_all', '所有層級', 'All levels')
+      }
+    }
     translateSearch()
     if (filters && filterButtons) {
       filters.setAttribute('aria-label', text('filter_group', '篩選比較結果', 'Filter comparison'))
@@ -1217,6 +1448,17 @@ export function openPreviewSectionsDialog<T>(options: {
     differenceFilter?.onChange(active)
   }
   search.addEventListener('input', searchChanged)
+  levels?.addEventListener('change', () => {
+    const level = previewHeadingLevels.find((candidate) => candidate === levels.value)
+    if (!level || levels.hidden || composing || imeTimer !== undefined) return
+    selectHeadingLevel(level)
+    searchChanged()
+  })
+  function selectHeadingLevel(level: PreviewHeadingLevel) {
+    activeLevel = level
+    if (levels) levels.value = level
+    headingLevel?.onChange(level)
+  }
   search.addEventListener('compositionstart', () => {
     composing = true
     clearTimeout(imeTimer)
@@ -1245,9 +1487,15 @@ export function openPreviewSectionsDialog<T>(options: {
     if (event.key === 'Escape') {
       event.preventDefault()
       event.stopPropagation()
+      if (event.repeat || sectionPeek?.end(true)) return
       if (!bookmarks?.cancelEdit()) finish()
       return
     }
+    if (event.key === 'Enter' && event.repeat && options.peek) {
+      event.preventDefault()
+      return
+    }
+    if (sectionPeek?.active()) return
     const results = buttons()
     const index = results.indexOf(event.target as HTMLButtonElement)
     const fromSearch = (preferCurrent() && currentButton()) || results[0]
@@ -1275,6 +1523,13 @@ export function openPreviewSectionsDialog<T>(options: {
     if (currentSection.hidden || composing || imeTimer !== undefined) return
     const current = entries.find((entry) => entry.id === currentId)
     if (current && !matchesSectionDifference(current, activeFilter())) setDifferenceFilter('all')
+    if (
+      !searchPageText &&
+      !showingAnchors &&
+      current &&
+      !matchesPreviewHeadingLevel(current, activeLevel)
+    )
+      selectHeadingLevel('all')
     if (showingAnchors) search.value = '#'
     else if (!searchPageText || !currentResultKey || search.value !== options.query)
       search.value = ''
@@ -1298,12 +1553,14 @@ export function openPreviewSectionsDialog<T>(options: {
   closeButton.addEventListener('click', () => finish())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (!composing && imeTimer === undefined && !bookmarks?.cancelEdit()) finish()
+    if (!composing && imeTimer === undefined && !sectionPeek?.end(true) && !bookmarks?.cancelEdit())
+      finish()
   })
   const stopLocale = subscribeLocale(i18n, translate)
   function finish(destination?: T): void {
     if (closed) return
     closed = true
+    sectionPeek?.end()
     clearTimeout(imeTimer)
     stopLocale()
     dialog.close()

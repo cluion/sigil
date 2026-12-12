@@ -11,6 +11,7 @@ import {
   type DeviceCompareFrameView,
 } from './device-compare-frame.js'
 import { layoutChecks, measuredAmount, type LayoutCheck } from './device-compare-overflow-dialog.js'
+import { createCompareSizePair, type CompareSizePair } from './device-compare-width-pairs.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { downloadSpreadsheetText, writeTsvRows } from './spreadsheet-tsv.js'
 import { deviceLabel } from './style-device.js'
@@ -18,6 +19,8 @@ import {
   breakpointPair,
   COMPARE_DEVICE_WIDTHS,
   deviceForViewportWidth,
+  formatViewportSize,
+  isViewportDimension,
   isViewportWidth,
   MAX_VIEWPORT_WIDTH,
   MIN_VIEWPORT_WIDTH,
@@ -34,6 +37,11 @@ const labels = {
   crop_title: ['掃描圖片裁切', 'Scan image crops'],
   close: ['關閉', 'Close'],
   fixedHeight: ['固定高度 {height} px', 'Fixed height {height} px'],
+  changeHeight: ['更改高度', 'Change height'],
+  heightInput: ['掃描高度（px）', 'Scan height (px)'],
+  scanHeight: ['以此高度重掃', 'Scan at this height'],
+  previewHeight: ['使用原預覽高度', 'Use original preview height'],
+  useBaselineHeight: ['使用基準高度', 'Use baseline height'],
   hint: [
     '點選寬度，以掃描尺寸在{pane}查看。',
     'Choose a width to open the measured size in {pane}.',
@@ -60,13 +68,21 @@ const labels = {
   crop_name: ['圖片裁切', 'Image crops'],
   open: ['在{pane}查看 {width} px', 'Open {width} px in {pane}'],
   compareWidths: ['並排比較', 'Compare two widths'],
+  compareSizes: ['並排比較', 'Compare two sizes'],
   cancelPair: ['取消', 'Cancel'],
   firstWidth: ['第一欄寬度', 'First preview width'],
   secondWidth: ['第二欄寬度', 'Second preview width'],
+  firstSize: ['第一欄尺寸', 'First preview size'],
+  secondSize: ['第二欄尺寸', 'Second preview size'],
   chooseWidth: ['選擇寬度', 'Choose…'],
+  chooseSize: ['選擇尺寸', 'Choose…'],
   applyPair: ['套用雙欄', 'Apply to both previews'],
   pairHeight: ['兩欄都會使用掃描高度。', 'Both previews will use the scan height.'],
+  pairSizes: ['每欄會使用選取的寬高。', 'Each preview uses the selected width and height.'],
   distinctWidths: ['請選擇兩個不同寬度。', 'Choose two different widths.'],
+  distinctSizes: ['請選擇兩個不同的寬高組合。', 'Choose two different viewport sizes.'],
+  previousScan: ['上次掃描 · {height} px 高', 'Previous scan · {height} px tall'],
+  currentScan: ['目前掃描 · {height} px 高', 'Current scan · {height} px tall'],
   progress: ['已量測 {measured}／{total} 個寬度', 'Measured {measured} of {total} widths'],
   loadingImages: [
     '正在載入 {width} px 的圖片 · 已量測 {measured}／{total} 個寬度',
@@ -172,6 +188,7 @@ const labels = {
 
 const maxCustomWidths = 5
 const cropWaitBudget = 5000
+type ScannedWidths = { readonly height: number; readonly widths: readonly number[] }
 interface LayoutWidthReading {
   readonly excess: number
   readonly count: number
@@ -328,11 +345,15 @@ const css = `
 .sigil-compare-width-scan :is(h2,p) {margin:0;overflow-wrap:anywhere;}
 .sigil-compare-width-scan h2 {font-size:1.125rem;}
 .sigil-compare-width-scan :is(small,p) {color:var(--dc-muted);}
+.sigil-width-scan-subject,.sigil-width-scan-baseline-group {display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;}
+.sigil-width-scan-subject > p {flex:1 1 7rem;min-inline-size:0;}
+.sigil-width-scan-baseline-group > p {flex:1 1 11rem;min-inline-size:0;}
+.sigil-compare-width-scan .sigil-width-scan-height {border:1px solid var(--dc-line);border-radius:6px;padding:8px;}
 .sigil-width-scan-actions:not([hidden]) {display:flex;flex-wrap:wrap;gap:8px;}
 .sigil-width-scan-actions button[aria-pressed=true] {border-color:var(--dc-accent);background:var(--dc-well);}
 .sigil-width-scan-pair:not([hidden]) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;
   border:1px solid var(--dc-line);border-radius:6px;padding:8px;background:var(--dc-well);}
-.sigil-width-scan-pair label {display:grid;min-inline-size:0;gap:4px;align-content:start;}
+.sigil-width-scan-pair label {display:grid;grid-template-rows:1fr auto;min-inline-size:0;gap:4px;}
 .sigil-width-scan-pair select {inline-size:100%;min-inline-size:0;}
 .sigil-width-scan-pair :is(.sigil-width-scan-pair-actions,p) {grid-column:1/-1;}
 .sigil-width-scan-pair-actions {display:flex;flex-wrap:wrap;gap:8px;}
@@ -363,6 +384,11 @@ const css = `
 .sigil-compare-width-scan [aria-invalid=true] {border-color:var(--sigil-color-danger,#dc2626);}
 @media(max-width:420px) {
   .sigil-compare-width-scan {font-size:13px;}
+  .sigil-width-scan-actions:not([hidden]) {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;}
+  .sigil-width-scan-actions button {min-inline-size:0;white-space:normal;overflow-wrap:anywhere;}
+  .sigil-width-scan-pair select {padding-inline:2px;font-size:.8125rem;}
+  .sigil-width-scan-pair-actions {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;}
+  .sigil-width-scan-pair-actions button {white-space:normal;overflow-wrap:anywhere;}
   .sigil-compare-width-scan :is(th,td) {padding:2px 3px;}
 }
 `
@@ -388,11 +414,13 @@ export function openCompareWidthScan(options: {
   overviewBaseline?: WidthScanOverviewBaseline
   onOverviewBaselineChange?(baseline: WidthScanOverviewBaseline | undefined): void
   view?: DeviceCompareFrameView
-  onOpen(width: number, kind: WidthMeasurement['kind'], check?: LayoutCheck): void
-  onOpenPair?(widths: readonly [number, number]): void
+  onOpen(width: number, height: number, kind: WidthMeasurement['kind'], check?: LayoutCheck): void
+  onOpenPair?(pair: CompareSizePair): void
   onClose(): void
 }) {
-  const { mount, trigger, engine, canvasFrame, i18n, height, target } = options
+  const { mount, trigger, engine, canvasFrame, i18n, target } = options
+  const originalHeight = options.height
+  let height = originalHeight
   const check = target.kind === 'layout' ? target.check : undefined
   const overview = target.kind === 'overview'
   const needsImages = overview || check === 'crop'
@@ -413,6 +441,34 @@ export function openCompareWidthScan(options: {
   closeButton.type = 'button'
   header.append(title, closeButton)
   const subject = doc.createElement('p')
+  const subjectRow = doc.createElement('div')
+  subjectRow.className = 'sigil-width-scan-subject'
+  const heightToggle = doc.createElement('button')
+  heightToggle.type = 'button'
+  const heightForm = doc.createElement('form')
+  heightForm.noValidate = true
+  heightForm.className = 'sigil-width-scan-height'
+  heightForm.id = title.id + '-height'
+  heightToggle.setAttribute('aria-controls', heightForm.id)
+  subjectRow.append(subject, heightToggle)
+  const heightField = doc.createElement('label')
+  const heightCaption = doc.createElement('span')
+  const heightInput = doc.createElement('input')
+  heightInput.type = 'number'
+  heightInput.inputMode = 'numeric'
+  heightInput.min = String(MIN_VIEWPORT_WIDTH)
+  heightInput.max = String(MAX_VIEWPORT_WIDTH)
+  heightInput.step = '1'
+  heightField.append(heightCaption, heightInput)
+  const applyHeight = doc.createElement('button')
+  applyHeight.type = 'submit'
+  const useOriginalHeight = doc.createElement('button')
+  useOriginalHeight.type = 'button'
+  const heightError = doc.createElement('p')
+  heightError.id = heightForm.id + '-error'
+  heightError.setAttribute('role', 'alert')
+  heightInput.setAttribute('aria-describedby', heightError.id)
+  heightForm.append(heightField, applyHeight, useOriginalHeight, heightError)
   const hint = doc.createElement('p')
   const status = doc.createElement('p')
   status.setAttribute('role', 'status')
@@ -431,13 +487,18 @@ export function openCompareWidthScan(options: {
   pairPanel.id = title.id + '-pair'
   pairPanel.hidden = true
   pairToggle.setAttribute('aria-controls', pairPanel.id)
-  const pairFields = (['firstWidth', 'secondWidth'] as const).map((key) => {
+  const pairFields = (
+    [
+      ['firstWidth', 'firstSize'],
+      ['secondWidth', 'secondSize'],
+    ] as const
+  ).map((keys) => {
     const label = doc.createElement('label')
     const caption = doc.createElement('span')
     const select = doc.createElement('select')
     label.append(caption, select)
     pairPanel.append(label)
-    return { key, caption, select }
+    return { keys, caption, select }
   })
   const applyPair = doc.createElement('button')
   applyPair.type = 'button'
@@ -460,6 +521,11 @@ export function openCompareWidthScan(options: {
   const baselineStatus = doc.createElement('p')
   baselineStatus.className = 'sigil-width-scan-baseline'
   baselineStatus.setAttribute('role', 'status')
+  const baselineGroup = doc.createElement('div')
+  baselineGroup.className = 'sigil-width-scan-baseline-group'
+  const useBaselineHeight = doc.createElement('button')
+  useBaselineHeight.type = 'button'
+  baselineGroup.append(baselineStatus, useBaselineHeight)
   const actionStatus = doc.createElement('p')
   actionStatus.className = 'sigil-width-scan-action-status'
   actionStatus.setAttribute('role', 'status')
@@ -525,13 +591,14 @@ export function openCompareWidthScan(options: {
   dialog.append(
     style,
     header,
-    subject,
+    subjectRow,
+    heightForm,
     hint,
     status,
     actions,
     pairPanel,
     actionStatus,
-    baselineStatus,
+    baselineGroup,
     table,
     form,
     measurement,
@@ -541,15 +608,18 @@ export function openCompareWidthScan(options: {
   const baseWidths = new Set([...defaults, ...options.currentWidths.filter(isViewportWidth)])
   const customWidths = new Set(options.customWidths)
   let baseline = check ? options.baseline : undefined
-  const baselineWidths = new Map<number, LayoutWidthReading>(
-    baseline?.height === height ? baseline.widths.map((row) => [row.width, row]) : [],
-  )
+  const baselineWidths = new Map<number, LayoutWidthReading>()
   let overviewBaseline = overview ? options.overviewBaseline : undefined
-  const overviewBaselineWidths = new Map<number, OverviewBaselineReports>(
-    overviewBaseline?.height === height
-      ? overviewBaseline.widths.map((row) => [row.width, row.reports])
-      : [],
-  )
+  const overviewBaselineWidths = new Map<number, OverviewBaselineReports>()
+  function syncBaselineWidths() {
+    baselineWidths.clear()
+    overviewBaselineWidths.clear()
+    if (baseline?.height === height)
+      for (const row of baseline.widths) baselineWidths.set(row.width, row)
+    if (overviewBaseline?.height === height)
+      for (const row of overviewBaseline.widths) overviewBaselineWidths.set(row.width, row.reports)
+  }
+  syncBaselineWidths()
   let frame: ReturnType<typeof createDeviceCompareFrame> | undefined
   let request: number | undefined
   let imageWaitTimer: number | undefined
@@ -563,6 +633,9 @@ export function openCompareWidthScan(options: {
   let issuesOnly = false
   let pairOpen = false
   let pairChoiceKey = ''
+  let previousScan: ScannedWidths | undefined
+  let heightOpen = false
+  let invalidHeight = false
   function t(key: keyof typeof labels) {
     const locale =
       (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
@@ -594,7 +667,7 @@ export function openCompareWidthScan(options: {
           )
             return
           close(false)
-          options.onOpen(width, result.kind, check)
+          options.onOpen(width, height, result.kind, check)
         })
         return { button, name, detail, check }
       })
@@ -627,7 +700,7 @@ export function openCompareWidthScan(options: {
         return
       }
       close(false)
-      options.onOpen(width, result.kind)
+      options.onOpen(width, height, result.kind)
     })
     return {
       tr,
@@ -664,47 +737,87 @@ export function openCompareWidthScan(options: {
       .sort((left, right) => left - right)
   }
 
-  function selectedPair(): readonly [number, number] | undefined {
-    const first = Number(pairFields[0]!.select.value)
-    const second = Number(pairFields[1]!.select.value)
-    const available = readyWidths()
-    if (first !== second && available.includes(first) && available.includes(second))
-      return [first, second]
+  function previousHeightScan() {
+    return previousScan?.height !== height ? previousScan : undefined
+  }
+
+  function pairScans(): readonly ScannedWidths[] {
+    const current = { height, widths: readyWidths() }
+    const previous = previousHeightScan()
+    return previous ? [previous, current] : [current]
+  }
+
+  function scannedSizeKey(width: number, height: number): string {
+    return `${width}x${height}`
+  }
+
+  function selectedPair(scans: readonly ScannedWidths[]): CompareSizePair | undefined {
+    const firstValue = pairFields[0]!.select.value
+    const secondValue = pairFields[1]!.select.value
+    if (!firstValue || !secondValue || firstValue === secondValue) return
+    const sizes = scans.flatMap(({ height, widths }) =>
+      widths.map((width) => ({ width, height, key: scannedSizeKey(width, height) })),
+    )
+    const first = sizes.find(({ key }) => key === firstValue)
+    const second = sizes.find(({ key }) => key === secondValue)
+    if (first && second)
+      return createCompareSizePair(first.width, second.width, [first.height, second.height])
   }
 
   function renderPairSelection(busy: boolean) {
     if (!options.onOpenPair) return
-    const widths = readyWidths()
-    pairToggle.textContent = t('compareWidths')
+    const scans = pairScans()
+    const mixed = scans.length > 1
+    const optionCount = scans.reduce((total, scan) => total + scan.widths.length, 0)
+    pairToggle.textContent = t(mixed ? 'compareSizes' : 'compareWidths')
     pairToggle.setAttribute('aria-expanded', String(pairOpen))
-    pairToggle.disabled = !!stopped || (!pairOpen && (busy || widths.length < 2))
+    pairToggle.disabled = !!stopped || (!pairOpen && (busy || optionCount < 2))
     actions.hidden = pairOpen
     pairPanel.hidden = !pairOpen
     if (!pairOpen) return
-    const choices = [t('chooseWidth'), ...widths.map((width) => `${width} px`)]
-    const key = choices.join('\n')
-    for (const { key: label, caption, select } of pairFields) {
-      caption.textContent = t(label)
+    const choose = t(mixed ? 'chooseSize' : 'chooseWidth')
+    const groups = scans.map((scan) => ({
+      ...scan,
+      label: t(scan.height === height ? 'currentScan' : 'previousScan').replace(
+        '{height}',
+        String(scan.height),
+      ),
+    }))
+    const key = JSON.stringify([choose, groups])
+    for (const { keys, caption, select } of pairFields) {
+      caption.textContent = t(keys[mixed ? 1 : 0])
       if (key === pairChoiceKey) continue
       const previous = select.value
+      const placeholder = doc.createElement('option')
+      placeholder.value = ''
+      placeholder.textContent = choose
       select.replaceChildren(
-        ...choices.map((text, index) => {
-          const option = doc.createElement('option')
-          option.value = index === 0 ? '' : String(widths[index - 1])
-          option.textContent = text
-          return option
+        placeholder,
+        ...groups.flatMap<HTMLElement>(({ height, widths, label }) => {
+          const options = widths.map((width) => {
+            const option = doc.createElement('option')
+            option.value = scannedSizeKey(width, height)
+            option.textContent = formatViewportSize(width, mixed ? height : null)
+            return option
+          })
+          if (!mixed || !options.length) return options
+          const group = doc.createElement('optgroup')
+          group.label = label
+          group.append(...options)
+          return [group]
         }),
       )
-      if (widths.includes(Number(previous))) select.value = previous
+      if (Array.from(select.options).some(({ value }) => value === previous))
+        select.value = previous
     }
     pairChoiceKey = key
     applyPair.textContent = t('applyPair')
     cancelPair.textContent = t('cancelPair')
-    applyPair.disabled = !!stopped || busy || !selectedPair()
+    applyPair.disabled = !!stopped || busy || !selectedPair(scans)
     const first = pairFields[0]!.select.value
     const second = pairFields[1]!.select.value
     const duplicate = !!first && first === second
-    pairError.textContent = duplicate ? t('distinctWidths') : ''
+    pairError.textContent = duplicate ? t(mixed ? 'distinctSizes' : 'distinctWidths') : ''
     for (const { select } of pairFields) select.setAttribute('aria-invalid', String(duplicate))
   }
 
@@ -843,9 +956,24 @@ export function openCompareWidthScan(options: {
     const heightLabel = t('fixedHeight').replace('{height}', String(height))
     subject.textContent =
       target.kind === 'component' ? `${target.name} · ${heightLabel}` : heightLabel
+    heightToggle.textContent = t('changeHeight')
+    heightToggle.disabled = !!stopped
+    heightToggle.setAttribute('aria-expanded', String(heightOpen))
+    heightForm.hidden = !heightOpen
+    heightCaption.textContent = t('heightInput')
+    heightInput.setAttribute('aria-invalid', String(invalidHeight))
+    applyHeight.textContent = t('scanHeight')
+    useOriginalHeight.textContent = t('previewHeight')
+    useOriginalHeight.hidden = height === originalHeight
+    const heightMessage = invalidHeight
+      ? t('invalid')
+          .replace('{min}', String(MIN_VIEWPORT_WIDTH))
+          .replace('{max}', String(MAX_VIEWPORT_WIDTH))
+      : ''
+    if (heightError.textContent !== heightMessage) heightError.textContent = heightMessage
     const pane = options.paneLabel()
     hint.textContent = pairOpen
-      ? t('pairHeight')
+      ? t(previousHeightScan() ? 'pairSizes' : 'pairHeight')
       : t(overview ? 'overviewHint' : check ? 'layoutHint' : 'hint').replace('{pane}', pane)
     caption.textContent = t('custom')
     add.textContent = t('add')
@@ -862,6 +990,9 @@ export function openCompareWidthScan(options: {
     retry.textContent = t(overview ? 'retryChecks' : 'retryImages')
     const baselineHeight = overviewBaseline?.height ?? baseline?.height
     baselineAction.textContent = t(baselineHeight !== undefined ? 'clearBaseline' : 'saveBaseline')
+    useBaselineHeight.textContent = t('useBaselineHeight')
+    useBaselineHeight.hidden =
+      !!stopped || baselineHeight === undefined || baselineHeight === height
     empty.textContent = t('noAffectedWidths')
     form.hidden = !!stopped
     clear.textContent = t('clearWidths')
@@ -1016,6 +1147,7 @@ export function openCompareWidthScan(options: {
         comparison += ' · ' + t('mixedWidths').replace('{count}', String(changes.mixed))
     }
     if (baselineStatus.textContent !== comparison) baselineStatus.textContent = comparison
+    baselineGroup.hidden = pairOpen || !comparison
   }
   function renderOverviewDetails() {
     if (!overviewRow || !overviewGroup) return
@@ -1160,10 +1292,16 @@ export function openCompareWidthScan(options: {
       }
   }
 
-  function stop() {
+  function cancelMeasurement() {
     if (request !== undefined) win.cancelAnimationFrame(request)
-    win.clearTimeout(timer)
+    request = undefined
     win.clearTimeout(imageWaitTimer)
+    imageWaitTimer = undefined
+    waitingWidth = undefined
+  }
+  function stop() {
+    cancelMeasurement()
+    win.clearTimeout(timer)
     frame?.destroy()
     frame = undefined
   }
@@ -1172,12 +1310,16 @@ export function openCompareWidthScan(options: {
     stop()
     issuesOnly = false
     pairOpen = false
+    heightOpen = false
     actionStatus.textContent = ''
     if (
       form.contains(doc.activeElement) ||
       table.contains(doc.activeElement) ||
       actions.contains(doc.activeElement) ||
-      pairPanel.contains(doc.activeElement)
+      pairPanel.contains(doc.activeElement) ||
+      heightForm.contains(doc.activeElement) ||
+      doc.activeElement === heightToggle ||
+      baselineGroup.contains(doc.activeElement)
     )
       closeButton.focus()
     render()
@@ -1193,6 +1335,56 @@ export function openCompareWidthScan(options: {
     options.onClose()
     if (restoreFocus && trigger.isConnected) trigger.focus({ preventScroll: true })
   }
+  function setHeightEditor(open: boolean) {
+    heightOpen = open
+    invalidHeight = false
+    if (open) heightInput.value = String(height)
+    render()
+    ;(open ? heightInput : heightToggle).focus()
+  }
+  function scanAtHeight(nextHeight: number) {
+    if (closed || stopped || engine.getTree() !== root) return
+    if (nextHeight !== height && [...samples.values()].every(({ result }) => result)) {
+      const widths = readyWidths()
+      if (widths.length) previousScan = { height, widths }
+    }
+    cancelMeasurement()
+    height = nextHeight
+    imageWaitRemaining = cropWaitBudget
+    expandedWidth = undefined
+    pairOpen = false
+    for (const { select } of pairFields) select.value = ''
+    syncBaselineWidths()
+    removeUnusedWidths()
+    for (const width of [...baselineWidths.keys(), ...overviewBaselineWidths.keys()]) {
+      if (!samples.has(width)) insert(width)
+    }
+    for (const row of samples.values()) row.result = undefined
+    actionStatus.textContent = ''
+    setHeightEditor(false)
+    next()
+  }
+  heightToggle.addEventListener('click', () => setHeightEditor(!heightOpen))
+  heightForm.addEventListener('submit', (event) => {
+    event.preventDefault()
+    const nextHeight = heightInput.valueAsNumber
+    if (isViewportDimension(nextHeight)) scanAtHeight(nextHeight)
+    else {
+      invalidHeight = true
+      render()
+      heightInput.focus()
+    }
+  })
+  heightInput.addEventListener('input', () => {
+    if (!invalidHeight) return
+    invalidHeight = false
+    render()
+  })
+  useOriginalHeight.addEventListener('click', () => scanAtHeight(originalHeight))
+  useBaselineHeight.addEventListener('click', () => {
+    const savedHeight = (overviewBaseline ?? baseline)?.height
+    if (savedHeight !== undefined) scanAtHeight(savedHeight)
+  })
   form.addEventListener('submit', (event) => {
     event.preventDefault()
     if (stopped || customWidths.size >= maxCustomWidths) return
@@ -1280,15 +1472,24 @@ export function openCompareWidthScan(options: {
     if (pairToggle.disabled) return
     pairOpen = true
     render()
+    const scans = pairScans()
+    const shared = options.currentWidths.find((width) =>
+      scans.every((scan) => scan.widths.includes(width)),
+    )
+    if (scans.length === 2 && shared !== undefined) {
+      for (const [index, scan] of scans.entries())
+        pairFields[index]!.select.value = scannedSizeKey(shared, scan.height)
+      render()
+    }
     pairFields[0]!.select.focus({ preventScroll: true })
   })
   cancelPair.addEventListener('click', cancelPairSelection)
   for (const { select } of pairFields) select.addEventListener('change', render)
   applyPair.addEventListener('click', () => {
-    const widths = selectedPair()
-    if (applyPair.disabled || !options.onOpenPair || !widths || engine.getTree() !== root) return
+    const pair = selectedPair(pairScans())
+    if (applyPair.disabled || !options.onOpenPair || !pair || engine.getTree() !== root) return
     close(false)
-    options.onOpenPair(widths)
+    options.onOpenPair(pair)
   })
   retry.addEventListener('click', () => {
     if (stopped || retry.disabled || retry.hidden) return
@@ -1310,7 +1511,8 @@ export function openCompareWidthScan(options: {
   closeButton.addEventListener('click', () => close())
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (pairOpen) cancelPairSelection()
+    if (heightOpen) setHeightEditor(false)
+    else if (pairOpen) cancelPairSelection()
     else close()
   })
   dialog.addEventListener('close', () => close())

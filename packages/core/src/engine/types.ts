@@ -213,6 +213,15 @@ export interface PageFieldEdits {
   stylesheets?: Readonly<NonNullable<SigilDoc['stylesheets']>>
 }
 
+export interface PageEdits extends PageFieldEdits {
+  /** Ordered moves after field edits. Each index excludes the moving child. */
+  moves?: readonly { sourceId: string; id: string; parentId: string; index: number }[]
+  /** Remove the remaining subtrees after moving any children that must be retained. */
+  removals?: readonly { parentId: string; id: string }[]
+  /** Each index refers to the tree after moves, removals and preceding insertions. */
+  insertions: readonly { parentId: string; index: number; node: ComponentNode }[]
+}
+
 export interface Engine {
   getTree(): ComponentNode
   toJSON(): SigilDoc
@@ -252,6 +261,16 @@ export interface Engine {
     expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
     changes: PageFieldEdits,
   ): SigilDoc | undefined
+  /** Project field and block changes together while the reviewed document is current. */
+  previewPageEdits?(
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
+    changes: PageEdits,
+  ): SigilDoc | undefined
+  /** Apply the same field and block changes in a single history step. */
+  applyPageEdits?(
+    expected: Pick<SigilDoc, 'root' | 'meta' | 'stylesheets'>,
+    changes: PageEdits,
+  ): boolean
   /** Apply native text changes to unlocked subtrees in a single history step. */
   updateTextContents?(updates: ReadonlyMap<string, string>): void
   /** Retag reviewed native headings together while the captured tree is current. */
@@ -292,6 +311,13 @@ export interface Engine {
     expectedRoot: ComponentNode,
     first: ReviewedImageSource,
     second: ReviewedImageSource,
+  ): boolean
+  /** Exchange two reviewed sources and update their image focus in the same history step. */
+  swapImageSourcesWithFocus?(
+    expectedRoot: ComponentNode,
+    first: ReviewedImageSource,
+    second: ReviewedImageSource,
+    focus: ImageSourceFocusEdits,
   ): boolean
   /** Replace one source and update its image's reviewed alternative text in the same history step. */
   replaceImageSourceWithAlt?(

@@ -82,18 +82,20 @@ type IssueRef = { side: number; id: string }
 type OverlapSelection = { origin: IssueRef; name: string; size: GridOverlapPartner['size'] }
 export type LayoutIssue = Omit<
   OverflowTarget,
-  'locatable' | 'size' | 'clipping' | 'canTryFocus' | 'canTryMaxWidth' | 'location'
+  'locatable' | 'canTryFocus' | 'canTryMaxWidth' | 'location'
 > & {
   side: number
   paneExcess: number
   check: LayoutCheck
   overlapSize?: GridOverlapPartner['size']
   overlapOrigin?: IssueRef
+  reviewMark?: ReturnType<typeof readLayoutIssueMark>
 }
 export interface LayoutIssueNavigation {
   issues: readonly LayoutIssue[]
   index: number
 }
+export type LayoutReviewFeedback = { kind: 'marked' | 'changed'; name: string }
 export type LayoutCorrection =
   'edit' | 'try-wrap' | 'try-max-width' | 'try-overflow' | 'try-touch-gap'
 type LayoutAction =
@@ -215,8 +217,11 @@ const labels = {
   ...layoutIssueReviewLabels,
   review_all: ['所有問題', 'All issues'],
   review_all_text: ['所有差異', 'All differences'],
-  review_marked: ['已將「{name}」標為已檢視。', 'Marked {name} reviewed.'],
   review_reopened: ['已將「{name}」改為待檢視。', 'Reopened review for {name}.'],
+  review_changed: [
+    '「{name}」的量測已變更。請查看最新結果。',
+    'The measurement for {name} changed. Check the latest result.',
+  ],
   no_pending_reviews: ['沒有符合篩選的待檢視問題。', 'No pending issues match these filters.'],
   no_reviewed_issues: ['沒有符合篩選的已檢視問題。', 'No reviewed issues match these filters.'],
   scope_unique: ['單欄獨有', 'Unique to one preview'],
@@ -501,6 +506,17 @@ function reviewMeasurement(check: LayoutCheck, pane: OverflowPane, target: Overf
   ])
 }
 
+export function readLayoutIssueMark(
+  check: LayoutCheck,
+  pane: OverflowPane,
+  target: OverflowTarget,
+) {
+  return {
+    key: reviewIdentity(check, pane, target),
+    measurement: () => reviewMeasurement(check, pane, target),
+  }
+}
+
 function comparedAmount(template: string, here: number, other?: number): string {
   if (other === undefined) return ''
   const delta = Number((other - here).toFixed(1))
@@ -514,7 +530,7 @@ function measuredDimension(value: number): string {
   return String(Math.floor(value * 10) / 10)
 }
 
-function formatDimensions(size: { width: number; height: number }): string {
+export function formatDimensions(size: { width: number; height: number }): string {
   return `${measuredDimension(size.width)} × ${measuredDimension(size.height)} px`
 }
 
@@ -1060,6 +1076,7 @@ export function openCompareOverflow(options: {
   onMinimumChange(check: LayoutCheck, amount: number): void
   issueMarks?: ReturnType<typeof createLayoutIssueMarks>
   reviewFilter?: LayoutIssueReviewFilter
+  reviewFeedback?: LayoutReviewFeedback
   onReviewFilterChange?(filter: LayoutIssueReviewFilter): void
   onReviewMarksChange?(): void
   expandedRows(group: keyof LayoutReportRows): number
@@ -1210,6 +1227,7 @@ export function openCompareOverflow(options: {
     return { filter, option }
   })
   let requestedReview = options.reviewFilter ?? 'all'
+  let reviewFeedback = options.reviewFeedback
   const issueMarks = options.issueMarks ?? createLayoutIssueMarks()
   reviewFilter.append(reviewFilterName, reviewSelect)
   let minimums = options.minimums
@@ -1260,6 +1278,7 @@ export function openCompareOverflow(options: {
   found.setAttribute('role', 'status')
   const reviewStatus = doc.createElement('p')
   reviewStatus.className = 'sigil-overflow-review-status'
+  reviewStatus.tabIndex = -1
   reviewStatus.setAttribute('role', 'status')
   searchBar.append(searchLabel, search, clearSearch, found)
   const reports = doc.createElement('div')
@@ -1374,6 +1393,8 @@ export function openCompareOverflow(options: {
       relatedId: pair?.origin.id ?? relatedId,
       relatedName: pair?.name ?? relatedName,
       gap,
+      size: target.size,
+      clipping: target.clipping,
       overlapSize: pair?.size ?? (check === 'overlap' ? target.size : undefined),
       overlapOrigin: pair?.origin,
       editable,
@@ -1399,14 +1420,17 @@ export function openCompareOverflow(options: {
     const issues = panes.flatMap((pane) =>
       pane.entries
         .filter(({ locatable }) => locatable)
-        .map((target) =>
-          issueFromTarget(
+        .map((target) => {
+          const issue = issueFromTarget(
             target,
             pane,
             check,
             pane.side === side && target.id === id ? pair : undefined,
-          ),
-        ),
+          )
+          if (requestedReview === 'pending')
+            issue.reviewMark = readLayoutIssueMark(check, pane, target)
+          return issue
+        }),
     )
     const index = issues.findIndex((issue) => issue.side === side && issue.id === id)
     if (index >= 0) {
@@ -1432,6 +1456,14 @@ export function openCompareOverflow(options: {
         'device_compare.overflow_' + key,
         labels[key][/^en(?:-|$)/i.test(locale) ? 1 : 0],
       )
+    if (reviewFeedback) {
+      const { kind, name } = reviewFeedback
+      reviewStatus.textContent = t(kind === 'marked' ? 'review_marked' : 'review_changed').replace(
+        '{name}',
+        () => name,
+      )
+      reviewFeedback = undefined
+    }
     const clips = check === 'clipping'
     const touch = check === 'touch'
     const spacing = check === 'spacing'
@@ -2609,7 +2641,9 @@ export function openCompareOverflow(options: {
   mount.append(dialog)
   try {
     dialog.showModal()
-    const focus = resultFocus ?? reviewFocus ?? (search.value ? search : undefined)
+    const focus = options.reviewFeedback
+      ? reviewStatus
+      : (resultFocus ?? reviewFocus ?? (search.value ? search : undefined))
     if (focus) focus.focus()
     else dismiss.focus({ preventScroll: true })
   } catch (error) {

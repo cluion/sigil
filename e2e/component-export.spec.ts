@@ -18,10 +18,11 @@ const breakpointChecks = [
   [768, '24px'],
   [769, '32px'],
 ] as const
+const readerUrl = 'https://workshops.example/agenda?season=fall&view=print'
 
 const fixture: SigilDoc = {
   version: 1,
-  meta: { language: 'zh-Hant', direction: 'ltr', title: '整份活動頁' },
+  meta: { language: 'zh-Hant', direction: 'ltr', title: '整份活動頁', canonicalUrl: readerUrl },
   stylesheets: [{ id: 'event-theme', rules: '.event-card{background-color:#f5dcc0}' }],
   root: {
     id: 'event-page',
@@ -236,6 +237,39 @@ test('Studio 從元件工具列複製響應式片段，並下載可獨立開啟�
   expect(await page.evaluate(() => sessionStorage.getItem('copied-component'))).toBe(
     await source.inputValue(),
   )
+  const relink = dialog.getByRole('checkbox', { name: '讓片段外的連結連回原頁', exact: true })
+  await relink.check()
+  const originalUrl = dialog.getByRole('textbox', { name: '原頁網址', exact: true })
+  await expect(originalUrl).toHaveValue(readerUrl)
+  await expect(dialog.locator('.sigil-component-export-link-results')).toContainText(
+    readerUrl + '#outside-card',
+  )
+  await expect(source).toHaveValue(
+    /href="https:\/\/workshops\.example\/agenda\?season=fall&amp;view=print#outside-card"/,
+  )
+  await expect(source).toHaveValue(/aria-describedby="card-title outside-card"/)
+  await clean.check()
+  await expect(references).toHaveText('片段外參照已處理')
+  await expect(source).toHaveValue(/aria-describedby="card-title"[^>]*>查看場次<\/a>/)
+  await copy.press('Enter')
+  await expect(dialog.getByRole('status')).toHaveText('已複製 HTML。')
+  expect(await page.evaluate(() => sessionStorage.getItem('copied-component'))).toBe(
+    await source.inputValue(),
+  )
+  const relinkedDownload = page.waitForEvent('download')
+  await button(dialog, '下載 .html').press('Enter')
+  const relinkedFile = await relinkedDownload
+  const relinkedHtml = await readFile(await relinkedFile.path(), 'utf8')
+  expect(relinkedHtml).toContain(
+    'href="https://workshops.example/agenda?season=fall&amp;view=print#outside-card"',
+  )
+  expect(relinkedHtml).toContain('aria-describedby="card-title"')
+  const liveLink = page
+    .frameLocator('iframe[title="編輯畫布"]')
+    .locator('[data-sigil-id="card-link"]')
+  await expect(liveLink).toHaveAttribute('href', '#outside-card')
+  await relink.uncheck()
+  await clean.uncheck()
   await clean.check()
   await expect(references).toHaveText('片段外參照已清理')
   await expect(source).toHaveValue(/aria-describedby="card-title"[^>]*>查看場次<\/a>/)
@@ -412,6 +446,30 @@ test.describe('320 px SDK 元件匯出', () => {
     await expect(dialog).toHaveCSS('color-scheme', 'dark')
     const references = dialog.locator('summary')
     await references.tap()
+    const pageLink = dialog.getByRole('checkbox', { name: 'Link back to the original page' })
+    const address = dialog.getByRole('textbox', { name: 'Original page URL' })
+    await pageLink.tap()
+    await expect(address).toHaveValue('')
+    await expect(button(dialog, 'Download .html')).toBeDisabled()
+    await address.fill('https://workshops.example/agenda#existing')
+    await expect(address).toHaveAttribute('aria-invalid', 'true')
+    await expect(button(dialog, 'Copy HTML')).toBeDisabled()
+    await references.tap()
+    await expect(references).toHaveText('Check the original page URL')
+    await references.tap()
+    await address.fill('https://workshops.example/agenda')
+    await expect(dialog.getByRole('textbox', { name: 'HTML fragment' })).toHaveValue(
+      /href="https:\/\/workshops\.example\/agenda#outside-card"/,
+    )
+    await expect(references).toHaveText('1 reference without a target in this fragment')
+    await expect(button(dialog, 'Download .html')).toBeEnabled()
+    if (info.project.name === 'chromium') {
+      await page.screenshot({
+        path: info.outputPath('component-export-original-links-320.png'),
+        animations: 'disabled',
+      })
+    }
+    await pageLink.tap()
     await dialog.getByRole('checkbox', { name: 'Remove references to the original page' }).tap()
     await expect(references).toHaveText('References outside the fragment removed')
     await references.tap()

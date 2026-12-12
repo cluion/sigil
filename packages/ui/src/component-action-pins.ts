@@ -2,7 +2,7 @@ import { createId, type I18n, type ReactiveI18n } from '@cluion/sigil-core'
 import type { createOrderedItemPins } from './block-pins.js'
 import { subscribeLocale, uiText } from './i18n.js'
 import { normalizeSearchText } from './search-excerpt.js'
-import type { createToolbarActionLayout } from './toolbar-action-layout.js'
+import { isToolbarActionLayout, type createToolbarActionLayout } from './toolbar-action-layout.js'
 
 const copy = {
   title: ['固定元件操作', 'Pin component actions'],
@@ -25,7 +25,16 @@ const copy = {
   moved: ['「{name}」已移至第 {position} 位。', 'Moved {name} to position {position}.'],
   layout: ['桌面工具列版面', 'Desktop toolbar layout'],
   allActions: ['完整顯示', 'Show all actions'],
+  allHint: [
+    '依元件顯示快捷操作，可用上下箭頭換列，或按格狀按鈕展開全部。',
+    'Shortcuts follow the selection. Use the arrows to change rows or the grid to see all actions.',
+  ],
   focusedActions: ['常用操作優先', 'Prioritize frequent actions'],
+  adaptiveActions: ['依寬度調整', 'Fit available width'],
+  adaptiveHint: [
+    '快捷列會隨寬度調整，固定的操作優先。',
+    'The shortcuts adjust to the width, with pinned actions first.',
+  ],
   focusedHint: [
     '已固定的操作優先顯示，其餘工具可從「更多」查找。',
     'Pinned actions appear first. Find the rest under More.',
@@ -134,7 +143,9 @@ export function openComponentActionPins(options: {
   allActions.value = 'all'
   const focusedActions = doc.createElement('option')
   focusedActions.value = 'focused'
-  layout.append(allActions, focusedActions)
+  const adaptiveActions = doc.createElement('option')
+  adaptiveActions.value = 'adaptive'
+  layout.append(allActions, focusedActions, adaptiveActions)
   layoutLabel.append(layoutCaption, layout)
   const layoutHint = doc.createElement('small')
   layoutHint.id = title.id + '-layout-hint'
@@ -142,7 +153,7 @@ export function openComponentActionPins(options: {
   layoutSettings.append(layoutLabel, layoutHint)
   layout.addEventListener('change', () => {
     const value = layout.value
-    if (!closed && (value === 'all' || value === 'focused')) options.layout?.set(value)
+    if (!closed && isToolbarActionLayout(value)) options.layout?.set(value)
   })
   const pinned = doc.createElement('section')
   const pinnedHeading = doc.createElement('h3')
@@ -227,9 +238,14 @@ export function openComponentActionPins(options: {
     const activeControl = active?.dataset.pinControl
     if (options.layout) {
       layout.value = options.layout.get()
-      layoutHint.hidden = layout.value !== 'focused'
-      if (layoutHint.hidden) layout.removeAttribute('aria-describedby')
-      else layout.setAttribute('aria-describedby', layoutHint.id)
+      layoutHint.textContent = t(
+        layout.value === 'adaptive'
+          ? 'adaptiveHint'
+          : layout.value === 'focused'
+            ? 'focusedHint'
+            : 'allHint',
+      )
+      layout.setAttribute('aria-describedby', layoutHint.id)
     }
     const rows = options.entries()
     const order = options.order()
@@ -277,7 +293,7 @@ export function openComponentActionPins(options: {
     layoutCaption.textContent = t('layout')
     allActions.textContent = t('allActions')
     focusedActions.textContent = t('focusedActions')
-    layoutHint.textContent = t('focusedHint')
+    adaptiveActions.textContent = t('adaptiveActions')
     pinnedHeading.textContent = t('pinned')
     hint.textContent = t('order')
     availableHeading.textContent = t('available')

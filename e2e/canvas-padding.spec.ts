@@ -86,6 +86,13 @@ for (const width of [1440, 375, 320]) {
         await value.fill('40')
       } else {
         const handle = page.locator('[data-padding-handle="right"]')
+        await expect
+          .poll(async () => {
+            const [grip, target] = await Promise.all([handle.boundingBox(), section.boundingBox()])
+            if (!grip || !target) return Infinity
+            return Math.abs(grip.y + grip.height / 2 - (target.y + target.height / 2))
+          })
+          .toBeLessThan(2)
         const box = (await handle.boundingBox())!
         const x = box.x + box.width / 2
         const y = box.y + box.height / 2

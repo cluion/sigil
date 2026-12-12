@@ -1,10 +1,13 @@
 import type { Engine, ResponsiveDevice } from '@cluion/sigil-core'
 import {
   createCanvasAppearanceControls,
+  createTextValueField,
   type AppearanceControlsOptions,
   type AppearanceResult,
+  type AppearanceValueField,
 } from './canvas-appearance-controls.js'
 import { createLayoutStylePreview, keepLayoutPreviewInFrame } from './canvas-layout-preview.js'
+import { createTextSpacingGrips, type TextSpacingScope } from './canvas-text-spacing-grips.js'
 import { measurePreviewHeading } from './preview-sections.js'
 import { validTypography } from './typography.js'
 
@@ -12,7 +15,7 @@ const scopes = {
   'line-height': ['行高', 'Line height'],
   'letter-spacing': ['字距', 'Letter spacing'],
 } as const
-type Scope = keyof typeof scopes
+type Scope = TextSpacingScope
 type Values = Partial<Record<Scope, string>>
 const scopesInOrder = Object.keys(scopes) as Scope[]
 const bareNumber = /^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/
@@ -54,6 +57,7 @@ export function createCanvasTextSpacingDraft(
     kind: 'text-spacing' as const,
     value: (scope: Scope) => pending[scope] ?? initial[scope],
     changed: () => Object.keys(pending).length > 0,
+    accepts: allowed,
     protected: controlled,
     canInherit: (scope: Scope) => preview.canInheritScope(scope),
     comparison: preview.comparison,
@@ -74,8 +78,8 @@ export function createCanvasTextSpacingDraft(
         scope === 'letter-spacing' && bareNumber.test(text) && Number.isFinite(Number(text))
           ? `${Number(text)}px`
           : text
-      const valid = validTypography(scope, value)
-      const unsupported = valid && !allowed(scope, value)
+      const valid = value === initial[scope] || validTypography(scope, value)
+      const unsupported = valid && value !== initial[scope] && !allowed(scope, value)
       delete pending[scope]
       if (valid && !unsupported && value !== initial[scope]) pending[scope] = value
       preview.show(pending)
@@ -107,7 +111,12 @@ export function createCanvasTextSpacingDraft(
       const result = inheriting
         ? preview.applyInheritance(inheriting, changes)
         : preview.apply(changes)
-      return result === 'applied'
+      if (result === 'applied') return true
+      if (preview.valid()) {
+        if (inheriting) preview.previewInheritance(inheriting, changes)
+        else preview.show(pending)
+      }
+      return false
     },
     valid: preview.valid,
     destroy: preview.destroy,
@@ -140,14 +149,24 @@ const labels = {
 
 export function createCanvasTextSpacingControls(
   options: AppearanceControlsOptions<Scope> & {
-    draft: Pick<NonNullable<ReturnType<typeof createCanvasTextSpacingDraft>>, 'measurement'>
+    target: HTMLElement
+    iframe: HTMLIFrameElement
+    initialScope?: Scope
+    draft: Pick<
+      NonNullable<ReturnType<typeof createCanvasTextSpacingDraft>>,
+      'measurement' | 'accepts' | 'valid'
+    >
   },
 ) {
+  let field: AppearanceValueField
   return createCanvasAppearanceControls({
     ...options,
     availableTools: [],
     name: 'text-spacing',
     primary: 'line-height',
+    initialScope:
+      options.initialScope ??
+      (options.draft.protected('line-height') ? 'letter-spacing' : 'line-height'),
     scopes,
     labels,
     presets: [
@@ -161,18 +180,41 @@ export function createCanvasTextSpacingControls(
     ],
     compactInheritance: true,
     announceDetail: true,
+    pinDetail: true,
+    pinComparison: true,
+    valueField(doc, onInput) {
+      const input = createTextValueField(doc, onInput)
+      const row = doc.createElement('div')
+      row.className = 'sigil-appearance-step-field'
+      row.append(input.element)
+      field = { ...input, element: row }
+      return field
+    },
+    feedback(choose, selectScope) {
+      return createTextSpacingGrips({
+        ...options,
+        field,
+        selectScope,
+        choose: (value) => choose(value, { keepFocus: true }),
+      })
+    },
     detail() {
-      const { height, spacing, lines } = options.draft.measurement()
+      const current = options.draft.measurement()
+      const format = (value: string) =>
+        value.endsWith('px') ? Number(parseFloat(value).toFixed(2)) + 'px' : value
+      const height = format(current.height)
+      const spacing = format(current.spacing)
+      const { lines } = current
       return [
         [
-          `行高 ${height} · 字距 ${spacing === 'normal' ? '自動' : spacing}`,
+          `行高 ${height === 'normal' ? '自動' : height} · 字距 ${spacing === 'normal' ? '自動' : spacing}`,
           lines && `約 ${lines} 行`,
         ]
           .filter(Boolean)
           .join(' · '),
         [
-          `Line height ${height} · Letter spacing ${spacing}`,
-          lines && `About ${lines} ${lines === 1 ? 'line' : 'lines'}`,
+          `Line height ${height} · Spacing ${spacing}`,
+          lines && `~${lines} ${lines === 1 ? 'line' : 'lines'}`,
         ]
           .filter(Boolean)
           .join(' · '),

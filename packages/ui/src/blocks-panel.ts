@@ -50,6 +50,7 @@ import { openBlockPreviewDialog, type BlockPreviewViewport } from './block-previ
 import type { CommandPaletteItem } from './command-palette.js'
 import { findBlockReplacementTarget, planBlockReplacement } from './block-replacement.js'
 import { openBlockReplacementChooser } from './block-replacement-chooser.js'
+import { openBlockQuickInsert, type QuickInsertState } from './block-quick-insert.js'
 import { projectBlockCopy, readBlockCopyFields, type BlockCopyDraft } from './block-copy-editor.js'
 import type { BlockPagePreviewPhase } from './block-page-preview-controls.js'
 import {
@@ -69,6 +70,8 @@ import {
 import { templateCardContent } from './template-card-summary.js'
 import { createGalleryPhotos } from './template-gallery-photos.js'
 import { galleryStyles, renderGalleryCard } from './template-gallery-card.js'
+import { catalogNeighbor, createBlockCatalogView } from './block-catalog-view.js'
+import { createBlockDiagram } from './block-diagrams.js'
 import {
   createTemplateGallerySession,
   type TemplateGallerySource,
@@ -105,6 +108,7 @@ export interface BlockDef {
   category?: string
   icon?: string
   keywords?: string[]
+  usageNote?: string
   rootTag?: string
   /** Saved component used for the template gallery without invoking either factory. */
   templateSource?: ComponentNode
@@ -154,7 +158,7 @@ export interface BlocksPanelOptions {
   onPreviewCatalogChange?: () => void
   /** Defaults to the pin scope. Pass false to keep recent inserts in this panel only. */
   blockRecentStorageKey?: string | false
-  /** Browser-tab scope for suspended batches and template gallery filters. */
+  /** Browser-tab scope for the catalog view, suspended batches and template gallery filters. */
   workspaceSessionStorageKey?: string | false
   /** 回傳指定區塊可用的管理動作；未回傳時不顯示操作入口 */
   itemActions?: (block: BlockDef) => BlockItemActions | undefined
@@ -199,12 +203,15 @@ export interface BlocksPanelHandle {
   })[]
   pinnedPreviewCommandIds?: () => readonly string[]
   previewCommand?: (id: string, trigger: HTMLElement, search?: BlockPreviewSearch) => boolean
+  canQuickInsert?: () => boolean
+  openQuickInsert?: (trigger: HTMLElement, onInserted: () => void) => boolean
   /** Dismiss the current block preview when leaving the editing surface. */
   closePreview?: () => void
   canBeginReplacement?: (id: string) => boolean
   beginReplacement?: (id: string, trigger: HTMLElement, onReplaced: () => void) => void
   /** 開啟同層插入選擇，onFinish 回報是否已插入。 */
   beginInsertAfter?: (id: string, onFinish: (inserted: boolean) => void) => void
+  pasteIntoEmptyPage?: (trigger: HTMLButtonElement, onInserted: () => void) => void
   /** An explicit position must be available and opens the chooser at the block search field. */
   beginInsertAt?: (
     target: string | BlockInsertionAnchor,
@@ -225,6 +232,7 @@ interface BlockPlacementSession extends BlockInsertionAnchor {
   name: string
   choose: boolean
   savedTarget?: true
+  compactOptions?: boolean
   watchedSelection?: string
   lastInsertedSelection?: string
   repeat: boolean
@@ -350,7 +358,7 @@ export function createBlocksPanel(
   searchHelp.className = 'sigil-block-search-help'
   searchHelp.id = 'sigil-block-search-help-' + createId()
   searchHelp.hidden = true
-  container.append(search, searchHelp)
+  container.append(searchHelp)
   const galleryCategory = createBlockCategoryFilter(container.ownerDocument, opts?.i18n)
   const catalogCategory = createBlockCategoryFilter(container.ownerDocument, opts?.i18n, {
     mode: 'catalog',
@@ -400,6 +408,14 @@ export function createBlocksPanel(
   insertImage.className = 'sigil-btn sigil-blocks-placement-image'
   insertImage.setAttribute('aria-haspopup', 'dialog')
   insertImage.hidden = true
+  const pasteText = document.createElement('button')
+  pasteText.type = 'button'
+  pasteText.className = 'sigil-btn sigil-blocks-placement-paste'
+  pasteText.setAttribute('aria-haspopup', 'dialog')
+  pasteText.hidden = true
+  const placementActions = document.createElement('div')
+  placementActions.className = 'sigil-blocks-placement-actions'
+  placementActions.append(insertImage, pasteText)
   const repeatPlacement = document.createElement('label')
   repeatPlacement.className = 'sigil-blocks-placement-repeat'
   const repeatCheckbox = document.createElement('input')
@@ -419,9 +435,10 @@ export function createBlocksPanel(
   positionControl.el.id = placementControlsId
   repeatPlacement.id = placementControlsId + '-repeat'
   insertImage.id = placementControlsId + '-image'
+  pasteText.id = placementControlsId + '-paste'
   placementToggle.setAttribute(
     'aria-controls',
-    [positionControl.el.id, repeatPlacement.id, insertImage.id].join(' '),
+    [positionControl.el.id, repeatPlacement.id, insertImage.id, pasteText.id].join(' '),
   )
   placementBar.append(placementLabel, placementToggle, cancelPlacement)
 
@@ -433,11 +450,21 @@ export function createBlocksPanel(
   const list = document.createElement('div')
   list.className = 'sigil-blocks-list'
   container.appendChild(list)
+  const insertAgain = document.createElement('button')
+  insertAgain.type = 'button'
+  insertAgain.className = 'sigil-btn sigil-block-insert-again'
 
   let firstSearchResult: { item: HTMLButtonElement; preview?: () => boolean } | undefined
   let source = blocks
   let defs = normalize(source)
   let defsById = new Map(defs.map((def) => [def.id, def]))
+  const catalogView = createBlockCatalogView(
+    search,
+    list,
+    opts?.i18n,
+    opts?.workspaceSessionStorageKey,
+  )
+  searchHelp.before(catalogView.row)
   type CatalogFilter = TemplateGallerySource
   type BrowseFilter = CatalogFilter | 'gallery'
   let filterMode: BrowseFilter = 'all'
@@ -597,6 +624,7 @@ export function createBlocksPanel(
   let localeRefreshPending = false
   let destroyed = false
   let previewDialog: ReturnType<typeof openBlockPreviewDialog> | undefined
+  let quickInsert: ReturnType<typeof openBlockQuickInsert> | undefined
   let replacementChooser: ReturnType<typeof openBlockReplacementChooser> | undefined
   let batchDialog: ReturnType<typeof openBlockBatchDialog> | undefined
   let savedBatchesDialog: ReturnType<typeof openSavedBlockBatches> | undefined
@@ -915,6 +943,11 @@ export function createBlocksPanel(
       placementText[position],
     ).replace('{name}', () => name)
   }
+  function canPasteText(current: BlockPlacementSession): boolean {
+    if (!current.choose || !engine.insertChildren) return false
+    const point = insertionPoint(current)
+    return !!point && acceptsFlowComponents(point.parent, opts?.richText, opts?.registry)
+  }
   function refreshPlacementLabel(): void {
     if (!placement) return
     const { name, position } = placement
@@ -980,6 +1013,16 @@ export function createBlocksPanel(
         !info?.positions.includes(position) ||
         !opts?.imageInsertion?.canPlaceAt(placement.id, position)
     }
+    pasteText.hidden = !placement.choose || !engine.insertChildren
+    if (!pasteText.hidden) {
+      pasteText.textContent = uiText(
+        opts?.i18n,
+        'blocks.paste_text_here',
+        english ? 'Paste text here' : '在此貼上文字',
+      )
+      pasteText.disabled = !canPasteText(placement)
+    }
+    syncInsertAgain()
   }
 
   function updateSearchDescription() {
@@ -998,6 +1041,7 @@ export function createBlocksPanel(
     insertDrag?.cancel()
     if (current.savedTarget) opts?.previewSavedInsertion?.(null, keepScroll)
     placementBar.remove()
+    insertAgain.remove()
     updateSearchDescription()
     setPlacementError()
     previewDialog?.refreshPlacement?.()
@@ -1023,7 +1067,8 @@ export function createBlocksPanel(
 
   function refreshPlacementToggle() {
     placementToggle.hidden =
-      !placement?.choose || (!placement.savedTarget && filterMode !== 'gallery')
+      !placement?.choose ||
+      (!placement.savedTarget && !placement.compactOptions && filterMode !== 'gallery')
   }
 
   function onPlacementKeydown(event: KeyboardEvent): void {
@@ -1095,6 +1140,7 @@ export function createBlocksPanel(
     const anchor = point.anchor
     state.name =
       anchor.name?.trim() || (anchor.shortcode ? `shortcode:${anchor.shortcode.name}` : anchor.type)
+    state.compactOptions = !!initialPosition && !!repeatedBlock(state)
     placementToggle.setAttribute('aria-expanded', 'false')
     mountPlacement(state)
     if (choose && !initialPosition)
@@ -1121,15 +1167,16 @@ export function createBlocksPanel(
     })
     if (choose) {
       placementBar.insertBefore(positionControl.el, cancelPlacement)
-      placementBar.append(repeatPlacement, insertImage)
+      placementBar.append(repeatPlacement, placementActions)
     } else {
       positionControl.el.remove()
       repeatPlacement.remove()
-      insertImage.remove()
+      placementActions.remove()
     }
     repeatCheckbox.checked = state.repeat
     refreshPlacementLabel()
     container.insertBefore(placementBar, filterRow)
+    if (insertAgain.isConnected) list.scrollTop = 0
     updateSearchDescription()
   }
 
@@ -1149,6 +1196,18 @@ export function createBlocksPanel(
     opts?.imageInsertion?.openAt(current.id, current.position, () => {
       if (placement === current) finishPlacement(takePlacement(true), true)
     })
+  })
+  pasteText.addEventListener('click', () => {
+    if (!placement || !canPasteText(placement) || pasteText.closest('[hidden],[inert]')) return
+    void openBatch({ pasteFrom: pasteText })
+  })
+  insertAgain.addEventListener('click', () => {
+    const origin = placement
+    const def = repeatedBlock()
+    if (!origin || !def || !insertAgain.isConnected || insertAgain.closest('[hidden],[inert]'))
+      return
+    if (insertBlock(def) && placement?.onFinish === origin.onFinish && insertAgain.isConnected)
+      insertAgain.focus()
   })
   repeatCheckbox.addEventListener('change', () => {
     if (placement?.choose) placement = { ...placement, repeat: repeatCheckbox.checked }
@@ -1209,6 +1268,7 @@ export function createBlocksPanel(
   function refreshRecent(insertedId?: string): void {
     if (destroyed) return
     batchDialog?.refreshSources()
+    syncInsertAgain()
     if (filterMode === 'gallery') {
       refreshGalleryRecents()
       return
@@ -1289,6 +1349,39 @@ export function createBlocksPanel(
       if (def) result.push(def)
     }
     return result
+  }
+
+  function repeatedBlock(current = placement): BlockDef | undefined {
+    if (destroyed || !current?.choose || filterMode !== 'all' || search.value.trim()) return
+    const def = recentDefinitions()[0]
+    if (!def || !matchesCatalogScope(def, catalogCategory.select.value)) return
+    const point = insertionPoint(current)
+    if (!point) return
+    const path = findComponentPath(engine.getTree(), point.parent.id)
+    if (!path.length || path.some((node) => node.locked || isDataTableBlock(node))) return
+    const sample = def.templateSource ?? { tagName: def.rootTag }
+    if (nestedBlockPlacementIssue(path, sample) || !canPlaceListChild(point.parent, sample)) return
+    return def
+  }
+
+  function syncInsertAgain(): void {
+    const def = repeatedBlock()
+    if (!def) {
+      const restore = container.ownerDocument.activeElement === insertAgain
+      insertAgain.remove()
+      if (restore && !destroyed) search.focus({ preventScroll: true })
+      return
+    }
+    const locale =
+      (opts?.i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ??
+      container.ownerDocument.documentElement.lang
+    const label = uiText(
+      opts?.i18n,
+      'blocks.insert_again',
+      /^en(?:-|$)/i.test(locale) ? 'Insert {name} again' : '再次插入「{name}」',
+    ).replace('{name}', () => def.label)
+    if (insertAgain.textContent !== label) insertAgain.textContent = label
+    if (list.firstElementChild !== insertAgain) list.prepend(insertAgain)
   }
 
   function matchRecent(available: BlockDef[], filter: string): BlockDef[] {
@@ -1698,23 +1791,32 @@ export function createBlocksPanel(
   }
 
   async function openBatch(
-    fromPreview?: {
-      target: ReturnType<typeof createLibraryPlacementTarget>
-      position?: BlockPlacementPosition
-      commandTrigger?: HTMLElement
-      pageMode: BlockBatchDraft['pageMode']
-    } & BlockPreviewViewport,
+    source?:
+      | { pasteFrom: HTMLButtonElement; emptyPage?: { onInserted(): void } }
+      | ({
+          target: ReturnType<typeof createLibraryPlacementTarget>
+          position?: BlockPlacementPosition
+          commandTrigger?: HTMLElement
+          pageMode: BlockBatchDraft['pageMode']
+        } & BlockPreviewViewport),
     requestedId?: string | null,
   ) {
+    const fromPreview = source && 'target' in source ? source : undefined
+    const pasteRequest = source && 'pasteFrom' in source ? source : undefined
+    const pasteFrom = pasteRequest?.pasteFrom
+    const emptyPage = pasteRequest?.emptyPage
     syncBatchRoot()
-    const entry =
-      requestedId === undefined ? batchDrafts[0] : batchDrafts.find(({ id }) => id === requestedId)
+    const entry = pasteFrom
+      ? undefined
+      : requestedId === undefined
+        ? batchDrafts[0]
+        : batchDrafts.find(({ id }) => id === requestedId)
     if (typeof requestedId === 'string' && !entry) return
     const draftId = entry?.id ?? createId()
     const saved = entry?.draft
     const mount = opts?.previewMount ?? container
-    const trigger = fromPreview?.commandTrigger ?? batchButton
-    const surface = fromPreview?.commandTrigger ? mount : container
+    const trigger = pasteFrom ?? fromPreview?.commandTrigger ?? batchButton
+    const surface = fromPreview?.commandTrigger || emptyPage ? mount : container
     const canOpen = () =>
       !destroyed &&
       !!engine.insertChildren &&
@@ -1728,7 +1830,16 @@ export function createBlocksPanel(
       !surface.closest('[hidden],[inert]')
     if (!canOpen()) return
     const origin = placement
-    const rootId = engine.getTree().id
+    const root = engine.getTree()
+    const rootId = root.id
+    if (
+      emptyPage &&
+      (origin ||
+        root.children?.length ||
+        root.content?.trim() ||
+        !acceptsFlowComponents(root, opts?.richText, opts?.registry))
+    )
+      return
     let readInline: ReadPastedInline | undefined
     if (
       saved?.picked.some((def) => {
@@ -1798,7 +1909,7 @@ export function createBlocksPanel(
     const rootOnly = resumePlacement?.rootOnly && resumePlacement.id === rootId
     const libraryTarget = fromPreview
       ? fromPreview.target
-      : rootOnly
+      : rootOnly || pasteFrom
         ? undefined
         : createLibraryPlacementTarget(resumePlacement)
     const pasted = new WeakSet<BlockDef>()
@@ -1833,7 +1944,10 @@ export function createBlocksPanel(
       } else if (libraryTarget) {
         const info = libraryTarget.context()
         if (info) point = chosenInsertionPoint(info, position)
-      } else if (position === 'first' || position === 'last') {
+      } else if (
+        (position === 'first' || position === 'last') &&
+        (!emptyPage || acceptsFlowComponents(tree, opts?.richText, opts?.registry))
+      ) {
         point = {
           parent: tree,
           anchor: tree,
@@ -1950,6 +2064,14 @@ export function createBlocksPanel(
           opts?.onInsertedBatch?.(prepared.map((node) => node.id))
         )
           return
+        if (
+          emptyPage &&
+          inserted &&
+          selectionAfterInsert === inserted.id &&
+          engine.getSelection() === inserted.id &&
+          engine.getTree().id === rootId
+        )
+          emptyPage.onInserted()
         notifyInsertedSelection(inserted)
       })
       return true
@@ -1971,6 +2093,7 @@ export function createBlocksPanel(
       canvasFrame: iframe,
       query: search.value,
       draft,
+      startWithText: !!pasteFrom,
       categoryScope: fromGallery
         ? {
             mode: 'template-batch',
@@ -2156,6 +2279,128 @@ export function createBlocksPanel(
     })
   }
 
+  function quickTarget() {
+    if (
+      quickInsert ||
+      previewDialog ||
+      batchDialog ||
+      replacementChooser ||
+      placement ||
+      !defs.length
+    )
+      return
+    const root = engine.getTree()
+    const mount = opts?.previewMount ?? container
+    if (destroyed || !mount.isConnected || mount.closest('[hidden],[inert]') || root.locked) return
+    const selected = engine.getSelection()
+    const info = blockPlacementContext(root, selected ?? root.id, opts?.richText, opts?.registry)
+    if (info?.positions.length) return { root, mount, selected, info }
+  }
+
+  function openQuickInsert(
+    trigger: HTMLElement,
+    onInserted: () => void,
+    resume?: QuickInsertState,
+  ): boolean {
+    const target = quickTarget()
+    if (!target || !trigger.isConnected) return false
+    const { root, mount, selected, info } = target
+    const state: QuickInsertState = resume ?? {
+      source: 'all',
+      query: '',
+      position: defaultBlockPlacement(info),
+    }
+    const current = () =>
+      !destroyed &&
+      !placement &&
+      mount.isConnected &&
+      !mount.closest('[hidden],[inert]') &&
+      engine.getTree() === root &&
+      engine.getSelection() === selected
+    let applying = false
+    let stop = () => {}
+    const dialog = openBlockQuickInsert({
+      mount,
+      trigger,
+      state,
+      i18n: opts?.i18n,
+      frame: iframe,
+      target: selectionPathLabel(info.anchor, info.anchor === root, opts?.i18n, opts?.richText),
+      targetId: selected,
+      positions: info.positions,
+      definitions: defs,
+      defaultCategory,
+      results: catalogResults,
+      describe(def) {
+        return describeBatchBlock(def) ?? def.usageNote ?? def.category ?? defaultCategory()
+      },
+      previewButton,
+      preview(def, results) {
+        if (!current() || !blockAvailable(def, mount)) return
+        const opened = openPreview(def, trigger, results, {
+          command: {
+            id: selected,
+            position: state.position,
+            onInserted,
+            onReturn(id) {
+              if (current())
+                openQuickInsert(trigger, onInserted, {
+                  ...state,
+                  activeId: id.slice(previewCommandPrefix.length),
+                })
+            },
+          },
+        })
+        if (!opened && current()) openQuickInsert(trigger, onInserted, state)
+      },
+      insert(def) {
+        if (applying || quickInsert !== dialog) return
+        applying = true
+        try {
+          setPlacementError()
+          let inserted = false
+          try {
+            inserted = insertBlock(
+              def,
+              {
+                surface: mount,
+                available: () => quickInsert === dialog && current(),
+                point: () => chosenInsertionPoint(info, state.position),
+              },
+              state.position,
+            )
+          } catch {
+            return uiText(opts?.i18n, 'blocks.quick_failed', '無法插入這個區塊，請選擇其他區塊。')
+          }
+          if (inserted) {
+            dialog.close(false)
+            onInserted()
+            return
+          }
+          if (placementError) {
+            const message = placementErrorMessage(placementError)
+            setPlacementError()
+            return message
+          }
+          return uiText(opts?.i18n, 'blocks.placement_unavailable', '目前位置無法插入區塊。')
+        } finally {
+          applying = false
+          if (!current()) dialog.close(false)
+        }
+      },
+      onClose() {
+        stop()
+        quickInsert = undefined
+      },
+    })
+    quickInsert = dialog
+    stop = engine.subscribe(() => {
+      if (!applying && !current()) dialog.close()
+    })
+    if (!current()) dialog.close()
+    return quickInsert === dialog
+  }
+
   function commandPreviewTarget() {
     const root = engine.getTree()
     const id = engine.getSelection()
@@ -2179,7 +2424,9 @@ export function createBlocksPanel(
           label: preview.replace('{name}', () => def.label),
           description: describeBatchBlock(def) ?? def.category ?? defaultCategory(),
           keywords: [...(def.keywords ?? []), def.category ?? '', 'block', '區塊'],
-          ...(def.templateSource && { searchableContent: summaryFor(def.templateSource).terms }),
+          ...(def.templateSource && {
+            searchableContent: [def.usageNote ?? '', ...summaryFor(def.templateSource).terms],
+          }),
           searchOnly: true,
           pinnable: false,
         },
@@ -2262,6 +2509,8 @@ export function createBlocksPanel(
       replacement?: ReplacementChoice
       command?: {
         id: string | null
+        position?: BlockPlacementPosition
+        onInserted?: () => void
         pinnedQuery?: string
         onReturn?: BlockPreviewSearch['onReturn']
       }
@@ -2296,9 +2545,13 @@ export function createBlocksPanel(
           id: item.id,
           label: item.label,
           category: item.category,
+          rootTag: item.templateSource ? undefined : item.rootTag,
+          icon: item.icon,
+          keywords: item.keywords,
           preview: item.preview,
           template: !!item.templateSource,
           editableCopy: !!item.createFromTemplate,
+          usageNote: item.usageNote,
           description: identity && (() => describeGalleryIdentity(identity)?.text),
         },
       ]
@@ -2365,7 +2618,8 @@ export function createBlocksPanel(
     const previewPlacement =
       !fromReplacement && (origin?.choose || libraryTarget)
         ? {
-            position: origin?.position ?? commandPosition ?? ('last' as const),
+            position:
+              origin?.position ?? fromCommand?.position ?? commandPosition ?? ('last' as const),
             initialTargetChosen: !!fromCommand,
             relativeToTarget: origin?.savedTarget,
             ...(libraryTarget && {
@@ -2579,6 +2833,10 @@ export function createBlocksPanel(
           return
         }
         if (fromCommand) {
+          if (inserted && !destroyed && fromCommand.onInserted) {
+            fromCommand.onInserted()
+            return
+          }
           if (!destroyed && trigger.isConnected && !trigger.closest('[hidden],[inert]'))
             trigger.focus({ preventScroll: true })
           return
@@ -2616,6 +2874,8 @@ export function createBlocksPanel(
 
   function rememberFocus(): (() => void) | undefined {
     const active = container.ownerDocument.activeElement
+    if (active === insertAgain)
+      return () => (insertAgain.isConnected ? insertAgain : search).focus({ preventScroll: true })
     if (!(active instanceof HTMLButtonElement) || !list.contains(active)) return
     const row = active.closest<HTMLElement>('.sigil-block-row')
     if (!row) return
@@ -2722,6 +2982,7 @@ export function createBlocksPanel(
     }
     const activeMode = inGallery ? galleryMode : filterMode
     const hasTemplates = defs.some((def) => def.templateSource)
+    const cards = catalogView.refresh(defs, filterMode === 'all' && defs.length > 0)
     list.toggleAttribute('data-gallery', inGallery)
     refreshPlacementToggle()
     galleryFilter.hidden = !inGallery && !hasTemplates
@@ -2856,7 +3117,8 @@ export function createBlocksPanel(
         )
         row.appendChild(item)
 
-        if (def.icon && !inGallery) {
+        if (cards) item.append(createBlockDiagram(container.ownerDocument, def))
+        else if (def.icon && !inGallery) {
           const icon = document.createElement('span')
           icon.className = 'sigil-block-icon'
           icon.textContent = def.icon
@@ -2880,6 +3142,7 @@ export function createBlocksPanel(
               identity: describeGalleryIdentity(galleryIdentity(def)),
               queryTerms: galleryQueryTerms,
               content: terms,
+              usageNote: def.usageNote,
             },
           )
         } else if (filterMode === 'recent' || filterMode === 'pinned') {
@@ -3282,6 +3545,7 @@ export function createBlocksPanel(
         : uiText(opts?.i18n, 'blocks.search_focus_first', '按 Enter 前往第一筆')
     }
     updateSearchDescription()
+    syncInsertAgain()
     if (top !== null) list.scrollTop = top
     restoreFocus?.()
     if (hadMoreFocus)
@@ -3354,6 +3618,7 @@ export function createBlocksPanel(
   }
 
   function refreshLocale(): void {
+    quickInsert?.close()
     if (destroyed) return
     refreshPlacementLabel()
     if (pendingActions.size) {
@@ -3376,6 +3641,21 @@ export function createBlocksPanel(
   gallerySort.addEventListener('change', resetBrowseResults)
   catalogCategory.select.addEventListener('change', resetBrowseResults)
   search.addEventListener('input', resetBrowseResults)
+  const itemSelector = '.sigil-block-item, .sigil-block-insert-again'
+  function switchCatalogView() {
+    if (destroyed || filterMode !== 'all') return
+    const items = Array.from(list.querySelectorAll<HTMLButtonElement>(itemSelector))
+    const anchor = list.scrollTop ? resumeResult(items) : undefined
+    const offset = anchor?.getBoundingClientRect().top
+    catalogView.switchView()
+    browsePositions.delete('all')
+    renderList(search.value, 0)
+    if (anchor && offset !== undefined) {
+      const next = list.querySelectorAll<HTMLButtonElement>(itemSelector)[items.indexOf(anchor)]
+      if (next) list.scrollTop += next.getBoundingClientRect().top - offset
+    }
+  }
+  catalogView.toggle.addEventListener('click', switchCatalogView)
   function resumeResult(items: readonly HTMLButtonElement[]) {
     if (!list.scrollTop) return items[0]
     const top = list.getBoundingClientRect().top + list.clientTop
@@ -3409,18 +3689,32 @@ export function createBlocksPanel(
       if (!event.repeat && !result.preview?.()) result.item.focus()
       return
     }
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
     const activeMode = filterMode === 'gallery' ? galleryMode : filterMode
     const fromControls =
       target === search ||
+      target === catalogView.toggle ||
       (target === pinFilter && activeMode === 'pinned') ||
       (target === recentFilter && activeMode === 'recent') ||
       (target === galleryFilter && filterMode === 'gallery')
-    if (!fromControls && !(target instanceof HTMLElement && target.matches('.sigil-block-item')))
+    const inCards = !fromControls && list.hasAttribute('data-cards')
+    if (
+      event.key !== 'ArrowDown' &&
+      event.key !== 'ArrowUp' &&
+      !(inCards && ['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key))
+    )
       return
-    const items = Array.from(list.querySelectorAll<HTMLButtonElement>('.sigil-block-item'))
+    if (!fromControls && !(target instanceof HTMLElement && target.matches(itemSelector))) return
+    const items = Array.from(list.querySelectorAll<HTMLButtonElement>(itemSelector))
     if (!items.length && target !== recentFilter) return
     const index = items.indexOf(target as HTMLButtonElement)
+    if (inCards && index >= 0) {
+      const next = catalogNeighbor(items, index, event.key)
+      event.preventDefault()
+      event.stopPropagation()
+      if (next) next.focus()
+      else if (event.key === 'ArrowUp') search.focus()
+      return
+    }
     if (
       event.key === 'ArrowDown' &&
       index >= 0 &&
@@ -3738,6 +4032,8 @@ export function createBlocksPanel(
   renderList('', null)
   return {
     previewCommands,
+    canQuickInsert: () => !!quickTarget(),
+    openQuickInsert,
     savedInsertionCommands,
     pinnedPreviewCommandIds() {
       if (!commandPreviewTarget()) return []
@@ -3767,6 +4063,7 @@ export function createBlocksPanel(
       galleryStyle?.remove()
       placementStyle.remove()
       fileMenuMedia?.removeEventListener('change', refreshTemplateFileActions)
+      quickInsert?.close(false)
       previewDialog?.close()
       pinOrderDialog?.close(false)
       savedBatchesDialog?.close(false)
@@ -3776,6 +4073,7 @@ export function createBlocksPanel(
       takePlacement()
       container.removeEventListener('keydown', onPlacementKeydown)
       container.removeEventListener('keydown', navigateResults)
+      catalogView.toggle.removeEventListener('click', switchCatalogView)
       pins.destroy()
       recent.destroy()
       templateRecent.destroy()
@@ -3789,6 +4087,7 @@ export function createBlocksPanel(
       status.replaceChildren()
     },
     reload(next?: BlocksInput) {
+      quickInsert?.close()
       summaries = new WeakMap()
       galleryIdentities = undefined
       if (next !== undefined) {
@@ -3872,6 +4171,7 @@ export function createBlocksPanel(
       return true
     },
     closePreview() {
+      quickInsert?.close(false)
       previewDialog?.close()
       replacementChooser?.close(false)
       batchDialog?.close(false)
@@ -3879,6 +4179,9 @@ export function createBlocksPanel(
     canBeginReplacement,
     beginReplacement,
     beginInsertAfter: (id, done) => beginPlacement(id, done, false),
+    pasteIntoEmptyPage(trigger, onInserted) {
+      void openBatch({ pasteFrom: trigger, emptyPage: { onInserted } })
+    },
     beginInsertAt(target, done, position) {
       if (typeof target === 'string') beginPlacement(target, done, true, position)
       else beginPlacement(target.id, done, true, target.position, target)

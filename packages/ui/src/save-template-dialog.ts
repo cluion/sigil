@@ -18,6 +18,7 @@ import { attribute } from './link-destination.js'
 import type { SiblingBatch } from './sibling-transfer.js'
 import { createTemplateComparison } from './template-comparison.js'
 import type { TemplateLibraryController, TemplateSaveResult } from './template-library.js'
+import { createTemplateUsageNoteField, isTemplateUsageNote } from './template-usage-note.js'
 
 export interface SaveTemplateDialogOptions {
   mount: HTMLElement
@@ -55,6 +56,11 @@ const labels = {
   one: ['1 個元件', '1 component'],
   name: ['範本名稱', 'Template name'],
   category: ['分類（選填）', 'Category (optional)'],
+  usage_note: ['使用備註（選填）', 'Usage note (optional)'],
+  invalid_usage_note: [
+    '請縮短備註或移除特殊控制字元。',
+    'Shorten the note or remove control characters.',
+  ],
   save: ['儲存範本', 'Save template'],
   mode: ['儲存方式', 'Save mode'],
   create_mode: ['新增範本', 'New template'],
@@ -99,8 +105,8 @@ const labels = {
     'Saved “{name}”. Reload the block library to see it.',
   ],
   failed: [
-    '範本儲存失敗。名稱與分類已保留，請再試一次。',
-    'Could not save the template. The name and category are still here. Try again.',
+    '範本儲存失敗。已輸入的資料會保留，請再試一次。',
+    'Could not save the template. Your input is still here. Try again.',
   ],
   required: ['請輸入範本名稱。', 'Enter a template name.'],
   stale: [
@@ -141,11 +147,12 @@ const css = `
 .sigil-template-mode label:has(:checked) {border-color:var(--tpl-accent);font-weight:600;}
 .sigil-template-mode input {flex:none;margin:0;accent-color:var(--tpl-accent);}
 .sigil-template-update-note {margin:0;color:var(--tpl-muted);}
-.sigil-save-template-dialog :is(input:not([type=radio]),select,button) {box-sizing:border-box;min-inline-size:0;min-block-size:44px;border:1px solid var(--tpl-border);
+.sigil-save-template-dialog :is(input:not([type=radio]),textarea,select,button) {box-sizing:border-box;min-inline-size:0;min-block-size:44px;border:1px solid var(--tpl-border);
   border-radius:6px;background:var(--tpl-paper);color:inherit;font:inherit;font-weight:400;padding:5px 9px;}
-.sigil-template-fields :is(input,select) {width:100%;font-size:1rem;}
+.sigil-template-fields :is(input,textarea,select) {width:100%;font-size:1rem;}
+.sigil-template-fields textarea {resize:vertical;}
 .sigil-template-fields select {block-size:44px;}
-.sigil-save-template-dialog :is(input,select,button):focus-visible {outline:2px solid var(--sigil-color-focus,var(--tpl-accent));outline-offset:1px;}
+.sigil-save-template-dialog :is(input,textarea,select,button):focus-visible {outline:2px solid var(--sigil-color-focus,var(--tpl-accent));outline-offset:1px;}
 .sigil-save-template-dialog [role=status] {margin:0;overflow-wrap:anywhere;}
 .sigil-save-template-dialog [role=status]:empty {display:none;}
 .sigil-save-template-dialog footer {display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:10px 16px;border-top:1px solid var(--tpl-line);}
@@ -292,7 +299,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   let selected: TemplateDef | undefined
   let listRequest = 0
   let stale = false
-  let error: 'failed' | 'required' | 'update_failed' | undefined
+  let error: 'failed' | 'required' | 'invalid_usage_note' | 'update_failed' | undefined
   let savedName = ''
   let composing = false
   let imeTimer: number | undefined
@@ -352,6 +359,8 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
   name.input.required = true
   name.input.value = originalName
   const category = field()
+  const usageNote = createTemplateUsageNoteField(doc)
+  fields.append(usageNote.label)
   const layoutField = doc.createElement('div')
   layoutField.className = 'sigil-template-fields sigil-template-layout'
   const layoutLabel = doc.createElement('label')
@@ -425,6 +434,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     title.textContent = t(templateGroup ? 'group_title' : 'title')
     name.caption.textContent = t('name')
     category.caption.textContent = t('category')
+    usageNote.caption.textContent = t('usage_note')
     sourceLabel.textContent = t(templateGroup ? 'group_source' : 'source')
     if (included)
       included.textContent = t(
@@ -471,11 +481,18 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
       updating && editing && !stale ? selected : undefined,
       !updating && editing && !stale,
     )
-    name.input.readOnly = category.input.readOnly = !editing || stale
+    name.input.readOnly = category.input.readOnly = usageNote.input.readOnly = !editing || stale
     const invalid = error === 'required' && editing && !stale
     name.input.setAttribute('aria-invalid', String(invalid))
     if (invalid) name.input.setAttribute('aria-describedby', status.id)
     else name.input.removeAttribute('aria-describedby')
+    if (error === 'invalid_usage_note' && editing && !stale) {
+      usageNote.input.setAttribute('aria-invalid', 'true')
+      usageNote.input.setAttribute('aria-describedby', status.id)
+    } else {
+      usageNote.input.removeAttribute('aria-invalid')
+      usageNote.input.removeAttribute('aria-describedby')
+    }
     save.hidden = !beforeSave
     save.disabled = !editing || stale || (updating && !selected)
     save.textContent = t(updating ? 'update' : 'save')
@@ -601,6 +618,13 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
       return
     }
     const group = category.input.value.trim()
+    const note = usageNote.input.value.trim()
+    if (!target && !isTemplateUsageNote(note)) {
+      error = 'invalid_usage_note'
+      render()
+      usageNote.input.focus()
+      return
+    }
     phase = 'saving'
     error = undefined
     savedName = label
@@ -621,6 +645,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
             id: templateId,
             label,
             ...(group ? { category: group } : {}),
+            ...(note && { usageNote: note }),
             node: snapshot,
           })
     } catch {
@@ -745,7 +770,7 @@ export function openSaveTemplateDialog(opts: SaveTemplateDialogOptions): {
     },
     { signal },
   )
-  name.input.addEventListener(
+  fields.addEventListener(
     'input',
     () => {
       if (error) {

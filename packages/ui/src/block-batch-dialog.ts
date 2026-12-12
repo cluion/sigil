@@ -33,7 +33,9 @@ import {
 } from './block-target-picker.js'
 import type { BlockInsertionAnchor, BlockPlacementPosition } from './block-placement.js'
 import type { BlockDef } from './blocks-panel.js'
+import { createBlockTextFileInput } from './block-text-file.js'
 import {
+  detectPastedSpreadsheetFormat,
   formatPastedText,
   isOrderedListStart,
   orderedListStartRange,
@@ -101,6 +103,8 @@ const labels = {
   preview_title: ['預覽所選區塊', 'Preview selected blocks'],
   preview_draft: ['預覽修改', 'Preview draft'],
   hide_draft: ['收起預覽', 'Hide preview'],
+  preview_text: ['預覽文字', 'Preview text'],
+  return_to_text: ['回到文字', 'Back to text'],
   paste: ['貼上文字', 'Paste text'],
   paste_body: ['要加入的文字', 'Text to add'],
   paste_hint: ['段落之間留一個空白行。', 'Separate paragraphs with a blank line.'],
@@ -109,9 +113,16 @@ const labels = {
   paste_tsv_format: ['試算表（TSV）', 'Spreadsheet (TSV)'],
   paste_csv_format: ['CSV（逗號）', 'CSV (comma-separated)'],
   paste_spreadsheet_source: ['試算表資料', 'Spreadsheet data'],
-  paste_spreadsheet_hint: [
-    '貼上從試算表複製的儲存格，第一列須為欄標題。',
-    'Paste cells copied from your spreadsheet with column headers in the first row.',
+  paste_spreadsheet_hint: ['第一列會用作欄標題。', 'The first row will provide column headings.'],
+  paste_spreadsheet_headers: ['使用第一列作為欄標題', 'Use first row as column headings'],
+  paste_spreadsheet_generated: [
+    '將保留所有資料列，並產生欄名。',
+    'All data rows will be kept and given column headings.',
+  ],
+  paste_spreadsheet_column: ['欄 {column}', 'Column {column}'],
+  paste_spreadsheet_detected: [
+    '已辨識 {format} 試算表資料。',
+    'Detected {format} spreadsheet data.',
   ],
   paste_spreadsheet_locate: ['前往錯誤行', 'Go to line'],
   paste_markdown: ['辨識 Markdown 格式', 'Recognize Markdown formatting'],
@@ -331,6 +342,15 @@ ${blockCopyEditorStyles}
   overflow:visible;--sigil-block-preview-height:clamp(120px,28dvh,245px);
 }
 .sigil-block-batch-editor .sigil-block-batch-preview small:empty {display:none;}
+@media (max-width:480px) {
+  .sigil-block-batch-dialog[data-paste-preview] .sigil-block-batch-editor {
+    grid-template-rows:minmax(0,1fr);
+  }
+  .sigil-block-batch-dialog[data-paste-preview] .sigil-block-batch-text {display:none;}
+  .sigil-block-batch-dialog[data-paste-preview] .sigil-block-batch-preview {
+    --sigil-block-preview-height:clamp(140px,calc(100dvh - 300px),380px);
+  }
+}
 @media (min-width:850px) {
   .sigil-block-batch-dialog[data-draft-preview] {inline-size:min(64rem,calc(100% - 24px));}
   .sigil-block-batch-dialog[data-draft-preview] .sigil-block-batch-editor {
@@ -427,6 +447,21 @@ ${blockCopyEditorStyles}
   background:transparent;color:inherit;font:inherit;
 }
 .sigil-block-batch-text textarea {min-block-size:6rem;resize:vertical;}
+.sigil-block-batch-text[data-file-drag] textarea {
+  outline:2px dashed var(--sigil-color-accent,#4338ca);outline-offset:-3px;
+}
+.sigil-block-batch-text-file:not([hidden]),.sigil-block-batch-text-file-actions:not([hidden]) {
+  display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px;min-inline-size:0;
+}
+.sigil-block-batch-text-file button {min-block-size:44px;}
+.sigil-block-batch-text-file :is(span,p) {
+  color:var(--sigil-color-muted,#475569);font-size:.875em;overflow-wrap:anywhere;
+}
+.sigil-block-batch-text-file p {flex-basis:100%;}
+.sigil-block-batch-text-file p:empty {display:none;}
+.sigil-block-batch-text-file p[data-error] {color:var(--sigil-color-danger,#b91c1c);}
+.sigil-theme-dark .sigil-block-batch-text-file :is(span,p) {color:var(--sigil-color-muted,#cbd5e1);}
+.sigil-theme-dark .sigil-block-batch-text-file p[data-error] {color:#fda4af;}
 .sigil-block-batch-text .sigil-block-batch-spreadsheet-source {
   font-family:var(--sigil-font-mono,ui-monospace,monospace);white-space:pre;tab-size:4;
 }
@@ -434,11 +469,11 @@ ${blockCopyEditorStyles}
   justify-self:start;min-block-size:44px;max-inline-size:100%;
 }
 .sigil-block-batch-text-format :is(select,input) {min-block-size:36px;padding:4px 6px;}
-.sigil-block-batch-markdown-choice {
+.sigil-block-batch-markdown-choice,.sigil-block-batch-spreadsheet-headers {
   display:flex;align-items:center;gap:8px;min-block-size:44px;
 }
-.sigil-block-batch-markdown-help {font-size:.875em;color:var(--sigil-color-muted,#475569);}
-.sigil-block-batch-dialog.sigil-theme-dark .sigil-block-batch-markdown-help {color:var(--sigil-color-muted,#cbd5e1);}
+.sigil-block-batch-text :is(.sigil-block-batch-markdown-help,.sigil-block-batch-format-notice) {font-size:.875em;color:var(--sigil-color-muted,#475569);}
+.sigil-block-batch-dialog.sigil-theme-dark .sigil-block-batch-text :is(.sigil-block-batch-markdown-help,.sigil-block-batch-format-notice) {color:var(--sigil-color-muted,#cbd5e1);}
 .sigil-block-batch-text-format-error {color:var(--sigil-color-danger,#b91c1c);}
 .sigil-theme-dark .sigil-block-batch-text-format-error {color:#fda4af;}
 @media (pointer:coarse),(max-width:480px) {
@@ -547,6 +582,7 @@ export function openBlockBatchDialog(options: {
   canvasFrame?: HTMLIFrameElement
   query: string
   draft?: BlockBatchDraft
+  startWithText?: boolean
   catalogSource?: {
     initial: BlockBatchCatalogSource
     has(source: 'pinned' | 'recent'): boolean
@@ -611,6 +647,7 @@ export function openBlockBatchDialog(options: {
   const doc = mount.ownerDocument
   const touch = doc.defaultView?.matchMedia('(pointer:coarse), (max-width:480px)').matches
   const compactPreview = doc.defaultView?.matchMedia('(max-width:480px) and (max-height:700px)')
+  const compactPaste = doc.defaultView?.matchMedia('(max-width:480px)')
   const locale =
     (i18n as Partial<ReactiveI18n> | undefined)?.getLocale?.() ?? doc.documentElement.lang
   const language = /^en(?:-|$)/i.test(locale) ? 1 : 0
@@ -765,6 +802,15 @@ export function openBlockBatchDialog(options: {
     sourceFormat.append(option)
   }
   sourceFormatLabel.append(text('paste_format'), sourceFormat)
+  const formatNotice = doc.createElement('p')
+  formatNotice.className = 'sigil-block-batch-format-notice'
+  formatNotice.setAttribute('aria-live', 'polite')
+  const headersLabel = doc.createElement('label')
+  headersLabel.className = 'sigil-block-batch-spreadsheet-headers'
+  const firstRowHeaders = doc.createElement('input')
+  firstRowHeaders.type = 'checkbox'
+  firstRowHeaders.checked = true
+  headersLabel.append(firstRowHeaders, text('paste_spreadsheet_headers'))
   const textFormat = doc.createElement('div')
   textFormat.className = 'sigil-block-batch-text-format'
   const formatLabel = doc.createElement('label')
@@ -820,11 +866,13 @@ export function openBlockBatchDialog(options: {
   pasteMarkdownChoice.append(pasteMarkdown, markdownCaption)
   pasteBody.append(
     sourceFormatLabel,
+    formatNotice,
     textFormat,
     startError,
     pasteLabel,
     tableError,
     locateLine,
+    headersLabel,
     pasteHint,
     pasteMarkdownChoice,
     markdownHelp,
@@ -877,7 +925,11 @@ export function openBlockBatchDialog(options: {
   let failed = ''
   let applying = false
   let closed = false
-  let draftingText = false
+  let directPaste = options.startWithText === true
+  let draftingText = directPaste
+  let pastedClipboardTypes: readonly string[] | undefined
+  let detectedFormat: SpreadsheetFormat | undefined
+  let manuallyChoseFormat = false
   let pickingTarget = false
   let editingText:
     | {
@@ -885,6 +937,7 @@ export function openBlockBatchDialog(options: {
         originalPaste: string
         originalMarkdown: boolean
         originalFormat: string
+        originalFirstRowHeaders: boolean
         table: boolean
       }
     | undefined
@@ -911,6 +964,23 @@ export function openBlockBatchDialog(options: {
   let draftPreview: ReturnType<typeof createBlockBatchPreview>
   let draftPreviewOpen = false
   let draftFrame: number | undefined
+  const textFileInput = createBlockTextFileInput({
+    target: pasteBody,
+    i18n,
+    id: title.id,
+    available: () => draftingText && !closed,
+    hasDraft: () => pasteInput.value.length > 0,
+    onImport({ source, format }) {
+      pasteInput.value = source
+      sourceFormat.value = format === 'markdown' ? 'text' : format
+      pasteMarkdown.checked = format === 'markdown'
+      firstRowHeaders.checked = true
+      detectedFormat = undefined
+      changeMarkdown()
+      pasteInput.focus({ preventScroll: true })
+    },
+  })
+  pasteHint.before(textFileInput.element)
   const reorderEvents = new AbortController()
   const reordering = createReorderDrag({
     list: order,
@@ -1250,9 +1320,11 @@ export function openBlockBatchDialog(options: {
         originalPaste: pasteInput.value,
         originalMarkdown: pasteMarkdown.checked,
         originalFormat: sourceFormat.value,
+        originalFirstRowHeaders: firstRowHeaders.checked,
         table: 'table' in block,
       }
       sourceFormat.value = ('table' in block ? block.spreadsheetFormat : undefined) ?? 'text'
+      firstRowHeaders.checked = !('table' in block && block.generatedHeaders)
       format.value = pastedTextTag(block)
       startInput.value = String('listTag' in block ? (block.start ?? 1) : 1)
       pasteInput.value =
@@ -1429,14 +1501,26 @@ export function openBlockBatchDialog(options: {
     if (notice.textContent !== message) notice.textContent = message
     notice.hidden = !message
     const editing = !!editingText || !!editingTemplate
-    const spreadsheet = !!selectedSpreadsheetFormat()
+    const spreadsheetFormat = selectedSpreadsheetFormat()
+    const spreadsheet = !!spreadsheetFormat
+    const waitingForMarkdown = useMarkdown() && typeof markdownReader !== 'object'
     if (staleTemplate && draftPreviewOpen) closeDraftPreview()
-    showDraftPreview.hidden = !editing && !(draftingText && spreadsheet)
-    showDraftPreview.disabled = staleTemplate || applying
-    showDraftPreview.textContent = text(draftPreviewOpen ? 'hide_draft' : 'preview_draft')
+    showDraftPreview.hidden = !editing && !draftingText
+    showDraftPreview.disabled =
+      staleTemplate || applying || (draftingText && !draftPreviewOpen && waitingForMarkdown)
+    showDraftPreview.textContent = text(
+      draftPreviewOpen
+        ? draftingText && compactPaste?.matches
+          ? 'return_to_text'
+          : 'hide_draft'
+        : draftingText && !spreadsheet
+          ? 'preview_text'
+          : 'preview_draft',
+    )
     showDraftPreview.setAttribute('aria-expanded', String(draftPreviewOpen))
     draftPreviewStage.hidden = !draftPreviewOpen
     dialog.toggleAttribute('data-draft-preview', draftPreviewOpen)
+    dialog.toggleAttribute('data-paste-preview', draftPreviewOpen && draftingText)
     reconfirm.hidden = editing || !offeredDestination
     reconfirm.disabled = applying
     recovery.hidden = pickingTarget || (!message && !offeredDestination)
@@ -1491,6 +1575,7 @@ export function openBlockBatchDialog(options: {
     selectResultsLabel.hidden = picker.hidden
     showPaste.hidden = picker.hidden
     pasteBody.hidden = !(draftingText || editingText)
+    textFileInput.render()
     copyEditor.element.hidden = !editingTemplate
     const caption = text(
       spreadsheet
@@ -1505,6 +1590,14 @@ export function openBlockBatchDialog(options: {
     )
     if (pasteCaption.data !== caption) pasteCaption.data = caption
     sourceFormatLabel.hidden = !draftingText && !(editingTable && spreadsheet)
+    const detected =
+      draftingText && detectedFormat === spreadsheetFormat ? detectedFormat : undefined
+    const label = detected
+      ? text('paste_spreadsheet_detected').replace('{format}', detected.toUpperCase())
+      : ''
+    if (formatNotice.textContent !== label) formatNotice.textContent = label
+    formatNotice.hidden = !detected
+    headersLabel.hidden = !spreadsheet
     sourceFormat.options[0]!.hidden = editingTable
     sourceFormat.options[0]!.disabled = editingTable
     textFormat.hidden = !editingText || editingTable
@@ -1512,14 +1605,20 @@ export function openBlockBatchDialog(options: {
     startError.hidden = !invalidStart
     startInput.setAttribute('aria-invalid', String(invalidStart))
     pasteHint.hidden = !!editingText && !spreadsheet
-    pasteHint.textContent = text(spreadsheet ? 'paste_spreadsheet_hint' : 'paste_hint')
+    pasteHint.textContent = text(
+      spreadsheet
+        ? firstRowHeaders.checked
+          ? 'paste_spreadsheet_hint'
+          : 'paste_spreadsheet_generated'
+        : 'paste_hint',
+    )
     pasteInput.spellcheck = !spreadsheet
     pasteInput.classList.toggle('sigil-block-batch-spreadsheet-source', spreadsheet)
     pasteMarkdownChoice.hidden = editingTable || spreadsheet
     tableError.hidden = !invalidTable
     const errorText =
       spreadsheet && spreadsheetError
-        ? spreadsheetPasteErrorText(doc, i18n, spreadsheetError)
+        ? spreadsheetPasteErrorText(doc, i18n, spreadsheetError, !firstRowHeaders.checked)
         : text('edit_table_invalid')
     if (invalidTable && tableError.textContent !== errorText) tableError.textContent = errorText
     locateLine.hidden = !(spreadsheet && spreadsheetError && 'line' in spreadsheetError)
@@ -1578,13 +1677,15 @@ export function openBlockBatchDialog(options: {
         ? 'target_back'
         : editing
           ? 'cancel_edit'
-          : draftingText || candidate
-            ? 'candidate_back'
-            : previewMode
-              ? 'preview_back'
-              : reviewed
-                ? 'back'
-                : 'cancel',
+          : directPaste
+            ? 'cancel'
+            : draftingText || candidate
+              ? 'candidate_back'
+              : previewMode
+                ? 'preview_back'
+                : reviewed
+                  ? 'back'
+                  : 'cancel',
     )
     apply.textContent = text(
       editingTemplate
@@ -1603,7 +1704,6 @@ export function openBlockBatchDialog(options: {
                 ? 'insert'
                 : 'review',
     )
-    const waitingForMarkdown = useMarkdown() && typeof markdownReader !== 'object'
     apply.disabled = editingTemplate
       ? staleTemplate || applying
       : editingText
@@ -1637,7 +1737,9 @@ export function openBlockBatchDialog(options: {
   function finish(restoreFocus = true) {
     if (closed) return
     closed = true
+    textFileInput.destroy()
     compactPreview?.removeEventListener('change', refresh)
+    compactPaste?.removeEventListener('change', refresh)
     reorderEvents.abort()
     targetPicker?.destroy()
     removePreview()
@@ -1651,12 +1753,14 @@ export function openBlockBatchDialog(options: {
 
   function returnFromTextEdit() {
     if (!editingText) return
-    const { index, originalPaste, originalMarkdown, originalFormat } = editingText
+    const { index, originalPaste, originalMarkdown, originalFormat, originalFirstRowHeaders } =
+      editingText
     closeDraftPreview()
     editingText = undefined
     pasteInput.value = originalPaste
     pasteMarkdown.checked = originalMarkdown
     sourceFormat.value = originalFormat
+    firstRowHeaders.checked = originalFirstRowHeaders
     spreadsheetError = undefined
     returnFromBlockEdit(index)
   }
@@ -1692,6 +1796,8 @@ export function openBlockBatchDialog(options: {
     } else if (editingText) {
       returnFromTextEdit()
     } else if (draftingText) {
+      if (directPaste) return finish()
+      textFileInput.reset()
       closeDraftPreview()
       draftingText = false
       refresh()
@@ -1790,12 +1896,18 @@ export function openBlockBatchDialog(options: {
   function readDraftPreview() {
     if (editingTemplate && options.isCurrent(editingTemplate.def))
       return projectBlockCopy(editingTemplate.original, editingTemplate.edits)
-    if (draftingText && selectedSpreadsheetFormat()) {
-      const block = pastedBlocks[0]
-      return block && pastedDefinition(block).preview?.()
+    if (useMarkdown() && typeof markdownReader !== 'object') return
+    if (draftingText && pastedBlocks.length) {
+      const children = pastedBlocks.map((block) => pastedDefinition(block).create())
+      if (selectedSpreadsheetFormat()) return children[0]
+      return {
+        id: createId(),
+        type: 'section',
+        style: { padding: 'clamp(16px, 4vw, 40px)', 'max-width': '760px', margin: '0 auto' },
+        children,
+      }
     }
-    if (!editingText || (useMarkdown() && typeof markdownReader !== 'object')) return
-    if (editedTextBlock) return pastedDefinition(editedTextBlock).preview?.()
+    if (editingText && editedTextBlock) return pastedDefinition(editedTextBlock).create()
   }
 
   function scheduleDraftPreview() {
@@ -1817,6 +1929,7 @@ export function openBlockBatchDialog(options: {
   function openDraftPreview() {
     draftPreviewOpen = true
     refresh()
+    if (draftingText && compactPaste?.matches) showDraftPreview.focus({ preventScroll: true })
     draftPreview = createBlockBatchPreview({
       host: draftPreviewStage,
       draft: readDraftPreview,
@@ -1832,12 +1945,17 @@ export function openBlockBatchDialog(options: {
     })
   }
 
+  function hideDraftPreview() {
+    closeDraftPreview()
+    refresh()
+    if (draftingText && compactPaste?.matches) pasteInput.focus({ preventScroll: true })
+    else showDraftPreview.focus({ preventScroll: true })
+  }
+
   showDraftPreview.addEventListener('click', () => {
     if (closed || showDraftPreview.hidden || showDraftPreview.disabled) return
-    if (draftPreviewOpen) {
-      closeDraftPreview()
-      refresh()
-    } else openDraftPreview()
+    if (draftPreviewOpen) hideDraftPreview()
+    else openDraftPreview()
   })
   function selectedSpreadsheetFormat(): SpreadsheetFormat | undefined {
     const value = sourceFormat.value
@@ -1854,7 +1972,10 @@ export function openBlockBatchDialog(options: {
     const spreadsheet = selectedSpreadsheetFormat()
     spreadsheetError = undefined
     if (spreadsheet) {
-      const parsed = parsePastedSpreadsheet(pasteInput.value, spreadsheet)
+      const createHeader = firstRowHeaders.checked
+        ? undefined
+        : (column: number) => text('paste_spreadsheet_column').replace('{column}', String(column))
+      const parsed = parsePastedSpreadsheet(pasteInput.value, spreadsheet, createHeader)
       if (!parsed.ok) spreadsheetError = parsed.error
       if (editingText) editedTextBlock = parsed.ok ? parsed.block : undefined
       else pastedBlocks = parsed.ok ? [parsed.block] : []
@@ -1891,15 +2012,44 @@ export function openBlockBatchDialog(options: {
     updatePastedBlocks()
     pasteInput.focus()
   })
+  pasteInput.addEventListener('paste', (event) => {
+    pastedClipboardTypes = undefined
+    if (
+      event.defaultPrevented ||
+      !draftingText ||
+      editingText ||
+      pasteInput.value ||
+      sourceFormat.value !== 'text' ||
+      manuallyChoseFormat ||
+      pasteMarkdown.checked
+    )
+      return
+    pastedClipboardTypes = event.clipboardData?.types ?? []
+  })
   pasteInput.addEventListener('input', (event) => {
-    if (!(event as InputEvent).isComposing) updatePastedBlocks()
+    const { inputType, isComposing } = event as InputEvent
+    const detected =
+      inputType === 'insertFromPaste' && pastedClipboardTypes
+        ? detectPastedSpreadsheetFormat(pasteInput.value, pastedClipboardTypes)
+        : undefined
+    pastedClipboardTypes = undefined
+    if (detected) {
+      sourceFormat.value = detected
+      firstRowHeaders.checked = true
+      detectedFormat = detected
+    }
+    if (!isComposing) updatePastedBlocks()
   })
   pasteInput.addEventListener('compositionend', updatePastedBlocks)
   pasteMarkdown.addEventListener('change', changeMarkdown)
   sourceFormat.addEventListener('change', () => {
-    if (draftingText && !selectedSpreadsheetFormat()) closeDraftPreview()
+    if (draftingText) {
+      manuallyChoseFormat = true
+      detectedFormat = undefined
+    }
     changeMarkdown()
   })
+  firstRowHeaders.addEventListener('change', updatePastedBlocks)
   locateLine.addEventListener('click', () => {
     if (spreadsheetError && 'line' in spreadsheetError)
       selectTextareaLine(pasteInput, spreadsheetError.line)
@@ -1999,9 +2149,14 @@ export function openBlockBatchDialog(options: {
     refresh()
     ;(apply.disabled ? title : apply).focus({ preventScroll: true })
   })
+  function dismissOnEscape() {
+    if (reordering.cancel()) return
+    if (draftingText && draftPreviewOpen) hideDraftPreview()
+    else goBack()
+  }
   dialog.addEventListener('cancel', (event) => {
     event.preventDefault()
-    if (!reordering.cancel()) goBack()
+    dismissOnEscape()
   })
   dialog.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
@@ -2024,7 +2179,7 @@ export function openBlockBatchDialog(options: {
     event.stopPropagation()
     if (event.target instanceof HTMLSelectElement) return
     event.preventDefault()
-    if (!reordering.cancel()) goBack()
+    dismissOnEscape()
   })
   dialog.addEventListener('close', () => finish())
   apply.addEventListener('click', () => {
@@ -2052,14 +2207,19 @@ export function openBlockBatchDialog(options: {
     if (draftingText) {
       const blocks = pastedBlocks.map(definePastedText)
       if (!blocks.length) return
+      textFileInput.reset()
       options.stageText(blocks)
       picked = picked.concat(blocks)
       clearOrderHistory()
       clearSelectionHistory()
       closeDraftPreview()
       pasteInput.value = ''
+      if (detectedFormat) sourceFormat.value = 'text'
+      detectedFormat = undefined
+      firstRowHeaders.checked = true
       pastedBlocks = []
       draftingText = false
+      directPaste = false
       const destination = options.destination(position)
       if (destination) showOrder(destination)
       else {
@@ -2103,12 +2263,13 @@ export function openBlockBatchDialog(options: {
       refresh()
     }
   })
-  const focus = touch || reviewed ? title : search
+  const focus = draftingText ? pasteInput : touch || reviewed ? title : search
+  compactPaste?.addEventListener('change', refresh)
   focus.autofocus = true
   mount.append(dialog)
   refresh()
   if (reviewed) renderOrder()
-  else renderPicker()
+  else if (!draftingText) renderPicker()
   dialog.showModal()
   focus.focus({ preventScroll: true })
   return {

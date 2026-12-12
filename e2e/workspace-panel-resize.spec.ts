@@ -72,7 +72,17 @@ for (const studio of [true, false]) {
       })
 
     await resize.press('Home')
-    if (studio) expect((await layout()).singleRow).toBe(false)
+    if (studio) {
+      expect((await layout()).singleRow).toBe(false)
+      await expect(button(page, 'Filter by type “Image”')).toBeHidden()
+      const rename = button(page, 'Rename layer')
+      await expect(rename).toHaveAttribute('title', 'Rename layer')
+      await rename.press('Enter')
+      await expect(page.getByText('Choose a layer to rename', { exact: true })).toBeVisible()
+      await button(page, 'Cancel picking').press('Enter')
+      await expect(rename).toHaveAttribute('aria-pressed', 'false')
+    }
+    await button(page, 'Filters').press('Enter')
     await state.selectOption('ancestorLocked')
     await expect.poll(async () => (await layout()).stacked).toBe(true)
     await expect.poll(async () => (await layout()).placeholder).toBeGreaterThanOrEqual(0)
@@ -89,6 +99,8 @@ for (const studio of [true, false]) {
     await query.fill('workshop')
     expect((await layout()).clearFits).toBe(true)
     await resize.press('End')
+    await expect(button(page, 'Filter by type “Image”')).toBeVisible()
+    await expect(button(page, 'Filter by type “Text”')).toHaveAttribute('aria-pressed', 'false')
     await expect.poll(async () => (await layout()).stacked).toBe(false)
     expect((await layout()).overflows).toBe(false)
     await expect(query).toHaveValue('workshop')
@@ -163,6 +175,140 @@ test('Studio 各自調整兩側面板，在專注、預覽與窄版返回後沿�
   await expect(right).toHaveAttribute('aria-valuenow', String(before[1]))
   await expect(save).toBeDisabled()
   expect(errors).toEqual([])
+})
+
+test('Studio 窄窗保留一列主要工具，更多工具可執行宿主指令並接續焦點', async ({ page }, info) => {
+  const errors = await prepareDemo(page)
+  await page.setViewportSize({ width: 1440, height: 860 })
+  await page.goto('/')
+  await button(page, '中/EN').click()
+  const app = page.locator('.sigil-app')
+  const top = app.locator('.sigil-topbar')
+  const overflow = top.locator('.sigil-extra-tools')
+  const more = top.getByRole('button', { name: 'More tools', exact: true })
+  const ping = top.getByRole('button', { name: 'Ping', exact: true })
+  const history = top.getByRole('button', { name: 'Edit history', exact: true })
+  const canvas = app.locator('.sigil-canvas-wrap')
+  const width = top.locator('.sigil-viewport-width-trigger')
+
+  async function expectOneRow(controls: Locator[]) {
+    const bar = (await top.boundingBox())!
+    expect(bar.height).toBeLessThanOrEqual(54)
+    for (const control of controls) {
+      await expect(control).toBeInViewport({ ratio: 1 })
+      const box = (await control.boundingBox())!
+      expect(box.x).toBeGreaterThanOrEqual(bar.x)
+      expect(box.x + box.width).toBeLessThanOrEqual(bar.x + bar.width)
+      expect(Math.abs(box.y + box.height / 2 - (bar.y + bar.height / 2))).toBeLessThan(3)
+    }
+    expect(await top.evaluate((el) => el.scrollWidth)).toBe(
+      await top.evaluate((el) => el.clientWidth),
+    )
+  }
+
+  await ping.focus()
+  await page.setViewportSize({ width: 960, height: 860 })
+  await expect(app).toHaveAttribute('data-condensed-toolbar', '')
+  await expect(app).toHaveAttribute('data-layout', 'desktop')
+  await expect(more).toBeFocused()
+  await expect(ping).toBeHidden()
+  const coreControls = [
+    button(page, 'Desktop'),
+    button(page, 'Tablet'),
+    button(page, 'Mobile'),
+    width,
+    button(page, 'Save'),
+    button(page, 'Export'),
+    more,
+  ]
+  await expectOneRow([...coreControls, button(page, 'Search commands'), button(page, 'Preview')])
+  const canvasBox = await canvas.boundingBox()
+  await more.press('Enter')
+  await expect(overflow).toBeVisible()
+  await expect(more).toHaveAttribute('aria-expanded', 'true')
+  expect(await canvas.boundingBox()).toEqual(canvasBox)
+  if (info.project.name === 'chromium') {
+    await page.screenshot({ path: info.outputPath('studio-960-tools.png'), animations: 'disabled' })
+  }
+  await ping.press('Enter')
+  await expect(page.getByText('command: demo-ping', { exact: true })).toBeVisible()
+  await ping.press('Escape')
+  await expect(overflow).toBeHidden()
+  await expect(more).toBeFocused()
+
+  await more.press('Enter')
+  await history.press('Enter')
+  await expect(page.getByRole('dialog', { name: 'Edit history', exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(more).toBeFocused()
+
+  await button(page, 'Preview').press('Enter')
+  await expectOneRow([
+    ...coreControls,
+    button(page, 'Edit'),
+    button(page, 'Compare devices'),
+    button(page, 'Pick a component to edit'),
+  ])
+  if (info.project.name === 'chromium') {
+    await page.screenshot({
+      path: info.outputPath('studio-960-preview.png'),
+      animations: 'disabled',
+    })
+  }
+  await more.press('Enter')
+  await more.press('Escape')
+  await expect(app).toHaveAttribute('data-mode', 'preview')
+  await expect(more).toBeFocused()
+  await more.press('Escape')
+  await expect(app).toHaveAttribute('data-mode', 'edit')
+  await expect(button(page, 'Preview')).toBeFocused()
+
+  await more.press('Enter')
+  await ping.focus()
+  await page.setViewportSize({ width: 1440, height: 860 })
+  await expect(app).not.toHaveAttribute('data-condensed-toolbar')
+  await expect(ping).toBeFocused()
+  await expect(more).toBeHidden()
+  expect(errors).toEqual([])
+})
+
+test.describe('320 px Studio 工具列', () => {
+  test.use({ viewport: { width: 320, height: 820 }, hasTouch: true })
+
+  test('英文嵌入容器預覽保留單列控制與選取入口', async ({ page }) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/')
+    await button(page, '中/EN').tap()
+    await button(page, 'Preview').tap()
+    const toolbar = page.locator('.sigil-topbar')
+    const mode = button(page, 'Edit')
+    const more = button(page, 'More tools')
+    const pick = button(page, 'Pick a component to edit')
+    const bar = (await toolbar.boundingBox())!
+    expect(bar.height).toBeLessThanOrEqual(54)
+    for (const control of [
+      mode,
+      more,
+      pick,
+      button(page, 'Compare devices'),
+      button(page, 'Save'),
+    ]) {
+      await expect(control).toBeInViewport({ ratio: 1 })
+      const box = (await control.boundingBox())!
+      expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(44)
+      expect(box.y + box.height).toBeLessThan(bar.y + bar.height + 1)
+    }
+    const navigation = page.locator('.sigil-preview-navigation')
+    const buttons = await navigation.getByRole('button').all()
+    expect(buttons).toHaveLength(6)
+    for (const control of buttons) await expect(control).toBeInViewport({ ratio: 1 })
+    expect((await navigation.boundingBox())!.height).toBe(44)
+    await pick.tap()
+    await expect(button(page, 'Cancel picking')).toHaveAttribute('aria-pressed', 'true')
+    await mode.tap()
+    await expect(button(page, 'Preview')).toBeFocused()
+    expect(errors).toEqual([])
+  })
 })
 
 test('SDK drags, cancels and restores panel widths across nested host sizes', async ({

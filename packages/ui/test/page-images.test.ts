@@ -93,13 +93,20 @@ describe('本頁圖片', () => {
         uses: 2,
         searchTerms: ['紙藝.webp', '封面', '紙張', '海報', '工藝', '活動節目'],
         locations: [
-          { componentId: 'hero', label: '封面', alt: '紙張', variant: 'default' },
+          {
+            componentId: 'hero',
+            label: '封面',
+            alt: '紙張',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
           {
             componentId: 'poster',
             label: '海報',
             path: '活動節目',
             alt: '工藝',
             variant: 'default',
+            displayOn: [],
           },
         ],
       },
@@ -109,7 +116,13 @@ describe('本頁圖片', () => {
         url: '/speaker.jpg',
         uses: 1,
         searchTerms: ['speaker.jpg'],
-        locations: [{ componentId: 'portrait', variant: 'default' }],
+        locations: [
+          {
+            componentId: 'portrait',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
+        ],
       },
       {
         id: 'other-variant',
@@ -117,7 +130,13 @@ describe('本頁圖片', () => {
         url: '/album/%E7%B4%99%E8%97%9D.webp?variant=small',
         uses: 1,
         searchTerms: ['紙藝.webp'],
-        locations: [{ componentId: 'other-variant', variant: 'default' }],
+        locations: [
+          {
+            componentId: 'other-variant',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
+        ],
       },
     ])
   })
@@ -167,8 +186,15 @@ describe('本頁圖片', () => {
           label: 'Workshop',
           alt: 'Ink on paper',
           variant: 'mobile',
+          displayOn: ['mobile'],
         },
-        { componentId: 'Venue-image', label: 'Venue', alt: 'Printing press', variant: 'both' },
+        {
+          componentId: 'Venue-image',
+          label: 'Venue',
+          alt: 'Printing press',
+          variant: 'both',
+          displayOn: ['desktop', 'tablet', 'mobile'],
+        },
       ],
     })
     const [mobileUse, sharedUse] = assets[1]!.locations!
@@ -181,6 +207,38 @@ describe('本頁圖片', () => {
     expect(pageImageLocationDevice(root, mobileUse!, '/replaced.webp', 'mobile')).toBeUndefined()
     const hidden: ComponentNode = { ...root, hiddenOn: ['mobile'] }
     expect(pageImageLocationDevice(hidden, mobileUse!, phone, 'tablet')).toBeUndefined()
+  })
+
+  it('reports inherited sources and visibility without guessing a custom source', () => {
+    const url = '/shared.webp'
+    const engine = createEngine({
+      doc: {
+        version: 1,
+        root: page([
+          image('hero', '/cover.webp'),
+          {
+            ...page([
+              image('nested', url),
+              { ...image('override', url), style: { visibility: 'visible' } },
+            ]),
+            id: 'nested-section',
+            hiddenOn: ['mobile'],
+            style: { visibility: 'hidden' },
+          },
+          { ...image('custom', url), attributes: { src: url, srcset: '/other.webp 2x' } },
+        ]),
+      },
+    })
+    expect(setResponsiveImageSource(engine, 'hero', 'tablet', url)).toBe(true)
+    const shared = collectPageImages(engine.getTree()).find((item) => item.url === url)
+    expect(
+      shared?.locations?.map(({ componentId, displayOn }) => [componentId, displayOn]),
+    ).toEqual([
+      ['hero', ['tablet', 'mobile']],
+      ['nested', []],
+      ['override', ['desktop', 'tablet']],
+      ['custom', undefined],
+    ])
   })
 
   it('忽略宿主產出的標記、無 src 的圖及不屬於文件的子樹', () => {
@@ -215,7 +273,14 @@ describe('本頁圖片', () => {
         name: '活動海報',
         uses: 1,
         searchTerms: ['活動海報'],
-        locations: [{ componentId: 'embedded', alt: '活動海報', variant: 'default' }],
+        locations: [
+          {
+            componentId: 'embedded',
+            alt: '活動海報',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
+        ],
       },
       {
         id: 'session-photo',
@@ -223,7 +288,13 @@ describe('本頁圖片', () => {
         name: 'session-photo',
         uses: 1,
         searchTerms: [],
-        locations: [{ componentId: 'session-photo', variant: 'default' }],
+        locations: [
+          {
+            componentId: 'session-photo',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
+        ],
       },
       {
         id: 'escaped',
@@ -231,7 +302,13 @@ describe('本頁圖片', () => {
         name: '%EF%BF',
         uses: 1,
         searchTerms: ['%EF%BF'],
-        locations: [{ componentId: 'escaped', variant: 'default' }],
+        locations: [
+          {
+            componentId: 'escaped',
+            variant: 'default',
+            displayOn: ['desktop', 'tablet', 'mobile'],
+          },
+        ],
       },
     ])
   })
