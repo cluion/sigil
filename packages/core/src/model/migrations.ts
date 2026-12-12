@@ -1,9 +1,41 @@
 import type { SigilDoc } from './types.js'
+import { DEVICES } from './device-visibility.js'
+import { assertContentsSource } from './contents-source.js'
 
 export const SCHEMA_VERSION = 1
 
 // 每次 migration 升一版
 const migrations: Record<number, (doc: Record<string, unknown>) => Record<string, unknown>> = {}
+
+function checkNodeOptions(root: unknown): void {
+  const pending: unknown[] = [root]
+  const seen = new WeakSet<object>()
+  while (pending.length) {
+    const node = pending.pop()
+    if (!node || typeof node !== 'object' || seen.has(node)) continue
+    seen.add(node)
+    if ('contentsSource' in node) {
+      if (
+        !('tagName' in node) ||
+        typeof node.tagName !== 'string' ||
+        node.tagName.toLowerCase() !== 'a'
+      )
+        throw new TypeError('contentsSource requires an anchor element')
+      assertContentsSource(node.contentsSource)
+    }
+    if ('hiddenOn' in node) {
+      const devices = node.hiddenOn
+      if (
+        !Array.isArray(devices) ||
+        devices.length > DEVICES.length ||
+        DEVICES.filter((device) => devices.includes(device)).length !== devices.length
+      )
+        throw new TypeError('hiddenOn must contain distinct desktop, tablet or mobile devices')
+    }
+    if ('children' in node && Array.isArray(node.children))
+      for (const child of node.children) pending.push(child)
+  }
+}
 
 /**
  * 把任意版本 doc 遷移到最新版
@@ -24,5 +56,6 @@ export function migrate(doc: unknown): SigilDoc {
     if (!step) throw new Error(`缺少從 version ${String(cur.version)} 的 migration`)
     cur = step(cur)
   }
+  checkNodeOptions(cur.root)
   return cur as unknown as SigilDoc
 }

@@ -1,6 +1,16 @@
 import { createApp, defineCommand, type SigilApp } from '@cluion/sigil-app'
 import {
   basicBlockDefs,
+  dropdownFieldBlockDef,
+  registrationFormBlockDef,
+  navigationBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  checkboxFieldBlockDef,
+  radioGroupBlockDef,
   defineBlock,
   blockSection,
   blockText,
@@ -10,8 +20,9 @@ import {
   marketingBlockDefs,
 } from '@cluion/sigil-blocks'
 import { JsonProjectStore, MemoryAssetStore, MemoryTemplateStore } from '@cluion/sigil-store-json'
-import { createId, type ComponentNode, type SigilDoc } from '@cluion/sigil-core'
+import { createId, type ComponentNode, type ProjectStore, type SigilDoc } from '@cluion/sigil-core'
 import { demoRichTextAdapter, sanitizeDemoRichText } from './rich-text'
+import { createDemoLinkCatalog } from './link-pages'
 import { counterDef } from './shortcodes/counter'
 import { cardDef } from './shortcodes/card'
 import { pingDef } from './shortcodes/ping'
@@ -26,6 +37,7 @@ import { specDef } from './shortcodes/spec'
 
 const root = document.getElementById('app')
 if (!root) throw new Error('#app 不存在')
+const mountTarget: HTMLElement = root
 
 /** mock API */
 const mockFetchJSON = (url: string, signal?: AbortSignal) =>
@@ -75,6 +87,15 @@ const mockFetchJSON = (url: string, signal?: AbortSignal) =>
   })
 
 const store = new JsonProjectStore()
+const projectStore: ProjectStore = {
+  load() {
+    const json = localStorage.getItem('sigil-demo')
+    return json === null ? null : store.importJSON(json)
+  },
+  save(doc) {
+    localStorage.setItem('sigil-demo', store.exportJSON(doc))
+  },
+}
 const assets = new MemoryAssetStore([
   { id: 'a1', url: 'https://placehold.co/200x120/png?text=A', name: '圖 A' },
   { id: 'a2', url: 'https://placehold.co/200x120/png?text=B', name: '圖 B' },
@@ -231,6 +252,16 @@ const blocks = [
     keywords: ['spec', 'optionsFrom', 'dependsOn'],
     create: () => blockShortcode('spec', { color: 'red', size: 'm' }),
   }),
+  dropdownFieldBlockDef,
+  textFieldBlockDef,
+  multilineFieldBlockDef,
+  numberFieldBlockDef,
+  dateFieldBlockDef,
+  fileFieldBlockDef,
+  checkboxFieldBlockDef,
+  radioGroupBlockDef,
+  registrationFormBlockDef,
+  navigationBlockDef,
 ]
 
 const shortcodes = [
@@ -260,10 +291,15 @@ function setHookLog(msg: string): void {
 
 let locale: 'zh' | 'en' = 'zh'
 function mountApp(d: SigilDoc): SigilApp {
+  const query = new URLSearchParams(location.search)
   return createApp({
-    mount: root,
+    colorPinStorageKey: 'activity-demo',
+    mount: mountTarget,
     doc: d,
-    store,
+    ...(query.has('link-pages') && {
+      linkPages: createDemoLinkCatalog(locale, query.has('link-catalog-retry')),
+    }),
+    store: projectStore,
     assets,
     blocks,
     templates,
@@ -332,9 +368,16 @@ loadBtn.addEventListener('click', () => {
 
 const persistBtn = document.createElement('button')
 persistBtn.textContent = '寫入 localStorage'
-persistBtn.addEventListener('click', () => {
-  localStorage.setItem('sigil-demo', store.exportJSON(app.toJSON()))
-  status.textContent = ' 已寫入 LS'
+persistBtn.addEventListener('click', async () => {
+  const currentApp = app
+  try {
+    await currentApp.save()
+    if (app === currentApp) status.textContent = ' 已寫入 LS'
+  } catch (error) {
+    if (app === currentApp) {
+      status.textContent = ` 寫入失敗：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
 })
 
 const localeBtn = document.createElement('button')

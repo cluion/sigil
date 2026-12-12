@@ -1,0 +1,231 @@
+import { expect, test, type Locator } from '@playwright/test'
+import type { SigilEditor } from '@cluion/sigil'
+import { prepareDemo } from './demo-fixture'
+
+async function checkCards(panel: Locator, mobile: boolean) {
+  const grid = panel.locator('.sigil-blocks-list[data-cards]')
+  const rows = grid.locator('.sigil-block-row')
+  const first = (await rows.first().boundingBox())!
+  const second = (await rows.nth(1).boundingBox())!
+  expect(second.y).toBe(first.y)
+  expect(second.x).toBeGreaterThan(first.x + first.width)
+  const smallest = await grid.locator('button').evaluateAll((buttons) =>
+    Math.min(
+      ...buttons.map((button) => {
+        const { width, height } = button.getBoundingClientRect()
+        return Math.min(width, height)
+      }),
+    ),
+  )
+  expect(smallest).toBeGreaterThanOrEqual(mobile ? 44 : 28)
+  for (const surface of [panel, grid])
+    expect(await surface.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+}
+
+for (const mobile of [false, true]) {
+  test.describe(mobile ? '320 px block catalog' : 'Studio block catalog', () => {
+    test.use({
+      viewport: { width: mobile ? 320 : 1440, height: mobile ? 740 : 900 },
+      hasTouch: mobile,
+    })
+    test('browses by layout and switches views without losing the current block', async ({
+      page,
+    }, info) => {
+      const errors = await prepareDemo(page)
+      await page.goto('/activity/')
+      const panel = page.locator('.sigil-blocks-panel')
+      const open = page.getByRole('button', { name: mobile ? '區塊' : '新增區塊', exact: true })
+      const use = (button: Locator) => (mobile ? button.tap() : button.press('Enter'))
+      await use(open)
+      const button = (name: string) => panel.getByRole('button', { name, exact: true })
+      const search = panel.getByRole('searchbox', { name: '搜尋區塊' })
+      const category = panel.getByRole('combobox', { name: '區塊分類' })
+      const list = button('切換為區塊清單')
+      const cards = button('切換為區塊圖卡')
+      const diagrams = panel.locator('.sigil-block-diagram svg')
+      const items = panel.locator('.sigil-block-item')
+      await expect(diagrams).toHaveCount(20)
+      await checkCards(panel, mobile)
+      if (info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('catalog.png'), animations: 'disabled' })
+      if (!mobile) {
+        await search.press('ArrowDown')
+        await expect(button('插入 容器')).toBeFocused()
+        await page.keyboard.press('ArrowRight')
+        await expect(button('插入 欄')).toBeFocused()
+        await page.keyboard.press('ArrowDown')
+        await expect(button('插入 網站導覽')).toBeFocused()
+        await page.keyboard.press('ArrowDown')
+        await expect(button('插入 標題')).toBeFocused()
+        await page.keyboard.press('ArrowLeft')
+        await expect(button('插入 文字')).toBeFocused()
+        await page.keyboard.press('Home')
+        await expect(items.first()).toBeFocused()
+        await page.keyboard.press('ArrowUp')
+        await expect(search).toBeFocused()
+      }
+      const anchor = button('插入 Hero 主視覺')
+      await anchor.evaluate((el) => el.scrollIntoView({ block: 'start' }))
+      await expect(anchor).toBeInViewport({ ratio: 1 })
+      await use(list)
+      await expect(diagrams).toHaveCount(0)
+      await expect(anchor).toBeInViewport({ ratio: 1 })
+      await use(cards)
+      await expect(anchor).toBeInViewport({ ratio: 1 })
+      await category.selectOption({ label: '行銷' })
+      await expect(diagrams).toHaveCount(8)
+      if (info.project.name === 'chromium')
+        await page.screenshot({ path: info.outputPath('marketing.png'), animations: 'disabled' })
+      await search.fill('FAQ')
+      await expect(items).toHaveCount(2)
+      const pin = button('釘選 折疊式 FAQ')
+      await use(pin)
+      await use(button('只看已釘選'))
+      await expect(items).toHaveCount(1)
+      await expect(list).toBeHidden()
+      await use(button('只看已釘選'))
+      await expect(diagrams).toHaveCount(2)
+      await use(list)
+      await expect(category.locator('option:checked')).toHaveText('行銷')
+      await expect(search).toHaveValue('FAQ')
+      await expect(pin).toHaveAttribute('aria-pressed', 'true')
+      await page.reload()
+      await use(open)
+      await expect(cards).toBeVisible()
+      await expect(diagrams).toHaveCount(0)
+      await use(cards)
+      await expect(diagrams).toHaveCount(20)
+      const root = page
+        .frameLocator('.sigil-canvas-iframe')
+        .locator('[data-sigil-id="activity-root"]')
+      const inserted = root.locator(':scope > h2:last-child')
+      await expect(inserted).toHaveCount(0)
+      await use(button('插入 標題'))
+      await expect(inserted).toHaveText('標題')
+      await expect(inserted).toHaveAttribute('data-sigil-selected', '1')
+      if (mobile && (await panel.isVisible()))
+        await use(page.getByRole('button', { name: '關閉面板' }))
+      const undo = page.getByRole('button', { name: '復原', exact: true })
+      if (mobile && !(await undo.isVisible()))
+        await use(page.getByRole('button', { name: '更多工具' }))
+      await use(undo)
+      await expect(inserted).toHaveCount(0)
+      await expect(undo).toBeDisabled()
+      expect(errors).toEqual([])
+    })
+  })
+}
+
+test('SDK block catalog allows keyboard browsing and previewing forms', async ({ page }, info) => {
+  await page.setViewportSize({ width: 1280, height: 840 })
+  const errors = await prepareDemo(page)
+  await page.goto('/fixtures/viewport-sdk.html?sections&registration-block')
+  const panel = page.locator('.sigil-sdk-blocks')
+  const search = panel.getByRole('searchbox')
+  await expect(panel.locator('.sigil-block-diagram svg')).toHaveCount(9)
+  await checkCards(panel, false)
+  const read = () =>
+    page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.toJSON())
+  const before = await read()
+  if (info.project.name === 'chromium')
+    await page.screenshot({ path: info.outputPath('catalog.png'), animations: 'disabled' })
+  await search.press('ArrowDown')
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowDown')
+  await expect(
+    panel.getByRole('button', { name: 'Insert Number field', exact: true }),
+  ).toBeFocused()
+  await page.keyboard.press('End')
+  const last = panel.getByRole('button', { name: 'Insert Registration form', exact: true })
+  await expect(last).toBeFocused()
+  await last.press('Alt+Enter')
+  const preview = page.getByRole('dialog', { name: 'Block preview', exact: true })
+  await preview.getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(last).toBeFocused()
+  await expect(last).toBeInViewport({ ratio: 1 })
+  await panel.getByRole('button', { name: 'Show block list' }).click()
+  await expect(panel.locator('.sigil-block-diagram')).toHaveCount(0)
+  await panel.getByRole('button', { name: 'Show block cards' }).click()
+  await expect(panel.locator('.sigil-block-diagram')).toHaveCount(9)
+  expect(await read()).toEqual(before)
+  expect(
+    errors.filter(
+      (message) =>
+        !message.startsWith(
+          "console: Blocked script execution in 'about:blank' because the document's frame is sandboxed",
+        ),
+    ),
+  ).toEqual([])
+})
+
+test.describe('Compact SDK block catalog', () => {
+  test.use({ viewport: { width: 320, height: 740 }, hasTouch: true })
+  test('reveals the inserted card in the chosen container after closing the library', async ({
+    page,
+  }) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&insert-blocks&registration-block')
+    const panel = page.locator('.sigil-sdk-blocks')
+    const layers = page.getByRole('searchbox', { name: 'Search layers' })
+    await layers.fill('Break')
+    await layers.press('Enter')
+    const toolbar = page.getByRole('toolbar', { name: 'Component actions' })
+    await expect(toolbar).toBeVisible()
+    const add = toolbar.getByRole('button', { name: 'Add block here', exact: true })
+    if (!(await add.isVisible()))
+      await toolbar.getByRole('button', { name: 'More component actions' }).tap()
+    await add.tap()
+    await panel.getByRole('button', { name: 'Expand block library' }).tap()
+    const canvas = page.locator('.sigil-sdk-canvas-column')
+    await expect(canvas).toBeHidden()
+    await panel.getByRole('searchbox').fill('registration')
+    await panel.getByRole('button', { name: 'Insert Registration form', exact: true }).tap()
+    await expect(canvas).toBeVisible()
+    const form = page.frameLocator('.sigil-canvas-iframe').locator('[data-sigil-id="break"] > form')
+    await expect(form).toHaveAttribute('data-sigil-selected', '1')
+    await expect(form).toBeInViewport()
+    await expect(toolbar).toBeFocused()
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+    await expect(form).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+
+  test('keeps search usable in split and expanded layouts', async ({ page }, info) => {
+    const errors = await prepareDemo(page)
+    await page.goto('/fixtures/viewport-sdk.html?sections&registration-block')
+    const panel = page.locator('.sigil-sdk-blocks')
+    const search = panel.getByRole('searchbox')
+    const list = panel.getByRole('button', { name: 'Show block list' })
+    const expand = panel.getByRole('button', { name: 'Expand block library' })
+    const canvas = page.locator('.sigil-sdk-canvas-column')
+    const form = page.frameLocator('.sigil-canvas-iframe').locator('form')
+    await expect(list).toBeVisible()
+    expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(76)
+    expect(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await expect(form).toHaveCount(0)
+    await expand.tap()
+    await expect(canvas).toBeHidden()
+    await checkCards(panel, true)
+    await search.fill('field')
+    if (info.project.name === 'chromium')
+      await page.screenshot({ path: info.outputPath('compact.png'), animations: 'disabled' })
+    await list.tap()
+    await expect(search).toHaveValue('field')
+    await expect(canvas).toBeHidden()
+    await panel.getByRole('button', { name: 'Collapse block library' }).tap()
+    await expect(canvas).toBeVisible()
+    await expect(search).toHaveValue('field')
+    await expand.tap()
+    await panel.getByRole('button', { name: 'Show block cards' }).tap()
+    await search.fill('registration')
+    await panel.getByRole('button', { name: 'Insert Registration form', exact: true }).tap()
+    await expect(canvas).toBeVisible()
+    await expect(form).toHaveAttribute('data-sigil-selected', '1')
+    await expect(form).toBeInViewport()
+    if (info.project.name === 'firefox')
+      await page.screenshot({ path: info.outputPath('inserted.png'), animations: 'disabled' })
+    await page.evaluate(() => (window as unknown as { __sigil: SigilEditor }).__sigil.engine.undo())
+    await expect(form).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+})

@@ -27,4 +27,35 @@ describe('JsonProjectStore', () => {
     const store = new JsonProjectStore()
     expect(() => store.importJSON('{}')).toThrow()
   })
+
+  it('preserves nested device settings and rejects invalid imports or saves before replacing the page', () => {
+    const store = new JsonProjectStore()
+    const root = (hiddenOn: unknown) => ({
+      ...sample.root,
+      children: [{ id: 'child', type: 'text', hiddenOn }],
+    })
+    for (const hiddenOn of [[], ['mobile'], ['tablet', 'desktop', 'mobile']]) {
+      const doc = { version: 1 as const, root: root(hiddenOn) }
+      const parsed = store.importJSON(JSON.stringify(doc))
+      expect(parsed).toEqual(doc)
+      store.save(parsed)
+      expect(store.load()).toBe(parsed)
+    }
+    const previous = store.load()
+    for (const hiddenOn of [
+      null,
+      'tablet',
+      false,
+      {},
+      ['mobile', 'mobile'],
+      ['watch'],
+      [1],
+      ['tablet', 'desktop', 'mobile', 'mobile'],
+    ]) {
+      const input = { version: 1, root: root(hiddenOn) }
+      expect(() => store.importJSON(JSON.stringify(input))).toThrow(/hiddenOn/)
+      expect(() => store.save(input as SigilDoc)).toThrow(/hiddenOn/)
+      expect(store.load()).toBe(previous)
+    }
+  })
 })

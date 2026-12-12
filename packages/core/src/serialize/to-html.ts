@@ -1,11 +1,33 @@
-import type { ComponentNode, ResponsiveBreakpoint, SigilDoc, Style } from '../model/types.js'
+import type {
+  ComponentNode,
+  ResponsiveBreakpoint,
+  ResponsiveDevice,
+  SigilDoc,
+  Style,
+} from '../model/types.js'
 import type { TypeRegistry } from '../model/registry.js'
 import { createTypeRegistry } from '../model/registry.js'
-import { RESPONSIVE_BREAKPOINT_WIDTHS } from '../model/responsive-style.js'
+import { getEffectiveStyle, RESPONSIVE_BREAKPOINT_WIDTHS } from '../model/responsive-style.js'
+import { DEVICES } from '../model/device-visibility.js'
+import { isManagedResponsiveImageSource } from '../model/mobile-image.js'
+import { VISIBILITY_DISPLAY, scopeInlineDisplay } from '../model/visibility-style.js'
 import { escapeHtml } from '../policy/index.js'
 import type { SanitizeFn } from '../policy/index.js'
 import type { ShortcodeResolver } from '../renderer/shortcode-resolver.js'
 import type { RichTextResolver } from '../renderer/rich-text-resolver.js'
+import { documentStyleMarkup } from './document-styles.js'
+import { DATA_TABLE_READER_CSS } from './data-table-style.js'
+import {
+  INTERACTION_FEEDBACK_ATTRIBUTE,
+  INTERACTION_FEEDBACK_CSS,
+  INTERACTION_FEEDBACK_PREVIEW_ATTRIBUTE,
+  isInteractionFeedback,
+} from './interaction-feedback.js'
+import {
+  KEYBOARD_FOCUS_RING_ATTRIBUTE,
+  KEYBOARD_FOCUS_RING_CSS,
+  isKeyboardFocusRing,
+} from './keyboard-focus-ring.js'
 
 export type HtmlMode = 'static' | 'hydrated'
 
@@ -34,14 +56,30 @@ const VOID = new Set([
   'wbr',
 ])
 
-const SKIP_ATTR = new Set(['data-sigil-id', 'data-sigil-r', 'data-shortcode', 'data-props'])
+const SKIP_ATTR = new Set([
+  'data-sigil-id',
+  'data-sigil-r',
+  'data-sigil-hide',
+  'data-shortcode',
+  'data-props',
+  INTERACTION_FEEDBACK_PREVIEW_ATTRIBUTE,
+])
 
 const BREAKPOINTS: ResponsiveBreakpoint[] = ['tablet', 'mobile']
 const CSS_PROPERTY = /^(?:--[A-Za-z0-9_-]+|-?[A-Za-z][A-Za-z0-9-]*)$/
+const { mobile, tablet } = RESPONSIVE_BREAKPOINT_WIDTHS
+const deviceRanges = {
+  desktop: `(width > ${tablet}px)`,
+  tablet: `(${mobile}px < width <= ${tablet}px)`,
+  mobile: `(width <= ${mobile}px)`,
+}
 
 interface ResponsiveOutput {
   keys: Map<ComponentNode, string>
   css: string
+  hasDataTable: boolean
+  hasKeyboardFocusRing: boolean
+  hasInteractionFeedback: boolean
 }
 
 /**
@@ -51,9 +89,19 @@ interface ResponsiveOutput {
  * hydrated 保留 hydrate host
  */
 export function toHTML(doc: SigilDoc, opts: ToHtmlOptions = {}): string {
+  const { styles, html } = toHTMLParts(doc, opts)
+  return styles + html
+}
+
+/** Serialize head styles separately from the page content for standalone HTML documents. */
+export function toHTMLParts(
+  doc: SigilDoc,
+  opts: ToHtmlOptions = {},
+): { styles: string; html: string } {
   const registry = opts.registry ?? createTypeRegistry()
   const mode = opts.mode ?? 'static'
-  const responsive = createResponsiveOutput(doc.root)
+  const sheets = doc.stylesheets?.filter((sheet) => sheet.rules.trim())
+  const responsive = createResponsiveOutput(doc.root, !!sheets?.length)
   const html = renderNode(
     doc.root,
     registry,
@@ -63,7 +111,22 @@ export function toHTML(doc: SigilDoc, opts: ToHtmlOptions = {}): string {
     mode,
     responsive.keys,
   )
-  return responsive.css ? `<style data-sigil-responsive>${responsive.css}</style>${html}` : html
+  const generated = responsive.css ? `<style data-sigil-responsive>${responsive.css}</style>` : ''
+  const styles =
+    (responsive.hasDataTable
+      ? `<style data-sigil-data-table>${DATA_TABLE_READER_CSS}</style>`
+      : '') +
+    (responsive.hasInteractionFeedback
+      ? `<style data-sigil-interaction-feedback>${INTERACTION_FEEDBACK_CSS}</style>`
+      : '') +
+    generated +
+    (sheets
+      ?.map((sheet, index) => documentStyleMarkup(sheet, index, responsive.keys.size > 0))
+      .join('') ?? '') +
+    (responsive.hasKeyboardFocusRing
+      ? `<style data-sigil-keyboard-focus-ring>${KEYBOARD_FOCUS_RING_CSS}</style>`
+      : '')
+  return { styles, html }
 }
 
 function renderNode(
@@ -117,6 +180,7 @@ function renderNode(
   const tag = node.tagName ?? registry.get(node.type)?.tagName ?? 'div'
   const parts: string[] = ['<', tag]
   appendPresentationAttributes(parts, node, responsiveKeys.get(node))
+  if (isManagedResponsiveImageSource(node)) parts.push(' hidden')
 
   if (VOID.has(tag)) {
     parts.push('>')
@@ -154,18 +218,34 @@ function appendPresentationAttributes(
   node: ComponentNode,
   responsiveKey: string | undefined,
 ): void {
+  const devices = node.hiddenOn
+  const hiddenOn = devices?.length ? DEVICES.filter((device) => devices.includes(device)) : []
+  let rawStyle: string | undefined
   if (node.attributes) {
     for (const [key, value] of Object.entries(node.attributes)) {
-      if (SKIP_ATTR.has(key)) continue
+      if (SKIP_ATTR.has(key.toLowerCase())) continue
+      if (key.toLowerCase() === 'style' && (node.hidden || hiddenOn.length)) {
+        rawStyle = node.hidden ? value : scopeInlineDisplay(value)
+        continue
+      }
       parts.push(' ', key, '="', escapeHtml(value), '"')
     }
   }
   if (responsiveKey) parts.push(' data-sigil-r="', responsiveKey, '"')
+  if (hiddenOn.length) parts.push(' data-sigil-hide="', hiddenOn.join(' '), '"')
   if (node.className) parts.push(' class="', escapeHtml(node.className), '"')
 
-  const style: Style = { ...node.style }
-  if (node.hidden) style.display = 'none'
-  const css = serializeInlineDeclarations(style)
+  const style: Style = responsiveKey ? {} : { ...node.style }
+  if (node.hidden) {
+    delete style.display
+    style.display = 'none!important'
+  }
+  const css = [
+    rawStyle && escapeHtml(rawStyle),
+    serializeInlineDeclarations(style, !node.hidden && !!hiddenOn.length),
+  ]
+    .filter(Boolean)
+    .join(';')
   if (css) parts.push(' style="', css, '"')
 }
 
@@ -174,36 +254,109 @@ function needsStaticShortcodeHost(node: ComponentNode, responsiveKey: string | u
     responsiveKey ||
     node.className ||
     node.hidden ||
-    Object.keys(node.attributes ?? {}).some((key) => !SKIP_ATTR.has(key)) ||
+    node.hiddenOn?.length ||
+    Object.keys(node.attributes ?? {}).some((key) => !SKIP_ATTR.has(key.toLowerCase())) ||
     Object.keys(node.style ?? {}).length,
   )
 }
 
-function createResponsiveOutput(root: ComponentNode): ResponsiveOutput {
+function createResponsiveOutput(root: ComponentNode, hasDocumentStyles: boolean): ResponsiveOutput {
   const keys = new Map<ComponentNode, string>()
-
+  let hasDataTable = false
+  let hasKeyboardFocusRing = false
+  let hasInteractionFeedback = false
+  const selectors = new Map<string, string>()
+  const cssRules: string[] = []
+  const mediaRules: Record<ResponsiveBreakpoint, string[]> = { tablet: [], mobile: [] }
+  const hiddenDevices = new Set<ResponsiveDevice>()
+  const componentRules = new Map<string, string[]>()
   walk(root, (node) => {
-    const hasResponsiveStyle = BREAKPOINTS.some(
-      (breakpoint) => serializeDeclarations(node.responsiveStyles?.[breakpoint]).length > 0,
+    if (node.attributes && !(hasKeyboardFocusRing && hasInteractionFeedback)) {
+      for (const [name, value] of Object.entries(node.attributes)) {
+        const key = name.toLowerCase()
+        hasKeyboardFocusRing ||= key === KEYBOARD_FOCUS_RING_ATTRIBUTE && isKeyboardFocusRing(value)
+        hasInteractionFeedback ||=
+          key === INTERACTION_FEEDBACK_ATTRIBUTE && isInteractionFeedback(value)
+      }
+    }
+    if (
+      !hasDataTable &&
+      node.attributes?.['data-table-block'] === 'v1' &&
+      node.tagName?.toLowerCase() === 'div' &&
+      node.children?.some((child) => child.tagName?.toLowerCase() === 'table')
     )
-    if (hasResponsiveStyle) keys.set(node, `r${keys.size}`)
+      hasDataTable = true
+    for (const device of node.hiddenOn ?? []) hiddenDevices.add(device)
+    if (!node.responsiveStyles) return
+    const tablet = serializeDeclarations(node.responsiveStyles.tablet)
+    const mobile = serializeDeclarations(node.responsiveStyles.mobile)
+    if (!tablet && !mobile) return
+    const desktop = serializeDeclarations(node.style)
+    const signature = JSON.stringify([desktop, tablet, mobile])
+    let key = selectors.get(signature)
+    if (!key) {
+      key = responsiveKey(signature)
+      selectors.set(signature, key)
+      const selector = `[data-sigil-r="${key}"]`
+      if (hasDocumentStyles) {
+        for (const device of DEVICES) {
+          const declarations = serializeDeclarations(getEffectiveStyle(node, device))
+          if (!declarations) continue
+          const rules = componentRules.get(device) ?? []
+          rules.push(`${selector}{${declarations}}`)
+          componentRules.set(device, rules)
+        }
+      } else {
+        if (desktop) cssRules.push(`${selector}{${desktop}}`)
+        if (tablet) mediaRules.tablet.push(`${selector}{${tablet}}`)
+        if (mobile) mediaRules.mobile.push(`${selector}{${mobile}}`)
+      }
+    }
+    keys.set(node, key)
   })
 
-  const mediaRules: string[] = []
   for (const breakpoint of BREAKPOINTS) {
-    const rules: string[] = []
-    for (const [node, key] of keys) {
-      const declarations = serializeDeclarations(node.responsiveStyles?.[breakpoint])
-      if (declarations) rules.push(`[data-sigil-r="${key}"]{${declarations}}`)
-    }
+    const rules = mediaRules[breakpoint]
     if (rules.length) {
-      mediaRules.push(
+      cssRules.push(
         `@media (max-width:${RESPONSIVE_BREAKPOINT_WIDTHS[breakpoint]}px){${rules.join('')}}`,
       )
     }
   }
 
-  return { keys, css: mediaRules.join('') }
+  const visibilityRules = DEVICES.filter((device) => hiddenDevices.has(device)).map(
+    (device) =>
+      `@media ${deviceRanges[device]}{[data-sigil-hide~="${device}"]{display:none!important;${VISIBILITY_DISPLAY}:none!important}}`,
+  )
+  if (visibilityRules.length)
+    cssRules.push(`@layer sigil-device-visibility{${visibilityRules.join('')}}`)
+  if (componentRules.size) {
+    const componentCSS = DEVICES.flatMap((device) => {
+      const rules = componentRules.get(device)
+      return rules ? [`@media ${deviceRanges[device]}{${rules.join('')}}`] : []
+    }).join('')
+    // Normal component declarations win outside the document layer. Important ones win in its preceding layer.
+    if (/!\s*important\b/i.test(componentCSS))
+      cssRules.push(`@layer sigil-component-important{${componentCSS}}`)
+    cssRules.push(componentCSS)
+  }
+
+  return {
+    keys,
+    css: cssRules.join(''),
+    hasDataTable,
+    hasKeyboardFocusRing,
+    hasInteractionFeedback,
+  }
+}
+
+// 用樣式內容產生穩定的 64 位識別碼，供多份匯出片段共用同一頁。
+function responsiveKey(signature: string): string {
+  let hash = 0xcbf29ce484222325n
+  for (let i = 0; i < signature.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(signature.charCodeAt(i))) * 0x100000001b3n)
+  }
+  return `r${hash.toString(36)}`
 }
 
 function serializeDeclarations(style: Style | undefined): string {
@@ -216,11 +369,12 @@ function serializeDeclarations(style: Style | undefined): string {
   return declarations.join(';')
 }
 
-function serializeInlineDeclarations(style: Style): string {
+function serializeInlineDeclarations(style: Style, deviceVisibility: boolean): string {
   const declarations: string[] = []
   for (const [property, value] of Object.entries(style)) {
     if (!CSS_PROPERTY.test(property) || value === '') continue
-    declarations.push(`${property}:${escapeHtml(value)}`)
+    const declaration = `${property}:${value}`
+    declarations.push(escapeHtml(deviceVisibility ? scopeInlineDisplay(declaration) : declaration))
   }
   return declarations.join(';')
 }
